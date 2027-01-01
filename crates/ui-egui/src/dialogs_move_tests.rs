@@ -7332,6 +7332,82 @@ fn move_from_pivots_arrows_and_u_edge_go_with_the_part_the_preview_moves() {
     }
 }
 
+/// A pivot picked on a flat face beside its middle is the point that moves and that the part turns
+/// about, as Free Move shows it; the face only gives the directions. Picked again as From, the face
+/// counts where it was clicked. The arrows stand on that point, with a preview and without.
+#[test]
+fn a_pivot_beside_its_faces_middle_is_what_lands_and_what_the_part_turns_about() {
+    use crate::dialogs_align::tests::until_shown;
+    let spot = Vec3::new(25.0, -70.0, 6.0);
+    let base = mat_mul(
+        &rigid(Vec3::new(0.0, 60.0, 20.0), Vec3::ZERO, Vec3::Z, 30f64.to_radians()),
+        &rigid(Vec3::ZERO, Vec3::ZERO, Vec3::X, 25f64.to_radians()),
+    );
+    let normal = apply_vector(&base, Vec3::Z);
+    let whole = |h: &crate::scenario::Harness| chained(&h.app).map_or(solidcraft_engine::doc::IDENTITY, |(_, m)| m);
+    let origin = |h: &crate::scenario::Harness| {
+        let [x, y, z, _] = from_pivot::shown_frame(&h.app).unwrap()[3];
+        Vec3::new(x, y, z)
+    };
+    let set_angle = |h: &mut crate::scenario::Harness, text: &str| {
+        let Kind::Move { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a Move") };
+        *angle = text.into();
+    };
+    let mut wrong = Vec::new();
+    for typed in [["0", "0 deg"], ["12", "20 deg"]] {
+        for again in [false, true] {
+            let mut h = boss_and_cover(false);
+            let face = crate::dialogs::face_sel(&h.app.session, spot).unwrap();
+            assert!(matches!(&face, Sel::Face { body, point, .. } if body == "Cover" && point.dist(spot) < 1e-9), "{face:?}");
+            let [_, rim, ..] = example_picks(&h);
+            let tilted = crate::dialogs::face_sel(&h.app.session, apply_point(&base, Vec3::new(40.0, 20.0, 10.0))).unwrap();
+            cover_from_pivot(&mut h, body("Cover"), Some(face.clone()), typed);
+            let left = whole(&h);
+            let shown = apply_point(&left, spot);
+            if again {
+                h.app.dialog.as_mut().unwrap().inputs[1].items = vec![moved_pick(face, &left)];
+            }
+            h.settle();
+            let mut near = |what: &str, at: Vec3, expected: Vec3| {
+                if at.dist(expected) >= 1e-5 {
+                    wrong.push(format!("{typed:?} again {again}, {what}: {at:?}, not {expected:?}"));
+                }
+            };
+            near("arrows before the destination", origin(&h), shown);
+            // The plate's top is centred on its boss, so its middle is the boss's foot.
+            for (name, to, target) in [("face", tilted, apply_point(&base, Vec3::new(0.0, 0.0, 10.0))), ("rim", rim, BOSS)] {
+                h.app.dialog.as_mut().unwrap().inputs[2].items = vec![to];
+                for (moves, flip, angle, lands) in
+                    [(true, false, "", target), (true, true, "35 deg", target), (false, true, "", shown), (false, false, "35 deg", shown)]
+                {
+                    set_axes(&mut h, [moves, moves, moves, true, true, true]);
+                    set_angle(&mut h, angle);
+                    h.app.dialog.as_mut().unwrap().extra.insert("from_pivot_flip".into(), json!(flip));
+                    until_shown(&mut h, |_| {});
+                    let what = format!("{name}, moves {moves}, flip {flip}, angle {angle:?}");
+                    near(&what, apply_point(&whole(&h), spot), lands);
+                    near(&format!("arrows, {what}"), origin(&h), lands);
+                    let side = apply_vector(&whole(&h), Vec3::Z).dot(normal);
+                    assert!((side - if flip { 1.0 } else { -1.0 }).abs() < 1e-9, "{what}: turned to {side}");
+                }
+                set_axes(&mut h, [true, true, true, false, false, false]);
+                until_shown(&mut h, |_| {});
+                let clicked = if name == "face" { apply_point(&base, Vec3::new(40.0, 20.0, 10.0)) } else { BOSS };
+                near(&format!("{name}, no turns"), apply_point(&whole(&h), spot), clicked);
+            }
+            h.app.dialog.as_mut().unwrap().preview_enabled = false;
+            h.frames(3);
+            near("arrows without a preview", origin(&h), spot);
+            // The hole's wall picked as From: the part goes by the hole's axis.
+            let wall = crate::dialogs::face_sel(&h.app.session, Vec3::new(8.0, -60.0, 3.0)).unwrap();
+            h.app.dialog.as_mut().unwrap().inputs[1].items = vec![moved_pick(wall, &left)];
+            let on_axis = origin(&h);
+            near("arrows on a round face", on_axis, Vec3::new(0.0, -60.0, on_axis.z));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Where OK puts the cover, taken back with one Undo.
 fn ok_and_undo(h: &mut crate::scenario::Harness) -> Vec<Vec3> {
     let (before, steps) = (cover_ends(h), h.app.session.undo.len());

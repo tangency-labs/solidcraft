@@ -225,7 +225,13 @@ fn side(app: &SolveApp, d: &Dialog, i: usize) -> Result<Side, String> {
     let reference = frames::with_u(&app.session, found.reference, u)?;
     let frame = mat_mul(&found.pose, &frames::resolved(&app.session, &reference)?);
     let [x, y, z, _] = frame[3];
-    Ok(Side { frame, at: place.unwrap_or(Vec3::new(x, y, z)), gives: found.gives, open, rides })
+    let at = place.unwrap_or(Vec3::new(x, y, z));
+    // The pivot is the point Free Move shows, or the one picked here, and its pick only gives the
+    // directions: a flat face's own frame stands on the face's middle. A spot on a round face
+    // picked here is no place to turn about, so the part goes by the face's axis, as in Align.
+    let round = || matches!(pick, Sel::Face { body, index, .. } if crate::dialogs::planar_face(&app.session, body, *index).is_none());
+    let frame = if i == 1 && (own || !round()) { at_point(frame, at) } else { frame };
+    Ok(Side { frame, at, gives: found.gives, open, rides })
 }
 
 /// The switches that count: a destination that is only a point turns nothing.
