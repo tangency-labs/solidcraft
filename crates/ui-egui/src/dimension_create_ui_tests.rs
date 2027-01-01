@@ -7095,13 +7095,13 @@ fn the_dimension_tool_offers_the_naming_options_in_the_sketch_panel() {
 }
 
 /// Two lines from X = 10 to 70 mm that meet at a point at X = 40, in a view about 120 mm wide. Only
-/// the height of one's end (Y = -1) is free.
-fn meeting_lines_without_height() -> Harness {
+/// the height of one's end (1 mm below the other's) is free. Both rise by `rise` a millimetre.
+fn meeting_lines_without_height(rise: f64) -> Harness {
     let mut h = line([-20., -20.]);
-    for (id, points) in [("level", [[10, 0], [70, 0]]), ("slope", [[10, 1], [70, -1]])] {
+    for (id, points) in [("level", [[10.0, -30.0 * rise], [70.0, 30.0 * rise]]), ("slope", [[10.0, 1.0 - 30.0 * rise], [70.0, 30.0 * rise - 1.0]])] {
         h.app.run("sketch.line", json!({"points": points, "ids": [id], "infer": false, "connect": false})).unwrap();
     }
-    for (id, at) in [("meet", [40, 0]), ("base", [70, -10])] {
+    for (id, at) in [("meet", [40.0, 0.0]), ("base", [70.0, 30.0 * rise - 10.0])] {
         h.app.run("sketch.point", json!({"point": at, "id": id, "infer": false, "connect": false})).unwrap();
     }
     for held in ["l1", "level", "slope.start", "base"] {
@@ -7118,11 +7118,11 @@ fn meeting_lines_without_height() -> Harness {
 }
 
 /// [`meeting_lines_without_height`] and the dimension that sets that height, 9 mm.
-fn meeting_lines() -> (Harness, String) {
-    let mut h = meeting_lines_without_height();
+fn meeting_lines(rise: f64) -> (Harness, String) {
+    let mut h = meeting_lines_without_height(rise);
     let height = h
         .app
-        .run("sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_y", "value": 9, "text_at": [60, -5]}))
+        .run("sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_y", "value": 9, "text_at": [60.0, 30.0 * rise - 5.0]}))
         .unwrap()["param"]
         .as_str()
         .unwrap()
@@ -7147,7 +7147,7 @@ fn past_line_says(h: &Harness) -> String {
 /// it at the same zoom, and another leads back.
 #[test]
 fn a_point_moved_far_past_its_lines_is_shown_at_the_edge_of_the_view() {
-    let (mut h, height) = meeting_lines();
+    let (mut h, height) = meeting_lines(0.0);
     let edit = |h: &mut Harness, value: &str| {
         h.frames(40);
         h.step(&json!({"click": {"dimension": height}, "double": true})).unwrap();
@@ -7197,7 +7197,7 @@ fn a_point_moved_far_past_its_lines_is_shown_at_the_edge_of_the_view() {
 /// value is in, a click on the label shows the point.
 #[test]
 fn a_new_dimensions_typed_value_shows_where_its_point_would_go() {
-    let mut h = meeting_lines_without_height();
+    let mut h = meeting_lines_without_height(0.0);
     let camera = (h.app.cam.target, h.app.cam.distance);
     let before = h.app.session.doc.to_json();
     let typed = |h: &mut Harness| {
@@ -7235,7 +7235,7 @@ fn a_new_dimensions_typed_value_shows_where_its_point_would_go() {
 #[test]
 fn a_shown_dimensions_value_says_where_its_point_went() {
     for off_thread in [false, true] {
-        let (mut h, height) = meeting_lines();
+        let (mut h, height) = meeting_lines(0.0);
         let sketch = h.app.session.active_sketch.unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         crate::browser::set_sketch_visible(&mut h.app, sketch, true);
@@ -7273,5 +7273,60 @@ fn a_shown_dimensions_value_says_where_its_point_went() {
         h.settle();
         assert!(past_line(&mut h).is_none(), "undone, nothing is left to say");
         crate::dim_view::cancel();
+    }
+}
+
+/// The point past lines that rise or fall leaves the view aslant, near a corner: the whole label
+/// stays in the part of the view that nothing covers.
+#[test]
+fn the_label_of_a_point_aslant_of_the_view_stays_beside_the_panels() {
+    for rise in [0.5, -0.3] {
+        let (mut h, height) = meeting_lines(rise);
+        h.step(&json!({"click": {"dimension": height}, "double": true})).unwrap();
+        type_value(&mut h, "10.94");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let label = past_line(&mut h).expect("a label");
+        let mut covers = crate::shell::covered_rects(&h.app);
+        covers.extend(h.app.viewport.layout.iter().flat_map(|l| [l.navigation, l.axis_view]));
+        let free = crate::viewport_layout::free_rect(h.app.viewport.rect.unwrap(), &covers);
+        assert!(free.contains_rect(label), "rise {rise}: {label:?} in {free:?}");
+        assert!(label.center().x > free.center().x && (label.center().y < free.center().y) == (rise > 0.0), "on its side: {label:?} in {free:?}");
+        h.step(&json!({"click": [label.center().x, label.center().y]})).unwrap();
+        h.settle();
+        assert!((h.app.cam.target.y - 970.0 * rise).abs() < 60.0, "it shows the point: {:?}", h.app.cam.target);
+        crate::dim_view::cancel();
+    }
+}
+
+/// A second value entered while the first still computes: the first one's outcome, applied or
+/// refused, leaves the second its label.
+#[test]
+fn a_value_that_waits_for_another_still_says_where_its_point_went() {
+    for first in ["9.1", "nowhere + 1"] {
+        let (mut h, height) = meeting_lines(0.0);
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+        h.app.session.visibility.shown_dimensions.push(sketch);
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = cad_values::Vec3::new(40.0, 0.0, 0.0);
+        h.app.cam.distance = 200.0;
+        h.settle();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (finish, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        enter_shown_value(&mut h, &height, first);
+        h.frames(40);
+        enter_shown_value(&mut h, &height, "10.94");
+        assert_eq!(h.app.dim_waiting.len(), 2, "both wait");
+        // Lets go of both, which come in one after the other.
+        drop(finish);
+        until_computed(&mut h);
+        // The refused value's box is open again.
+        crate::dim_view::cancel();
+        h.settle();
+        assert_eq!(h.app.session.doc.param(&height).unwrap().expr, "10.94", "{:?}", h.app.status);
+        assert!(past_line(&mut h).is_some(), "after {first}");
     }
 }

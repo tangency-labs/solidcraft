@@ -9,20 +9,21 @@ use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::geom::Aabb2;
 use solidcraft_engine::sketch::{Sketch, past_ends};
 
-/// The points of a sketch around a dimension's new value.
-pub(crate) struct MovedAway {
+/// The points of a sketch before the value of one of its dimensions changes. The value keeps it
+/// until its own outcome is in, so several can wait at once.
+pub(super) struct Before {
     sketch: u64,
     /// The design solved with the value it had.
-    before: Arc<ModelState>,
-    after: After,
+    world: Arc<ModelState>,
 }
 
-enum After {
-    /// The new value is not in yet.
-    Waiting,
-    /// It is, in this design; the view is not compared yet.
-    Applied(Arc<Document>),
-    Found(Arc<Document>, Found),
+/// The points of a sketch around a dimension's new value.
+pub(crate) struct MovedAway {
+    before: Before,
+    /// The design with the new value.
+    doc: Arc<Document>,
+    /// Once the view is compared.
+    found: Option<Found>,
 }
 
 #[derive(Clone)]
@@ -33,19 +34,14 @@ struct Found {
     past: Vec<(Vec2, f64)>,
 }
 
-/// Remember where the points are before the value of a dimension of `sketch` changes.
-pub(super) fn remember(app: &mut SolveApp, sketch: Option<u64>) {
-    let before = crate::open_meshing::session_world(&app.session);
-    app.viewport.moved_away = sketch.map(|sketch| MovedAway { sketch, before, after: After::Waiting });
+/// Where the points are before the value of a dimension of `sketch` changes.
+pub(super) fn before(app: &SolveApp, sketch: u64) -> Before {
+    Before { sketch, world: crate::open_meshing::session_world(&app.session) }
 }
 
-/// The value is in the design, or was refused.
-pub(super) fn answered(app: &mut SolveApp, applied: bool) {
-    if !applied {
-        app.viewport.moved_away = None;
-    } else if let Some(moved) = app.viewport.moved_away.as_mut() {
-        moved.after = After::Applied(app.session.doc.clone());
-    }
+/// The value that was entered at `before` is in the design.
+pub(super) fn applied(app: &mut SolveApp, before: Option<Before>) {
+    app.viewport.moved_away = before.map(|before| MovedAway { before, doc: app.session.doc.clone(), found: None });
 }
 
 /// Of the points held past the end of a line, the one that went furthest out of the view.
@@ -102,24 +98,20 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         return;
     }
     let Some(moved) = app.viewport.moved_away.take() else { return };
-    let MovedAway { sketch, after: After::Applied(doc) | After::Found(doc, _), .. } = &moved else {
-        app.viewport.moved_away = Some(moved);
-        return;
-    };
-    let current = Arc::ptr_eq(doc, &app.session.doc) && app.session.active_sketch.is_none_or(|active| active == *sketch);
+    let sketch = moved.before.sketch;
+    let current = Arc::ptr_eq(&moved.doc, &app.session.doc) && app.session.active_sketch.is_none_or(|active| active == sketch);
     if !current || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         return;
     }
     let world = crate::open_meshing::session_world(&app.session);
-    let Some(solved) = world.sketch(*sketch) else { return };
+    let Some(solved) = world.sketch(sketch) else { return };
     let plane = solved.plane;
     let screen = |p: Vec2| proj.to_screen(plane.to_world(p));
-    let found = match &moved.after {
-        After::Found(_, found) => Some(found.clone()),
-        _ => moved.before.sketch(*sketch).and_then(|b| find(&b.sketch, &solved.sketch, |p| screen(p).is_some_and(|p| view.shows(p)))),
-    };
+    let found = moved.found.or_else(|| {
+        let before = moved.before.world.sketch(sketch)?;
+        find(&before.sketch, &solved.sketch, |p| screen(p).is_some_and(|p| view.shows(p)))
+    });
     let Some(found) = found else { return };
-    let doc = doc.clone();
     if let Some(to) = draw(app, ui, painter, &view, &found, screen, true)
         && let Some(centre) = on_plane(proj, &plane, view.free.center())
     {
@@ -127,14 +119,16 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         camera.target += plane.to_world(to) - plane.to_world(centre);
         app.animate_to(camera);
     }
-    app.viewport.moved_away = Some(MovedAway { after: After::Found(doc, found), ..moved });
+    app.viewport.moved_away = Some(MovedAway { found: Some(found), ..moved });
 }
 
-/// Where the way from the centre of `r` towards `to` leaves it, and the way it goes.
-fn edge_towards(r: Rect, to: Pos2) -> Option<(Pos2, egui::Vec2)> {
+/// The label of `size` whole inside `r`, and the arrow (tail, tip) from it towards `to`.
+fn label_towards(r: Rect, size: egui::Vec2, to: Pos2) -> Option<(Rect, Option<(Pos2, Pos2)>)> {
+    let t = Tokens::get();
     let at = |p: Pos2| Vec2::new(p.x.into(), p.y.into());
-    let (edge, way) = Aabb2 { min: at(r.min), max: at(r.max) }.edge_towards(at(to))?;
-    Some((egui::pos2(edge.x as f32, edge.y as f32), vec2(way.x as f32, way.y as f32)))
+    let pos = |p: Vec2| egui::pos2(p.x as f32, p.y as f32);
+    let placed = Aabb2 { min: at(r.min), max: at(r.max) }.label_towards(at(size.to_pos2()), t.space_8.into(), t.space_24.into(), at(to))?;
+    Some((Rect::from_min_max(pos(placed.label.min), pos(placed.label.max)), placed.arrow.map(|(tail, tip)| (pos(tail), pos(tip)))))
 }
 
 /// The lines drawn on to the point, a ring where it was, and the label at the edge of the view it
@@ -166,14 +160,10 @@ fn draw(
     };
     let galley = painter.layout_no_wrap(text.clone(), egui::TextStyle::Button.resolve(ui.style()), t.text);
     let size = galley.size() + vec2(t.space_24, t.space_12);
-    // The arrow lies between the label and the edge of the view.
-    let (tip_at, towards) = edge_towards(view.free.shrink(t.space_12), at)?;
-    let arrow = t.space_24;
-    painter.arrow(tip_at - towards * arrow, towards * arrow, Stroke::new(t.space_2, t.sketch_accent));
-    // The label's own edge on that side meets the arrow's tail.
-    let label = Rect::from_center_size(tip_at - towards * (arrow + t.space_8), size);
-    let (side, _) = edge_towards(label, tip_at)?;
-    let rect = label.translate(label.center() - side);
+    let (rect, arrow) = label_towards(view.free.shrink(t.space_12), size, at)?;
+    if let Some((tail, tip)) = arrow {
+        painter.arrow(tail, tip - tail, Stroke::new(t.space_2, t.sketch_accent));
+    }
     crate::scenario::publish_target("sketch:point_past_line", rect);
     if !clickable {
         // The value box is open: a press here places the dimension, as anywhere in the view.
