@@ -403,8 +403,7 @@ fn helix_turn_evaluates_the_other_angle_with_the_pending_parameter() {
     assert_eq!(h.app.session.doc.param("phase").unwrap().expr, "30 deg");
 }
 
-#[test]
-fn helix_turn_can_reverse_in_one_drag_after_running_past_the_face() {
+fn pull_past_face() -> (Harness, [f64; 2], [f64; 2]) {
     let mut h = bar();
     h.app.start("sketch.helix");
     h.settle();
@@ -418,21 +417,53 @@ fn helix_turn_can_reverse_in_one_drag_after_running_past_the_face() {
     h.settle();
     let from = h.at(&json!({"handle":"helix_end"})).unwrap();
     let past = h.at(&json!({"world":[0,-10,30]})).unwrap();
-    let back = h.at(&json!({"world":[-10,0,30]})).unwrap();
     let pos = |p: [f64; 2]| egui::pos2(p[0] as f32, p[1] as f32);
-    let button =
-        |at, pressed| egui::Event::PointerButton { pos: pos(at), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
     h.frame_with(vec![egui::Event::PointerMoved(pos(from))]);
-    h.frame_with(vec![button(from, true)]);
+    turn_button(&mut h, from, true);
     h.frame_with(vec![egui::Event::PointerMoved(pos(past))]);
     h.frames(3);
     // Three quarters of a turn needs 45 mm on a 40 mm face.
     assert_eq!(opts(&h).end_angle, "270 deg");
-    h.frame_with(vec![egui::Event::PointerMoved(pos(back))]);
+    (h, from, past)
+}
+
+fn turn_button(h: &mut Harness, p: [f64; 2], pressed: bool) {
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: egui::pos2(p[0] as f32, p[1] as f32),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+}
+
+#[test]
+fn helix_turn_can_reverse_in_one_drag_after_running_past_the_face() {
+    let (mut h, _, _) = pull_past_face();
+    let back = h.at(&json!({"world":[-10,0,30]})).unwrap();
+    h.frame_with(vec![egui::Event::PointerMoved(egui::pos2(back[0] as f32, back[1] as f32))]);
     h.frames(3);
-    h.frame_with(vec![button(back, false)]);
+    turn_button(&mut h, back, false);
     h.settle();
     assert_eq!(opts(&h).end_angle, "180 deg");
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    h.app.session.preview(&cmds).unwrap();
+}
+
+#[test]
+fn helix_turn_can_pick_up_the_last_valid_end_after_releasing_past_the_face() {
+    let (mut h, from, past) = pull_past_face();
+    turn_button(&mut h, past, false);
+    h.settle();
+    assert_eq!(opts(&h).end_angle, "270 deg");
+    let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(h.app.session.preview(&cmds).is_err());
+    for name in ["helix_start", "helix_end", "helix_both"] {
+        assert!(h.at(&json!({"handle":name})).is_ok(), "{name}");
+    }
+    let grip = h.at(&json!({"handle":"helix_end"})).unwrap();
+    assert!((grip[0] - from[0]).abs() < 1.0 && (grip[1] - from[1]).abs() < 1.0);
+    turn(&mut h, "helix_end", [0.0, 10.0, 30.0]);
+    assert_eq!(opts(&h).end_angle, "90 deg");
     let cmds = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     h.app.session.preview(&cmds).unwrap();
 }

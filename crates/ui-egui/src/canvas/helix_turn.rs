@@ -181,7 +181,7 @@ impl Ring {
 struct Face {
     key: (u64, u64, u64, Mat, Value),
     ask: HelixAsk,
-    last: Option<HelixPlacement>,
+    last: Option<(HelixPlacement, [f64; 2])>,
 }
 
 fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)> {
@@ -210,15 +210,20 @@ fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)
     if let Some(a) = end {
         ask.end = HelixEnd::Angle(a);
     }
-    // A drag can temporarily run past the end of the face. Keep the last valid
-    // orbit for this drag alone. The preview and OK still check the actual angles.
-    let placed = match place_helix(&ask) {
+    // Follow the pointer during an invalid pull. On release put the grips back
+    // where the helix last fitted, without changing the fields, preview or OK.
+    let angles = [start.unwrap_or_default(), end.unwrap_or_default()];
+    let (placed, [start, end]) = match place_helix(&ask) {
         Ok(placement) => {
-            face.last = Some(placement);
-            placement
+            face.last = Some((placement, angles));
+            (placement, angles)
         }
-        Err(_) if [START, END, BOTH].iter().any(|&name| crate::motion::primary_dragging(ctx, Id::unique(("sc_rotator", name)))) => face.last?,
-        Err(_) => return None,
+        Err(_) => {
+            let (placement, last) = face.last?;
+            let held = ctx.input(|i| i.pointer.is_decidedly_dragging())
+                && [START, END, BOTH].iter().any(|&name| crate::motion::primary_dragging(ctx, Id::unique(("sc_rotator", name))));
+            (placement, if held { angles } else { last })
+        }
     };
     ctx.data_mut(|m| m.insert_temp(slot, face));
     let [x, y] = angle_axes(ask.surface.axis)?.map(Vec3::from);
@@ -230,10 +235,7 @@ fn helix(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<(Ring, Ring)
         radius,
         degrees,
     };
-    Some((
-        ring(centre_at(0.0), placed.radius_start, start.unwrap_or_default()),
-        ring(centre_at(placed.height), placed.radius_end, end.unwrap_or_default()),
-    ))
+    Some((ring(centre_at(0.0), placed.radius_start, start), ring(centre_at(placed.height), placed.radius_end, end)))
 }
 
 fn coil(app: &SolveApp, d: &Dialog) -> Option<Ring> {
