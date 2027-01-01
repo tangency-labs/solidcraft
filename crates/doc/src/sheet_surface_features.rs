@@ -338,7 +338,7 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
 
 /// Whether the segment `a`–`b` lies along the segment `c`–`d` for a positive length (not only at
 /// an end): the seam where the two halves of a doubled sheet meet.
-fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
+pub(crate) fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
     let span = b - a;
     let len = a.dist(b);
     if len <= tol {
@@ -356,6 +356,9 @@ fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
 /// How far (mm) an edge's end may lie from a corner of its panel's outline or holes and still be
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
+
+/// How far (mm) the pieces of a side may lie off one line and still be bent as one: what solving their sketch leaves.
+const IN_LINE: f64 = 1e-5;
 
 /// How near an end of a bend's sharp the outline of its panel turns for the edge there to be the
 /// end of the bend's strip (mm): a set-back this small leaves no step the outline keeps.
@@ -651,6 +654,14 @@ impl SurfaceSheet {
         Ok((place.point(Vec3::new(at.x, at.y, z)), place.vector((edge.b - edge.a).extend(0.0))))
     }
 
+    /// The middle of the free edge `edge`, on the face it was picked on, in the body's coordinates.
+    pub(crate) fn free_edge_middle(&self, edge: &FreeEdge) -> Result<Vec3> {
+        let place = crate::sheet_surface_profile::panel_place(self, edge.panel)?;
+        let at = Seg2::Line { a: edge.a, b: edge.b }.point_at(0.5);
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        Ok(place.point(Vec3::new(at.x, at.y, z)))
+    }
+
     /// The start and the end of the free edge `edge`, as [`FlangeEnds`] has them, in the body's
     /// coordinates: each with how far in from it the edge's flat ends (see `bent_back`).
     pub fn free_edge_ends(&self, edge: &FreeEdge) -> Result<[(Vec3, f64); 2]> {
@@ -940,6 +951,69 @@ impl SurfaceSheet {
     /// [`SurfaceSheet::free_rip_stretches`]).
     pub fn free_edge_at(&self, p: Vec3) -> Result<Option<FreeEdge>> {
         self.edge_near(p)?.map(|(_, edge)| edge).transpose()
+    }
+
+    /// Makes the free edge `other` a part of the free edge `edge`, where the two follow each other in one line of their
+    /// panel's outline: the two sketch lines they were drawn by, `line` and `piece`, then draw one side, `line`'s.
+    /// `false`, and nothing changed, where they do not.
+    pub(crate) fn join_in_line(&mut self, (edge, line): (&FreeEdge, &str), (other, piece): (&FreeEdge, &str)) -> Result<bool> {
+        if edge.panel != other.panel || edge.far_face != other.far_face {
+            return Ok(false);
+        }
+        let Some(panel) = self.sheet.panels.get(edge.panel) else { return Ok(false) };
+        let key = panel.name.clone();
+        let mut region = panel.region.clone();
+        let mut origins = self.panel_origins(edge.panel);
+        let place = |l: &Loop2, e: &FreeEdge| {
+            l.segs.iter().position(|s| matches!(*s, Seg2::Line { a, b } if a.dist(e.a) <= AT_CORNER && b.dist(e.b) <= AT_CORNER))
+        };
+        let mut ends = None;
+        for (k, l) in std::iter::once(&mut region.outer).chain(&mut region.holes).enumerate() {
+            let (Some(i), Some(j)) = (place(l, edge), place(l, other)) else { continue };
+            let n = l.segs.len();
+            let (first, second, from, to, shared) = if (i + 1) % n == j {
+                (i, j, edge.a, other.b, edge.b)
+            } else if (j + 1) % n == i {
+                (j, i, other.a, edge.b, other.b)
+            } else {
+                return Ok(false);
+            };
+            // The end they share between the other two, not a fold back on itself.
+            if i == j || n < 4 || shared.extend(0.0).dist_to_segment(from.extend(0.0), to.extend(0.0)) > IN_LINE {
+                return Ok(false);
+            }
+            if let Some(s) = l.segs.get_mut(first) {
+                *s = Seg2::Line { a: from, b: to };
+            }
+            l.segs.remove(second);
+            let tags = if k == 0 { Some(&mut origins.outer) } else { origins.holes.get_mut(k - 1) };
+            if let Some(tags) = tags.filter(|tags| tags.len() == n) {
+                let own = tags.get(i).cloned().flatten();
+                if let Some(tag) = tags.get_mut(first) {
+                    *tag = own;
+                }
+                tags.remove(second);
+            }
+            ends = Some((from, to));
+            break;
+        }
+        let Some((from, to)) = ends else { return Ok(false) };
+        self.set_panel_region(edge.panel, region, origins)?;
+        for (panel, curve, a, b) in &mut self.sketch_curves {
+            if *panel == key && curve.as_str() == line {
+                (*a, *b) = if a.dist(from) <= b.dist(from) { (from, to) } else { (to, from) };
+            }
+        }
+        self.sketch_curves.retain(|(panel, curve, ..)| *panel != key || curve != piece);
+        Ok(true)
+    }
+
+    /// Whether the free edges `a` and `b` of the sheet are pieces of one side still: they meet at an end, or lie along
+    /// one line, a notch between them say.
+    pub(crate) fn on_one_side(&self, a: &FreeEdge, b: &FreeEdge) -> bool {
+        let off = |p: Vec2| cad_geom::vec_geom::line_point_distance(a.a.extend(0.0), (a.b - a.a).extend(0.0), p.extend(0.0));
+        a.panel == b.panel
+            && ([a.a, a.b].iter().any(|p| p.dist(b.a) <= AT_CORNER || p.dist(b.b) <= AT_CORNER) || (off(b.a) <= IN_LINE && off(b.b) <= IN_LINE))
     }
 
     /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
@@ -8448,6 +8522,7 @@ mod tests {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            runs_on: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;

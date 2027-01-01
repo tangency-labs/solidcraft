@@ -3,7 +3,7 @@
 //! (`FaceNamer::part`, a [`SheetPart`]), and the model names the face from that, as it names
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use cad_values::Region2;
@@ -11,6 +11,7 @@ use solidcraft_feature_sheet_metal::{CornerRelief, Development, JointKind, Sheet
 
 use crate::sheet_surface::Piece;
 use crate::sheet_surface_convert::{HoleRecord, PanelMade, RimEdge, SheetFace, SheetPart};
+use crate::sheet_surface_features::{FreeEdge, segments_share_span};
 
 use crate::SurfaceSheet;
 
@@ -693,6 +694,62 @@ impl SurfaceSheet {
             }
         };
         Some(SheetPart::Rim { panel: key, edge })
+    }
+
+    /// The side of a base flange's panel that the edge name `name` says (`F2:bottom|F2:side:r`): the panel's key, whether
+    /// the edge is on the face a thickness into the material, and the sketch line that draws the side, in the panel's chart.
+    fn side_named<'n>(&self, name: &'n str) -> Option<(&'n str, bool, Vec<(Vec3, Vec3)>)> {
+        let (side, line) = crate::sheet_side_pieces::side_line(name)?;
+        let panel = side.strip_suffix(":side:")?;
+        let on = |cap: &str| name.split('|').any(|face| face.strip_prefix(panel).is_some_and(|rest| rest.starts_with(cap)));
+        let far_face = on(":bottom");
+        if !far_face && !on(":top") {
+            return None;
+        }
+        let drawn = self.sketch_curves.iter().filter(|(of, id, ..)| of == panel && id == line);
+        let lines: Vec<(Vec3, Vec3)> = drawn.map(|(_, _, a, b)| (a.extend(0.0), b.extend(0.0))).collect();
+        (!lines.is_empty()).then_some((panel, far_face, lines))
+    }
+
+    /// Whether panel `i` is the one with the key `panel`, or a piece that a fold parted from it, which keeps its chart.
+    fn is_part_of(&self, i: usize, panel: &str) -> bool {
+        self.sheet.panels.get(root(&self.sheet, &self.recipes, i)).is_some_and(|p| p.name == panel)
+    }
+
+    /// Whether the free edge `edge` runs along one of `lines`, as [`Self::side_named`] gives them, for a part of it.
+    fn runs_along(&self, edge: &FreeEdge, lines: &[(Vec3, Vec3)]) -> bool {
+        let small = (self.thickness * 1e-3).max(1e-6);
+        lines.iter().any(|(a, b)| segments_share_span(*a, *b, edge.a.extend(0.0), edge.b.extend(0.0), small))
+    }
+
+    /// Whether the free edge `edge` is on the panel of the side that the edge name `name` says, but along another line.
+    pub(crate) fn drawn_by_another(&self, edge: &FreeEdge, name: &str) -> bool {
+        self.side_named(name).is_some_and(|(panel, _, lines)| self.is_part_of(edge.panel, panel) && !self.runs_along(edge, &lines))
+    }
+
+    /// The free edge along the sketch line that draws the side the edge name `name` says, read from the sheet itself.
+    /// Lines that follow each other in line are one edge of the body, and no face has the name of one of them, once a
+    /// feature that bends the sheet has built it again. None where the line has no free edge, or a cut left it several.
+    pub(crate) fn free_edge_named(&self, name: &str) -> Option<FreeEdge> {
+        let (panel, far_face, lines) = self.side_named(name)?;
+        let mut found = None;
+        for (i, part) in self.sheet.panels.iter().enumerate().filter(|(i, _)| self.is_part_of(*i, panel)) {
+            for seg in std::iter::once(&part.region.outer).chain(&part.region.holes).flat_map(|l| &l.segs) {
+                let Seg2::Line { a, b } = *seg else { continue };
+                let edge = FreeEdge { panel: i, a, b, far_face };
+                if !self.runs_along(&edge, &lines) {
+                    continue;
+                }
+                let there = self.free_edge_middle(&edge).and_then(|middle| self.free_edge_at(middle));
+                if !matches!(there, Ok(Some(free)) if free.is_same_edge(&edge)) {
+                    continue;
+                }
+                if found.replace(edge).is_some() {
+                    return None;
+                }
+            }
+        }
+        found
     }
 
     /// The rim of the panel with key `panel` on edge `edge` of the body it was converted from

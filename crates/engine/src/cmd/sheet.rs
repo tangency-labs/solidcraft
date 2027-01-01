@@ -910,6 +910,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                 k_factor: k_factor.clone(),
                 bend_allowance: bend_allowance.clone(),
                 open_picks: Vec::new(),
+                runs_on: Vec::new(),
             };
             let mut before = surface_panel_counts(s);
             // Drawing the profile, the sketch and the flange are one step to undo.
@@ -977,6 +978,7 @@ fn flange(s: &mut Session, p: &Value) -> Result<Value> {
                         k_factor: k_factor.clone(),
                         bend_allowance: bend_allowance.clone(),
                         open_picks: Vec::new(),
+                        runs_on: Vec::new(),
                     },
                 )?;
             }
@@ -1293,6 +1295,7 @@ fn hem(s: &mut Session, p: &Value) -> Result<Value> {
             gap,
             flip: bool_(p, "flip").unwrap_or(false),
             body: body.map(BodyName),
+            runs_on: Vec::new(),
         },
     )
 }
