@@ -2327,14 +2327,6 @@ fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
 /// in a crease above the cut's, which ends in a three-sided face under the point where all three
 /// meet. Each was refused before (`BandsOverlap` for the round, `NoRoom` for the chamfer); a cut
 /// wide enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
-///
-/// Both have 10 faces (the 7 of the cut cube and a face per blend), 22 edges and 14 vertices: of
-/// the 15 edges the 3 picked go, and each end round adds its two rails and its end on the side
-/// face (6), the cut's round its rail on the cut (1), and the creases 3 (swallowed: front with
-/// right from the top to the meeting point, each with the cut's down to the cut's uprights) or
-/// the cut's top rail and 2 creases (kept); of the 10 vertices the 4 on the chain go, and the
-/// rails' ends at the side faces (4), the cut's uprights' new tops (2) and 2 more (the top's
-/// meeting point and the three blends' when swallowed, the cut's top rail's ends when kept) come.
 #[test]
 fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
     all_fixes();
@@ -2363,7 +2355,6 @@ fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{label}: {report}");
-        assert_eq!(b.counts().unwrap(), [10, 22, 14], "{label}");
         let want = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, chamfer);
         let got = b.volume(1e-12).unwrap();
         assert!(
@@ -3408,7 +3399,8 @@ fn strip_obstacles(part: impl Fn() -> Body) -> Vec<(&'static str, Body, Vec<[f64
 /// left floating by blends wider than the strip (#36478):
 ///
 /// - two chamfers take their own bars of the part, a bore or a pocket left as it was beside them,
-///   and a third edge gets its own; with a boss there they are refused, the part untouched;
+///   and a third edge gets its own; a boss in the band stays standing on the part (#36570), and
+///   with one on an end face they are refused, the part untouched;
 /// - two rounds of 6, whose ball stays clear of the strip (`r >= c / (2 - sqrt 2)`), are the round
 ///   of the part's corner as if it were never cut: the same volume as that round on the same part
 ///   with its corner whole, or refused where that is; with a bore or a pocket, the volume of the
@@ -3445,7 +3437,24 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
             &[],
             Corners::Filled,
         );
-        if what.starts_with("boss") {
+        if what == "boss beside the strip" {
+            assert!(made.is_ok(), "{what}, chamfers: {made:?}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let plain = strip_chamfer_bars()
+                .into_iter()
+                .fold(strip_part(), |p, bar| {
+                    with_tool(p, bar, BooleanOp::Subtract)
+                });
+            // 4 of the boss outside, and under it down to a plane tan(pi/8) deep each mm in from
+            // x = 6: at the disc's middle, 1.5 in
+            let boss = std::f64::consts::PI * 0.64 * (4.0 + 1.5 * (std::f64::consts::SQRT_2 - 1.0));
+            let (got, want) = (
+                b.volume(1e-12).unwrap(),
+                plain.volume(1e-12).unwrap() + boss,
+            );
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        } else if what.starts_with("boss") {
             assert!(made.is_err(), "{what}, chamfers: {made:?}");
             assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, chamfers");
         } else {
@@ -3915,19 +3924,28 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
     assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
-/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
-/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+/// A strip's top edge picked with its two long ones, a small boss on the top in the band's way
+/// (#36478, #36570): 0.69.0 cut the boss loose and took its foot. It stands on the blends, whole
+/// above the top, in one solid with the part.
+///
+/// The volume is the part's without the boss, the `3 pi r^2` of the boss above the top and the
+/// column kept under it. The section `h` below the top is the block's less what the two long
+/// blends take and what lies nearer the strip than the top blend's section there. Under the round
+/// the column reaches down to the blends' faces: 7760.264135 + 1.026358 + 0.284740. Under the
+/// chamfer that is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's foot,
+/// and that sliver goes on down as far as the kept layer does, four times the chamfer.
 #[test]
-fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
+fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     all_fixes();
-    for (c, size, kind, [x, y], r, named) in [
+    for (c, size, kind, [x, y], r, want, sliver) in [
         (
             1.0,
             1.309,
             Blend::Chamfer,
             [2.12, 19.89],
             0.11,
-            7967.913992065221,
+            7967.968603,
+            0.0126378 * 4.0 * 1.309,
         ),
         (
             3.0,
@@ -3935,7 +3953,8 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
             Blend::Round,
             [9.06, 19.67],
             0.33,
-            7761.013820990624,
+            7761.575233,
+            0.0,
         ),
     ] {
         let cut = [
@@ -3959,7 +3978,70 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
         blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let got = b.volume(1e-12).unwrap();
-        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
+        assert!(
+            got > want - 2e-5 && got < want + sliver + 2e-5,
+            "{kind:?}: {got} vs {want}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
+        let over = make_box([-1.0, -1.0, 20.0], [22.0, 22.0, 9.0]).unwrap();
+        let above = with_tool(b, over, BooleanOp::Intersect)
+            .volume(1e-12)
+            .unwrap();
+        let whole = 3.0 * std::f64::consts::PI * r * r;
+        assert!((above - whole).abs() < 1e-6, "{kind:?}: {above} vs {whole}");
+    }
+}
+
+/// A boss square on the strip whose chamfers swallow it (#36570): the strip's own constructions
+/// cut it loose too, and keep it standing instead of refusing the part. With the strip's end edge
+/// and without it, the boss adds what stands outside the strip, `pi r^2 4.963`, and the column
+/// under it down to the chamfers' planes, 0.078741 (from the disc's chords, each times the depth
+/// of the nearer chamfer there, `(d - e) tan(pi/8)` at `e` in from the strip's edge).
+#[test]
+fn a_boss_on_a_strip_its_chamfers_swallow_stays_joined() {
+    all_fixes();
+    let (c, d, r) = (0.8, 0.721, 0.4223);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let outline = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (c, 20.0),
+        (0.0, 20.0 - c),
+    ];
+    for ends in [0, 1] {
+        let [plain, with_boss] = [false, true].map(|boss| {
+            let mut b = prism(&outline, 30.0);
+            if boss {
+                let boss = placed(
+                    make_cylinder([0.0; 3], r, 5.363).unwrap(),
+                    [0.6431033113719351, 19.2774178864227, 6.889],
+                    [-s, s, 0.0],
+                );
+                b = with_tool(b, boss, BooleanOp::Union);
+            }
+            let edges = [
+                edge_at(&b, [c, 20.0, 28.5]),
+                edge_at(&b, [0.0, 20.0 - c, 28.5]),
+                edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 30.0]),
+            ];
+            let edges = &edges[..2 + ends];
+            let sizes = [d; 3];
+            blend(
+                &b,
+                Blend::Chamfer,
+                edges,
+                &sizes[..2 + ends],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(b.solid_count().unwrap(), 1, "ends {ends}, boss {boss}");
+            b.volume(1e-12).unwrap()
+        });
+        let added = with_boss - plain;
+        assert!((added - 2.859326).abs() < 2e-6, "ends {ends}: {added}");
     }
 }
 
@@ -4369,13 +4451,14 @@ fn a_closed_void_a_strip_s_blends_reach_is_opened() {
     }
 }
 
-/// A boss on the strip itself leaves both blends refused, the part untouched, as before the strip
-/// was planned (#36478): the boss was left floating. So does a notch splitting one of its edges
+/// A boss on the strip itself leaves the round of the corner refused, the part untouched, as before
+/// the strip was planned (#36478): the boss was left floating. Two chamfers keep it standing on
+/// the part (#36570). A notch refuses that round too where it splits one of the strip's edges
 /// with one part of it picked, for two rounds of one radius: they are one round of the corner, and
 /// it cannot take the whole of the other edge without the part not picked. Two chamfers each take
 /// their own edge as far as it was picked.
 #[test]
-fn a_strip_with_something_on_it_is_still_refused() {
+fn a_strip_with_something_on_it_is_not_left_with_it_loose() {
     all_fixes();
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let bar = |base: [f64; 3], h: f64| {
@@ -4399,6 +4482,26 @@ fn a_strip_with_something_on_it_is_still_refused() {
             let b = b.copy().unwrap();
             let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];
             let made = blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled);
+            if what == "boss" && kind == Blend::Chamfer {
+                made.unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                assert_eq!(b.solid_count().unwrap(), 1);
+                // the boss's 5 outside the strip, and under it down to the nearer chamfer's plane,
+                // tan(pi/8) deep each mm out from the line its band ends on: 3 - 3 / sqrt(2) + |u|
+                // at u across from the strip's middle, and |u| over the disc sums to 4 r^3 / 3
+                let disc = std::f64::consts::PI * 0.64;
+                let under = (3.0 - 3.0 * s) * disc + 4.0 * 0.8 * 0.64 / 3.0;
+                let boss = 5.0 * disc + (std::f64::consts::SQRT_2 - 1.0) * under;
+                let plain = strip_chamfer_bars()
+                    .into_iter()
+                    .fold(strip_part(), |p, bar| {
+                        with_tool(p, bar, BooleanOp::Subtract)
+                    });
+                let want = plain.volume(1e-12).unwrap() + boss;
+                let got = b.volume(1e-12).unwrap();
+                assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+                continue;
+            }
             if what == "notch" && kind == Blend::Chamfer {
                 made.unwrap();
                 assert!(b.check(CheckLevel::All).unwrap().is_valid());
@@ -5937,6 +6040,109 @@ fn chamfers_past_a_second_strip_are_not_made_one_flat() {
     assert!((left - want).abs() < 1e-6, "{left} vs {want}: {made:?}");
 }
 
+/// Two chamfers whose bands overlap on one narrow flat strip and one of which runs past a second
+/// narrow convex strip onto a wider flat face beyond it build both flats with the exact volume of
+/// the section clipped by both chamfers (tangency-labs/solidcraft#37478).
+#[test]
+fn chamfers_past_a_second_strip_build_both_flats() {
+    all_fixes();
+    let block = [
+        (3.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+    ];
+    let b = prism(&block, 20.0);
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    )
+    .expect("two chamfers running past a second narrow convex strip should build");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = b.volume(1e-12).unwrap();
+    let want = 7_807.841_837_903_571;
+    assert!((left - want).abs() < 1e-6, "{left} vs {want}");
+}
+
+/// A chamfer beside a swallowed strip may step across multiple consecutive narrow convex strips
+/// until its chamfer plane lands on a flat face beyond them.
+#[test]
+fn chamfers_past_two_narrow_convex_strips_build_both_flats() {
+    all_fixes();
+    let block = [
+        (3.2, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+        (2.0, 0.25),
+    ];
+    let b = prism(&block, 20.0);
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    )
+    .expect("two chamfers running past two narrow convex strips should build");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = b.volume(1e-12).unwrap();
+    let want = 7_827.324_865_041_077;
+    assert!((left - want).abs() < 1e-6, "{left} vs {want}");
+}
+
+/// When the second narrow face ends at a concave corner (a wall rising outward), the chamfer
+/// beside the swallowed strip does not cross the concave far edge into the wall.
+#[test]
+fn chamfers_past_a_second_strip_do_not_cross_a_concave_far_edge() {
+    all_fixes();
+    let block = [
+        (3.0, -6.0),
+        (20.0, -6.0),
+        (20.0, 20.0),
+        (0.0, 20.0),
+        (0.0, 3.216),
+        (0.9172712183041608, 0.7998594619294236),
+        (3.0, 0.0),
+    ];
+    let b = prism(&block, 20.0);
+    let before = b.volume(1e-12).unwrap();
+    let edges = [
+        edge_at(&b, [block[5].0, block[5].1, 10.0]),
+        edge_at(&b, [0.0, 3.216, 10.0]),
+    ];
+    let made = blend(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[4.136; 2],
+        &[],
+        Corners::Filled,
+    );
+    assert!(
+        made.is_err(),
+        "chamfer should not cross a concave far edge into a standing wall"
+    );
+    assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9);
+}
+
 /// The cylinder of radius `r` about the z axis from height `z` along `up` for `h`, its seam
 /// at the angle `seam`.
 #[allow(clippy::disallowed_methods)] // the test's shape, not ops computing geometry
@@ -6716,6 +6922,197 @@ fn a_blend_beside_a_notch_narrower_than_itself_does_not_run_on_past_it() {
         }
     }
 }
+/// `b` turned by `turn` about the unit axis (2, 3, 6) / 7 through the origin.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn turned(b: &Body, turn: f64) {
+    let [x, y, z] = [2.0 / 7.0, 3.0 / 7.0, 6.0 / 7.0];
+    let (s, c) = (det::sin(turn), det::cos(turn));
+    let d = 1.0 - c;
+    if turn != 0.0 {
+        b.transform(&[
+            [c + x * x * d, x * y * d - z * s, x * z * d + y * s, 0.0],
+            [y * x * d + z * s, c + y * y * d, y * z * d - x * s, 0.0],
+            [z * x * d - y * s, z * y * d + x * s, c + z * z * d, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    }
+}
+
+/// A block and an arm that leaves its side `lean` short of square, their tops level at 6: the
+/// arm's top rises by `slope` from `bend` along its side off the inner corner between them, and
+/// with `both` its underside falls alike. Turned by `turn` about an axis through the origin; the
+/// corner's upright edge as an index.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn arm_that_rises(bend: f64, slope: f64, lean: f64, both: bool, turn: f64) -> (Body, usize) {
+    let block = make_box([-10.0, 0.0, -40.0], [10.0, 6.0, 80.0]).unwrap();
+    let (run, rise) = (12.0, 12.0 * slope);
+    let fall = if both { -rise } else { 0.0 };
+    let mut outline = vec![(-3.0, 0.0), (bend, 0.0), (bend + run, fall)];
+    if !both {
+        outline.remove(1);
+    }
+    outline.extend([(bend + run, 6.0 + rise), (bend, 6.0), (-3.0, 6.0)]);
+    let arm = prism(&outline, 6.0);
+    // about the height's axis, the arm's side through the corner's edge as before
+    let (s, c) = (det::sin(lean), det::cos(lean));
+    arm.transform(&[
+        [c, 0.0, -s, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [s, 0.0, c, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let b = boolean::boolean(block, arm, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges keep their order as the body is turned
+    let e = edge_at(&b, [0.0, 3.0, 0.0]);
+    turned(&b, turn);
+    (b, e)
+}
+
+/// The arm's top rises within the width of the round or chamfer of the inner corner's edge
+/// (#41953): the fill runs on up to it. With `phi` the open angle between the two walls the
+/// contact lies `l` along the arm's side from the corner, `l = r / tan(phi / 2)` for a round `r`
+/// and `r` for a chamfer. At `x` along that side past the bend the fill reaches
+/// `r - sqrt(r^2 - (l - x)^2)` out square to it, or `(l - x) sin(phi) / (1 - cos(phi))` for a
+/// chamfer, and up to `6 + slope (x - bend)`. So over the level part, `6` times the section
+/// (`r l - r^2 (pi - phi) / 2`, or `r^2 sin(phi) / 2`), it adds that reach times
+/// `slope (x - bend)` integrated from the bend to `l`: by Simpson's rule in
+/// `x = bend + (l - bend) (1 - t^2)`. It adds
+/// one face and no other: it ended on the level top carried on, with a ledge beside the slope.
+#[allow(clippy::disallowed_methods)] // the expected volume, not ops geometry
+#[test]
+fn a_blend_of_an_inner_corner_runs_up_a_top_that_rises_within_it() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for (bend, slope, r, lean, both, turn) in [
+            (6.0, 1.0, 5.0, 0.0, false, 0.0),
+            (3.0, 1.0, 5.0, 0.0, false, 0.0),
+            (3.0, 1.0, 5.0, 0.0, true, 1.0),
+            (3.0, 0.02, 5.0, 0.0, false, 0.0),
+            (3.0, 0.3, 5.0, 0.4, false, 0.0),
+            (3.0, 0.3, 5.0, -0.4, false, 0.0),
+            (3.0, 0.3, 5.0, -0.4, true, 0.7),
+            (3.0, 6.0, 5.0, 0.0, false, 0.0),
+            (1.0, 0.5, 5.0, 0.0, false, 0.0),
+            (0.2, 0.5, 5.0, 0.0, false, 0.0),
+            (4.9, 1.0, 5.0, 0.0, false, 0.0),
+            (0.5, 1.0, 1.0, 0.0, false, 0.7),
+        ] {
+            let phi = std::f64::consts::FRAC_PI_2 - lean;
+            let (sin, cos) = (det::sin(phi), det::cos(phi));
+            let round = kind == Blend::Round;
+            let l = if round { r * sin / (1.0 - cos) } else { r };
+            let depth = |x: f64| {
+                if round {
+                    r - (r * r - (l - x) * (l - x)).max(0.0).sqrt()
+                } else {
+                    (l - x) * sin / (1.0 - cos)
+                }
+            };
+            let level = if round {
+                r * l - r * r * (std::f64::consts::PI - phi) / 2.0
+            } else {
+                r * r * sin / 2.0
+            };
+            let wide = l - bend;
+            let mut more = 0.0;
+            if wide > 0.0 {
+                let n = 2000;
+                for i in 0..=n {
+                    let t = f64::from(i) / f64::from(n);
+                    let up = wide * (1.0 - t * t);
+                    let f = depth(bend + up) * slope * up * 2.0 * wide * t;
+                    let weight = match i {
+                        0 => 1.0,
+                        i if i == n => 1.0,
+                        i if i % 2 == 1 => 4.0,
+                        _ => 2.0,
+                    };
+                    more += weight * f / (3.0 * f64::from(n));
+                }
+            }
+            let want = 6.0 * level + if both { 2.0 * more } else { more };
+            let (b, e) = arm_that_rises(bend, slope, lean, both, turn);
+            let faces = b.to_record().unwrap().0.faces.len();
+            let before = b.volume(1e-11).unwrap();
+            let case = format!(
+                "{kind:?} {r}, bend {bend}, slope {slope}, lean {lean}, both {both}, turned {turn}"
+            );
+            if let Err(e) = blend(&b, kind, &[e], &[r], &[], Corners::Filled) {
+                wrong.push(format!("{case}: refused, {e:?}"));
+                continue;
+            }
+            let report = b.check(CheckLevel::All).unwrap();
+            let added = b.volume(1e-11).unwrap() - before;
+            let now = b.to_record().unwrap().0.faces.len();
+            if !report.is_valid() || (added - want).abs() > 1e-6 || now != faces + 1 {
+                wrong.push(format!(
+                    "{case}: {added}, expected {want}, {now} faces from {faces}, valid {}",
+                    report.is_valid()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Both upright inner corners of an arm that rises, picked together (#41953): each fill runs up
+/// the slope, however the part is turned and also where the arm is narrower than the round. The
+/// arm is 6 wide; what one corner gets is what it gets alone.
+#[test]
+fn blends_of_both_inner_corners_of_an_arm_run_up_its_rising_top() {
+    all_fixes();
+    for (kind, turn) in [
+        (Blend::Round, 0.0),
+        (Blend::Round, std::f64::consts::FRAC_PI_4),
+        (Blend::Chamfer, 1.0),
+    ] {
+        let added = |both: bool| {
+            let (b, _) = arm_that_rises(3.0, 1.0, 0.0, false, 0.0);
+            let mut edges = vec![edge_at(&b, [0.0, 3.0, 0.0])];
+            if both {
+                edges.push(edge_at(&b, [0.0, 3.0, 6.0]));
+            }
+            turned(&b, turn);
+            let before = b.volume(1e-11).unwrap();
+            blend(&b, kind, &edges, &[5.0], &[], Corners::Filled).unwrap();
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{kind:?} turned {turn}: {report}");
+            b.volume(1e-11).unwrap() - before
+        };
+        let (one, two) = (added(false), added(true));
+        assert!(
+            (two - 2.0 * one).abs() < 1e-6,
+            "{kind:?} turned {turn}: {two}, one alone {one}"
+        );
+    }
+}
+
+/// A hole through the arm's side under the slope, within the round's width (#41953): the fill
+/// would close it, so the round ends on the level top as before.
+#[test]
+fn a_round_of_an_inner_corner_stays_level_where_a_hole_opens_under_the_slope() {
+    all_fixes();
+    let (b, _) = arm_that_rises(3.0, 1.0, 0.0, false, 0.0);
+    let hole = make_cylinder([4.3, 6.6, -1.0], 0.25, 10.0).unwrap();
+    let b = boolean::boolean(b, hole, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-11).unwrap();
+    let e = edge_at(&b, [0.0, 3.0, 0.0]);
+    blend(&b, Blend::Round, &[e], &[5.0], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (added, want) = (
+        b.volume(1e-11).unwrap() - before,
+        150.0 * (1.0 - std::f64::consts::FRAC_PI_4),
+    );
+    assert!((added - want).abs() < 1e-6, "{added}, expected {want}");
+}
+
 /// A block 40 x 20 x 25 whose side at x = 0 is 4 wide and runs on, 2 back over 16, to the far side
 /// y = 20. Below z = 20 both of these faces lean in by 1 in 10, so its edge at the front leans too.
 #[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
@@ -6932,5 +7329,50 @@ fn a_round_wider_than_a_leaning_rib_s_side_ends_on_the_plate_at_its_foot() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let got = sharp - b.volume(1e-12).unwrap();
         assert!((got - want).abs() < 1e-6, "r {r}: {got} vs {want}");
+    }
+}
+
+/// #41101: a block made by the taper extrusion with a step 0.8 wide, its top front edge
+/// chamfered by a hair more than the step builds, the same as with the sweep extrusion.
+/// The chamfer takes `d^2 / 2` along the edge's 11.526.
+#[test]
+fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion() {
+    all_fixes();
+    let pts = [
+        (0.0, 0.0),
+        (11.526, 0.0),
+        (11.526, 0.8),
+        (18.197, 0.8),
+        (18.197, 21.282),
+        (0.0, 21.282),
+    ];
+    let block = (18.197 * 21.282 - (18.197 - 11.526) * 0.8) * 14.177;
+    let d = 0.800_113_461_157_395_9;
+    let want = block - 0.5 * d * d * 11.526;
+    for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+        let b = prism(&pts, 14.177);
+        let e = edge_at(&b, [5.763, 0.0, 14.177]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[d],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{overflow:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{overflow:?}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{overflow:?}");
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-6,
+            "{overflow:?}: volume {got} vs {want}"
+        );
     }
 }

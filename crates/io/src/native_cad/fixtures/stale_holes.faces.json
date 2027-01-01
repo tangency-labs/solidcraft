@@ -1,0 +1,15 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. No colours are set. Holes at (0, -12) and (0, 12) would give the same volume, area, extent and centroid. The file shows the holes of its last recompute; its sketch has moved on since.",
+  "bodies": [
+    {"volume": 23748.672587713, "by_hand": "60·40·10 − 2·π·2²·10", "faces": [
+      {"surface": "plane", "normal": [0, 0, -1], "area": 2374.867258771, "centre": [0.0, 0.0, 0.0], "by_hand": "60·40 − 2·π·2²"},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 2374.867258771, "centre": [0.0, 0.0, 10.0], "by_hand": "60·40 − 2·π·2²"},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 400, "centre": [-30.0, 0.0, 5.0]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 400, "centre": [30.0, 0.0, 5.0]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 600, "centre": [0.0, -20.0, 5.0]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 600, "centre": [0.0, 20.0, 5.0]},
+      {"surface": "cylinder", "radius": 2, "axis_through": [-12, 0, 0], "axis": [0, 0, 1], "area": 125.663706144, "centre": [-12.0, 0.0, 5.0], "by_hand": "2π·2·10"},
+      {"surface": "cylinder", "radius": 2, "axis_through": [12, 0, 0], "axis": [0, 0, 1], "area": 125.663706144, "centre": [12.0, 0.0, 5.0], "by_hand": "2π·2·10"}
+    ]}
+  ]
+}

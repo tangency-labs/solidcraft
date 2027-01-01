@@ -3128,7 +3128,12 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
     assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
     assert_eq!(rewritten("max(w, 1) + 2"), None);
     assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w + 1/8*3"), None);
     assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    // A fraction is one number (#43694), where it is added and not where it scales.
+    assert_eq!(rewritten("w + 1/8").as_deref(), Some("w + 1/8 mm"));
+    assert_eq!(rewritten("1/8 + w * 1/2 - 3 / 4").as_deref(), Some("1/8 mm + w * 1/2 - 3 / 4 mm"));
+    assert_eq!(rewritten("(w + 2 1/8) * 2").as_deref(), Some("(w + 2 1/8 mm) * 2"));
     assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
 
     let mut s = Session::default();
@@ -3140,6 +3145,16 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
         run(&mut s, "document.units", json!({"units": unit}));
         assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
+
+    // From an inch design, where `w + 1/8` is 0.44 in: it was 8.125 mm after the change.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 1/8", "width": 1, "height": 1}));
+    let before = volume(&mut s);
+    assert!(rel(before, 11.175 * 25.4 * 25.4) < 1e-9, "{before}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
@@ -4486,4 +4501,41 @@ fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
     let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
     assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
     assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
+}
+
+/// An imported value moves a sketch as the same value typed in Parameters does: a rounded
+/// corner keeps its sides and a negative distance flips to the other side.
+#[test]
+fn an_imported_value_moves_a_sketch_as_a_change_does() {
+    let fillet: &[(&str, Value)] = &[
+        ("parameters.add", json!({"name": "R", "expression": "4 mm"})),
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 10], [50, 10], [50, 40]], "ids": ["a", "b"]})),
+        ("sketch.fillet", json!({"point": "a.end", "radius": "R"})),
+    ];
+    let distance: &[(&str, Value)] = &[
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 0], [10, 50]], "ids": ["ref"]})),
+        ("sketch.constraint.fix", json!({"entities": ["ref"]})),
+        ("sketch.point", json!({"point": [30, 20], "id": "p"})),
+        ("sketch.dimension", json!({"entities": ["p", "ref"], "value": "20"})),
+    ];
+    for (setup, name, value) in [(fillet, "R", "10"), (distance, "d1", "-15")] {
+        let solve = |command: &str, params: Value| {
+            let mut s = Session::default();
+            for (command, params) in setup {
+                run(&mut s, command, params.clone());
+            }
+            let sketch = s.active_sketch.unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, params);
+            s.doc.sketch(sketch).unwrap().points.iter().map(|p| (p.id.clone(), p.pos)).collect::<Vec<_>>()
+        };
+        let changed = solve("parameters.change", json!({"name": name, "expression": value}));
+        let imported = solve("parameters.import", json!({"text": format!("name,unit,expression\n{name},mm,{value}\n")}));
+        assert_eq!(imported.len(), changed.len(), "{name} = {value}");
+        for ((id, at), (_, want)) in imported.iter().zip(&changed) {
+            assert!(at.dist(*want) < 1e-6, "{name} = {value}: {id} at {at:?}, a change puts it at {want:?}");
+        }
+    }
 }

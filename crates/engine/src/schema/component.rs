@@ -714,7 +714,8 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
-    /// With `history`: each body that moved without its history, and why.
+    /// With `history`: each body that moved without its history, and why; and the sketches,
+    /// construction geometry and suppressed features that stay while the rest moves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -2854,6 +2855,10 @@ pub struct MirrorComponentsResult {
     /// when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub independent: Vec<IndependentPlacement>,
+    /// Each opposite-hand part that could not take the mirror image of its source's mass override.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2887,6 +2892,10 @@ pub struct PhysicalOverrideResult {
     /// The mass now saved in kg. Absent when cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass: Option<f64>,
+    /// Each opposite-hand part that follows it and could not take the mirror image of the values.
+    /// Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

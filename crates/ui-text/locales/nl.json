@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Middenknop slepen draait, Shift+middenknop pant, Ctrl+middenknop verticaal slepen zoomt (omlaag om in te zoomen); scrollen met het wiel zoomt",
-  "nav.free_orbit.snap_help": "Muis en 3D-muis draaien door beide polen heen en behouden de rolhoek. Houd Shift ingedrukt tijdens het slepen om de kijkrichting en de rolhoek te snappen.",
+  "nav.free_orbit.snap_help": "De muis draait door beide polen heen en behoudt de rolhoek. De 3D-muis volgt deze instelling, tenzij op de eigen pagina een andere rotatiestijl is gekozen. Houd Shift ingedrukt tijdens het slepen om de kijkrichting en de rolhoek te snappen.",
   "nav.free_orbit_upright.help": "Zijwaarts slepen met de muis draait het model om de verticale wereldas; omhoog en omlaag slepen kantelt zonder limiet over de bovenkant.",
   "nav.free_orbit_upright.label": "Om de verticale as draaien",
   "nav.right_drag_orbits.label": "Rechts slepen roteert",

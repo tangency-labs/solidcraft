@@ -9,7 +9,7 @@
 //! rule for parallel planes reaches further, since it compares the planes and not the faces:
 //! those are kept in a list.
 
-use super::operand_tolerances::{clearance_is_enough, FEATURE_MARGIN};
+use super::operand_tolerances::{clearance_is_enough, least_gap_over, FEATURE_MARGIN};
 use crate::error::Result;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::coincidence_reach_3d;
@@ -142,8 +142,7 @@ impl Gathered {
         }
         for plane in &next.planes {
             k.check_cancelled("boolean::gathered::stays_as_it_is")?;
-            let reach =
-                [&self.corners, &self.within].map(|b| b.max_distance_to_point(plane.origin));
+            let reach = [&self.corners, &self.within];
             for body in &self.bodies {
                 if body
                     .planes
@@ -166,32 +165,29 @@ impl Gathered {
 }
 
 /// Whether the planes `a`, of a body in the group, and `b` may stay apart all over the group,
-/// by less than `enough` and by more than makes them one place. `reach` is the least and the
-/// most that the group's farthest point can be from `b`'s origin.
+/// by less than `enough` and by more than makes them one place. `reach` is the box of the
+/// group's corners, which every box of the group holds, and a box that holds the whole group.
 ///
-/// A point `x` of `a` is `gap + (x - q)·(m - n)` from `b`, with `gap` the distance of `q`,
-/// `b`'s origin, from `a` and `n`, `m` the unit normals turned the same way. So planes that
-/// lean by `|m - n|` are at least `gap - |m - n| |x - q|` apart, which is nothing for two that
-/// cross inside the group. That is worked out from both ends, since a rule may box the group
-/// more or less tightly, or count parallel planes only.
+/// Over a box that holds `a`'s points the two stand at least [`least_gap_over`] it apart, which
+/// is nothing for two that cross inside the group. A smaller box gives a larger gap, so that is
+/// worked out over both boxes, since a rule may box the group more or less tightly, or count
+/// parallel planes only.
 fn may_be_a_hair_apart(
     k: &Kernel,
     a: &Plane,
     b: &Plane,
-    [near, far]: [f64; 2],
+    [corners, within]: [&Extent3d; 2],
     enough: f64,
 ) -> bool {
     /// More than the roundings of either end, each a few times 2^-53 of a length in it.
     const ROUNDING: f64 = 1e-14;
-    let gap = (b.origin - a.origin).dot(a.normal).abs();
-    let lean = (b.normal - a.normal)
-        .length()
-        .min((b.normal + a.normal).length());
-    let round = ROUNDING * (a.size + b.size + far);
-    if gap - lean * far - round >= enough {
+    let offset = (b.origin - a.origin).dot(a.normal);
+    let round = ROUNDING * (a.size + b.size + within.max_distance_to_point(b.origin));
+    let apart = |over: &Extent3d| least_gap_over(over, a.normal, b.normal, offset, b.origin);
+    if apart(within) - round >= enough {
         return false;
     }
-    let most = gap - lean * near + round;
+    let most = apart(corners) + round;
     most > coincidence_reach_3d(k, a.tolerance, b.tolerance, 0.0)
 }
 
