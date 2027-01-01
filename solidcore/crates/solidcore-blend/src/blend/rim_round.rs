@@ -102,24 +102,42 @@ pub struct RimEndCut {
 }
 
 /// The ends of an open rim run. A seam between pieces has incidence two in the run.
-fn run_ends(b: &Brep, edges: &[EdgeId]) -> Result<Option<[VertexId; 2]>> {
-    let mut incidences = BTreeMap::<VertexId, usize>::new();
+fn run_ends(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<Option<[VertexId; 2]>> {
+    let mut neighbours = BTreeMap::<VertexId, Vec<VertexId>>::new();
     for &e in edges {
+        k.check_cancelled("blend::rim_round::run_ends")?;
         let ends = edge::vertices(b, e, None)?;
         let [Some(a), Some(z)] = ends.as_slice() else {
             return Ok(None);
         };
-        *incidences.entry(*a).or_default() += 1;
-        *incidences.entry(*z).or_default() += 1;
+        neighbours.entry(*a).or_default().push(*z);
+        neighbours.entry(*z).or_default().push(*a);
     }
-    if incidences.values().any(|&count| count > 2) {
+    if neighbours.values().any(|next| next.len() > 2) {
         return Ok(None);
     }
-    let ends: Vec<_> = incidences
-        .into_iter()
-        .filter_map(|(v, count)| (count == 1).then_some(v))
+    let ends: Vec<_> = neighbours
+        .iter()
+        .filter_map(|(&v, next)| (next.len() == 1).then_some(v))
         .collect();
-    Ok(ends.try_into().ok())
+    let &[first, last] = ends.as_slice() else {
+        return Ok(None);
+    };
+    // Two ends alone would also allow a disconnected closed run.
+    let mut previous = None;
+    let mut at = first;
+    for _ in 1..neighbours.len() {
+        k.check_cancelled("blend::rim_round::run_ends")?;
+        let Some(next) = neighbours
+            .get(&at)
+            .and_then(|vertices| vertices.iter().copied().find(|&v| Some(v) != previous))
+        else {
+            return Ok(None);
+        };
+        previous = Some(at);
+        at = next;
+    }
+    Ok((at == last).then_some([first, last]))
 }
 
 /// A flat or cylindrical face, with its outward side.
@@ -251,11 +269,12 @@ impl RimRound {
         if self.hole || self.axis.cross(self.normal).length() <= SAME_DIRECTION {
             return Ok(None);
         }
-        let (Some(a), Some(z)) = (run_ends(b, picked)?, run_ends(b, unpicked)?) else {
+        let (Some(a), Some(z)) = (run_ends(k, b, picked)?, run_ends(k, b, unpicked)?) else {
             return Ok(None);
         };
         let mut cuts = Vec::new();
         for v in a.into_iter().chain(z) {
+            k.check_cancelled("blend::rim_round::unpicked_run")?;
             let mut cut = None;
             for f in vertex::faces(b, v)? {
                 let Some(Side::Plane(_, normal)) = side(k, b, f)? else {
@@ -362,11 +381,12 @@ impl RimRound {
         };
         let mut left = Vec::new();
         for &edge in b.edge_list() {
+            k.check_cancelled("blend::rim_round::kept_unpicked")?;
             if self.holds(k, b, edge)? {
                 left.push(edge);
             }
         }
-        let Some(ends) = run_ends(b, &left)? else {
+        let Some(ends) = run_ends(k, b, &left)? else {
             return Ok(false);
         };
         let Some([a, z]) = self.short_arc(k, b, &left, ends)? else {
