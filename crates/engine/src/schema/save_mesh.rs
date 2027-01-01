@@ -92,9 +92,8 @@ pub struct SaveMeshKeys {
     /// `file.export_3mf`'s `preset` does: the printer, filament and process it was saved with. The
     /// file opens in that slicer as its project, the objects on the middle of its bed (where
     /// they are across it, with a warning, when the project gives no printable area). Never the file
-    /// at `path` itself. Refused with
-    /// another format, and with `slicer` (save the file with `preset`, then open it in the slicer).
-    /// Default: none.
+    /// at `path` itself. Refused with another format, and with a `slicer` that reads no such project
+    /// (PrusaSlicer, Cura). Default: none.
     #[serde(default)]
     pub preset: Option<String>,
     /// True saves each body with a print face (`body.print_face`) laid on it, as a slicer export

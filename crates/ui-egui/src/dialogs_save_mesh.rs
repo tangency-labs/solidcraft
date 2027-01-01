@@ -101,8 +101,30 @@ pub struct SaveMesh {
     copy_overwrite: bool,
     /// Send to Slicer, a 3MF: each body an object of its own (`objects: "body"`, #35939).
     separate: bool,
+    /// A 3MF with the print settings of a slicer's project (`preset`, #34951).
+    project: ProjectChoice,
     /// Send to App: what the dialog holds beyond Send to Slicer.
     app: AppMode,
+}
+
+/// The slicer project whose print settings a saved or sent 3MF keeps (#34951).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ProjectChoice {
+    /// The file takes the settings of the project at `file`.
+    on: bool,
+    /// The project's path; empty until one is chosen.
+    file: String,
+    /// Send to Slicer: the slicer chosen opens such projects ([`slicers::Target::projects`]).
+    slicer_takes: bool,
+}
+
+impl ProjectChoice {
+    /// The project this design's 3MF files were last written with, if one was. Only a saved design
+    /// remembers it, as it does the folder its file is kept in.
+    fn remembered(app: &SolveApp) -> Self {
+        let file = app.session.path.as_ref().and_then(|path| app.preferences.slicer_projects.get(path)).cloned().unwrap_or_default();
+        Self { on: !file.is_empty(), file, slicer_takes: false }
+    }
 }
 
 /// The rows the Custom quality adds. They keep their values while another quality is chosen.
@@ -226,6 +248,8 @@ pub struct SlicerMenu {
     picked: Option<String>,
     /// A folder chosen for the kept file, waiting for the dialog to take it.
     picked_folder: Option<String>,
+    /// A slicer project chosen for its print settings, waiting for the dialog to take it.
+    picked_project: Option<String>,
 }
 
 impl SlicerMenu {
@@ -371,6 +395,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy_folder,
         copy_overwrite: p.slicer_copy_overwrite,
         separate: p.slicer_separate_objects,
+        project: ProjectChoice::remembered(app),
         app: AppMode { on: apps_on, ..AppMode::default() },
     });
     let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
@@ -690,6 +715,7 @@ fn preselect(app: &SolveApp, k: &mut SaveMesh) {
     if let Some(f) = policy_send_format(format_policy(app), &k.slicer, &entries) {
         k.send_format = f.to_string();
     }
+    k.project.slicer_takes = entries.iter().find(|e| e.key == k.slicer).is_some_and(|e| e.slicer.target().projects);
 }
 
 /// Refresh installed slicers on opening and consume a custom-program selection once.
@@ -698,8 +724,9 @@ fn prepare_menu(app: &mut SolveApp, k: &mut SaveMesh) {
         // Look at the machine once per opening, then settle on a slicer that exists.
         k.stale = false;
         app.slicer_menu.picked = None;
-        // A folder chosen for another opening is not this one's.
+        // A folder chosen for another opening is not this one's, nor is a project.
         app.slicer_menu.picked_folder = None;
+        app.slicer_menu.picked_project = None;
         app.slicer_menu.refresh(&app.preferences.custom_slicers);
         let entries = app.slicer_menu.entries();
         let easyprint = crate::easyprint_ui::available(app);
@@ -799,6 +826,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         host.show([
             Field::toggle("side_by_side", tr!("ui.save_mesh_side_by_side"), &mut k.side_by_side).with_help(tr!("ui.save_mesh_side_by_side_help"))
         ]);
+        if std::mem::take(&mut k.stale) {
+            app.slicer_menu.picked_project = None;
+        }
+        project_rows(app, host, k);
         return enter;
     }
     if k.app.on {
@@ -815,6 +846,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         if k.send_format.is_empty() || k.send_format.starts_with("3mf") {
             host.show([Field::toggle("separate", tr!("ui.send_separate_objects"), &mut k.separate).with_help(tr!("ui.send_separate_objects_help"))]);
         }
+        project_rows(app, host, k);
     }
     // A browser has no folder dialog, and EasyPrint keeps no file.
     if k.slicer != EASYPRINT && app.services.pick_folder.is_some() {
@@ -842,6 +874,41 @@ fn custom_rows(host: &mut impl ToolBody, k: &mut SaveMesh) -> bool {
 /// Save As Mesh with the Custom quality chosen.
 fn custom_quality(k: &SaveMesh) -> bool {
     !k.open && QUALITIES.get(k.quality).is_some_and(|q| q.1 == CUSTOM_QUALITY)
+}
+
+/// Whether the file this dialog makes can keep a slicer project's print settings: a 3MF, and one sent
+/// goes to a slicer that opens such projects.
+fn takes_project(k: &SaveMesh) -> bool {
+    if k.open {
+        !k.app.on && k.slicer != EASYPRINT && k.project.slicer_takes && (k.send_format.is_empty() || k.send_format.starts_with("3mf"))
+    } else {
+        FORMATS.get(k.format).is_some_and(|f| f.1.starts_with("3mf"))
+    }
+}
+
+/// Write the 3MF with the print settings of a Bambu Studio or OrcaSlicer project (#34951): the choice,
+/// and the project. Only where the file can keep them, and where the host can ask for a file by its
+/// path: the browser has no folder of the user's to find the project in again.
+fn project_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
+    if !takes_project(k) || app.services.pick_folder.is_none() {
+        return;
+    }
+    host.show([Field::toggle("project", tr!("ui.save_mesh_project"), &mut k.project.on).with_help(tr!("ui.save_mesh_project_help"))]);
+    if !k.project.on {
+        return;
+    }
+    if let Some(file) = app.slicer_menu.picked_project.take() {
+        k.project.file = file;
+    }
+    let mut choose = false;
+    let name = std::path::Path::new(&k.project.file).file_name().unwrap_or_default().to_string_lossy();
+    host.show([
+        Field::value("project_file", tr!("ui.save_mesh_project_file"), &name).with_help(&k.project.file),
+        Field::action("choose_project", tr!("ui.save_mesh_project_choose"), !app.file_picker_busy(), &mut choose),
+    ]);
+    if choose {
+        app.pick_file(tr!("ui.save_mesh_project_kind"), &["3mf"], |app, path| app.slicer_menu.picked_project = path);
+    }
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
@@ -1025,6 +1092,12 @@ fn commands_for_names(doc: &Document, k: &SaveMesh, names: Vec<String>) -> Resul
         return Ok(vec![("file.send_to_app".into(), p)]);
     }
     p["bodies"] = json!(names);
+    if k.project.on && takes_project(k) {
+        if k.project.file.trim().is_empty() {
+            return Err(tr!("ui.save_mesh_project_none").into());
+        }
+        p["preset"] = json!(k.project.file);
+    }
     if k.open {
         if k.slicer.is_empty() {
             return Err(tr!("ui.save_mesh_no_slicer_open").into());
@@ -1085,6 +1158,19 @@ pub fn button(k: &SaveMesh) -> &'static str {
     if k.open { "Send" } else { "Save" }
 }
 
+/// Keep the slicer project of a saved design's 3MF files for its next one; turned off, it is
+/// forgotten. A file that can't keep its settings (an STL this time) leaves it as it was.
+fn remember_project(app: &mut SolveApp, k: &SaveMesh) {
+    let Some(design) = app.session.path.clone().filter(|_| takes_project(k)) else { return };
+    crate::prefs::remember_send_choice(app, |p| {
+        if k.project.on {
+            p.slicer_projects.insert(design.clone(), k.project.file.clone());
+        } else {
+            p.slicer_projects.remove(&design);
+        }
+    });
+}
+
 /// Remember a Send's choices for the next Send window, each through
 /// [`crate::prefs::remember_send_choice`] (the slicer through
 /// [`crate::prefs::remember_send_slicer`], which also marks one the person picked as their choice
@@ -1109,6 +1195,7 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
     if !k.app.on && k.slicer == EASYPRINT {
         return;
     }
+    remember_project(app, k);
     // The folder is remembered for a saved design; turned off, it is forgotten.
     if let Some(key) = app.session.path.clone() {
         crate::prefs::remember_send_choice(app, |p| {
@@ -1166,6 +1253,7 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         }
     }
     crate::prefs::remember_send_choice(app, |p| p.save_mesh_side_by_side = k.side_by_side);
+    remember_project(app, k);
     app.preferences.save_mesh_flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1).into();
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
@@ -1194,9 +1282,14 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
     let path = crate::display_user_path(result.get("path").and_then(Value::as_str).unwrap_or_default());
     let skipped = result.get("skipped").and_then(Value::as_array).map_or(Vec::new(), |a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>());
     // Bodies left out of the file: said plainly, naming each one, in a warning that stays until it is dismissed.
-    let skipped_suffix = if skipped.is_empty() { String::new() } else { format!("\n{}", tr!("ui.export_skipped", bodies = &skipped.join(", "))) };
+    let mut skipped_suffix = if skipped.is_empty() { String::new() } else { format!("\n{}", tr!("ui.export_skipped", bodies = &skipped.join(", "))) };
+    // The slicer project gave no bed to stand the parts on (#34951): said as plainly.
+    let warnings = result.get("warnings").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if warnings.iter().filter_map(Value::as_str).any(|w| w.contains("the preset gives no printable area")) {
+        skipped_suffix = format!("{skipped_suffix}\n{}", tr!("ui.save_mesh_project_no_bed"));
+    }
     let say = |app: &mut SolveApp, line: String| {
-        if skipped.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
+        if skipped_suffix.is_empty() { app.set_localized_status(line, false) } else { app.set_localized_status_sticky(line) }
     };
     // The slicer's own one-window setting is off, so it opens each file in a new window: name the
     // setting (#22558), whichever way the file went.
@@ -1210,7 +1303,7 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
             // A file kept in the user's folder: say where, and skip the hint about the slicer's own folder.
             Some(s) if result.get("copy").and_then(Value::as_bool) == Some(true) => {
                 let line = one_window(tr!("ui.sent_to_slicer_saved", slicer = s, path = path), s);
-                app.set_localized_status(line, false);
+                say(app, format!("{line}{skipped_suffix}"));
             }
             Some(s) => {
                 let mut line = match (result.get("numbered").and_then(Value::as_bool), std::path::Path::new(path).file_name()) {
@@ -1233,7 +1326,6 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 let mut line = tr!("ui.saved_to", path = path);
                 // A part left out of the rows is said plainly, and stays until it is dismissed: the size
                 // would not cover it.
-                let warnings = result.get("warnings").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                 let warned = |of: &str| -> Vec<&str> { warnings.iter().filter_map(Value::as_str).filter(|w| w.contains(of)).collect() };
                 let left = warned("not laid out");
                 // The rows also turn each part onto its print face: one that kept its way up is named too.
@@ -1615,6 +1707,134 @@ pub(crate) mod tests {
         h.app.start("file.save_mesh");
         let Some(Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no window") };
         assert!(k.side_by_side, "remembered for the next file");
+    }
+
+    /// A project 3MF as Bambu Studio saves one, with a bed of 256 x 256 mm, at `path`.
+    fn write_project(path: &std::path::Path) {
+        use std::io::Write as _;
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <metadata name="Application">BambuStudio-02.00.02.57</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <resources/>
+ <build/>
+</model>
+"#;
+        let settings = r#"{"printable_area": ["0x0", "256x0", "256x256", "0x256"], "layer_height": "0.12"}"#;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for (name, data) in [("3D/3dmodel.model", model), ("Metadata/project_settings.config", settings)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// (#34951) Save As Mesh takes the print settings of a slicer project: ticked, it asks for the
+    /// project, refuses to save without one, and the saved 3MF is a project itself, which a plain 3MF is
+    /// not. A saved design remembers its project for the next file, another design does not take it, an
+    /// STL of the same design has no place for it and leaves it remembered, and turned off it is
+    /// forgotten.
+    #[test]
+    fn a_slicer_project_is_chosen_saved_with_and_remembered_for_its_design() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"})).unwrap();
+        h.app.session.path = Some("D/part.scd".into());
+        let project = h.dir.join("printer.3mf");
+        write_project(&project);
+        let project = project.to_string_lossy().into_owned();
+        let answer = project.clone();
+        h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(answer.clone())))));
+        let (row, choose) = (format!("dialog:{}", tr!("ui.save_mesh_project")), format!("dialog:{}", tr!("ui.save_mesh_project_choose")));
+        let open = |h: &mut crate::scenario::Harness, id: &str| {
+            h.app.dialog = None;
+            h.app.start(id);
+            h.settle();
+            crate::scenario::handle_at(&row).is_some()
+        };
+        let dialog = |h: &crate::scenario::Harness| {
+            let Some(dialog) = h.app.dialog.as_ref() else { panic!("no window") };
+            let Kind::SaveMesh(k) = &dialog.kind else { panic!("not the mesh dialog") };
+            let mut inputs = dialog.inputs.clone();
+            inputs[0].items = body_picks(&h.app, false);
+            (k.clone(), inputs)
+        };
+        let save = |h: &mut crate::scenario::Harness, name: &str| {
+            let (k, inputs) = dialog(h);
+            let out = h.dir.join(name).to_string_lossy().into_owned();
+            let picked = out.clone();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(picked.clone())))));
+            run(&mut h.app, &k, &inputs).unwrap();
+            h.app.dialog = None;
+            h.settle();
+            solidcraft_engine::io::SlicerProject::read(&std::fs::read(&out).unwrap()).is_ok()
+        };
+        assert!(!open(&mut h, "file.export_3mf"), "a host without a file dialog has no row for it");
+        h.app.services.pick_folder = Some(Box::new(|_| Box::pin(std::future::ready(None))));
+        assert!(!open(&mut h, "file.export_stl"), "an STL has no place for print settings");
+        assert!(open(&mut h, "file.export_3mf"));
+        assert!(!save(&mut h, "plain.3mf"), "off until it is ticked");
+
+        assert!(open(&mut h, "file.export_3mf"));
+        h.step(&json!({"click": {"handle": row}})).unwrap();
+        h.settle();
+        let (k, inputs) = dialog(&h);
+        assert_eq!(commands(&k, &inputs).unwrap_err(), tr!("ui.save_mesh_project_none"));
+        h.step(&json!({"click": {"handle": choose}})).unwrap();
+        h.settle();
+        let (k, inputs) = dialog(&h);
+        assert_eq!(commands(&k, &inputs).unwrap().remove(0).1["preset"], json!(project));
+        assert!(save(&mut h, "merged.3mf"), "the file is a project of the slicer");
+
+        assert!(open(&mut h, "file.export_3mf"));
+        assert_eq!((dialog(&h).0.project.on, dialog(&h).0.project.file.as_str()), (true, project.as_str()), "remembered");
+        assert!(!open(&mut h, "file.export_stl"));
+        let (k, inputs) = dialog(&h);
+        assert!(commands(&k, &inputs).unwrap().remove(0).1.get("preset").is_none());
+        let stl = h.dir.join("part.stl").to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(stl.clone())))));
+        run(&mut h.app, &k, &inputs).unwrap();
+        h.settle();
+        assert_eq!(h.app.preferences.slicer_projects.get("D/part.scd"), Some(&project), "an STL leaves it remembered");
+        for other in [Some("D/other.scd"), None] {
+            h.app.session.path = other.map(Into::into);
+            assert!(open(&mut h, "file.export_3mf"));
+            assert_eq!(dialog(&h).0.project, ProjectChoice::default(), "{other:?}");
+        }
+        h.app.session.path = Some("D/part.scd".into());
+        assert!(open(&mut h, "file.export_3mf"));
+        h.step(&json!({"click": {"handle": row}})).unwrap();
+        h.settle();
+        assert!(!save(&mut h, "off.3mf"));
+        assert!(h.app.preferences.slicer_projects.is_empty(), "turned off, it is forgotten");
+    }
+
+    /// (#34951) Send to Slicer passes the project only in a 3MF, and only to a slicer that opens such a
+    /// project: choosing PrusaSlicer, EasyPrint or an STL leaves it out instead of sending a request that
+    /// is refused, and choosing OrcaSlicer again brings it back.
+    #[test]
+    fn a_slicer_project_is_sent_only_where_it_is_read() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.slicer_menu.detected = entries(&["orca", "prusa"]).into_iter().map(|e| e.slicer).collect();
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "Part".into() }];
+        let mut k = sending("orca");
+        k.project = ProjectChoice { on: true, file: "D/printer.3mf".into(), slicer_takes: false };
+        for (slicer, format, sent) in [
+            ("orca", "3mf", true),
+            ("prusa", "3mf", false),
+            (EASYPRINT, "3mf", false),
+            ("orca", "stl", false),
+            ("orca", "step", false),
+            ("orca", "3mf-tagged", true),
+        ] {
+            k.slicer = slicer.into();
+            preselect(&app, &mut k);
+            k.send_format = format.into();
+            let (_, p) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
+            assert_eq!(p.get("preset"), sent.then(|| json!("D/printer.3mf")).as_ref(), "{slicer}, {format}");
+        }
     }
 
     /// (#36380 review) The choice of a file saved while Preferences is open is still there after its Cancel,
@@ -2539,6 +2759,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: true,
+            project: ProjectChoice::default(),
             app: AppMode::default(),
             flat_faces: 0,
             custom: CustomQuality::default(),
@@ -2569,6 +2790,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: false,
+            project: ProjectChoice::default(),
             app: AppMode::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
@@ -2622,6 +2844,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: false,
+            project: ProjectChoice::default(),
             app: AppMode::default(),
         }
     }
@@ -2728,6 +2951,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: false,
+            project: ProjectChoice::default(),
             app: AppMode::default(),
         };
         let (_, sent) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
@@ -2767,6 +2991,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: false,
+            project: ProjectChoice::default(),
             app: AppMode::default(),
         };
         let offer = |h: &mut crate::scenario::Harness| {
@@ -2955,6 +3180,7 @@ pub(crate) mod tests {
                 copy_folder: String::new(),
                 copy_overwrite: false,
                 separate: false,
+                project: ProjectChoice::default(),
                 app: AppMode::default(),
             },
             &h.app.dialog.as_ref().unwrap().inputs,
@@ -3080,6 +3306,7 @@ pub(crate) mod tests {
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: false,
+            project: ProjectChoice::default(),
             app: AppMode { on: true, format: format.into(), adding: None },
         }
     }

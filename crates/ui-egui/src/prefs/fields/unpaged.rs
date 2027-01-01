@@ -260,6 +260,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_folders: std::collections::BTreeMap<String, String> = Default::default();
             /// Send to Slicer: a file kept in a folder is replaced each time, not numbered (#18311).
             slicer_copy_overwrite: bool = false;
+            /// Save As Mesh and Send to Slicer: the slicer project whose print settings a 3MF keeps, for each
+            /// saved design (its path), asked for in those windows (#34951). A design with no entry has none.
+            slicer_projects: std::collections::BTreeMap<String, String> = Default::default();
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
             /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's

@@ -1,0 +1,83 @@
+{
+  "en": {
+    "ui.save_mesh_project": "Print settings from a project",
+    "ui.save_mesh_project_choose": "Choose project…",
+    "ui.save_mesh_project_file": "Project",
+    "ui.save_mesh_project_help": "Writes the 3MF with the printer, filament and process of a Bambu Studio or OrcaSlicer project, so the slicer opens it as its own project. The project itself stays as it is, and its objects are not copied.",
+    "ui.save_mesh_project_kind": "Slicer project (3MF)",
+    "ui.save_mesh_project_no_bed": "The project names no printer bed, so the parts were not moved to the middle of it: arrange them in the slicer",
+    "ui.save_mesh_project_none": "Choose the slicer project to take the print settings from, or turn that off"
+  },
+  "de": {
+    "ui.save_mesh_project": "Druckeinstellungen aus einem Projekt",
+    "ui.save_mesh_project_choose": "Projekt wählen…",
+    "ui.save_mesh_project_file": "Projekt",
+    "ui.save_mesh_project_help": "Schreibt die 3MF mit Drucker, Filament und Prozess eines Projekts aus Bambu Studio oder OrcaSlicer, sodass der Slicer sie als eigenes Projekt öffnet. Das Projekt selbst bleibt unverändert, und seine Objekte werden nicht kopiert.",
+    "ui.save_mesh_project_kind": "Slicer-Projekt (3MF)",
+    "ui.save_mesh_project_no_bed": "Das Projekt nennt kein Druckbett, daher wurden die Teile nicht in dessen Mitte verschoben: Ordnen Sie sie im Slicer an",
+    "ui.save_mesh_project_none": "Wählen Sie das Slicer-Projekt, aus dem die Druckeinstellungen stammen, oder schalten Sie das aus"
+  },
+  "fr": {
+    "ui.save_mesh_project": "Réglages d'impression d'un projet",
+    "ui.save_mesh_project_choose": "Choisir un projet…",
+    "ui.save_mesh_project_file": "Projet",
+    "ui.save_mesh_project_help": "Écrit le 3MF avec l'imprimante, le filament et le processus d'un projet Bambu Studio ou OrcaSlicer, afin que le slicer l'ouvre comme son propre projet. Le projet lui-même reste inchangé et ses objets ne sont pas copiés.",
+    "ui.save_mesh_project_kind": "Projet de slicer (3MF)",
+    "ui.save_mesh_project_no_bed": "Le projet n'indique aucun plateau d'impression, les pièces n'ont donc pas été déplacées en son centre : disposez-les dans le slicer",
+    "ui.save_mesh_project_none": "Choisissez le projet de slicer dont reprendre les réglages d'impression, ou désactivez cette option"
+  },
+  "ar": {
+    "ui.save_mesh_project": "إعدادات الطباعة من مشروع",
+    "ui.save_mesh_project_choose": "اختيار مشروع…",
+    "ui.save_mesh_project_file": "المشروع",
+    "ui.save_mesh_project_help": "يكتب ملف 3MF بالطابعة والخيط والعملية من مشروع Bambu Studio أو OrcaSlicer، ليفتحه برنامج التقطيع كمشروع خاص به. يبقى المشروع نفسه كما هو، ولا تُنسخ كائناته.",
+    "ui.save_mesh_project_kind": "مشروع برنامج تقطيع (3MF)",
+    "ui.save_mesh_project_no_bed": "لا يحدد المشروع سرير طابعة، لذا لم تُنقل الأجزاء إلى وسطه: رتّبها في برنامج التقطيع",
+    "ui.save_mesh_project_none": "اختر مشروع برنامج التقطيع الذي تؤخذ منه إعدادات الطباعة، أو ألغِ هذا الخيار"
+  },
+  "he": {
+    "ui.save_mesh_project": "הגדרות הדפסה מפרויקט",
+    "ui.save_mesh_project_choose": "בחירת פרויקט…",
+    "ui.save_mesh_project_file": "פרויקט",
+    "ui.save_mesh_project_help": "כותב את קובץ ה־3MF עם המדפסת, הפילמנט והתהליך של פרויקט Bambu Studio או OrcaSlicer, כך שתוכנת הפריסה פותחת אותו כפרויקט שלה. הפרויקט עצמו נשאר כפי שהוא, והאובייקטים שלו אינם מועתקים.",
+    "ui.save_mesh_project_kind": "פרויקט של תוכנת פריסה (3MF)",
+    "ui.save_mesh_project_no_bed": "הפרויקט אינו מציין משטח הדפסה, ולכן החלקים לא הועברו למרכזו: סדרו אותם בתוכנת הפריסה",
+    "ui.save_mesh_project_none": "בחרו את הפרויקט שממנו יילקחו הגדרות ההדפסה, או כבו את האפשרות"
+  },
+  "ja": {
+    "ui.save_mesh_project": "プロジェクトの印刷設定を使う",
+    "ui.save_mesh_project_choose": "プロジェクトを選択…",
+    "ui.save_mesh_project_file": "プロジェクト",
+    "ui.save_mesh_project_help": "Bambu Studio または OrcaSlicer のプロジェクトのプリンター、フィラメント、プロセスの設定を使って 3MF を書き込み、スライサーが自身のプロジェクトとして開けるようにします。元のプロジェクトは変更されず、そのオブジェクトはコピーされません。",
+    "ui.save_mesh_project_kind": "スライサーのプロジェクト (3MF)",
+    "ui.save_mesh_project_no_bed": "プロジェクトにプリンターのベッドの指定がないため、パーツはその中央に移動されませんでした。スライサーで配置してください",
+    "ui.save_mesh_project_none": "印刷設定の取得元となるスライサーのプロジェクトを選ぶか、この設定をオフにしてください"
+  },
+  "ko": {
+    "ui.save_mesh_project": "프로젝트의 인쇄 설정 사용",
+    "ui.save_mesh_project_choose": "프로젝트 선택…",
+    "ui.save_mesh_project_file": "프로젝트",
+    "ui.save_mesh_project_help": "Bambu Studio 또는 OrcaSlicer 프로젝트의 프린터, 필라멘트, 공정 설정으로 3MF를 써서 슬라이서가 자체 프로젝트로 열게 합니다. 프로젝트 자체는 그대로 유지되며 그 개체는 복사되지 않습니다.",
+    "ui.save_mesh_project_kind": "슬라이서 프로젝트(3MF)",
+    "ui.save_mesh_project_no_bed": "프로젝트에 프린터 베드가 지정되어 있지 않아 부품을 베드 가운데로 옮기지 않았습니다. 슬라이서에서 배치하세요",
+    "ui.save_mesh_project_none": "인쇄 설정을 가져올 슬라이서 프로젝트를 선택하거나 이 옵션을 끄세요"
+  },
+  "vi": {
+    "ui.save_mesh_project": "Thiết lập in từ một dự án",
+    "ui.save_mesh_project_choose": "Chọn dự án…",
+    "ui.save_mesh_project_file": "Dự án",
+    "ui.save_mesh_project_help": "Ghi tệp 3MF với máy in, sợi nhựa và quy trình của một dự án Bambu Studio hoặc OrcaSlicer, để phần mềm cắt lớp mở tệp như dự án của chính nó. Bản thân dự án giữ nguyên và các vật thể trong đó không được sao chép.",
+    "ui.save_mesh_project_kind": "Dự án phần mềm cắt lớp (3MF)",
+    "ui.save_mesh_project_no_bed": "Dự án không nêu bàn in, nên các chi tiết không được chuyển vào giữa bàn: hãy sắp xếp chúng trong phần mềm cắt lớp",
+    "ui.save_mesh_project_none": "Chọn dự án phần mềm cắt lớp để lấy thiết lập in, hoặc tắt tùy chọn này"
+  },
+  "zh": {
+    "ui.save_mesh_project": "使用项目的打印设置",
+    "ui.save_mesh_project_choose": "选择项目…",
+    "ui.save_mesh_project_file": "项目",
+    "ui.save_mesh_project_help": "使用 Bambu Studio 或 OrcaSlicer 项目的打印机、耗材和工艺写入 3MF，使切片软件将其作为自己的项目打开。项目本身保持不变，其中的对象不会被复制。",
+    "ui.save_mesh_project_kind": "切片软件项目 (3MF)",
+    "ui.save_mesh_project_no_bed": "该项目未指定打印机热床，因此零件未移动到热床中央：请在切片软件中排列它们",
+    "ui.save_mesh_project_none": "选择要从中读取打印设置的切片软件项目，或关闭此选项"
+  }
+}

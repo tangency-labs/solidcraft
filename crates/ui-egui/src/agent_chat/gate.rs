@@ -151,12 +151,12 @@ fn close_discards(params: &Value) -> bool {
 }
 
 /// Whether an export with `params` also reads a second file: `preset`, a slicer project whose print
-/// settings it copies into the file it writes (`file.export_3mf`, `file.save_mesh`). "Always allow"
-/// remembers it under a key of its own, so an answer given for writing an export never covers
-/// reading another file into it (#36103 review). Those two commands only: another one does not read
-/// a `preset` it is given, and its question names what it does use.
+/// settings it copies into the file it writes (`file.export_3mf`, `file.save_mesh`,
+/// `file.send_to_slicer`). "Always allow" remembers it under a key of its own, so an answer given for
+/// writing an export never covers reading another file into it (#36103 review). Those commands only:
+/// another one does not read a `preset` it is given, and its question names what it does use.
 fn reads_preset(id: &str, params: &Value) -> bool {
-    matches!(id, "file.export_3mf" | "file.save_mesh") && params.get("preset").is_some_and(|preset| !preset.is_null())
+    matches!(id, "file.export_3mf" | "file.save_mesh" | "file.send_to_slicer") && params.get("preset").is_some_and(|preset| !preset.is_null())
 }
 
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
@@ -595,11 +595,17 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     Verdict::Run { change: !reads_only(id) }
 }
 
+/// The parameter that says where the command `id`, given a preset ([`reads_preset`]), writes: the file,
+/// or the folder a sent file is kept in.
+fn written_key(id: &str) -> &'static str {
+    if id == "file.send_to_slicer" { "copy_to" } else { "path" }
+}
+
 /// Why the user can't be asked about the command `id`, given a preset ([`reads_preset`]): the name of
 /// one of its two files can't be shown whole.
 fn unshown_preset_file(id: &str, params: &Value) -> Option<String> {
     let whole = |name: &str| !name.chars().any(char::is_control) && name.chars().count() <= LONGEST_SHOWN_PATH;
-    let key = ["path", "preset"].into_iter().find(|key| !params.get(key).and_then(Value::as_str).is_none_or(whole))?;
+    let key = [written_key(id), "preset"].into_iter().find(|key| !params.get(key).and_then(Value::as_str).is_none_or(whole))?;
     Some(format!(
         "{id}: `{key}` can't be shown whole to the user who is asked: it has a control character or is longer than {LONGEST_SHOWN_PATH} characters. Use another name or a shorter folder"
     ))
@@ -621,7 +627,8 @@ pub fn unshown_preset(method: &str, params: &Value) -> Option<String> {
 }
 
 /// What the command `id`, given a preset ([`reads_preset`]), does with its two files, for the user
-/// who is asked: the file it writes and the one it reads the print settings from. A question with a
+/// who is asked: the file it writes (or the folder a sent one is kept in; without `copy_to` it goes to
+/// the slicer folder, which needs no naming) and the one it reads the print settings from. A question with a
 /// name that can't be shown as it is does not reach the user ([`unshown_preset`]); it has its control
 /// characters replaced, and of a longer one the end, which tells files apart.
 fn preset_question(id: &str, params: &Value) -> String {
@@ -631,7 +638,11 @@ fn preset_question(id: &str, params: &Value) -> String {
         let end = name.chars().skip(before).map(|c| if c.is_control() { char::REPLACEMENT_CHARACTER } else { c });
         (before > 0).then_some('\u{2026}').into_iter().chain(end).collect::<String>()
     };
-    tr!("ui.agent_chat_preset_question", command = id, path = &shown("path"), preset = &shown("preset"))
+    let written = written_key(id);
+    if id == "file.send_to_slicer" && params.get(written).is_none_or(Value::is_null) {
+        return tr!("ui.agent_chat_preset_send_question", command = id, preset = &shown("preset"));
+    }
+    tr!("ui.agent_chat_preset_question", command = id, path = &shown(written), preset = &shown("preset"))
 }
 
 /// The longest path a question shows whole, in characters: several times what Windows takes without
@@ -2084,7 +2095,38 @@ mod tests {
         }
     }
 
-    /// #36103 review: only the two commands that read a `preset` get the question about it. Another
+    /// (#34951) A send reads the print settings of a project too, so its question names the project, the
+    /// slicer, and the folder the file is kept in when it is given one, and "Always allow" for a plain
+    /// send does not cover it. A name that can't be shown whole is refused, the folder's as well.
+    #[test]
+    fn a_send_that_reads_a_preset_names_the_project_and_the_slicer() {
+        solidcraft_engine_app::install();
+        let id = "file.send_to_slicer";
+        let key = |params: &Value| asking_keys("engine.execute", &json!({"command": id, "params": params}), 0);
+        let plain = json!({"slicer": "orca"});
+        assert_eq!(key(&plain), [id]);
+        for (folder, says) in [
+            (None, "write a file with the print settings read from mine.3mf"),
+            (Some("prints"), "write prints, with the print settings read from mine.3mf"),
+        ] {
+            let mut params = json!({"slicer": "orca", "preset": "mine.3mf"});
+            if let Some(folder) = folder {
+                params["copy_to"] = json!(folder);
+            }
+            assert_eq!(key(&params), ["file.send_to_slicer (reads a preset)"]);
+            let Verdict::Ask(question) = exec(id, params) else { panic!("a send asks") };
+            assert!(question.contains(says) && question.ends_with("send to orca"), "{question}");
+        }
+        let unshown = "x".repeat(LONGEST_SHOWN_PATH + 1);
+        for (params, named) in [
+            (json!({"slicer": "orca", "preset": unshown}), "`preset`"),
+            (json!({"slicer": "orca", "preset": "mine.3mf", "copy_to": unshown}), "`copy_to`"),
+        ] {
+            assert!(matches!(exec(id, params), Verdict::Refuse(why) if why.contains(named)), "{named}");
+        }
+    }
+
+    /// #36103 review: only the commands that read a `preset` get the question about it. Another
     /// file command given one by mistake is still asked about by what it does use, its folder.
     #[test]
     fn a_preset_given_to_another_command_leaves_its_question_alone() {

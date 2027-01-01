@@ -369,6 +369,19 @@ name that places the same mesh, so the file grows with the number of different p
 in another colour, a mirrored body, an imported mesh, a body laid on its print face, and every body
 of a 3MF with face tags or a file sent with **Send to Slicer** keep a mesh of their own.
 
+A 3MF can take the **print settings of a Bambu Studio or OrcaSlicer project**. Tick **Print settings
+from a project** in the Save As Mesh window (3MF, with face tags or without) or in the Send to Slicer
+window, and choose a project 3MF that the slicer saved. The file then has that project's printer,
+filament and process, so the slicer opens it as its own project instead of asking for them again. The
+project you chose stays as it is, and none of its objects are copied. The parts stand in the middle of
+the project's bed; if the project names no bed, they stay where they are, and the status line says so.
+Send to Slicer shows the row only for a slicer that opens such projects: PrusaSlicer and Cura, for
+example, read just the shapes. A slicer does not arrange the objects of its own project, so SolidCraft
+lays the parts it sends out beside each other, 5 mm apart. To do the same in a saved file, tick **Lay out
+side by side** too (below). SolidCraft remembers the project for each saved design. Scripts give the
+project's path as `preset` to `file.export_3mf`, `file.save_mesh` and `file.send_to_slicer`, and an AI
+agent's request to use one asks first and names the project.
+
 **File → Send to Slicer** (also on the Insert tab's Files panel, and under **Export** in the right-click
 menu of a body) is the short way: it saves the selected bodies as a 3MF in millimetres, without face tags,
 and sends it to a slicer. It always asks which one and pre-selects the slicer you used last time,

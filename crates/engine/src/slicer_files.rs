@@ -138,17 +138,19 @@ const TMP_STEM_BYTES: usize = 200;
 /// Write `bytes` as `<stem>.<ext>` in `dir`: to a temporary name first, then renamed over the
 /// file, so the slicer never reads half a file. When the name can't be replaced (Windows keeps a
 /// file the slicer has open locked) the next free `<stem>-2.<ext>`, … is used; the flag says so.
-pub fn write(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<(PathBuf, bool)> {
-    write_with(dir, stem, ext, bytes, true)
+/// The file at `keep` is never replaced, its name is passed over: a slicer project someone saved over
+/// the file they were sent, whose print settings this one takes (#34951), keeps its own objects.
+pub fn write(dir: &Path, stem: &str, ext: &str, bytes: &[u8], keep: Option<&str>) -> io::Result<(PathBuf, bool)> {
+    write_with(dir, stem, ext, bytes, true, keep)
 }
 
 /// [`write`] into a folder the user chose: made if it is missing, and left with the permissions it
 /// has or is given by the system, not readable by its owner only.
-pub fn write_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<(PathBuf, bool)> {
-    write_with(dir, stem, ext, bytes, false)
+pub fn write_copy(dir: &Path, stem: &str, ext: &str, bytes: &[u8], keep: Option<&str>) -> io::Result<(PathBuf, bool)> {
+    write_with(dir, stem, ext, bytes, false, keep)
 }
 
-fn write_with(dir: &Path, stem: &str, ext: &str, bytes: &[u8], private: bool) -> io::Result<(PathBuf, bool)> {
+fn write_with(dir: &Path, stem: &str, ext: &str, bytes: &[u8], private: bool, keep: Option<&str>) -> io::Result<(PathBuf, bool)> {
     if private {
         make_private(dir)?;
     } else {
@@ -158,8 +160,12 @@ fn write_with(dir: &Path, stem: &str, ext: &str, bytes: &[u8], private: bool) ->
     let mut failure = None;
     for n in 1..=MAX_COPIES {
         let target = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") });
+        if keep.is_some_and(|keep| solidcraft_io::vfs::same_file(keep, &target.to_string_lossy())) {
+            continue;
+        }
         match std::fs::rename(&tmp, &target) {
-            Ok(()) => return Ok((target, n > 1)),
+            // (only a name that was locked makes it a numbered copy, not one passed over)
+            Ok(()) => return Ok((target, failure.is_some())),
             Err(e) => failure = Some(e),
         }
     }
@@ -335,8 +341,8 @@ mod tests {
         // Four-byte characters: the temporary name is cut between two of them.
         for stem in ["a".repeat(MAX_NAME_BYTES), "🔧".repeat(MAX_NAME_BYTES / 4)] {
             assert_eq!(check_name(&stem), Ok(()));
-            let (first, numbered) = write(&dir, &stem, "3mf", b"one").unwrap();
-            let (second, numbered_again) = write(&dir, &stem, "3mf", b"two").unwrap();
+            let (first, numbered) = write(&dir, &stem, "3mf", b"one", None).unwrap();
+            let (second, numbered_again) = write(&dir, &stem, "3mf", b"two", None).unwrap();
             assert_eq!((first.clone(), numbered, numbered_again), (second, false, false));
             assert_eq!(first.file_name().unwrap().to_string_lossy(), format!("{stem}.3mf"));
             assert_eq!(std::fs::read(&first).unwrap(), b"two");
@@ -348,8 +354,8 @@ mod tests {
     #[test]
     fn a_second_send_replaces_the_file_and_leaves_no_temporary_one() {
         let dir = scratch("replace");
-        let (first, numbered) = write(&dir, "part", "3mf", b"one").unwrap();
-        let (second, numbered_again) = write(&dir, "part", "3mf", b"two").unwrap();
+        let (first, numbered) = write(&dir, "part", "3mf", b"one", None).unwrap();
+        let (second, numbered_again) = write(&dir, "part", "3mf", b"two", None).unwrap();
         assert_eq!((first.clone(), numbered, numbered_again), (second, false, false));
         assert_eq!(std::fs::read(&first).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -366,7 +372,7 @@ mod tests {
     #[test]
     fn the_sweep_leaves_a_file_that_is_held() {
         let dir = scratch("held");
-        let (file, _) = write(&dir, "mark", "none", b"1").unwrap();
+        let (file, _) = write(&dir, "mark", "none", b"1", None).unwrap();
         let later = SystemTime::now() + KEEP + Duration::from_secs(60);
         let held = std::fs::File::options().read(true).write(true).open(&file).unwrap();
         held.try_lock().unwrap();
@@ -382,7 +388,7 @@ mod tests {
     #[test]
     fn a_file_made_in_place_of_the_one_opened_is_in_use() {
         let dir = scratch("replaced");
-        let (file, _) = write(&dir, "mark", "none", b"1").unwrap();
+        let (file, _) = write(&dir, "mark", "none", b"1", None).unwrap();
         let later = SystemTime::now() + KEEP + Duration::from_secs(60);
         let opened = std::fs::File::open(&file).unwrap();
         assert!(!in_use(&opened, &file, later, KEEP), "old, and the one there");
@@ -401,11 +407,34 @@ mod tests {
         let dir = scratch("locked");
         // A folder in the way stands in for a file the slicer holds open.
         std::fs::create_dir_all(dir.join("part.3mf/inside")).unwrap();
-        let (path, numbered) = write(&dir, "part", "3mf", b"data").unwrap();
+        let (path, numbered) = write(&dir, "part", "3mf", b"data", None).unwrap();
         assert!(numbered);
         assert_eq!(path.file_name().unwrap(), "part-2.3mf");
         assert_eq!(std::fs::read(&path).unwrap(), b"data");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// (#34951) The slicer project the print settings come from is not written over, in either folder,
+    /// also by another spelling of its path, and the file beside it is not said to be a numbered copy,
+    /// which is what a name the slicer holds open gives. The next file replaces the one beside it.
+    #[test]
+    fn the_project_the_settings_come_from_is_passed_over() {
+        for (tag, private) in [("keep-sent", true), ("keep-copy", false)] {
+            let dir = scratch(tag);
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("part.3mf"), b"the project").unwrap();
+            for keep in [dir.join("part.3mf"), dir.join("sub").join("..").join("part.3mf")] {
+                for bytes in [b"one", b"two"] {
+                    let (path, numbered) = write_with(&dir, "part", "3mf", bytes, private, Some(&keep.to_string_lossy())).unwrap();
+                    assert_eq!((path.file_name().unwrap().to_string_lossy().as_ref(), numbered), ("part-2.3mf", false), "{}", keep.display());
+                    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                }
+            }
+            assert_eq!(std::fs::read(dir.join("part.3mf")).unwrap(), b"the project");
+            let (path, _) = write_with(&dir, "part", "3mf", b"new", private, Some(&dir.join("other.3mf").to_string_lossy())).unwrap();
+            assert_eq!(path.file_name().unwrap(), "part.3mf", "another project's file is none of these names");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -430,7 +459,7 @@ mod tests {
     fn a_copy_makes_its_folder_and_does_not_make_it_private() {
         let root = scratch("copy");
         let dir = root.join("deeper");
-        let (path, numbered) = write_copy(&dir, "plate", "3mf", b"data").unwrap();
+        let (path, numbered) = write_copy(&dir, "plate", "3mf", b"data", None).unwrap();
         assert!(!numbered);
         assert_eq!(std::fs::read(&path).unwrap(), b"data");
         #[cfg(unix)]
@@ -470,7 +499,7 @@ mod tests {
         std::fs::write(&precious, b"keep me").unwrap();
         // The temporary name a replacing send would try first, planted as a link to a file of ours.
         std::os::unix::fs::symlink(&precious, dir.join(format!(".plate.stl.{}.0.tmp", std::process::id()))).unwrap();
-        let (path, _) = write_copy(&dir, "plate", "stl", b"mesh").unwrap();
+        let (path, _) = write_copy(&dir, "plate", "stl", b"mesh", None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"mesh");
         assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
         std::fs::remove_dir_all(dir).unwrap();
