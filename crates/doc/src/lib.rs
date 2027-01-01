@@ -67,7 +67,6 @@ pub mod face_anchor;
 pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
-pub use feature_refs::LeftOn;
 mod features;
 mod flush_join;
 pub use face_anchor::After;
@@ -186,6 +185,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
@@ -216,6 +216,7 @@ pub mod sketch_pmi;
 mod sketch_point_users;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
+pub use sheet_surface::LIES_OVER_ITSELF;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -391,6 +392,7 @@ pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::pattern_row_shown;
+pub use eval::plane_in_component;
 pub use eval::reconcile_component_patterns;
 pub use eval::resent_edge_path_names;
 pub use eval::resolve_sketch_pattern_rows;
@@ -443,10 +445,10 @@ pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
+pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
@@ -788,6 +790,26 @@ pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
 /// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
 pub fn reselect_lost(text: &str) -> Option<&str> {
     read_reselect(text)?.2
+}
+
+const MAKER: &str = ": it uses a face or edge made by `";
+const MAKER_FAILED: &str = "`, which failed; fix `";
+const MAKER_FIRST: &str = "` first, the pick is kept";
+
+/// What a feature says whose pick is on a face of the feature `maker`, where that one failed itself:
+/// said in place of a [`DocError::Reselect`], as picking again can't help until `maker` builds.
+pub fn maker_failed_message(feature: &str, maker: &str) -> String {
+    format!("{feature}{MAKER}{maker}{MAKER_FAILED}{maker}{MAKER_FIRST}")
+}
+
+/// The feature and the failed one of a [`maker_failed_message`], read back from its text: `None` for
+/// any other message.
+pub fn maker_failed_parts(text: &str) -> Option<(&str, &str)> {
+    let (feature, rest) = text.split_once(MAKER)?;
+    // The maker's name stands there twice, and may hold any words.
+    let names = rest.strip_suffix(MAKER_FIRST)?;
+    let maker = names.get(..names.len().checked_sub(MAKER_FAILED.len())? / 2)?;
+    (names.strip_prefix(maker)?.strip_prefix(MAKER_FAILED)? == maker).then_some((feature, maker))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";

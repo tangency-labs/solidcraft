@@ -14015,7 +14015,7 @@ fn a_loft_end_above_g0_on_a_face_follows_square_and_drafted_walls() {
 }
 
 /// What a loft's continuity is refused with: a word past g3 or not two of them, and beside an end
-/// angle, connectors or guide rails, which it does not take yet; the design is left as it was.
+/// angle or the strength of an end left at g0; the design is left as it was.
 #[test]
 fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
     let mut s = stock_and_small_circle();
@@ -14026,6 +14026,8 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
         json!({"continuity": "g1"}),
         json!({"continuity": ["fast", "g0"]}),
         json!({"continuity": ["g1", "g0"], "leave": [{"angle": 10}, null]}),
+        json!({"continuity": ["g1", "g0"], "leave": [null, {"strength": 1.5}]}),
+        json!({"continuity": ["g0", "g1"], "leave": [{"strength": 1.5}, null]}),
     ] {
         let e = s.execute("solid.loft", &neck_params(extra.clone())).unwrap_err().to_string();
         assert!(!e.is_empty(), "{extra}");
@@ -14033,17 +14035,139 @@ fn a_loft_s_continuity_is_refused_where_it_does_not_apply() {
     }
 }
 
-/// A loft with an end above g0 (#20545) shows no angle or strength arrows at either end: they
-/// measure against the loft without a continuity, which it then is not, as Surface Loft's.
+/// The strength of an end above g0 (#33518) scales how far the loft runs on square to its section,
+/// and stays with a saved design. Between circles of radius 20 at z = 0 and 30 at z = 40 every
+/// point leaves at `w L` along z, `L` = √(10² + 40²) its straight way to the other circle, and the
+/// wall is turned about the axis, so its volume is π ∫ r² z' du over its height z(u) and radius
+/// r(u):
+/// - both ends g1, at strengths v and w: r = 20 + 10 s with s = 3u² - 2u³, and
+///   z = 40 s + v L (u³ - 2u² + u) + w L (u³ - u²). ∫ r² ds = 1900/3, ∫ r² (3u² - 4u + 1) du =
+///   -1010/21, ∫ r² (3u² - 2u) du = 1090/21: V = π (76000/3 + L (1090 w - 1010 v) / 21), at v = w
+///   π (76000/3 + 80/21 w L).
+/// - the first alone: r = 20 + 10 u², z = w L u + (40 - w L) u²: ∫ r² du = 1660/3,
+///   V = π (76000/3 - 80 w L).
+/// - the last alone, from its end: r = 30 - 10 u²: ∫ r² du = 720, V = π (76000/3 + 260/3 w L).
 #[test]
-fn a_loft_with_an_end_above_g0_takes_no_end_arrows() {
+fn a_loft_end_above_g0_takes_a_strength() {
+    let mut s = Session::default();
+    for (name, z, radius) in [("Low", 0, 20), ("High", 40, 30)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let way = 1700.0_f64.sqrt();
+    let loft = |continuity: Value, leave: Value| {
+        let mut s = s.scratch();
+        let sections = json!([{"sketch": "Low"}, {"sketch": "High"}]);
+        run(&mut s, "solid.loft", json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"}));
+        s
+    };
+    // Both ends, each with its own strength; then one strength at both, or at one end alone.
+    let unequal = json!([{"strength": 0.5}, {"strength": 1.5}]);
+    let mut cases = vec![(json!(["g1", "g1"]), unequal, (1.5 * 1090.0 - 0.5 * 1010.0) / 21.0, true)];
+    for w in [0.5, 1.0, 1.5] {
+        let end = json!({"strength": w});
+        cases.push((json!(["g1", "g1"]), json!([end, end]), w * 80.0 / 21.0, w != 1.0));
+        cases.push((json!(["g1", "g0"]), json!([end, null]), w * -80.0, w != 1.0));
+        cases.push((json!(["g0", "g1"]), json!([null, end]), w * 260.0 / 3.0, w != 1.0));
+    }
+    for (continuity, leave, change, kept) in cases {
+        let mut made = loft(continuity.clone(), leave.clone());
+        let want = std::f64::consts::PI * (76000.0 / 3.0 + way * change);
+        let saved = made.doc.to_json();
+        assert_eq!(saved.contains("\"leave\""), kept, "a strength of 1 is not saved");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        for got in [volume(&mut made), volume(&mut reopened)] {
+            assert!((got / want - 1.0).abs() < 1e-6, "{continuity} {leave}: {got} for {want}");
+        }
+    }
+}
+
+/// The small tangent end gives V = pi (76000/3 - 80 w sqrt(1700)). Reversing
+/// the supplied sections puts the same tangent at the user's last end. Mirroring the
+/// planes exercises the builder's canonical reversal independently of that input order.
+#[test]
+fn a_loft_strength_that_crosses_its_cap_is_refused_without_changing_the_design() {
+    for height in [40, -40] {
+        let mut base = Session::default();
+        for (name, z, radius) in [("Low", 0, 20), ("High", height, 30)] {
+            run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+            run(&mut base, "sketch.finish", json!({}));
+        }
+        for last in [false, true] {
+            let sections = if last { json!([{"sketch": "High"}, {"sketch": "Low"}]) } else { json!([{"sketch": "Low"}, {"sketch": "High"}]) };
+            let params = |strength| {
+                let continuity = if last { json!(["g0", "g1"]) } else { json!(["g1", "g0"]) };
+                let leave = if last { json!([null, {"strength": strength}]) } else { json!([{"strength": strength}, null]) };
+                json!({"sections": sections, "continuity": continuity, "leave": leave, "operation": "new"})
+            };
+            let mut good = base.scratch();
+            run(&mut good, "solid.loft", params(1.8));
+            let want = std::f64::consts::PI * (76000.0 / 3.0 - 80.0 * 1.8 * 1700.0_f64.sqrt());
+            assert!((volume(&mut good) - want).abs() < 0.01);
+            for strength in [2.0, 2.2, 2.95] {
+                let mut s = base.scratch();
+                let before = s.doc.to_json();
+                let bodies = s.model.state().bodies.len();
+                let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+                assert!(message.contains(if last { "last section" } else { "first section" }), "{message}");
+                assert!(message.contains(&format!("strength {strength}")), "{message}");
+                assert!(message.contains("lower the strength") && message.contains("farther apart"), "{message}");
+                assert_eq!(s.doc.to_json(), before);
+                assert_eq!(s.model.state().bodies.len(), bodies);
+            }
+        }
+    }
+}
+
+/// Off-axis sections use a speed field around the circle, rather than the coaxial
+/// length sqrt(1700). The cap-crossing derivation is in the sweep regression.
+#[test]
+fn an_offset_loft_strength_that_crosses_the_cap_leaves_the_design_unchanged() {
+    let mut base = Session::default();
+    for (name, z, x, radius) in [("Low", 0, 0, 20), ("High", 40, 25, 30)] {
+        run(&mut base, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut base, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+        run(&mut base, "sketch.finish", json!({}));
+    }
+    let params = |strength| {
+        json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}],
+        "continuity": ["g1", "g0"], "leave": [{"strength": strength}, null], "operation": "new"})
+    };
+    let mut good = base.scratch();
+    run(&mut good, "solid.loft", params(1.4));
+    assert!(volume(&mut good) > 0.0);
+    for strength in [1.7, 1.8, 1.9, 2.0, 2.2, 2.95] {
+        let mut s = base.scratch();
+        let before = s.doc.to_json();
+        let bodies = s.model.state().bodies.len();
+        let message = s.execute("solid.loft", &params(strength)).unwrap_err().to_string();
+        assert!(message.contains("first section") && message.contains(&format!("strength {strength}")), "{message}");
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(s.model.state().bodies.len(), bodies);
+    }
+}
+
+/// A loft with an end above g0 (#20545) shows no angle arrow at either end, which measures against
+/// the loft without a continuity. The end above g0 takes a strength (#33518), its arrow square to
+/// the section's plane as the loft leaves there; the end left at g0 takes none.
+#[test]
+fn a_loft_end_above_g0_has_a_strength_arrow_alone() {
     let s = square_and_circle();
     let plain = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({}))).unwrap();
     assert!(plain.ends.iter().all(|e| e.angle_refused.is_none() && e.strength_refused.is_none()), "{:?}", plain.ends);
     for continuity in [json!(["g1", "g0"]), json!(["g0", "g3"])] {
         let h = s.loft_handles("solid.loft", &square_to_circle_params("solid.loft", json!({"continuity": continuity}))).unwrap();
         assert_eq!(h.ends.len(), 2);
-        assert!(h.ends.iter().all(|e| e.angle_refused.is_some() && e.strength_refused.is_some()), "{continuity}: {:?}", h.ends);
+        assert!(h.ends.iter().all(|e| e.angle_refused.is_some()), "{continuity}: {:?}", h.ends);
+        for (end, g) in h.ends.iter().zip(continuity.as_array().unwrap()) {
+            assert_eq!(end.strength_refused.is_none(), g != "g0", "{continuity}: {end:?}");
+            if g != "g0" {
+                let (arrow, normal) = (Vec3::from(end.direction.unwrap()), Vec3::from(end.normal.unwrap()));
+                assert!(arrow.dist(normal) < 1e-9, "{continuity}: {end:?}");
+            }
+        }
     }
 }
 
