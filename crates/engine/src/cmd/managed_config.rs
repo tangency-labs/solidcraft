@@ -12,14 +12,17 @@ const SIGN: TypedContract<SignParams> = TypedContract::new();
 const VERIFY: TypedContract<VerifyParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("config.keygen", "Create Configuration Signing Key", crate::checked!("config.keygen", keygen))
+        .icon("shield")
         .noundo()
         .contract(&KEYGEN)
         .output(output_schema_for::<ConfigReply>),
     CommandSpec::new("config.sign", "Sign Configuration", crate::checked!("config.sign", sign))
+        .icon("shield")
         .noundo()
         .contract(&SIGN)
         .output(output_schema_for::<ConfigReply>),
     CommandSpec::new("config.verify", "Verify Configuration", crate::checked!("config.verify", verify))
+        .icon("shield")
         .noundo()
         .contract(&VERIFY)
         .output(output_schema_for::<ConfigReply>),
