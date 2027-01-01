@@ -1874,7 +1874,7 @@ fn move_until_contact(s: &mut Session, p: &Value, id: u64, cmd: &str) -> Result<
     {
         return Err(bad(cmd, format!("`until_contact` moves along `translate` only, not with `{k}`")));
     }
-    if bool_(p, "capture") == Some(false) {
+    if !optional_flag(p, "capture", true, cmd)? {
         return Err(bad(cmd, "`until_contact` captures the move: leave out `capture: false`"));
     }
     if p.get("translate").is_none_or(Value::is_null) {

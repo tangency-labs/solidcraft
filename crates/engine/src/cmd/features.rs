@@ -5486,7 +5486,7 @@ fn fillet_at_marker(s: &mut Session, p: &Value) -> Result<Value> {
     // What a round bigger than a face beside its edge does at that face's far edge: a new
     // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
     let overflow = overflow_param(p, cmd)?.unwrap_or(solidcraft_doc::FilletOverflow::NEW);
-    let tangent_chain = bool_(p, "tangent_chain").unwrap_or(!full_round && !between);
+    let tangent_chain = optional_flag(p, "tangent_chain", !full_round && !between, cmd)?;
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
     {

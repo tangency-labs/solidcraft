@@ -29419,6 +29419,12 @@ fn a_flag_that_is_neither_true_nor_false_is_refused_not_read_as_on() {
     assert!(!package.exists());
     refused(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
     refused(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 1, "tangent_chain": "false"}), "tangent_chain");
+    // Faces picked in place of edges read the flag on another path.
+    refused(&mut s, "solid.fillet", json!({"faces": [[20, 10, 10]], "radius": 1, "tangent_chain": "false"}), "tangent_chain");
+    // `"false"` made the capturing move the caller asked not to make.
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].clone();
+    let until = json!({"occurrence": part, "translate": [1, 0, 0], "until_contact": {}, "capture": "false"});
+    refused(&mut s, "occurrence.move", until, "capture");
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
     let line = run(&mut s, "sketch.line", json!({"points": [[0, 40], [30, 40]]}))["created"]["curves"][0].clone();
     refused(&mut s, "sketch.offset", json!({"curves": [line.clone()], "distance": 3, "chain": "false"}), "chain");
