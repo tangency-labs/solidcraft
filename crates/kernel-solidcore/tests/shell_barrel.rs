@@ -1078,6 +1078,21 @@ fn issue_42861_a_cut_hourglass_shell_is_decided_on_the_wall_as_the_merge_trims_i
     assert_passes_axis_42861("two necks", shell(&two, &[Vec3::new(3.0964222709432168, 0.9578356525012872, 80.0)], 1.726), 0.441370);
 }
 
+#[test]
+fn issue_42861_the_neck_alone_thickened_both_ways_past_the_axis_is_refused() {
+    // the neck's cubic of hourglass_42861 alone, revolved whole into a sheet (radius 0.441369575522486 at z 20, where its
+    // tangent runs along the axis), thickened 1.726 both ways: the inner wall is the sheet's offset by 0.863, which at the
+    // neck stands 0.863 - 0.441369575522486 = 0.421630 behind the axis, so it passes through the axis all round. Refused,
+    // naming the neck's least radius r / n_r, 0.441370. Main builds a solid here whose inner wall passes the axis by
+    // that 0.421630 on every meridian
+    let p = Vec2::new;
+    let (r, a) = (8.10296242787002, -2.1124947085933585);
+    let neck = Seg2::Cubic { p0: p(r, 0.0), p1: p(a, 13.084311217820886), p2: p(a, 29.19404257183763), p3: p(r, 40.0) };
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let sheet = surfaces::revolve_sheet_whole_curves(&plane, &[vec![neck]], Vec2::ZERO, Vec2::Y, 0.0, 2.0 * PI, &|_, _| false).unwrap();
+    assert_passes_axis_42861("neck, 1.726 both ways", thicken(&sheet, 1.726, true), 0.441370);
+}
+
 /// #42861's stem part: a disc of radius 10 from z 0 to 5 and on it a stem from z 5 to 15 whose side is the cubic Bezier
 /// (e, 5), (a, 25/3), (a, 35/3), (e, 15), closed by the axis and revolved whole, each segment its own face. The thin stem:
 /// e 0.5, a 0.45 (radius 0.5 - 0.15 t(1 - t), 0.4625 at z 10); the waisted stem: e 1, a 1/15 (radius 1 - 2.8 t(1 - t),
