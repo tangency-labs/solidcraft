@@ -4240,7 +4240,7 @@ fn floors_in_bends(
         }
         let floor = crate::sheet_surface_convert::planar_face(now, qb, f, tol).and_then(|(_, out)| {
             let at = Plane::new(sk.flat.shift + sk.flat.z * height, sk.flat.x, sk.flat.y)?;
-            Some((crate::sheet_surface_convert::face_region(now, qb, &at, out, f, tol)?, out.dot(sk.flat.z) > 0.0))
+            Some((crate::sheet_surface_convert::face_region(now, qb, &at, out, f, tol)?, !cad_geom::facing::opposed(out, sk.flat.z)))
         });
         let Some((floor, far)) = floor else { return Err(format!("a face of the sheet's body at depth {height:.3} can't be read")) };
         let depth = if far { t - height } else { height };
