@@ -2042,6 +2042,7 @@ struct BodyEdgeMeta {
     display_only: bool,
     seams: Vec<bool>,
     smooth_edges: Vec<bool>,
+    sharp_edges: Vec<bool>,
     edge_faces: Vec<Vec<u32>>,
     paths: Vec<Vec<u32>>,
 }
@@ -2055,15 +2056,26 @@ enum EdgeGroupMap<'a> {
 /// Populate B-rep periodic-seam and G1-tangent smooth-edge flags on an export `mesh`.
 /// [`solidcraft_kernel::Body::export_mesh_with`] leaves display edge flags unset; flagging here
 /// only when `feature_edges` is requested keeps default exports untouched while excluding periodic
-/// seams and internal G1 fillet rails from emitted `l` feature edges.
+/// seams and internal G1 fillet rails from emitted `l` feature edges and preserving measured
+/// sub-0.5° B-rep creases (`mesh.sharp_edges`).
 fn flag_export_feature_edges(body: &solidcraft_kernel::Body, mesh: &mut Mesh) {
     if mesh.display_only_edges || body.is_mesh() {
         return;
     }
     body.flag_mesh_edges(mesh);
     let tangent = body.tangent_joins(mesh);
-    mesh.smooth_edges =
-        (0..mesh.edges.len()).map(|e| mesh.smooth_edges.get(e).copied().unwrap_or(false) || tangent.get(e).copied().unwrap_or(false)).collect();
+    let n = mesh.edges.len();
+    let mut smooth_edges = Vec::with_capacity(n);
+    let mut sharp_edges = Vec::with_capacity(n);
+    for e in 0..n {
+        let is_tangent = tangent.get(e).copied().unwrap_or(false);
+        let is_sharp = !is_tangent && mesh.sharp_edges.get(e).copied().unwrap_or(false);
+        let is_smooth = is_tangent || (!is_sharp && mesh.smooth_edges.get(e).copied().unwrap_or(false));
+        smooth_edges.push(is_smooth);
+        sharp_edges.push(is_sharp);
+    }
+    mesh.smooth_edges = smooth_edges;
+    mesh.sharp_edges = sharp_edges;
 }
 
 /// Collect unique undirected 0-based vertex-pair segments `[u, v]` along the selected B-rep edges
@@ -2072,11 +2084,12 @@ fn flag_export_feature_edges(body: &solidcraft_kernel::Body, mesh: &mut Mesh) {
 /// An edge is retained when it is not a display-only mesh outline and is either:
 /// - a non-seam open sheet boundary (`edge_faces.len() == 1`),
 /// - a boundary between two distinct exported face groups (`groups`), or
-/// - a non-seam, non-smooth B-rep crease (`!seams[e] && !smooth_edges[e]`).
+/// - a non-seam B-rep crease (`!seams[e] && (sharp_edges[e] || !smooth_edges[e])`).
 fn collect_feature_edge_segments(
     display_only: bool,
     seams: &[bool],
     smooth_edges: &[bool],
+    sharp_edges: &[bool],
     edge_faces: &[Vec<u32>],
     paths: &[Vec<u32>],
     groups: EdgeGroupMap<'_>,
@@ -2089,6 +2102,7 @@ fn collect_feature_edge_segments(
     for (e, path) in paths.iter().enumerate() {
         let is_seam = seams.get(e).copied().unwrap_or(false);
         let is_smooth = smooth_edges.get(e).copied().unwrap_or(false);
+        let is_sharp = sharp_edges.get(e).copied().unwrap_or(false);
         let incident = edge_faces.get(e).map(Vec::as_slice).unwrap_or(&[]);
         let open_boundary = !is_seam && incident.len() == 1;
         let group_boundary = match groups {
@@ -2103,7 +2117,7 @@ fn collect_feature_edge_segments(
                 }
             }
         };
-        let sharp_brep_edge = !is_seam && !is_smooth;
+        let sharp_brep_edge = !is_seam && (is_sharp || !is_smooth);
         if !(open_boundary || group_boundary || sharp_brep_edge) {
             continue;
         }
@@ -2247,9 +2261,23 @@ fn prepare_grouped_mesh(
             weld_closed_lines(&m.positions, raw_tris, &source, tracked_lines, weld_eps(&b.body), topology_check(&b.body), false);
         n.extend(welded_note(&b.name, note, &positions, &triangles, false));
         let edge_meta = if feature_edges {
-            BodyEdgeMeta { display_only: m.display_only_edges, seams: m.seams, smooth_edges: m.smooth_edges, edge_faces: m.edge_faces, paths }
+            BodyEdgeMeta {
+                display_only: m.display_only_edges,
+                seams: m.seams,
+                smooth_edges: m.smooth_edges,
+                sharp_edges: m.sharp_edges,
+                edge_faces: m.edge_faces,
+                paths,
+            }
         } else {
-            BodyEdgeMeta { display_only: true, seams: Vec::new(), smooth_edges: Vec::new(), edge_faces: Vec::new(), paths: Vec::new() }
+            BodyEdgeMeta {
+                display_only: true,
+                seams: Vec::new(),
+                smooth_edges: Vec::new(),
+                sharp_edges: Vec::new(),
+                edge_faces: Vec::new(),
+                paths: Vec::new(),
+            }
         };
         Ok(((positions, triangles, origin, raw_tri_faces, edge_meta), n))
     })?;
@@ -2292,6 +2320,7 @@ fn prepare_grouped_mesh(
                     edge_meta.display_only,
                     &edge_meta.seams,
                     &edge_meta.smooth_edges,
+                    &edge_meta.sharp_edges,
                     &edge_meta.edge_faces,
                     &edge_meta.paths,
                     EdgeGroupMap::ByTable(&face_to_group),
@@ -2348,6 +2377,7 @@ fn prepare_grouped_mesh(
                 edge_meta.display_only,
                 &edge_meta.seams,
                 &edge_meta.smooth_edges,
+                &edge_meta.sharp_edges,
                 &edge_meta.edge_faces,
                 &edge_meta.paths,
                 EdgeGroupMap::PerFace,
@@ -2729,6 +2759,7 @@ fn mesh_text(
             mesh.display_only_edges,
             &mesh.seams,
             &mesh.smooth_edges,
+            &mesh.sharp_edges,
             &mesh.edge_faces,
             &paths,
             EdgeGroupMap::WholeBody,
@@ -8616,6 +8647,19 @@ ENDSEC;END-ISO",
             let (za, zb) = (cyl_verts[ids[0] - 1].z, cyl_verts[ids[1] - 1].z);
             assert!((za - zb).abs() < 1e-12, "axial periodic seam leaked into feature edges: z=({za}, {zb})");
         }
+
+        // A measured shallow (< 0.5°) B-rep crease has both `smooth_edges` (display threshold) and
+        // `sharp_edges` set; it must still be emitted, while smooth non-sharp joins and seams stay out.
+        let shallow_segments = collect_feature_edge_segments(
+            false,
+            &[false, false, true],
+            &[true, true, false],
+            &[true, false, true],
+            &[vec![0, 1], vec![0, 1], vec![0]],
+            &[vec![0, 1], vec![1, 2], vec![2, 3]],
+            EdgeGroupMap::WholeBody,
+        );
+        assert_eq!(shallow_segments, vec![[0, 1]]);
     }
 
     #[test]

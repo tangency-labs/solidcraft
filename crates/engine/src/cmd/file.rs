@@ -10182,7 +10182,7 @@ Shape { geometry Box { size 2 2 2 } }",
             .execute("named_selection.save", &json!({"name": "outlet", "items": [{"type": "face", "body": "Channel", "point": [100, 100, 150]}]}))
             .unwrap();
         let filleted_path = at("filleted_edges.obj");
-        filleted
+        let filleted_reply = filleted
             .execute(
                 "file.export_obj",
                 &json!({
@@ -10195,6 +10195,8 @@ Shape { geometry Box { size 2 2 2 } }",
                 }),
             )
             .unwrap();
+        let filleted_edge_count = filleted_reply["feature_edges"].as_u64().unwrap() as usize;
+        assert!(filleted_edge_count > 0, "expected feature_edges on filleted channel: {filleted_reply}");
         let f_txt = std::fs::read_to_string(&filleted_path).unwrap();
         let f_verts: Vec<[f64; 3]> = f_txt
             .lines()
@@ -10205,14 +10207,30 @@ Shape { geometry Box { size 2 2 2 } }",
             })
             .collect();
         // The two G1 tangent rails lie at (y = 0.02 m, z = 0) and (y = 0, z = 0.02 m) spanning x in [0, 0.1]:
-        // no `l` segment may connect two vertices along either internal tangent rail.
+        // no `l` segment may connect two vertices along either internal tangent rail, while both curved
+        // inlet (x = 0) and outlet (x = 0.1 m) fillet boundary arcs must remain present.
+        let mut f_l_count = 0usize;
+        let mut inlet_arc_segs = 0usize;
+        let mut outlet_arc_segs = 0usize;
+        let on_fillet_arc_interior = |p: [f64; 3]| p[1] > 1e-4 && p[1] < 0.02 - 1e-4 && p[2] > 1e-4 && p[2] < 0.02 - 1e-4;
         for line in f_txt.lines().filter_map(|l| l.strip_prefix("l ")) {
+            f_l_count += 1;
             let ids: Vec<usize> = line.split_whitespace().map(|t| t.parse().unwrap()).collect();
             let (pa, pb) = (f_verts[ids[0] - 1], f_verts[ids[1] - 1]);
             let on_rail_1 = (pa[1] - 0.02).abs() < 1e-9 && pa[2].abs() < 1e-9 && (pb[1] - 0.02).abs() < 1e-9 && pb[2].abs() < 1e-9;
             let on_rail_2 = pa[1].abs() < 1e-9 && (pa[2] - 0.02).abs() < 1e-9 && pb[1].abs() < 1e-9 && (pb[2] - 0.02).abs() < 1e-9;
             assert!(!(on_rail_1 || on_rail_2) || (pa[0] - pb[0]).abs() < 1e-9, "internal G1 fillet rail leaked into feature edges: {pa:?} -> {pb:?}");
+            if on_fillet_arc_interior(pa) || on_fillet_arc_interior(pb) {
+                if pa[0].abs() < 1e-6 && pb[0].abs() < 1e-6 {
+                    inlet_arc_segs += 1;
+                } else if (pa[0] - 0.1).abs() < 1e-6 && (pb[0] - 0.1).abs() < 1e-6 {
+                    outlet_arc_segs += 1;
+                }
+            }
         }
+        assert_eq!(f_l_count, filleted_edge_count);
+        assert!(inlet_arc_segs > 0, "curved inlet fillet boundary arc missing from feature edges");
+        assert!(outlet_arc_segs > 0, "curved outlet fillet boundary arc missing from feature edges");
 
         // `named_selections` or `face_names` without `solids` infers `solids: "named"`.
         let inferred_obj = at("cavity_inferred.obj");
