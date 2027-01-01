@@ -5123,6 +5123,118 @@ fn record_of(read: &Value) -> Value {
     record
 }
 
+#[test]
+fn dimension_placement_defaults_to_the_docked_panel() {
+    let (mut h, _) = holed_plate_dimensioning();
+    assert!(crate::drawing_workspace::inspector_visible(&h.app));
+    assert!(crate::scenario::rect_of("dialog:card").is_none());
+    let before = h.app.session.undo.len();
+    click_paper(&mut h, 125.0, 175.0);
+    assert!(crate::drawing_workspace::dimension::has_picks(&h.app));
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_dimension(&h.app));
+    assert_eq!(h.app.session.undo.len(), before);
+}
+
+#[test]
+fn dimension_finish_waits_for_a_preview_then_places_it_once() {
+    use crate::drawing_workspace::{dimension, finish_tool, placing_dimension};
+    let (mut h, _) = holed_plate_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
+    let count = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let before = (count(&h), h.app.session.undo.len());
+    click_paper(&mut h, 125.0, 175.0);
+    // Changing the option invalidates the preview until the pointer returns to the sheet.
+    assert!(dimension::set_overall(&mut h.app, true));
+    h.app.status = None;
+    assert!(!finish_tool(&mut h.app));
+    assert!(placing_dimension(&h.app) && dimension::has_picks(&h.app));
+    assert_eq!(status(&h), Some(tr!("ui.drawing_dimension_tool.place")));
+    assert_eq!((count(&h), h.app.session.undo.len()), before);
+
+    h.step(&json!({"move": on_screen(140.0, 160.0)})).unwrap();
+    h.frames(2);
+    finish_leaves(&mut h, placing_dimension);
+    assert_eq!((count(&h), h.app.session.undo.len()), (before.0 + 1, before.1 + 1));
+}
+
+#[test]
+fn dimension_finish_keeps_both_picks_and_reports_a_refused_preview() {
+    use crate::drawing_workspace::{dimension, placing_dimension};
+    let mut h = rod_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
+    let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
+    h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
+    h.frames(2);
+    let why = dimension::refusal(&h.app).unwrap().to_owned();
+    h.app.status = None;
+    crate::test_support::click(&mut h, "dialog:cancel"); // The placing card's Finish.
+    assert!(placing_dimension(&h.app) && in_a_card(&h));
+    assert_eq!(dimension::picked_shapes(&h.app).len(), 2);
+    assert_eq!(status(&h), Some(why.as_str()));
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before);
+}
+
+/// The Dimension card has the docked panel's direction rows, in the same order, and they set the same
+/// way: Rotated along the plate's left edge, picked for it, measures that edge's 20 mm.
+#[test]
+fn dimension_card_measures_the_way_its_direction_rows_say_as_the_docked_panel_does() {
+    for card in [false, true] {
+        let (mut h, _) = holed_plate_dimensioning();
+        h.app.preferences.drawing_dimension_card = card;
+        h.frames(3);
+        assert_eq!(in_a_card(&h), card);
+        assert!(h.widget("Pick edge").is_none(), "only Rotated has its angle and Pick edge");
+        h.step(&json!({"widget": "Auto"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Rotated"})).unwrap();
+        h.frames(3);
+        let rows = ["Rotated", "Angle", "Pick edge", tr!("ui.drawing_dimension_tool.prefer_hidden")];
+        let down: Vec<f64> = rows.iter().map(|row| h.widget(row).unwrap_or_else(|| panic!("card {card}: no {row}"))[1]).collect();
+        assert!(down.is_sorted_by(|a, b| a < b), "card {card}: {down:?}");
+
+        let told = |id: &str| crate::scenario::rect_of(&format!("dialog:report:{id}")).is_some();
+        assert!(!told("ui.drawing_dimension_tool.not_an_angle"));
+        h.step(&json!({"widget": "Pick edge"})).unwrap();
+        h.frames(2);
+        click_paper(&mut h, 115.0, 180.0);
+        assert!(!crate::drawing_workspace::dimension::has_picks(&h.app), "card {card}: the edge gives the way, it isn't picked");
+        let read = dimension_of(&mut h, &[(115.0, 180.0)], (105.0, 180.0));
+        assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "card {card}: {read}");
+    }
+}
+
+/// The Dimension card's Angle field takes what is typed: words are refused in the card and by
+/// Finish, which keeps the pick, and 30 degrees measures the plate's 100 mm edge along that way.
+#[test]
+fn dimension_card_takes_a_typed_angle() {
+    use crate::drawing_workspace::dimension::choose_rotated;
+    let (mut h, _) = holed_plate_dimensioning();
+    h.app.preferences.drawing_dimension_card = true;
+    choose_rotated(&mut h.app);
+    h.frames(3);
+    click_paper(&mut h, 125.0, 175.0);
+    let before = dimension_ids(&h);
+    for (typed, wrong) in [("thirty", true), ("30", false)] {
+        h.run(&json!([{"click": {"handle": "drawing:dimension:angle"}}, {"key": "A", "cmd": true}, {"text": typed}])).unwrap();
+        h.frames(3);
+        assert_eq!(crate::scenario::rect_of("dialog:report:ui.drawing_dimension_tool.not_an_angle").is_some(), wrong, "{typed}");
+        if wrong {
+            h.app.status = None;
+            crate::test_support::click(&mut h, "dialog:cancel"); // The placing card's Finish.
+            assert_eq!(status(&h), Some(tr!("ui.drawing_dimension_tool.not_an_angle")));
+            assert!(crate::drawing_workspace::dimension::has_picks(&h.app) && in_a_card(&h));
+            assert_eq!(dimension_ids(&h), before);
+        }
+    }
+    click_paper(&mut h, 140.0, 160.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 100.0 * cad_geom::det::sin_cos(30f64.to_radians()).1).abs() < 1e-6, "{read}");
+}
+
 /// Enter places the dimension the picks make where its preview is, as a click there does (#22661):
 /// the plate's bottom edge, then Enter with the pointer above the view, off every edge. It is the
 /// same dimension a click at that place adds, the picks are gone and the tool is still in hand.
@@ -11076,6 +11188,67 @@ fn perforation_omissions_are_localised_on_the_sheet() {
     assert!(words(&Status::Drawn, Some(&invalid), false)[0].contains("ungültig"));
 }
 
+/// The section is current even though two pins stayed whole. Its warning is painted
+/// on screen, stays beside Needs update, and never replaces a drawing failure.
+#[test]
+fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
+    use solidcraft_engine::drawing_view::UncutBodies;
+    // This test can be the first UI call in a fresh process.
+    crate::i18n::install();
+    let ctx = egui::Context::default();
+    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
+    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
+    let mut view = drawing_scene::ViewState {
+        view: 7,
+        status: Status::Drawn,
+        stats: None,
+        why: None,
+        uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
+        cuts_nothing: false,
+        label: None,
+        hatches: Vec::new(),
+        unhatched: Vec::new(),
+        records: None,
+        left_out: None,
+    };
+    let paint = |state: &drawing_scene::ViewState, stale: &[u64]| {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
+        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let out = frame_on(&ctx, input, |ui| {
+            let (_, labels) = view_states(ui.painter(), &OnScreen::for_test(), std::slice::from_ref(state), stale, &objects);
+            for (rect, text, colour, id) in labels {
+                say(ui.painter(), rect, text, colour, id);
+            }
+        });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                let bounds = text.visual_bounding_rect();
+                assert!(canvas.contains_rect(bounds), "the whole label must be visible: {bounds:?} in {canvas:?}");
+            }
+        }
+        texts(&out.shapes).join(" ")
+    };
+    let current = paint(&view, &[]);
+    let stale = paint(&view, &[7]);
+    for label in [&current, &stale] {
+        assert!(label.contains("Warning — parts shown uncut"), "{label}");
+        assert!(label.contains("(2)"), "{label}");
+        assert!(label.contains("Pin ×2"), "{label}");
+    }
+    assert!(!current.contains("Needs update"), "{current}");
+    assert!(stale.contains("Needs update"), "{stale}");
+    view.status = Status::Failed("too many lines".into());
+    let failed = paint(&view, &[]);
+    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
+    view.status = Status::Drawn;
+    let long = "W".repeat(32);
+    view.uncut_bodies = Some(Arc::new(UncutBodies { count: 1, names: long.clone() }));
+    let wrapped = paint(&view, &[]);
+    assert!(wrapped.contains("(1)") && wrapped.contains(&long), "{wrapped}");
+    view.uncut_bodies = None;
+    assert!(paint(&view, &[]).is_empty());
+}
+
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
 /// sheet page is empty; outside Drawing there is none either.
 #[test]
@@ -11936,12 +12109,25 @@ fn a_selected_view_that_cant_be_drawn_shows_its_accent_box_over_its_state() {
     let front = front["view"].as_str().unwrap().to_owned();
     let line = json!({"kind": "full", "points": [[50, -10], [50, 30]], "arrows": "left"});
     let section = h.app.run("drawing.view.section", json!({"parent": front, "line": line})).unwrap();
-    // A shaded section can't be drawn yet: the section follows its parent's new style.
+    // A file can hold an aligned section, which cannot yet be drawn. A full section
+    // now follows its parent's shading without failing.
+    use solidcraft_engine::doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
+    use solidcraft_engine::doc::drawing::view::ViewKind;
+    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
+    h.app
+        .session
+        .edit_drawing("drawing.view.edit", |d| {
+            let points = vec![Vec2::new(50.0, -10.0), Vec2::new(50.0, 10.0), Vec2::new(70.0, 30.0)];
+            let v = d.views.iter_mut().find(|v| v.id == object).unwrap();
+            let ViewKind::Section { line, .. } = &mut std::sync::Arc::make_mut(v).kind else { panic!("expected a section") };
+            *line = CuttingLine::new(SectionKind::Aligned, points, ArrowSide::Left).unwrap();
+            Ok(())
+        })
+        .unwrap();
     h.app.run("drawing.view.edit", json!({"view": front, "set": {"visual_style": "shaded"}})).unwrap();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
-    let object = solidcraft_engine::doc::ids::decode(section["view"].as_str().unwrap()).unwrap();
     h.app.run("select.set", json!({"items": [Sel::Drawing { drawing, object }]})).unwrap();
     h.frames(2);
     let t = Tokens::get();

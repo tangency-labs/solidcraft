@@ -153,12 +153,12 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: [curve ids in order; an entry {sketch, curve} is a curve of that sketch, so the path may join curves of several sketches (#16168)]; ",
             "path_body?: body name; ",
             "path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); ",
-            "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction); ",
-            "twist?: angle expr (the profile turns this much about the path over its length; within 4 turns); ",
+            "orientation?: perpendicular (default: square to the path, turning with it) | parallel (as drawn: the profile moves without turning; the path must keep crossing its plane) | [x,y,z] (square to the path, its turn about the path fixed by this direction) | {faces: [points on faces], body: name, angle?: angle expr} (square to the path, its turn about the path fixed by the faces of that body the path lies on: the profile keeps the angle to their normal it has at the start, turned by `angle` there (default 0, right hand about the path); refused where the path is more than 0.01 mm off the faces, runs along the edge between two of them, or crosses a sharp one at a slant); ",
+            "twist?: angle expr (the profile turns this much about the path over its length; within 50 turns); ",
             "scale?: expr (the profile's scale at the end, linear along the path; 0.01…100); ",
-            "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
+            "rails?: [{sketch?: sketch (default path_sketch), curves: [curve ids in order; a piece {edge: [x,y,z], body?} is an edge of a body, included in a new 3D sketch as a linked curve]}] (guide rails, one or two, each meeting every plane square to the path once along it, from the end nearest the path's start: one rail turns the profile so its point where the rail starts stays on the rail and scales it with the rail's distance from the path; two rails carry it between them, its points where they start staying on both; rails take the default orientation, no twist and no scale, and a path without sharp corners); ",
             "rail_fit?: scale (default: the profile grows and shrinks evenly) | stretch (only across to the rail, between the rails); ",
-            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails or a direction sweep as before either way); ",
+            "whole_curves?: bool (default true: each run of spans of one spline or ellipse, and of lines in one straight line, is one wall, as solid.extrude's walls are; false: a wall per segment, as sweeps saved before it keep; a twist, scale, rails, a direction or faces sweep as before either way); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets?",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -169,13 +169,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
             "sections: [{sketch, profiles?} | {sketch, profiles_3d: [index]} (one flat loop of a 3D sketch, as sketch.inspect lists them: the loop's own curves in its own plane, with the loops inside it as holes; a section on a sketch with no profile in its plane and one flat 3D loop takes that loop; not with connectors, end angles or an apex) | {sketch, point: id, tip?: pointed|tangent} (the loft closes at the sketch point: pointed, the default, in an apex; tangent in a dome that reaches the point tangent to the plane through it parallel to the profile's sketch plane, not with rails) | {face: [x,y,z], body?} (a planar face of a body: its outline, which follows the face)] (2…50, in order; matching hole counts, no holes at an apex); ",
-            "rails?: [{sketch, curves: [ids in order]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
+            "rails?: [{sketch, curves: [ids in order; a piece {edge: [x,y,z], body?} is an edge of a body, included in a new 3D sketch as a linked curve]}] (1…16 guide rails from the first section to the last, through every section's outline: the loft follows them between the sections, passing through every rail; not with sections that have holes; to an apex too); ",
             "rail_fit?: scale|stretch (one or two rails; with three or more it has no effect: each section is warped between them to pass through them all; default scale: with one rail the sections grow evenly with the rail's distance from their middle, with two with the distance between the rails; stretch: only that way. A side whose edge lies in one plane in every section (within 1e-9 of the loft's size; a half body's face on its symmetry plane, a flat bottom) stays in that plane when one of one or two rails lies in it (planes in at most two directions): the sections are sized along and across the plane instead of turned: with one rail as rail_fit says (scale: the rail's size both ways; stretch: each way its share of the stretch toward the rail), with two rails each way by their distance that way, and rail_fit only decides a way the two rails do not set; where that sizing cannot keep every such plane and follow the rails the sections turn as described: a rail crossing a kept plane, two rails almost level (under 1/1000 of their distance) along a way they move apart, two kept planes almost parallel (within 1e-6 rad) or crossing at under about 1e-3 rad (for a section the rails grow k times, under about 1e-3 times the square root of k) that the rails size differently across and along them, or a section whose sizing would round past 1e-9 of the loft's size (the loft within about 1e-6 rad of square to a kept plane; one rail running ahead of the other, along the line the kept planes run along, by more than about a million times the distance between the section's two guided points across that line; rails that grow the section about a million times or more)); ",
-            "centerline?: {sketch, curves: [ids in order]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
+            "centerline?: {sketch, curves: [ids in order]} or {curves: [{edge: [x,y,z], body?}]} (one chain of lines, arcs and splines meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
-            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
+            "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; an end whose continuity is above g0 takes a strength and no angle: 1 is the loft without it, less turns towards the next section sooner, more runs on along the end's direction for longer; not with rails, an apex or a centerline); ",
             "keep_circle_starts?: bool (default false: a section that is one full circle, after a full circle on a parallel section, starts at the angle the circle before starts at, so where a circle was drawn from does not twist the walls; true keeps each circle's start where it was drawn from, so a ruled loft between circles drawn a quarter turn apart is a hyperboloid); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with rails the end leaves square and the loft follows the rails from there; not with an apex, a centerline, connectors, an end angle, or a strength at the other end while that is at g0); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -470,7 +470,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("offset_face")
         .contract(&OFFSET_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward); body?", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z] points on faces (planar or curved), or face names from model.faces]; distance: expr (positive: outward; on a surface body, the way the face's normal points); body?", feature_common_doc!())),
     CommandSpec::new("solid.transform_face", "Transform Face", crate::checked!("solid.transform_face", transform_face)).begins_edit()
         .at("SOLID", "MODIFY")
         .icon("move")
@@ -706,6 +706,8 @@ const START_PROBE_MM: f64 = 0.1;
 /// "Goes into a body" is decided where the extrude starts: just past the profile in the
 /// direction it grows, or halfway along it. With the halfway point alone, a cut dragged far
 /// past a body's far side read as a Join (#1257).
+/// An extrude To Object that comes to the picked face from the open is asked halfway to that face
+/// (`reach_from_the_open`), not halfway to the pick (#45707).
 ///
 /// Faces picked in the world are probed in the placed model; one that cannot be placed is the
 /// error.
@@ -860,6 +862,33 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // Whether the way from the profile to `reach` along `travel` meets none of the bodies: one it
+    // goes through first is cut.
+    let nothing_before = |travel: Vec3, reach: f64| {
+        bodies.iter().zip(&frames).all(|(b, m)| {
+            let into = |m: &solidcraft_doc::Mat| (solidcraft_doc::apply_point(m, base), solidcraft_doc::apply_vector(m, travel));
+            let (from, along) = m.as_ref().map_or((base, travel), into);
+            let mut way = solidcraft_geom::Aabb3::EMPTY;
+            way.add(from);
+            way.add(from + along * reach);
+            // (a mesh body answers no ray: its box stands for it)
+            let tol = b.body.tolerance();
+            b.body.exact_bounds().is_ok_and(|bx| !bx.may_penetrate(&way, tol))
+                || b.body.face_hits_by_ray(from.into(), along.into()).is_ok_and(|hits| !meets_before(&hits, reach, tol))
+        })
+    };
+    // Halfway to a To pick can lie inside a body the extrude only comes up to: it is then asked
+    // halfway to where it meets the picked face.
+    let half = base + n * (d * 0.5);
+    let d = match p.get("to").and_then(vec3) {
+        Some(to) if !inside(base + n * near(d)) && inside(half) => {
+            let frame = grouped.is_none().then_some(frame);
+            let travel = n * d.signum();
+            let reach = reach_from_the_open(s, st, frame, (base, half), travel, to).filter(|&reach| nothing_before(travel, reach));
+            reach.map_or(d, |reach| reach * d.signum())
+        }
+        _ => d,
+    };
     // To Next ends at the first face in its way: only what lies right in front of the profile
     // tells a cut from an addition.
     if to_next_given(p) {
@@ -898,6 +927,62 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn auto_operation_point_tests() -> usize {
     AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
+}
+
+/// Whether a ray's `hits` hold one between its start and `reach`, off both by more than `tol`.
+fn meets_before(hits: &[solidcraft_kernel::api::FaceHit], reach: f64, tol: f64) -> bool {
+    hits.iter().any(|h| h.distance > tol && reach - h.distance > tol)
+}
+
+/// How far an extrude To Object goes from its start `base` along `travel` before it first meets
+/// the face picked at `to`, when it comes to that face from the open. A pick on a round or
+/// slanted face says nothing of that by its own height: one on the upper half of a lying shaft is
+/// higher than the shaft's middle, so for a profile under the shaft halfway to it lies inside the
+/// shaft, and a post up to the shaft read as a Cut (#45707).
+///
+/// `None` when the pick's height stands: on no face, on a mesh body, on an edge whose level is the
+/// end, on a face the line from `base` misses, or on one it meets after other faces of the body (a
+/// bore's wall, a part's far side), where the extrude goes through the body to get there. Also
+/// when `half`, the point halfway to the pick, is not in the picked body: another one is there.
+///
+/// `st` is seen from the component `frame`, as the evaluator finds the face; `None` for the
+/// placed model, where grouped faces are picked.
+fn reach_from_the_open(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    frame: Option<u64>,
+    (base, half): (Vec3, Vec3),
+    travel: Vec3,
+    to: Vec3,
+) -> Option<f64> {
+    let seen = match frame {
+        Some(component) => solidcraft_doc::state_in_frame(&s.doc, st, component).ok()?,
+        None => std::borrow::Cow::Borrowed(st),
+    };
+    let hit = super::face::face_at_state(&seen, to, None).ok().flatten().filter(super::face::FaceHit::near)?;
+    let body = &seen.body(&hit.body)?.body;
+    if body.is_mesh() || !matches!(body.classify_point(half), Ok(solidcraft_kernel::PointClass::Inside)) {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(base, travel)?;
+    let on_edge = solidcraft_kernel::comb_edge_near(body, to).ok()?.is_some_and(|(off, _)| off <= hit.tolerance());
+    if on_edge && solidcraft_doc::to_end_is_flat(&seen, &plane, to) {
+        return None;
+    }
+    // A round side can be several faces of one surface, as on many imported shafts: the half that
+    // faces the profile is met first, whichever half was picked.
+    let picked = hit.face as usize;
+    let surface = solidcraft_kernel::face_surface(body, picked);
+    let region = body.exact_bounds().ok()?;
+    let is_picked = |face: usize| {
+        let same = |a, b| solidcraft_kernel::same_surface(a, &b, body.tolerance(), &region);
+        face == picked || surface.as_ref().zip(solidcraft_kernel::face_surface(body, face)).is_some_and(|(a, b)| same(a, b))
+    };
+    let hits = body.face_hits_by_ray(base.into(), travel.into()).ok()?;
+    let reach = hits.iter().find(|h| h.distance > body.tolerance() && is_picked(h.face))?.distance;
+    let before = base + travel * (reach * 0.5);
+    let open = !meets_before(&hits, reach, body.tolerance()) && matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside));
+    open.then_some(reach)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
@@ -2151,33 +2236,14 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         )));
     }
     let st = s.model.state();
-    let bodies: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // Bodies that were there before and now have other geometry, and bodies that are gone.
-    let old: std::collections::HashMap<&str, &solidcraft_doc::kernel::Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    // The bodies this feature made, apart from the ones it changed or that were there (#374),
-    // and the pieces a cut left of a body made earlier, which keep that body's feature.
-    let created: Vec<&str> =
-        st.bodies.iter().filter(|b| (b.feature == id && !existing) || !old.contains_key(b.name.as_str())).map(|b| b.name.as_str()).collect();
-    let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
-    let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
-    };
-    let changed: Vec<&str> = st
-        .bodies
-        .iter()
-        .filter(|b| (b.feature != id || existing) && old.get(b.name.as_str()).is_some_and(|o| differs(o, &b.body)))
-        .map(|b| b.name.as_str())
-        .collect();
-    let removed: Vec<&str> = before.bodies.iter().map(|b| b.name.as_str()).filter(|n| !now.contains(n)).collect();
-    let pieces: Vec<(String, String)> = st
-        .bodies
-        .iter()
-        .filter(|b| !old.contains_key(b.name.as_str()))
-        .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
-        .collect();
+    let bodies: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    // The bodies this feature made (#374), changed and removed since `before`.
+    let changes = Session::body_changes(id, before, &st, existing);
+    let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> =
+        st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
-    let taken_in = taken_in_by_join(s, id, before, &removed);
+    let taken_in = taken_in_by_join(s, id, before, &changes.removed);
     carry_painted_faces(s, before, &pieces, &taken_in)?;
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -2192,8 +2258,7 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         .reduce(|a, b| format!("{a}; {b}"));
     // A join that split pieces touching along an edge, along a line or at a point into bodies of
     // their own says so, with the edit that makes them one body instead.
-    let notice = r.as_ref().and_then(|r| r.state.kept_separate(id)).map(|kept| kept_separate_notice(id, kept));
-    let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
+    let notice = kept_separate_notice(s, id);
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
@@ -2213,10 +2278,10 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let reply = FeatureResult {
         feature: id,
         name: fname,
-        bodies: owned(bodies),
-        created_bodies: owned(created),
-        changed_bodies: owned(changed),
-        removed_bodies: owned(removed),
+        bodies,
+        created_bodies: changes.created,
+        changed_bodies: changes.changed,
+        removed_bodies: changes.removed,
         warning,
         component: None,
         notice,
@@ -2232,9 +2297,11 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
 }
 
 /// The notice for a join feature `id` that kept touching bodies separate, with the edit that
-/// makes them one body instead.
-pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) -> FeatureNotice {
-    FeatureNotice {
+/// makes them one body instead. `None` for a feature that kept none separate or isn't built. A new
+/// feature's reply, an edit's and the reads of the timeline all say it from here (#39880).
+pub(crate) fn kept_separate_notice(s: &Session, id: u64) -> Option<FeatureNotice> {
+    let kept = s.model.result(id)?.state.kept_separate(id)?;
+    Some(FeatureNotice {
         message: kept.notice().to_string(),
         contact: kept.id().to_string(),
         action: NoticeAction {
@@ -2242,7 +2309,7 @@ pub(crate) fn kept_separate_notice(id: u64, kept: solidcraft_doc::KeptSeparate) 
             command: "timeline.edit".into(),
             params: json!({"feature": id, "set": {"touching": "one_body"}}),
         },
-    }
+    })
 }
 
 /// The edge each edge pick of fillet or chamfer `id` took in the model before it, with the
@@ -2445,32 +2512,61 @@ pub(crate) fn carry_looks_to_late_pieces(s: &mut Session, before: &solidcraft_do
     !std::sync::Arc::ptr_eq(&design, &s.doc)
 }
 
+/// The bodies `reply` says a step made out of `body` take its physical material and appearance, as
+/// the pieces a cut leaves do; the pieces, each with `body`.
+pub(super) fn carry_looks_to_created(s: &mut Session, reply: &Value, body: &str) -> Vec<(String, String)> {
+    let pieces: Vec<(String, String)> = reply
+        .get("created_bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|piece| *piece != body)
+        .map(|piece| (piece.to_string(), body.to_string()))
+        .collect();
+    carry_looks(s, &pieces);
+    pieces
+}
+
+/// The physical material a piece of body `from` takes, if any.
+fn inherited_material(doc: &solidcraft_doc::Document, from: &str) -> Option<String> {
+    doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
+}
+
+/// Whether a cell of the active configuration says what the piece is made of, Default and none included.
+fn configured(doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column) -> bool {
+    doc.configs.active.is_some() && doc.configs.columns.contains(&column)
+}
+
+fn takes_material(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
+}
+
+fn takes_look(doc: &solidcraft_doc::Document, piece: &str) -> bool {
+    !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
+}
+
 /// Give each new piece a cut or intersect split off a body (`(piece, body)`) that body's
-/// physical material and appearance, so it is still made of what the body was. A piece that
-/// already has its own (kept under its name from before) keeps it.
-fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
-    let inherited_material = |doc: &solidcraft_doc::Document, from: &str| {
-        doc.resolved_body_material(from).filter(|m| *m != solidcraft_doc::DEFAULT_MATERIAL).map(str::to_string)
-    };
-    // A cell of the active configuration says what the piece is made of, Default and none included.
-    let configured = |doc: &solidcraft_doc::Document, column: solidcraft_doc::config::Column| {
-        doc.configs.active.is_some() && doc.configs.columns.contains(&column)
-    };
-    let takes_material = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.materials.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Material(piece.to_string()))
-    };
-    let takes_look = |doc: &solidcraft_doc::Document, piece: &str| {
-        !doc.appearances.bodies.contains_key(piece) && !configured(doc, solidcraft_doc::config::Column::Appearance(piece.to_string()))
-    };
+/// physical material and appearance, so it is still made of what the body was, and whether it adds
+/// mass, its edge lines, triangle edges and collision shape, as a copy takes them (#41593). A piece
+/// that already has its own (kept under its name from before) keeps it.
+pub(super) fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
     let needs = |piece: &str, from: &str| {
         (takes_material(&s.doc, piece) && inherited_material(&s.doc, from).is_some())
             || (takes_look(&s.doc, piece) && s.doc.appearances.bodies.contains_key(from))
             || (s.doc.identification_body(piece).is_none() && s.doc.identification_body(from).is_some())
+            || [&s.doc.massless_bodies, &s.doc.edgeless_bodies, &s.doc.triangle_edge_bodies]
+                .into_iter()
+                .any(|set| set.contains(from) && !set.contains(piece))
+            || (!s.doc.collision_shapes.contains_key(piece) && s.doc.collision_shapes.contains_key(from))
     };
-    if !pieces.iter().any(|(piece, from)| needs(piece, from)) {
-        return;
+    if pieces.iter().any(|(piece, from)| needs(piece, from)) {
+        give_looks(s.doc_mut(), pieces);
     }
-    let doc = s.doc_mut();
+}
+
+/// [`carry_looks`] in `doc`, whether or not a piece needs any.
+pub(super) fn give_looks(doc: &mut solidcraft_doc::Document, pieces: &[(String, String)]) {
     for (piece, from) in pieces {
         if takes_material(doc, piece)
             && let Some(material) = inherited_material(doc, from)
@@ -2485,12 +2581,20 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
         {
             doc.appearances.bodies.insert(piece.clone(), look);
         }
+        for set in [&mut doc.massless_bodies, &mut doc.edgeless_bodies, &mut doc.triangle_edge_bodies] {
+            if set.contains(from) {
+                set.insert(piece.clone());
+            }
+        }
+        if let Some(shape) = doc.collision_shapes.get(from).copied() {
+            doc.collision_shapes.entry(piece.clone()).or_insert(shape);
+        }
     }
 }
 
 /// The bodies whose material feature `id`, a join, took into another: those `removed` by it, and a
 /// Combine's tools, which it may keep. Empty for any other feature.
-fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[&str]) -> Vec<String> {
+fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, removed: &[String]) -> Vec<String> {
     let Some(f) = s.doc.feature(id) else { return Vec::new() };
     let tools = match &f.kind {
         FeatureKind::Combine { operation: solidcraft_doc::Operation::Join, tools, tool_features, .. } => {
@@ -2501,7 +2605,7 @@ fn taken_in_by_join(s: &Session, id: u64, before: &solidcraft_doc::ModelState, r
         _ if solidcraft_doc::feature_operation(f) == Some(solidcraft_doc::Operation::Join) => Vec::new(),
         _ => return Vec::new(),
     };
-    removed.iter().map(|n| n.to_string()).chain(tools).collect()
+    removed.iter().cloned().chain(tools).collect()
 }
 
 /// A painted face stays painted on the body that now has it: a piece split off its body (`pieces`,
@@ -4857,9 +4961,13 @@ pub(crate) fn and_list(names: &[String], most: usize) -> String {
 /// The distance from `q` to edge `index` of `body` on its exact curve, and the point there:
 /// samples, then a golden-section search between the best one's neighbours.
 pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -> Option<(f64, Vec3)> {
+    curve_foot(&body.edge_curve(index)?, q).map(|(d, foot, _)| (d, foot))
+}
+
+/// [`edge_foot`] on an edge's curve `c`, with the parameter of the point.
+pub(super) fn curve_foot(c: &solidcraft_kernel::EdgeCurve, q: Vec3) -> Option<(f64, Vec3, f64)> {
     const SAMPLES: usize = 32;
     const STEPS: usize = 40;
-    let c = body.edge_curve(index)?;
     let [t0, t1] = c.interval();
     if !(t0.is_finite() && t1.is_finite()) {
         return None;
@@ -4877,9 +4985,10 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
             lo = a;
         }
     }
-    let foot = c.point((lo + hi) / 2.0)?;
+    let t = (lo + hi) / 2.0;
+    let foot = c.point(t)?;
     let d = foot.dist(q);
-    d.is_finite().then_some((d, foot))
+    d.is_finite().then_some((d, foot, t))
 }
 
 /// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
@@ -5494,7 +5603,13 @@ pub(crate) fn feature_body_refs(s: &Session, p: &Value, key: &str, cmd: &str) ->
                 solidcraft_doc::FeatureId(id)
             }
             Value::String(name) => {
-                let f = s.doc.find_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                let f = s
+                    .doc
+                    .features
+                    .iter()
+                    .find(|f| f.component == s.active_component && f.name == *name)
+                    .or_else(|| s.doc.find_feature(name))
+                    .ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
                 solidcraft_doc::FeatureId(f.id)
             }
             _ => return Err(bad(cmd, format!("`{key}` entries must be feature ids or names"))),
@@ -5717,7 +5832,16 @@ fn separate_placements(
             "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
         );
         let id = s.doc_mut().new_object_id()?;
-        s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None, color: None });
+        s.doc_mut().notes.push(solidcraft_doc::notes::Note {
+            id,
+            anchor: *anchor,
+            text,
+            hidden: false,
+            component: 0,
+            plane: None,
+            color: None,
+            requirement: false,
+        });
     }
     Ok((target, tools, done))
 }
@@ -5857,6 +5981,7 @@ pub(crate) fn place_used_parts_apart(
             component: 0,
             plane: None,
             color: None,
+            requirement: false,
         });
         apart.push(PlacedApart { placements, said: IndependentPlacement { part: part_name, copy: copy_name, component: copy, combine, body } });
     }
@@ -5961,7 +6086,10 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "new_component").unwrap_or(false) {
         let name = str_(p, "component_name").map(str::to_string).unwrap_or_else(|| format!("{target} Combined"));
         let c = s.execute("component.create", &json!({"name": name, "activate": false}))?;
-        super::component::transfer_constructor_result(s, &json!({"bodies": [target], "component": c["component"]}))?;
+        // Every piece of it: a cut may leave the target in several bodies.
+        let mut bodies = vec![json!(target)];
+        bodies.extend(out["created_bodies"].as_array().into_iter().flatten().cloned());
+        super::component::transfer_constructor_result(s, &json!({"bodies": bodies, "component": c["component"]}))?;
         out["component"] = c["component"].clone();
     }
     Ok(out)
@@ -5993,8 +6121,9 @@ pub(crate) fn move_matrix_params(p: &Value) -> Result<Option<Value>> {
 
 fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.finger_joint";
+    let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     let bodies = match p.get("bodies") {
-        None | Some(Value::Null) => s
+        None | Some(Value::Null) if body_features.is_empty() => s
             .selection
             .iter()
             .filter_map(|selection| match selection {
@@ -6002,14 +6131,40 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => None,
             })
             .collect(),
+        None | Some(Value::Null) => Vec::new(),
         Some(_) => string_list(cmd, p, "bodies")?,
     };
-    if bodies.len() < 2 || bodies.len() > solidcraft_doc::MAX_FINGER_JOINT_BODIES {
-        return Err(bad(cmd, format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES)));
-    }
     let mut seen = std::collections::BTreeSet::new();
     if bodies.iter().any(|name| !seen.insert(name)) {
         return Err(bad(cmd, "`bodies` must not repeat a body"));
+    }
+    let resolved = if body_features.is_empty() { bodies.clone() } else { resolved_body_names(s, &bodies, &body_features) };
+    if !(2..=solidcraft_doc::MAX_FINGER_JOINT_BODIES).contains(&resolved.len()) {
+        let base = format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES);
+        let detail = if !body_features.is_empty() && resolved.len() < 2 {
+            let st = s.model.state();
+            let reasons: Vec<String> = body_features
+                .iter()
+                .filter_map(|id| {
+                    let f = s.doc.feature(id.0)?;
+                    if f.suppressed {
+                        Some(format!("`{}` is suppressed", f.name))
+                    } else if st.feature_body_names(id.0).is_empty() {
+                        Some(format!("`{}` currently has no bodies", f.name))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if reasons.is_empty() { None } else { Some(reasons.join("; ")) }
+        } else {
+            None
+        };
+        let msg = match detail {
+            Some(why) => format!("{base}: {why}"),
+            None => base,
+        };
+        return Err(bad(cmd, msg));
     }
     let count = match p.get("count") {
         None | Some(Value::Null) => 3,
@@ -6020,7 +6175,7 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(cmd, "`count` must be an integer from 1 to 64"))?,
     };
     let state = s.model.state();
-    for name in &bodies {
+    for name in &resolved {
         let body = state.body(name).ok_or_else(|| bad(cmd, format!("body `{name}` does not exist")))?;
         if s.doc.model_body_component(body) != s.active_component {
             return Err(bad(cmd, format!("body `{name}` does not belong to the active component")));
@@ -6046,7 +6201,24 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`inverted` must be true or false")),
     };
-    add_feature(s, p, FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), count, clearance, inverted, edge_offset })
+    let features_first = match p.get("features_first") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value && !body_features.is_empty(),
+        Some(_) => return Err(bad(cmd, "`features_first` must be true or false")),
+    };
+    add_feature(
+        s,
+        p,
+        FeatureKind::FingerJoint {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            body_features,
+            features_first,
+            count,
+            clearance,
+            inverted,
+            edge_offset,
+        },
+    )
 }
 
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
@@ -7553,6 +7725,31 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
+/// Refuse copies left out of a pattern of components, as making one does: it places every copy, so
+/// the edit would answer ok and leave nothing out. A design that already holds some can still have
+/// its other fields edited.
+pub(super) fn check_component_pattern_skips(s: &Session, id: u64, before: &FeatureKind, after: &FeatureKind, cmd: &str) -> Result<()> {
+    use solidcraft_doc::{PatternAddress, PatternKind, PatternMember};
+    fn exclusions(kind: &FeatureKind) -> Option<(&[PatternAddress], &[PatternMember])> {
+        let FeatureKind::Pattern { pattern, .. } = kind else { return None };
+        match pattern {
+            PatternKind::Rectangular { skip, skip_members, .. }
+            | PatternKind::Circular { skip, skip_members, .. }
+            | PatternKind::Path { skip, skip_members, .. } => Some((skip, skip_members)),
+        }
+    }
+    let (FeatureKind::Pattern { components, features, bodies, .. }, Some(new)) = (after, exclusions(after)) else { return Ok(()) };
+    if (new.0.is_empty() && new.1.is_empty()) || exclusions(before).is_some_and(|old| old == new) {
+        return Ok(());
+    }
+    let places_components = !components.is_empty()
+        || bodies.is_empty() && s.doc.classify_pattern_features(features, s.doc.feature_index(id)).map_err(|e| bad(cmd, e.to_string()))?;
+    if places_components {
+        return Err(bad(cmd, "skipping instances is available for features and bodies"));
+    }
+    Ok(())
+}
+
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
 const CIRCULAR_PATTERN: &str = "solid.pattern.circular";
 const PATH_PATTERN: &str = "solid.pattern.path";
@@ -8368,7 +8565,7 @@ fn face_look_point(body: &solidcraft_kernel::Body, index: usize) -> Result<Optio
 
 /// Copies are made of what the bodies they were made from are: each takes its source's body and
 /// face appearances, unless it has its own (kept under its name from before), and what `body.mass`
-/// says of its source, as a pattern's copies do. Physical material is
+/// and `body.collision` say of its source, as a pattern's copies do. Physical material is
 /// inherited dynamically via [`solidcraft_doc::Document::resolved_body_material`]. The copies are
 /// the bodies feature `reply` made, in the order of `sources`, as
 /// [`super::print_face::copies_keep_print_faces`] takes them.
@@ -8432,6 +8629,9 @@ pub(super) fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[Strin
         let mass = s.doc.mass_choice(from);
         if s.doc.mass_choice(copy) != mass {
             s.doc_mut().set_mass_choice(copy, mass);
+        }
+        if let Some(shape) = s.doc.collision_shapes.get(from).copied() {
+            s.doc_mut().collision_shapes.insert(copy.clone(), shape);
         }
     }
     let needs = |copy: &str, from: &str| {
@@ -8560,8 +8760,14 @@ impl Session {
             };
             let Some(n) = pl.normal().normalized() else { return Ok(contact) };
             let level = pl.origin.dot(n);
-            // The normal as an axis, when it is one: the exact box reads the reach along it as it is.
-            let axis = [(0, n.x), (1, n.y), (2, n.z)].into_iter().find(|(_, c)| (c.abs() - 1.0).abs() < 1e-12).map(|(i, c)| (i, c.signum()));
+            // Use the box directly only for an axis normal. Even a tiny tilt can
+            // contribute to the plane level far from the origin.
+            let axis = match (n.x, n.y, n.z) {
+                (x, 0.0, 0.0) => Some((0, x)),
+                (0.0, y, 0.0) => Some((1, y)),
+                (0.0, 0.0, z) => Some((2, z)),
+                _ => None,
+            };
             let (low, high) = match axis {
                 Some((i, sign)) => {
                     let bb = b.body.exact_bounds()?;
@@ -9389,21 +9595,12 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
-/// material and appearance, as the pieces a cut leaves do (#30359).
+/// material, appearance and settings, as the pieces a cut leaves do (#30359, #41593).
 fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {
-        let pieces: Vec<(String, String)> = reply
-            .get("created_bodies")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|piece| *piece != body)
-            .map(|piece| (piece.to_string(), body.to_string()))
-            .collect();
-        carry_looks(s, &pieces);
+        let pieces = carry_looks_to_created(s, &reply, body);
         carry_painted_faces(s, &before, &pieces, &[])?;
     }
     Ok(reply)
@@ -10787,7 +10984,7 @@ pub(super) fn out_of_pick_reach(bounds: &solidcraft_geom::Aabb3, p: Vec3, tolera
 mod body_face_at_tests;
 
 /// The points of a sketch a hole drills at when only the sketch is given.
-fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
+pub fn sketch_hole_points(s: &Session, sketch: u64) -> Vec<String> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Vec::new() };
     let mut ends: Vec<usize> = Vec::new();
@@ -11055,6 +11252,9 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
 /// The sweep `p` asks for, in the active component.
 fn sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.sweep";
+    // A body's edges picked as pieces of a rail come in as linked curves of a 3D sketch (#15267).
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     let face = p.get("face").filter(|v| !v.is_null());
     if face.is_some() && (p.get("sketch").is_some_and(|v| !v.is_null()) || p.get("profiles").is_some()) {
         return Err(bad(cmd, "a sweep's profile is either a face or a sketch, not both"));
@@ -11183,19 +11383,30 @@ fn path_edge_points(p: &Value, cmd: &str) -> Result<Vec<Position>> {
 }
 
 /// A sweep's `orientation`, `twist` and `scale` (solid.sweep and surface.sweep), checked: an
-/// orientation the sweep knows, a twist within four turns, an end scale within 0.01…100.
+/// orientation the sweep knows, a twist within 50 turns, an end scale within 0.01…100.
 pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepOrientation, Option<Expr>, Option<Expr>)> {
     let orientation = match p.get("orientation") {
         None | Some(Value::Null) => SweepOrientation::Perpendicular,
         Some(v) => sweep_orientation(v).map_err(|e| bad(cmd, e))?,
     };
+    if let Some(on) = orientation.faces() {
+        if s.model.state().body(&on.body.0).is_none() {
+            return Err(bad(cmd, format!("no body `{}`", on.body)));
+        }
+        if let Some(angle) = &on.angle {
+            let v = typed_value(&s.doc, angle, Kind::Angle).map_err(|e| bad(cmd, format!("the `orientation`'s angle: {e}")))?;
+            if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_LEAN) {
+                return Err(bad(cmd, "the `orientation`'s `angle` must be within one turn (360 deg)"));
+            }
+        }
+    }
     let twist = match p.get("twist") {
         None | Some(Value::Null) => None,
         Some(_) => {
             let t = expr(p, "twist").ok_or_else(|| bad(cmd, "`twist` must be an angle or an expression"))?;
             let v = typed_value(&s.doc, &t, Kind::Angle).map_err(|e| bad(cmd, format!("twist: {e}")))?;
             if !(v.is_finite() && v.abs() <= solidcraft_kernel::SweepOptions::MAX_TWIST) {
-                return Err(bad(cmd, "`twist` must be within four turns (1440 deg)"));
+                return Err(bad(cmd, "`twist` must be within 50 turns (18000 deg)"));
             }
             Some(t)
         }
@@ -11215,23 +11426,43 @@ pub(super) fn sweep_options(s: &Session, p: &Value, cmd: &str) -> Result<(SweepO
     Ok((orientation, twist, scale))
 }
 
-/// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), or a
-/// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`. The error is the message.
+/// A sweep's `orientation` as given (not `null`): perpendicular or parallel (any case), a
+/// non-zero direction `[x, y, z]`, `{x, y, z}` or `{direction: …}`, or the faces the path lies on
+/// ([`faces_orientation`]). The error is the message.
 #[doc(hidden)]
 pub fn sweep_orientation(v: &Value) -> std::result::Result<SweepOrientation, &'static str> {
     match v {
         Value::String(o) if o.eq_ignore_ascii_case("perpendicular") => Ok(SweepOrientation::Perpendicular),
         Value::String(o) if o.eq_ignore_ascii_case("parallel") => Ok(SweepOrientation::Parallel),
+        Value::Object(o) if o.contains_key("faces") => faces_orientation(o),
         v => {
             let d = direction3(v)
                 .or_else(|| v.get("direction").and_then(direction3))
-                .ok_or("`orientation` must be perpendicular, parallel or a direction [x, y, z]")?;
+                .ok_or("`orientation` must be perpendicular, parallel, a direction [x, y, z] or {faces, body}")?;
             if !(d.len() > 1e-9) {
                 return Err("the `orientation` direction must not be zero");
             }
             Ok(SweepOrientation::Direction(Dir(d)))
         }
     }
+}
+
+/// The faces a sweep's path lies on, as its `orientation`: `{faces: [points], body, angle?}`, or
+/// the same under `faces`, as a design saves it.
+fn faces_orientation(o: &serde_json::Map<String, Value>) -> std::result::Result<SweepOrientation, &'static str> {
+    let o = o.get("faces").and_then(Value::as_object).unwrap_or(o);
+    let picks = o.get("faces").and_then(Value::as_array).ok_or("the `orientation`'s `faces` must list points on the faces the path lies on")?;
+    if picks.is_empty() || picks.len() > 1000 {
+        return Err("the `orientation` needs 1…1000 `faces`");
+    }
+    let faces = picks.iter().map(|p| vec3(p).map(solidcraft_doc::FacePick)).collect::<Option<Vec<_>>>();
+    let faces = faces.ok_or("each of the `orientation`'s `faces` must be a point [x, y, z] on a face")?;
+    let body = o.get("body").and_then(Value::as_str).filter(|b| !b.is_empty()).ok_or("the `orientation`'s `faces` need their `body`, by name")?;
+    let angle = match o.get("angle") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(crate::params::expr(&json!({ "angle": v }), "angle").ok_or("the `orientation`'s `angle` must be an angle or an expression")?),
+    };
+    Ok(SweepOrientation::Faces(solidcraft_doc::SweepFaces { body: BodyName::from(body), faces, angle }))
 }
 
 /// A sweep's guide `rails` and `rail_fit` (solid.sweep and surface.sweep), checked: one or two
@@ -11555,6 +11786,8 @@ pub(crate) fn loft_face_form(sec: &Value) -> Result<Option<(Vec3, Option<&str>)>
 pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "solid.loft";
     let list = loft_sections_form(p.get("sections"))?;
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     let mut sections = Vec::new();
     let mut face_points: Vec<Vec3> = Vec::new();
     for sec in list {

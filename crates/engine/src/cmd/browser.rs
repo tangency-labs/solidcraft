@@ -47,6 +47,7 @@ const NAME_ORDER_CONTRACT: TypedContract<crate::schema::browser::BrowserNameOrde
 const VISIBILITY_CONTRACT: TypedContract<BrowserVisibilityParams> = TypedContract::new();
 const SHOW_HIDDEN_AT_CONTRACT: TypedContract<ShowHiddenAtParams> = TypedContract::new();
 const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new();
+const SEE_THROUGH_CONTRACT: TypedContract<crate::schema::browser::BrowserSeeThroughParams> = TypedContract::new();
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
 const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
@@ -113,7 +114,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("settings")
         .contract(&UNITS_CONTRACT)
         .output(crate::schema::output_schema_for::<DocumentUnitsResult>)
-        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning)"),
+        .params("units: mm|cm|m|in|ft (display and unit-less parameters; values keep their meaning) → {units, kept, needs_attention?}. needs_attention: the frames of model annotations that the standard going with the new units refuses, in components that have chosen none (annotation.standard); they are kept"),
     CommandSpec::new("document.certify_geometry", "Certify Geometry", crate::checked!("document.certify_geometry", document_certify_geometry))
         .icon("settings")
         .contract(&CERTIFY_CONTRACT)
@@ -192,11 +193,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BrowserOrdered>)
         .params("folder: bodies|sketches|construction|components, component?, order: [keys (strings) and top-level group ids (numbers)] (display order; for `components`, the ids of the components placed in it)"),
     CommandSpec::new("browser.show_hidden_at", "Show Hidden Body Under Cursor", crate::checked!("browser.show_hidden_at", show_hidden_at))
+        .for_viewing()
         .icon("eye")
         .contract(&SHOW_HIDDEN_AT_CONTRACT)
         .output(output_schema_for::<ShownHiddenBody>)
         .params("origin: [x, y, z] mm, direction: [x, y, z] (a ray in world space; the app casts it under the cursor when the command is started by its key, unbound by default) → {body, point}: shows the nearest hidden body the ray meets, found on its exact faces; pressed again, the next one behind it. Refused when no hidden body is on the ray"),
     CommandSpec::new("browser.visibility", "Show/Hide", crate::checked!("browser.visibility", visibility))
+        .for_viewing()
         .icon("eye")
         .contract(&VISIBILITY_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -227,6 +230,16 @@ pub static COMMANDS: &[CommandSpec] = &[
          each with everything in it). How opaque they are drawn in the modelling view: their appearances stay as they are, and renders and exports don't use it. \
          A body's percentage, those of the placements above it and its appearance's opacity multiply. Saved with the design and undone like browser.visibility",
     ),
+    CommandSpec::new("browser.see_through", "Toggle See-Through", crate::checked!("browser.see_through", see_through))
+        .icon("style_translucent")
+        .contract(&SEE_THROUGH_CONTRACT)
+        .output(output_schema_for::<BrowserOpacityResult>)
+        .params(
+        "bodies?: [body names] and/or paths?: [[occurrence ids]]; without either, the selection: the selected components' placements and the selected \
+         bodies, also those of the selected faces, edges and vertices (nothing selected is an error). Draws what is opaque of them at 40%, as \
+         browser.opacity does; when all of them are see-through already, puts them back to 100%, with the placements above that made them so. \
+         → percent: what was set, 40 or 100; changed: how many bodies and placements it was set for",
+    ),
     CommandSpec::new("occurrence.enable", "Enable/Disable", crate::checked!("occurrence.enable", enable_occurrences))
         .icon("eye")
         .contract(&ENABLE_CONTRACT)
@@ -238,6 +251,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          the design and undone like any other change",
         ),
     CommandSpec::new("browser.isolate", "Isolate", crate::checked!("browser.isolate", isolate_selection))
+        .for_viewing()
         .icon("body")
         .key("Ctrl+I")
         .contract(&ISOLATE_CONTRACT)
@@ -248,18 +262,21 @@ pub static COMMANDS: &[CommandSpec] = &[
          an error. clear:true ends the Isolate in effect instead, as browser.unisolate (the viewport status pill's close)",
     ),
     CommandSpec::new("browser.unisolate", "Exit Isolation", crate::checked!("browser.unisolate", unisolate_all))
+        .for_viewing()
         .icon("unisolate")
         .key("Ctrl+Shift+I")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with visible:true and unisolate:true: puts back what the isolates hid; with nothing isolated it is an error and shows nothing"),
     CommandSpec::new("browser.show_all", "Show All", crate::checked!("browser.show_all", show_all))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+U")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params("(no parameters) as browser.visibility with folder:\"all\" and visible:true: as the menus' Show All: every body, placement, sketch, construction item, joint, cable route, folder and group shows, and no Isolate is in effect; origin items hidden one by one show, while the Origin folder keeps its own eye; one undo step"),
     CommandSpec::new("browser.swap_visibility", "Swap Shown and Hidden", crate::checked!("browser.swap_visibility", swap_visibility))
+        .for_viewing()
         .icon("eye")
         .key("Ctrl+Shift+B")
         .contract(&SWAP_CONTRACT)
@@ -279,6 +296,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) hides every body that shows, whatever is selected; run again, it shows exactly those bodies and leaves alone the ones that were hidden before or were made since. Showing one of them another way ends that: the next run hides all bodies again. Refused when no body shows and this command hid none. Folders, placements, sketches and an Isolate keep their state. What it hid is remembered while the design is open; the view is saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_planes", "Show/Hide Planes", crate::checked!("browser.toggle_planes", toggle_planes))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -286,6 +304,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) the origin planes (XY, XZ, YZ) and every construction plane: hidden when any of them shows, shown otherwise; axes, points and sketches keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.toggle_reference", "Show/Hide Reference Geometry", crate::checked!("browser.toggle_reference", toggle_reference))
+        .for_viewing()
         .icon("eye")
         .contract(&TOGGLE_CONTRACT)
         .output(output_schema_for::<BrowserVisibilityResult>)
@@ -293,6 +312,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+E")
         .noundo()
@@ -306,6 +326,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
     CommandSpec::new("browser.expand_visible", "Expand All Visible", crate::checked!("browser.expand_visible", expand_visible))
+        .for_viewing()
         .icon("folder")
         .noundo()
         .contract(&FOLD_CONTRACT)
@@ -318,6 +339,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default, close",
     ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
+        .for_viewing()
         .icon("folder")
         .key("Alt+Shift+C")
         .noundo()
@@ -2146,14 +2168,11 @@ fn folder_scope(s: &Session, scope: &str) -> Option<(u64, Vec<u64>)> {
     (spelt == scope).then(|| s.occurrence_placement(&path).ok().map(|p| (p.component, path))).flatten()
 }
 
-/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
-fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "browser.opacity";
-    let percent = p
-        .get("percent")
-        .and_then(crate::schema::browser::opacity_percent)
-        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
-    // Every target is found before anything changes.
+/// The percentage `browser.see_through` gives what is opaque.
+const SEE_THROUGH: u8 = 40;
+
+/// The `bodies` and `paths` a display opacity command names, each of which must exist.
+fn opacity_targets(s: &mut Session, p: &Value, cmd: &str) -> Result<(Vec<String>, Vec<Vec<u64>>)> {
     let bodies = match p.get("bodies") {
         None => Vec::new(),
         Some(list) => crate::schema::browser::opacity_bodies(list).ok_or_else(|| bad(cmd, "`bodies` must list 1..10000 body names"))?,
@@ -2162,9 +2181,6 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
         None => Vec::new(),
         Some(list) => placement_paths(s, list, cmd)?,
     };
-    if bodies.is_empty() && paths.is_empty() {
-        return Err(bad(cmd, "give `bodies`, `paths` or both"));
-    }
     if !bodies.is_empty() {
         let world = s.world_state()?;
         let known: HashSet<&str> = world.bodies.iter().map(|b| b.name.as_str()).collect();
@@ -2172,11 +2188,16 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("no body `{unknown}`")));
         }
     }
+    Ok((bodies, paths))
+}
+
+/// Draw `bodies` and `paths` at `percent`, and answer for `cmd`.
+fn set_opacity(s: &mut Session, cmd: &str, percent: u8, bodies: &[String], paths: &[Vec<u64>]) -> Result<Value> {
     let mut next = (*s.visibility.opacity).clone();
-    for body in &bodies {
+    for body in bodies {
         next.set_body(body, percent);
     }
-    for path in &paths {
+    for path in paths {
         next.set_placement(path, percent);
     }
     if next.len() > solidcraft_doc::MAX_PLACEMENTS {
@@ -2189,6 +2210,61 @@ fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let opacity = OpacityState::from(&*s.visibility.opacity);
     reply(cmd, BrowserOpacityResult { percent, changed: bodies.len().saturating_add(paths.len()), opacity, param_warnings: Vec::new() })
+}
+
+/// `browser.see_through`: the targets, or the selection, see-through, or opaque again once all of
+/// them are see-through (#42624).
+fn see_through(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.see_through";
+    let (mut bodies, mut paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        // Select All's whole-body scope counts as its bodies.
+        for item in s.selected_items()?.iter() {
+            if let crate::Sel::Occurrence { path } = item {
+                paths.push(path.clone());
+            } else if let Some(name) = item.body_name().filter(|name| !bodies.iter().any(|b| b == name)) {
+                bodies.push(name.to_owned());
+            }
+        }
+        // A selected placement stands for the bodies in it.
+        for path in &paths {
+            let held = s.occurrence_bodies_shared(path, true)?;
+            bodies.retain(|b| !held.contains(b));
+        }
+    }
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "select a body or component to make see-through"));
+    }
+    let (clear_bodies, opaque_bodies): (Vec<_>, Vec<_>) = bodies.into_iter().partition(|b| s.display_opacity(b) < 1.0);
+    let (clear_paths, opaque_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| s.visibility.opacity.placement_factor(p) < 1.0);
+    if !opaque_bodies.is_empty() || !opaque_paths.is_empty() {
+        return set_opacity(s, cmd, SEE_THROUGH, &opaque_bodies, &opaque_paths);
+    }
+    // What makes a target see-through can be a placement above it.
+    let mut placements = Vec::new();
+    for set in s.visibility.opacity.placements() {
+        let above = clear_paths.iter().any(|p| p.starts_with(&set.path));
+        if above || (!clear_bodies.is_empty() && s.occurrence_bodies_shared(&set.path, true)?.iter().any(|b| clear_bodies.contains(b))) {
+            placements.push(set.path);
+        }
+    }
+    let own: Vec<String> = clear_bodies.into_iter().filter(|b| s.visibility.opacity.body(b) < solidcraft_doc::display_opacity::OPAQUE).collect();
+    set_opacity(s, cmd, solidcraft_doc::display_opacity::OPAQUE, &own, &placements)
+}
+
+/// `browser.opacity`: how opaque bodies and placements are drawn, apart from their appearances.
+fn opacity(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.opacity";
+    let percent = p
+        .get("percent")
+        .and_then(crate::schema::browser::opacity_percent)
+        .ok_or_else(|| bad(cmd, "`percent` must be a whole number from 0 to 100"))?;
+    // Every target is found before anything changes.
+    let (bodies, paths) = opacity_targets(s, p, cmd)?;
+    if bodies.is_empty() && paths.is_empty() {
+        return Err(bad(cmd, "give `bodies`, `paths` or both"));
+    }
+    set_opacity(s, cmd, percent, &bodies, &paths)
 }
 
 /// The placements a `paths` parameter lists, each of which must exist.
@@ -2928,7 +3004,8 @@ fn feature_items(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Shown>> {
                 .filter(|a| a.len() <= 64)
                 .and_then(|a| a.iter().map(Value::as_u64).collect::<Option<Vec<_>>>())
                 .ok_or_else(|| bad(cmd, "`path` must list at most 64 occurrence ids"))?;
-            let placement = s.doc.placements().into_iter().find(|(_, at, _)| *at == path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
+            // A known path can be valid even when the bounded walk stops before this copy.
+            let placement = s.doc.path_placement(&path).ok_or_else(|| bad(cmd, "no placement at `path`"))?;
             if ids.iter().any(|id| s.doc.feature(*id).is_some_and(|f| f.component != placement.0)) {
                 return Err(bad(cmd, "`path` must be a placement of the features' component"));
             }
@@ -2950,14 +3027,14 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         Some(other) => return Err(bad(cmd, format!("`units` {}", crate::schema::browser::DesignUnits::refusal(other)))),
     };
     let old = s.doc.units.clone();
-    let reply = |kept: Vec<String>, left: Vec<String>| {
+    let reply = |kept: Vec<String>, left: Vec<String>, needs_attention: Vec<u64>| {
         let warning = (!left.is_empty())
             .then(|| format!("read in `{u}` now, not in `{old}`, so the size may differ: {}; give the numbers a unit", left.join(", ")));
-        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, warning, param_warnings: Vec::new() })
+        serde_json::to_value(DocumentUnitsResult { units: u.to_string(), kept, needs_attention, warning, param_warnings: Vec::new() })
             .map_err(|e| bad(cmd, e.to_string()))
     };
     if old == u {
-        return reply(Vec::new(), Vec::new());
+        return reply(Vec::new(), Vec::new(), Vec::new());
     }
     // What the geometry reads: every feature's length inputs.
     let matched_configuration = s.doc.configuration_matches().then(|| s.doc.configs.active.clone()).flatten();
@@ -3030,7 +3107,9 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
         form.keep_driven_units(&was, &s.doc)?;
     }
     s.settle_value_edit(&solved)?;
-    reply(kept, left)
+    // A component that has chosen no standard takes the other one's rules with the units.
+    let needs_attention = was.annotations.newly_refused(&old, &s.doc.annotations, u);
+    reply(kept, left, needs_attention)
 }
 
 fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3469,6 +3548,21 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
         Value::Array(a) => a.iter_mut().fold(false, |acc, x| replace_body_names(x, renames, names_body, depth + 1) | acc),
         Value::Object(o) => o.iter_mut().fold(false, |acc, (k, x)| replace_body_names(x, renames, BODY_KEYS.contains(&k.as_str()), depth + 1) | acc),
         _ => false,
+    }
+}
+
+/// The names [`replace_body_names`] would look at in `v`, added to `names`.
+fn collect_body_names(v: Value, names_body: bool, depth: usize, names: &mut BTreeSet<String>) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            names.insert(s);
+        }
+        Value::Array(a) => a.into_iter().for_each(|x| collect_body_names(x, names_body, depth + 1, names)),
+        Value::Object(o) => o.into_iter().for_each(|(k, x)| collect_body_names(x, BODY_KEYS.contains(&k.as_str()), depth + 1, names)),
+        _ => {}
     }
 }
 
@@ -4801,6 +4895,10 @@ pub(super) fn rename_import_bodies_batch(
         }
     }
 
+    // A name the design keeps settings under for a body that is gone (one a Combine used up) is not
+    // free either: a body renamed to it would take or overwrite them (#42592).
+    let kept = super::clipboard::gone_body_names(s);
+
     // The bodies whose new name is free are renamed first, in order, and so is a body whose new
     // name a body renamed before it frees (a source whose names shift along its bodies). Next,
     // any body whose target is genuinely blocked outside the remaining batch (another body outside
@@ -4815,9 +4913,9 @@ pub(super) fn rename_import_bodies_batch(
     let mut planned: Vec<(String, String, String, Option<String>)> = Vec::new();
     let mut pending: Vec<&(String, usize, String)> = candidates.iter().collect();
     while !pending.is_empty() {
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            !live_names.contains(target.as_str()) && !remove_targets.contains_key(target.as_str()) && !kept.contains(target)
+        }) {
             let (old, _slot, target) = pending.remove(at);
             if let Err(e) =
                 validate_body_rename(s, cmd, old, target, |n| live_names.contains(n), remove_targets.get(target.as_str()).map(String::as_str))
@@ -4835,19 +4933,21 @@ pub(super) fn rename_import_bodies_batch(
         }
 
         let pending_olds: HashSet<&str> = pending.iter().map(|(old, _, _)| old.as_str()).collect();
-        if let Some(at) =
-            pending.iter().position(|(_, _, target)| remove_targets.contains_key(target.as_str()) || !pending_olds.contains(target.as_str()))
-        {
+        if let Some(at) = pending.iter().position(|(_, _, target)| {
+            remove_targets.contains_key(target.as_str()) || kept.contains(target) || !pending_olds.contains(target.as_str())
+        }) {
             let (old, _slot, target) = pending.remove(at);
             let clash = if live_names.contains(target.as_str()) {
                 Some(format!("another body is called `{target}`"))
             } else {
-                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`"))
+                remove_targets.get(target.as_str()).map(|remove| format!("`{target}` is still used by Remove feature `{remove}`")).or_else(|| {
+                    kept.contains(target).then(|| format!("`{target}` still keeps the material or other settings of a body that is gone"))
+                })
             };
             let why = clash.as_deref().unwrap_or("");
-            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !wanted.contains(c));
+            let free = |c: &str| c == old || (!live_names.contains(c) && !remove_targets.contains_key(c) && !kept.contains(c) && !wanted.contains(c));
             // Every taken name can rule out one candidate at most.
-            let tries = live_names.len() + remove_targets.len() + wanted.len() + 2;
+            let tries = live_names.len() + remove_targets.len() + kept.len() + wanted.len() + 2;
             let name = match (2..=tries).map(|k| format!("{target} ({k})")).find(|c| free(c)).filter(|c| c.chars().count() <= MAX_BODY_NAME) {
                 // Already the numbered name an earlier sync gave it.
                 Some(name) if name == *old => {
@@ -5015,11 +5115,8 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         s.doc = before;
         return false;
     }
-    // Nor is the body that takes the name hidden, locked, see-through or selected for the one that is gone.
     let copies = placed.iter().filter(|(_, own, ..)| taken.contains(own)).map(|(shown, ..)| shown.clone());
-    let shown: BTreeSet<String> = copies.chain(taken.iter().cloned()).collect();
-    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
-    s.forget_display_of(&shown);
+    show_as_new(s, copies.chain(taken.iter().cloned()).collect());
     s.follow_body_renames_batch(&before, &st, &renames);
     s.refresh();
     if !placed.is_empty() {
@@ -5029,6 +5126,38 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
         }
     }
     true
+}
+
+/// The body names that the steps after feature `fid` use.
+pub(super) fn names_later_steps_use(s: &Session, fid: u64) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(at) = s.doc.feature_index(fid) else { return names };
+    for f in s.doc.features.iter().skip(at + 1) {
+        names.extend(f.participants.iter().cloned());
+        // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+        names.extend(f.kind.input_bodies());
+        if let Ok(kind) = serde_json::to_value(&f.kind) {
+            collect_body_names(kind, false, 0, &mut names);
+        }
+    }
+    names
+}
+
+/// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.
+pub(super) fn forget_gone_bodies(s: &mut Session, names: &BTreeSet<String>) {
+    if names.is_empty() {
+        return;
+    }
+    let placed = s.doc.body_frames_with_source(&s.model.state());
+    s.doc_mut().forget_bodies(names);
+    let copies = placed.iter().filter(|(_, own, ..)| names.contains(own)).map(|(shown, ..)| shown.clone());
+    show_as_new(s, copies.chain(names.iter().cloned()).collect());
+}
+
+/// A body that takes the name of one that is gone is not hidden, locked, see-through or selected for it.
+fn show_as_new(s: &mut Session, shown: BTreeSet<String>) {
+    s.selection.retain(|item| item.body_name().is_none_or(|name| !shown.contains(name)));
+    s.forget_display_of(&shown);
 }
 
 /// Whether sketch `id` fails on its new plane (`trial`) only for projections it lost, so the
@@ -10827,6 +10956,46 @@ mod tests {
         assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
     }
 
+    /// A path is valid even when a full walk of a repeated module stops before reaching it.
+    #[test]
+    fn feature_visibility_finds_one_path_beyond_the_placement_walk() {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name":"Part"}));
+        let feature = run(&mut s, "solid.box", json!({"length":5, "width":5, "height":5, "body_name":"Block"}))["feature"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component":0}));
+        let first = part["occurrence"].as_u64().unwrap();
+        let component = part["component"].as_u64().unwrap();
+        let doc = s.doc_mut();
+        let mut path = Vec::new();
+        let mut parent = 0;
+        // The walk descends into the last sibling first. Follow the first child at every level.
+        for _ in 0..5 {
+            let group = doc.add_component(None, parent).unwrap();
+            path.push(doc.occurrences.last().unwrap().id);
+            for _ in 1..10 {
+                doc.add_occurrence(group, parent, solidcraft_doc::IDENTITY).unwrap();
+            }
+            parent = group;
+        }
+        doc.components.iter_mut().find(|c| c.id == component).unwrap().parent = parent;
+        doc.occurrences.iter_mut().find(|o| o.id == first).unwrap().parent = parent;
+        for _ in 1..10 {
+            doc.add_occurrence(component, parent, solidcraft_doc::IDENTITY).unwrap();
+        }
+        path.push(first);
+        assert!(!doc.placements_complete());
+        let hide = json!({"visible":false, "features":[feature], "path":path});
+        let show = json!({"visible":true, "features":[feature], "path":path});
+        assert_eq!(run(&mut s, "browser.visibility", hide)["changed"], 1);
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        let mut invalid = path;
+        invalid[0] = first;
+        assert!(s.execute("browser.visibility", &json!({"visible":true, "features":[feature], "path":invalid})).is_err());
+        assert_eq!(s.visibility.hidden_bodies, ["Block"]);
+        assert_eq!(run(&mut s, "browser.visibility", show)["changed"], 1);
+        assert!(s.visibility.hidden_bodies.is_empty());
+    }
+
     /// #5099: a feature's bodies show and hide by the feature, in every placement or one.
     #[test]
     fn a_feature_shows_and_hides_the_bodies_it_made() {
@@ -11333,6 +11502,40 @@ mod tests {
         // Show All is about what is hidden.
         run(&mut s, "browser.visibility", json!({"folder": "all", "visible": true}));
         assert_eq!(opacity_of(&s, "Root"), 0.0);
+    }
+
+    /// #42624: the key makes what is opaque of the selection see-through, and all of it opaque again
+    /// once all of it is see-through.
+    #[test]
+    fn see_through_goes_on_and_off_for_the_selection() {
+        let (mut s, first, second) = placed_twice();
+        let body = |name: &str| crate::Sel::Face { body: name.into(), index: 0, point: Default::default() };
+        s.clear_selection();
+        assert!(s.execute("browser.see_through", &json!({})).is_err(), "nothing selected");
+        let steps = s.undo.len();
+        s.selection = vec![crate::Sel::Occurrence { path: second.clone() }, body("Root"), body(COPY)];
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(40), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 0.4]);
+        assert_eq!(s.undo.len(), steps + 1);
+        // One that is opaque joins the others, which stay as they are.
+        run(&mut s, "browser.opacity", json!({"percent": 70, "bodies": ["Root"]}));
+        s.selection = vec![crate::Sel::Occurrence { path: first }, body("Root")];
+        run(&mut s, "browser.see_through", json!({}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 0.7]);
+        let reply = run(&mut s, "browser.see_through", json!({}));
+        assert_eq!((reply["percent"].clone(), reply["changed"].clone()), (json!(100), json!(2)), "{reply}");
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [1.0, 0.4, 1.0]);
+        // A body that is see-through through its component comes back with it, not fainter still.
+        s.selection = vec![body(COPY)];
+        run(&mut s, "browser.see_through", json!({}));
+        assert!(s.visibility.opacity.is_empty());
+        // The targets can be named, whatever is selected; so can a component around them.
+        run(&mut s, "browser.see_through", json!({"paths": [[second[0]]]}));
+        assert_eq!([opacity_of(&s, "KB"), opacity_of(&s, COPY), opacity_of(&s, "Root")], [0.4, 0.4, 1.0]);
+        run(&mut s, "browser.see_through", json!({"paths": [second]}));
+        assert!(s.visibility.opacity.is_empty());
+        assert!(s.execute("browser.see_through", &json!({"bodies": ["Nope"]})).is_err());
     }
 
     #[test]

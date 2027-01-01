@@ -43,6 +43,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("component.links", "resolves linked files against the design's file path, which a copy has not"),
     ("doc.info", "reads the design's file, which a copy has not"),
     ("inspect.section.list", "lists the section views shown, which a copy has not"),
+    ("view.camera", "reads the window camera, which a copy has not"),
     ("view.status_items", "reads the status bar's items, which a copy has not"),
     ("inspect.overhang.report", "at most 64 bodies and 10 000 faces; fills the build plate cache the overhang view reuses"),
     ("inspect.compare_picture", "writes an overlay picture when given `overlay`"),
@@ -69,6 +70,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("annotation.frame.inspect", "one annotation's record"),
     ("form.prototype.inspect", "the form prototype's record"),
     // Lists of records, catalogs and settings: nothing computed.
+    ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),
     ("annotation.list", "lists records"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
@@ -85,6 +87,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("engine.describe", "describes one command and its schemas"),
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
+    ("file.list", "lists a folder on disk, not the design"),
     ("file.slicers", "asks the system, not the design"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
@@ -324,6 +327,7 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
         ("inspect.fastener_rationalize", json!({})),
         ("inspect.minimum_radius", json!({})),
         ("inspect.silhouette", json!({"rows": 32})),
+        ("inspect.section.curves", json!({"bodies": ["A", "A (2)"], "planes": [{"plane": "XY", "at": 5}]})),
         ("inspect.section.measure", json!({"plane": "XY", "at": 5})),
         ("measurement.list", json!({})),
     ];

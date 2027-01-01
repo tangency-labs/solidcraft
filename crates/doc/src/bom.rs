@@ -1545,17 +1545,23 @@ impl Tree<'_> {
     /// The bodies in component `id` (0: the design) that have no material to weigh them by: those its mass
     /// counts ([`Tree::component`]).
     pub fn unmade_in(&mut self, id: u64) -> Unmade {
-        self.unmade(&[id], Holds::All)
+        self.unmade(&[id], Holds::All, false)
+    }
+
+    /// Those of [`Tree::unmade_in`] that weigh something only by the default density: not one given a mass
+    /// (`body.mass`), nor one that weighs nothing or can't be measured, such as a surface body.
+    pub fn at_default_density_in(&mut self, id: u64) -> Unmade {
+        self.unmade(&[id], Holds::All, true)
     }
 
     /// The bodies `row` stands for that have no material to weigh them by.
     pub fn unmade_in_row(&mut self, row: &Row) -> Unmade {
-        self.unmade(&row.components, row.stands_for)
+        self.unmade(&row.components, row.stands_for, false)
     }
 
     /// The bodies the masses of `components` count as `holds` says that have no material, each once, a
-    /// component's own before those of what it holds.
-    fn unmade(&mut self, components: &[u64], holds: Holds) -> Unmade {
+    /// component's own before those of what it holds. `weighed`: only those weighed at the default density.
+    fn unmade(&mut self, components: &[u64], holds: Holds, weighed: bool) -> Unmade {
         let doc = self.doc;
         let all = self.bodies.values().flatten().map(|body| body.name.as_str());
         let unmade = self.unmade.take().unwrap_or_else(|| {
@@ -1575,6 +1581,9 @@ impl Tree<'_> {
             }
             for body in self.own_bodies(id) {
                 let Some(assigned) = unmade.get(body.name.as_str()) else { continue };
+                if weighed && (doc.body_mass(&body.name).is_some() || !self.measure(body).is_some_and(|(grams, _)| grams > 0.0)) {
+                    continue;
+                }
                 match (assigned, &mut out.materials) {
                     (Some(material), Some(materials)) => push_once(materials, (*material).to_string()),
                     (None, materials) => *materials = None,

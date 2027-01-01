@@ -165,14 +165,10 @@ fn along_own_edges(
 }
 
 /// Whether edge `at` of `cut` lies within `tol` of one of the edges `edges` of `body` over its whole
-/// interval. Edges whose box is out of reach of its own are not asked: the kernel cuts a pair it
-/// can't prove into many pieces before it gives up, as it does for two parallel lines far apart.
+/// interval. Edges out of its reach are not asked ([`edges_in_reach`]).
 fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Result<bool> {
     let e = cut.record().edges.get(at).ok_or_else(|| failed("history", format!("edge {at} is not in the imprinted body")))?;
-    let hold = edge_box(e);
-    // Twice the tolerance: room for rounding, so no edge the kernel would accept is left out.
-    let apart = |other: &Edge| hold.zip(edge_box(other)).is_some_and(|(x, y)| crate::body::shell_groups::boxes_separate(x, y, 2.0 * tol));
-    let near: Vec<usize> = edges.iter().copied().filter(|&i| !body.record().edges.get(i).is_some_and(apart)).collect();
+    let near = edges_in_reach(body, edges, e, tol);
     if near.is_empty() {
         return Ok(false);
     }
@@ -192,6 +188,17 @@ fn lies_on(cut: &Body, at: usize, body: &Body, edges: &[usize], tol: f64) -> Res
     let form = body.ops_body_result("SMLib intersection curve", || failed("edges", "the body has no solidcore form"))?;
     let (ops, order) = &*form;
     ops.curve_on_edges(order, &near, curve, e.interval, tol).map_err(|e| crate::body::ops_failure("SMLib intersection curve: edges", e))
+}
+
+/// The edges among `edges` of `body` that edge `e` (of any body) may lie on within `tol`, part of
+/// it at least: those whose box is not out of reach of its own. The kernel cuts a pair it can't
+/// prove into many pieces before it gives up, as it does for two parallel lines far apart, so it is
+/// not asked about the others.
+pub(crate) fn edges_in_reach(body: &Body, edges: &[usize], e: &Edge, tol: f64) -> Vec<usize> {
+    let hold = edge_box(e);
+    // Twice the tolerance: room for rounding, so no edge the kernel would accept is left out.
+    let apart = |other: &Edge| hold.zip(edge_box(other)).is_some_and(|(x, y)| crate::body::shell_groups::boxes_separate(x, y, 2.0 * tol));
+    edges.iter().copied().filter(|&i| !body.record().edges.get(i).is_some_and(apart)).collect()
 }
 
 /// A box holding edge `e`; `None` where none is proved (an intersection curve, solved off its

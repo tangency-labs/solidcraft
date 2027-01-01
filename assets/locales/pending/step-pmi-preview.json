@@ -1,0 +1,74 @@
+{
+  "en": {
+    "diagnostic.step_pmi_zero_length": "its length is 0; a STEP dimension's length is above 0",
+    "step_export.pmi_check_failed": "SolidCraft could not check the PMI. After the export, Messages lists what was left out.",
+    "step_export.pmi_checking": "Checking which PMI the file can hold…",
+    "step_export.pmi_complete": "The file will hold all PMI: datums {datums}, tolerances {tolerances}, dimensions {dimensions}.",
+    "step_export.pmi_left_out": "Left out of the file",
+    "step_export.pmi_left_out_more": "And {count} more. After the export, Messages lists all of them.",
+    "step_export.pmi_partly": "The file will hold datums {datums}, tolerances {tolerances}, dimensions {dimensions}."
+  },
+  "de": {
+    "diagnostic.step_pmi_zero_length": "Länge ist 0; ein STEP-Maß braucht eine Länge über 0",
+    "step_export.pmi_check_failed": "SolidCraft konnte die PMI nicht prüfen. Nach dem Export steht in den Meldungen, was fehlt.",
+    "step_export.pmi_checking": "Es wird geprüft, welche PMI die Datei enthalten kann…",
+    "step_export.pmi_complete": "Die Datei enthält alle PMI: Bezüge {datums}, Toleranzen {tolerances}, Maße {dimensions}.",
+    "step_export.pmi_left_out": "Nicht in der Datei",
+    "step_export.pmi_left_out_more": "Und {count} weitere. Nach dem Export stehen alle in den Meldungen.",
+    "step_export.pmi_partly": "Die Datei enthält Bezüge {datums}, Toleranzen {tolerances}, Maße {dimensions}."
+  },
+  "ar": {
+    "diagnostic.step_pmi_zero_length": "طوله 0؛ يجب أن يكون طول البُعد في STEP أكبر من 0",
+    "step_export.pmi_check_failed": "تعذّر على SolidCraft فحص PMI. بعد التصدير تعرض «الرسائل» ما تُرك.",
+    "step_export.pmi_checking": "جارٍ فحص بيانات PMI التي يمكن أن يضمها الملف…",
+    "step_export.pmi_complete": "سيضم الملف كل بيانات PMI: المراجع {datums}، التفاوتات {tolerances}، الأبعاد {dimensions}.",
+    "step_export.pmi_left_out": "المتروك من الملف",
+    "step_export.pmi_left_out_more": "و{count} غيرها. بعد التصدير تعرضها «الرسائل» كلها.",
+    "step_export.pmi_partly": "سيضم الملف: المراجع {datums}، التفاوتات {tolerances}، الأبعاد {dimensions}."
+  },
+  "he": {
+    "diagnostic.step_pmi_zero_length": "אורכה 0; אורך של מידה ב-STEP חייב להיות גדול מ-0",
+    "step_export.pmi_check_failed": "SolidCraft לא הצליח לבדוק את ה-PMI. אחרי הייצוא יופיע ב„הודעות” מה הושמט.",
+    "step_export.pmi_checking": "בודק אילו נתוני PMI הקובץ יכול להכיל…",
+    "step_export.pmi_complete": "הקובץ יכיל את כל ה-PMI: ייחוסים {datums}, טולרנסים {tolerances}, מידות {dimensions}.",
+    "step_export.pmi_left_out": "לא ייכלל בקובץ",
+    "step_export.pmi_left_out_more": "ועוד {count}. אחרי הייצוא כולם יופיעו ב„הודעות”.",
+    "step_export.pmi_partly": "הקובץ יכיל ייחוסים {datums}, טולרנסים {tolerances}, מידות {dimensions}."
+  },
+  "ja": {
+    "diagnostic.step_pmi_zero_length": "長さが 0 です。STEP の寸法の長さは 0 より大きい必要があります",
+    "step_export.pmi_check_failed": "PMI を確認できませんでした。省かれたものは書き出し後に「メッセージ」に表示されます。",
+    "step_export.pmi_checking": "ファイルに含められる PMI を確認しています…",
+    "step_export.pmi_complete": "すべての PMI がファイルに含まれます: データム {datums}、公差 {tolerances}、寸法 {dimensions}。",
+    "step_export.pmi_left_out": "ファイルに含まれないもの",
+    "step_export.pmi_left_out_more": "ほか {count} 件。書き出し後に「メッセージ」にすべて表示されます。",
+    "step_export.pmi_partly": "ファイルに含まれるもの: データム {datums}、公差 {tolerances}、寸法 {dimensions}。"
+  },
+  "ko": {
+    "diagnostic.step_pmi_zero_length": "길이가 0입니다. STEP 치수의 길이는 0보다 커야 합니다",
+    "step_export.pmi_check_failed": "PMI를 확인하지 못했습니다. 제외된 항목은 내보낸 후 메시지에 표시됩니다.",
+    "step_export.pmi_checking": "파일에 포함할 수 있는 PMI를 확인하는 중…",
+    "step_export.pmi_complete": "파일에 모든 PMI가 포함됩니다: 데이텀 {datums}, 공차 {tolerances}, 치수 {dimensions}.",
+    "step_export.pmi_left_out": "파일에서 제외되는 항목",
+    "step_export.pmi_left_out_more": "외 {count}개. 내보낸 후 메시지에 모두 표시됩니다.",
+    "step_export.pmi_partly": "파일에 포함되는 항목: 데이텀 {datums}, 공차 {tolerances}, 치수 {dimensions}."
+  },
+  "vi": {
+    "diagnostic.step_pmi_zero_length": "độ dài bằng 0; độ dài của kích thước STEP phải lớn hơn 0",
+    "step_export.pmi_check_failed": "SolidCraft không kiểm tra được PMI. Sau khi xuất, Thông báo liệt kê những mục bị bỏ lại.",
+    "step_export.pmi_checking": "Đang kiểm tra PMI mà tệp có thể chứa…",
+    "step_export.pmi_complete": "Tệp sẽ chứa toàn bộ PMI: chuẩn {datums}, dung sai {tolerances}, kích thước {dimensions}.",
+    "step_export.pmi_left_out": "Không có trong tệp",
+    "step_export.pmi_left_out_more": "Và {count} mục khác. Sau khi xuất, Thông báo liệt kê tất cả.",
+    "step_export.pmi_partly": "Tệp sẽ chứa chuẩn {datums}, dung sai {tolerances}, kích thước {dimensions}."
+  },
+  "zh": {
+    "diagnostic.step_pmi_zero_length": "长度为 0；STEP 尺寸的长度必须大于 0",
+    "step_export.pmi_check_failed": "SolidCraft 无法检查 PMI。导出后，“消息”会列出未包含的内容。",
+    "step_export.pmi_checking": "正在检查文件可以包含哪些 PMI…",
+    "step_export.pmi_complete": "文件将包含全部 PMI：基准 {datums}，公差 {tolerances}，尺寸 {dimensions}。",
+    "step_export.pmi_left_out": "文件中不包含",
+    "step_export.pmi_left_out_more": "另有 {count} 项。导出后，“消息”会列出全部。",
+    "step_export.pmi_partly": "文件将包含基准 {datums}，公差 {tolerances}，尺寸 {dimensions}。"
+  }
+}

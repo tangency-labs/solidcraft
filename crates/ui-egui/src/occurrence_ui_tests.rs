@@ -1180,7 +1180,7 @@ fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
         let item = context_menu::items(&h.app, target).into_iter().find(|i| i.id == "ui.showAllBodies").expect("something is hidden there");
         let undo = h.app.session.undo.len();
         context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
-        assert!(h.app.session.undo.len() <= undo + 1, "one step");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one step");
         item
     };
     let offered = |h: &Harness, target: &Target| context_menu::items(&h.app, target).iter().any(|i| i.id == "ui.showAllBodies");
@@ -1198,6 +1198,19 @@ fn show_all_bodies_on_a_component_leaves_the_others_as_they_are() {
     h.app.session.selection = vec![Sel::Occurrence { path: vec![a_at] }, Sel::Occurrence { path: vec![b_at] }];
     click(&mut h, &on_b);
     assert_eq!(counts(&h), (4, 2, 0), "both components, not the design's own body");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(counts(&h), (1, 0, 0), "one Undo hides again what was hidden, and nothing else");
+
+    // Both picked as components, asked on the one with nothing hidden in it: both.
+    h.app.session.selection.clear();
+    click(&mut h, &on_a);
+    let of = |at: u64| h.app.session.doc.occurrences.iter().find(|o| o.id == at).unwrap().component;
+    let (a, b) = (of(a_at), of(b_at));
+    assert!(!offered(&h, &Target::Component { id: a }), "alone it has nothing to bring back");
+    h.app.tree.picked_components = vec![a, b];
+    click(&mut h, &Target::Component { id: a });
+    assert_eq!(counts(&h), (4, 2, 0), "both picked components");
+    h.app.tree.picked_components.clear();
 
     // The design's own row: everything.
     h.app.session.selection.clear();
