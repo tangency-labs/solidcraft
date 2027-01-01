@@ -1326,6 +1326,66 @@ fn rig() -> (Session, ContactGeometry) {
     (s, g)
 }
 
+/// Two assemblies, each holding one part of 180 blocks, every block's box meeting every other's: the
+/// two parts' occurrences, and the two assemblies'.
+fn crowded_assemblies() -> (Session, [u64; 2], [u64; 2]) {
+    let mut s = Session::default();
+    for (assembly, inner) in [("OuterA", "InnerA"), ("OuterB", "InnerB")] {
+        part(&mut s, assembly, &[]);
+        run(&mut s, "component.create", json!({"name": inner}));
+        let seed = format!("{inner}Cube");
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50, "corner": [0, 0, 0], "operation": "new", "body_name": seed}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": 15, "spacing1": 1, "dir2": [0, 1, 0], "count2": 12, "spacing2": 1}),
+        );
+    }
+    let of = |names: [&str; 2]| names.map(|n| occurrence(&s, n));
+    let (inner, outer) = (of(["InnerA", "InnerB"]), of(["OuterA", "OuterB"]));
+    (s, inner, outer)
+}
+
+/// Bodies paired both as parts and as the assemblies the parts are in count once against the limit on
+/// near pairs, and keep both pairings; sets alike, however many, do not pile up their pairs.
+#[test]
+fn pairs_held_by_several_sets_count_and_are_kept_once() {
+    let (s, inner, outer) = crowded_assemblies();
+    let (inner, outer) = (inner.to_vec(), outer.to_vec());
+    let g = ContactGeometry::of_sets(&s, &[inner.clone(), outer]).unwrap();
+    assert_eq!(g.pairs.len(), 2 * 180 * 180);
+    assert!(g.pairs.len() > super::MAX_NEAR_PAIRS && 180 * 180 <= super::MAX_NEAR_PAIRS);
+    g.within_limit(&s).unwrap();
+
+    let g = ContactGeometry::of_sets(&s, &vec![inner; 200]).unwrap();
+    assert_eq!(g.pairs.len(), 180 * 180);
+    // `dedup` keeps the room the pairs took at their most.
+    assert!(g.pairs.capacity() < 8 * g.pairs.len(), "room for {} pairs", g.pairs.capacity());
+}
+
+/// Asking of every pair whether it only turned in its place places each body once, not for each pair.
+#[test]
+fn a_turn_in_place_is_read_from_bodies_placed_once() {
+    let (mut s, g) = rig();
+    let start = s.doc.clone();
+    let from = g.frames(&s).unwrap();
+    drive(&mut s, json!(5));
+    let placed = || super::PLACED.with(Cell::get);
+    let before = placed();
+    let asked = Cell::new(0);
+    let turned = |i: usize, to: &[Mat]| {
+        asked.set(asked.get() + 1);
+        g.turned_in_frames(i, &from, to, 1e-6)
+    };
+    g.depths_but(&s, &mut 0, usize::MAX, 1e-3, turned).unwrap();
+    assert_eq!((placed() - before, asked.get()), (g.bodies.len(), g.pairs.len()));
+    assert!(g.pairs.len() > g.bodies.len());
+    let to = g.frames(&s).unwrap();
+    for i in 0..g.pairs.len() {
+        assert_eq!(g.turned_in_frames(i, &from, &to, 1e-6), g.turned_in_place(i, &start, &s.doc, 1e-6), "pair {i}");
+    }
+}
+
 fn measured() -> usize {
     MEASURED.with(Cell::get)
 }
@@ -1378,7 +1438,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     let (mut s, g) = rig();
     let mut rng = Lcg(28_207);
     let mut value = 0.0;
-    let (mut errors, mut hits_found) = (0, 0);
+    let (mut errors, mut hits_found, mut apart) = (0, 0, 0);
     for step in 0..80 {
         if !rng.draw().is_multiple_of(3) {
             value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
@@ -1398,6 +1458,15 @@ fn checks_on_random_drives_match_fresh_measurements() {
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
         hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        // A pair passed over by its boxes is one the kernel finds apart, for nothing.
+        let frames = g.frames(&s).unwrap();
+        let reach = g.reach_boxes(&frames);
+        for i in (0..g.pairs.len()).filter(|i| super::boxes_apart(&reach, (g.pairs[*i].0, g.pairs[*i].1))) {
+            let mut work = 0;
+            let depth = uncached(&g, |fresh| fresh.depth(i, &frames, &mut work, usize::MAX, None)).unwrap();
+            assert_eq!((depth.lower, depth.upper, work), (0.0, 0.0, 0), "pair {i} at step {step}, {value}");
+            apart += 1;
+        }
         let (mut new_work, mut old_work) = (start, start);
         let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
         let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
@@ -1406,6 +1475,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     }
     // The draw ran budgets out and found pairs passing into each other.
     assert!(errors > 0 && hits_found > 0, "{errors} errors, {hits_found} hits");
+    assert!(apart > 0, "no pair was passed over");
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 

@@ -139,6 +139,9 @@ pub struct ModelBody {
     pub tangent_corners: usize,
     /// Sketch line that produced this frame member, independent of its current body name.
     pub(crate) frame_member_line: Option<Arc<str>>,
+    /// The Frame Member or Endplate Connector it comes from, also as a piece or a copy
+    /// ([`crate::body_origin`]).
+    pub(crate) origin: Option<crate::BodyOrigin>,
     /// The input edge from which to walk a one-face sheet's boundary (#40131).
     pub(crate) rim_anchor: Option<Arc<crate::naming::RimAnchor>>,
     // Timeline snapshots are cloned before meshes are requested. Share the cell itself so
@@ -649,6 +652,7 @@ impl ModelBody {
             feature,
             tangent_corners: 0,
             frame_member_line: None,
+            origin: None,
             rim_anchor: None,
             mesh: Arc::new(MeshCell::default()),
             bounds: Arc::new(OnceLock::new()),
@@ -1712,7 +1716,7 @@ fn fillet_as_fitted(
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
-            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::named_fit(&why)) {
+            match kernel::fillet_max_each_removing(body, edges, r, turn, kernel::leading_fit(&why)) {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
                 Ok(Some((used, b, gone))) => Ok((b, used.iter().any(|u| *u < r).then_some(used), gone)),
                 Ok(None) => Err(kernel::KernelError::TooLarge(why)),
@@ -1730,6 +1734,15 @@ fn fillet_as_fitted(
         }
         Err(kernel::KernelError::TooLarge(_)) if fit == crate::FilletFit::Taper => {
             kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new()))
+        }
+        // A round can fail past its faces without being refused as too large; where that is what it
+        // does, a tapered one may build, and where not, it keeps its own failure (#10843).
+        Err(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) if fit == crate::FilletFit::Taper => {
+            match kernel::fillet_tapered(body, edges, r) {
+                Ok((b, _)) => Ok((b, None, Vec::new())),
+                Err(stopped) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(stopped),
+                Err(_) => Err(e),
+            }
         }
         Err(e) => Err(e),
     }
@@ -1946,16 +1959,33 @@ fn chamfer_fit_search(
 /// confirmed sent ladders the wrong way: it could name a size that is itself refused. Where
 /// nothing tried builds and the smallest size failed as an operation, no size was shown to be
 /// the cause: the refusal is that failure ([`no_size_builds`]).
-fn with_largest_fit(
+///
+/// The size at which the blend stays on its faces, where the refusal says that it builds
+/// ([`kernel::builds_on_its_faces_at`]), does not lead the search, which can end without having tried
+/// it: it is tried then (`at`), and the refusal that names it stands where it builds (#36093 review).
+fn with_largest_fit<T>(
     why: String,
     size: &str,
     search: impl FnOnce() -> std::result::Result<kernel::FitSearch, kernel::KernelError>,
+    at: impl FnOnce(f64) -> std::result::Result<T, kernel::KernelError>,
 ) -> kernel::KernelError {
     if EVAL_VALIDATION.get() == kernel::Validation::Off {
         kernel::not_recordable();
         return kernel::KernelError::TooLarge(without_unusable_fit(&why, f64::INFINITY));
     }
-    match search() {
+    let found = search();
+    if let (Ok(kernel::FitSearch { found: None, .. }), Some(on_its_faces)) = (&found, kernel::builds_on_its_faces_at(&why)) {
+        let built = at(on_its_faces);
+        // A cancel ends the evaluation whichever way the build it cut short answered.
+        if let Err(stopped) = built_or_cancel(built.is_ok()) {
+            return built.err().unwrap_or(stopped);
+        }
+        match built {
+            Ok(_) => return kernel::KernelError::TooLarge(why),
+            Err(e) => log::debug!("the {size} at which the blend stays on its faces: {e}"),
+        }
+    }
+    match found {
         Ok(kernel::FitSearch { found: Some((largest, _)), .. }) if kernel::names_largest_fit(&why) => {
             kernel::KernelError::TooLarge(kernel::with_fit_note(&why, size, largest))
         }
@@ -1979,12 +2009,41 @@ fn with_largest_fit(
             kernel::without_fit_note(&e.to_string())
         )),
         Ok(kernel::FitSearch { found: None, smallest_refused: None, .. }) => kernel::KernelError::TooLarge(kernel::without_fit_note(&why)),
-        Err(e) if kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled() => e,
+        Err(e) if evaluation_cancelled() => e,
         Err(e) => {
             log::debug!("the largest {size} that fits: {e}");
             kernel::KernelError::TooLarge(format!("{}; a smaller {size} fails otherwise: {e}", kernel::without_fit_note(&why)))
         }
     }
+}
+
+/// Whether the evaluation was cancelled, by its stop token, its watch or its progress.
+fn evaluation_cancelled() -> bool {
+    kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled()
+}
+
+/// What a search for a size found, `None` where it ended with another failure. An evaluation
+/// cancelled meanwhile ends with the search's own error: the refusal the search was asked about would
+/// be read as the answer (#36093 review). Pinned by `a_search_cut_short_by_a_cancel_is_the_cancel`.
+fn search_or_cancel(
+    found: std::result::Result<kernel::FitSearch, kernel::KernelError>,
+) -> std::result::Result<Option<kernel::FitSearch>, kernel::KernelError> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if evaluation_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether a size a refusal names `builds`, as a build of it answered. One cut short by a cancel says
+/// neither that it builds nor that it does not, so the evaluation ends there: read as "does not
+/// build", the refusal would go on without the size it names (#36093 review). Pinned by
+/// `a_named_size_checked_during_a_cancel_is_the_cancel`.
+fn built_or_cancel(builds: bool) -> std::result::Result<bool, kernel::KernelError> {
+    if evaluation_cancelled() {
+        return Err(kernel::KernelError::Stopped("the chamfer's size: cancelled".into()));
+    }
+    Ok(builds)
 }
 
 /// A blend refused as too large whose search for a smaller size built nothing, the smallest size
@@ -2884,6 +2943,9 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
+    /// Read from, or built on, a model saved before its bodies' origins were
+    /// ([`ModelState::origins_known`]).
+    pub(crate) origins_unknown: bool,
     /// The checks each Joint Plate produced while evaluating (by feature id), reused by live preview.
     pub(crate) joint_plate_checks: BTreeMap<u64, Vec<crate::joint_plate::Check>>,
     /// The output body names and piece selectors made by a plane trim preview, by feature id.
@@ -3131,6 +3193,7 @@ impl ModelState {
             net_sheets,
             tab_slots,
             living_hinges,
+            origins_unknown,
             mating,
             joint_plate_checks,
             plane_trim_pieces,
@@ -3184,6 +3247,7 @@ impl ModelState {
             net_sheets: net_sheets.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
+            origins_unknown: *origins_unknown,
             mating: mating.clone(),
             joint_plate_checks: joint_plate_checks.clone(),
             plane_trim_pieces: plane_trim_pieces.clone(),
@@ -3480,6 +3544,7 @@ impl ModelState {
                 }
             }
         }
+        crate::body_origin::note(self, before, doc, f);
         // Keep the target bodies of no-op or metadata-only modifying features (e.g. a Combine
         // whose dynamic `tool_features` resolved to 0 tools, an identity Move/Scale/Align, or a
         // SheetPerforate whose holes live in `surface_sheets`) associated with the feature so
@@ -5734,9 +5799,10 @@ impl FeatureResult {
         self.fingerprint = fingerprint;
     }
 
-    /// The largest fitting size reported by a blend refusal on this feature, if any.
+    /// The largest fitting size reported by a blend refusal on this feature, if any. None where the
+    /// refusal only names a size at which the blend stays on its faces: larger ones may build.
     pub fn largest_fit(&self) -> Option<kernel::BlendFit> {
-        self.error.as_deref().and_then(kernel::named_blend_fit)
+        self.error.as_deref().and_then(kernel::largest_blend_fit)
     }
 }
 
@@ -7714,6 +7780,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         added_by_open,
+        material: _,         // No geometry reads it.
         scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         plate_face_history,
         network_face_history,
@@ -7794,6 +7861,7 @@ fn import_json(f: &Feature, step: &Arc<str>, digest: u64, of_records: Option<u64
     let mut g = f.clone();
     g.requested_body_names.clear();
     g.inactive_pattern_pieces = None;
+    g.material = None;
     if let FeatureKind::Import { step: text, records: kept, .. } = &mut g.kind {
         *kept = None;
         *text = match of_records {
@@ -7813,7 +7881,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
-    let f = if f.requested_body_names.is_empty()
+    let f = if f.material.is_none()
+        && f.requested_body_names.is_empty()
         && f.requested_kept_names.is_empty()
         && f.copy_places.is_empty()
         && !f.sheet_by_order
@@ -7823,6 +7892,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     } else {
         definition = {
             let mut feature = f.clone();
+            // Looked up when a body is weighed or drawn: no result is made with it.
+            feature.material = None;
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.copy_places.clear();
@@ -17796,18 +17867,61 @@ mod largest_fit_tests {
 
     const WHY: &str = "the fillet is larger than the faces beside its edges allow; the largest radius that fits is 1.6 mm";
 
+    /// A refusal that names no size at which the blend stays on its faces has none to try.
+    fn untried(at: f64) -> std::result::Result<(), kernel::KernelError> {
+        panic!("{at} was tried")
+    }
+
+    /// #36093 review: a refusal that says the chamfer builds at the distance at which it stays on its
+    /// faces keeps it where the search ends on nothing, and no longer says that no size tried builds.
+    /// It is kept only where it builds: refused there, the refusal says what the search met. A search
+    /// that built a size names that one.
+    #[test]
+    fn a_distance_that_builds_on_its_faces_outlasts_a_search_that_found_none() {
+        let why = "the chamfer runs past its faces; it builds at a distance of 0.29 mm, where it stays on its faces; a larger one may build too";
+        let refused = || kernel::KernelError::Failed("the trim leaks".into());
+        let said = |search: kernel::FitSearch, builds: bool| {
+            let mut tried = None;
+            let e = with_largest_fit(
+                why.into(),
+                "distance",
+                || Ok(search),
+                |at| {
+                    tried = Some(at);
+                    if builds { Ok(()) } else { Err(refused()) }
+                },
+            );
+            (e, tried)
+        };
+        let none = |smallest| kernel::FitSearch { found: None, smallest_refused: Some((0.001, smallest)), tried: 22 };
+        for smallest in [refused(), kernel::KernelError::TooLarge("the trim leaks".into())] {
+            assert_eq!(said(none(smallest), true), (kernel::KernelError::TooLarge(why.into()), Some(0.29)));
+        }
+        let (e, tried) = said(none(kernel::KernelError::TooLarge("the trim leaks".into())), false);
+        assert_eq!(tried, Some(0.29));
+        assert!(kernel::named_fit(&e.to_string()).is_none(), "{e}");
+        assert!(e.to_string().contains("none of the 22 sizes tried builds"), "{e}");
+        let larger = kernel::FitSearch {
+            found: Some((3.68, kernel::box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap())),
+            smallest_refused: None,
+            tried: 9,
+        };
+        let (e, tried) = said(larger, true);
+        assert_eq!((kernel::named_fit(&e.to_string()), tried), (Some(3.68), None), "{e}");
+    }
+
     /// Nothing smaller builds: the unverified estimate is gone, and the message says what the
     /// smallest candidate met.
     #[test]
     fn a_size_nothing_built_is_not_named() {
-        let e = with_largest_fit(WHY.into(), "radius", || {
+        let search = || {
             Ok(kernel::FitSearch {
                 found: None,
                 smallest_refused: Some((0.001, kernel::KernelError::TooLarge("the trim leaks; the largest radius that fits is 0.0004 mm".into()))),
                 tried: 14,
             })
-        })
-        .to_string();
+        };
+        let e = with_largest_fit(WHY.into(), "radius", search, untried).to_string();
         assert!(!e.contains("that fits is"), "{e}");
         assert!(!e.contains("no smaller"), "{e}");
         assert!(e.contains("none of the 14 sizes tried builds (the smallest, 0.001 mm: "), "{e}");
@@ -17819,9 +17933,9 @@ mod largest_fit_tests {
     #[test]
     fn a_failure_at_every_size_tried_is_that_failure_not_too_large() {
         let failure = "the blend failed (status 1001): Fillet Surface Computation Failure";
-        let e = with_largest_fit(WHY.into(), "distance", || {
-            Ok(kernel::FitSearch { found: None, smallest_refused: Some((0.0001, kernel::KernelError::Failed(failure.into()))), tried: 18 })
-        });
+        let search =
+            || Ok(kernel::FitSearch { found: None, smallest_refused: Some((0.0001, kernel::KernelError::Failed(failure.into()))), tried: 18 });
+        let e = with_largest_fit(WHY.into(), "distance", search, untried);
         assert_eq!(e, kernel::KernelError::Failed(format!("no distance tried builds (18 tried, down to 0.0001 mm): {failure}")));
     }
 
@@ -17829,9 +17943,56 @@ mod largest_fit_tests {
     /// estimate.
     #[test]
     fn a_search_stopped_by_another_failure_says_it() {
-        let e = with_largest_fit(WHY.into(), "radius", || Err(kernel::KernelError::Failed("the corner".into()))).to_string();
+        let e = with_largest_fit(WHY.into(), "radius", || Err(kernel::KernelError::Failed("the corner".into())), untried).to_string();
         assert!(!e.contains("that fits is"), "{e}");
         assert!(e.contains("a smaller radius fails otherwise: "), "{e}");
+    }
+
+    /// #36093 review: a search ended by a cancelled evaluation says that it was cancelled, for a
+    /// blend refused as too large and for one that failed; without a cancel the first says what the
+    /// search met, and the second keeps its own failure. The refusal came back in its place.
+    #[test]
+    fn a_search_cut_short_by_a_cancel_is_the_cancel() {
+        struct Stopped;
+        impl kernel::watch::Watch for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        let stop = || kernel::KernelError::Failed("the search cancelled".into());
+        let both = || (with_largest_fit(WHY.into(), "radius", || Err(stop()), untried), search_or_cancel(Err(stop())).map(|found| found.is_some()));
+        let (refused, failed) = both();
+        assert!(matches!(&refused, kernel::KernelError::TooLarge(why) if why.contains("a smaller radius fails otherwise")), "{refused}");
+        assert_eq!(failed, Ok(false));
+        let (refused, failed) = kernel::watch::watching(std::sync::Arc::new(Stopped), both);
+        assert_eq!((refused, failed), (stop(), Err(stop())));
+    }
+
+    /// #36093 review: the build that checks a size a refusal names can be cut short too, and then
+    /// says nothing about that size. The evaluation ends with the cancel, whichever way the build
+    /// answered; before, "does not build" went on to a refusal without the size.
+    #[test]
+    fn a_named_size_checked_during_a_cancel_is_the_cancel() {
+        struct Stopped;
+        impl kernel::watch::Watch for Stopped {
+            fn cancelled(&self) -> bool {
+                true
+            }
+            fn progress(&self, _: &'static str, _: usize, _: usize) {}
+        }
+        for builds in [true, false] {
+            assert_eq!(built_or_cancel(builds), Ok(builds));
+            let stopped = kernel::watch::watching(std::sync::Arc::new(Stopped), || built_or_cancel(builds));
+            assert!(matches!(stopped, Err(kernel::KernelError::Stopped(_))), "{stopped:?}");
+        }
+        // The same of the size at which a blend stays on its faces, tried once the search found none.
+        let why = "the chamfer runs past its faces; it builds at a distance of 0.29 mm, where it stays on its faces; a larger one may build too";
+        let search = || Ok(kernel::FitSearch { found: None, smallest_refused: None, tried: 22 });
+        let refusal = || with_largest_fit(why.into(), "distance", search, |_| Ok(()));
+        assert_eq!(refusal(), kernel::KernelError::TooLarge(why.into()));
+        let stopped = kernel::watch::watching(std::sync::Arc::new(Stopped), refusal);
+        assert!(matches!(stopped, kernel::KernelError::Stopped(_)), "{stopped:?}");
     }
 
     /// #18545, #25053: a two-sided chamfer SMLib fails inside the blend (its status 1001) instead
@@ -17867,7 +18028,7 @@ mod largest_fit_tests {
             fn progress(&self, _: &'static str, _: usize, _: usize) {}
         }
         let stopped = kernel::KernelError::Failed("the search for the largest size that fits cancelled".into());
-        let refused = kernel::watch::watching(Arc::new(Cancelled), || with_largest_fit(WHY.into(), "distance", || Err(stopped.clone())));
+        let refused = kernel::watch::watching(Arc::new(Cancelled), || with_largest_fit(WHY.into(), "distance", || Err(stopped.clone()), untried));
         assert_eq!(refused, stopped);
     }
 
@@ -17879,7 +18040,7 @@ mod largest_fit_tests {
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 4.0, 20.0)).unwrap();
         let edges = [Vec3::new(20.0, 0.0, 20.0), Vec3::new(20.0, 4.0, 20.0)];
         let why = "the chamfer is larger than the faces beside its edges allow; the largest distance that fits is 2 mm";
-        let refused = with_largest_fit(why.into(), "distance", || kernel::chamfer_max_why(&body, &edges, 3.0, Some(2.0)));
+        let refused = with_largest_fit(why.into(), "distance", || kernel::chamfer_max_why(&body, &edges, 3.0, Some(2.0)), untried);
         assert_eq!(refused, kernel::KernelError::TooLarge(why.into()));
         let named = kernel::named_fit(&refused.to_string()).unwrap();
         kernel::chamfer_carrying_face(&body, &edges, named).unwrap();
@@ -23174,7 +23335,8 @@ fn blend_bodies(
             let Some(name) = trusted_edge_name(f, i, p) else {
                 return Err(lost_blend_edge(doc, stored.as_str()));
             };
-            if let Some(ti) = named_body(st, name, p, &names) {
+            let since = || crate::split_since::edge(st.bodies.iter().enumerate(), name, p).map(|(ti, _)| ti);
+            if let Some(ti) = named_body(st, name, p, &names).or_else(since) {
                 out.push(BlendPickTarget::Body(ti));
             } else {
                 let makers = suppressed_edge_makers(doc, f, name);
@@ -23352,6 +23514,12 @@ pub(crate) fn blend_edges_on(
                     replaced.push(hit.edge);
                     out.push((i, hit.point));
                     notes.push(format!("edge `{stored}` no longer exists; using the edge that took its place on one of its faces"));
+                    continue;
+                }
+                // The edge is there, beside a blend named after the pieces of its sides since (#45384).
+                if let Some((_, hit)) = named.and_then(|n| crate::split_since::edge(std::iter::once((0, mb)), n, p)) {
+                    out.push((i, off_the_ends(mb, hit.edge, hit.point)));
+                    notes.extend(hit.note(stored));
                     continue;
                 }
                 if collect_lost {
@@ -43369,8 +43537,8 @@ fn chamfer_with(
                 if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
-                match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
-                    Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => {
+                match search_or_cancel(chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)))? {
+                    Some(kernel::FitSearch { found: Some((scale, _)), .. }) => {
                         // By an angle only the distance scales: it is named in mm.
                         let fits = match s {
                             kernel::ChamferSide::Distance(_) => kernel::api::fit::built_scale_note(scale),
@@ -43380,35 +43548,45 @@ fn chamfer_with(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
                     }
-                    Err(stopped)
-                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
-                            || kernel::watch::cancelled()
-                            || crate::progress::cancelled() =>
-                    {
-                        return Err(stopped.into());
-                    }
                     _ => return Err(e.into()),
                 }
             }
-            // A refusal as too large that names no fit: as for an equal chamfer, it names the
-            // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            // So too where it names a distance by an angle that does not build: the kernel names its
-            // estimate there, not a size it built.
-            Err(kernel::KernelError::TooLarge(why))
-                if refusal_names_fit() && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
+            // A refusal as too large that names no fit, or only the size at which the chamfer stays on
+            // its faces (#36093): as for an equal chamfer, it names the largest scale of its sizes that
+            // builds, or says that none tried builds (#19691). So too where it names a distance by an
+            // angle that does not build: the kernel names its estimate there, not a size it built.
+            Err(kernel::KernelError::TooLarge(refused))
+                if refusal_names_fit()
+                    && (!kernel::names_largest_fit(&refused)
+                        || kernel::stays_on_its_faces_at(&refused).is_some()
+                        || matches!(s, kernel::ChamferSide::Angle(_))) =>
             {
-                if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
-                    && as_the_design_builds(|| kernel::chamfer_angle_builds(b, edges, fits, a, first))
-                {
-                    return Err(kernel::KernelError::TooLarge(why).into());
+                let builds = |fits: Option<f64>| {
+                    as_the_design_builds(|| match (fits, s) {
+                        (Some(fits), kernel::ChamferSide::Angle(a)) => kernel::chamfer_angle_builds(b, edges, fits, a, first),
+                        (Some(fits), kernel::ChamferSide::Distance(second)) => {
+                            kernel::chamfer_sides_carrying_face(b, edges, fits, kernel::ChamferSide::Distance(second * fits / d), first).is_ok()
+                        }
+                        (None, _) => false,
+                    })
+                };
+                if built_or_cancel(builds(kernel::leading_fit(&refused)))? {
+                    return Err(kernel::KernelError::TooLarge(refused).into());
                 }
-                let why = if kernel::names_largest_fit(&why) { kernel::without_fit_note(&why).to_string() } else { why };
-                let why = match chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)) {
-                    Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
+                let why = kernel::without_fit_note(&refused);
+                let search = search_or_cancel(chamfer_fit_search(|| kernel::chamfer_sides_max_why(b, edges, d, s, first)))?;
+                // The size at which the chamfer stays on its faces does not lead the search, which
+                // can end without having tried it (by an angle, without a size it proved): the
+                // refusal that names it stands where it builds (#36093 review).
+                let searched = matches!(search, Some(kernel::FitSearch { found: Some(_), .. }));
+                let stays = !searched && built_or_cancel(builds(kernel::stays_on_its_faces_at(&refused)))?;
+                let why = match search {
+                    Some(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::api::fit::built_scale_note(scale)),
                         kernel::ChamferSide::Angle(_) => format!("{why}; {}", kernel::api::fit::chamfer_distance_note(&why, d * scale)),
                     },
-                    Ok(kernel::FitSearch {
+                    _ if stays => refused,
+                    Some(kernel::FitSearch {
                         found: None,
                         smallest_refused: Some((at, e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))),
                         tried,
@@ -43417,18 +43595,11 @@ fn chamfer_with(
                         let tried = format!("no scale of its sizes tried builds ({tried} tried, down to {} times)", show_mm(at));
                         return Err(no_size_builds(&tried, e.failed_words().unwrap_or_default()).into());
                     }
-                    Ok(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
+                    Some(kernel::FitSearch { found: None, smallest_refused: Some((at, e)), tried, .. }) => format!(
                         "{why}; none of the {tried} scales of its sizes tried builds (the smallest, {} times: {})",
                         show_mm(at),
                         kernel::without_fit_note(&e.to_string())
                     ),
-                    Err(stopped)
-                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
-                            || kernel::watch::cancelled()
-                            || crate::progress::cancelled() =>
-                    {
-                        return Err(stopped.into());
-                    }
                     _ => why,
                 };
                 return Err(kernel::KernelError::TooLarge(why).into());
@@ -43438,30 +43609,25 @@ fn chamfer_with(
         None => match kernel::chamfer_carrying_face(b, edges, d) {
             Err(kernel::KernelError::TooLarge(why)) if held_elsewhere(b) => return Err(too_large_elsewhere(&why).into()),
             Err(kernel::KernelError::TooLarge(why)) if REFUSAL_READ.get() == RefusalRead::Told => {
-                let hint = kernel::named_fit(&why);
-                return Err(with_largest_fit(why, "distance", || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint))).into());
+                let hint = kernel::leading_fit(&why);
+                let search = || chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, hint));
+                return Err(with_largest_fit(why, "distance", search, |d| as_the_design_builds(|| kernel::chamfer_carrying_face(b, edges, d))).into());
             }
             // As the two-sided chamfer above: an equal chamfer wider than a face beside its edge
             // (a window's rim in a wall thinner than the chamfer) can fail inside the blend,
             // naming no size (#12906). Where a smaller distance builds, it is refused as
-            // too large naming that distance; where none does, the failure stands.
+            // too large naming that distance; where none does, the failure stands. Any other
+            // failure says what is in the way, as a hole beside the edge, and keeps its words.
             Err(e) if e.wrapper_operation_failed() && EVAL_VALIDATION.get() != kernel::Validation::Off => {
                 if fit_left_to_certified_run() || REFUSAL_READ.get() == RefusalRead::Never {
                     return Err(e.into());
                 }
-                match chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)) {
-                    Ok(kernel::FitSearch { found: Some((largest, _)), .. }) => {
+                match search_or_cancel(chamfer_fit_search(|| kernel::chamfer_max_why(b, edges, d, None)))? {
+                    Some(kernel::FitSearch { found: Some((largest, _)), .. }) => {
                         let fits = kernel::largest_fit_note("distance", largest);
                         return Err(
                             kernel::KernelError::TooLarge(format!("the chamfer is larger than the faces beside its edges allow; {fits}")).into()
                         );
-                    }
-                    Err(stopped)
-                        if kernel::stop_token().is_some_and(|token| token.is_cancelled())
-                            || kernel::watch::cancelled()
-                            || crate::progress::cancelled() =>
-                    {
-                        return Err(stopped.into());
                     }
                     _ => return Err(e.into()),
                 }
@@ -47934,7 +48100,7 @@ fn eval_feature_kind(
             let (repaired, report) = kernel::repair(&source.body, &kernel::RepairOptions { gap, patch_holes: *patch_holes, heal_first: heal })?;
             let repaired = repaired.with_color(source.body.color());
             let mut result = ModelBody::new(source.name.clone(), repaired, source.feature);
-            let (repair_warning, repair_issue) = repair_outcome_notes(&source.name, &result.body, &report);
+            let (repair_warning, repair_issue) = repair_outcome_notes(doc, &source.name, &result.body, &report, gap);
             result.repair_issue = repair_issue;
             *warning = repair_warning;
             let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -48172,7 +48338,13 @@ fn retarget_repair_issue(issue: &Arc<kernel::ImportIssue>, from_name: &str, to_n
 }
 
 /// The feature warning and unresolved `NeedsRepair` body defect left after a [`FeatureKind::Repair`].
-fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairReport) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
+fn repair_outcome_notes(
+    doc: &Document,
+    name: &str,
+    repaired: &Body,
+    report: &kernel::RepairReport,
+    gap: f64,
+) -> (Option<String>, Option<Arc<kernel::ImportIssue>>) {
     let mut refusal_notes: Vec<String> =
         report.refused.iter().map(|r| format!("SMLib still refuses {} ({:?}): {}", crate::face_numbers::face(r.face), r.surface, r.why)).collect();
     if !report.modelling && refusal_notes.is_empty() {
@@ -48215,7 +48387,52 @@ fn repair_outcome_notes(name: &str, repaired: &Body, report: &kernel::RepairRepo
             .filter(|h| !h.patched)
             .map(|h| h.why.clone().unwrap_or_else(|| format!("a hole of {} edges is left open", h.edges.len()))),
     );
-    ((!left.is_empty()).then(|| left.join("; ")), issue)
+    let said: Vec<String> = loose_faces_note(doc, &report.loose_faces, gap)
+        .into_iter()
+        .chain(maybe_voids_note(report.maybe_voids.len()))
+        .chain(solids_made_voids_note(report.solids_made_voids.len()))
+        .chain((!left.is_empty()).then(|| left.join("; ")))
+        .collect();
+    ((!said.is_empty()).then(|| said.join(" ")), issue)
+}
+
+/// The loose faces a repair with `gap` (mm) left out of the part, and why they weren't sewn on: the
+/// nearest of them is farther away than that, or no edge of it runs along an open one of the part.
+fn loose_faces_note(doc: &Document, loose: &[kernel::LooseFaces], gap: f64) -> Option<String> {
+    let shown = |v: f64| length_shown(doc, v, || format!("{} mm", show_mm(v)));
+    let nearest = loose.iter().map(|l| l.nearest_gap).min_by(f64::total_cmp)?;
+    let count: usize = loose.iter().map(|l| l.faces.len().max(1)).sum();
+    let (left_out, how_far) = if count == 1 {
+        ("1 loose face was left out.".to_string(), "It is")
+    } else {
+        (format!("{count} loose faces were left out."), if loose.len() == 1 { "They are" } else { "The nearest is" })
+    };
+    let why = if nearest > gap {
+        format!("more than the gap of {}", shown(gap))
+    } else {
+        "but no edge there lies along an open edge of the part".to_string()
+    };
+    Some(format!("{left_out} {how_far} {} away from the part, {why}.", shown(nearest)))
+}
+
+/// That a repair made `count` solids inside the part voids: their faces pointed outwards, and a file
+/// can also hold a void turned the wrong way round.
+fn solids_made_voids_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 solid inside the part was made a void. Its faces pointed outwards.".to_string()),
+        n => Some(format!("{n} solids inside the part were made voids. Their faces pointed outwards.")),
+    }
+}
+
+/// That a repair could not place `count` closed shells in the part: it has them as solids, and too
+/// much volume where one is a void.
+fn maybe_voids_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("It could not be told whether a closed shell inside the part is a void. Check its volume.".to_string()),
+        n => Some(format!("It could not be told whether {n} closed shells inside the part are voids. Check its volume.")),
+    }
 }
 
 /// An import's warning on its feature: every solid it refused first (`solid '…': not imported:
@@ -54138,6 +54355,68 @@ mod blend_failing_edge_diagnostic_tests {
         let msg = "SMLib chamfer: operation: the blend failed (status 1001): failed: a blend past its faces does not sew into the body along its creases and rails, at the edge at (40.000, 10.000, 10.000)";
         let annotated = annotate_failing_pick(msg, &plate, &picks).unwrap();
         assert!(annotated.contains("[pick #2/3 at (40.000, 10.000, 10.000)]"), "{annotated}");
+    }
+
+    /// #39294: what a repair says of the loose faces it left out: how many, how far the nearest is, and
+    /// why it was not sewn on, in the design's length unit.
+    #[test]
+    fn a_repair_says_how_many_loose_faces_it_left_out_and_how_far_they_are() {
+        let mut doc = Document::default();
+        let loose = |faces: &[usize], nearest_gap: f64| kernel::LooseFaces { faces: faces.to_vec(), at: Vec3::ZERO, nearest_gap };
+        let note = |doc: &Document, loose: &[kernel::LooseFaces]| super::loose_faces_note(doc, loose, 0.2);
+        assert_eq!(note(&doc, &[]), None);
+        let said = |text: &str| Some(text.to_string());
+        assert_eq!(note(&doc, &[loose(&[5], 0.5)]), said("1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm."));
+        assert_eq!(
+            note(&doc, &[loose(&[5, 6], 0.5)]),
+            said("2 loose faces were left out. They are 0.5 mm away from the part, more than the gap of 0.2 mm.")
+        );
+        assert_eq!(
+            note(&doc, &[loose(&[5], 3.0), loose(&[6, 7], 0.5)]),
+            said("3 loose faces were left out. The nearest is 0.5 mm away from the part, more than the gap of 0.2 mm.")
+        );
+        assert_eq!(
+            note(&doc, &[loose(&[5], 0.1)]),
+            said("1 loose face was left out. It is 0.1 mm away from the part, but no edge there lies along an open edge of the part.")
+        );
+        doc.units = "in".into();
+        assert_eq!(
+            note(&doc, &[loose(&[5], 25.4)]),
+            said("1 loose face was left out. It is 1 in away from the part, more than the gap of 0.00787402 in.")
+        );
+    }
+
+    /// A closed shell that may be a void, and a solid made one, are warnings of the repair, after the
+    /// loose faces.
+    #[test]
+    fn a_repair_warns_of_closed_shells_it_made_solids_or_voids() {
+        let doc = Document::default();
+        let part = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let said = |maybe_voids: &[&[usize]], loose: bool| {
+            let loose = loose.then(|| kernel::LooseFaces { faces: vec![5], at: Vec3::ZERO, nearest_gap: 0.5 });
+            let report = kernel::RepairReport {
+                maybe_voids: maybe_voids.iter().map(|faces| faces.to_vec()).collect(),
+                loose_faces: loose.into_iter().collect(),
+                closed: true,
+                modelling: true,
+                ..kernel::RepairReport::default()
+            };
+            super::repair_outcome_notes(&doc, "P", &part, &report, 0.2).0
+        };
+        assert_eq!(said(&[], false), None);
+        let one = "It could not be told whether a closed shell inside the part is a void. Check its volume.";
+        assert_eq!(said(&[&[6, 7]], false).unwrap(), one);
+        assert_eq!(
+            said(&[&[6, 7]], true).unwrap(),
+            format!("1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm. {one}")
+        );
+        assert_eq!(said(&[&[6], &[7]], false).unwrap(), "It could not be told whether 2 closed shells inside the part are voids. Check its volume.");
+        let made = |solids_made_voids: Vec<Vec<usize>>| {
+            let report = kernel::RepairReport { solids_made_voids, closed: true, modelling: true, ..kernel::RepairReport::default() };
+            super::repair_outcome_notes(&doc, "P", &part, &report, 0.2).0.unwrap()
+        };
+        assert_eq!(made(vec![vec![6, 7]]), "1 solid inside the part was made a void. Its faces pointed outwards.");
+        assert_eq!(made(vec![vec![6], vec![7]]), "2 solids inside the part were made voids. Their faces pointed outwards.");
     }
 
     #[test]

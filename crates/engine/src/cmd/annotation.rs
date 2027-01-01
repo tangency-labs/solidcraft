@@ -1035,7 +1035,7 @@ pub(super) fn plane_reading(s: &Session, plane: &AnnotationPlane) -> (PlaneNow, 
     // A name that says no step, as past the naming depth, leaves the one that made the link's body.
     let stands = |link: &solidcraft_sketch::Link, name: &str| {
         let maker = link.source.bodies().into_iter().find_map(|body| body_maker(s, body));
-        missing(&s.model, name, maker, GONE.into())
+        missing(&s.doc, &s.model, name, link_path(link), maker, GONE.into())
     };
     let mut links: BTreeMap<String, Status> = lost.iter().filter_map(|l| Some((l.link.clone(), stands(sketch.link(&l.link)?, &l.name)))).collect();
     // A link that can't be read for another reason than its name, such as the placed part it was
@@ -1171,6 +1171,31 @@ fn link_references(sketch: &solidcraft_sketch::Sketch, link: &solidcraft_sketch:
         }
     }
     if named.is_empty() { link_reference(link).into_iter().collect() } else { named }
+}
+
+/// What dimension `c` of `sketch` has on one of the faces, edges and corners it measures.
+pub(super) struct TakenFrom {
+    /// The curves of `reference`'s projection that `c` is taken from: none for a corner, and for an edge
+    /// seen end on.
+    pub curves: Vec<usize>,
+    /// The points `c` names there.
+    pub points: Vec<usize>,
+    /// It is the section of a whole body.
+    pub section: bool,
+}
+
+/// What dimension `c` of `sketch` has on `reference`, one of those [`PlaneNow::measured`] gives. `None`
+/// when it has nothing there.
+pub(super) fn taken_from(sketch: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Constraint, reference: &ReferenceResult) -> Option<TakenFrom> {
+    let link = dimension_links(sketch, c).into_iter().find(|link| link_references(sketch, link, c).contains(reference))?;
+    let mut curves = measured_curves(sketch, link, c);
+    curves.retain(|curve| curve_reference(sketch, link, *curve).is_none_or(|on| on == *reference));
+    let (mut points, _) = c.kind.indices();
+    points.retain(|point| {
+        let uses = |curve: &usize| sketch.curves.get(*curve).is_some_and(|of| of.kind.uses(*point));
+        sketch.points.get(*point).is_some_and(|p| p.link.as_deref() == Some(link.id.as_str())) && (curves.is_empty() || curves.iter().any(uses))
+    });
+    Some(TakenFrom { curves, points, section: is_section(link) })
 }
 
 /// Whether `link` is the section of a whole body, whose curves are named by the faces they lie on.
