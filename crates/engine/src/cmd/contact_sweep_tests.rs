@@ -3105,6 +3105,53 @@ fn a_part_the_faces_cannot_read_stops_on_the_solids() {
     assert!(stopped && (-5.0..-4.95).contains(&value), "{value}");
 }
 
+/// Parts the faces are not read of, each driven into a stop its dimensions give: the slanted bar 5 from
+/// the wall's face at x = 10, and ten times as large; the bar 5 from a ball that reaches x = 10 on the
+/// bar's axis; a nose turned from a spline, its tip at x = 15; and an ellipsoid of half axes 6, 14 and 5
+/// that turns about z toward a wall at x = -10. That one reaches sqrt(36 cos^2 t + 196 sin^2 t) along x,
+/// which is 10 where sin^2 t = (100 - 36) / (196 - 36). Each stops next to its contact (#46428 measured
+/// 0.02 to 0.16 short of it), never past it, and a second drive stays.
+#[test]
+fn parts_the_faces_cannot_read_stop_next_to_their_contact() {
+    let wall =
+        |x: f64, k: f64| vec![("solid.box", json!({"length": 10.0 * k, "width": 50.0 * k, "height": 50.0 * k, "corner": [x, -25.0 * k, -25.0 * k]}))];
+    let larger = json!({"bodies": ["Bar bar"], "factors": [10, 10, 10], "about": {"point": [0, 0, 0]}});
+    let mut large_bar = slanted_bar("Bar", 15.0, 0.0);
+    large_bar.push(("solid.scale", larger));
+    let nose = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "Profile"})),
+        ("sketch.line", json!({"points": [[15, 0], [25, 0], [25, 5]]})),
+        ("sketch.spline.fit_point", json!({"points": [[25, 5], [18, 3.5], [15, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.revolve", json!({"sketch": "Profile", "axis": {"origin": [0, 0, 0], "dir": [1, 0, 0]}})),
+    ];
+    let ellipsoid = vec![
+        ("solid.sphere", json!({"radius": 1, "center": [0, 0, 0], "body_name": "Ellipsoid"})),
+        ("solid.scale", json!({"bodies": ["Ellipsoid"], "factors": [6, 14, 5], "about": {"point": [0, 0, 0]}})),
+    ];
+    let ball = vec![("solid.sphere", json!({"radius": 10, "center": [0, 0, 0]}))];
+    let turn = ((100.0 - 36.0) / (196.0 - 36.0_f64)).sqrt().det_asin();
+    let (x, z) = ([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (name, fixed, moving, kind, axis, to, want) in [
+        ("slanted bar", wall(0.0, 1.0), slanted_bar("Bar", 15.0, 0.0), "slider", x, json!(-30), -5.0),
+        ("large slanted bar", wall(0.0, 10.0), large_bar, "slider", x, json!(-300), -50.0),
+        ("slanted bar at a ball", ball, slanted_bar("Bar", 15.0, 0.0), "slider", x, json!(-30), -5.0),
+        ("turned spline", wall(0.0, 1.0), nose, "slider", x, json!(-30), -5.0),
+        ("turning ellipsoid", wall(-20.0, 1.0), ellipsoid, "revolute", z, json!("86 deg"), turn),
+    ] {
+        let mut s = Session::default();
+        part(&mut s, "Fixed", &fixed);
+        part(&mut s, "Moving", &moving);
+        jointed(&mut s, kind, axis, "Fixed", "Moving");
+        let g = ContactGeometry::new(&s).unwrap();
+        assert!(g.flat_pair((0, 1), &g.frames(&s).unwrap()).is_none() && g.curved_pair((0, 1)).is_none(), "{name}: left to the solids");
+        let (value, stopped) = drive(&mut s, to.clone());
+        let short = want.abs() - value.abs();
+        assert!(stopped && short >= 0.0 && short < 2.1 * touch(&s), "{name}: {value} for {want}");
+        assert_eq!(drive(&mut s, to), (value, true), "{name}: a second drive stays");
+    }
+}
+
 /// A carriage of a box (flat), a ball (curved) and the slanted bar (solids) slides at a wall whose face is
 /// at x = 10, each in a lane of its own, in one drive: each pair is decided its own way, and whichever is
 /// in front stops it, after its near side's distance from the wall: never past, short by the stand-off at
