@@ -17,7 +17,7 @@ use super::{Actions, Row, Rows, Spec, is_open, node_row, rows_start_open, toggle
 use crate::SolveApp;
 use crate::context_menu::Target;
 use crate::ui_kit;
-use crate::ui_kit::Item;
+use crate::ui_kit::{BackingTooltipExt as _, Item};
 
 #[path = "point_cloud_tracks.rs"]
 pub(crate) mod point_cloud_tracks;
@@ -208,7 +208,7 @@ const COARSE: usize = 20;
 fn strays_offer(ui: &mut egui::Ui, doc: &solidcraft_engine::doc::Document, c: &PointCloud, strays: Option<Strays>) -> Option<Filter> {
     let (spacing, _) = c.spacing()?;
     let strays = strays.filter(|s| s.values == values_of(spacing))?;
-    if c.filters.iter().any(|f| f.property == spacing.name) || c.filters.len() >= MAX_FILTERS {
+    if c.filters.iter().any(|f| f.property == spacing.name) {
         return None;
     }
     let (text, button, range) = match strays.limit {
@@ -225,6 +225,12 @@ fn strays_offer(ui: &mut egui::Ui, doc: &solidcraft_engine::doc::Document, c: &P
         }
     };
     ui_kit::text(ui, &text, ui_kit::Text::Note("point_cloud_strays"));
+    // One filter more would be kept and not drawn: it would hide nothing.
+    if c.filters.len() >= DRAWN_FILTERS {
+        let text = tr!("ui.point_cloud_strays_full", count = &DRAWN_FILTERS.to_string());
+        ui_kit::text(ui, &text, ui_kit::Text::Note("point_cloud_strays_full"));
+        return None;
+    }
     ui_kit::button(ui, button, ui_kit::Button::Normal).clicked().then(|| Filter { property: spacing.name.clone(), keep: Keep::Range { range } })
 }
 
@@ -517,7 +523,7 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
             let mut filters = c.filters.clone();
             let mut changed = false;
             find = ui_kit::button(ui, tr!("ui.point_cloud_find_strays"), ui_kit::Button::Normal)
-                .on_hover_text(tr!("ui.point_cloud_find_strays_tip"))
+                .backing_on_hover_text(tr!("ui.point_cloud_find_strays_tip"))
                 .clicked();
             if let Some(f) = strays_offer(ui, &app.session.doc, &c, m.strays) {
                 filters.push(f);
@@ -628,10 +634,10 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             }
             if !drawn.is_empty()
-                && let Some(shown) = m.tracks.answer(ui.ctx(), &c, &format!("point_cloud_{}_shown", c.id), Ask::count(drawn.clone())).and_then(|a| a.shown)
+                && let Some([hidden, total]) =
+                    m.tracks.answer(ui.ctx(), &c, &format!("point_cloud_{}_shown", c.id), Ask::count(drawn.clone())).and_then(|a| a.hidden)
             {
-                let hidden = c.len().saturating_sub(shown);
-                let text = tr!("ui.point_cloud_hidden", count = &grouped(hidden), total = &grouped(c.len()));
+                let text = tr!("ui.point_cloud_hidden", count = &grouped(hidden), total = &grouped(total));
                 ui_kit::text(ui, &text, ui_kit::Text::Note("point_cloud_hidden"));
             }
             if let Some(k) = removed {
@@ -888,6 +894,48 @@ mod tests {
         h.frames(2);
         let c = &h.app.session.doc.point_clouds[0];
         assert_eq!((c.filters.len(), c.shown_count(&c.filters)), (1, 900), "a filter that keeps every point, to set by hand");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file read again can leave the filters, and so what the card asks, as they were: the count
+    /// is of the points there are now.
+    #[test]
+    fn the_count_of_hidden_points_follows_a_reload() {
+        let (mut h, id, dir) = card_of("reload-count", "0 0 0\n5 0 0\n20 0 0\n");
+        h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "x", "range": [0, 10]}]})).unwrap();
+        let until = |h: &mut crate::scenario::Harness, text: &str| {
+            let began = std::time::Instant::now();
+            while h.widget(text).is_none() {
+                assert!(began.elapsed() < std::time::Duration::from_secs(60), "the card says: {text}");
+                h.frames(1);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        until(&mut h, "1 of 3 points hidden");
+        std::fs::write(dir.join("reload-count.xyz"), "0 0 0\n20 0 0\n21 0 0\n22 0 0\n").unwrap();
+        h.app.run("pointcloud.reload", json!({"cloud": id})).unwrap();
+        until(&mut h, "3 of 4 points hidden");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The view draws with the first four filters: a fifth would be kept and hide nothing, so the
+    /// card says to remove one in place of offering it.
+    #[test]
+    fn stray_points_are_not_offered_a_filter_the_view_does_not_draw() {
+        let grid: String = (0..400).map(|i| format!("{} {} 0\n", i % 20, i / 20)).collect();
+        let (mut h, id, dir) = card_of("strays-full", &(grid + "10 10 40\n"));
+        let wide = |p: &str| json!({"property": p, "range": [-100, 100]});
+        let full = "The view applies at most 4 filters. Remove one to filter by Spacing.";
+        for (filters, offered) in [(vec![wide("x"), wide("y"), wide("z"), wide("x")], false), (vec![wide("x"), wide("y"), wide("z")], true)] {
+            h.app.run("pointcloud.edit", json!({"cloud": id, "filters": filters})).unwrap();
+            h.step(&json!({"widget": "Find Stray Points"})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.tree.cloud_panel.as_ref().unwrap().strays.unwrap().limit.map(|(_, above)| above), Some(1));
+            assert_eq!((h.widget("Hide Stray Points").is_some(), h.widget(full).is_some()), (offered, !offered));
+        }
+        h.step(&json!({"widget": "Hide Stray Points"})).unwrap();
+        let c = &h.app.session.doc.point_clouds[0];
+        assert_eq!((c.filters.len(), c.shown_count(&c.filters)), (4, 400), "the view draws the filter it offered");
         let _ = std::fs::remove_dir_all(dir);
     }
 

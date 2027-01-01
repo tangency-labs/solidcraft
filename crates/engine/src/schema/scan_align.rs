@@ -72,7 +72,8 @@ pub struct ScanAlignParams {
     pub move_grounded: Option<bool>,
     /// For a point cloud: `true` leaves the points in `plane` and `origin` out that are points of
     /// the cloud and hidden, by its filters (stray points) or its visibility. A point counts as one
-    /// of the cloud's when it has its exact coordinates. Default: `false`, every given point counts.
+    /// of the cloud's when it has its exact coordinates, so `[0, 0, 0]` may be one; `"origin"` always
+    /// means the design's origin. Default: `false`, every given point counts.
     #[serde(default)]
     pub shown_only: Option<bool>,
 }

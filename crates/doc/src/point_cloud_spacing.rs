@@ -41,16 +41,32 @@ impl PointCloud {
         name
     }
 
+    /// The cloud no longer has the spacing it had as `before` (too few points for it): its filters
+    /// and the colouring by it go, which a property of the file by that name must not take over.
+    pub fn drop_spacing(&mut self, before: &str) {
+        self.complex.columns.retain(|c| c.neighbours.is_none());
+        self.filters.retain(|f| f.property != before);
+        if self.color_property.as_deref() == Some(before) {
+            self.color_property = None;
+        }
+    }
+
     /// The points were scaled by `f` (another unit for the file): the spacing, its filters and the
-    /// ramp over it with them, so the same points stay hidden.
+    /// ramp over it with them, so the same points stay hidden. The view compares in single
+    /// precision, so a limit is scaled as the values are, rounded before and after: one equal to a
+    /// point's spacing stays equal to it. Spacings that differ in their last bit only can become
+    /// the same number, and then no limit tells them apart.
     pub fn scale_spacing(&mut self, f: f64) {
         let Some(name) = self.spacing().map(|(c, _)| c.name.clone()) else { return };
+        let scaled = |v: f32| (f64::from(v) * f) as f32;
+        // Written as the plain product where the view reads that as the same number.
+        let limit = |v: f64| Some(v * f).filter(|x| *x as f32 == scaled(v as f32)).unwrap_or_else(|| f64::from(scaled(v as f32)));
         for c in self.complex.columns.iter_mut().filter(|c| c.neighbours.is_some()) {
-            c.values = Floats(c.values.0.iter().map(|v| (f64::from(*v) * f) as f32).collect());
+            c.values = Floats(c.values.0.iter().map(|v| scaled(*v)).collect());
         }
         for filter in self.filters.iter_mut().filter(|x| x.property == name) {
             if let Keep::Range { range } = &mut filter.keep {
-                *range = range.map(|v| v * f);
+                *range = range.map(limit);
             }
         }
         if self.color_property.as_ref() == Some(&name) {
@@ -94,6 +110,20 @@ mod tests {
         let saved = serde_json::to_value(&c.complex).unwrap();
         assert_eq!(saved["columns"][0]["neighbours"], 4);
         assert!(serde_json::to_value(file_property("t")).unwrap().get("neighbours").is_none());
+    }
+
+    /// Limits as they are typed, each on the spacing of a point: kept before, kept after.
+    #[test]
+    fn a_point_on_the_limit_stays_shown_in_another_unit() {
+        let limits = (1..500).map(|i| f64::from(i) / 100.0);
+        for (limit, f) in limits.flat_map(|l| [1000.0, 25.4, 10.0, 0.1, 0.001, 1.0 / 25.4].map(|f| (l, f))) {
+            let mut c = cloud();
+            c.set_spacing(vec![limit as f32, limit as f32 * 1.01], 8, None);
+            c.filters = vec![Filter { property: "Spacing".into(), keep: Keep::Range { range: [0.0, limit] } }];
+            assert_eq!(c.shown_count(&c.filters), 1);
+            c.scale_spacing(f);
+            assert_eq!(c.shown_count(&c.filters), 1, "{limit} mm times {f}");
+        }
     }
 
     #[test]

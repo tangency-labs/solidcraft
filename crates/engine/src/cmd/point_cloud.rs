@@ -422,11 +422,13 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     c.set_up(up);
     // The spacing is not the file's: it is worked out again for the points as they are now. A
     // cloud left with too few points for it loses it, as it does a property the file lost.
-    if let Some((name, neighbours)) = spacing
-        && c.len() > neighbours as usize
-    {
-        let values = spacings(&c.points, neighbours, cmd)?;
-        c.set_spacing(values, neighbours, Some(&name));
+    if let Some((name, neighbours)) = spacing {
+        if c.len() > neighbours as usize {
+            let values = spacings(&c.points, neighbours, cmd)?;
+            c.set_spacing(values, neighbours, Some(&name));
+        } else {
+            c.drop_spacing(&name);
+        }
     }
     // What the file no longer has is no longer coloured or filtered by.
     let names: Vec<String> = c.property_names().map(str::to_string).collect();
@@ -1148,6 +1150,29 @@ mod tests {
         s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
         let c = &s.doc.point_clouds[0];
         assert_eq!((c.len(), c.spacing().is_none(), c.color_by), (5, true, ColorBy::File));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_reload_with_too_few_points_does_not_filter_the_files_own_spacing() {
+        let d = dir("spacing-few");
+        let mut s = Session::default();
+        let path = ply(&d, "few.ply", &plate(), false);
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].clone();
+        s.execute("pointcloud.spacing", &json!({"cloud": id})).unwrap();
+        let filters = json!([{"property": "Spacing", "range": [0, 3]}, {"property": "z", "range": [0, 50]}]);
+        s.execute("pointcloud.edit", &json!({"cloud": id, "filters": filters})).unwrap();
+        // Two points now, and the scanner's own Spacing: another number by the same name.
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float Spacing\nend_header\n0 0 0 7\n1 0 0 9\n",
+        )
+        .unwrap();
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        let c = &s.doc.point_clouds[0];
+        assert!(c.spacing().is_none() && c.property_names().any(|n| n == "Spacing"));
+        assert_eq!(c.filters.iter().map(|f| f.property.as_str()).collect::<Vec<_>>(), ["z"]);
+        assert_eq!((c.shown_count(&c.filters), c.color_by, c.color_property.as_deref()), (2, ColorBy::File, None));
         let _ = std::fs::remove_dir_all(d);
     }
 

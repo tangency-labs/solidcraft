@@ -332,7 +332,8 @@ struct Shown {
 /// With `shown_only`, the call without the points of its cloud that the view hides (stray points
 /// behind a filter). A given point is one of the cloud's when it has its coordinates; any other
 /// point stays. A single point the frame needs (an end of the direction, the origin) cannot be left
-/// out, so a hidden one is refused.
+/// out, so a hidden one is refused. The word `"origin"` names the design's origin, not a point of
+/// the cloud, so it is never left out; `[0, 0, 0]` may be a pick and is looked up as any point is.
 fn without_hidden(s: &Session, p: &Value, cmd: &str) -> Result<Option<Shown>> {
     if !opt_bool(p, "shown_only", false, cmd)? {
         return Ok(None);
@@ -725,6 +726,22 @@ mod tests {
         run(&mut s, "pointcloud.edit", json!({"cloud": id, "visible": false}));
         assert!(refused(&mut s, |_| ()).contains("hidden point"));
         assert!(refused(&mut s, |p| p["direction"] = json!("X")).contains("only 0 of the 6 points in `plane.points` are shown"));
+    }
+
+    /// A pick arrives as its coordinates, so a hidden point at the design's origin is refused there
+    /// too; the word names the design's origin, whatever the cloud has in that place.
+    #[test]
+    fn shown_only_takes_the_designs_origin_by_name_and_refuses_a_hidden_pick_there() {
+        let mut s = Session::default();
+        let at = [[0., 0., 0.], [30., 0., 5.], [30., 20., 5.], [0., 20., 5.]];
+        let id = add_synthetic_cloud(&mut s, &at.map(|[x, y, z]| Vec3::new(x, y, z)));
+        run(&mut s, "pointcloud.edit", json!({"cloud": id, "filters": [{"property": "z", "range": [1, 9]}]}));
+        let ask = |origin: Value| json!({"cloud": id, "plane": {"points": &at[1..]}, "direction": {"from": at[3], "to": at[2]}, "origin": origin, "preview": true, "shown_only": true});
+        for named in [json!("origin"), json!({"points": ["origin"]})] {
+            let r = run(&mut s, "scan.align", ask(named));
+            assert_eq!((&r["origin"]["raw_origin"], &r["left_out"]), (&json!([0.0, 0.0, 0.0]), &json!(0)));
+        }
+        assert!(s.execute("scan.align", &ask(json!([0, 0, 0]))).unwrap_err().to_string().contains("`origin` is a hidden point"));
     }
 
     #[test]

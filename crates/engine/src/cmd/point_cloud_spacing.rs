@@ -22,11 +22,12 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("pointcloud.spacing", "
     .contract(&CONTRACT)
     .output(output_schema_for::<PointCloudSpacingResult>)
     .params(
-        "cloud: id or name; neighbours?: 3…50 (the nearest neighbours each point's distance is averaged over, default 8). Gives the cloud the property \
-         Spacing (the mean distance of a point to its nearest neighbours, in mm) and colours it by that; hides and deletes nothing → cloud, property, \
-         neighbours, median_mm, suggested_limit_mm (null when nothing stands out), points, above_limit, warnings. To hide the stray points give \
-         pointcloud.edit the filter {property: Spacing, range: [0, suggested_limit_mm]}; an area scanned more coarsely stands out as they do, so look \
-         at above_limit first. Clusters of many stray points and ones very close to the surface are not found",
+        "cloud: id or name; neighbours?: 3…50 (the nearest neighbours each point's distance is averaged over, default 8). Gives the cloud a property \
+         (the mean distance of a point to its nearest neighbours, in mm) and colours it by that; hides and deletes nothing → cloud, property (its name: \
+         Spacing, or Spacing (2) where the file has a Spacing), neighbours, median_mm, suggested_limit_mm (null when nothing stands out), points, \
+         above_limit, warnings. To hide the stray points give pointcloud.edit the filter {property, range: [0, suggested_limit_mm]} with the property \
+         returned; an area scanned more coarsely stands out as they do, so look at above_limit first. Clusters of many stray points and ones very \
+         close to the surface are not found",
     )];
 
 /// The most threads the neighbours are looked for on.

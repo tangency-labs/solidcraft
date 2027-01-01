@@ -392,9 +392,10 @@ pub struct PointCloudReloadResult {
 
 /// Work out how far each point of a cloud lies from its nearest neighbours, to find stray points: a
 /// reflection of the scanner, dust or the table around the scanned part. The cloud gets a new
-/// property, `Spacing` (the mean distance of a point to its nearest neighbours, in mm), and is
-/// coloured by it. Nothing is hidden or deleted: to hide the stray points, give `pointcloud.edit` a
-/// filter on `Spacing` from 0 to `suggested_limit_mm`; removing the filter shows them again.
+/// property (the mean distance of a point to its nearest neighbours, in mm), and is coloured by it.
+/// `property` in the result is its name: `Spacing`, or `Spacing (2)` where the file has a `Spacing`.
+/// Nothing is hidden or deleted: to hide the stray points, give `pointcloud.edit` a filter on that
+/// `property` from 0 to `suggested_limit_mm`; removing the filter shows them again.
 /// `pointcloud.deviation` and `scan.align` leave the hidden points out with `shown_only`.
 ///
 /// Many stray points close together are not found (hide those by `x`, `y` or `z`), nor are ones

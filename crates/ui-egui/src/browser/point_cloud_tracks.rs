@@ -44,7 +44,7 @@ pub(crate) struct Ask {
 }
 
 impl Ask {
-    /// How many points `filters` keep, and nothing to draw.
+    /// How many points `filters` hide, and nothing to draw.
     pub(super) fn count(filters: Vec<Filter>) -> Ask {
         Ask { property: String::new(), span: [0.0; 2], loupe: [0.0; 2], bins: 0, paint: Paint::One, filters, changes_of: None }
     }
@@ -58,8 +58,9 @@ pub(crate) struct Answer {
     pub(super) changes: Arc<Vec<f64>>,
     /// The least and the greatest value the property takes over what is kept.
     pub extent: Option<[f64; 2]>,
-    /// How many points the view shows, for [`Ask::count`].
-    pub(super) shown: Option<usize>,
+    /// How many points the view hides and of how many, for [`Ask::count`]: both of the same data, so
+    /// an answer to older points still says something true of them.
+    pub(super) hidden: Option<[usize; 2]>,
 }
 
 /// The cloud's data as far as the tracks are concerned: its points, cells, columns and placement.
@@ -91,7 +92,7 @@ impl Prepared {
     fn answer(&mut self, ask: &Ask) -> Answer {
         let c = &self.cloud;
         if ask.bins == 0 {
-            return Answer { shown: Some(c.shown_count(&ask.filters)), ..Answer::default() };
+            return Answer { hidden: Some([c.len().saturating_sub(c.shown_count(&ask.filters)), c.len()]), ..Answer::default() };
         }
         let geometry = self.geometry.get_or_insert_with(|| Arc::new(Geometry::of(c))).clone();
         let (colour, colours, ramp) = match &ask.paint {
@@ -123,7 +124,7 @@ impl Prepared {
                 .clone(),
             None => Arc::default(),
         };
-        Answer { overview, loupe, changes, extent, shown: None }
+        Answer { overview, loupe, changes, extent, hidden: None }
     }
 }
 
@@ -135,8 +136,11 @@ fn plain() -> Color32 {
 #[derive(Default)]
 struct Inner {
     cloud: Option<(DataKey, Arc<PointCloud>)>,
+    /// Counts the changes of the cloud's data: an answer holds for the data it was worked out on,
+    /// and a file read again can leave every ask as it was.
+    data: u64,
     asked: HashMap<String, Ask>,
-    answers: HashMap<String, (Ask, Arc<Answer>)>,
+    answers: HashMap<String, (u64, Ask, Arc<Answer>)>,
 }
 
 #[derive(Default)]
@@ -162,22 +166,23 @@ impl std::fmt::Debug for Tracks {
 }
 
 impl Tracks {
-    /// The last answer to the track `key` (maybe to an older ask), asking `ask` of `cloud` when
-    /// that is new.
+    /// The last answer to the track `key` (maybe to an older ask, or of older data), asking `ask` of
+    /// `cloud` when either is new.
     pub(crate) fn answer(&self, ctx: &egui::Context, cloud: &PointCloud, key: &str, ask: Ask) -> Option<Arc<Answer>> {
         let Ok(mut inner) = self.shared.inner.lock() else { return None };
         let data = data_key(cloud);
         if inner.cloud.as_ref().is_none_or(|(k, _)| *k != data) {
             inner.cloud = Some((data, Arc::new(cloud.clone())));
+            inner.data += 1;
         }
         let last = inner.answers.get(key).cloned();
-        let answered = last.as_ref().is_some_and(|(a, _)| *a == ask);
+        let answered = last.as_ref().is_some_and(|(of, a, _)| *of == inner.data && *a == ask);
         if !answered && inner.asked.get(key) != Some(&ask) {
             inner.asked.insert(key.to_string(), ask);
             drop(inner);
             self.work(ctx);
         }
-        last.map(|(_, a)| a)
+        last.map(|(_, _, a)| a)
     }
 
     /// Whether the track `key` has an answer to its last ask.
@@ -206,12 +211,12 @@ impl Tracks {
 
 /// Answer one ask, if there is one.
 fn answer_one(shared: &Shared, prepared: &mut Option<Prepared>) -> bool {
-    let (key, ask, data, cloud) = {
+    let (key, ask, of, data, cloud) = {
         let Ok(mut inner) = shared.inner.lock() else { return false };
         let Some(key) = inner.asked.keys().next().cloned() else { return false };
         let Some(ask) = inner.asked.remove(&key) else { return false };
         let Some((data, cloud)) = inner.cloud.clone() else { return false };
-        (key, ask, data, cloud)
+        (key, ask, inner.data, data, cloud)
     };
     if prepared.as_ref().is_none_or(|p| p.key != data) {
         *prepared = Some(Prepared { key: data, cloud, geometry: None, changes: HashMap::new() });
@@ -219,7 +224,7 @@ fn answer_one(shared: &Shared, prepared: &mut Option<Prepared>) -> bool {
     let Some(p) = prepared.as_mut() else { return false };
     let answer = Arc::new(p.answer(&ask));
     if let Ok(mut inner) = shared.inner.lock() {
-        inner.answers.insert(key, (ask, answer));
+        inner.answers.insert(key, (of, ask, answer));
     }
     true
 }
