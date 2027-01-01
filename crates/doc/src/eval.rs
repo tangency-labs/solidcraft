@@ -16142,18 +16142,18 @@ fn bodies_changed(a: &ModelState, b: &ModelState) -> bool {
         || a.bodies.iter().zip(&b.bodies).any(|(x, y)| x.name != y.name || x.component != y.component || !x.body.same_shape(&y.body))
 }
 
-/// `stood`: in a design with welds, where the joints last had every occurrence, kept up to date.
+/// `stood`: a design with welds as its joints last had it, kept up to date.
 fn solve_step_joints_with(
     d: &mut Document,
     state: &ModelState,
     has_base_joints: bool,
     moved_occs: &std::collections::BTreeSet<u64>,
-    stood: &mut Option<BTreeMap<u64, Mat>>,
+    stood: &mut Option<crate::joints::Replayed>,
 ) -> bool {
     if !d.assembly.joints.iter().any(|j| !j.suppressed) {
         // No joint to put a part back: every move so far is kept.
         if let Some(stood) = stood {
-            *stood = crate::joints::worlds_by_id(d);
+            stood.keep_moves(d);
         }
         return true;
     }
@@ -16163,15 +16163,12 @@ fn solve_step_joints_with(
     // could not be found on one is not looked for again on it by the next evaluation.
     let _failures = crate::joints::keep_failures();
     let mut sol = match stood {
-        Some(stood) => crate::joints::solve_after_moves(d, stood, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
+        // Before the captured moves below are kept: a part they keep where its joints do not have it
+        // is still put back in the next solve, and must not take what is welded to it along then.
+        Some(stood) => stood.place(d, state),
         None => crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement),
     };
     let all_resolved = sol.errors.is_empty();
-    // Before the captured moves below are kept: a part they keep where its joints do not have it
-    // is still put back in the next solve, and must not take what is welded to it along then.
-    if let Some(stood) = stood {
-        *stood = crate::joints::worlds_by_id(d.with_joint_solution(&sol).as_ref().unwrap_or(d));
-    }
     if !has_base_joints {
         // A captured move keeps a part where it was moved to, unless its joints tie it to a fixed
         // part: then the joints place it, as the session shows it after the capture (#29883).
@@ -16377,15 +16374,37 @@ fn late_joints(doc: &Document) -> Vec<(u64, usize, Vec<u64>)> {
     late
 }
 
+impl Document {
+    /// The occurrences that joints and rigid groups join to the root or a grounded occurrence,
+    /// directly or through other parts, from the start of the timeline: a joint held from a later
+    /// marker ([`late_joints`]) and a weld, which its bodies make, are not among them.
+    pub(crate) fn jointed_from_start(&self) -> std::collections::HashSet<u64> {
+        let late: std::collections::HashSet<u64> = late_joints(self).into_iter().flat_map(|(_, _, joints)| joints).collect();
+        let active = self.active_assembly();
+        let rigid_groups = active.rigid_group_joints();
+        let mut joined: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+        for j in active.assembly.joints.iter().filter(|j| !j.suppressed && !late.contains(&j.id)).chain(&rigid_groups) {
+            joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+        }
+        let fixed: std::collections::HashSet<u64> = active.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
+        let mut jointed = std::collections::HashSet::new();
+        let mut walk: Vec<u64> = fixed.iter().copied().collect();
+        while let Some(part) = walk.pop() {
+            walk.extend(joined.get(&part).into_iter().flatten().copied().filter(|next| !fixed.contains(next) && jointed.insert(*next)));
+        }
+        jointed
+    }
+}
+
 /// Tracks per-step occurrence transforms and joint values along a timeline with `CapturePosition`
 /// or `Occurrence::base_transform`, deferring `solve_step_joints_with` until a feature or caller
 /// actually observes `doc.occurrences` and skipping solves when edits only touch geometry that no
 /// active joint references.
 pub(super) struct CaptureStepper {
     doc: Document,
-    /// In a design with welds and joints, where the joints last had every occurrence
-    /// ([`crate::joints::solve_after_moves`]).
-    stood: Option<BTreeMap<u64, Mat>>,
+    /// In a design with welds and joints, its parts as the joints last had them.
+    stood: Option<crate::joints::Replayed>,
     has_active_joints: bool,
     has_base_joints: bool,
     has_joint_loops: bool,
@@ -16482,8 +16501,12 @@ impl CaptureStepper {
     pub(super) fn new(doc: &Document, vals: &BTreeMap<String, Value>) -> Option<Self> {
         doc.has_capture_position_timeline().then(|| {
             let mut d = doc.clone();
+            // A joint that holds from the start of the timeline places its part, whatever captured move
+            // the part has. Its own start does not follow what the joint does later, which the parts
+            // welded to it went along with: a weld holds them as the design has them.
+            let jointed = if doc.welds.is_empty() { Default::default() } else { doc.jointed_from_start() };
             for o in &mut d.occurrences {
-                if let Some(base) = o.base_transform {
+                if let Some(base) = o.base_transform.filter(|_| !jointed.contains(&o.id)) {
                     o.transform = base;
                 }
             }
@@ -16631,7 +16654,7 @@ impl CaptureStepper {
                     j.suppressed = true;
                 }
             }
-            let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::worlds_by_id(&d));
+            let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::Replayed::of(&d));
             CaptureStepper {
                 doc: d,
                 stood,
@@ -16752,7 +16775,7 @@ impl CaptureStepper {
         self.doc.occurrences.iter().map(|o| o.transform).collect()
     }
 
-    fn stood(&self) -> Option<BTreeMap<u64, Mat>> {
+    fn stood(&self) -> Option<crate::joints::Replayed> {
         self.stood.clone()
     }
 
@@ -16772,7 +16795,7 @@ impl CaptureStepper {
         &mut self,
         start: usize,
         occurrence_transforms: Option<Vec<Mat>>,
-        stood: Option<BTreeMap<u64, Mat>>,
+        stood: Option<crate::joints::Replayed>,
         joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
         joints_dirty: bool,
         all_joints_resolved: bool,

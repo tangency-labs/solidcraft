@@ -13062,6 +13062,15 @@ fn beside_a_plane_joint(what: &str) {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
     let eager = eager_capture_occurrences(&doc, &model);
+    if what == "weld" {
+        // A weld holds its parts as the design has them, and a design has its jointed parts where the
+        // joints put them (#45977).
+        for o in &mut doc.occurrences {
+            o.transform = eager[&o.id];
+        }
+        model = Model::new();
+        model.evaluate(&doc);
+    }
     assert!(apply_point(&eager[&a_occ], Vec3::ZERO).dist(Vec3::ZERO) > 1.0, "{what}: the part was moved when it was captured");
     assert_occurrences_close(model.resolved_occurrences(), &eager, what);
 }

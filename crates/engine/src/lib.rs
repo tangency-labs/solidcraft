@@ -3823,6 +3823,10 @@ impl Session {
             #[cfg(feature = "usage-stats")]
             count_usage: false,
         };
+        // The replay started from where the design has them.
+        if session.keep_starts_of_welded() {
+            session.model.evaluate_shared(&session.doc);
+        }
         session.keep_uncaptured_drives_on_open();
         session.stood = session.placed_by_welds_and_joints();
         // A design saved with a joint driven away from its captured value opens with its parts
@@ -5617,7 +5621,24 @@ impl Session {
             self.pending_joint_bases = pending_bases;
         }
         self.last_capture_state = Some((resolved_occs, resolved_joints));
-        start_moved
+        self.keep_starts_of_welded() || start_moved
+    }
+
+    /// The captured start of a part that welds carry along with a jointed one goes with the joints:
+    /// a joint may have moved it without, here or in the build that saved the design (#45977).
+    /// Whether one changed.
+    fn keep_starts_of_welded(&mut self) -> bool {
+        let starts = self.doc.starts_of_welded(&self.model.state());
+        if starts.is_empty() {
+            return false;
+        }
+        let doc = self.doc_mut();
+        for (id, start) in starts {
+            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                o.base_transform = Some(start);
+            }
+        }
+        true
     }
 
     /// A removed occurrence can take its named origins with it. Their names may be reused.
@@ -5628,6 +5649,18 @@ impl Session {
         let names: std::collections::HashSet<&str> = self.doc.assembly.origins.iter().map(|origin| origin.name.as_str()).collect();
         self.visibility.hidden_joint_origins.retain(|name| names.contains(name.as_str()));
         self.selection.retain(|item| !matches!(item, Sel::JointOrigin { name } if !names.contains(name.as_str())));
+    }
+
+    /// In a design with welds, places the parts a command moved or whose joint it changed before the
+    /// timeline is replayed: the replay holds welded parts as the design has them, and so as their
+    /// joints last left them, not where a move the joints refuse put one of them (#45977).
+    fn settle_moved_weldments(&mut self) {
+        let changed = |stood: &Document| !same_placements(stood, &self.doc) || stood.assembly != self.doc.assembly;
+        if !self.doc.welds.is_empty() && self.doc.has_capture_position_timeline() && self.stood.as_deref().is_some_and(changed) {
+            self.solve_joints();
+            // A command that moved a joint by a solve of its own leaves nothing to solve here.
+            self.stood = Some(self.doc.clone());
+        }
     }
 
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
@@ -5651,6 +5684,7 @@ impl Session {
         // Welds sized by expressions take the parameters' values before their beads are laid.
         self.follow_weld_expressions();
         self.model.set_background_checks(self.background_checks && !self.is_copy);
+        self.settle_moved_weldments();
         let evaluated = self.evaluate_with_drag();
         self.model.set_background_checks(false);
         if evaluated {
@@ -5684,6 +5718,7 @@ impl Session {
         // Occurrences moved by expressions follow the parameters they name (#8192); features that
         // read where a part is placed are evaluated again for where it now is.
         if cmd::follow_expressed_moves(self) {
+            self.settle_moved_weldments();
             self.evaluate_after_occurrence_move(patterns_components, &no_keep);
         }
         self.prune_sheet_sketch_edit();

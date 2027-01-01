@@ -882,7 +882,8 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
             solve_counts::copied();
             let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
             let carried = if adjust_base { Default::default() } else { carried_along(&s.doc, sol) };
-            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, adjust_base, s);
+            let with_starts = s.doc.welded_with_starts(&s.model.state());
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, &carried, |id| adjust_base || with_starts.contains(&id), s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
             after_solution_moved(s, &moved, follow);
@@ -903,8 +904,9 @@ pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
     }
     // Asked before the occurrences are taken out of the design.
     let carried = carried_along(doc, sol);
+    let with_starts = doc.welded_with_starts(&s.model.state());
     let mut occurrences = std::mem::take(&mut doc.occurrences);
-    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, false, s);
+    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), &carried, |id| with_starts.contains(&id), s);
     // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
     // lets them go.
     s.doc_mut().occurrences = occurrences;
@@ -922,12 +924,13 @@ fn carried_along(doc: &solidcraft_doc::Document, sol: &joints::Solution) -> std:
 type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
 
 /// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
-/// an exploded view that follow them. `carried`: the parts [`carried_along`] gives.
+/// an exploded view that follow them. `carried`: the parts [`carried_along`] gives. `adjust_base`:
+/// whether the captured start of a part goes with it.
 fn moved_by_solution(
     next: &mut [solidcraft_doc::Occurrence],
     before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
     carried: &std::collections::HashSet<u64>,
-    adjust_base: bool,
+    adjust_base: impl Fn(u64) -> bool,
     s: &Session,
 ) -> (BTreeSet<u64>, Vec<Follow>) {
     let mut moved = BTreeSet::new();
@@ -938,7 +941,7 @@ fn moved_by_solution(
     let mut follow = Vec::new();
     for (n, (id, transform)) in next.iter_mut().zip(before) {
         if n.id == id && n.transform != transform {
-            if adjust_base {
+            if adjust_base(n.id) {
                 let next_transform = n.transform;
                 n.adjust_base_for_direct_move(&transform, &next_transform);
             } else if carried.contains(&n.id) {
