@@ -628,6 +628,45 @@ mod tests {
         assert!(solidcraft_ui_registry::rect_of("dialog:inline:0.3 pcs").is_some());
     }
 
+    /// The preview and the open report round alike and follow the design's units; the report's
+    /// numbers, both exports and the saved expression keep the exact amount.
+    #[test]
+    fn virtual_item_rounds_only_what_it_shows_in_mm_and_inches() {
+        let mut h = Harness::new();
+        for (name, quantity) in [("Cord", "10 mm / 3"), ("Clips", "1 / 3")] {
+            h.app.run("component.create", json!({"name":name,"virtual":true,"bom_quantity":quantity})).unwrap();
+        }
+        open_report(&mut h);
+        for (units, length) in [("mm", "3.33 mm"), ("in", "0.1312 in")] {
+            h.app.run("document.units", json!({"units":units})).unwrap();
+            h.frames(4);
+            for (expression, shown) in [("10 mm / 3", length), ("1 / 3", "0.33333333 pcs")] {
+                assert_eq!(super::quantity_preview(&h.app.session.doc, expression).unwrap(), shown);
+                assert!(solidcraft_ui_registry::rect_of(&format!("dialog:inline:{shown}")).is_some(), "the report shows {shown}");
+            }
+            let (csv, file) = (h.dir.join("exact.csv"), h.dir.join("exact.json"));
+            h.app.run("assembly.bom", json!({"path":csv,"format":"csv"})).unwrap();
+            h.app.run("assembly.bom", json!({"path":file,"format":"json"})).unwrap();
+            let csv = std::fs::read_to_string(csv).unwrap();
+            let report: super::Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+            let open = &h.app.bom.as_ref().unwrap().cache.as_ref().unwrap().2;
+            for (definition, exact, unit, written) in [("Cord", 10.0 / 3.0, "mm", " mm"), ("Clips", 1.0 / 3.0, "pieces", "")] {
+                for rows in [&open["rows"], &report["rows"]] {
+                    let row = rows.as_array().unwrap().iter().find(|r| super::text(r, "definition") == definition).unwrap();
+                    assert_eq!((row["quantity"].as_f64(), row["quantity_unit"].as_str()), (Some(exact), Some(unit)), "{definition} in {units}");
+                }
+                assert!(csv.contains(&format!("\"{exact}{written}\"")), "{csv}");
+            }
+        }
+        let file = h.dir.join("Exact.solidcraft");
+        h.app.run("file.save_as", json!({"path":file,"format":"container"})).unwrap();
+        let mut back = solidcraft_engine_app::session();
+        back.execute("doc.open", &json!({"path":file})).unwrap();
+        for (name, quantity) in [("Cord", "10 mm / 3"), ("Clips", "1 / 3")] {
+            assert_eq!(back.execute("component.metadata", &json!({"component":name})).unwrap()["bom_quantity"], quantity);
+        }
+    }
+
     #[test]
     fn virtual_item_tracks_span_in_the_open_report_csv_and_reopened_design() {
         let mut h = Harness::new();
