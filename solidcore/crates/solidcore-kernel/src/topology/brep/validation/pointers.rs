@@ -1551,7 +1551,7 @@ fn surface_cell_halves(cell: &Extent2d, lengths: Option<SideLengths>) -> Vec<Ext
 /// and the error bound of their coordinates: a plane's cell corners ([`plane_cell_corners`]),
 /// any other surface's piece's control points ([`Surface::certified_hull`]). `None` when none
 /// are known or the rows are not a grid.
-fn surface_cell_hull(
+pub(crate) fn surface_cell_hull(
     k: &Kernel,
     surface: &Surface,
     cell: &Extent2d,

@@ -25,6 +25,7 @@ pub mod crossing;
 pub mod slices;
 pub(crate) use assert_valid::standalone_curve_assert_valid;
 mod pointers;
+pub(crate) use pointers::surface_cell_hull;
 mod soundness;
 pub(crate) mod spatial;
 mod wide_vertices;

@@ -234,6 +234,7 @@ mod look_at_tests;
 mod manage_dialogs_tests;
 mod material_card_review;
 mod material_editor;
+pub(crate) mod measure_job;
 #[cfg(test)]
 mod patch_dialog_tests;
 
@@ -5223,7 +5224,8 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface")
+        // Measure measures the picks as its window is built: not only to ask whether it has one (#40486).
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.revolve" | "form.surface" | "inspect.measure")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }

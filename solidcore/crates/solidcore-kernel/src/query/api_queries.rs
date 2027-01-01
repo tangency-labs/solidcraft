@@ -1984,6 +1984,26 @@ pub fn closest_between_faces(
     first: &[FaceId],
     second: &[FaceId],
 ) -> Result<MembersClosest> {
+    // Two faces with a gap between them stop at the first answer as short as the gap, instead
+    // of solving every pair that ties with it (#40486).
+    let least_distance = super::separation::least_distance(k, brep, first, second)?;
+    closest_between_faces_counted(k, brep, id, first, second, least_distance)
+        .map(|(closest, _)| closest)
+}
+
+/// [`closest_between_faces`], stopping at an answer no longer than `least_distance`, with how
+/// many pairs of vertices, edges and faces it solved: its exact work, the same on every machine.
+///
+/// # Errors
+/// Those of [`closest_between_faces`].
+fn closest_between_faces_counted(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    first: &[FaceId],
+    second: &[FaceId],
+    least_distance: Option<f64>,
+) -> Result<(MembersClosest, u64)> {
     let first: Vec<FaceKey> = first.iter().map(|f| (id, *f)).collect();
     let second: Vec<FaceKey> = second.iter().map(|f| (id, *f)).collect();
     let first = Shape::new(k, &(id, &*brep), &[], &first, &[], &[])?;
@@ -1991,12 +2011,13 @@ pub fn closest_between_faces(
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
-    let solutions = TopologySolver::shape_shape_solve(
+    let (solutions, solves) = TopologySolver::shape_shape_solve_counted(
         k,
         &objects,
         &first,
         &second,
         solve_options(k, SolutionRequested::Single),
+        least_distance,
     )?;
     let solution = solutions
         .as_slice()
@@ -2013,12 +2034,15 @@ pub fn closest_between_faces(
             QueryFailure::ClosestPointNotEvaluated,
         ));
     }
-    Ok(MembersClosest {
-        distance,
-        on_probe,
-        on_members,
-        unproved: 0.0,
-    })
+    Ok((
+        MembersClosest {
+            distance,
+            on_probe,
+            on_members,
+            unproved: 0.0,
+        },
+        solves,
+    ))
 }
 
 /// A forced failure of one step of [`faces_closest_distances_within`], for its own tests: the
@@ -4576,6 +4600,89 @@ mod tests {
                     closest_to_members(&mut k, &mut b, id, &[f], &[], Probe::Point(p)).unwrap();
                 assert!(near.distance <= 1e-9, "{c:?}: {near:?}");
             }
+        }
+    }
+
+    /// Two prisms on `n`-gons in one B-rep, the second of half the radius, a turn of its own and
+    /// `shift` from the first's top, both along `up`; the first's top cap and the second's
+    /// bottom one, `gap` apart.
+    fn facing_caps(n: u32, up: Vec3, shift: Vec3, gap: f64) -> (Kernel, Brep, FaceId, FaceId) {
+        use crate::curve::curve::Curve;
+        use crate::geom::tol;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::p3::new_brep;
+        let mut k = Kernel::default();
+        let up = up.unitize().unwrap();
+        let x = up.cross(Vec3::new(0.3, -0.5, 0.2)).unitize().unwrap();
+        let y = up.cross(x);
+        let mut b = new_brep(&mut k, tol::USE_DEFAULT, tol::USE_DEFAULT).unwrap();
+        let mut caps = Vec::new();
+        for (radius, turn, base, end) in [
+            (30.0, 0.0, Point3::ZERO, 1.0),
+            (15.0, 0.013, Point3::ZERO + up * (1.0 + gap) + shift, 0.0),
+        ] {
+            let corner = |i: u32| {
+                let a = turn + std::f64::consts::TAU * f64::from(i % n) / f64::from(n);
+                base + x * (radius * det::cos(a)) + y * (radius * det::sin(a))
+            };
+            let curves = (0..n)
+                .map(|i| Curve::from(create_line_segment(corner(i), corner(i + 1)).unwrap()))
+                .collect();
+            // (an empty B-rep has no faces to list)
+            let before = get_faces(&b).unwrap_or_default();
+            let region = b.infinite_region();
+            PrimitiveCreation::new(region, 0, true)
+                .create_linear_sweep(&mut k, &mut b, curves, up, 1.0, true)
+                .unwrap();
+            // The cap whose every vertex lies on the plane `end` along `up` from the base.
+            let on_cap = |f: &FaceId| {
+                let ends = crate::topology::face::p4::vertices(&b, *f, None, false, None).unwrap();
+                ends.iter().all(|&v| {
+                    let p = crate::topology::vertex::point(&b, v).unwrap();
+                    (p.distance_along(base, up) - end).abs() < 1e-9
+                })
+            };
+            let mut made = get_faces(&b).unwrap();
+            made.retain(|f| !before.contains(f) && on_cap(f));
+            assert_eq!(made.len(), 1);
+            caps.append(&mut made);
+        }
+        (k, b, caps[0], caps[1])
+    }
+
+    /// #40486: between two parallel faces over one another every edge and vertex ties with the
+    /// best answer. Knowing the least distance there can be, the search stops at the first pair
+    /// that has it, on axis-aligned and tilted faces, however many sides they have. Faces beside
+    /// each other, which no gap decides, are answered as before.
+    #[test]
+    fn faces_over_one_another_stop_at_their_gap_instead_of_solving_every_tie() {
+        let id = BrepId::from_index(0);
+        let solve = |n: u32, up: Vec3, shift: Vec3| {
+            let (mut k, mut b, f, g) = facing_caps(n, up, shift, 2.5);
+            let least = super::super::separation::least_distance(&k, &b, &[f], &[g]).unwrap();
+            assert!(least.is_some_and(|d| (d - 2.5).abs() < 1e-8), "{least:?}");
+            let [with, without] = [least, None].map(|least| {
+                closest_between_faces_counted(&mut k, &mut b, id, &[f], &[g], least).unwrap()
+            });
+            let public = closest_between_faces(&mut k, &mut b, id, &[f], &[g]).unwrap();
+            assert_eq!(public, with.0);
+            assert!(
+                (with.0.distance - without.0.distance).abs() < 1e-9,
+                "{with:?} {without:?}"
+            );
+            assert!((with.0.on_probe.distance(with.0.on_members) - with.0.distance).abs() < 1e-9);
+            (with, without)
+        };
+        for up in [Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 2.0, 3.0)] {
+            let (large, large_all) = solve(24, up, Vec3::ZERO);
+            assert!((large.0.distance - 2.5).abs() < 1e-9, "{large:?}");
+            assert!(large.1 * 10 < large_all.1, "{} vs {}", large.1, large_all.1);
+
+            let beside = up.cross(Vec3::new(0.3, -0.5, 0.2)).unitize().unwrap() * 60.0;
+            let (with, without) = solve(12, up, beside);
+            assert!(with.0.distance > 10.0);
+            assert_eq!(with, without);
         }
     }
 

@@ -524,6 +524,10 @@ pub struct TopologySolver<'t, 'a, O> {
     /// (not upstream, #26758) How many object pairs the local solvers solved: the
     /// solve's exact work, the same on every machine, which tests count.
     pub local_solves: u64,
+    /// (not upstream, #40486) A distance no answer of a [`SolverOperation::Minimize`] is
+    /// shorter than by more than rounding, where the caller proved one: once the best answer
+    /// is no longer than it, no pair can hold a better one, though many may tie.
+    pub least_distance: Option<f64>,
 }
 
 impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
@@ -584,6 +588,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             objects,
             local_solver: None,
             local_solves: 0,
+            least_distance: None,
         }
     }
 
@@ -591,6 +596,17 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
     #[must_use]
     pub fn best_answer_so_far(&self) -> Option<f64> {
         best_answer_so_far(&self.base)
+    }
+
+    /// (not upstream, #40486) Whether the best answer so far is already as short as any can be
+    /// ([`TopologySolver::least_distance`]).
+    pub(super) fn is_least(&self) -> bool {
+        let best = self.base.solutions.as_slice().first();
+        self.base.operation == SolverOperation::Minimize
+            && self
+                .least_distance
+                .zip(best)
+                .is_some_and(|(d, best)| best.start.solution_value <= d)
     }
 
     /// `SmTopologySolver::MayContainAnswer`: false when the boxes of two objects
@@ -617,6 +633,9 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
             }
 
             SolverOperation::Minimize => {
+                if self.is_least() {
+                    return Ok(false); // no better answer anywhere
+                }
                 let min_dist_sq = box1.min_distance_squared(box2);
                 if min_dist_sq > s.best_answer_so_far_sq
                     && sqrt(min_dist_sq) - tol > sqrt(s.best_answer_so_far_sq)
@@ -851,6 +870,9 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
         tree2: &'t Tree<O>,
         local: &mut LocalSolver<'a, O>,
     ) -> Result<()> {
+        if self.is_least() {
+            return Ok(()); // no better answer anywhere
+        }
         let list_ids = tree1.object_list()?;
 
         // Use a modified point tree and put each object into it one
@@ -869,6 +891,9 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
         self.base.num_trees = 2;
 
         for id in list_ids {
+            if self.is_least() {
+                break; // no better answer anywhere
+            }
             self.kernel.check_cancelled(OP_TWO_TREES)?;
             let item = *tree1.list(id)?;
             object_tree.node_mut(node)?.bbox = item.bbox;
@@ -885,6 +910,7 @@ impl<'t, 'a, O: SolutionObject + 't> TopologySolver<'t, 'a, O> {
                 objects: self.objects,
                 local_solver: None,
                 local_solves: 0,
+                least_distance: self.least_distance,
             };
             let result = scoped.solve_trees(&object_tree, tree2, local);
             self.local_solves = self.local_solves.saturating_add(scoped.local_solves);

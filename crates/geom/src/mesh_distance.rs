@@ -101,25 +101,35 @@ impl TriangleSet {
     /// The nearest points of this set and `other`, if they come within `limit` of each other
     /// (`f64::INFINITY`: always). Triangles that cross count as distance 0, at a point where
     /// they meet. Of pairs at the same distance the first one met is kept, so the walk stops at
-    /// the first pair at distance 0: no later pair can replace it.
+    /// the first pair at distance 0: no later pair can replace it. Nor can a pair whose boxes are
+    /// no nearer than the best: on two parallel faces that is every pair of triangles (#40486).
     pub fn closest(&self, other: &TriangleSet, limit: f64) -> Option<MeshClosest> {
+        self.closest_counted(other, limit).0
+    }
+
+    /// [`TriangleSet::closest`], with how many pairs of triangles it measured.
+    fn closest_counted(&self, other: &TriangleSet, limit: f64) -> (Option<MeshClosest>, u64) {
+        let mut measured = 0u64;
         let mut best: Option<MeshClosest> = None;
         let bound = std::cell::Cell::new(if limit.is_nan() { f64::INFINITY } else { limit });
-        let met = std::cell::Cell::new(false);
+        // Before a pair is found one at the limit itself still counts; after, only a nearer one.
+        let has_best = std::cell::Cell::new(false);
+        let may_replace = |gap: f64| if has_best.get() { gap < bound.get() } else { gap <= bound.get() };
         let mut found = |i: u32, j: u32| {
-            if met.get() {
+            if !may_replace(0.0) {
                 return;
             }
             let (Some(x), Some(y)) = (self.tris.get(i as usize), other.tris.get(j as usize)) else { return };
+            measured += 1;
             let (d, a, b) = triangle_distance(x, y);
             if d <= bound.get() && best.is_none_or(|m| d < m.distance) {
                 best = Some(MeshClosest { distance: d, a, b, tri_a: i, tri_b: j });
                 bound.set(d);
-                met.set(d <= 0.0);
+                has_best.set(true);
             }
         };
-        self.bvh.visit_pairs(&other.bvh, |x, y| !met.get() && box_gap(x, y) <= bound.get(), &mut found);
-        best
+        self.bvh.visit_pairs(&other.bvh, |x, y| may_replace(box_gap(x, y)), &mut found);
+        (best, measured)
     }
 
     /// Calls `f` with every pair of triangles, one from this set and one from `other`, that come
@@ -370,5 +380,16 @@ mod tests {
             }
             assert_eq!(bits(other.closest(&floor, 1.0)), bits(first_nearest(&other, &floor, 1.0)), "{name}, swapped");
         }
+    }
+
+    /// Two flat grids over one another (#40486): every pair of facing triangles ties with the
+    /// nearest, and the search measures a few of them, not all.
+    #[test]
+    fn parallel_faces_do_not_measure_every_tie() {
+        let set = |z: f64| TriangleSet::new(&grid(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y, 40));
+        let (floor, above) = (set(0.0), set(0.5));
+        let (found, measured) = floor.closest_counted(&above, f64::INFINITY);
+        assert_eq!(found.map(|c| c.distance), Some(0.5));
+        assert!(measured < floor.len() as u64, "{measured} pairs of {} triangles a side", floor.len());
     }
 }

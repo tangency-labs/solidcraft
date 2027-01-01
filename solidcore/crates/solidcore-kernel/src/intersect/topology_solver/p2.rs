@@ -19,6 +19,7 @@
 //! | [`TopologySolver::brep_curve_solve_counted`] | not upstream (#26758): the same, with its count of local solves |
 //! | [`TopologySolver::shape_curve_solve`] | `SmTopologySolver::ShapeCurveSolve` |
 //! | [`TopologySolver::shape_shape_solve`] | not upstream: selected shapes through the B-rep pair comparisons |
+//! | [`TopologySolver::shape_shape_solve_counted`] | not upstream (#40486): the same, told the least distance there can be, with its count of local solves |
 //! | [`TopologySolver::solve_two_tree_sets`] | `sm_SolveTwoTrees` |
 //! | [`TopologySolver::brep_brep_solve`] | `SmTopologySolver::BrepBrepSolve` |
 //!
@@ -1316,6 +1317,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                     objects,
                     local_solver: None,
                     local_solves: 0,
+                    least_distance: None,
                 };
                 let result = scoped.solve_trees(&query, trees.surfaces, &mut faces);
                 ts.local_solves = ts.local_solves.saturating_add(scoped.local_solves);
@@ -1370,6 +1372,7 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                 objects,
                 local_solver: None,
                 local_solves: 0,
+                least_distance: None,
             };
             let result = scoped.solve_trees(&query, trees.surfaces, &mut faces);
             ts.local_solves = ts.local_solves.saturating_add(scoped.local_solves);
@@ -1392,6 +1395,24 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         second: &Shape,
         options: TopologySolveOptions<'_>,
     ) -> Result<SolutionArray<O>> {
+        Self::shape_shape_solve_counted(kernel, objects, first, second, options, None)
+            .map(|(solutions, _)| solutions)
+    }
+
+    /// (not upstream, #40486) [`Self::shape_shape_solve`], a minimum of which stops at an answer
+    /// no longer than `least_distance` ([`TopologySolver::least_distance`]), with how many object
+    /// pairs its local solvers solved ([`TopologySolver::local_solves`]).
+    ///
+    /// # Errors
+    /// Those of [`Self::shape_shape_solve`].
+    pub fn shape_shape_solve_counted(
+        kernel: &Kernel,
+        objects: &dyn TopologyObjects<O>,
+        first: &Shape,
+        second: &Shape,
+        options: TopologySolveOptions<'_>,
+        least_distance: Option<f64>,
+    ) -> Result<(SolutionArray<O>, u64)> {
         const OP: &str = "intersect::topology_solver::p2::TopologySolver::shape_shape_solve";
         if !valid_curve_operation(options.operation, false) {
             return Err(SolidError::invalid_input(OP, "unsupported operation"));
@@ -1399,8 +1420,47 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
         let first = ShapeTreeViews::new(objects, first)?;
         let second = ShapeTreeViews::new(objects, second)?;
         let mut ts = new_topology_solver(kernel, objects, options);
+        ts.least_distance = least_distance;
+        if ts.solve_vertices_at_least_distance(first.views(), second.views())? {
+            return Ok((ts.base.solutions, ts.local_solves));
+        }
         ts.solve_two_tree_sets(first.views(), second.views())?;
-        Ok(ts.base.solutions)
+        Ok((ts.base.solutions, ts.local_solves))
+    }
+
+    /// (not upstream, #40486) Looks for an answer at the least distance there can be
+    /// ([`TopologySolver::least_distance`]) among the vertices of each set against the faces of
+    /// the other, and says whether it found one. Where two parallel faces overlap, a vertex of one
+    /// usually lies over the other, while their vertices and edges may all come nearest one
+    /// another somewhat farther apart, every one a tie. Only pairs whose boxes come that near are
+    /// solved, so faces beside each other cost nothing here; without an answer the solver is as it
+    /// was, but for its count of solves.
+    fn solve_vertices_at_least_distance(
+        &mut self,
+        first: TopologyTrees<'t, O>,
+        second: TopologyTrees<'t, O>,
+    ) -> Result<bool> {
+        let Some(least) = self.least_distance else {
+            return Ok(false);
+        };
+        if self.base.operation != SolverOperation::Minimize {
+            return Ok(false);
+        }
+        let best = self.base.best_answer_so_far_sq;
+        self.base.best_answer_so_far_sq = best.min(least * least);
+        for (swap, tree1, tree2) in [
+            (false, first.vertices, second.surfaces),
+            (true, first.surfaces, second.vertices),
+        ] {
+            let mut local = LocalSolver::new(LocalSolverKind::VertexFace, swap, None);
+            self.solve_two_trees(tree1, tree2, &mut local)?;
+            if self.is_least() {
+                return Ok(true);
+            }
+        }
+        self.base.best_answer_so_far_sq = best;
+        self.base.solutions.reset();
+        Ok(false)
     }
 
     /// Performs the ordered vertex/edge/face comparisons of `sm_SolveTwoTrees`.

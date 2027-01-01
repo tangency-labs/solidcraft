@@ -1199,6 +1199,62 @@ fn measure_follows_a_design_change_under_the_same_picks() {
     assert!(length(&h).is_some_and(|l| (l - 50.0).abs() < 1e-9), "{}", result(&h));
 }
 
+/// A long measurement runs beside the window (#40486): the panel says it is measuring and keeps
+/// answering, then shows what measuring in place gives. Other picks drop the one still running.
+#[test]
+fn a_long_measurement_leaves_the_window_free_and_then_shows() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":30,"width":40,"height":12,"body_name":"Box"})).unwrap();
+    let vertex = |point: [f64; 3]| Sel::Vertex { body: "Box".into(), point: cad_values::Vec3::from(point) };
+    let pair = vec![vertex([0., 0., 0.]), vertex([30., 40., 12.])];
+    let expected = h.app.session.measure_items(&pair);
+    // The worker waits at the gate, so the measurement is certainly still running.
+    // It is let go once: opening the panel starts one measurement, not another only to ask whether
+    // the command has a panel.
+    let (finish, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+    h.app.session.selection = pair;
+    h.app.start("inspect.measure");
+    h.frames(3);
+    let running = |h: &Harness| matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { running: Some(_), result: None, .. });
+    assert!(running(&h), "measured beside the window");
+    let measuring = tr!("ui.properties.measuring").to_string();
+    assert!(painted_text(&mut h).iter().any(|s| s.contains(&measuring)), "the panel says so");
+    // The panel still answers while it runs.
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    assert!(matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { dual_units: true, .. }));
+    let settle = |h: &mut Harness| {
+        for _ in 0..2000 {
+            h.frames(1);
+            if !running(h) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the measurement never came in");
+    };
+    finish.send(()).unwrap();
+    settle(&mut h);
+    assert_eq!(*result(&h), expected, "what measuring in place gives");
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains(&measuring)));
+
+    // One pick replaced while its measurement runs: only the new picks' result is shown.
+    let other = vec![vertex([0., 0., 0.]), vertex([30., 0., 0.])];
+    let expected = h.app.session.measure_items(&other);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![vertex([0., 40., 0.])];
+    h.frames(1);
+    assert!(running(&h));
+    h.app.dialog.as_mut().unwrap().inputs[0].items = other;
+    h.frames(1);
+    assert!(running(&h));
+    finish.send(()).unwrap();
+    finish.send(()).unwrap();
+    settle(&mut h);
+    assert_eq!(*result(&h), expected, "not the picks before");
+}
+
 /// A 400 × 40 × 5 panel with 3 mm holes at x = 22.5, 111.25, 200 and 377.5 on y = 20: three at
 /// a pitch of 88.75 and one 177.5 further on, where a hole is left out. Measure is open on it.
 fn panel_with_a_row_of_holes() -> Harness {
