@@ -98,6 +98,7 @@ class Report(unittest.TestCase):
         self.nights[3][G2] = record(G2, [7.88], [14.29])
         for i in range(4, 9):
             self.nights[i][G2] = record(G2, [14.3], [14.3])
+        self.compared = {i: f"aaa{i - 1}" for i in range(2, 9)}
         self.slow = record(G2, [7.9, 7.8], [14.4, 14.35], fails=["slower: 14.35 s vs 7.80 s (1.8×) | why"])
 
     def report(self, results, base_of=None, subjects=None):
@@ -108,7 +109,7 @@ class Report(unittest.TestCase):
             return subjects or "Merge #34784: Fillet: a corner\nMerge #34784: again\n"
 
         text, found = gate.report(
-            self.runs, 8, base_of or {"week": "aaa1"}, results, self.nights, 1.5, "o/r", "https://run", subjects=log
+            self.runs, 8, base_of or {"week": "aaa1"}, results, self.nights, self.compared, 1.5, "o/r", "https://run", subjects=log
         )
         return text, found, calls
 
@@ -141,10 +142,25 @@ class Report(unittest.TestCase):
         self.assertIn("| `a/mesh` | mesh denser: 4006 triangles vs 1998 |  | no single night", text)
 
     def test_a_night_without_results_is_passed_over(self):
-        self.nights[2] = {}
+        """The run of 29 December kept its build and no results: the next night was still compared with
+        that build, so what was merged before it starts there and not a night earlier."""
+        self.nights[3][G2] = record(G2, [7.9], [7.9])
+        self.nights[4] = {}
+        self.nights[5][G2] = record(G2, [7.88], [14.29])
         text, _, calls = self.report({"week": {G2: self.slow}})
-        self.assertIn("27 December: 7.88 s to 14.29 s", text)
-        self.assertEqual(calls, [("aaa2", "aaa3")])
+        self.assertIn("29 December: 7.88 s to 14.29 s", text)
+        self.assertEqual(calls, [("aaa4", "aaa5")])
+        self.assertIn("compare/aaa4...aaa5", text)
+        self.assertNotIn("can name too many", text)
+
+    def test_a_night_that_kept_no_commit_says_that_its_list_can_be_too_long(self):
+        self.nights[3][G2] = record(G2, [7.9], [7.9])
+        self.nights[4] = {}
+        self.nights[5][G2] = record(G2, [7.88], [14.29])
+        self.compared[5] = None
+        text, _, calls = self.report({"week": {G2: self.slow}})
+        self.assertEqual(calls, [("aaa3", "aaa5")])
+        self.assertIn("starts at the last night with results and can name too many", text)
 
     def test_a_long_list_gives_way_to_a_link_before_the_issue_grows_too_long(self):
         many = "".join(f"Merge #{n}: {'x' * 90}\n" for n in range(1, 900))
@@ -173,6 +189,16 @@ class Files(unittest.TestCase):
                     f.write(text)
             self.assertEqual(sorted(gate.read(d)), ["a/1", "b/2"])
             self.assertEqual(gate.read(os.path.join(d, "none")), {})
+
+    def test_the_commit_a_night_was_compared_with_is_read_beside_its_results(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertIsNone(gate.compared_with(d))
+            for name, text in (("kernel-speed-results-0", "\n"), ("kernel-speed-results-1", "ab" * 20 + "\n")):
+                os.makedirs(os.path.join(d, name))
+                with open(os.path.join(d, name, "BASE_SHA"), "w", encoding="utf-8") as f:
+                    f.write(text)
+            # A runner that could not read the commit wrote an empty line.
+            self.assertEqual(gate.compared_with(d), "ab" * 20)
 
     def test_the_rigs_push_filter_is_read_whole(self):
         with open(os.path.join(HERE, "..", "..", gate.RIG), encoding="utf-8") as f:

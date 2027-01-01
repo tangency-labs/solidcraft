@@ -15,7 +15,7 @@ case with the night its time jumped, read from what every night recorded.
 
 FILE holds the workflow's runs on main, `[{"id", "head_sha", "created_at"}]`. `pick` prints, for each
 span due on DATE, a line `<span> <run id>...`, the nearest run first. `nights` prints the runs whose
-recorded results `report` reads from `DIR/<run id>/`. Tests: test_kernel_speed_long_term.py.
+recorded results, and the commit they were compared with, `report` reads from `DIR/<run id>/`. Tests: test_kernel_speed_long_term.py.
 """
 
 import argparse
@@ -23,6 +23,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -101,6 +102,16 @@ def read(folder):
     return out
 
 
+def compared_with(folder):
+    """The commit a night's cases ran beside, as its runs wrote it with their results, or None."""
+    for path in sorted(glob.glob(os.path.join(folder, "**", "BASE_SHA"), recursive=True)):
+        with open(path, encoding="utf-8") as f:
+            sha = f.read().strip()
+        if re.fullmatch("[0-9a-f]{40}", sha):
+            return sha
+    return None
+
+
 def seconds(record):
     """A record's fastest run on the older and on the newer build, or None when one has no time."""
     then, now = record.get("base_seconds"), record.get("pr_seconds")
@@ -136,9 +147,10 @@ def git_subjects(then, now):
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout
 
 
-def report(runs, run_id, base_of, results, nights, limit, repo, run_url, subjects=git_subjects):
+def report(runs, run_id, base_of, results, nights, compared, limit, repo, run_url, subjects=git_subjects):
     """`(issue text, number of cases)`. `results` maps a span to its records by case, `nights` a run
-    id to that night's; `subjects(then, now)` gives main's commit subjects between two commits."""
+    id to that night's and `compared` to the commit they ran beside; `subjects(then, now)` gives
+    main's commit subjects between two commits."""
     by_id = {run["id"]: run for run in runs}
     tonight = by_id[run_id]
     lines, found, jumped = [], 0, {}
@@ -189,16 +201,21 @@ def report(runs, run_id, base_of, results, nights, limit, repo, run_url, subject
     # Main's commits before each night a time jumped: whoever looks starts there.
     size = len("\n".join(head + lines + tail))
     for run in sorted(jumped.values(), key=lambda run: run["id"]):
-        earlier = [r for r in runs if r["id"] < run["id"] and nights.get(r["id"])] or [r for r in runs if r["id"] < run["id"]]
-        then = max(earlier, key=lambda r: r["id"])["head_sha"]
+        then, note = compared.get(run["id"]), []
+        if not then:
+            # Recorded before the nights kept that commit: no later than the last night with results.
+            earlier = [r for r in runs if r["id"] < run["id"] and nights.get(r["id"])] or [r for r in runs if r["id"] < run["id"]]
+            then = max(earlier, key=lambda r: r["id"])["head_sha"]
+            note = ["That night did not record the commit it was compared with, so this starts at the last night with results and can name too many.", ""]
         compare = f"https://github.com/{repo}/compare/{then[:10]}...{run['head_sha'][:10]}"
         prs = [f"- https://github.com/{repo}/pull/{n}: {subject}" for n, subject in merged_prs(subjects(then, run["head_sha"]))]
         block = [
             f"<details><summary>Merged before the night of {name(day(run))}, where the kernel cases reach: {len(prs)} pull requests</summary>",
             "",
+            *note,
             *prs,
             "",
-            f"[Everything merged that day]({compare})",
+            f"[Everything merged before that night]({compare})",
             "",
             "</details>",
             "",
@@ -238,7 +255,8 @@ def main():
         return 0
     results = {span: read(os.path.join(a.results, span)) for span in base_of}
     nights = {i: read(os.path.join(a.nights, str(i))) for i in ids}
-    text, found = report(runs, a.run_id, base_of, results, nights, a.limit, a.repo, a.run_url)
+    compared = {i: compared_with(os.path.join(a.nights, str(i))) for i in ids}
+    text, found = report(runs, a.run_id, base_of, results, nights, compared, a.limit, a.repo, a.run_url)
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(text)
     print(f"kernel_speed_long_term: {len(results)} span(s), {len(ids)} night(s), {found} case(s) slower or worse")

@@ -137,9 +137,9 @@ pub(crate) fn options(rest: &[&str], out: &str) -> Result<Options, String> {
         return Err("--base-cli needs --cli (the gate compares two builds, both given) and --accepted-base FILE (the base's                     tests/kernel-cases/SLOWDOWNS_ACCEPTED, a missing file for none), so that only this change's lines accept a slowdown"
             .into());
     }
-    let slower_than = match arg("--slower-than") {
+    let slower_than = match crate::kernel_perf::slower_than_arg(rest)? {
         Some(_) if base_cli.is_none() => return Err("--slower-than sets the limit of a comparison of two builds: give --base-cli".into()),
-        Some(factor) => crate::kernel_perf::slowdown_factor(&factor)?,
+        Some(factor) => crate::kernel_perf::slowdown_factor(factor)?,
         None => crate::kernel_perf::SLOWDOWN_FACTOR,
     };
     let accepted_base = arg("--accepted-base")

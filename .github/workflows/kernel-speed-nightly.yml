@@ -282,6 +282,9 @@ jobs:
             # the older main commit: a finding's annotation says how to compare with it locally
             KERNEL_PERF_BASE_SHA=$(cat "target/$BASE/SHA" 2>/dev/null || true)
             export KERNEL_PERF_BASE_SHA
+            # kept with the results: the weekly report lists what was merged since that commit
+            mkdir -p "$RUNNER_TEMP/kernel-speed"
+            echo "$KERNEL_PERF_BASE_SHA" > "$RUNNER_TEMP/kernel-speed/BASE_SHA"
           else
             echo "::notice::No CLI from last night: the cases run on tonight's build only."
           fi
@@ -309,6 +312,7 @@ jobs:
           path: |
             ${{ runner.temp }}/kernel-speed/**/results.json
             ${{ runner.temp }}/kernel-speed/**/perf.json
+            ${{ runner.temp }}/kernel-speed/BASE_SHA
           if-no-files-found: ignore
 
   report:

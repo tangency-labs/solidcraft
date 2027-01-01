@@ -175,6 +175,15 @@ pub(crate) fn compare_recorded(case: &str, pr: &Value, base: &Value, pr_runs: &[
     finding
 }
 
+/// What follows `--slower-than` in `rest`. Given without its number it is refused: the run would
+/// otherwise go on at the gate's own limit without a word.
+pub(crate) fn slower_than_arg<'a>(rest: &[&'a str]) -> Result<Option<&'a str>, String> {
+    match rest.iter().position(|a| *a == "--slower-than") {
+        Some(i) => rest.get(i + 1).copied().map(Some).ok_or_else(|| "--slower-than needs a number: --slower-than 1.5".into()),
+        None => Ok(None),
+    }
+}
+
 /// The limit `--slower-than` gives ([`Options::slower_than`]): a number over [`WARN_FACTOR`], as a
 /// limit at or under it would fail what is a warning by design.
 pub(crate) fn slowdown_factor(text: &str) -> Result<f64, String> {
@@ -974,6 +983,9 @@ pub(crate) fn enforce(md: String, pass: bool, mode: Option<&str>) -> Result<Stri
 /// in the areas (the ladder runs one at a time). Output in `target/perf/<area>/`.
 pub fn run_local(rest: &[&str]) -> Result<(), String> {
     let arg = |name: &str| rest.iter().position(|a| *a == name).and_then(|i| rest.get(i + 1)).map(|s| s.to_string());
+    // Read before the two builds, which take minutes.
+    let slower_than = slower_than_arg(rest)?;
+    slower_than.map(slowdown_factor).transpose()?;
     let (base_ref, exact) = match base_arg(rest) {
         Some(r) => r,
         None => (
@@ -1027,8 +1039,7 @@ pub fn run_local(rest: &[&str]) -> Result<(), String> {
         if let Some(j) = &jobs {
             args.extend(["--jobs", j]);
         }
-        let slower_than = arg("--slower-than");
-        if let Some(factor) = &slower_than {
+        if let Some(factor) = slower_than {
             args.extend(["--slower-than", factor]);
         }
         let run = if area == "ladder" {
@@ -1701,6 +1712,10 @@ echo 'RESULT'
         assert_eq!(options(&[&two[..], &["--slower-than", "1.5"]].concat()), Ok(1.5));
         assert!(options(&[&two[..], &["--slower-than", "1"]].concat()).is_err());
         assert!(options(&["--slower-than", "1.5"]).is_err_and(|e| e.contains("give --base-cli")));
+        // Without its number it is refused, by `cargo xtask perf` before it builds anything.
+        assert!(options(&[&two[..], &["--slower-than"]].concat()).is_err_and(|e| e.contains("needs a number")));
+        assert!(run_local(&["--ladder", "--slower-than"]).is_err_and(|e| e.contains("needs a number")));
+        assert!(run_local(&["--slower-than", "--ladder"]).is_err_and(|e| e.contains("must be a number over 1.3, not `--ladder`")));
         // At the edges of the lower limit, as at the gate's own: past the factor and the seconds both.
         let base = case(1.0, 10, 100, 6);
         let at = |limit, seconds| needs_confirming_at(limit, &case(seconds, 10, 100, 6), &base);
