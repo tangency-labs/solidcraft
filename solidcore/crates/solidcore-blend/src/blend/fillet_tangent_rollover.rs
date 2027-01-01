@@ -1216,10 +1216,12 @@ fn offset_meet(
     Some((centre, sine))
 }
 
-/// Whether a prismatic support's exact section contains `point`, irrespective of
-/// its trimmed angular domain. A cylindrical seam does not change that support.
-/// `None` means the support is outside the certified plane/cylinder classes.
-pub(crate) fn prismatic_support_contains_point(
+/// Whether the whole surface a face lies on contains `point`, irrespective of the face's
+/// trimmed angular domain: a seam in a cylinder or a cone does not change its support. A plane
+/// or circular cylinder is read in its section square to `along`, a circular cone (the corner
+/// between two drafted walls, which has no such section) by its distance from `point`.
+/// `None` means the support is outside these classes.
+pub(crate) fn support_contains_point(
     k: &Kernel,
     target: &Brep,
     face: FaceId,
@@ -1227,15 +1229,53 @@ pub(crate) fn prismatic_support_contains_point(
     along: Vec3,
     point: Point3,
 ) -> Result<Option<bool>> {
+    let tol = target.tolerance();
+    if let Some(contains) = cone_contains_point(k, target, face, point, tol)? {
+        return Ok(Some(contains));
+    }
     let d = along.unitize()?;
     let axis = if d.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
     let x = (axis - d * axis.dot(d)).unitize()?;
     let y = d.cross(x);
-    let tol = target.tolerance();
     Ok(
         prismatic_profile(k, target, face, at, point, [d, x, y], tol)?
             .map(|profile| profile.holds((0.0, 0.0), tol)),
     )
+}
+
+/// Whether the circular cone `face` lies on contains `point` within `tol`. `None` for any other
+/// surface, a cylinder included, and for a face without one.
+///
+/// # Errors
+///
+/// Those of the evaluation and of reading the quadric.
+fn cone_contains_point(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    point: Point3,
+    tol: f64,
+) -> Result<Option<bool>> {
+    use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
+    use crate::surface::surface::SurfaceKind;
+    let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+        return Ok(None);
+    };
+    if !matches!(surface.kind(), SurfaceKind::Cone(cone) if !cone.is_cylinder()) {
+        return Ok(None);
+    }
+    let surface = surface.clone_for_evaluation()?;
+    let uv = surface.natural_uv_domain_with_nurb(k)?.mid();
+    let q = match BlendQuadric::from_surface(k, &surface, uv, tol) {
+        Ok(q) => q,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    if q.kind != QuadricKind::Cone {
+        return Ok(None);
+    }
+    let distance = q.distance(point);
+    Ok(distance.is_finite().then(|| distance.abs() <= tol))
 }
 
 /// The profile of `face` in the section through `m` square to the unit `d`, with axes `x` and

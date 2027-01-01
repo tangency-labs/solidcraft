@@ -19,7 +19,8 @@ pub enum Growth {
     /// a notch.
     Emptied,
     /// Faces the pick leaves standing with at most one other face to meet: the last side of a
-    /// wall whose top, ends and other side are picked.
+    /// wall whose top, ends and other side are picked, or the small end face that closed the
+    /// picked strip of a chamfer when the strip past it was deleted.
     Stranded,
     /// The rest of a boss or pocket that what is left of it cannot close round: a box boss
     /// short of a side or its top.
@@ -314,6 +315,32 @@ pub enum ExtendNote {
         /// Why the end could not be measured, in the kernel's words.
         why: String,
     },
+    /// A face of a sheet of several went back to its surface's bounds but was not sewn back to
+    /// the faces it shared edges with, so it is left apart from them, its edges there open
+    /// (#34039).
+    BoundsLeftApart {
+        /// Why it was not sewn back.
+        why: BoundsApart,
+    },
+}
+
+/// Why faces of a sheet back on their surfaces' bounds are not sewn as they were
+/// ([`ExtendNote::BoundsLeftApart`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoundsApart {
+    /// Their bounds no longer meet the faces beside them along the edges they shared.
+    Parted,
+    /// A face would lie along an edge of another face that is not where the two were sewn, nor
+    /// runs on from there.
+    LiesAlong,
+    /// A face of the sheet is held to the others by a corner alone, and sewing the faces back
+    /// along their edges would let it go.
+    HeldByACorner,
+    /// The kernel failed sewing them.
+    NotSewn {
+        /// Why, in the kernel's words.
+        why: String,
+    },
 }
 
 /// What a caller may want to say about a ruled surface that built (`ruled_surface_noted`): a strip
@@ -378,6 +405,8 @@ pub struct LoftPoint {
 /// the direction it leaves in turned by `angle` (degrees, within 85 either way; positive from
 /// the section plane's normal towards the section's outward normal) and its strength scaled by
 /// `strength` (above 0, below 3). The default, angle 0 and strength 1, is the loft as without it.
+/// An end above `g0` takes a strength alone: it scales how far the loft runs on along the
+/// direction its continuity sets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoftLeave {
     pub angle: f64,
@@ -522,6 +551,22 @@ pub struct Frame {
     pub bend: Vec3,
     /// The arclength derivative of `bend` along `leave` (zero on a plane).
     pub bend_change: Vec3,
+}
+
+/// What the face a match rebuilds does along its seam, the target's edges it is moved to.
+#[derive(Clone, Copy, Debug)]
+pub enum MatchSeam {
+    /// It repeats the target's own face there, up to this order.
+    Continue(crate::Continuity),
+    /// The seam lies in a mirror plane, which the face leaves square, so that its mirror image
+    /// carries on from it smoothly: the plane, `None` for the one the seam lies in.
+    Mirror(Option<crate::record::Plane>),
+}
+
+impl From<crate::Continuity> for MatchSeam {
+    fn from(order: crate::Continuity) -> MatchSeam {
+        MatchSeam::Continue(order)
+    }
 }
 
 /// One boundary of a patch: the stations along it, and how much of the surface it was taken from
@@ -1258,6 +1303,8 @@ impl Default for FairOptions {
 /// so where rounding leaves it a hair below zero the true value is zero: it is reported as zero.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FairReport {
+    /// Faces left unchanged because their boundary constraints hold every control point.
+    pub held_faces: usize,
     /// The fairness energy of the input, in the parameter units of the net's own knots.
     pub energy_before: f64,
     /// The fairness energy of the result: never more than `energy_before`, and equal to it only
@@ -1281,6 +1328,9 @@ pub struct PatchSpec {
     pub continuity: crate::Continuity,
     /// Edges met otherwise: a point on the edge and its continuity.
     pub edges: Vec<(Vec3, crate::Continuity)>,
+    /// Edges in a mirror plane, which the patch leaves square to it, whatever continuity they
+    /// have otherwise: a point on the edge and the plane, `None` for the one the edge lies in.
+    pub mirrors: Vec<(Vec3, Option<crate::record::Plane>)>,
     /// Points the patch passes through.
     pub points: Vec<Vec3>,
     /// How full the patch's middle is, `crown` times the loop's size (−0.9…3): the bump of
@@ -1292,14 +1342,17 @@ pub struct PatchSpec {
 
 impl Default for PatchSpec {
     fn default() -> PatchSpec {
-        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), points: Vec::new(), crown: 0.0 }
+        PatchSpec { continuity: crate::Continuity::G0, edges: Vec::new(), mirrors: Vec::new(), points: Vec::new(), crown: 0.0 }
     }
 }
 
 impl PatchSpec {
     /// Whether this is the plain patch of `patch_edges_crowned`: G0 everywhere, no points.
     pub fn is_plain(&self) -> bool {
-        self.continuity == crate::Continuity::G0 && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0) && self.points.is_empty()
+        self.mirrors.is_empty()
+            && self.continuity == crate::Continuity::G0
+            && self.edges.iter().all(|(_, g)| *g == crate::Continuity::G0)
+            && self.points.is_empty()
     }
 }
 
@@ -1376,12 +1429,32 @@ pub enum CurveSource<'a, B> {
     /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
     /// meet.
     Point(Vec3),
+    /// A curve (any but a point) in a mirror plane: the surface leaves the plane square along it,
+    /// so that its mirror image carries on from it smoothly. With no `plane`, the one the curve
+    /// lies in itself; a straight curve lies in many, so it needs one.
+    Mirrored { curve: Box<CurveSource<'a, B>>, plane: Option<crate::record::Plane> },
+}
+
+impl<B> CurveSource<'_, B> {
+    /// The curve itself, whether or not it lies in a mirror plane.
+    pub fn curve(&self) -> &Self {
+        let mut source = self;
+        while let CurveSource::Mirrored { curve, .. } = source {
+            source = curve;
+        }
+        source
+    }
+
+    /// Whether the surface leaves this curve square to a mirror plane.
+    pub fn is_mirrored(&self) -> bool {
+        matches!(self, CurveSource::Mirrored { .. })
+    }
 }
 
 /// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
-/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
-/// `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
+/// surface) its continuity with the face beside it and, with G1 or G2 or in a mirror plane, its
+/// tangent strength: a factor on the length of the surface's tangent across the curve (1 for the
+/// kernel's own, `MIN_TANGENT_STRENGTH` to `MAX_TANGENT_STRENGTH`).
 pub struct BoundaryCurve<'a, B> {
     pub label: String,
     pub source: CurveSource<'a, B>,

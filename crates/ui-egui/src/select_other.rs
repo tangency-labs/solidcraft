@@ -94,6 +94,7 @@ impl Category {
             | Sel::SketchCurve { .. }
             | Sel::ExternalSketchCurve { .. }
             | Sel::SketchConstraint { .. }
+            | Sel::SketchPattern { .. }
             | Sel::Profile { .. } => Category::Sketch,
             Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => Category::Faces,
             Sel::Edge { .. } | Sel::CutEdge { .. } => Category::Edges,
@@ -678,7 +679,7 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
     let kind = match s {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
-        Sel::SketchConstraint { .. } => 2,
+        Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => 2,
         Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
         Sel::Edge { .. } | Sel::CutEdge { .. } => 4,
         Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => 5,
@@ -778,6 +779,7 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         }
         Sel::ExternalSketchCurve { sketch, id } => format!("{} · {}", in_sketch(*sketch, &|sk| curve_label(sk, id)), sketch_name(app, *sketch)),
         Sel::SketchConstraint { id } => format!("Constraint {id}"),
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(&app.session, id),
         Sel::Vertex { body, .. } => format!("Vertex · {body}"),
         Sel::PointCloudPoint { cloud, index, .. } => {
             let name = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.as_str()).unwrap_or("Point Cloud");
@@ -827,6 +829,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         Sel::SketchCurve { id, .. } => curve(app.session.active_sketch, id),
         Sel::ExternalSketchCurve { sketch, id } => curve(Some(*sketch), id),
         Sel::SketchConstraint { .. } => "dimension",
+        Sel::SketchPattern { .. } => "sketch_rect_pattern",
         Sel::Edge { .. } | Sel::CutEdge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::CutFace { .. } => "section",
@@ -951,7 +954,7 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
         Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Body { name: body } => body_hierarchy(app, body),
         Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => body_hierarchy(app, body),
         Sel::Occurrence { path } => occurrence_chain(app, path),
-        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } => {
+        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => {
             let Some(sid) = app.session.active_sketch else { return Vec::new() };
             let comp = app.session.doc.feature(sid).map(|f| f.component).unwrap_or(0);
             let mut segs = component_chain(app, comp);

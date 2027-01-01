@@ -326,13 +326,11 @@ pub(super) fn body_collision(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let text = text.to_string();
     let doc = s.doc_mut();
+    let before: Vec<(&str, CollisionShape)> = bodies.iter().map(|b| (b.as_str(), doc.collision_shape(b))).collect();
     for b in &bodies {
-        if shape == CollisionShape::Auto {
-            doc.collision_shapes.remove(b);
-        } else {
-            doc.collision_shapes.insert(b.clone(), shape);
-        }
+        doc.set_collision_shape(b, shape);
     }
+    doc.propagate_copy_collision_shapes(&before);
     Ok(json!({"bodies": bodies, "shape": text}))
 }
 
@@ -606,8 +604,13 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) else { return Err(bad(cmd, format!("no component `{id}`"))) };
-    c.physical_override = saved;
-    Ok(json!({"component": id, "mass": saved.map(|o| o.mass)}))
+    let was = std::mem::replace(&mut c.physical_override, saved);
+    let lost = s.doc_mut().opposite_hands_follow_override(id, was);
+    let mut reply = json!({"component": id, "mass": saved.map(|o| o.mass)});
+    if !lost.is_empty() {
+        reply["warnings"] = lost.into_iter().map(|part| super::mirror::no_mirrored_override(s, part)).collect();
+    }
+    Ok(reply)
 }
 
 fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<About>, cmd: &str) -> Result<PhysicalProperties> {
