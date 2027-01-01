@@ -183,7 +183,7 @@ fn texture(ui: &mut Ui, texture: Option<usize>, t: &Tokens) {
     }
 }
 
-pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
+pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize, off: &[usize]) {
     let t = &Tokens::get();
     for (row, items) in labels.chunks(3).enumerate() {
         let (band, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 3.0 + t.space_10), Sense::hover());
@@ -192,17 +192,21 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
             let index = row * 3 + column;
             let rect = Rect::from_min_size(band.min + vec2(column as f32 * (width + t.space_6), 0.0), vec2(width, band.height()));
             let mut slot = super::groups::region(ui, rect, index);
+            if off.contains(&index) {
+                slot.disable();
+            }
             let response =
                 kit::button_at(&mut slot, "specimen", rect, "", if *selected == index { kit::Button::SmallSelected } else { kit::Button::Normal });
             solidcraft_ui_registry::publish_rect(&format!("weld:look:{index}"), response.rect);
-            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), *selected == index, *text));
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, slot.is_enabled(), *selected == index, *text));
             let thumb = Rect::from_center_size(
                 pos2(rect.center().x, rect.top() + t.space_4 + (t.control_height * 2.0 - t.space_2) / 2.0),
                 vec2(t.control_height * 3.0, t.control_height * 2.0 - t.space_2),
             );
-            spot_thumbnail(ui, thumb, index, t);
-            let galley = ui.painter().layout((*text).into(), FontId::proportional(t.font_caption), t.form_ink, rect.width() - t.space_8);
-            ui.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.bottom() - t.space_6 - galley.size().y), galley, t.form_ink);
+            // (painted by the slot, which fades what is off)
+            spot_thumbnail(&slot, thumb, index, t);
+            let galley = slot.painter().layout((*text).into(), FontId::proportional(t.font_caption), t.form_ink, rect.width() - t.space_8);
+            slot.painter().galley(pos2(rect.center().x - galley.size().x / 2.0, rect.bottom() - t.space_6 - galley.size().y), galley, t.form_ink);
             if response.clicked() {
                 *selected = index;
             }
@@ -212,8 +216,8 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
 
 /// A weld symbol's reference line, drawn between the two sides' fields: the arrow at its left end,
 /// down to the joint, the tail's fork at its right, and the identification line dashed below or
-/// above it (`dashed_below`).
-pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
+/// above it (`dashed_below`). A standard may draw half an arrowhead (`half_arrow`) and no `tail`.
+pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>, half_arrow: bool, tail: bool) {
     let t = &Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
     if rect.width() <= t.space_24 * 4.0 {
@@ -229,9 +233,10 @@ pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
     painter.line_segment([pos2(left, y), tip], stroke);
     let back = vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
     let across = vec2(-back.y, back.x) * 0.4;
-    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
-    // the tail
-    for up in [-1.0, 1.0] {
+    let behind = if half_arrow { egui::Vec2::ZERO } else { across };
+    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - behind], t.form_ink, egui::Stroke::NONE));
+    // the tail, where the standard has one
+    for up in [-1.0, 1.0].into_iter().filter(|_| tail) {
         painter.line_segment([pos2(right, y), pos2(right + t.space_12, y + up * t.space_8)], stroke);
     }
     if let Some(below) = dashed_below {

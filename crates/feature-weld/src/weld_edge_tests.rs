@@ -118,7 +118,7 @@ fn outer_moment(face: EdgeFace) -> f64 {
             (FLUSH_MARK + r) * 9.0 / 2.0 - (r.det_powi(3) - (r * r - 9.0).det_powf(1.5)) / 3.0
         }
         // the corner test takes the three plain faces; NaN fails any comparison
-        EdgeFace::Crowned { .. } => f64::NAN,
+        EdgeFace::Blended { .. } | EdgeFace::Crowned { .. } => f64::NAN,
     }
 }
 
@@ -209,7 +209,7 @@ fn each_corner_turns_as_its_own_point_asks() {
         face,
     };
     let wrap = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Wrap).unwrap();
-    let one = EdgeCorners { all: EdgeCorner::Wrap, at: vec![([0.0, 30.0, 0.0], EdgeCorner::Material)] };
+    let one = EdgeCorners { all: EdgeCorner::Wrap, at: vec![([0.0, 30.0, 0.0], EdgeCorner::Material)], wrap_sharp: false };
     let mixed = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], one).unwrap();
     check(&mixed.body, "one corner sharp");
     let more = (2.0 * FRAC_PI_4.det_tan() - FRAC_PI_2) * outer_moment(face);
@@ -282,10 +282,15 @@ fn bad_input_is_refused() {
 /// The weld along the seam between plates at x 0..3 and 3..6 (ends at z 0 and `second`), and the
 /// plates, compared before and after.
 fn on_two(second: f64, gap: f64, face: Option<EdgeFace>) -> Result<Edge> {
+    on_two_by(second, gap, face, &WeldSettings::default())
+}
+
+/// [`on_two`] of a weld with these settings.
+fn on_two_by(second: f64, gap: f64, face: Option<EdgeFace>, settings: &WeldSettings) -> Result<Edge> {
     let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0 + gap, 6.0 + gap, second));
     let (ra, rb) = (a.try_record().unwrap().clone(), b.try_record().unwrap().clone());
     let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5 + gap, 15.0) }];
-    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, &WeldSettings::default(), Level::C);
+    let got = edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], face, settings, Level::C);
     assert_eq!(a.try_record().unwrap(), &ra, "plate 1 changed");
     assert_eq!(b.try_record().unwrap(), &rb, "plate 2 changed");
     got
@@ -299,6 +304,31 @@ fn the_weld_on_two_plates_spans_the_stack_at_a_quarter_of_its_width() {
     assert!(e.notices.is_empty(), "{:?}", e.notices);
     let bb = e.body.exact_bounds().unwrap();
     assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 6.0).abs() < 1e-6, "toes at x 0 and 6: {bb:?}");
+}
+
+/// W639: `s` is the weld metal thickness in all, from the face to the bottom of the penetration (ISO 2553:2019 Table 6
+/// No. 7). Two 3 mm plates, 6 wide in all and 30 long, `s` 3: under a convex cap 1.5 high lie 1.5 more, 6 x 1.5 x 30 =
+/// 270 mm3; under the flush mark of 0.2, 2.8; under a face dipping 1, 0.2 thick in its middle, 2.8 too. `s` 1 under the
+/// cap 1.5 high leaves nothing in the plates, and is told.
+#[test]
+fn an_edge_weld_s_thickness_is_its_face_and_its_depth_together_w639() {
+    let (a, b) = (plate(0.0, 3.0, 0.0), plate(3.0, 6.0, 0.0));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.5, 15.0) }, EdgePlate { body: &b, end: end(&b, 4.5, 15.0) }];
+    let laid = |face: EdgeFace, s: Option<f64>| {
+        let settings = WeldSettings { size: s.map(|s| ("s".to_owned(), s)).into_iter().collect(), ..WeldSettings::default() };
+        edge_weld_on(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], Some(face), &settings, Level::C).unwrap()
+    };
+    let convex = EdgeFace::Convex { height: 1.5 };
+    for (what, face, depth) in [("convex", convex, 1.5), ("flush", EdgeFace::Flush, 2.8), ("concave", EdgeFace::Concave { depth: 1.0 }, 2.8)] {
+        let deep = laid(face, Some(3.0));
+        check(&deep.body, what);
+        close(volume(&deep.body) - volume(&laid(face, None).body), 6.0 * depth * 30.0, 1e-6, what);
+        assert!((deep.body.exact_bounds().unwrap().min.z + depth).abs() < 1e-6 && deep.notices.is_empty(), "{what}: {:?}", deep.notices);
+    }
+    assert!(laid(EdgeFace::Convex { height: 1.0 }, Some(1.2)).notices.is_empty(), "0.2 left is drawn");
+    let shallow = laid(convex, Some(1.0));
+    close(volume(&shallow.body), volume(&laid(convex, None).body), 1e-9, "nothing in the plates");
+    assert!(matches!(shallow.notices[..], [EdgeNotice::Shallow { asked, height }] if asked == 1.0 && height == 1.5), "{:?}", shallow.notices);
 }
 
 #[test]
@@ -395,6 +425,97 @@ fn a_width_asked_for_holds_where_the_stack_is_narrow_at_the_start() {
     let e = edge_weld_on(&plates, [1.0, 0.0, 0.0], &[SeamPiece::Line { to: [1.0, 30.0, 0.0] }], Some(EdgeFace::Flush), &s, Level::C).unwrap();
     let bb = e.body.exact_bounds().unwrap();
     close(bb.max.x - bb.min.x, 6.0, 1e-6, "the cap's width");
+    // the stack goes from 2 to 7, the cap stays 6: no word of a width that changes (B23-9)
+    assert!(!e.notices.iter().any(|n| matches!(n, EdgeNotice::Drift { .. })), "{:?}", e.notices);
+}
+
+/// Two flat bars 40 wide and 40 deep, tops at z 0, mitred along x = y from the inside corner at
+/// (40, 40) to the outside one at the origin; the second's outside corner cut back to (0, `back`).
+fn mitred_bars(back: f64) -> [Body; 2] {
+    let bar = |outline: &[[f64; 2]]| {
+        let at: Vec<[f64; 3]> = outline.iter().map(|&[x, y]| [x, y, -40.0]).collect();
+        profiles::extrude_curves(&closed(&at), [0.0, 0.0, 1.0], 40.0, true).unwrap()
+    };
+    [bar(&[[0.0, 0.0], [100.0, 0.0], [100.0, 40.0], [40.0, 40.0]]), bar(&[[0.0, back], [40.0, 40.0], [40.0, 100.0], [0.0, 100.0]])]
+}
+
+/// The weld tool's edge weld (each plate melted [`EDGE_MELT`] in) on two plates, in one straight run.
+fn melted_on([a, b]: [(&Body, usize); 2], from: [f64; 3], to: [f64; 3]) -> Result<Edge> {
+    let plates = [EdgePlate { body: a.0, end: a.1 }, EdgePlate { body: b.0, end: b.1 }];
+    let asked = EdgeAsked { melt: true, ..EdgeAsked::default() };
+    edge_weld_on_as(&plates, from, &[SeamPiece::Line { to }], &asked, &WeldSettings::default(), Level::C)
+}
+
+/// W310: at a mitre's outside corner both bars are a point, nothing wide across the seam. The cap
+/// is the one of the rest of the seam, 2 melted into each bar: 4 wide and 1 high, 2.7956 mm² along
+/// 40 √2 = 56.569 mm, 158.14 mm³, whichever way the path runs. It was refused, or 0.1 wide with
+/// From just inside the corner.
+#[test]
+fn a_mitre_s_top_seam_is_welded_to_its_outside_corner() {
+    let [a, b] = mitred_bars(0.0);
+    let on = [(&a, end(&a, 60.0, 20.0)), (&b, end(&b, 20.0, 60.0))];
+    let (inside, outside) = ([40.0, 40.0, 0.0], [0.0; 3]);
+    for (from, to) in [(inside, outside), (outside, inside)] {
+        let e = melted_on(on, from, to).unwrap();
+        check(&e.body, "mitre");
+        assert!(e.notices.is_empty(), "{:?}", e.notices);
+        close(volume(&e.body), segment(4.0, 1.0) * 40.0 * std::f64::consts::SQRT_2, 1e-6, "the whole seam");
+    }
+    let near = [0.05, 0.05, 0.0];
+    for (from, to) in [(inside, near), (near, inside)] {
+        let e = melted_on(on, from, to).unwrap();
+        close(volume(&e.body), segment(4.0, 1.0) * 39.95 * std::f64::consts::SQRT_2, 1e-6, "to just inside the corner");
+    }
+}
+
+/// W310: the gap is read at the point too. The second bar's corner cut back to (0, 4) stands
+/// 2 √2 = 2.83 square off the first bar's cut, at (2, 2), where the seam they share ends (2.82 to
+/// the point of its own cut nearest there).
+#[test]
+fn a_mitre_that_opens_towards_its_outside_corner_is_checked_there() {
+    let [a, b] = mitred_bars(4.0);
+    let on = [(&a, end(&a, 60.0, 20.0)), (&b, end(&b, 20.0, 60.0))];
+    let got = melted_on(on, [40.0, 40.0, 0.0], [2.0, 2.0, 0.0]);
+    assert!(
+        matches!(got, Err(EdgeRefusal::GapTooWide { gap, .. }) if (gap - 2.0 * std::f64::consts::SQRT_2).abs() < 0.02),
+        "{:?}",
+        got.map(|e| e.notices)
+    );
+}
+
+/// W310: a plate that stops short of the path's end is no point there: still refused.
+#[test]
+fn a_plate_shorter_than_the_path_is_refused() {
+    let a = plate(0.0, 3.0, 0.0);
+    let b = box_solid(Vec3::new(3.0, 0.0, -15.0), Vec3::new(6.0, 20.0, 0.0)).unwrap();
+    let got = melted_on([(&a, end(&a, 1.5, 15.0)), (&b, end(&b, 4.5, 15.0))], [3.0, 0.0, 0.0], [3.0, 30.0, 0.0]);
+    assert!(matches!(got, Err(EdgeRefusal::NotAlongside { plate: 1 })), "{:?}", got.map(|e| e.notices));
+}
+
+/// W310: two 2 mm sheets face to face along y = 0, one edge welded: of triangles (corners under
+/// 90 degrees, nothing below either end of the edge) and of L shapes, up to the notch's inside
+/// corner, whose other leg is 60 high. Each edge is 60 long and its sheets level: 4 wide, 1 high.
+#[test]
+fn an_edge_that_ends_at_a_sharp_or_an_inside_corner_is_welded_whole() {
+    let triangle: &[[f64; 2]] = &[[0.0, 0.0], [60.0, 0.0], [30.0, -40.0]];
+    let notched: &[[f64; 2]] = &[[0.0, 100.0], [40.0, 100.0], [40.0, 40.0], [100.0, 40.0], [100.0, 0.0], [0.0, 0.0]];
+    for (what, outline, from, to) in
+        [("triangles", triangle, [0.0, 0.0, 0.0], [60.0, 0.0, 0.0]), ("notch", notched, [100.0, 0.0, 40.0], [40.0, 0.0, 40.0])]
+    {
+        // the outline is in x and z, in the order that turns about +y, the way it is extruded
+        let sheet = |y: f64| {
+            let at: Vec<[f64; 3]> = outline.iter().map(|&[x, z]| [x, y, z]).collect();
+            profiles::extrude_curves(&closed(&at), [0.0, 1.0, 0.0], 2.0, true).unwrap()
+        };
+        let (a, b) = (sheet(-2.0), sheet(0.0));
+        let on = [(&a, end(&a, 50.0, -1.0)), (&b, end(&b, 50.0, 1.0))];
+        for (from, to) in [(from, to), (to, from)] {
+            let e = melted_on(on, from, to).unwrap_or_else(|e| panic!("{what}: {e}"));
+            check(&e.body, what);
+            assert!(e.notices.is_empty(), "{what}: {:?}", e.notices);
+            close(volume(&e.body), segment(4.0, 1.0) * 60.0, 1e-6, what);
+        }
+    }
 }
 
 /// Plate 2 as `near` for y below 10 and `beyond` above, on a path that turns into its second piece at 15.
@@ -427,7 +548,39 @@ fn an_end_that_falls_along_the_path_is_checked_where_it_falls() {
 #[test]
 fn a_step_past_the_cap_is_refused() {
     assert!(matches!(on_two(-3.0, 0.0, None), Err(EdgeRefusal::NotAlongside { .. } | EdgeRefusal::EndsApart { .. })));
-    assert!(matches!(on_two(-1.0, 0.0, Some(EdgeFace::Flush)), Err(EdgeRefusal::EndsApart { .. })));
+    // a flat cap fills as much as the 1.5 cap a new weld opens with, and no more
+    assert!(matches!(on_two(-2.0, 0.0, Some(EdgeFace::Flush)), Err(EdgeRefusal::EndsApart { step }) if (step - 2.0).abs() < 1e-9));
+}
+
+/// W400 (B40-10, B40-11, B5-15): on two 3 mm sheets, 30 long, one end lower, the cap reaches down to
+/// both. Flat, 0.3 lower: 0.2 thick on the higher end and 0.5 on the lower, (0.6 + 1.5) · 30 = 63 mm³,
+/// within the tolerance and not told; 1 lower: (0.6 + 3.6) · 30 = 126 mm³, told. Convex, 0.3 lower:
+/// the whole 1.5 high cap on the higher end and 3 · 0.3 · 30 = 27 mm³ under it.
+#[test]
+fn a_cap_on_uneven_ends_reaches_down_to_the_lower_one_w400() {
+    let cap = segment(6.0, 1.5) * 30.0;
+    for (lower, face, want, told) in
+        [(0.3, Some(EdgeFace::Flush), 63.0, false), (1.0, Some(EdgeFace::Flush), 126.0, true), (0.3, None, cap + 27.0, false)]
+    {
+        let what = format!("{lower} lower, {face:?}");
+        let e = on_two(-lower, 0.0, face).unwrap();
+        check(&e.body, &what);
+        close(volume(&e.body), want, 1e-6, &what);
+        assert!((e.body.exact_bounds().unwrap().min.z + lower).abs() < 1e-6, "{what}: down to the lower end");
+        assert_eq!(e.notices.iter().any(|n| matches!(n, EdgeNotice::Step { .. })), told, "{what}: {:?}", e.notices);
+        assert_eq!(e.notices.len(), usize::from(told), "{what}: {:?}", e.notices);
+    }
+}
+
+/// W400 (B31-3): the ends count under the cap only. The second plate, level for 5 mm, then falls 0.8:
+/// its cap melts 2 mm in, so it stands on level ends, 4 wide and 1 high, with nothing to tell.
+#[test]
+fn an_end_that_falls_away_beside_the_cap_is_no_step_w400() {
+    let a = plate(0.0, 3.0, 0.0);
+    let b = solidcraft_kernel::union_all(&[&plate(3.0, 8.0, 0.0), &plate(8.0, 13.0, -0.8)]).unwrap();
+    let e = melted_on([(&a, end(&a, 1.5, 15.0)), (&b, end(&b, 5.0, 15.0))], [3.0, 0.0, 0.0], [3.0, 30.0, 0.0]).unwrap();
+    assert!(e.notices.is_empty(), "{:?}", e.notices);
+    close(volume(&e.body), segment(4.0, 1.0) * 30.0, 1e-6, "on level ends");
 }
 
 #[test]
@@ -435,8 +588,46 @@ fn a_gap_is_bridged_with_a_notice_and_refused_past_the_cap() {
     let e = on_two(0.0, 0.5, None).unwrap();
     check(&e.body, "gap");
     assert!(matches!(e.notices[..], [EdgeNotice::Gap { by }] if (by - 0.5).abs() < 1e-9), "{:?}", e.notices);
-    assert!(matches!(on_two(0.0, 0.5, Some(EdgeFace::Flush)), Err(EdgeRefusal::GapTooWide { .. })));
+    // flat (W400, B40-10): the mark over both sheets and the gap, 6.5 · 0.2 · 30 = 39 mm³; as wide a
+    // gap as the cap a new weld opens with, a quarter of 9 mm with the sheets 3 apart
+    let flat = on_two(0.0, 0.5, Some(EdgeFace::Flush)).unwrap();
+    check(&flat.body, "flat over a gap");
+    close(volume(&flat.body), 39.0, 1e-6, "flat over a gap");
+    assert!(matches!(flat.notices[..], [EdgeNotice::Gap { by }] if (by - 0.5).abs() < 1e-9), "{:?}", flat.notices);
+    let wide = on_two(0.0, 3.0, Some(EdgeFace::Flush));
+    assert!(matches!(wide, Err(EdgeRefusal::GapTooWide { fits, .. }) if (fits - 2.25).abs() < 1e-9), "{:?}", wide.map(|e| e.notices));
     assert!(matches!(on_two(0.0, 2.0, Some(EdgeFace::Convex { height: 1.0 })), Err(EdgeRefusal::GapTooWide { .. })));
+}
+
+/// W645: plates 3 thick, 0.5 apart: told past 10 % of 3 = 0.3. With an own value of 0.6 it is not, with 0.4 it is. An
+/// own value of 10 lets no cap 1 high bridge a gap of 2, nor a flat one, which fills 6 / 4 = 1.5, a step of 2.
+/// Nor does an own drift let a joint move out from under the cap.
+#[test]
+fn an_own_value_silences_a_gap_the_cap_fills_and_no_other_w645() {
+    let own = |key: &str, value: f64| WeldSettings { tolerances: [(key.to_owned(), value)].into(), ..Default::default() };
+    assert!(on_two_by(0.0, 0.5, None, &own("gap", 0.6)).unwrap().notices.is_empty());
+    assert!(matches!(on_two_by(0.0, 0.5, None, &own("gap", 0.4)).unwrap().notices[..], [EdgeNotice::Gap { .. }]));
+    let cap = Some(EdgeFace::Convex { height: 1.0 });
+    let wide = on_two_by(0.0, 2.0, cap, &own("gap", 10.0));
+    assert!(matches!(wide, Err(EdgeRefusal::GapTooWide { .. })), "{:?}", wide.map(|e| e.notices));
+    // (as wide as the cap is high: nor that)
+    let level = on_two_by(0.0, 1.0, cap, &own("gap", 10.0));
+    assert!(!matches!(&level, Ok(edge) if edge.notices.is_empty()), "nothing told");
+    let apart = on_two_by(-2.0, 0.0, Some(EdgeFace::Flush), &own("misalignment", 10.0));
+    assert!(matches!(apart, Err(EdgeRefusal::EndsApart { .. })), "{:?}", apart.map(|e| e.notices));
+    // the joint moves 2, from x 3 to x 5: over half a cap 2 wide, which it leaves, not half of one 5 wide
+    let prism = |corners: [[f64; 2]; 4]| {
+        let ring: Vec<[f64; 3]> = corners.iter().map(|&[x, y]| [x, y, -15.0]).collect();
+        profiles::extrude_curves(&closed(&ring), [0.0, 0.0, 1.0], 15.0, true).unwrap()
+    };
+    let (a, b) = (prism([[0.0, 0.0], [3.0, 0.0], [5.0, 30.0], [0.0, 30.0]]), prism([[3.0, 0.0], [8.0, 0.0], [8.0, 30.0], [5.0, 30.0]]));
+    let plates = [EdgePlate { body: &a, end: end(&a, 1.0, 15.0) }, EdgePlate { body: &b, end: end(&b, 7.0, 15.0) }];
+    let moved = |width: f64| {
+        let asked = EdgeAsked { width: Some(width), ..EdgeAsked::default() };
+        edge_weld_on_as(&plates, [3.0, 0.0, 0.0], &[SeamPiece::Line { to: [3.0, 30.0, 0.0] }], &asked, &own("drift", 10.0), Level::C)
+    };
+    assert!(matches!(moved(2.0), Err(EdgeRefusal::JointMoves { by, .. }) if (by - 2.0).abs() < 1e-6));
+    assert!(moved(5.0).unwrap().notices.is_empty());
 }
 
 #[test]
@@ -520,7 +711,7 @@ fn runs_on(mids: &[[f64; 3]]) -> Vec<EdgeRun> {
         .map(|&mid| {
             let joint = found_at([&a, &b], mid);
             let edge = edge_weld_found([&a, &b], &joint, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap();
-            EdgeRun { edge, path: joint.path, normal: joint.air }
+            EdgeRun { edge, path: joint.path, normal: joint.air, arc: joint.arc }
         })
         .collect()
 }
@@ -571,6 +762,42 @@ fn two_runs_that_meet_at_the_plates_corner_are_one_weld_round_it() {
     assert!(two.iter().all(|(e, closed)| !*closed && ends_left(&e.body) == 2));
 }
 
+/// W518: two flat caps 4 wide and 0.2 high, each 60 long, that meet over a 45 degree tip: 0.8 mm2 along 120 = 96.
+/// Wrapped for being sharp, the corner adds the section's moment about its foot, 0.08, for each of its 3 pi / 4
+/// radians. Where that does not join the caps it is mitred: 0.16 tan 67.5. Where nothing joins them they stay two
+/// caps and the turn, the corner told all the same.
+#[test]
+fn a_sharp_corner_whose_wrap_does_not_join_is_mitred_w518() {
+    let runs = || -> Vec<EdgeRun> {
+        let far = 60.0 * FRAC_1_SQRT_2;
+        [([60.0, 0.0, 0.0], [0.0, -1.0, 0.0]), ([far, far, 0.0], [-FRAC_1_SQRT_2, FRAC_1_SQRT_2, 0.0])]
+            .into_iter()
+            .map(|(start, normal)| {
+                let path = vec![SeamPiece::Line { to: [0.0; 3] }];
+                let edge = edge_weld(&EdgeWeld { start, path, normal, across: vec![[-2.0, 2.0]], face: EdgeFace::Flush }).unwrap();
+                EdgeRun { edge, path: [start, [0.0; 3]], normal, arc: None }
+            })
+            .collect()
+    };
+    let corners = EdgeCorners { wrap_sharp: true, ..EdgeCorners::default() };
+    // (how many unions are refused, from the first on)
+    for (refused, bodies, want, turned) in
+        [(0, 1, 96.188496, EdgeCorner::Wrap), (1, 1, 96.386274, EdgeCorner::Material), (usize::MAX, 3, 96.188496, EdgeCorner::Wrap)]
+    {
+        let asked = std::cell::Cell::new(0_usize);
+        let unite = |bodies: &[&Body]| {
+            asked.set(asked.get() + 1);
+            if asked.get() <= refused { Err(KernelError::Failed("not joined".into())) } else { united(bodies) }
+        };
+        let got = joined_by(runs(), &corners, &unite).unwrap();
+        assert_eq!(got.len(), bodies, "{refused} refused");
+        close(got.iter().map(|(e, _)| volume(&e.body)).sum::<f64>(), want, 1e-7, "two caps and their corner");
+        let corner = |n: &EdgeNotice| if let EdgeNotice::Corner { corner, .. } = n { Some(*corner) } else { None };
+        let told: Vec<EdgeCorner> = got.iter().flat_map(|(e, _)| e.notices.iter().filter_map(corner)).collect();
+        assert_eq!(told, [turned], "{refused} refused");
+    }
+}
+
 #[test]
 fn four_runs_round_the_plates_are_one_closed_weld_with_no_ends() {
     let runs = runs_on(&ROUND);
@@ -613,7 +840,7 @@ fn bent_sheet(r1: f64, r2: f64) -> Body {
 /// ED22: an edge weld on two sheets bent together, their ends flush on top: the joint
 /// round the bend carries its arc, and the cap follows it (its middle over the bend at 45°, where
 /// the run's chord would lie 3.8 mm inside it), joined with the caps on the legs into one weld
-/// with two free ends. The other side round a bend is refused with its reason.
+/// with two free ends. The other side is the same weld on the far ends (z 0), joined as well (W402).
 #[test]
 fn an_edge_weld_bendcap_follows_a_flush_joint_round_a_bend() {
     let (outer, inner) = (bent_sheet(13.0, 16.0), bent_sheet(10.0, 13.0));
@@ -636,6 +863,7 @@ fn an_edge_weld_bendcap_follows_a_flush_joint_round_a_bend() {
             edge: edge_weld_found(parts, j, None, [End::Square; 2], &WeldSettings::default(), Level::C).unwrap(),
             path: j.path,
             normal: j.air,
+            arc: j.arc,
         })
         .collect();
     assert_eq!(runs.len(), 3, "two legs and the bend");
@@ -644,8 +872,92 @@ fn an_edge_weld_bendcap_follows_a_flush_joint_round_a_bend() {
     check(&got[0].0.body, "legs and bend");
     assert_eq!(ends_left(&got[0].0.body), 2, "only the two free ends are left");
     let asked = EdgeAsked { side: EdgeSide::Other, ..EdgeAsked::default() };
-    let other = edge_weld_found_as(parts, bend, &asked, &WeldSettings::default(), Level::C);
-    assert!(matches!(other, Err(EdgeRefusal::Invalid(why)) if why.contains("round a bend")), "{other:?}");
+    let on_top = joints.iter().filter(|j| j.kind == JointKind::Flush && j.air[2] > 0.5);
+    let runs: Vec<EdgeRun> = on_top
+        .map(|j| {
+            let far = far_joint(parts, j).unwrap();
+            let edge = edge_weld_found_as(parts, j, &asked, &WeldSettings::default(), Level::C).unwrap().pop().unwrap();
+            EdgeRun { edge, path: far.path, normal: far.air, arc: far.arc }
+        })
+        .collect();
+    let other = edge_welds_joined(runs, EdgeCorner::Wrap).unwrap();
+    assert_eq!(other.len(), 1, "one weld under the far ends");
+    check(&other[0].0.body, "the other side round the bend");
+    // two legs of 50 and the bend's 13 π/2 (the section lies evenly about the joint)
+    close(volume(&other[0].0.body), segment(6.0, 1.5) * (100.0 + 13.0 * FRAC_PI_2), 1e-6, "legs and bend");
+    let bb = other[0].0.body.exact_bounds().unwrap();
+    assert!(bb.max.z.abs() < 1e-6 && (bb.min.z + 1.5).abs() < 1e-6, "under z 0: {bb:?}");
+}
+
+/// A sheet 60 high between the offsets `d1` and `d2` inside the line x 0, y 0, x 60, y 40, its three
+/// bends about centres 6 in: a wall up x 0 to y 40, the bottom, a wall up x 60, a flange back to x 20.
+fn curled(d1: f64, d2: f64) -> Body {
+    use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::PI;
+    let p = Vec2::new;
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let along = |d: f64| {
+        let bend = |x: f64, y: f64, start: f64| Seg2::Arc { center: p(x, y), radius: 6.0 - d, start, sweep: FRAC_PI_2 };
+        vec![
+            line(p(d, 40.0), p(d, 6.0)),
+            bend(6.0, 6.0, PI),
+            line(p(6.0, d), p(54.0, d)),
+            bend(54.0, 6.0, -FRAC_PI_2),
+            line(p(60.0 - d, 6.0), p(60.0 - d, 34.0)),
+            bend(54.0, 34.0, 0.0),
+            line(p(54.0, 40.0 - d), p(20.0, 40.0 - d)),
+        ]
+    };
+    let mut segs = along(d1);
+    segs.push(line(p(20.0, 40.0 - d1), p(20.0, 40.0 - d2)));
+    segs.extend(along(d2).into_iter().rev().map(|seg| match seg {
+        Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
+        seg => seg,
+    }));
+    segs.push(line(p(d2, 40.0), p(d1, 40.0)));
+    solidcraft_kernel::extrude_planar_regions(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.0, 60.0).unwrap()
+}
+
+/// W402 (B40-13): two 2 mm sheets bent together three times, the first wall's end level with their
+/// flange (y 40). Across that end the ray runs along the flange's face and touches the bend it runs
+/// into: the outer sheet was read from x -2 to 59.29, "4.00 mm into each other". The cap on that wall
+/// is 4 wide and 1 high, 34 long, with nothing to tell.
+#[test]
+fn a_sheet_s_end_level_with_its_own_flange_is_read_as_wide_as_the_sheet_w402() {
+    let (outer, inner) = (curled(-2.0, 0.0), curled(0.0, 2.0));
+    let parts = [&outer, &inner];
+    let joints = find_joints(parts, DEFAULT_REACH_MM).unwrap();
+    let on_wall = |j: &&FoundJoint| j.kind == JointKind::Flush && j.air[2] > 0.5 && j.path.iter().all(|q| q[0].abs() < 1e-6);
+    let wall = joints.iter().find(on_wall).expect("the joint on the first wall");
+    let asked = EdgeAsked { melt: true, ..EdgeAsked::default() };
+    let cap = edge_weld_found_as(parts, wall, &asked, &WeldSettings::default(), Level::C).unwrap().pop().unwrap();
+    assert!(cap.notices.is_empty(), "{:?}", cap.notices);
+    close(volume(&cap.body), segment(4.0, 1.0) * 34.0, 1e-6, "on the wall");
+}
+
+/// W402 (B8-9): the legs of two rolled angles back to back, 5 thick, their toes rounded 3.5 so that 1.5
+/// of each end is flat. 2 mm of each is melted all the same: a cap 4 wide and 1 high on the level ends,
+/// whose toes lie 3.5 - √(3.5² - 0.5²) = 0.036 over the roundings. It was told "0.76 mm apart".
+#[test]
+fn rolled_angles_with_rounded_toes_have_level_ends_w402() {
+    let leg = |way: f64| {
+        let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [way * a[0], 0.0, a[1]], end: [way * b[0], 0.0, b[1]] };
+        let toe = Curve::Arc {
+            center: [way * 1.5, 0.0, -3.5],
+            axis: [0.0, -way, 0.0],
+            reference: [way, 0.0, 0.0],
+            radius: 3.5,
+            start: 0.0,
+            end: FRAC_PI_2,
+        };
+        let outline = [l([0.0, -15.0], [5.0, -15.0]), l([5.0, -15.0], [5.0, -3.5]), toe, l([1.5, 0.0], [0.0, 0.0]), l([0.0, 0.0], [0.0, -15.0])];
+        profiles::extrude_curves(&outline, [0.0, 1.0, 0.0], 30.0, true).unwrap()
+    };
+    let (a, b) = (leg(-1.0), leg(1.0));
+    let e = melted_on([(&a, end(&a, -0.7, 15.0)), (&b, end(&b, 0.7, 15.0))], [0.0, 0.0, 0.0], [0.0, 30.0, 0.0]).unwrap();
+    assert!(e.notices.is_empty(), "{:?}", e.notices);
+    close(volume(&e.body), segment(4.0, 1.0) * 30.0, 1e-6, "on level ends");
 }
 
 /// T344: a concave face dips its depth in the middle and stands `FLUSH_MARK` thick there: along a
@@ -680,7 +992,7 @@ fn a_concave_cap_dips_its_depth_in_the_middle() {
 /// thick at each tapered end; a rounded one ends in half discs, half its width long; a rounded
 /// convex cap ends in the halves of the cap turned round its middle (the solid of revolution of
 /// the segment, in closed form). Every shape stays within the path; a path too short for its ends
-/// and a shaped end on an arc are refused.
+/// is refused, also round an arc (W402).
 #[test]
 fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
     let shaped = |face: EdgeFace, ends: [EdgeEnd; 2]| {
@@ -719,7 +1031,14 @@ fn tapered_and_rounded_ends_shape_the_cap_within_its_path() {
         across: vec![[-3.0, 3.0]],
         face: EdgeFace::Flush,
     };
-    assert!(matches!(edge_weld_shaped(&arc, [EdgeEnd::Taper, EdgeEnd::Square]), Err(EdgeRefusal::Invalid(_))));
+    // on the arc (a quarter turn, 5π long at its middle) the ramp takes 0.2² / 2ρ along each radius ρ of
+    // it, so over the 6 across the same wedge as on a line (within a ten thousandth)
+    let bent = edge_weld_shaped(&arc, [EdgeEnd::Taper, EdgeEnd::Square]).unwrap();
+    check(&bent.body, "a taper on an arc");
+    close(mark * 10.0 * FRAC_PI_2 - volume(&bent.body), wedge, 1e-3, "one taper on an arc");
+    // turned so tight that its inner toe has 0.1 to fall over
+    let tight = EdgeWeld { path: vec![SeamPiece::Arc { center: [-3.1, 0.0, 0.0], to: [-3.1, 3.1, 0.0], turn: Turn::Left }], ..arc };
+    assert!(matches!(edge_weld_shaped(&tight, [EdgeEnd::Taper, EdgeEnd::Square]), Err(EdgeRefusal::EndTooShort { .. })));
 
     // a rounded end needs a straight piece as long as the cap is high
     let stub = EdgeWeld { path: vec![SeamPiece::Line { to: [3.0, 1.0, 0.0] }], ..straight([-3.0, 3.0], EdgeFace::Convex { height: h }) };

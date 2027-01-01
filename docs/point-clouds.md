@@ -31,8 +31,10 @@ after the turn.
 
 ## Reloading
 
-A cloud remembers where its file was (`source`, the absolute path it was inserted from), so a
-file that changed can be read again: **Reload from file** in the Edit Point Cloud card, or
+A cloud remembers where its file was (`source`), so a file that changed can be read again. The
+open design has the whole path; a saved one names the file from the design's own folder, as a
+link does, or keeps the whole path for a file on another drive or server. To read it again, use
+**Reload from file** in the Edit Point Cloud card, or
 `pointcloud.reload`. The points, colours, segments, triangles and properties are replaced; the
 name, placement, units, up axis, point size and colouring are kept, and so are the filters on properties
 the file still has. A filter on a set of named values goes when the file no longer names them.
@@ -161,8 +163,16 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `within_tolerance_fraction` is `within_tolerance` / `measured`. With no measured point, each is
   `null`, not 0. `worst` lists the farthest points with their closest point on the body, and
   `per_point: true` adds every distance in sampling order.
-- **Filters and visibility** change only what the view shows. Every point of the cloud is a
-  candidate to measure.
+- **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
+  to apply visibility and up to four point filters before sampling. This uses the placed
+  points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point
+  Clouds folder, gives no measurements. The filters are read as the 3D view reads them: limits
+  as 32-bit floats, ends included, and of a property's named values only those less than 32
+  above the smallest.
+  The command refuses mesh inputs, filters on other elements and more than four filters
+  with this option. `left_out` counts excluded points before sampling. `left_out_by` lists
+  the active filter properties or `visibility`. With `per_point: true`, `sample_indices`
+  maps the distances back to the original cloud.
 
 What the numbers do and do not say:
 
@@ -221,6 +231,34 @@ preview moves the point cloud, click the points where the preview shows them to 
 origin picks. Align Scan uses their positions in the original cloud to calculate the alignment.
 Scripted `view.pick` calls use the stored point cloud placement, even while the preview is open.
 
+## A plane through scan points
+
+`construct.plane.best_fit` makes the construction plane nearest three or more picked points (least
+squares), to sketch on a scanned face. It is a command only for now, without a button.
+
+```json
+{"command": "construct.plane.best_fit", "params": {"name": "Top", "points": [
+  {"cloud": "Scan", "point": [0, 0, 5]}, {"cloud": "Scan", "point": [40, 0, 5]},
+  {"cloud": "Scan", "point": [40, 30, 5]}, {"cloud": "Scan", "point": [0, 30, 5]}]}}
+```
+
+- Each scan point is the shown point of the cloud nearest the place given. Up to 1000 points.
+- Fixed points can go with them. A plane on vertices, construction points or sketch points takes no
+  scan points: it follows the model, and one on a scan follows the scan.
+- The reply says how well the plane fits: `points`, how many; `rms`, the root mean square of their
+  distances from it; and `largest`, the largest of them (mm).
+- Three points give the plane `construct.plane.three_points` makes: it starts at the first, its X
+  runs towards the second, it faces by the order of the picks, and nothing is off it. From four
+  points on, its origin is the middle of the points. Its X and the side it faces still come from
+  the order of the picks, so they turn with the cloud. `reverse` turns either round.
+- A scan point is known by its place in the cloud's file. The plane follows the cloud when it is
+  moved, aligned or given another unit or up axis, and a reload finds the points again whatever
+  their order and whichever others came or went.
+- When the cloud no longer has one of the points (another scan, a point thinned out, the cloud
+  deleted), the plane stays where it was, with a warning to pick its points again.
+- A plane copied with its component, into another design or pasted somewhere else keeps its points
+  where they are; the copy does not follow the cloud.
+
 ## Commands
 
 - `pointcloud.insert` — `path`; `name?`, `units?`, `up?` (`z` or `y`), `max_points?`, `center?` (move the middle of
@@ -235,7 +273,7 @@ Scripted `view.pick` calls use the stored point cloud placement, even while the 
 - `pointcloud.reload` — `cloud`; reads its file again (see [Reloading](#reloading)).
 - `pointcloud.delete`.
 - `pointcloud.deviation` — `cloud` or `mesh`, `body`; `faces?`, `tolerance?` (mm, default 0.1),
-  `max_samples?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
+  `max_samples?`, `shown_only?`, `signed?`, `worst?`, `per_point?` (see [Deviation from a body](#deviation-from-a-body)).
 - `pointcloud.list` — each cloud with its `source`, its segment and triangle counts, its properties (name, whole-numbered or not, span, named
   values), its filters and its ramp's range as drawn (`color_range`).
 - `view.pick` — with `clouds: true` (or `cloud_radius`, or `point_px` in the app) picks cloud

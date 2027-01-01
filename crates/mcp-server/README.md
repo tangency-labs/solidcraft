@@ -25,7 +25,7 @@ in bounded space, bad UTF-8 and bad JSON are parse errors, and serving goes on.
 
 | Item | What it does |
 |---|---|
-| `Tools` | An app's tools: `instructions`, `list`, `call`, and optionally `resources`, `resource_templates`, `read_resource`, `prompts`, `get_prompt`, `complete` |
+| `Tools` | An app's tools: `instructions`, `list`, `call`, and optionally `resources`, `resource_templates`, `read_resource`, `prompts`, `get_prompt`, `complete`, `set_cancel_flag` (an HTTP request's cancellation, to watch during a long call), `set_session` (which HTTP client the next message is from, when clients share the tools) and `keep_sessions` (which of them are still there) |
 | `Contents` | What a resource read sends: `Text` or `Blob`, each with its MIME type; `Contents::json(value)` for JSON |
 | `Reference` | What a completion asks about: a `Prompt` by name or a `Resource` by URI or URI template |
 | `Server::new(info, tools)` | A server over `tools`; `serve(input, output)` until input closes, `serve_http(addr, config)` / `serve_http_listener(listener, config)` for local loopback Streamable HTTP, `handle_line`, `handle`, `tools()`, `is_initialized()` |

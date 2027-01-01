@@ -58,9 +58,9 @@ impl Snap {
 }
 
 /// Snap distances, in screen pixels.
-const POINT_PX: f64 = 8.0;
+pub(crate) const POINT_PX: f64 = 8.0;
 const CURVE_PX: f64 = 6.0;
-const ALIGN_PX: f64 = 6.0;
+pub(crate) const ALIGN_PX: f64 = 6.0;
 /// Maximum distance from the mouse cursor for a drag snap candidate to activate.
 const CURSOR_PX: f64 = 24.0;
 
@@ -557,7 +557,7 @@ pub fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         Target::Mid(id) | Target::On(id) | Target::Tangent { target: id, .. } => {
             if let Some(ci) = ss.sketch.curve_index(id) {
                 let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
-                crate::tools::highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
+                crate::tools::highlight_curve(app, &ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
             }
         }
         Target::Align => {

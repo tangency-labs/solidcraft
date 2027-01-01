@@ -4,8 +4,7 @@
 //! Licences, `solidcraft-cli licences`), so a release download needs no licence files beside it.
 //! `--check` (part of `cargo xtask ci`) generates it without writing it: it fails when the
 //! dependency graph can't be read, and only reports a file that is out of date, since pull
-//! requests leave it to the Generated files workflow (`.github/workflows/generated.yml`), which
-//! rewrites it on main after each merge.
+//! requests leave it alone: it is rewritten for each release (docs/releasing.md).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -17,8 +16,41 @@ use crate::cargo;
 pub const FILE: &str = "THIRD-PARTY-LICENSES.txt";
 const ROOTS: &[&str] = &["solidcraft", "solidcraft-cli", "solidcraft-web"];
 
+/// Licence files a crate keeps below its top folder, for code of others it builds in: crate, file.
+/// A file that is gone fails the run, so an update can't drop a text unnoticed.
+const NESTED: &[(&str, &str)] = &[
+    // The C library may be used under any of three licences; the project takes the BSD one.
+    ("hidapi", "etc/hidapi/LICENSE-bsd.txt"),
+    ("regex-syntax", "src/unicode_tables/LICENSE-UNICODE"),
+    ("rfd", "src/backend/xdg_desktop_portal/window_identifier/LICENSE"),
+    ("ring", "src/polyfill/once_cell/LICENSE-MIT"),
+    ("rquickjs-sys", "quickjs/LICENSE"),
+    // The C library of the web build.
+    ("rquickjs-sys", "vendor/wasi-libc/NOTICE.md"),
+    ("wayland-protocols", "protocols/COPYING"),
+];
+
+/// GPL, LGPL and AGPL texts below a crate's top folder that the project need not follow, and why:
+/// crate, file, reason. Any other one fails the check.
+const NOT_TAKEN: &[(&str, &str, &str)] = &[
+    ("hidapi", "etc/hidapi/LICENSE-gpl3.txt", "one of three licences to choose from; the project takes the BSD one"),
+    ("hidapi", "etc/hidapi/LICENSE.txt", "the page that offers the three licences"),
+    ("libdbus-sys", "vendor/dbus/COPYING", "libdbus's own source, built only with the `vendored` feature, which is off"),
+    ("zstd-sys", "zstd/COPYING", "zstd is under BSD or GPL-2.0, as one chooses; the project takes BSD (LICENSE.BSD-3-Clause)"),
+];
+
 pub fn run(root: &Path, check: bool) -> Result<(), String> {
-    let (text, crates) = generate(root)?;
+    let (text, crates, nested_copyleft) = generate(root)?;
+    if !nested_copyleft.is_empty() {
+        let report = format!(
+            "licences: a GPL, LGPL or AGPL text below a crate's top folder (AGENTS.md: no such code). Leave the crate out, or say in NOT_TAKEN (xtask/src/licences.rs) why it doesn't apply:\n  {}\n",
+            nested_copyleft.join("\n  ")
+        );
+        if check {
+            return Err(report);
+        }
+        eprint!("{report}");
+    }
     let copyleft: Vec<&Crate> = crates.iter().filter(|c| !allows_permissive_use(&c.license)).collect();
     if !copyleft.is_empty() {
         let mut report = String::new();
@@ -37,8 +69,8 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
         let old = std::fs::read_to_string(&path).unwrap_or_default();
         if old.replace("\r\n", "\n") != text {
             // Not an error: pull requests don't edit the file (two that did would always conflict);
-            // the Generated files workflow rewrites it on main after the merge.
-            println!("licences: {FILE} will change when this lands (the Generated files workflow rewrites it on main)");
+            // it is rewritten for each release.
+            println!("licences: {FILE} is out of date (nothing to do here: it is rewritten for each release)");
             return Ok(());
         }
         println!("licences: {FILE} is up to date");
@@ -178,7 +210,7 @@ struct Crate {
     files: Vec<(String, String)>,
 }
 
-fn generate(root: &Path) -> Result<(String, Vec<Crate>), String> {
+fn generate(root: &Path) -> Result<(String, Vec<Crate>, Vec<String>), String> {
     let out = cargo().args(["metadata", "--format-version", "1", "--locked"]).output().map_err(|e| format!("cargo metadata: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo metadata failed:\n{}", String::from_utf8_lossy(&out.stderr)));
@@ -210,6 +242,7 @@ fn generate(root: &Path) -> Result<(String, Vec<Crate>), String> {
     }
 
     let mut crates = Vec::new();
+    let mut nested_copyleft = Vec::new();
     for id in seen {
         let Some(p) = packages.get(id) else { continue };
         if members.contains(id) {
@@ -217,16 +250,59 @@ fn generate(root: &Path) -> Result<(String, Vec<Crate>), String> {
         }
         let s = |k: &str| p[k].as_str().unwrap_or_default().to_string();
         let dir = Path::new(p["manifest_path"].as_str().unwrap_or_default()).parent().map(Path::to_path_buf).unwrap_or_default();
-        crates.push(Crate {
-            name: s("name"),
-            version: s("version"),
-            license: s("license"),
-            repository: s("repository"),
-            files: licence_files(&dir, p),
-        });
+        let name = s("name");
+        let mut files = licence_files(&dir, p);
+        for (_, file) in NESTED.iter().filter(|(krate, _)| *krate == name) {
+            let text = std::fs::read_to_string(dir.join(file)).map_err(|e| format!("{name}: {file}: {e} (NESTED in xtask/src/licences.rs)"))?;
+            files.push((file.to_string(), text.replace("\r\n", "\n").trim().to_string()));
+        }
+        for file in nested_copyleft_files(&dir) {
+            if !NOT_TAKEN.iter().any(|(krate, known, _)| *krate == name && *known == file) {
+                nested_copyleft.push(format!("{name} {}: {file}", s("version")));
+            }
+        }
+        crates.push(Crate { name, version: s("version"), license: s("license"), repository: s("repository"), files });
     }
     crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
-    Ok((render(root, &crates), crates))
+    Ok((render(root, &crates), crates, nested_copyleft))
+}
+
+/// Is this file name one that licence texts go by?
+fn is_licence_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"].iter().any(|k| upper.starts_with(k))
+}
+
+/// Is this the text of the GPL, LGPL or AGPL, or one that names them at its start?
+fn is_copyleft_text(text: &str) -> bool {
+    let start: String = text.chars().take(600).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    ["GNU GENERAL PUBLIC LICENSE", "GNU LESSER GENERAL PUBLIC LICENSE", "GNU LIBRARY GENERAL PUBLIC LICENSE", "GNU AFFERO GENERAL PUBLIC LICENSE"]
+        .iter()
+        .any(|k| start.contains(k))
+}
+
+/// The licence files below a crate's top folder whose text is the GPL, LGPL or AGPL, as paths from
+/// the crate with `/` between folders.
+fn nested_copyleft_files(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut folders = vec![(dir.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = folders.pop() {
+        for e in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(kind) = e.file_type() else { continue };
+            let name = e.file_name().to_string_lossy().to_string();
+            if kind.is_dir() {
+                folders.push((e.path(), format!("{prefix}{name}/")));
+            } else if kind.is_file()
+                && !prefix.is_empty()
+                && is_licence_name(&name)
+                && std::fs::read(e.path()).is_ok_and(|t| is_copyleft_text(&String::from_utf8_lossy(&t)))
+            {
+                found.push(format!("{prefix}{name}"));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The licence and notice files at the top of a crate's package (and its `license-file`).
@@ -235,8 +311,7 @@ fn licence_files(dir: &Path, p: &Value) -> Vec<(String, String)> {
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            let u = n.to_ascii_uppercase();
-            if e.path().is_file() && ["LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT"].iter().any(|k| u.starts_with(k)) {
+            if e.path().is_file() && is_licence_name(&n) {
                 names.insert(n);
             }
         }
@@ -266,6 +341,15 @@ fn render(root: &Path, crates: &[Crate]) -> String {
     );
     for c in crates {
         out += &format!("{} {}  ({})\n", c.name, c.version, if c.license.is_empty() { "see its licence file" } else { &c.license });
+    }
+    // The MPL asks for a note of where the source of its files is.
+    let mpl: Vec<&Crate> = crates.iter().filter(|c| c.license.contains("MPL-")).collect();
+    if !mpl.is_empty() {
+        out += "\nUnder the Mozilla Public License 2.0 (https://www.mozilla.org/MPL/2.0/) and used unchanged; the source is at:\n";
+        for c in mpl {
+            out += &format!("{} {}: https://crates.io/crates/{}/{}", c.name, c.version, c.name, c.version);
+            out += &if c.repository.is_empty() { "\n".to_string() } else { format!(" ({})\n", c.repository) };
+        }
     }
     // One copy of each distinct licence text, with the crates it covers.
     let mut by_text: BTreeMap<&str, Vec<String>> = BTreeMap::new();
@@ -402,6 +486,37 @@ mod tests {
         assert!(allows_permissive_use(""));
         assert!(allows_permissive_use("MIT / Apache-2.0"));
         assert!(allows_permissive_use("SEE LICENSE IN"));
+    }
+
+    #[test]
+    fn a_copyleft_text_below_the_top_folder_is_found() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-xtask-licences-{}", std::process::id()));
+        let put = |path: &str, text: &str| {
+            let path = dir.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        put("LICENSE", "GNU GENERAL PUBLIC LICENSE\nVersion 3");
+        put("protocols/COPYING.LIB", "                  GNU LESSER GENERAL\n   PUBLIC LICENSE\n Version 2.1");
+        put("vendor/lib/LICENSE", "The MIT License (MIT)");
+        put("vendor/lib/notes.txt", "GNU GENERAL PUBLIC LICENSE");
+        // The top folder's file is not listed: Cargo.toml's `license` answers for it.
+        let found = nested_copyleft_files(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(found, ["protocols/COPYING.LIB"]);
+    }
+
+    #[test]
+    fn a_licence_below_the_top_folder_is_never_a_refused_one() {
+        for (krate, file) in NESTED {
+            assert!(!NOT_TAKEN.iter().any(|(k, f, _)| k == krate && f == file), "{krate}: {file} is in both lists");
+        }
+    }
+
+    #[test]
+    fn an_mpl_crate_names_its_source() {
+        let c = Crate { name: "some".into(), version: "1.0.1".into(), license: "MPL-2.0+".into(), repository: String::new(), files: Vec::new() };
+        assert!(render(Path::new("."), &[c]).contains("some 1.0.1: https://crates.io/crates/some/1.0.1\n"));
     }
 
     #[test]

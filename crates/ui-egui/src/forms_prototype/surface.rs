@@ -25,6 +25,11 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
 }
 /// [`visible`] in front of `mesh`, the Form as drawn.
 pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, index: &solidcraft_engine::geom::MeshIndex) -> bool {
+    // What a section view cuts away is neither seen nor picked (#43453).
+    let section = crate::viewport::section_planes(app);
+    if !crate::view_pick::section_keeps(&section, point) {
+        return false;
+    }
     let Some(p) = proj.to_screen(point) else { return false };
     let (o, d) = proj.ray(p);
     // The CAD tessellation and exact limit samples differ by their display/fit tolerances.
@@ -34,11 +39,42 @@ pub(super) fn visible_on(app: &SolveApp, proj: &Proj, point: Vec3, mesh: &Mesh, 
     let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, fit, proj.cam.fov > 0.0) else {
         return false;
     };
-    let hit = index.face_hit(mesh, o, d);
+    let hit = kept_hit(&section, index, mesh, o, d);
     // Test the exact world point rather than a ray quantized through f32 screen
     // coordinates: a touching support rim must not become a false nearer wall.
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
     visibility.own_surface_visible(hit.map(|(depth, _)| depth)) && !context::occludes(app, context_origin, context_direction, context_depth)
+}
+/// What the ray meets first of `mesh` under the section: the ray comes in where the section
+/// begins to keep material. Where it comes in inside a closed mesh it meets the cut face there,
+/// which is no face to pick (`None` for its owner) and hides what lies behind it.
+pub(super) fn kept_hit(
+    section: &[solidcraft_engine::SectionPlane],
+    index: &solidcraft_engine::geom::MeshIndex,
+    mesh: &Mesh,
+    o: Vec3,
+    d: Vec3,
+) -> Option<(f64, Option<u32>)> {
+    let start = if crate::view_pick::section_keeps(section, o) { 0.0 } else { crate::view_pick::section_entry(section, o, d)?.0 };
+    // The crossings before and after that place: both odd inside a closed mesh.
+    let count = |mut from: f64, to: f64| {
+        let mut crossings = 0_usize;
+        while let Some((depth, _)) = index.face_hit(mesh, o + d * from, d) {
+            let t = from + depth;
+            if t >= to || crossings == 256 {
+                break;
+            }
+            crossings += 1;
+            from = t + 1e-6 * (1.0 + t.abs());
+        }
+        crossings
+    };
+    if start > 0.0 && count(0.0, start) % 2 == 1 && count(start, f64::INFINITY) % 2 == 1 {
+        return Some((start, None));
+    }
+    let (depth, owner) = index.face_hit(mesh, o + d * start, d)?;
+    let t = start + depth;
+    crate::view_pick::section_keeps(section, o + d * t).then_some((t, owner))
 }
 /// The element under `pos` that a press picks: of the control cage with Cage chosen, else of the
 /// surface.
@@ -114,7 +150,7 @@ pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -
         } else {
             (&form.surface.mesh, &form.surface.index)
         };
-        let (depth, owner) = index.face_hit(mesh, o, d)?;
+        let (depth, owner) = kept_hit(&crate::viewport::section_planes(app), index, mesh, o, d)?;
         if context::occludes(app, o, d, depth) {
             return None;
         }
@@ -244,5 +280,27 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
                 ui.painter().circle_stroke(p, radius + 3.0, Stroke::new(2.0, mark));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+    use solidcraft_engine::geom::MeshIndex;
+
+    /// #43453: the cut face of a closed mesh hides the far wall from a ray through it.
+    #[test]
+    fn a_ray_through_a_cut_face_does_not_reach_the_far_wall() {
+        let mut s = solidcraft_engine::Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]})).unwrap();
+        let world = s.world_state().unwrap();
+        let (mesh, _) = world.bodies[0].mesh_in_place();
+        let index = MeshIndex::new(&mesh);
+        // The half with x above 5 is cut away; the eye looks along -x from that side.
+        let section = [solidcraft_engine::SectionPlane { id: 0, origin: Vec3::new(5.0, 0.0, 0.0), normal: Vec3::new(1.0, 0.0, 0.0) }];
+        let (o, d) = (Vec3::new(30.0, 4.0, 6.0), Vec3::new(-1.0, 0.0, 0.0));
+        let (depth, owner) = kept_hit(&section, &index, &mesh, o, d).unwrap();
+        assert!((depth - 25.0).abs() < 1e-9 && owner.is_none(), "{depth} {owner:?}");
+        assert!(kept_hit(&[], &index, &mesh, o, d).unwrap().1.is_some());
     }
 }

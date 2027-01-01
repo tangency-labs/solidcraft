@@ -24,10 +24,12 @@
 //! Deviations: the B-rep records are the arenas of [`crate::topology::Brep`].
 
 pub mod cavity_shells;
+mod cone_tip;
 pub mod cutting;
 pub mod dome;
 pub mod enclosing;
 pub mod flat_corners_off;
+mod loop_samples;
 pub mod mirror;
 pub mod outer_shells;
 pub mod p1;
@@ -366,6 +368,38 @@ pub fn validity_failure(
         return Ok(Some(SolidTest::PointersInvalid));
     }
     Ok((c.assert_valid != Some(true)).then_some(SolidTest::Invalid))
+}
+
+/// Whether an edge or a vertex lies on two faces whose exact plane supports have no common
+/// point: a thin wall between them was squeezed away. Squeezing a strip can remove its face and
+/// leave one edge, or leave the face with two of its corners identified, so both are read. No
+/// edge or vertex has a point on both supports, even where the volume is right. A finding, not a
+/// test of the solid: parts that build today carry such corners, so nothing is refused for it.
+///
+/// # Errors
+///
+/// A dangling topology id.
+pub fn pinched_parallel_walls(b: &crate::topology::Brep) -> crate::Result<bool> {
+    let incident = b
+        .edge_list()
+        .iter()
+        .map(|&e| crate::topology::edge::faces(b, e, None))
+        .chain(
+            b.vertex_list()
+                .iter()
+                .map(|&v| crate::topology::vertex::faces(b, v)),
+        );
+    for faces in incident {
+        let faces = faces?;
+        for (i, &a) in faces.iter().enumerate() {
+            for &c in faces.iter().skip(i + 1) {
+                if crate::topology::edge::separate_plane_supports(b, a, c)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

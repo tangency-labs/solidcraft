@@ -67,6 +67,7 @@ use super::difference;
 use super::mesh::{weld_mapped, Mesh, Refusal};
 use crate::math::{det, Vec3};
 use crate::mesh_reduce::volume::solid_angle_terms;
+use cad_geom::disjoint::root;
 
 type V3 = [f64; 3];
 type Tri = [u32; 3];
@@ -78,6 +79,40 @@ pub const MOST_TRIANGLES: usize = 1_000_000;
 pub const MOST_OPTIMAL: usize = 300;
 /// Most steps all the optimal fills of one repair may take together.
 const MOST_FILL_WORK: u64 = 600_000_000;
+/// Units of that work a facet made by splitting an edge at a corner costs, for its time and its
+/// memory: about 2,000,000 such facets are the limit.
+const SPLIT_PIECE_WORK: u64 = 300;
+/// Units of that work each facet round a needle costs when the needle is weighed.
+const NEEDLE_FACET_WORK: u64 = 8;
+/// Units of that work each facet of a fold costs for each facet laid in its place, with which it
+/// is recorded.
+const FOLD_RECORD_WORK: u64 = 8;
+/// Rounds every mesh may take to hold out closed pieces, see [`Effort`].
+const MOST_HELD_ROUNDS: usize = 20;
+
+/// How much work a repair may do.
+#[derive(Clone, Copy, Debug)]
+struct Effort {
+    /// Work of [`MOST_FILL_WORK`] counted as done before it starts.
+    spent: u64,
+    /// Most facets its rounds may go through together past the first [`MOST_HELD_ROUNDS`], each
+    /// round over all the facets but the closed pieces held out so far.
+    round_facets: usize,
+}
+
+impl Effort {
+    /// The repair itself.
+    const WHOLE: Self = Self {
+        spent: 0,
+        round_facets: 20_000_000,
+    };
+    /// Asked only whether the repair would close a mesh ([`closes`]): a thirtieth.
+    const ASKED: Self = Self {
+        spent: MOST_FILL_WORK - MOST_FILL_WORK / 30,
+        round_facets: 700_000,
+    };
+}
+
 /// An edge-connected piece still open after the holes are filled is loose debris when its area
 /// is less than this share of the whole mesh's.
 pub const DEBRIS_SHARE: f64 = 0.01;
@@ -97,7 +132,9 @@ pub enum RepairError {
     Invalid,
     /// More triangles than [`MOST_TRIANGLES`]; more work than the repair's work limit in the
     /// stages that share it (splitting edges at corners, pairing the facets of crowded edges,
-    /// filling holes, turning closed shells by the shells they lie inside); more points than a
+    /// filling holes, weighing needles, turning closed shells by the shells they lie inside);
+    /// more rounds to hold out closed pieces too small for the repair than its [`Effort`]
+    /// allows; more points than a
     /// facet's index holds; or memory a buffer could not reserve.
     #[error("the mesh is too large to repair")]
     Limit,
@@ -188,6 +225,33 @@ pub fn repair(
     triangles: &[Tri],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Repaired, RepairError> {
+    repair_within(positions, triangles, Effort::WHOLE, cancelled)
+}
+
+/// Whether [`repair`] would close `triangles` over `positions`, asked with a thirtieth of its work
+/// limit: `None` where that is not enough to tell.
+///
+/// # Errors
+/// [`RepairError::Invalid`] and [`RepairError::Cancelled`], as [`repair`].
+pub fn closes(
+    positions: &[V3],
+    triangles: &[Tri],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<bool>, RepairError> {
+    match repair_within(positions, triangles, Effort::ASKED, cancelled) {
+        Ok(repaired) => Ok(Some(repaired.report.closed())),
+        Err(RepairError::Limit) => Ok(None),
+        Err(other) => Err(other),
+    }
+}
+
+/// [`repair`] with the work `effort` allows.
+fn repair_within(
+    positions: &[V3],
+    triangles: &[Tri],
+    effort: Effort,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Repaired, RepairError> {
     if triangles.len() > MOST_TRIANGLES {
         return Err(RepairError::Limit);
     }
@@ -211,7 +275,13 @@ pub fn repair(
     // rest repaired without it. Each round holds out at least one more piece.
     let mut rest: Vec<usize> = (0..triangles.len()).collect();
     let mut held: Vec<usize> = Vec::new();
+    let (mut rounds, mut gone_through) = (0usize, 0usize);
     let repaired = loop {
+        rounds += 1;
+        gone_through = gone_through.saturating_add(rest.len());
+        if rounds > MOST_HELD_ROUNDS && gone_through > effort.round_facets {
+            return Err(RepairError::Limit);
+        }
         let given: Vec<Tri> = rest
             .iter()
             .filter_map(|i| triangles.get(*i).copied())
@@ -229,7 +299,7 @@ pub fn repair(
             (Some(points), given)
         };
         let points = points.as_deref().unwrap_or(positions);
-        match attempt(points, &given, cancelled)? {
+        match attempt(points, &given, effort.spent, cancelled)? {
             Attempt::Done(repaired, given) => break Some((*repaired, *given)),
             Attempt::Lost(lost) => {
                 let mut out = vec![false; rest.len()];
@@ -429,10 +499,11 @@ enum Attempt {
     Lost(Vec<usize>),
 }
 
-/// One round of [`repair`] over `triangles`, already checked.
+/// One round of [`repair`] over `triangles`, already checked, `spent` of its work limit gone.
 fn attempt(
     positions: &[V3],
     triangles: &[Tri],
+    spent: u64,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Attempt, RepairError> {
     let stop = || {
@@ -493,7 +564,7 @@ fn attempt(
     report.triangles_removed += triangles.len().saturating_sub(tris.len());
     // The work of all passes together, and how far each corner's triangles have been taken from
     // it, over all passes (see [`FOLD_MOVE`]).
-    let mut work = 0u64;
+    let mut work = spent;
     // The weld's own move counts too: each corner starts as far as the farthest point a facet
     // names that was welded to it (a point no facet names moves no facet).
     let mut reach = vec![0.0; points.len()];
@@ -707,13 +778,34 @@ fn one_pass(
     // 6. Slivers taken out and folds laid flat, so that the solid built on the mesh passes its
     // checks.
     stop()?;
-    report.slivers_removed +=
-        remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
-    let laid = unfold(points, tris, &mut report.triangles_removed, pieces);
+    report.slivers_removed += remove_slivers(
+        points,
+        tris,
+        reach,
+        &mut report.triangles_removed,
+        pieces,
+        work,
+        stop,
+    )?;
+    let laid = unfold(
+        points,
+        tris,
+        &mut report.triangles_removed,
+        pieces,
+        work,
+        stop,
+    )?;
     report.folds_laid_flat += laid;
     if laid > 0 {
-        report.slivers_removed +=
-            remove_slivers(points, tris, reach, &mut report.triangles_removed, pieces);
+        report.slivers_removed += remove_slivers(
+            points,
+            tris,
+            reach,
+            &mut report.triangles_removed,
+            pieces,
+            work,
+            stop,
+        )?;
     }
     Ok(())
 }
@@ -1031,7 +1123,8 @@ const MOST_SPLIT_ROUNDS: usize = 3;
 /// facet it came from, both running the same way round (for [`by_nesting`]'s vote). Returns how
 /// many edges were split. Each corner
 /// tested against an edge is one unit of `work`: past the repair's limit it refuses, and Cancel
-/// is checked every [`POLL_CHECKS`] tests.
+/// is checked every [`POLL_CHECKS`] tests. A facet made costs [`SPLIT_PIECE_WORK`], charged
+/// before it is made.
 fn split_at_corners(
     points: &[V3],
     tris: &mut Vec<Tri>,
@@ -1046,6 +1139,9 @@ fn split_at_corners(
         let tests = std::cell::Cell::new(0u64);
         let halt: std::cell::Cell<Option<RepairError>> = std::cell::Cell::new(None);
         let spent = *work;
+        // The facets made this round, in units of work.
+        let paid = std::cell::Cell::new(0u64);
+        let done = || spent.saturating_add(tests.get()).saturating_add(paid.get());
         let uses = edge_uses(tris);
         let mut open: BTreeSet<u32> = BTreeSet::new();
         let mut lengths = 0.0;
@@ -1092,7 +1188,7 @@ fn split_at_corners(
                 if halt.get().is_some() {
                     return None;
                 }
-                if spent.saturating_add(made) > MOST_FILL_WORK {
+                if done() > MOST_FILL_WORK {
                     halt.set(Some(RepairError::Limit));
                     return None;
                 }
@@ -1180,11 +1276,20 @@ fn split_at_corners(
                 (!on.is_empty() && meets).then_some((i, a, b, on))
             });
             if let Some(why) = halt.get() {
-                *work = spent.saturating_add(tests.get());
+                *work = done();
                 return Err(why);
             }
             match cut {
                 Some((i, a, b, on)) => {
+                    let made = u64::try_from(on.len()).map_or(u64::MAX, |n| n.saturating_add(1));
+                    paid.set(
+                        paid.get()
+                            .saturating_add(made.saturating_mul(SPLIT_PIECE_WORK)),
+                    );
+                    *work = done();
+                    if *work > MOST_FILL_WORK {
+                        return Err(RepairError::Limit);
+                    }
                     // The corner across from the split edge.
                     let apex = t.get((i + 2) % 3).copied().unwrap_or(a);
                     let mut from = a;
@@ -1200,7 +1305,7 @@ fn split_at_corners(
             }
         }
         *tris = next;
-        *work = work.saturating_add(tests.get());
+        *work = done();
         if !any {
             break;
         }
@@ -1796,22 +1901,6 @@ fn by_ears(
     Ok(fill)
 }
 
-/// The group `i` is in: the index its chain of parents ends at (union–find).
-fn root(group: &mut [usize], mut i: usize) -> usize {
-    loop {
-        let up = group.get(i).copied().unwrap_or(i);
-        if up == i {
-            return i;
-        }
-        // Point past the parent, halving the path.
-        let above = group.get(up).copied().unwrap_or(up);
-        if let Some(slot) = group.get_mut(i) {
-            *slot = above;
-        }
-        i = up;
-    }
-}
-
 /// The edge-connected piece of each triangle, as the index of one triangle of it.
 fn pieces(tris: &[Tri]) -> Vec<usize> {
     pieces_joining(tris, |_| true)
@@ -2008,7 +2097,7 @@ fn pinched_edges(
     }
     // One surface, not shells meeting along edges: its facets are all joined across edges of
     // two facets (union-find, by facet).
-    let mut root: Vec<usize> = (0..welded.len()).collect();
+    let mut parent: Vec<usize> = (0..welded.len()).collect();
     let mut across = HashMap::<(u32, u32), usize>::new();
     across
         .try_reserve(welded.len().saturating_mul(2))
@@ -2023,17 +2112,17 @@ fn pinched_edges(
                 continue;
             }
             if let Some(j) = across.remove(&k) {
-                let (ri, rj) = (find_root(&mut root, i), find_root(&mut root, j));
-                if let Some(r) = root.get_mut(ri) {
-                    *r = rj;
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+                if let Some(slot) = parent.get_mut(ri) {
+                    *slot = rj;
                 }
             } else {
                 across.insert(k, i);
             }
         }
     }
-    let one = find_root(&mut root, 0);
-    if (1..welded.len()).any(|i| find_root(&mut root, i) != one) {
+    let one = root(&mut parent, 0);
+    if (1..welded.len()).any(|i| root(&mut parent, i) != one) {
         return Ok(None);
     }
     let at = |c: u32| positions.get(c as usize).copied();
@@ -2049,21 +2138,6 @@ fn pinched_edges(
         })
         .min_by(|x, y| cmp_point(&x[0], &y[0]).then_with(|| cmp_point(&x[1], &y[1])));
     Ok(first.map(|first| (pinched.len(), first)))
-}
-
-/// The root of facet `i` in a union-find, halving the path on the way.
-fn find_root(root: &mut [usize], mut i: usize) -> usize {
-    while let Some(&up) = root.get(i) {
-        if up == i {
-            break;
-        }
-        let above = root.get(up).copied().unwrap_or(up);
-        if let Some(r) = root.get_mut(i) {
-            *r = above;
-        }
-        i = up;
-    }
-    i
 }
 
 /// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve
@@ -2385,14 +2459,18 @@ fn stays_clean(points: &[V3], before: Tri, after: Tri) -> bool {
 /// at a cap's corner is recorded in `splits` with its two pieces, as [`split_at_corners`] records
 /// its splits, and each facet a collapse moves with the facet it became, so [`by_nesting`] still
 /// counts it; the cap itself goes, and is not recorded.
-/// Returns how many slivers went.
+/// Returns how many slivers went. `stop` is asked before each sliver: where thousands of facets
+/// meet at one corner, weighing one sliver there goes through them all, which is charged to
+/// `work` ([`NEEDLE_FACET_WORK`]).
 fn remove_slivers(
     points: &[V3],
     tris: &mut Vec<Tri>,
     reach: &mut [f64],
     dropped: &mut usize,
     splits: &mut Vec<(Tri, Tri)>,
-) -> usize {
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<usize, RepairError> {
     let mut removed = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let found: Vec<(usize, Sliver)> = tris
@@ -2434,6 +2512,7 @@ fn remove_slivers(
         let mut diagonals: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut changed = 0;
         for (i, shape) in found {
+            stop()?;
             if touched.get(i).copied().unwrap_or(true) {
                 continue;
             }
@@ -2451,6 +2530,11 @@ fn remove_slivers(
                         .any(|f| touched.get(*f).copied().unwrap_or(true))
                     {
                         continue;
+                    }
+                    let round = u64::try_from(faces.len()).unwrap_or(u64::MAX);
+                    *work = work.saturating_add(round.saturating_mul(NEEDLE_FACET_WORK));
+                    if *work > MOST_FILL_WORK {
+                        return Err(RepairError::Limit);
                     }
                     // The corners across the edge, one per facet on it.
                     let across: BTreeSet<u32> = faces
@@ -2599,7 +2683,7 @@ fn remove_slivers(
         *dropped += before - tris.len();
         tris.extend(added);
     }
-    removed
+    Ok(removed)
 }
 
 /// Most rings of facets round a fold [`unfold`] takes into the flat patch it lays again.
@@ -2615,13 +2699,15 @@ const MOST_PATCH: usize = 256;
 /// only the folded facets used, are left out. Each facet taken out is recorded in `splits` with
 /// each facet laid in its place, turned to run the way it ran (#26940), so [`by_nesting`] still
 /// counts its vote on the way its shell was given: once, as the way it looked against the way
-/// the new facets look. Returns how many folds were laid flat.
+/// the new facets look. Returns how many folds were laid flat. `stop` is asked before each.
 fn unfold(
     points: &[V3],
     tris: &mut Vec<Tri>,
     dropped: &mut usize,
     splits: &mut Vec<(Tri, Tri)>,
-) -> usize {
+    work: &mut u64,
+    stop: &dyn Fn() -> Result<(), RepairError>,
+) -> Result<usize, RepairError> {
     let mut unfolded = 0;
     for _ in 0..MOST_SLIVER_ROUNDS {
         let mut along: HashMap<(u32, u32), usize> = HashMap::new();
@@ -2679,6 +2765,7 @@ fn unfold(
         let mut added: Vec<Tri> = Vec::new();
         let mut changed = 0;
         for seed in seeds {
+            stop()?;
             if taken.get(seed).copied().unwrap_or(true) {
                 continue;
             }
@@ -2723,6 +2810,12 @@ fn unfold(
                     *slot = true;
                 }
             }
+            // Each facet taken out is recorded with each new one, below.
+            let recorded = (patch.len() as u64).saturating_mul(fill.len() as u64);
+            *work = work.saturating_add(recorded.saturating_mul(FOLD_RECORD_WORK));
+            if *work > MOST_FILL_WORK {
+                return Err(RepairError::Limit);
+            }
             // Each facet taken out becomes the facets laid in its place, which all face one
             // way: it is recorded with each of them, turned to run its way (as it looked with
             // them or against them), so its vote follows them through the later passes. One
@@ -2765,7 +2858,7 @@ fn unfold(
         });
         tris.extend(added);
     }
-    unfolded
+    Ok(unfolded)
 }
 
 /// The flat patch `patch` of `tris` laid again over its rim, if that rim is one simple loop whose

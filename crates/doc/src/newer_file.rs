@@ -8,7 +8,8 @@
 //! - a parameter or a point cloud it can't read is left out;
 //! - any other top-level section it can't read is left out whole;
 //! - a field it doesn't know, which typed reading would drop, is noticed by comparing the file
-//!   with what was read.
+//!   with what was read; so is a setting it doesn't know of a weld in a symbol standard it doesn't
+//!   know ([`without_newer_weld_settings`]).
 //!
 //! A top-level record list past its ceiling (features, parameters, components, occurrences, timeline
 //! folders) is not salvaged in a newer file: it is refused with the update hint ([`unreadable`]),
@@ -22,7 +23,7 @@
 //! upgrade its own data as if it were old. What can't be put back because the design changed around
 //! it ([`not_kept`]) is said in the reply to the save.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -83,12 +84,31 @@ pub(crate) fn read(
     let (mut doc, read_as) = match format::decode(raw.clone(), version, applied_names, drawing_text) {
         Ok(doc) => (doc, raw),
         Err(_) => {
-            let mut foreign = BTreeMap::new();
-            let mut doc = salvage(&mut raw, version, applied_names, &mut file, &mut foreign, drawing_text).map_err(|why| unreadable(&newer, &why))?;
-            fill_foreign(&mut doc, foreign);
-            (doc, raw)
+            // `file` takes what is left out of `raw`
+            let around = |raw: &mut Value, file: &mut NewerFile| {
+                let mut foreign = BTreeMap::new();
+                let mut doc = salvage(raw, version, applied_names, file, &mut foreign, drawing_text)?;
+                fill_foreign(&mut doc, foreign);
+                Ok::<Document, String>(doc)
+            };
+            let aside = without_newer_weld_settings(&raw).and_then(|mut most| {
+                let mut kept = newer_file(&newer);
+                let doc = around(&mut most, &mut kept).ok()?;
+                // Compared below with the file's own welds, which finds what was set aside. None where the
+                // welds were left out all the same: then read as if nothing had been.
+                *most.get_mut("welds")? = raw.get("welds")?.clone();
+                Some((doc, most, kept))
+            });
+            if let Some((doc, most, kept)) = aside {
+                file = kept;
+                (doc, most)
+            } else {
+                let doc = around(&mut raw, &mut file).map_err(|why| unreadable(&newer, &why))?;
+                (doc, raw)
+            }
         }
     };
+    doc.tangents_estimated = DESIGN.predates_change(version, applied_names, format::TANGENTS_EXACT);
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;
@@ -99,6 +119,9 @@ pub(crate) fn read(
         (upgraded.get_mut("features").and_then(Value::as_array_mut), known.get("features").and_then(Value::as_array))
     {
         for (raw, known) in raw_features.iter_mut().zip(known_features) {
+            if let (Some(raw), Some(known)) = (raw.as_object_mut(), known.as_object()) {
+                crate::pick_distances::leave_out_dropped(raw, known);
+            }
             let (Some(raw), Some(known)) = (raw.get_mut("sketch"), known.get("sketch")) else { continue };
             let Some(repaired) = known.get("curves").and_then(Value::as_array) else { continue };
             if let Some(curves) = raw.get_mut("curves").and_then(Value::as_array_mut) {
@@ -147,6 +170,8 @@ pub(crate) fn read(
     open_complexes(&mut upgraded);
     open_complexes(&mut known);
     file.compare(&upgraded, &known, FOREIGN_TAG, &CONTAINER_ONLY);
+    // A file with a change this build doesn't know can still be from before one it does.
+    format::keep_mesh_centres(&mut doc, version, applied_names);
     if newer.format > newer.reads_up_to {
         // The file's own number and list: it still holds what that build wrote.
         doc.format = DESIGN.format_string(newer.format);
@@ -226,6 +251,47 @@ pub(crate) fn unreadable(newer: &Newer, why: &str) -> DocError {
         "this design was saved by a newer SolidCraft (format {}, this version reads up to {}) and this version can't read it: {why}. Update SolidCraft to open it",
         newer.format, newer.reads_up_to
     ))
+}
+
+/// The most settings of one weld set aside.
+const MAX_WELD_SETTINGS_ASIDE: usize = 16;
+
+/// `raw` without the settings this build doesn't know of the welds whose symbol standard it doesn't know: a newer
+/// standard may ask some of its own (a joint standard's number), and one of them would leave out every weld of
+/// the design. A weld in a standard we have keeps them, and isn't read: they may change its bead. None where
+/// nothing was taken.
+fn without_newer_weld_settings(raw: &Value) -> Option<Value> {
+    if !raw.get("welds")?.as_array()?.iter().any(in_newer_standard) {
+        return None;
+    }
+    let mut most = raw.clone();
+    let mut taken = false;
+    for weld in most.get_mut("welds")?.as_array_mut()?.iter_mut().filter(|weld| in_newer_standard(weld)) {
+        taken |= !take_unknown_settings(weld).is_empty();
+    }
+    taken.then_some(most)
+}
+
+/// Whether `weld`, a saved one, names a symbol standard this build doesn't know.
+fn in_newer_standard(weld: &Value) -> bool {
+    let name = weld.get("settings").and_then(|settings| settings.get("symbol_standard")).and_then(Value::as_str);
+    name.is_some_and(|name| crate::weld_standard_unknown::shown(name).is_some())
+}
+
+/// Take the settings this build doesn't know off `weld`, a saved one, [`MAX_WELD_SETTINGS_ASIDE`] at most: their names.
+fn take_unknown_settings(weld: &mut Value) -> Vec<String> {
+    let mut taken = Vec::new();
+    let Some(settings) = weld.get_mut("settings") else { return taken };
+    for _ in 0..MAX_WELD_SETTINGS_ASIDE {
+        let Err(why) = crate::weld::WeldSettings::deserialize(&*settings) else { break };
+        let why = why.to_string();
+        let key = why.strip_prefix("unknown field `").and_then(|rest| rest.split_once("`, expected")).map(|(key, _)| key);
+        // (a field inside one of its settings is not one of them)
+        let gone = key.zip(settings.as_object_mut()).and_then(|(key, settings)| settings.remove_entry(key));
+        let Some((key, _)) = gone else { break };
+        taken.push(key);
+    }
+    taken
 }
 
 /// Read the design around what can't be read, which moves to `file`. `raw` ends as what was read.
@@ -364,8 +430,23 @@ pub fn restore(doc: &Document, value: &mut Value) -> Vec<String> {
         }
     }
     let clouds = open_complexes(value);
-    let lost = file.restore_into(value);
+    // A weld put in a symbol standard this build knows has no use for what its old one asked, and that setting would
+    // keep every weld out at the next opening. Asked before anything goes back: welds left out whole go back whole.
+    let known = |weld: &&Value| !in_newer_standard(weld);
+    let id = |weld: &Value| weld.get("id").and_then(Value::as_u64);
+    let ours: BTreeSet<u64> = value.get("welds").and_then(Value::as_array).into_iter().flatten().filter(known).filter_map(id).collect();
+    let mut lost = file.restore_into(value);
     close_complexes(value, clouds);
+    for weld in value.get_mut("welds").and_then(Value::as_array_mut).into_iter().flatten() {
+        if id(weld).is_none_or(|id| !ours.contains(&id)) {
+            continue;
+        }
+        let number = weld.get("number").and_then(Value::as_u64).unwrap_or_default();
+        let named = |key: String| {
+            format!("setting `{}` of weld W{number}, which the symbol standard it had asked for", key.chars().take(60).collect::<String>())
+        };
+        lost.extend(take_unknown_settings(weld).into_iter().map(named));
+    }
     lost
 }
 

@@ -35,7 +35,11 @@ fn arc(origin: [f64; 3], radius: f64, interval: [f64; 2]) -> Edge {
 
 /// The face's use of `edge`: the pcurve is never read here.
 fn used(edge: usize, forward: bool) -> OrientedEdge {
-    OrientedEdge { edge: edge as u32, forward, pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] } }
+    OrientedEdge {
+        edge: edge as u32,
+        forward,
+        pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.0, 1.0]] }.into(),
+    }
 }
 
 /// A face on `surface` with one loop of `uses`.
@@ -253,7 +257,7 @@ impl Soup {
             .map(|i| OrientedEdge {
                 edge: (first + i) as u32,
                 forward: true,
-                pcurve: Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] },
+                pcurve: (Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv[i], uv[(i + 1) % 4]] }).into(),
             })
             .collect();
         self.faces.push(face(surface, [[0.0, du], [0.0, dv]], uses));
@@ -841,4 +845,35 @@ fn a_face_no_ray_can_test_leaves_the_gaps_unproven_as_before() {
     let walls = Walls::new(soup.record(), &[Vec3::Z]);
     let out = walls.check_everywhere(2.0e6);
     assert_eq!((out.gaps, out.ok), (0, false));
+}
+
+/// A body of a kernel that gives neither its topology nor a record is refused, not reported clean.
+#[test]
+fn a_held_body_that_answers_nothing_is_refused() {
+    use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody};
+    #[derive(Debug)]
+    struct Mute;
+    impl HeldBody for Mute {
+        fn backend(&self) -> BackendId {
+            BackendId("mute")
+        }
+        fn export(&self) -> std::result::Result<Exported, BackendError> {
+            Err(BackendError::Invalid("no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    let body = solidcraft_kernel::Body::held(std::sync::Arc::new(Mute));
+    let answer = crate::machinability_body::analyse(&body, &[[0.0, 0.0, 1.0]], 1.0, 1.0);
+    assert!(matches!(answer, Err(solidcraft_kernel::KernelError::Failed(_))), "{answer:?}");
+}
+
+/// A vertex whose point cannot be read keeps its place among a face's loops.
+#[test]
+fn an_unreadable_vertex_does_not_shift_the_points_after_it() {
+    use solidcraft_kernel::api::topology::TopoLoop;
+    let (along, last) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0));
+    let loops = [TopoLoop::Vertex(99), TopoLoop::Edges(vec![(0, true)]), TopoLoop::Vertex(0)];
+    assert_eq!(super::super::boundary(&loops, &[None, Some(last)], &[vec![along]]), vec![along, last]);
 }
