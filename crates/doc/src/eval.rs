@@ -3372,7 +3372,9 @@ impl ModelState {
             match kept {
                 Some(x) => {
                     b.key = x.key;
-                    b.names = x.names.clone();
+                    if !b.names.same_stamp(&x.names) {
+                        b.names = x.names.clone();
+                    }
                     b.bytes = if x.bytes > 0 { x.bytes } else { b.body.retained_bytes() };
                     if b.feature == feature && !b.envelope && !touched.contains(&b.name) {
                         touched.push(b.name.clone());

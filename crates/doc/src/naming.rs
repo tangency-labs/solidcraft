@@ -200,6 +200,32 @@ pub struct NameCell {
 }
 
 impl NameCell {
+    /// Would restoring the previous stamp copy exactly the fields already here?
+    /// A shared face cache alone says nothing about lineage or the saved depth.
+    /// Keep the ordinary clone for merged side lines.
+    pub(crate) fn same_stamp(&self, previous: &Self) -> bool {
+        fn shared<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+            match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        }
+        let Self { origin, cached_construction, lineage, cache, copy_of, copy_moved, saved_depth, chain, saved, lines_under } = previous;
+        Arc::ptr_eq(cache, &self.cache)
+            && shared(origin, &self.origin)
+            && shared(lineage, &self.lineage)
+            && shared(copy_of, &self.copy_of)
+            && copy_moved.is_none()
+            && self.copy_moved.is_none()
+            && *cached_construction == self.cached_construction
+            && *saved_depth == self.saved_depth
+            && *chain == self.chain
+            && *saved == self.saved
+            && lines_under.is_empty()
+            && self.lines_under.is_empty()
+    }
+
     pub fn new(origin: Option<Arc<NamingOrigin>>) -> Self {
         Self::traced(origin, None)
     }
@@ -2735,6 +2761,24 @@ mod tests {
     fn same_hit(a: &FaceHit, b: &FaceHit) {
         assert_eq!((a.body, a.face, a.point), (b.body, b.face, b.point));
         assert_eq!((a.verified, a.on_point), (b.verified, b.on_point));
+    }
+
+    #[test]
+    fn stamping_checks_metadata_even_when_the_face_cache_is_shared() {
+        let saved = NameCell::saved(Arc::new(Names::given(Arc::new(vec!["Box:face:0".into()]))), Some(4));
+        let mut next = saved.clone();
+        assert!(next.same_stamp(&saved));
+        next.saved_at(7);
+        assert_eq!(next.id(), saved.id());
+        assert!(!next.same_stamp(&saved));
+        let mut next = saved.clone();
+        next.cached_construction = Some(42);
+        assert!(!next.same_stamp(&saved));
+        let body = ModelBody::new("Box".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 1);
+        let copied = NameCell::same(&body);
+        let moved = copied.clone().moved_by(&crate::IDENTITY);
+        assert!(!moved.same_stamp(&moved.clone()));
+        assert!(!moved.same_stamp(&copied));
     }
 
     #[test]
