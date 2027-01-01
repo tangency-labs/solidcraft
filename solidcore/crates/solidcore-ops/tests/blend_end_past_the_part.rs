@@ -650,6 +650,14 @@ fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
     )
     .unwrap();
     assert!(shaft.check(CheckLevel::All).unwrap().is_valid());
+    let (_, brep) = kernel_copy(&shaft);
+    assert!(brep.face_list().iter().any(|&face| {
+        brep.face(face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.procedural_blend().is_some())
+    }));
 
     // Integrate the height below the slanted plane and above the chords between the feet of
     // the ball d*tan(w/2), clipping every chord to both flats. Reserve the unpicked arc between
