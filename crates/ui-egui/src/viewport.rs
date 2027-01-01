@@ -8834,8 +8834,9 @@ thread_local! {
     static EDGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// No sketch curve farther from the pointer than this is picked: it takes one within 6, or 8 in the
-/// sketch being edited, and one more allows for rounding.
+/// No sketch curve farther from the pointer than this is picked at the usual selection distance: a
+/// pick takes one within 6, or 8 in the sketch being edited, and one more allows for rounding. Like
+/// the other reaches, it grows and shrinks with the distance that is set ([`pick_scale`]).
 const CURVE_PICK_REACH: f32 = 9.0;
 
 #[derive(Default)]
@@ -9236,7 +9237,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 continue;
             }
             // A selected handle is drawn longer than its curve, so its box is not that of its curve.
-            if skip_far && !selected_handle && boxes.get(i).is_some_and(|b| !b.expand(CURVE_PICK_REACH).contains(pos)) {
+            if skip_far && !selected_handle && boxes.get(i).is_some_and(|b| !b.expand(CURVE_PICK_REACH * scale).contains(pos)) {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -22323,6 +22324,8 @@ mod tests {
     fn same_sketch_picks(app: &SolveApp, rect: Rect, step: &str) -> std::collections::BTreeSet<&'static str> {
         let proj = projection(app, rect);
         let st = interaction_state(app);
+        // The reach of a pick, as its distance is set: 6 and 8 at the default.
+        let scale = pick_scale(app);
         let mut probes: Vec<Pos2> =
             (0..12).flat_map(|x| (0..9).map(move |y| rect.min + vec2(rect.width() * x as f32 / 11.0, rect.height() * y as f32 / 8.0))).collect();
         for ss in &st.sketches {
@@ -22340,7 +22343,7 @@ mod tests {
                     (drawn.iter().max_by(by_y), vec2(0.0, 1.0)),
                 ] {
                     if let Some(edge) = edge {
-                        probes.extend([5.9, 6.1, 7.9, 8.1].map(|away| *edge + out * away));
+                        probes.extend([5.9, 6.1, 7.9, 8.1].map(|away| *edge + out * away * scale));
                     }
                 }
             }
@@ -22382,6 +22385,11 @@ mod tests {
             app.cam.yaw += 0.7;
             app.cam.pitch = 0.2;
             assert_eq!(same_sketch_picks(&app, rect, &format!("{view}, turned")), all_kinds);
+            for distance in [1.0, 20.0] {
+                app.preferences.selection_distance = distance;
+                assert_eq!(same_sketch_picks(&app, rect, &format!("{view}, selection distance {distance}")), all_kinds);
+            }
+            app.preferences.selection_distance = crate::prefs::SELECTION_DISTANCE_DEFAULT;
             assert_eq!(same_sketch_picks(&app, Rect::from_min_size(pos2(40., 30.), vec2(500., 700.)), &format!("{view}, resized")), all_kinds);
             app.viewport.physical_scale = 2.0;
             same_sketch_picks(&app, rect, &format!("{view}, scaled"));
@@ -22401,7 +22409,11 @@ mod tests {
         assert_eq!(same_sketch_picks(&app, rect, "part moved"), all_kinds);
         app.run("sketch.edit", json!({"sketch": "Standing"})).unwrap();
         app.run("sketch.circle.center", json!({"center": [0, 20], "radius": 6})).unwrap();
-        assert!(same_sketch_picks(&app, rect, "sketch edited").contains("curve"));
+        for distance in [crate::prefs::SELECTION_DISTANCE_DEFAULT, 1.0, 20.0] {
+            app.preferences.selection_distance = distance;
+            assert!(same_sketch_picks(&app, rect, &format!("sketch edited, selection distance {distance}")).contains("curve"));
+        }
+        app.preferences.selection_distance = crate::prefs::SELECTION_DISTANCE_DEFAULT;
         app.run("sketch.finish", json!({})).unwrap();
         app.run("edit.undo", json!({})).unwrap();
         same_sketch_picks(&app, rect, "undone");
