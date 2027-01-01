@@ -1641,6 +1641,40 @@ fn a_missing_model_keeps_the_other_models_of_its_footprint() {
     );
 }
 
+/// A model whose Show box is off in KiCad stays out, without a warning, whichever way the file
+/// writes it: `(hide yes)`, or `hide` alone in older files. `(hide no)` is a shown model.
+#[test]
+fn a_model_switched_off_in_its_footprint_stays_out() {
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 10) (layer "Edge.Cuts"))
+      (footprint "two" (at 5 5) (layer "F.Cu") (property "Reference" "J1")
+        (model "low.wrl" (hide no) (offset (xyz 0 0 0)))
+        (model "tall.wrl" (hide yes) (offset (xyz 0 0 0))))
+      (footprint "older" (at 15 5) (layer "F.Cu") (property "Reference" "J2")
+        (model "tall.wrl" hide (offset (xyz 0 0 0)))
+        (model "low.wrl" (offset (xyz 0 0 0))))
+      (footprint "off" (at 25 5) (layer "F.Cu") (property "Reference" "J3")
+        (model "tall.wrl" (hide yes) (scale (xyz 0 1 1)))))"#;
+    let mut asked = Vec::new();
+    let mut load = |path: &str| {
+        asked.push(path.to_string());
+        Ok(KicadModelFile {
+            path: path.to_string(),
+            bytes: br#"#VRML V2.0 utf8
+      Shape { geometry Box { size 2 2 2 } }"#
+                .to_vec(),
+        })
+    };
+    let imported = read_kicad(source.as_bytes(), "board.kicad_pcb", &KicadOptions::default(), &mut load).unwrap();
+    assert_eq!(asked, ["low.wrl"], "a switched-off model's file is not read");
+    assert_eq!(imported.plan.slots, ["low"]);
+    let places: Vec<Option<&str>> = imported.plan.places.iter().map(|p| p.name.as_deref()).collect();
+    assert_eq!(places, [Some("J1"), Some("J2")], "the shown model of each footprint, and nothing for the one with none");
+    assert!(imported.feature.warnings.is_empty(), "{:?}", imported.feature.warnings);
+    let board = parse_kicad_board(source.as_bytes(), "board.kicad_pcb").unwrap();
+    assert_eq!(board.footprints.iter().map(|f| f.models.len()).collect::<Vec<_>>(), [1, 1, 0], "every footprint is kept");
+}
+
 /// A footprint that names both formats of one model (`….wrl` and `….step`) has one model: the
 /// missing `….wrl` is answered by the `….step` beside it, and that file is placed once.
 #[test]
