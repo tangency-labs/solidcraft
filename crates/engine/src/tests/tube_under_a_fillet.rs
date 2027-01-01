@@ -2737,7 +2737,10 @@ fn stepped_over(outline: &[[f64; 2]], round: f64, deep: f64, taper: f64) -> Sess
 /// walls carried on upright, and so with the wrong volume, without a message.
 ///
 /// By hand: the part before the blend, plus the blend's section times 40, less what the opening leaves
-/// open of it ([`Opening::leaves_open`]). The opening is no new face, and the blend is one.
+/// open of it ([`Opening::leaves_open`]). The opening's walls are the faces it had, and the blend is one
+/// more. Only in the pocket shallower than the blend does the near wall get as far as the step, 5.55 over
+/// the floor: there it parts the chamfer, 6 high, in two. It leaves the round at 4.1 and, where that runs
+/// up steeply along the step, comes into it again at 5.42: a notch with three walls of its own.
 #[test]
 fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
     let lean = |taper: f64| -(taper.to_radians().det_tan());
@@ -2747,7 +2750,7 @@ fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
     let narrow = [[8.31, -20.36], [14.14, -20.36], [14.14, -11.18], [8.31, -11.18]];
     let shape =
         |near: f64, far: f64, wide: [f64; 2], widens: f64, round: f64, taper: f64| Opening { near, far, wide, widens, round, out: [lean(taper); 2] };
-    let mut parts: Vec<(&str, Session, Opening, f64, &[bool])> = Vec::new();
+    let mut parts: Vec<(&str, Session, Opening, f64, &[(bool, u64)])> = Vec::new();
     // the slot of the issue, wholly under a fillet: only its sides along the wall lean
     let mut slot = Session::default();
     step(&mut slot);
@@ -2759,28 +2762,28 @@ fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
         slot,
         Opening { near: 1.0, far: 3.0, wide: [8.0; 2], widens: 1.0, round: 0.0, out: [0.25, 0.0] },
         5.0,
-        &[false],
+        &[(false, 1)],
     ));
-    parts.push(("a pocket under the blend", stepped_over(&under, 0.0, 4.0, -10.0), shape(1.0, 4.0, [10.0; 2], 1.0, 0.0, -10.0), 5.0, &[false]));
+    parts.push(("a pocket under the blend", stepped_over(&under, 0.0, 4.0, -10.0), shape(1.0, 4.0, [10.0; 2], 1.0, 0.0, -10.0), 5.0, &[(false, 1)]));
     for (what, deep, taper) in [("a bent pocket", 2.0, -10.0), ("a deep bent pocket", 6.0, -10.0), ("a bent pocket, its walls leaning in", 6.0, 5.0)]
     {
-        parts.push((what, stepped_over(&bent, 0.0, deep, taper), shape(1.0, 10.0, [4.0, 10.0], 5.0, 0.0, taper), 5.0, &[false, true]));
+        parts.push((what, stepped_over(&bent, 0.0, deep, taper), shape(1.0, 10.0, [4.0, 10.0], 5.0, 0.0, taper), 5.0, &[(false, 1), (true, 1)]));
     }
     for (what, deep, taper) in [("round corners", 3.0, -10.0), ("round corners, the walls leaning in", 6.0, 8.0)] {
-        parts.push((what, stepped_over(&square, 1.5, deep, taper), shape(1.0, 10.0, [10.0; 2], 1.0, 1.5, taper), 5.0, &[false, true]));
+        parts.push((what, stepped_over(&square, 1.5, deep, taper), shape(1.0, 10.0, [10.0; 2], 1.0, 1.5, taper), 5.0, &[(false, 1), (true, 1)]));
     }
     parts.push((
         "a pocket shallower than the blend",
         stepped_over(&narrow, 0.0, 4.83, -12.0),
         shape(1.18, 10.36, [5.83; 2], 1.18, 0.0, -12.0),
         6.0,
-        &[false, true],
+        &[(false, 4), (true, 2)],
     ));
     let faces = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["faces"].as_u64().unwrap();
     let mut wrong = Vec::new();
     for (what, mut s, opening, size, chamfers) in parts {
         let (before, had) = (volume(&mut s), faces(&mut s));
-        for &chamfer in chamfers {
+        for &(chamfer, new) in chamfers {
             let (command, blend, section) = if chamfer {
                 ("solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": size}), 0.5 * size * size)
             } else {
@@ -2790,7 +2793,7 @@ fn a_foot_blend_over_an_opening_of_any_shape_ends_on_its_leaning_walls() {
             let want = before + 40.0 * section
                 - if chamfer { opening.leaves_open(chamfer_section(size, size)) } else { opening.leaves_open(round_section(size, size)) };
             let (got, now) = (volume(&mut s), faces(&mut s));
-            if (got - want).abs() > 1e-5 || now != had + 1 {
+            if (got - want).abs() > 1e-5 || now != had + new {
                 wrong.push(format!("{what}, {command}: {got} mm³ against {want}, {now} faces from {had}"));
             }
             run(&mut s, "edit.undo", json!({}));
