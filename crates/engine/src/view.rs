@@ -2253,15 +2253,21 @@ pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
 }
 
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
+    let open = sketch_open(s, id);
+    // Asked first: it is known for the whole design, and settles nearly every sketch of a finished
+    // one. Finding a sketch's placement searches the features, and the view asks in every frame.
+    if !open && !sketch_drawn_unless_hidden(s, id) {
+        return false;
+    }
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if sketch_open(s, id) {
+    if open {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    !placement_hidden && !s.sketch_hidden(id, path) && sketch_drawn_unless_hidden(s, id)
+    !placement_hidden && !s.sketch_hidden(id, path)
 }
 
 /// Is a sketch drawn where nothing hides it: shown on its own, used by no feature, or just before
@@ -2966,6 +2972,72 @@ mod tests {
             assert!(!preview.shown_sketches.contains(&sketch), "{} leaves the sketch hidden after the run", command.0);
             assert!(sketch_shown(&s, sketch), "the live session is unchanged");
         }
+    }
+
+    /// A design with a free and a used sketch at the root, in `Outer`, and in `Inner` inside it.
+    /// Returns the sketches, each free one before the used one, and the paths of the two parts.
+    fn sketches_in_nested_parts() -> (Session, [u64; 6], [Vec<u64>; 2]) {
+        let mut s = Session::default();
+        let mut sketches = Vec::new();
+        for part in [None, Some("Outer"), Some("Inner")] {
+            if let Some(name) = part {
+                s.execute("component.create", &json!({"name": name})).unwrap();
+            }
+            for used in [false, true] {
+                let id = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+                s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+                s.execute("sketch.finish", &json!({})).unwrap();
+                if used {
+                    s.execute("solid.extrude", &json!({"sketch": id, "distance": 5, "operation": "new"})).unwrap();
+                }
+                sketches.push(id);
+            }
+        }
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let component = |name: &str| s.doc.components.iter().find(|c| c.name == name).unwrap().id;
+        let paths = ["Outer", "Inner"].map(|name| s.doc.first_path(component(name)));
+        (s, sketches.try_into().unwrap(), paths)
+    }
+
+    #[test]
+    fn a_sketch_shows_by_its_own_eye_its_parts_and_whether_a_feature_uses_it() {
+        let (mut s, sketches, [outer, inner]) = sketches_in_nested_parts();
+        assert_eq!((outer.len(), inner.len()), (1, 2), "Inner is placed in Outer");
+        let [free, used, outer_free, _, inner_free, inner_used] = sketches;
+        let shown = |s: &Session| sketches.into_iter().filter(|id| sketch_shown(s, *id)).collect::<Vec<_>>();
+        let eye = |s: &mut Session, what: serde_json::Value, visible: bool| {
+            let mut params = what;
+            params["visible"] = json!(visible);
+            s.execute("browser.visibility", &params).unwrap();
+        };
+        assert_eq!(shown(&s), [free, outer_free, inner_free], "nothing hidden");
+        eye(&mut s, json!({"paths": [inner]}), false);
+        assert_eq!(shown(&s), [free, outer_free], "the nested part hidden");
+        eye(&mut s, json!({"paths": [inner]}), true);
+        eye(&mut s, json!({"paths": [outer]}), false);
+        assert_eq!(shown(&s), [free], "the part around it hidden");
+        eye(&mut s, json!({"items": [used]}), true);
+        eye(&mut s, json!({"items": [inner_used]}), true);
+        assert_eq!(shown(&s), [free, used], "used sketches shown by their eyes, one in a hidden part");
+        eye(&mut s, json!({"items": [free]}), false);
+        assert_eq!(shown(&s), [used], "a sketch hidden itself");
+        eye(&mut s, json!({"paths": [outer]}), true);
+        assert_eq!(shown(&s), [used, outer_free, inner_free, inner_used], "the parts shown again");
+        // An open sketch is drawn where it is edited, whatever is hidden and uses it.
+        eye(&mut s, json!({"items": [used]}), false);
+        s.execute("sketch.edit", &json!({"sketch": used})).unwrap();
+        assert!(sketch_shown(&s, used), "the open sketch");
+    }
+
+    /// #45915: with a part hidden, only the sketches no feature uses have their placement looked up.
+    #[test]
+    fn a_used_sketch_is_ruled_out_without_finding_its_placement() {
+        let (mut s, sketches, [outer, _]) = sketches_in_nested_parts();
+        s.execute("browser.visibility", &json!({"paths": [outer], "visible": false})).unwrap();
+        let asked = || crate::occurrences::PLACEMENTS_ASKED.with(std::cell::Cell::get);
+        let before = asked();
+        assert_eq!(sketches.iter().filter(|id| sketch_shown(&s, **id)).count(), 1);
+        assert_eq!(asked() - before, 3, "the three free sketches of six");
     }
 
     /// The viewport asks whether each sketch is used several times a frame: the features are
