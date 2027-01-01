@@ -43,6 +43,9 @@ macro_rules! unpaged_preferences {
             /// The local appearance library the Appearance panel loads whenever it opens (#20361); empty:
             /// none, the panel opens with no library, as it always has. Set by the panel's own checkbox.
             appearance_library: String = String::new();
+            /// Whether Move/Copy and the Capture Position question add a Capture Position entry to the
+            /// timeline (#42112). Default true, as before; Move/Copy's Add to Timeline remembers the last choice.
+            capture_in_timeline: bool = true;
             /// The programs the user added to the slicer list, newest first.
             custom_slicers: Vec<String> = Vec::new();
             /// Imported theme files (`theme_files`), kept here so they also work in the browser.
@@ -198,6 +201,9 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
             /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
+            /// window, kept for its next opening; no Preferences page shows it.
+            save_mesh_side_by_side: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
