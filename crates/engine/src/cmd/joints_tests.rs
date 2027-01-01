@@ -894,6 +894,105 @@ fn a_joint_value_out_of_range_says_so() {
     assert!(e.contains("a joint value must be a number or an expression") && !e.contains("between"), "{e}");
 }
 
+/// `values` is a list, or a lone number or text read as a list of one; a `value` beside a `values`
+/// that is no list wins; what cannot be read as a value (`""`, a boolean, an object) is refused
+/// when there is no `value`.
+#[test]
+fn values_that_are_not_a_list_are_read_or_refused() {
+    let mut s = Session::default();
+    leaf(&mut s, "LeafA");
+    leaf(&mut s, "LeafB");
+    let o = occ(&s, "LeafA");
+    run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    let hinge = json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"});
+    run(&mut s, "joint.create", hinge.clone());
+    let p = Vec3::new(20.0, 0.0, 0.0);
+    // Where the joint puts LeafB at a given angle, as `place` measures it.
+    let at = |s: &Session| place(s, "LeafB", p);
+    // A lone number or text moves the joint there (as 0.72.0 took it), not to 0, matching a list.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [45]}));
+    let at45 = at(&s);
+    for values in [json!(45), json!("45")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at45), "{values}: expected the joint at 45, got {}", at(&s));
+    }
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": [0]}));
+    let at0 = at(&s);
+    for values in [json!(0), json!(0.0), json!("0")] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values}));
+        assert!(near(at(&s), at0), "{values}: expected the joint at 0, got {}", at(&s));
+    }
+    // A `value` beside a `values` that is no list wins, matching the joint at 45.
+    for values in [json!(3), json!(0), json!(""), json!({})] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "values": values, "value": 45}));
+        assert!(near(at(&s), at45), "{values}: expected `value` to win, got {}", at(&s));
+    }
+    // What cannot be read as a value is refused when there is no `value`, and the joint stays.
+    let turned = at(&s);
+    for values in [json!(true), json!({"angle": 45}), json!("")] {
+        let e = s.execute("joint.drive", &json!({"joint": "Hinge", "values": values})).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`values`") && e.contains("`value`"), "{values}: {e}");
+        assert!(near(at(&s), turned), "{values}: the joint moved");
+    }
+    // The same on joint.create: a lone number is made, a `value` beside it wins, and a `values`
+    // that is not a value is refused.
+    let make = |values: Value, value: Option<f64>| {
+        let mut t = Session::default();
+        leaf(&mut t, "LeafA");
+        leaf(&mut t, "LeafB");
+        let o = occ(&t, "LeafA");
+        run(&mut t, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+        let mut p = hinge.clone();
+        p["values"] = values;
+        if let Some(v) = value {
+            p["value"] = json!(v);
+        }
+        (t, p)
+    };
+    let (mut t, p) = make(json!(30), None);
+    t.execute("joint.create", &p).unwrap();
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert_eq!(made.len(), 1, "one value for a revolute: {made:?}");
+    // A revolute stores its angle in radians; 30 degrees is pi/6.
+    assert!((made[0] - std::f64::consts::FRAC_PI_6).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), Some(10.0));
+    t.execute("joint.create", &p).unwrap();
+    let made = t.doc.assembly.joints.last().unwrap().values.clone();
+    assert!((made[0] - 10.0_f64.to_radians()).abs() < 1e-9, "{made:?}");
+    let (mut t, p) = make(json!(true), None);
+    let e = t.execute("joint.create", &p).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("`values`"), "{e}");
+    assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
+}
+
+/// `"values": null` says what leaving `values` out says: a joint that closes a loop starts where
+/// its parts are, and a drive with neither `value` nor `values` is refused.
+#[test]
+fn null_values_are_the_same_as_left_out() {
+    let start = |extra: Option<Value>| {
+        let mut s = two_cubes();
+        let b = occ(&s, "B");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 17], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+        let mut p =
+            json!({"type": "slider", "name": "Rail", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [45, 5, 17]}});
+        if let Some(v) = extra {
+            p["values"] = v;
+        }
+        run(&mut s, "joint.create", p);
+        let values = s.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default();
+        (s, values)
+    };
+    let (_, omitted) = start(None);
+    assert!(omitted.first().is_some_and(|v| v.abs() > 1.0), "starts where the parts are: {omitted:?}");
+    let (s, null) = start(Some(Value::Null));
+    assert_eq!(null, omitted);
+    let mut s = s;
+    let e = s.execute("joint.drive", &json!({"joint": "Rail", "values": null})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("give `value` or `values`"), "{e}");
+}
+
 /// Two 10 mm cubes in components A (grounded) and B.
 fn two_cubes() -> Session {
     let mut s = Session::default();
@@ -5711,6 +5810,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
     settings.picks.insert("line".into(), pins.iter().map(|p| pick(p)).collect());
     s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
         id: 900,
+        tests: Vec::new(),
         number: 1,
         label: None,
         settings,
@@ -5718,6 +5818,7 @@ fn a_weld_between_two_copies_of_a_sub_assembly_ties_them() {
         symbol_place: None,
         suppressed: false,
         symbol_deleted: false,
+        review: None,
     });
     let joints = s.doc.weld_joints(&s.model.state(), &[]);
     let [joint] = joints.as_slice() else { panic!("one joint: {joints:?}") };
@@ -9956,6 +10057,113 @@ fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
     assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
 
+/// The reaches of a drag lay the joint graph out once: each reach takes up the layout the reach
+/// before it carried on (every solve and reach on it is checked against one laid out afresh, as in
+/// every test). Anything else run in between drops it, as do a command that fails and a change made
+/// to the document directly: the reach after lays the graph out again and carries that on.
+#[test]
+fn a_reach_takes_up_the_layout_the_reach_before_carried_on() {
+    let (mut s, p0, _) = four_bar();
+    // Three places of the crank's pin, 20 from its pivot, in turn: each reach moves the linkage, also
+    // the one after an undo.
+    let places = [[-12.0, 16.0], [-16.0, 12.0], [-20.0, 0.0]];
+    let reach = |s: &mut Session, k: usize| {
+        super::solve_counts::take_shared();
+        let [x, y] = places[k % places.len()];
+        run(s, "joint.reach", json!({"occurrence": "Coupler", "at": [p0.x, p0.y, p0.z], "point": [x, y, p0.z]}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, 0).0 >= 1, "the first reach lays the graph out");
+    for k in 1..5 {
+        let (laid, served) = reach(&mut s, k);
+        assert_eq!((laid, served > 0), (0, true), "reach {k}: served the layout carried on");
+    }
+    type Between = fn(&mut Session);
+    let between: [(&str, Between); 9] = [
+        ("a command that reads", |s| {
+            run(s, "joint.list", json!({}));
+        }),
+        ("undo", |s| {
+            run(s, "edit.undo", json!({}));
+        }),
+        ("undo and redo", |s| {
+            run(s, "edit.undo", json!({}));
+            run(s, "edit.redo", json!({}));
+        }),
+        ("a joint suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": true}));
+        }),
+        ("a joint no longer suppressed", |s| {
+            run(s, "joint.edit", json!({"joint": "Rocker pin", "suppressed": false}));
+        }),
+        ("an occurrence grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": true}));
+        }),
+        ("an occurrence no longer grounded", |s| {
+            let rocker = occ(s, "Rocker");
+            run(s, "occurrence.ground", json!({"occurrence": rocker, "grounded": false}));
+        }),
+        ("a command that fails", |s| {
+            assert!(s.execute("joint.reach", &json!({"occurrence": "Coupler", "point": "nowhere"})).is_err());
+        }),
+        ("a change made to the document", |s| {
+            s.doc_mut();
+        }),
+    ];
+    for (k, (what, between)) in between.into_iter().enumerate() {
+        between(&mut s);
+        let k = 5 + 2 * k;
+        assert!(reach(&mut s, k).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, k + 1);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
+/// A layout carried on from a reach is not taken up once the document is written through the
+/// session's own field, which goes through none of its commands: an arm on a hinge at the middle of
+/// a base's top face, whose body is then moved by its offset, in place or in a new document. The
+/// reach after lays the graph out on the document as it is, and the one after that is served.
+#[test]
+fn a_reach_lays_out_again_after_a_write_to_the_document_itself() {
+    let mut s = Session::default();
+    part(&mut s, "Base", [0.0, 0.0, 0.0]);
+    part(&mut s, "Arm", [0.0, 0.0, 2.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    let (a, b) = (json!({"occurrence": "Base", "face": [1, 1, 2]}), json!({"occurrence": "Arm", "face": [1, 1, 2]}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": a, "b": b, "flip": true, "name": "Hinge"}));
+    let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("the base's body");
+    let reach = |s: &mut Session, to: [f64; 3]| {
+        super::solve_counts::take_shared();
+        run(s, "joint.reach", json!({"occurrence": "Arm", "at": [2, 1, 3], "point": to}));
+        super::solve_counts::take_shared()
+    };
+    assert!(reach(&mut s, [1.0, 2.0, 3.0]).0 >= 1, "the first reach lays the graph out");
+    let (laid, served) = reach(&mut s, [0.0, 1.0, 3.0]);
+    assert_eq!((laid, served > 0), (0, true), "served the layout carried on");
+    type Write = fn(&mut Session, &str, solidcraft_doc::Mat);
+    let writes: [(&str, Write); 2] = [
+        ("in place", |s, body, offset| {
+            std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert(body.into(), offset);
+        }),
+        ("a new document", |s, body, offset| {
+            let mut doc = (*s.doc).clone();
+            doc.body_offsets.insert(body.into(), offset);
+            s.doc = std::sync::Arc::new(doc);
+        }),
+    ];
+    for (k, (what, write)) in writes.into_iter().enumerate() {
+        let x = 4.0 * (k + 1) as f64;
+        let revision = s.doc_revision();
+        write(&mut s, &body, solidcraft_doc::rigid(Vec3::new(x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+        assert_eq!(s.doc_revision(), revision, "{what}: the session is not told");
+        assert!(reach(&mut s, [x + 1.0, 2.0, 3.0]).0 >= 1, "{what}: laid out again");
+        let (laid, served) = reach(&mut s, [x, 1.0, 3.0]);
+        assert_eq!((laid, served > 0), (0, true), "{what}: then carried on again");
+    }
+}
+
 /// `s` saved, with what the save says, and opened again from its design alone.
 fn saved_and_reopened(s: &mut Session, name: &str) -> (Value, Session) {
     let dir = std::env::temp_dir().join(format!("solidcraft-capture-cache-{name}-{}", std::process::id()));
@@ -10640,4 +10848,315 @@ fn a_joint_driven_along_opens_free_to_turn() {
     let rod = &opened.doc.assembly.joints[0];
     assert!((rod.values[along] - 5.0).abs() < 1e-9 && (rod.values[turn] - 30_f64.to_radians()).abs() < 1e-9, "{:?}", rod.values);
     assert_eq!(rod.exprs.value(turn), None);
+}
+
+/// A grounded base, a bar 70 long hinged to it at the origin, about z, and a rib (20 to 250 along x)
+/// on top of the bar that `hold` ties to it (`weld`, `joint`: a rigid joint, `group`: a rigid group).
+/// The bar and the rib are each made inside the components named, outermost first; the hinge is on `hinged`.
+fn rib_on_a_nested_bar(bar_in: &[&str], rib_in: &[&str], hinged: &str, hold: &str) -> Session {
+    let mut s = Session::default();
+    let parts: [(&str, &[&str], [f64; 3], [i32; 3]); 3] = [
+        ("Base", &[], [-150.0, -150.0, -5.0], [300, 300, 5]),
+        ("Bar", bar_in, [-5.0, -5.0, 0.0], [70, 10, 8]),
+        ("Rib", rib_in, [20.0, -1.0, 8.0], [230, 2, 20]),
+    ];
+    for (name, inside, corner, [length, width, height]) in parts {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        for component in inside.iter().chain([&name]) {
+            if s.doc.find_component(component).is_none() {
+                run(&mut s, "component.create", json!({"name": component, "grounded": false}));
+            }
+            run(&mut s, "component.activate", json!({"component": component}));
+        }
+        run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    hinge(&mut s, hinged, [0, 0, 0], "Hinge");
+    match hold {
+        "weld" => {
+            let world = s.world_state().unwrap();
+            let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+                let body = &world.body(name).unwrap_or_else(|| panic!("no {name}")).body;
+                let square = |f: &usize| body.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
+                json!({"face": p, "body": name, "index": (0..body.face_count()).find(square).unwrap()})
+            };
+            let line = [face("Bar", [0.0, 0.0, 1.0], [35.0, -3.0, 8.0]), face("Rib", [0.0, -1.0, 0.0], [35.0, -1.0, 18.0])];
+            run(&mut s, "weld.create", json!({"weld_type": "fillet", "size": {"a": 1}, "picks": {"line": line}}));
+        }
+        "joint" => {
+            let at = json!({"occurrence": "Rib:1", "point": [35, 0, 8], "z": [0, 0, 1]});
+            run(&mut s, "joint.as_built", json!({"type": "rigid", "a": "Bar:1", "b": "Rib:1", "at": at, "name": "Fix"}));
+        }
+        _ => {
+            run(&mut s, "joint.rigid_group", json!({"occurrences": ["Bar:1", "Rib:1"]}));
+        }
+    }
+    s
+}
+
+/// A hinge from the base to `part` about z through `at`.
+fn hinge(s: &mut Session, part: &str, at: [i32; 3], name: &str) {
+    let at = json!({"occurrence": "Base:1", "point": at, "z": [0, 0, 1]});
+    run(s, "joint.as_built", json!({"type": "revolute", "a": "Base:1", "b": part, "at": at, "name": name}));
+}
+
+/// The joints that hold parts in their components, as (component, part).
+fn component_ties(s: &Session) -> Vec<(u64, u64)> {
+    let mut held = s.doc.rigid_group_joints();
+    held.extend(s.doc.weld_joints(&s.model.state(), &held));
+    s.doc.component_ties(&held).iter().map(|j| (j.a.occurrence, j.b.occurrence)).collect()
+}
+
+/// The far ends of the rib and of the bar of [`rib_on_a_nested_bar`], as built.
+fn rib_and_bar_ends() -> (Vec3, Vec3) {
+    (Vec3::new(250.0, 0.0, 18.0), Vec3::new(65.0, 0.0, 4.0))
+}
+
+/// #44377: a part tied to one inside a component goes with the component, whatever ties them and
+/// however deep the part is; it went only where a joint named the part inside.
+#[test]
+fn a_part_tied_to_one_inside_a_driven_component_goes_with_it() {
+    let (rib, bar) = rib_and_bar_ends();
+    let rows: [(&[&str], &[&str], &str, &str, Option<&str>); 9] = [
+        (&["Frame"], &[], "Frame:1", "weld", Some("Frame")),
+        (&["Frame"], &[], "Frame:1", "joint", Some("Frame")),
+        (&["Frame"], &[], "Frame:1", "group", Some("Frame")),
+        (&["Frame", "Sub"], &[], "Frame:1", "weld", Some("Frame")),
+        (&["Frame", "Sub"], &[], "Sub:1", "weld", Some("Sub")),
+        (&["Frame"], &["Cage"], "Frame:1", "weld", Some("Frame")),
+        // The joints alone say what moves here: nothing is added.
+        (&[], &[], "Bar:1", "weld", None),
+        (&[], &["Cage"], "Bar:1", "weld", None),
+        (&["Frame"], &["Frame"], "Frame:1", "weld", None),
+    ];
+    for (bar_in, rib_in, hinged, hold, tie) in rows {
+        let row = format!("bar in {bar_in:?}, rib in {rib_in:?}, hinge on {hinged}, {hold}");
+        let mut s = rib_on_a_nested_bar(bar_in, rib_in, hinged, hold);
+        let want: Vec<(u64, u64)> = tie.iter().map(|c| (occ(&s, c), occ(&s, "Bar"))).collect();
+        assert_eq!(component_ties(&s), want, "{row}");
+        assert!(near(place(&s, "Rib", rib), rib), "{row}: nothing moves before the drive");
+        // Saved and opened again, and with contact sets on, it answers the same.
+        let mut opened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        assert_eq!(opened.doc.to_json(), s.doc.to_json(), "{row}");
+        let mut checked = Session::new((*s.doc).clone());
+        run(&mut checked, "contact.enable_sets", json!({"enabled": true}));
+        for s in [&mut s, &mut opened, &mut checked] {
+            let r = run(s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+            assert_eq!(r["conflicts"], json!([]), "{row}: {r}");
+            assert!(near(place(s, "Rib", rib), Vec3::new(0.0, 250.0, 18.0)), "{row}: {:?}", place(s, "Rib", rib));
+            assert!(near(place(s, "Bar", bar), Vec3::new(0.0, 65.0, 4.0)), "{row}: {:?}", place(s, "Bar", bar));
+        }
+    }
+}
+
+/// A drag of the bar inside the component, or of the rib tied to it, turns the hinge as in the design
+/// without the component; as a free move, the rib is held by the hinge.
+#[test]
+fn a_part_tied_to_one_inside_a_component_drags_it() {
+    let (rib, bar) = rib_and_bar_ends();
+    for (bar_in, hinged) in [(&[][..], "Bar:1"), (&["Frame"][..], "Frame:1")] {
+        for (part, at) in [("Bar", bar), ("Rib", rib)] {
+            let mut s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+            let (at, to) = ([at.x, at.y, at.z], [0.0, at.x, at.z]);
+            let r = run(&mut s, "joint.reach", json!({"occurrence": format!("{part}:1"), "at": at, "point": to}));
+            assert!(r["error_mm"].as_f64().unwrap() < 1e-6, "{hinged}, {part}: {r}");
+            assert!((place(&s, "Rib", rib) - Vec3::new(0.0, 250.0, 18.0)).len() < 1e-6, "{hinged}, {part}");
+        }
+        let s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+        let why = s.drag_group(&[occ(&s, "Rib")]).unwrap_err().to_string();
+        assert!(why.contains("Hinge"), "{hinged}: {why}");
+    }
+}
+
+/// A grounded component stays, and so does what is tied to a part inside it, also when a joint names
+/// the component.
+#[test]
+fn a_part_tied_to_one_inside_a_grounded_component_stays() {
+    let (rib, bar) = rib_and_bar_ends();
+    let mut s = rib_on_a_nested_bar(&["Frame"], &[], "Frame:1", "weld");
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Frame:1", "grounded": true}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": false}));
+    assert_eq!(component_ties(&s), []);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    let base = Vec3::new(150.0, 0.0, 0.0);
+    assert!(!near(place(&s, "Base", base), base), "the base turns against the frame");
+    assert!(near(place(&s, "Bar", bar), bar) && near(place(&s, "Rib", rib), rib));
+}
+
+/// A part inside a component tied to one that is grounded, or hinged to the base on another axis, holds
+/// the component: a drive of its hinge answers as it does with the part hinged itself, and moves nothing.
+#[test]
+fn a_component_is_held_by_a_part_inside_it_tied_to_a_held_one() {
+    let (rib, bar) = rib_and_bar_ends();
+    for (grounded, contact) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut told = Vec::new();
+        for (bar_in, hinged) in [(&[][..], "Bar:1"), (&["Frame"][..], "Frame:1")] {
+            let mut s = rib_on_a_nested_bar(bar_in, &[], hinged, "weld");
+            if grounded {
+                run(&mut s, "occurrence.ground", json!({"occurrence": "Rib:1", "grounded": true}));
+            } else {
+                hinge(&mut s, "Rib:1", [100, 0, 0], "Pin");
+            }
+            run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+            let r = s.execute("joint.drive", &json!({"joint": "Hinge", "value": 90})).map_err(|e| e.to_string());
+            let hinged = occ(&s, hinged.trim_end_matches(":1"));
+            let turned = solidcraft_doc::joints::occurrence_world(&s.doc, hinged);
+            assert!((solidcraft_doc::apply_point(&turned, bar) - bar).len() < 1e-2, "{r:?}");
+            assert!((place(&s, "Bar", bar) - bar).len() < 1e-2 && (place(&s, "Rib", rib) - rib).len() < 1e-2, "{r:?}");
+            told.push(r.map(|r| (r["moved"].clone(), r["values"].clone())));
+        }
+        assert_eq!(told[0], told[1], "rib grounded: {grounded}, contact sets: {contact}");
+    }
+}
+
+/// A part inside a component with a hinge of its own to the base turns on it, whatever holds the
+/// component: rigid to the base, or hinged to it on the same axis or another. Each is driven, and the
+/// other stays. So it is where the hinge is on a post that is rigid to the base.
+#[test]
+fn a_part_inside_a_component_hinged_to_the_base_itself() {
+    let (rib, bar) = rib_and_bar_ends();
+    let rigid = |s: &mut Session, part: &str| {
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+        run(s, "joint.as_built", json!({"type": "rigid", "a": "Base:1", "b": part, "at": at, "name": format!("Hold {part}")}));
+    };
+    let turned = |p: Vec3, x: f64| Vec3::new(x - p.y, p.x - x, p.z);
+    for (axis, post) in [(None, false), (Some(0), false), (Some(100), false), (Some(100), true)] {
+        for contact in [false, true] {
+            let row = format!("frame hinged at {axis:?}, post {post}, contact sets {contact}");
+            let mut s = rib_on_a_nested_bar(&["Frame"], &[], if post { "Frame:1" } else { "Bar:1" }, "weld");
+            let mut own = "Hinge";
+            if post {
+                run(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+                run(&mut s, "component.create", json!({"name": "Post", "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": "Post"}));
+                run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 5, "corner": [-2, -2, -5], "body_name": "Post"}));
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                rigid(&mut s, "Post:1");
+                let at = json!({"occurrence": "Post:1", "point": [0, 0, 0], "z": [0, 0, 1]});
+                run(&mut s, "joint.as_built", json!({"type": "revolute", "a": "Post:1", "b": "Bar:1", "at": at, "name": "Own"}));
+                own = "Own";
+            }
+            match axis {
+                Some(x) => hinge(&mut s, "Frame:1", [x, 0, 0], "Other"),
+                None => rigid(&mut s, "Frame:1"),
+            }
+            run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+            assert_eq!(component_ties(&s), [], "{row}");
+            let frame = |s: &Session| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occ(s, "Frame")), bar);
+            let is_at = |s: &Session, parts: (Vec3, Vec3), at: Vec3, when: &str| {
+                assert!((place(s, "Bar", bar) - parts.0).len() < 1e-6 && (place(s, "Rib", rib) - parts.1).len() < 1e-6, "{row}, {when}");
+                assert!((frame(s) - at).len() < 1e-6, "{row}, {when}: {:?}", frame(s));
+            };
+            run(&mut s, "joint.drive", json!({"joint": own, "value": 90}));
+            let parts = (turned(bar, 0.0), turned(rib, 0.0));
+            is_at(&s, parts, bar, "the part driven");
+            if let Some(x) = axis {
+                run(&mut s, "joint.drive", json!({"joint": "Other", "value": 90}));
+                is_at(&s, parts, turned(bar, f64::from(x)), "the component driven");
+                // Suppressed, its hinge says nothing: the part goes with the component.
+                let mut doc = (*s.doc).clone();
+                doc.assembly.joints.iter_mut().find(|j| j.name == own).unwrap().suppressed = true;
+                let welds = doc.weld_joints(&s.model.state(), &[]);
+                assert_eq!(doc.component_ties(&welds).len(), 1, "{row}, suppressed");
+            }
+        }
+    }
+}
+
+/// A crank whose rod is pinned to a lug inside the driven component: the lug goes with the component and
+/// the rod pushes its block along the slider, as where the pin names the component.
+#[test]
+fn a_crank_drives_through_a_lug_inside_it() {
+    for (lug_in, contact) in [(&[][..], false), (&["Frame"][..], false), (&["Frame"][..], true)] {
+        let mut s = Session::default();
+        let parts: [(&str, &[&str], [i32; 3], [i32; 3]); 4] = [
+            ("Base", &[], [-150, -150, -5], [600, 300, 5]),
+            ("Lug", lug_in, [95, -5, 0], [10, 10, 8]),
+            ("Rod", &[], [95, -3, 8], [206, 6, 4]),
+            ("Block", &[], [295, -5, 0], [10, 10, 8]),
+        ];
+        for (name, inside, corner, [length, width, height]) in parts {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            for component in inside.iter().chain([&name]) {
+                run(&mut s, "component.create", json!({"name": component, "grounded": false}));
+                run(&mut s, "component.activate", json!({"component": component}));
+            }
+            run(&mut s, "solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "body_name": name}));
+        }
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+        hinge(&mut s, if lug_in.is_empty() { "Lug:1" } else { "Frame:1" }, [0, 0, 0], "Hinge");
+        for (a, b, x) in [("Lug:1", "Rod:1", 100), ("Rod:1", "Block:1", 300)] {
+            let at = json!({"occurrence": a, "point": [x, 0, 8], "z": [0, 0, 1]});
+            run(&mut s, "joint.as_built", json!({"type": "revolute", "a": a, "b": b, "at": at, "name": format!("Pin {x}")}));
+        }
+        let at = json!({"occurrence": "Base:1", "point": [0, 0, 0], "z": [1, 0, 0]});
+        run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Base:1", "b": "Block:1", "at": at, "name": "Slide"}));
+        run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 30}));
+        let (sin, cos) = 30f64.to_radians().det_sin_cos();
+        let pin = Vec3::new(100.0 * cos, 100.0 * sin, 8.0);
+        let block = Vec3::new(100.0 * cos + (200.0 * 200.0 - 100.0 * sin * 100.0 * sin).sqrt(), 0.0, 8.0);
+        let (from, to) = (Vec3::new(100.0, 0.0, 8.0), Vec3::new(300.0, 0.0, 8.0));
+        for (part, was, want) in [("Lug", from, pin), ("Rod", from, pin), ("Rod", to, block), ("Block", to, block)] {
+            assert!((place(&s, part, was) - want).len() < 1e-4, "{lug_in:?}, {part}: {:?}, not {want:?}", place(&s, part, was));
+        }
+    }
+}
+
+/// Two hinged components whose inner parts are welded to each other: on one axis they turn together,
+/// on two they hold each other, as the parts themselves do.
+#[test]
+fn two_components_with_inner_parts_tied_turn_together_or_not_at_all() {
+    let (rib, _) = rib_and_bar_ends();
+    for (at, turns) in [([0, 0, 0], true), ([100, 0, 0], false)] {
+        for (bar_in, rib_in, a, b) in [(&[][..], &[][..], "Bar:1", "Rib:1"), (&["Frame"][..], &["Cage"][..], "Frame:1", "Cage:1")] {
+            let mut s = rib_on_a_nested_bar(bar_in, rib_in, a, "weld");
+            hinge(&mut s, b, at, "Other");
+            run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+            let end = place(&s, "Rib", rib);
+            let want = if turns { Vec3::new(0.0, 250.0, 18.0) } else { rib };
+            assert!((end - want).len() < 1e-2, "{a}, {b}, second hinge at {at:?}: {end:?}");
+        }
+    }
+}
+
+/// Two parts sliding on each other inside a component, one of them welded to a part outside: only the
+/// first is held in the component, so the slider still moves. A part on a slider to its component gets
+/// nothing, and neither do the two where the first has a hinge of its own to the base.
+#[test]
+fn parts_joined_inside_a_component_still_move_against_each_other() {
+    let (rib, _) = rib_and_bar_ends();
+    let slide = |s: &mut Session, on: &str| {
+        let at = json!({"occurrence": on, "point": [0, 0, -8], "z": [1, 0, 0]});
+        run(s, "joint.as_built", json!({"type": "slider", "a": on, "b": "Bar:1", "at": at, "name": "Slide"}));
+    };
+    for rail in [true, false] {
+        let mut s = rib_on_a_nested_bar(&["Frame"], &[], "Frame:1", "weld");
+        if rail {
+            run(&mut s, "component.activate", json!({"component": "Frame"}));
+            run(&mut s, "component.create", json!({"name": "Rail", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 70, "width": 10, "height": 2, "corner": [-5, -5, -10], "body_name": "Rail"}));
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            slide(&mut s, "Rail:1");
+            assert_eq!(component_ties(&s), [(occ(&s, "Frame"), occ(&s, "Rail"))]);
+        } else {
+            slide(&mut s, "Frame:1");
+            assert_eq!(component_ties(&s), []);
+        }
+        if rail {
+            let mut hinged = Session::new((*s.doc).clone());
+            hinge(&mut hinged, "Rail:1", [0, 0, 0], "Own");
+            assert_eq!(component_ties(&hinged), []);
+            run(&mut hinged, "joint.drive", json!({"joint": "Own", "value": 90}));
+            assert!(near(place(&hinged, "Rib", rib), Vec3::new(0.0, 250.0, 18.0)), "{:?}", place(&hinged, "Rib", rib));
+        }
+        run(&mut s, "joint.drive", json!({"joint": "Slide", "value": 10}));
+        let slid = place(&s, "Rib", rib) - rib;
+        assert!((slid.len() - 10.0).abs() < 1e-6 && (slid.x.abs() - 10.0).abs() < 1e-6, "{slid:?}");
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+        let end = place(&s, "Rib", rib);
+        assert!(near(end, Vec3::new(0.0, 250.0 + slid.x, 18.0)), "{end:?}");
+    }
 }

@@ -10,7 +10,8 @@ struct U {
     acc_u: vec4<f32>,  // accessibility map axes (xyz, offset)
     acc_v: vec4<f32>,
     eye: vec4<f32>,    // eye position, w = 1 for perspective (0: orthographic, looking along -back)
-    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel
+    ao: vec4<f32>,     // x: radius in world units (zero: disabled), y: samples per pixel, z: viewport
+                       // pixels per drawn pixel (`screen_px`)
     // analysis colours (`theme::AnalysisColors`): draft positive, between, negative; reachable,
     // blocked; curvature flat, middle, tight; thickness clip below-min (black), above-max (white)
     ana_c: array<vec4<f32>, 10>,
@@ -420,6 +421,18 @@ fn fs_ao_depth_flat(i: FOut, @builtin(front_facing) front: bool) -> AoDepth {
 }
 
 
+/// A perspective fragment may lie far off the centre ray. Use the direction
+/// from the fragment to the eye; orthographic rays are still parallel.
+fn viewing_direction(wp: vec3<f32>) -> vec3<f32> {
+    let toward = select(u.back.xyz, u.eye.xyz - wp, u.eye.w > 0.5);
+    return toward * inverseSqrt(max(dot(toward, toward), 1e-30));
+}
+
+/// Face the visible side of a surface for lighting and ambient occlusion.
+fn lighting_facing(i: TOut, n: vec3<f32>) -> vec3<f32> {
+    return select(n, -n, dot(n, viewing_direction(i.wp)) < 0.0);
+}
+
 /// Opaque model surfaces: cut by the section, the inside shows as a hatched cap.
 @fragment
 fn fs_solid(i: TOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
@@ -529,6 +542,12 @@ fn cap_depth(wp: vec3<f32>, z: f32) -> f32 {
     return clamp(c.z / c.w, 0.0, z);
 }
 
+/// The fragment at `pos` in the viewport's own pixels, for patterns spaced on the screen: a frame
+/// drawn larger (Supersampling) or smaller and then scaled keeps their spacing.
+fn screen_px(pos: vec4<f32>) -> vec2<f32> {
+    return pos.xy * u.ao.z;
+}
+
 /// The cut face in its body's colour ("from component" colouring), tinted toward the cap colour
 /// so it reads as a cut, hatched at the angle of the plane it lies on; by part, toward the body's
 /// own hatch colour, a turned part's stripes a quarter turn round. With the hatch off (`u.cap.a`
@@ -543,7 +562,7 @@ fn cap_color(i: TOut) -> vec4<f32> {
         if ((k & 1u) == 1u) { s = vec2<f32>(-s.y, s.x); }
     }
     let base = mix(i.c.rgb, tint, 0.35);
-    let h = fract(dot(i.pos.xy, s));
+    let h = fract(dot(screen_px(i.pos), s));
     return out_color(vec4<f32>(select(base, base * 0.6, h < 0.22), 1.0));
 }
 
@@ -601,7 +620,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
     // Derivatives first, in uniform control flow (browsers' WGSL compilers reject them after
     // a branch that returns; the whole shader module then fails and nothing is drawn).
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     if (clipped(i.wp)) { discard; }
     return solid_shaded(i, front, k, ndv, fw);
@@ -613,7 +632,7 @@ fn solid(i: TOut, front: bool) -> vec4<f32> {
 /// passes the depth test when drawn, back faces too, since these pipelines cull none.
 fn solid_whole(i: TOut, front: bool) -> vec4<f32> {
     let k = curvature(i);
-    let ndv = dot(normalize(i.n), normalize(u.back.xyz));
+    let ndv = dot(normalize(i.n), viewing_direction(i.wp));
     let fw = fwidth(ndv);
     return solid_shaded(i, front, k, ndv, fw);
 }
@@ -775,8 +794,7 @@ fn occlusion(i: TOut) -> f32 {
 fn occlusion_term(i: TOut) -> f32 {
     let radius = u.ao.x;
     if (radius <= 0.0 || length(i.n) < 0.5) { return 1.0; }
-    var n = normalize(i.n);
-    if (dot(n, u.back.xyz) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     let axis = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.z) > 0.9);
     let tangent = normalize(cross(axis, n));
     let bitangent = cross(n, tangent);
@@ -979,7 +997,8 @@ fn ramp(t: f32) -> vec3<f32> {
 /// section cap's 45 degree hatch over it, so colour is not the only cue.
 fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
     if (u.ana_f.x < 0.5) { return c; }
-    let h = fract((i.pos.x + i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + p.y) / 9.0);
     return select(c, c * 0.6, h < 0.22);
 }
 
@@ -987,7 +1006,8 @@ fn stripe(i: TOut, c: vec3<f32>) -> vec3<f32> {
 /// light lines on black) for below `min`, and `dir = -1` (-45 deg, dark lines on white) for above
 /// `max`. Mixing toward `contrast` keeps lines visible on pure black and pure white alike.
 fn clip_hatch(i: TOut, base: vec3<f32>, contrast: vec3<f32>, dir: f32) -> vec3<f32> {
-    let h = fract((i.pos.x + dir * i.pos.y) / 9.0);
+    let p = screen_px(i.pos);
+    let h = fract((p.x + dir * p.y) / 9.0);
     return select(base, mix(base, contrast, 0.55), h < 0.22);
 }
 
@@ -1151,6 +1171,26 @@ const STUDIO_MIPS: f32 = 6.0;
 /// Where the direction `d` (in the studio's frame, y up) lands on its equirectangular maps.
 fn studio_uv(d: vec3<f32>) -> vec2<f32> {
     return vec2<f32>(0.5 + atan2(d.x, -d.z) / 6.283185307179586, acos(clamp(d.y, -1.0, 1.0)) / 3.141592653589793);
+}
+
+/// The light a studio map holds along `d`. Its first and last rows lie half a texel from the poles,
+/// and nearer than that the sampler holds them, so the light would depend on the longitude alone and
+/// fan out from the pole (#40301). There it goes on across the pole, into the same row at the
+/// opposite longitude: half of each at the pole, none of it from half a texel on. The classic look
+/// keeps its light as it was.
+fn studio_light(map: texture_2d<f32>, d: vec3<f32>, lod: f32) -> vec3<f32> {
+    let at = studio_uv(d);
+    // The two mips the sampler mixes have texels of their own size, so each has a blend of its own:
+    // how far the nearer pole is in half texels of each, and what each takes from across it.
+    let mip = floor(lod);
+    let share = vec2<f32>(1.0 - (lod - mip), lod - mip);
+    let off = min(at.y, 1.0 - at.y) * 2.0 * f32(textureDimensions(map).y) * exp2(-mip) * vec2<f32>(1.0, 0.5);
+    let far = share * 0.5 * max(1.0 - off, vec2<f32>(0.0));
+    let across = far.x + far.y;
+    if (across <= 0.0 || classic()) { return textureSampleLevel(map, studio_s, at, lod).rgb; }
+    let here = textureSampleLevel(map, studio_s, at, mip + (share.y - far.y) / (1.0 - across)).rgb;
+    let opposite = textureSampleLevel(map, studio_s, at + vec2<f32>(0.5, 0.0), mip + far.y / across).rgb;
+    return mix(here, opposite, across);
 }
 
 /// Khronos PBR Neutral tone mapping (KhronosGroup/ToneMapping, PBR_Neutral): base colours come
@@ -1378,9 +1418,9 @@ fn finished(i: TOut, n: vec3<f32>, visibility: f32, base: vec4<f32>) -> vec4<f32
     let lod = roughness * (STUDIO_MIPS - 1.0);
     // Filament SpecularAO_Lagarde, whose roughness is a.
     let specular_ao = clamp(pow(nv + visibility, exp2(-16.0 * a - 1.0)) - 1.0 + visibility, 0.0, 1.0);
-    let specular = textureSampleLevel(studio_specular, studio_s, studio_uv(rl), lod).rgb * specular_ao;
+    let specular = studio_light(studio_specular, rl, lod) * specular_ao;
     let albedo = own * (1.0 + BRUSH_SHADE * brush.grain);
-    let diffuse = textureSampleLevel(studio_diffuse, studio_s, studio_uv(nl), 0.0).rgb * albedo * visibility;
+    let diffuse = studio_light(studio_diffuse, nl, 0.0) * albedo * visibility;
     // Khronos pbr.frag: a dielectric (F0 0.04, glTF's IOR 1.5) and a metal, mixed by metallic.
     let dielectric = mix(diffuse, specular, ibl_ggx_fresnel(nv, roughness, vec3<f32>(select(SATIN_F0, 0.04, pbr || old))));
     let metal = specular * ibl_ggx_fresnel(nv, roughness, albedo);
@@ -1398,8 +1438,7 @@ fn lit_color(i: TOut, visibility: f32, base: vec4<f32>, finish: bool) -> vec4<f3
         return out_color(base);
     }
     let v = normalize(u.back.xyz);
-    var n = normalize(i.n);
-    if (dot(n, v) < 0.0) { n = -n; }
+    let n = lighting_facing(i, normalize(i.n));
     if u.product_lights_meta.x>0.0 {
         var radiance=vec3<f32>(0.0);
         let albedo=srgb_decode(base.rgb);

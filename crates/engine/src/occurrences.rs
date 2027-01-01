@@ -590,34 +590,72 @@ impl Session {
     }
 
     /// The same for bodies a Remove took out and placements a delete took, whose names their own
-    /// features or components still list: only a body that is there now keeps its name.
-    pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {
+    /// features or components still list: only a body that is there now keeps its name. `moved`
+    /// has the bodies the delete left under another name, old name to new: a component's first
+    /// placement shows its bodies under their own names, so when it goes the next one takes them
+    /// over, and what was hidden, locked or see-through follows each body to its new name.
+    pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>, moved: &std::collections::BTreeMap<String, String>) {
         let Ok(world) = self.world_state() else { return };
         for body in &world.bodies {
             gone.remove(&body.name);
         }
-        self.forget_display_of(&gone);
+        // A name another body took over is there now, but what it marked is not that body.
+        gone.extend(moved.values().cloned());
+        self.follow_display_of(&gone, moved);
+    }
+
+    /// Whether a body named in `names` is hidden, locked or see-through, or was hidden or shown
+    /// before Isolate: what [`Session::forget_deleted_bodies`] would forget of it.
+    pub(crate) fn has_display_of(&self, names: &std::collections::BTreeSet<String>) -> bool {
+        let visibility = &self.visibility;
+        let listed = |list: &[String]| list.iter().any(|n| names.contains(n));
+        if listed(&visibility.hidden_bodies)
+            || listed(&visibility.locked_bodies)
+            || visibility.before_isolate.as_ref().is_some_and(|before| listed(&before.hidden_bodies) || !before.shown_bodies.is_disjoint(names))
+        {
+            return true;
+        }
+        let mut opacity = (*visibility.opacity).clone();
+        opacity.rename_bodies(&Default::default(), names);
+        opacity != *visibility.opacity
     }
 
     /// Forget how the bodies shown under the names `gone` were shown, whoever has the names now.
     pub(crate) fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
-        if gone.is_empty() {
+        self.follow_display_of(gone, &Default::default());
+    }
+
+    /// What is hidden, locked or see-through by name goes with the bodies `gone` and follows those
+    /// `moved` to another name.
+    fn follow_display_of(&mut self, gone: &std::collections::BTreeSet<String>, moved: &std::collections::BTreeMap<String, String>) {
+        if gone.is_empty() && moved.is_empty() {
             return;
         }
+        let follow = |n: &mut String| match moved.get(n) {
+            Some(new) => {
+                n.clone_from(new);
+                true
+            }
+            None => !gone.contains(n),
+        };
         let visibility = &mut self.visibility;
-        visibility.hidden_bodies.retain(|n| !gone.contains(n));
-        visibility.locked_bodies.retain(|n| !gone.contains(n));
-        self.bodies_hidden_together.retain(|n| !gone.contains(n));
+        visibility.hidden_bodies.retain_mut(follow);
+        visibility.locked_bodies.retain_mut(follow);
+        let mut together: Vec<String> = std::mem::take(&mut self.bodies_hidden_together).into_iter().collect();
+        together.retain_mut(follow);
+        self.bodies_hidden_together = together.into_iter().collect();
         if let Some(before) = visibility.before_isolate.as_mut() {
-            before.hidden_bodies.retain(|n| !gone.contains(n));
-            before.shown_bodies.retain(|n| !gone.contains(n));
+            before.hidden_bodies.retain_mut(follow);
+            let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();
+            shown.retain_mut(follow);
+            before.shown_bodies = shown.into_iter().collect();
         }
         // Only the live percentages: a copy's start (`opacity_base`) keeps them, so that taking the
         // copy in sees the removal (`accept_computed`).
         {
             let set = &mut self.visibility.opacity;
             let mut opacity = (**set).clone();
-            opacity.rename_bodies(&Default::default(), gone);
+            opacity.rename_bodies(moved, gone);
             if opacity != **set {
                 *set = std::sync::Arc::new(opacity);
             }
@@ -1031,12 +1069,18 @@ impl Session {
         }
     }
 
+    /// Whether an exploded view shows a part elsewhere than the design has it: not one whose parts were all moved
+    /// since, whose placements stay in [`Session::exploded`] until the view is left.
+    pub fn shown_apart(&self) -> bool {
+        self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m))
+    }
+
     /// The occurrence moves of the design not captured yet: `pending_moves` without the
     /// placements the exploded view shows ([`Session::exploded`]), which are display only. An
     /// entry the exploded view put there and nothing has moved since is left out; one moved since
     /// (dragged, played) is a move like any other.
     pub fn uncaptured_moves(&self) -> std::borrow::Cow<'_, std::collections::BTreeMap<u64, Mat>> {
-        if !self.pending_moves.iter().any(|(id, m)| self.exploded.get(id) == Some(m)) {
+        if !self.shown_apart() {
             return std::borrow::Cow::Borrowed(&self.pending_moves);
         }
         std::borrow::Cow::Owned(self.pending_moves.iter().filter(|(id, m)| self.exploded.get(id) != Some(*m)).map(|(id, m)| (*id, *m)).collect())

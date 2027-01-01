@@ -4019,6 +4019,8 @@ fn conversation_in_viewport(
             p.text = text;
             // The words were edited: they are what is asked now.
             p.request = None;
+            p.from_control = false;
+            p.control_tab = None;
             p.regroup();
             chat.chips_version += 1;
         }

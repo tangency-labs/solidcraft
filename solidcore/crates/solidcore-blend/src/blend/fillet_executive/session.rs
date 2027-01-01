@@ -121,6 +121,7 @@ pub use own_sections::{chains_by_own_sections, without_own_sections};
 mod piecewise;
 mod planar_bands;
 mod planned_end;
+mod square_ends;
 pub(crate) mod support_plan;
 mod surface;
 mod tangent_rollover;
@@ -3784,6 +3785,31 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                // (tangency-labs/solidcraft#40916) an End on a face that leans away from the edge
+                // and that carried on takes the round's whole edge: square to the edge instead
+                if let &[edgeuse] = edgeuses.as_slice() {
+                    let object =
+                        FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(edgeuse));
+                    let solver = match executive.fillet_solver_of_edgeuse(object) {
+                        Some(FilletObject::Solver(id)) => {
+                            solvers.get_mut(id.0 as usize).and_then(Option::as_mut)
+                        }
+                        _ => None,
+                    };
+                    if let Some(solver) = solver {
+                        let blended = |eu| {
+                            let object =
+                                FilletObject::Topology(FilletBody::Target, EntityRef::Edgeuse(eu));
+                            executive.fillet_solver_of_edgeuse(object).is_some()
+                        };
+                        if square_ends::ends_past_edge(k, target, &corner, solver, &blended)? {
+                            corner.kind = FilletCornerKind::NByTwo;
+                            if let Some(blend) = corner.blend.as_mut() {
+                                blend.end = crate::blend::blend_corner::BlendEnd::Capped;
+                            }
+                        }
+                    }
+                }
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -8932,21 +8958,46 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         k: &Kernel,
         corner: FilletObject,
         fitting: &[FilletObject],
-    ) -> Result<Option<(FilletObject, FilletObject)>> {
+    ) -> Result<Vec<[FilletObject; 2]>> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
         };
         let Some(corner) = self.corners.get(id.0 as usize) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        // Mitres and tight bridges require a shared construction in both tries.
+        // Equal-radius multi-edge vertex corners (`Ball` and `SupportBall`) require all their
+        // blended edges together in one pass: splitting them across passes replaces the corner
+        // ball with a mitre plus an ending cylinder (missing sphere patch and extra material), or
+        // destroys the vertex before the remaining edges run.
+        if corner
+            .blend
+            .is_some_and(|blend| blend.is_ball() || blend.is_support_ball())
+        {
+            if !fitting.is_empty() {
+                return Ok(Vec::new());
+            }
+            let blended = self.geometry_corner_blended_edges(FilletObject::Corner(id))?;
+            let Some(&first) = blended.first() else {
+                return Ok(Vec::new());
+            };
+            return Ok(blended
+                .iter()
+                .skip(1)
+                .map(|&other| [first, other])
+                .collect());
+        }
+        // Mitres, swept turns and tight bridges require a shared construction in both tries.
         // With no fitting edges, report only those mandatory pairs. Fitting
         // tangent joins with tilted side seams are additional retry candidates:
         // their untrimmed rails do not prove the joined construction will build.
         let coupled = corner.tight_corner.is_some()
-            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+            || (corner.corner_type() == FilletCornerType::NByTwo
+                && (corner.is_mitre()
+                    || corner
+                        .blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)));
         if !coupled && (fitting.is_empty() || !corner.is_tangent_corner()) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let (first, second) = corner.filleted_edgeuses()?;
         let edge = |edgeuse| -> Result<FilletObject> {
@@ -8957,14 +9008,18 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 EntityRef::Edge(edge),
             ))
         };
-        let pair = (edge(first)?, edge(second)?);
+        let pair = [edge(first)?, edge(second)?];
         if coupled {
-            return Ok(Some(pair));
+            return Ok(vec![pair]);
         }
-        if !fitting.contains(&pair.0) || !fitting.contains(&pair.1) {
-            return Ok(None);
+        if !fitting.contains(&pair[0]) || !fitting.contains(&pair[1]) {
+            return Ok(Vec::new());
         }
-        Ok((!corner.join_has_square_side_seams(k, self.target)?).then_some(pair))
+        Ok(if corner.join_has_square_side_seams(k, self.target)? {
+            Vec::new()
+        } else {
+            vec![pair]
+        })
     }
     fn geometry_corner_blended_edges(&self, corner: FilletObject) -> Result<Vec<FilletObject>> {
         let FilletObject::Corner(id) = corner else {

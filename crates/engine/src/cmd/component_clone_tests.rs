@@ -3880,3 +3880,202 @@ fn a_hole_following_a_bolt_parameter_is_pasted_at_its_size() {
         assert_eq!(sizes, ["M4"], "{target_screw:?}");
     }
 }
+
+/// The curves a sketch links to a cylinder of radius 10 mm and height 40 mm placed at x = 100 mm, as (command, what it is
+/// given, the height the curve ends at, whether it follows the cylinder's height). `Include 3D Geometry` keeps the
+/// placement by its path, the others by the name the world gives its body.
+fn curves_on(body: &str) -> [(&'static str, Value, f64, bool); 4] {
+    [
+        ("sketch.helix", json!({"face": [100, 10, 5], "turns": 3, "body": body}), 40.0, true),
+        ("sketch.isoparametric_curve", json!({"face": [100, 10, 5], "direction": "v", "body": body}), 40.0, true),
+        (
+            "surface.offset_curve",
+            json!({"face": [100, 10, 5], "body": body, "from": {"edge": [110, 0, 40], "body": body}, "distance": 5}),
+            35.0,
+            false,
+        ),
+        ("sketch.include_3d", json!({"refs": [{"edge": [110, 0, 40], "body": body}]}), 40.0, true),
+    ]
+}
+
+/// `Asm` with two placements of `Part`, a cylinder, the second 100 mm along X: `Asm`, its placement and the second.
+fn assembly_of_two_bars(s: &mut Session) -> (u64, u64, u64) {
+    let asm = component(s, "Asm");
+    component(s, "Part");
+    run(s, "solid.cylinder", json!({"radius": 10, "height": 40, "base": [0, 0, 0], "name": "Bar"}));
+    run(s, "component.activate", json!({"component": asm}));
+    let second = run(s, "occurrence.copy", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(asm).unwrap().id;
+    (asm, placed, second)
+}
+
+/// A 3D sketch in `Asm` with one linked curve.
+fn draw_in_assembly(s: &mut Session, asm: u64, (command, given, ..): &(&str, Value, f64, bool)) {
+    run(s, "component.activate", json!({"component": asm}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+    run(s, "sketch.options", json!({"sketch_3d": true}));
+    run(s, command, given.clone());
+    run(s, "sketch.finish", json!({}));
+    run(s, "component.activate", json!({"component": "root"}));
+}
+
+/// How high the linked curves of the only sketch in `component` end. They all have their source.
+fn curves_end_at(s: &mut Session, component: u64) -> f64 {
+    let id = s.doc.features.iter().find(|f| f.component == component && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let r = run(s, "sketch.inspect", json!({"sketch": id}));
+    assert!(r["links"].as_array().unwrap().iter().all(|link| link["lost"] != json!(true)), "{r}");
+    assert_eq!(s.model.results.iter().find(|r| r.id == id).unwrap().warning, None);
+    let ends = r["wires"].as_array().unwrap().iter().flat_map(|w| [w["start"][2].as_f64().unwrap(), w["end"][2].as_f64().unwrap()]);
+    ends.fold(f64::NEG_INFINITY, f64::max)
+}
+
+fn set_bar_height(s: &mut Session, bar: &str, height: f64) {
+    run(s, "timeline.redefine", json!({"feature": bar, "command": "solid.cylinder", "params": {"radius": 10, "height": height, "base": [0, 0, 0]}}));
+}
+
+/// #45516: a curve linked to a further placement of a part in the copied assembly is linked to the same placement in
+/// the copy: it follows the copy's part and not the original's. The copy lost it before.
+#[test]
+fn paste_new_takes_a_curve_on_a_further_placement_along() {
+    for case in curves_on("Body1 (Asm:1/Part:2)") {
+        let mut s = Session::default();
+        let (asm, _, second) = assembly_of_two_bars(&mut s);
+        draw_in_assembly(&mut s, asm, &case);
+        let (command, _, end, follows) = case;
+        let r = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 100, 0]}));
+        assert_eq!(r["notices"], json!([]), "{command}");
+        let copy = r["component"].as_u64().unwrap();
+        near(curves_end_at(&mut s, copy), end);
+        if !follows {
+            continue;
+        }
+        set_bar_height(&mut s, "Bar", 60.0);
+        near(curves_end_at(&mut s, asm), 60.0);
+        near(curves_end_at(&mut s, copy), 40.0);
+        set_bar_height(&mut s, "Bar (2)", 50.0);
+        near(curves_end_at(&mut s, asm), 60.0);
+        near(curves_end_at(&mut s, copy), 50.0);
+        // A projection goes with the placement it was made on.
+        if command == "sketch.include_3d" {
+            let copied_second = s.doc.occurrences.iter().filter(|o| o.parent == copy).nth(1).unwrap().id;
+            run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 0, 7]}));
+            near(curves_end_at(&mut s, asm), 67.0);
+            near(curves_end_at(&mut s, copy), 50.0);
+            run(&mut s, "occurrence.move", json!({"occurrence": copied_second, "translate": [0, 0, 5]}));
+            near(curves_end_at(&mut s, asm), 67.0);
+            near(curves_end_at(&mut s, copy), 55.0);
+        }
+    }
+}
+
+/// #45516: such an assembly is pasted into another design, also where one with the same names is there already. It was
+/// refused, or its curve was lost.
+#[test]
+fn a_curve_on_a_further_placement_is_pasted_into_another_design() {
+    for case in curves_on("Body1 (Asm:1/Part:2)") {
+        let mut source = Session::default();
+        let (asm, placed, _) = assembly_of_two_bars(&mut source);
+        draw_in_assembly(&mut source, asm, &case);
+        let (command, _, end, follows) = case;
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&source, Vec::new(), vec![vec![placed]]).unwrap())),
+            ..Session::default()
+        };
+        let mut pasted = Vec::new();
+        for _ in 0..2 {
+            let r = run(&mut target, "component.paste_from_design", json!({}));
+            let root = r["paths"][0][0].as_u64().unwrap();
+            pasted.push(target.doc.occurrences.iter().find(|o| o.id == root).unwrap().component);
+        }
+        for copy in &pasted {
+            near(curves_end_at(&mut target, *copy), end);
+        }
+        if follows {
+            set_bar_height(&mut target, "Bar (2)", 60.0);
+            near(curves_end_at(&mut target, pasted[0]), 40.0);
+            near(curves_end_at(&mut target, pasted[1]), 60.0);
+        }
+        assert!(target.model.results.iter().all(|r| r.error.is_none()), "{command}");
+    }
+}
+
+/// The assembly inside a component that is placed twice, copied from the second of those: the copy's curve is on its
+/// own second part, where its sketch is read.
+#[test]
+fn a_curve_on_a_further_placement_is_copied_in_its_parents_second_placement() {
+    for case in curves_on("Body1 (Parent:1/Asm:1/Part:2)") {
+        let mut s = Session::default();
+        let parent = component(&mut s, "Parent");
+        let (asm, placed, _) = assembly_of_two_bars(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let second =
+            run(&mut s, "occurrence.copy", json!({"component": parent, "parent": 0, "translate": [0, 200, 0]}))["occurrence"].as_u64().unwrap();
+        draw_in_assembly(&mut s, asm, &case);
+        let (command, _, end, follows) = case;
+        let r =
+            run(&mut s, "component.paste_new", json!({"component": asm, "occurrence": placed, "path": [second, placed], "translate": [0, 100, 0]}));
+        assert_eq!(r["notices"], json!([]), "{command}");
+        let copy = r["component"].as_u64().unwrap();
+        // A projection keeps its placements by their paths: they go through the parent's second one, as the copy does.
+        if command == "sketch.include_3d" {
+            let root = r["occurrence"].as_u64().unwrap();
+            let bar = s.doc.occurrences.iter().filter(|o| o.parent == copy).nth(1).unwrap().id;
+            let sketch = s.doc.features.iter().find_map(|f| match &f.kind {
+                solidcraft_doc::FeatureKind::Sketch { sketch, .. } if f.component == copy => Some(sketch),
+                _ => None,
+            });
+            let placement = sketch.unwrap().links[0].placement.as_ref().unwrap();
+            assert_eq!((&placement.source, &placement.author), (&vec![second, root, bar], &vec![second, root]));
+        }
+        near(curves_end_at(&mut s, copy), end);
+        if follows {
+            set_bar_height(&mut s, "Bar (2)", 50.0);
+            near(curves_end_at(&mut s, asm), 40.0);
+            near(curves_end_at(&mut s, copy), 50.0);
+        }
+    }
+}
+
+/// A curve on a placement that isn't in the copied one stays with the original, which Paste New says and Paste from
+/// Another Design refuses: the part placed beside the assembly, and the part in the assembly's second placement.
+#[test]
+fn a_curve_on_a_placement_outside_the_copy_stays_outside() {
+    for (placed_too, body, face) in [("Part", "Body1 (Part:3)", [0, -90, 5]), ("Asm", "Body1 (Asm:2/Part:1)", [0, -90, 5])] {
+        let mut s = Session::default();
+        let (asm, placed, _) = assembly_of_two_bars(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": placed_too, "parent": 0, "translate": [0, -100, 0]}));
+        draw_in_assembly(&mut s, asm, &("sketch.helix", json!({"face": face, "turns": 3, "body": body}), 40.0, true));
+        let mut target = Session {
+            foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![placed]]).unwrap())),
+            ..Session::default()
+        };
+        let refused = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+        assert!(refused.contains(&format!("Lines uses linked body {body}")), "{refused}");
+        let r = run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
+        assert_eq!(r["notices"], json!([format!("Lines retains external linked body {body}")]));
+    }
+}
+
+/// A disc extruded from the rim of the second part, projected. With that part moved but not captured, the original's
+/// disc still stands where the part was, and the copy is made with the disc there as well. Once the move is captured the
+/// disc goes along, and so does the copy's: that paste was refused, as the copy's disc stayed behind.
+#[test]
+fn a_disc_on_a_projected_rim_is_copied_with_the_part_moved() {
+    for (capture, moved) in [(false, 0.0), (true, 50.0)] {
+        let mut s = Session::default();
+        let (asm, _, second) = assembly_of_two_bars(&mut s);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rim"}));
+        run(&mut s, "sketch.project", json!({"refs": [{"edge": [110, 0, 40], "body": "Body1 (Asm:1/Part:2)"}]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Rim", "distance": -5, "operation": "new", "body_name": "Disc"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [0, 50, 0], "capture": capture}));
+        run(&mut s, "component.paste_new", json!({"component": asm, "translate": [0, 300, 0]}));
+        let r = run(&mut s, "inspect.measure", json!({}));
+        for (disc, beside) in [("Disc", 0.0), ("Disc (2)", 300.0)] {
+            let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == json!(disc)).unwrap();
+            near(body["center_of_mass"][1].as_f64().unwrap(), beside + moved);
+        }
+    }
+}
