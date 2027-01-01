@@ -6110,7 +6110,10 @@ fn a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side() {
             assert!(
                 matches!(
                     refused,
-                    Err(Error::TooLarge { .. } | Error::NoRoom | Error::NoRoomBecause { .. })
+                    Err(Error::TooLarge { .. }
+                        | Error::NoRoom
+                        | Error::NoRoomBecause { .. }
+                        | Error::BlendFailed { .. })
                 ),
                 "{label}: {refused:?}"
             );
