@@ -689,6 +689,39 @@ mod tests {
         }
     }
 
+    /// Link ids count per sketch. Repair Link left with Esc and started again in another sketch
+    /// (Repeat Last Command) changes no link there.
+    #[test]
+    fn a_repair_left_in_one_sketch_changes_no_link_of_another() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Block"})).unwrap();
+        let mut project = |source: serde_json::Value| {
+            let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":30})).unwrap()["sketch"].as_u64().unwrap();
+            let made = h.app.run("sketch.project", json!({ "refs": [source] })).unwrap();
+            let link = made["links"][0]["link"].as_str().unwrap().to_string();
+            h.app.finish_sketch();
+            (sketch, link)
+        };
+        let (first, link) = project(json!({"body":"Block"}));
+        let (second, same) = project(json!({"body":"Block","face":[20,15,20]}));
+        assert_eq!(link, same, "both sketches number their links alike");
+        h.app.edit_sketch(first);
+        crate::sketch_tools::start_repair(&mut h.app, &link);
+        h.app.finish_sketch();
+
+        h.app.edit_sketch(second);
+        h.app.start("sketch.repair_link");
+        h.settle();
+        h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 20.0);
+        h.app.cam.distance = 200.0;
+        let before = h.app.session.doc.sketch(second).unwrap().link(&link).unwrap().source.clone();
+        let at = h.call("ui.at", json!({"world":[20,15,20]}))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.doc.sketch(second).unwrap().link(&link).unwrap().source, before);
+    }
+
     /// The body clicked on one placement of a part is read at that placement.
     #[test]
     fn a_body_projection_is_repaired_from_the_placement_clicked() {

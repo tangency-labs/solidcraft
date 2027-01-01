@@ -159,6 +159,9 @@ thread_local! {
 
 /// What Repair Link works on.
 struct Repair {
+    /// The design (`Session::uid`) and the sketch the link is in: every sketch has its own `j1`, and
+    /// Repeat can start the tool again in another one.
+    sketch: (u64, Option<u64>),
     link: String,
     /// The link was made from a whole body, so a click gives it a body again (#46022).
     body: bool,
@@ -2125,7 +2128,8 @@ pub(crate) fn start_repair(app: &mut SolveApp, link: &str) {
     use solidcraft_engine::sketch::LinkSource;
     let source = active_sketch(app).and_then(|id| app.session.doc.sketch(id).ok()).and_then(|sk| sk.link(link)).map(|l| &l.source);
     let body = matches!(source, Some(LinkSource::Body { .. } | LinkSource::FeatureBodies { .. }));
-    REPAIR.with(|r| *r.borrow_mut() = Some(Repair { link: link.to_string(), body }));
+    let sketch = (app.session.uid, active_sketch(app));
+    REPAIR.with(|r| *r.borrow_mut() = Some(Repair { sketch, link: link.to_string(), body }));
     app.start("sketch.repair_link");
 }
 
@@ -2480,7 +2484,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                     }
                 }
                 "sketch.repair_link" => {
-                    let Some(link) = REPAIR.with(|r| r.borrow().as_ref().map(|r| r.link.clone())) else { return };
+                    let here = (app.session.uid, active_sketch(app));
+                    let link = REPAIR.with(|r| r.borrow().as_ref().filter(|r| r.sketch == here).map(|r| r.link.clone()));
+                    let Some(link) = link else { return };
                     if app.run(cmd, json!({"link": link, "ref": r})).is_ok() {
                         REPAIR.with(|r| *r.borrow_mut() = None);
                         app.set_status(tr!("sketch.projection_repaired"), false);
