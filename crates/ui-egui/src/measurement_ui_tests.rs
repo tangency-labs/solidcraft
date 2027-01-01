@@ -1120,7 +1120,7 @@ fn keep_saves_the_value_of_its_row_with_the_design() {
         ("max", "max_distance", "Farthest distance 1", &r["max"]),
     ];
     for (i, (row, value, name, number)) in rows.into_iter().enumerate() {
-        press(&mut h, &format!("measure:keep:{row}"));
+        press_in_measure(&mut h, &format!("measure:keep:{row}"));
         assert_eq!(kept_in_design(&h).last(), Some(&(name.to_owned(), value.to_owned())), "{row}: {:?}", h.app.status);
         assert_eq!(h.app.session.undo.len(), undo + i + 1, "one undo step each");
         let list = h.app.run("measurement.list", json!({})).unwrap();
@@ -1459,7 +1459,6 @@ fn mill_action(h: &mut Harness, name: &str) {
     press_in_measure(h, &key);
 }
 
-#[cfg(feature = "solidcore")]
 fn press_in_measure(h: &mut Harness, key: &str) {
     // Only the visible part of an action is clickable. Bring it into the card.
     for _ in 0..24 {
