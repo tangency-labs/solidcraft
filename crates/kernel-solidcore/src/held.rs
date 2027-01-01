@@ -936,6 +936,9 @@ mod tests {
         assert_eq!(mesh.tri_face, [0, 1, 2, 3]);
         // A sixth of 1 by 2 by 3.
         assert!((mesh.measure().volume - 1.0).abs() < 1e-12, "{}", mesh.measure().volume);
+        // The origins that older versions saved aren't looked for on them: those lie on the record's.
+        let refused = Body::held(Arc::new(Corner { left_out: 0, counted: true })).saved_joint_face_centres(0.1).unwrap_err().to_string();
+        assert!(refused.contains("gives no record"), "{refused}");
         // Nor does a kernel that says nothing of its faces get a file with nothing in it.
         for (left_out, counted) in [(1, true), (4, true), (4, false)] {
             let refused = of(left_out, counted).map(|_| ()).unwrap_err().to_string();
