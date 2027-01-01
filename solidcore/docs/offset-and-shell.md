@@ -1759,6 +1759,17 @@ opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
 `solidcore-ops/src/offset/tests.rs`).
 
+A sphere read back from a record can end a rounding short of its poles, and two pieces of a dome
+split near a pole are not merged on it. Where a wall still lacks its crossing, they are joined on
+that sphere made exact. And where seams and splits cut a dome's rim in four pieces or more, a piece
+across from the one looked at, which it does not touch, is part of that rim and no edge in its way
+(`rim_pieces`, `reach/opening.rs`). Both are asked for by a shell alone (`Kernel::whole_rims`). One
+that is refused where either changed something is made again without them, and what comes of that is
+the answer, its refusal too: the ways tried next in `thin_features.rs` hang on the reason
+(`a_dome_split_upright_at_any_angle_keeps_its_rim`,
+`a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
+`solidcore-ops/src/offset/tests.rs`).
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
