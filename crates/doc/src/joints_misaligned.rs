@@ -4,6 +4,7 @@
 //! where the parts stand, and is kept as the joint's lateral offset for the solver to close.
 
 use super::*;
+use cad_geom::misaligned_holes::hole_offset;
 
 /// The lateral offset of each misaligned concentric constraint, by index into the joints, as the
 /// holes are now. A gap larger than the constraint allows gives no offset, so it stays a conflict.
@@ -13,7 +14,10 @@ use super::*;
 /// between them equally.
 pub fn misalignment_offsets(doc: &Document, st: &ModelState) -> Vec<(usize, [f64; 2])> {
     let joints = &doc.assembly.joints;
-    let concentric = |j: &Joint| j.constraint == Some(Constraint::Concentric) && !j.suppressed;
+    // A constraint waiting for a rolled-back Capture Position marker is not solved, so it is no
+    // reference either.
+    let waiting = doc.joints_waiting_for_marker();
+    let concentric = |j: &Joint| j.constraint == Some(Constraint::Concentric) && !j.suppressed && !waiting.contains(&j.id);
     let side = |o: &JointOrigin| o.occurrences().collect::<Vec<_>>();
     let same_parts = |x: &Joint, y: &Joint| {
         let (a, b) = (side(&y.a), side(&y.b));
@@ -32,39 +36,27 @@ pub fn misalignment_offsets(doc: &Document, st: &ModelState) -> Vec<(usize, [f64
 
 /// The offset `j` needs among the constraints `set` between its two parts, and its length.
 fn offset_of(doc: &Document, st: &ModelState, j: &Joint, set: &[&Joint]) -> Option<([f64; 2], f64)> {
-    let (exact, clock) = (*set.first()?, *set.get(1)?);
+    let exact = *set.first()?;
     // A constraint's origins on the parts that hold `j`'s side a and side b.
     let ordered = |k: &'_ Joint| if k.a.occurrences().eq(j.a.occurrences()) { (k.a.clone(), k.b.clone()) } else { (k.b.clone(), k.a.clone()) };
     let frame = |o: &JointOrigin| resolve_origin(doc, st, o).ok();
     let column = |m: &Mat, k: usize| Vec3::new(m[k][0], m[k][1], m[k][2]);
+    let axis = |m: Mat| (column(&m, 3), column(&m, 2));
     let (datum_a, datum_b) = ordered(exact);
-    let (datum_a, datum_b) = (frame(&datum_a)?, frame(&datum_b)?);
-    // From the exact constraint's axis to `k`'s, on each part.
-    let apart = |k: &Joint| {
+    let (datum_a, datum_b) = (axis(frame(&datum_a)?), axis(frame(&datum_b)?));
+    let (mut others, mut own) = (Vec::new(), None);
+    for k in &set[1..] {
         let (a, b) = ordered(k);
-        let radial = |o: &JointOrigin, datum: &Mat| {
-            let (d, z) = (column(&frame(o)?, 3) - column(datum, 3), column(datum, 2));
-            Some(d - z * d.dot(z))
-        };
-        Some((radial(&a, &datum_a)?, radial(&b, &datum_b)?))
-    };
-    let (clock_a, clock_b) = apart(clock)?;
-    let (len_a, len_b) = (clock_a.length(), clock_b.length());
-    if len_a <= CONFLICT_MM || len_b <= CONFLICT_MM {
+        let (Some(a), Some(b)) = (frame(&a), frame(&b)) else { continue };
+        if k.id == j.id {
+            own = Some(others.len());
+        }
+        others.push((column(&a, 3), column(&b, 3)));
+    }
+    if own.is_none() && j.id != exact.id {
         return None;
     }
-    let (u_a, u_b) = (clock_a * (1.0 / len_a), clock_b * (1.0 / len_b));
     let datums = matches!(exact.a.snap, Snap::Plane { .. } | Snap::Axis { .. }) && matches!(exact.b.snap, Snap::Plane { .. } | Snap::Axis { .. });
-    let n_a = column(&datum_a, 2);
-    let n_b = column(&datum_b, 2) * if exact.flip != datums { 1.0 } else { -1.0 };
-    let shared = exact.misalignment.is_some();
-    let mut d = if shared { u_a * ((len_a - len_b) / 2.0) } else { Vec3::new(0.0, 0.0, 0.0) };
-    if j.id != exact.id {
-        let (v_a, v_b) = apart(j)?;
-        // Part b's hole as part a sees it once the parts are turned onto each other.
-        let turned = u_a * v_b.dot(u_b) + n_a.cross(u_a) * v_b.dot(n_b.cross(u_b));
-        d = d + turned - v_a;
-    }
-    let own = frame(&j.a)?;
-    Some(([d.dot(column(&own, 0)), d.dot(column(&own, 1))], d.length()))
+    let m = frame(&j.a)?;
+    hole_offset(datum_a, datum_b, exact.flip == datums, &others, own, exact.misalignment.is_some(), [column(&m, 0), column(&m, 1)], CONFLICT_MM)
 }

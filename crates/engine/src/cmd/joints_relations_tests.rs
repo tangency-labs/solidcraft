@@ -1579,6 +1579,19 @@ fn a_misaligned_concentric_takes_a_small_gap_between_hole_spacings() {
     assert!(e.contains("misalignment"), "{e}");
 }
 
+/// A second constraint on the exact hole gives no turn: the next hole off its axis does.
+#[test]
+fn a_misaligned_concentric_looks_past_a_second_constraint_on_the_exact_hole() {
+    let (base, lid): ([[f64; 2]; 2], [[f64; 2]; 2]) = ([[0.0, 0.0], [50.0, 0.0]], [[0.0, 0.0], [50.02, 0.0]]);
+    let mut s = drilled(&base, &lid);
+    pin(&mut s, &base, &lid, 0, json!({}));
+    pin(&mut s, &base, &lid, 0, json!({}));
+    let r = pin(&mut s, &base, &lid, 1, json!({"misalignment": 0.05}));
+    assert!(clean(&r), "{r}");
+    let gap = hole_gap(&s, &base, &lid, 1);
+    assert!((gap - 0.02).abs() < 1e-4, "{gap}");
+}
+
 /// Three holes, each off a different way: the second turns the part about the first, and the third
 /// is left as far apart as that turn leaves it. The gap is worked out again when a hole moves.
 #[test]
