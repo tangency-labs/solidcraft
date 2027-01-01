@@ -5648,6 +5648,7 @@ fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
         let mut d = h.app.dialog.clone().unwrap();
         d.inputs[1].items = vec![edge];
         type_distance(&mut d, "20 mm");
+        let expected = picked_direction(&h.app, &d).unwrap() * 20.0;
         if free {
             switch_type(&h.app, &mut d, FREE);
         } else {
@@ -5657,7 +5658,7 @@ fn changing_the_direction_or_type_keeps_the_move_along_a_picked_edge() {
         let Kind::Move { x, .. } = &d.kind else { panic!("not a move") };
         assert_eq!(x, "0 mm");
         apply_rotate(&mut h, &d);
-        assert!((world_bounds(&h, "Slide").0.len() - 20.0).abs() < 1e-5, "free: {free}");
+        near(world_bounds(&h, "Slide").0, expected);
     }
 }
 
@@ -5991,7 +5992,12 @@ fn a_distance_without_a_direction_is_refused_after_an_earlier_turn() {
     type_distance(&mut d, "20 mm");
     let refused = crate::dialogs::apply_commands(&h.app, &d).unwrap_err();
     assert_eq!(refused, solidcraft_ui_text::tr_by_id("move.translate_direction_needed"));
-    assert_eq!(crate::dialogs::preview_commands(&h.app, &d).unwrap().len(), 1);
+    let preview = crate::dialogs::preview_commands(&h.app, &d).unwrap();
+    let [(id, params)] = preview.as_slice() else { panic!("expected one move: {preview:?}") };
+    assert_eq!(id, "solid.move");
+    let turn = transform(&h.app, params).unwrap();
+    near(apply_point(&turn, Vec3::ZERO), Vec3::ZERO);
+    near(apply_point(&turn, Vec3::X), Vec3::Y);
     type_distance(&mut d, "0 mm");
     apply_rotate(&mut h, &d);
     near(world_bounds(&h, "Slide").0, Vec3::new(-10.0, 0.0, 0.0));
