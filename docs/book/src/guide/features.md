@@ -138,14 +138,15 @@ gives, is not built, when its last good bead is what you see, or closes a space 
 galvanised part (below). The process textures and the beads'
 own colours are not shown while it is on, and nothing in the design changes. It checks the model
 against the limits the weld tool already reads; it says nothing about the weld that is made. Welds
-made into bodies keep their look and are not checked. Under the legend are the findings, the worst
+made into bodies keep their look and are not checked. The status pill at the top of the view counts the
+faults and notices. The card that opens from it has the legend, and under it the findings, the worst
 first: the weld, what was said of it, and the value beside the limit it is past. The button on a row
 selects its weld and frames it. Information that is the same on several welds is one row. A missing WPS is listed only once you have entered a weld procedure, in the design or in your own library. A fillet laid in lengths has a notice where the gaps between them are wider,
 or a length shorter, than EN 1993-1-8 or AWS D1.1 gives, with the load each limit is for. A weld at a lower ISO 5817 quality level than the design's execution
 class asks for (EN 1090-2, 7.6) has a notice, and what its record leaves empty (quality level,
 process, WPS) is listed as information; neither changes the weld. Where the **Finish** of welded parts
 says hot dip galvanised, **Check vent and drain holes** under the legend reads the hollow spaces the
-welds close, by ISO 14713-2, Annex A. A closed space with no hole, and two faces welded shut on each
+welds close, by ISO 14713-2, Annex A. Until then the pill says "Holes not read". A closed space with no hole, and two faces welded shut on each
 other all round, are red; holes that are too small or in the wrong place are yellow. (EN 1090-2, 10.6,
 excepts an overlap so small that the risk is not significant, but gives no size.) It is a warning
 only. On a large weldment it takes a while and can be stopped; what was read stays until a part or a

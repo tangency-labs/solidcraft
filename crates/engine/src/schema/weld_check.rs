@@ -21,6 +21,8 @@ pub enum WeldGrade {
 pub struct WeldCheckParams {
     /// True colours each weld's beads by its grade, false shows their own colours; left out, the command toggles them.
     pub enabled: Option<bool>,
+    /// True turns the check off, as `enabled: false` does: how a client ends any view status.
+    pub clear: Option<bool>,
     /// True reads the vent and drain holes of the welded parts whose finish says hot dip galvanised, while the check is
     /// on: in the background, and slow on a large weldment. Not while an exploded view shows the parts apart. False stops
     /// it.
@@ -28,7 +30,7 @@ pub struct WeldCheckParams {
 }
 
 /// How far the vent and drain holes of welded parts to be hot dip galvanised are read.
-#[derive(Clone, Copy, Debug, Serialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WeldVents {
     /// Not asked for since a part or a bead last changed: nothing is said of the holes.

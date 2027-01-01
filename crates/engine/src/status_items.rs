@@ -5,6 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::schema::surface_analysis::{ZebraLight, ZebraPattern};
+use crate::schema::weld_check::{WeldGrade, WeldVents};
 use crate::{Session, SurfaceAnalysis};
 
 /// Stable identity of an effect slot, retained when its analysis is replaced.
@@ -20,6 +21,8 @@ pub enum StatusId {
     /// Control Net Analysis shows faces' control nets: a slot of its own, beside the analyses
     /// that are on one at a time.
     ControlNet,
+    /// The Weld Check view colours the weld beads by their grade (#24180 W222).
+    WeldCheck,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -99,6 +102,15 @@ pub enum StatusSetting {
         /// Faces whose control nets are shown.
         face_count: usize,
     },
+    /// How many welds the check gives each grade ([`crate::schema::weld_check::WeldGrade`]).
+    WeldCheck {
+        ok: usize,
+        notice: usize,
+        fault: usize,
+        /// How far the vent and drain holes are read; left out where no part whose finish says hot dip galvanised is welded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vents: Option<WeldVents>,
+    },
 }
 
 /// An executable request that ends this effect, through the same command as other clients.
@@ -170,12 +182,14 @@ impl Session {
         let section = !self.section.is_empty();
         let isolate = self.visibility.before_isolate.is_some();
         let control_net = !self.control_nets.is_empty();
+        let weld_check = self.weld_check();
         self.status_activation.retain(|source| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
             StatusId::Section => section,
             StatusId::Isolate => isolate,
             StatusId::ControlNet => control_net,
+            StatusId::WeldCheck => weld_check,
         });
         self.status_order.clear();
         for item in &before {
@@ -190,6 +204,7 @@ impl Session {
                 StatusId::Section => !self.section.is_empty(),
                 StatusId::Isolate => self.visibility.before_isolate.is_some(),
                 StatusId::ControlNet => !self.control_nets.is_empty(),
+                StatusId::WeldCheck => self.weld_check(),
             };
             self.status_slot(id, active);
         }
@@ -207,7 +222,7 @@ impl Session {
             match source {
                 StatusId::SurfaceAnalysis => self.continuity.clear(),
                 StatusId::Continuity => self.analysis = None,
-                StatusId::Section | StatusId::Isolate | StatusId::ControlNet => {}
+                StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::WeldCheck => {}
             }
         }
         // A successful Continuity measurement may find only open boundaries and no seams.
@@ -217,7 +232,7 @@ impl Session {
         let active = |source: &StatusId| match source {
             StatusId::SurfaceAnalysis => shading,
             StatusId::Continuity => continuity,
-            StatusId::Section | StatusId::Isolate | StatusId::ControlNet => false,
+            StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::WeldCheck => false,
         };
         let remaining = if shading {
             Some(StatusId::SurfaceAnalysis)
@@ -226,7 +241,8 @@ impl Session {
         } else {
             None
         };
-        self.status_activation.retain(|id| matches!(id, StatusId::Section | StatusId::Isolate | StatusId::ControlNet) || active(id));
+        let apart = |id: &StatusId| matches!(id, StatusId::Section | StatusId::Isolate | StatusId::ControlNet | StatusId::WeldCheck);
+        self.status_activation.retain(|id| apart(id) || active(id));
         if let Some(id) = activated.filter(active) {
             self.status_activated(id);
         }
@@ -283,10 +299,19 @@ impl Session {
         let face_count = self.control_net_face_count();
         let control_net =
             (face_count > 0).then(|| item(StatusId::ControlNet, "inspect.control_net", StatusSetting::ControlNet { face_count }, false));
+        // Ended by inspect.weld_check {clear: true}. A fault asks for attention, so that no colour alone says so.
+        let weld_check = self.weld_check().then(|| {
+            let ((grades, _), vents) = self.weld_checked();
+            let count = |grade: WeldGrade| grades.values().filter(|g| **g == grade).count();
+            let (ok, notice, fault) = (count(WeldGrade::Ok), count(WeldGrade::Notice), count(WeldGrade::Fault));
+            let shown = item(StatusId::WeldCheck, "inspect.weld_check", StatusSetting::WeldCheck { ok, notice, fault, vents }, true);
+            StatusItem { kind: if fault > 0 { StatusKind::Attention } else { StatusKind::Mode }, ..shown }
+        });
         // Public effect fields can also be populated by embedders without command chronology.
         // Include those effects after recorded slots, without inventing or storing timestamps.
         let mut items = Vec::new();
-        let declared = [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate, StatusId::ControlNet];
+        let declared =
+            [StatusId::SurfaceAnalysis, StatusId::Continuity, StatusId::Section, StatusId::Isolate, StatusId::ControlNet, StatusId::WeldCheck];
         for id in self.status_order.iter().chain(declared.iter()) {
             let effect = match id {
                 StatusId::SurfaceAnalysis => &analysis,
@@ -294,6 +319,7 @@ impl Session {
                 StatusId::Section => &section,
                 StatusId::Isolate => &isolate,
                 StatusId::ControlNet => &control_net,
+                StatusId::WeldCheck => &weld_check,
             };
             if let Some(effect) = effect
                 && !items.iter().any(|item: &StatusItem| item.id == *id)
@@ -321,6 +347,7 @@ impl Session {
                             StatusId::Section => item.id == StatusId::Section,
                             StatusId::Isolate => item.id == StatusId::Isolate,
                             StatusId::ControlNet => item.id == StatusId::ControlNet,
+                            StatusId::WeldCheck => item.id == StatusId::WeldCheck,
                         }
                 })
                 .cloned()
@@ -336,7 +363,7 @@ impl Session {
     pub(crate) fn status_slot(&mut self, id: StatusId, active: bool) {
         if !active {
             self.status_order.retain(|slot| *slot != id);
-            if matches!(id, StatusId::Section | StatusId::ControlNet) {
+            if matches!(id, StatusId::Section | StatusId::ControlNet | StatusId::WeldCheck) {
                 self.status_activation.retain(|source| *source != id);
             }
         } else if !self.status_order.contains(&id) {

@@ -3,6 +3,7 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::weld_check::{WeldCheckParams, WeldChecked, WeldGrade};
 use crate::schema::{TypedContract, output_schema_for};
+use crate::status_items::StatusId;
 use crate::{Result, Session};
 use serde_json::Value;
 
@@ -18,7 +19,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Weld Check", crat
     .params(
         "enabled?: bool (omitted: toggle); colours each weld's beads by how it stands in the model: green nothing off, yellow a notice, red past \
          a standard's last limit, not built or with a closed space without a hole. vents?: bool: true reads the vent and drain holes of welded \
-         parts whose finish says hot dip galvanised (ISO 14713-2), slow on a large weldment and read only when asked, false stops that → \
+         parts whose finish says hot dip galvanised (ISO 14713-2), slow on a large weldment and read only when asked, false stops that. \
+         clear?: true turns the check off → \
          enabled, ok, notice, fault (how many welds of each), findings: [{weld, number, label?, rule, grade, \
          value?, limit?, unit?, source?, text}], the worst first, building?: true while beads are still being built, vents?: unread, reading \
          (ask again, without vents) or read, until a part or a bead changes. A check of the model, \
@@ -27,8 +29,15 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Weld Check", crat
 
 fn weld_check(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let enabled = params.enabled.unwrap_or(!s.weld_check());
+    if params.clear == Some(true) && params.enabled == Some(true) {
+        return Err(bad(CMD, "`clear` turns the check off: leave out `enabled`"));
+    }
+    let enabled = params.clear != Some(true) && params.enabled.unwrap_or(!s.weld_check());
     s.set_weld_check(enabled);
+    s.status_slot(StatusId::WeldCheck, enabled);
+    if enabled {
+        s.status_activated(StatusId::WeldCheck);
+    }
     // with no window that draws the beads nothing has built them; those a window is building are not waited for
     if enabled && !s.weld_beads_building() {
         let world = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
@@ -39,16 +48,16 @@ fn weld_check(s: &mut Session, p: &Value) -> Result<Value> {
         None if enabled => {}
         _ => s.stop_weld_vents(),
     }
-    let grades = s.weld_grades();
+    let ((grades, findings), vents) = s.weld_checked();
     let count = |grade: WeldGrade| grades.values().filter(|g| **g == grade).count();
     let checked = WeldChecked {
         enabled,
         ok: count(WeldGrade::Ok),
         notice: count(WeldGrade::Notice),
         fault: count(WeldGrade::Fault),
-        findings: s.weld_findings().to_vec(),
+        findings: findings.to_vec(),
         building: s.weld_beads_building(),
-        vents: s.weld_vents(),
+        vents,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(checked).map_err(|e| bad(CMD, e.to_string()))
