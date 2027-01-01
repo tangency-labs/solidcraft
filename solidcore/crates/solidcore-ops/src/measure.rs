@@ -96,30 +96,28 @@ impl Answer for Vec<(usize, [f64; 3])> {}
 impl Answer for Vec<[[f64; 3]; 2]> {}
 impl Answer for Vec<solidcore::query::FaceLineHit> {}
 
-/// A kernel measure that has a read-only form, under one lock of the body
-/// ([`read_else_edit`]): `read`, which leaves the body (and its proof) as it is; where the
-/// body lacks what the read needs (a UV trim curve, a trimmed cache's tree), which the kernel's
-/// read form finds before any work and answers `PreparationRequired`, `make` as [`with_body`]
-/// runs it, which makes them on the body as before. The two forms give the same answer where
-/// the body has them; the kernel's error is the measure's refusal ([`status`]) either way.
+/// A prepared body is read in place. A missing UV trim may widen an edge's
+/// tolerance when it is built (#45723), so prepare only a trial with the same
+/// entity IDs and independent surface caches. Keep the body locked throughout.
 ///
 /// # Errors
-/// As [`with_body`].
+/// As [`read_body`].
 fn read_else_make<T>(
     call: &'static str,
     body: &Body,
     read: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<T>,
     make: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<Result<T>> {
-    read_else_edit(
-        call,
-        body,
-        |k, b| match read(k, b) {
-            Err(solidcore::SolidError::PreparationRequired { .. }) => Ok(None),
-            r => Ok(Some(r.map_err(status))),
-        },
-        |k, b| Ok(make(k, b).map_err(status)),
-    )
+    read_body(call, body, |k, b| {
+        let result = match read(k, b) {
+            Err(solidcore::SolidError::PreparationRequired { .. }) => {
+                let mut trial = b.clone_for_trial_keeping_definitions()?;
+                make(k, &mut trial)
+            }
+            r => r,
+        };
+        Ok(result.map_err(status))
+    })
 }
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
