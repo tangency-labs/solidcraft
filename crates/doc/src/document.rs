@@ -1302,6 +1302,10 @@ pub struct TurnSeenFrom {
     /// None for the component the copied body is in, whichever that is by now; 0 for the root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component: Option<u64>,
+    /// A closer component holds both, but the edge was picked at another placement of it than the one
+    /// the body was copied from.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_placement: bool,
     /// That component's frame as the copied body saw it when it was copied.
     pub frame: crate::Mat,
 }

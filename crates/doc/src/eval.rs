@@ -13321,6 +13321,8 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // An occurrence put under another parent can keep its own transform, and its part then
         // stands at other places.
         doc.occurrences.iter().for_each(|o| (o.id, o.parent, o.component).hash(&mut h));
+        // The body or the edge can be put in another component that stands in the same place.
+        doc.features.iter().for_each(|f| (f.id, f.component).hash(&mut h));
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -48676,9 +48678,14 @@ fn move_turn_line(
     let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
     let bodies_frame = source.map(|b| body_world(doc, b));
     let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
-    // With the edge no longer in the component both were in, a copy goes as a move does.
-    let own = || source.map_or(0, |b| doc.model_body_component(b));
-    let seen_by_body = seen.and_then(|seen| seen_line(doc, seen, seen.component.unwrap_or_else(own), &on));
+    // With the edge no longer in the component both were in, or both in a closer one since, a copy
+    // goes as a move does.
+    let own = source.map_or(0, |b| doc.model_body_component(b));
+    let seen_by_body = seen.and_then(|seen| {
+        let component = seen.component.unwrap_or(own);
+        let stale = !seen.other_placement && placed_once(doc, own) && component_around(doc, &on, own) != Some(component);
+        seen_line(doc, seen, component, &on).filter(|_| !stale)
+    });
     let into_bodies = seen_by_body.map(|into| crate::mat_mul(&into, &found_frame)).or(into_bodies);
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
         Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
@@ -48718,6 +48725,25 @@ fn placement_around<'a>(doc: &Document, path: &'a [u64], component: u64) -> Opti
     (0..=path.len()).filter_map(|n| path.get(..n)).find(|p| component_at(doc, p) == Some(component))
 }
 
+/// The closest component around both the placement `path` and the component `own`.
+fn component_around(doc: &Document, path: &[u64], own: u64) -> Option<u64> {
+    component_at(doc, path).map(|component| doc.common_ancestor(component, own))
+}
+
+/// Whether the design has `component` in one place at most.
+fn placed_once(doc: &Document, component: u64) -> bool {
+    let mut at = component;
+    for _ in 0..1000 {
+        let mut placements = doc.occurrences.iter().filter(|o| o.component == at);
+        let Some(placement) = placements.next() else { return true };
+        if placements.next().is_some() {
+            return false;
+        }
+        at = placement.parent;
+    }
+    false
+}
+
 /// The world frame of the placement `path`, where the design has it: as a turn's edge is found
 /// ([`construction_state`]), without the pose of a flexible subassembly.
 fn designed_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
@@ -48743,7 +48769,7 @@ pub fn turn_seen_within(doc: &Document, st: &ModelState, f: &Feature, within: u6
     let on = placement_of_axis(doc, st, &cs, about, f.component);
     let into_body = seen_line(doc, seen, component, &on)?;
     let around = designed_frame(doc, placement_around(doc, &on, within)?)?;
-    Some(crate::document::TurnSeenFrom { component: Some(within), frame: crate::mat_mul(&into_body, &around) })
+    Some(crate::document::TurnSeenFrom { component: Some(within), frame: crate::mat_mul(&into_body, &around), ..*seen })
 }
 
 /// What the turn of a copy made now goes with ([`crate::document::TurnSeenFrom`]).
@@ -48791,7 +48817,12 @@ pub fn turn_seen_from(
         off(a.0).max(off(a.0 + a.1 * 100.0)) <= 1e-5
     };
     // The body's own component is not named: the body can be put in another one.
-    let named = |component: u64| (component != own).then_some(component);
+    let closest = component_around(doc, &on, own);
+    let goes_with = |component: u64, frame: Mat| crate::document::TurnSeenFrom {
+        component: (component != own).then_some(component),
+        other_placement: closest != Some(component),
+        frame,
+    };
     for n in (1..=on.len()).rev() {
         let Some(around) = on.get(..n) else { continue };
         let (Some(component), Some(here)) = (component_at(doc, around), designed_frame(doc, around)) else { continue };
@@ -48800,11 +48831,11 @@ pub fn turn_seen_from(
             if let (Some(a), Some(b)) = (as_seen_in(&picked, line), as_seen_in(&here, found))
                 && one_line(a, b)
             {
-                return Some(crate::document::TurnSeenFrom { component: named(component), frame: crate::mat_mul(&into_body, &picked) });
+                return Some(goes_with(component, crate::mat_mul(&into_body, &picked)));
             }
         }
     }
-    Some(crate::document::TurnSeenFrom { component: named(0), frame: into_body })
+    Some(goes_with(0, into_body))
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as

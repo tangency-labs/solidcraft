@@ -1850,6 +1850,33 @@ fn a_copy_turned_about_an_edge_keeps_it_when_its_features_move_to_another_compon
     assert_copy_at(&s, &copy, [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]], "moved to a part that stands elsewhere");
     edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
     assert_copy_at(&s, &copy, [[100.0, 110.0], [-6.0, 0.0], [0.0, 4.0]], "then the post moved");
+
+    // The root's post put in the block's part, or both in a new component: they then go 30 mm along Y
+    // together, and a copy of the root stays where it is.
+    for both in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+        run(&mut s, "solid.box", post);
+        let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+        let (mut into, mut together) = ("Part", part);
+        let mut features = vec![s.doc.find_feature("Post box").unwrap().id];
+        if both {
+            together = run(&mut s, "component.create", json!({"name": "Other", "grounded": false, "parent": 0}))["occurrence"].as_u64().unwrap();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            into = "Other";
+            features.push(s.doc.find_feature("Block box").unwrap().id);
+        }
+        run(&mut s, "component.move_features", json!({"features": features, "component": into}));
+        let at = [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]];
+        assert_copy_at(&s, &copy, at, into);
+        shift(&mut s, together, [0, 30, 0]);
+        assert_copy_at(&s, &copy, at, &format!("{into} moved with both"));
+        edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
+        assert_copy_at(&s, &copy, [[100.0, 110.0], at[1], at[2]], &format!("{into}, then the post moved"));
+    }
 }
 
 /// A component with such a copy in it, extracted to a design of its own: the copy turns about the
@@ -1880,5 +1907,25 @@ fn a_copy_turned_about_an_edge_keeps_it_in_an_extracted_component() {
         }
         assert_copy_at(&s, &copy, [edited, [-6.0, 0.0], [0.0, 4.0]], &format!("{name}, edited in its own design"));
     }
+    // The block also stands 100 mm along X in the assembly, and that one is copied about the first
+    // one's edge x = 10: x 20 - (100 to 110). With the block 4 mm long, x 8 - (100 to 104).
+    let mut s = Session::default();
+    let assembly = block_and_post_in_an_assembly(&mut s);
+    run(&mut s, "component.activate", json!({"component": "Assembly"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": "Part", "parent": assembly, "translate": [100, 0, 0]}));
+    let (first, second) =
+        (s.doc.occurrence_of(s.doc.find_feature("Block box").unwrap().component).unwrap().id, second["occurrence"].as_u64().unwrap());
+    let outer = s.doc.occurrence_of(assembly).unwrap().id;
+    let [near, far] = [first, second].map(|o| s.occurrence_bodies(&[outer, o], true).unwrap().remove(0));
+    let copy = copy_about_edge(&mut s, &far, &near, [10, 0], "180 deg");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    shift(&mut s, outer, [0, 20, 0]);
+    let path = dir.join("Twice.solidcraft");
+    run(&mut s, "component.extract", json!({"component": "Assembly", "path": path}));
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_copy_at(&s, &copy, [[-90.0, -80.0], [-6.0, 0.0], [0.0, 4.0]], "of a second placement");
+    edit(&mut s, "Block box", json!({"length": 4}));
+    assert_copy_at(&s, &copy, [[-96.0, -92.0], [-6.0, 0.0], [0.0, 4.0]], "of a second placement, edited in its own design");
     std::fs::remove_dir_all(&dir).unwrap();
 }
