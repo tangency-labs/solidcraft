@@ -594,8 +594,9 @@ impl State<'_> {
                     return q.dist(p.first().copied().unwrap_or_default());
                 }
                 let nurbs = self.nurbs(c);
-                // A general weighted spline has no Seg2 form. Its display chords pull an
-                // on-curve point off the spline, including points used as Break/Trim boundaries.
+                // A weighted spline is read from its record: one drawn in chords has no Seg2 form, and
+                // its display chords pull an on-curve point off the spline, including points used as
+                // Break/Trim boundaries.
                 if let Some(record) =
                     nurbs.as_ref().and_then(|n| self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)))
                 {
@@ -876,8 +877,8 @@ impl State<'_> {
         }
     }
     /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
-    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
-    /// as [`State::freeform_dist`] reads it.
+    /// exact pieces, or for a weighted spline from its rational curve, as
+    /// [`State::freeform_dist`] reads it.
     fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
         if let (Some(CurveKind::Spline { pts, control, periodic, degree, .. }), Some(n)) = (self.sk.curves.get(c).map(|c| &c.kind), self.nurbs(c)) {
             let p = self.spline_points(pts, *periodic && !*control);

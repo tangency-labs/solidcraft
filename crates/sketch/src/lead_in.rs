@@ -78,8 +78,8 @@ pub(crate) fn nurbs_at(points: &LeadInPoints, at: &dyn Fn(usize) -> Vec2) -> Opt
 }
 
 /// The round as a profile's segments: polynomial pieces a few billionths of its radius from it,
-/// joined as smoothly as it runs ([`LeadIn::pieces`]), [`Seg2`] having no weighted curve of its
-/// degree.
+/// joined as smoothly as it runs ([`LeadIn::pieces`]). A profile keeps these, not the exact weighted
+/// piece ([`Seg2::Rational`]) another spline of its degree has.
 pub(crate) fn segs_at(points: &LeadInPoints, at: &dyn Fn(usize) -> Vec2) -> Option<Vec<Seg2>> {
     let (corner, [a, b]) = (at(points.corner), points.ends().map(at));
     LeadIn::at(corner, a, b, points.reach).map(|round| round.pieces(corner, a, b).to_vec())
