@@ -1050,6 +1050,43 @@ fn section_chains(
     Ok((chains, ranges))
 }
 
+/// How far apart, against their size, two lengths may be and count as equal: well above the
+/// rounding of a length, which a connector moved by a hair changes, so it never decides.
+pub(super) const SAME_LENGTH: f64 = 1e-9;
+
+/// The place of the longest of `lengths`, the last of equal ones: equal within [`SAME_LENGTH`], as
+/// the two halves of a line are whatever the rounding of their ends, or with `by_rounding` to the
+/// last bit, as lofts saved before #38790 took them. `None` for no lengths.
+pub fn longest(lengths: impl Iterator<Item = f64> + Clone, by_rounding: bool) -> Option<usize> {
+    let most = lengths.clone().fold(0.0_f64, f64::max);
+    let least = if by_rounding {
+        most
+    } else {
+        most * (1.0 - SAME_LENGTH)
+    };
+    let mut found = None;
+    for (i, l) in lengths.enumerate() {
+        if found.is_none() || l >= least {
+            found = Some(i);
+        }
+    }
+    found
+}
+
+/// `runs` made tangent at their joints ([`smooth_joints`]) from `before`, with the weights of each
+/// run that had none back at exactly 1: a rounding off it, the skin would space its sections as it
+/// does weighted ones (#38790).
+fn without_new_weights(before: &[Vec<bool>], runs: &mut [Vec<Chain>]) {
+    for (plain, section) in before.iter().zip(runs) {
+        for (_, run) in plain.iter().zip(section).filter(|(plain, _)| **plain) {
+            let mut weights = run.spans.iter().flatten().map(|h| h[3]);
+            if weights.all(|w| (w - 1.0).abs() <= SAME_LENGTH) {
+                run.spans.iter_mut().flatten().for_each(|h| h[3] = 1.0);
+            }
+        }
+    }
+}
+
 /// The loft's sections as runs (see the module notes), every section with the same number, in
 /// order: the runs of each column on one degree and one knot vector where any of them is joined
 /// from several pieces, else each run as its piece was given (or its half). Open sections with
@@ -1066,10 +1103,15 @@ fn section_chains(
 /// between runs where every section is tangent but the sections' proportions differ, and those
 /// inside a rational run where the weight's rate jumps unlike the other sections'. Without it,
 /// every section's runs go to the skin as they are.
+///
+/// With `by_rounding`, what only a rounding tells apart is taken as it falls, as every loft was
+/// before #38790: which of two equally long runs is cut, and whether a run without weights has
+/// some afterwards. Without it, a connector moved by a hair changes neither.
 pub fn loft_runs(
     sections: &[RunSection],
     closed: bool,
     tangent_joints: bool,
+    by_rounding: bool,
 ) -> Result<Vec<Vec<SectionRun>>> {
     let parts: Vec<(Vec<Chain>, Vec<std::ops::Range<usize>>)> = sections
         .iter()
@@ -1087,12 +1129,7 @@ pub fn loft_runs(
     }
     for runs in &mut all {
         while runs.len() < most {
-            let Some(i) = runs
-                .iter()
-                .enumerate()
-                .max_by(|a, b| length(a.1).total_cmp(&length(b.1)))
-                .map(|(i, _)| i)
-            else {
+            let Some(i) = longest(runs.iter().map(length), by_rounding) else {
                 break;
             };
             let Some(c) = runs.get(i) else { break };
@@ -1106,7 +1143,18 @@ pub fn loft_runs(
         } else {
             std::iter::once(0..most).collect()
         };
+        let plain: Vec<Vec<bool>> = all
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .map(|c| c.spans.iter().flatten().all(|h| h[3] == 1.0))
+                    .collect()
+            })
+            .collect();
         smooth_joints(&mut all, &loops, closed);
+        if !by_rounding {
+            without_new_weights(&plain, &mut all);
+        }
     }
     let mut out: Vec<Vec<SectionRun>> = sections.iter().map(|_| Vec::new()).collect();
     for k in 0..most {
@@ -1972,7 +2020,7 @@ mod tests {
                 }
             })
             .collect();
-        let runs = loft_runs(&sections, false, true).unwrap();
+        let runs = loft_runs(&sections, false, true, true).unwrap();
         assert!(runs.iter().all(|row| row.len() == 2));
         let disagreement = joint_disagreement(&runs, &one_loop(0, 2), false);
         assert!(disagreement < 1e-10, "joint disagreement: {disagreement}");
@@ -1995,12 +2043,12 @@ mod tests {
                 }
             })
             .collect();
-        let runs = loft_runs(&sections, false, true).unwrap();
+        let runs = loft_runs(&sections, false, true, true).unwrap();
         for (section, row) in sections.iter().zip(&runs) {
             // A common basis must not introduce creases or move the section's
             // fit parameters: the loft interpolates across rows at fixed u.
             let curve = &row[0].curve;
-            let single = loft_runs(std::slice::from_ref(section), false, true).unwrap();
+            let single = loft_runs(std::slice::from_ref(section), false, true, true).unwrap();
             let original = &single[0][0].curve;
             assert!(interior(curve.degree, &curve.knots)
                 .iter()
@@ -2026,7 +2074,7 @@ mod tests {
             pieces: pieces.clone(),
             joins: vec![true; 3],
         };
-        let runs = loft_runs(std::slice::from_ref(&section), false, true).unwrap();
+        let runs = loft_runs(std::slice::from_ref(&section), false, true, true).unwrap();
         let [run] = runs[0].as_slice() else {
             panic!("one run: {runs:?}")
         };
@@ -2123,7 +2171,7 @@ mod tests {
                 joins: vec![true; 4],
             },
         ];
-        let runs = loft_runs(&sections, false, true).unwrap();
+        let runs = loft_runs(&sections, false, true, true).unwrap();
         for (s, section) in runs.iter().enumerate() {
             let [run] = section.as_slice() else {
                 panic!("one run: {section:?}")
@@ -2184,7 +2232,7 @@ mod tests {
                 joins: vec![true; 3],
             },
         ];
-        let runs = loft_runs(&sections, false, true).unwrap();
+        let runs = loft_runs(&sections, false, true, true).unwrap();
         for (s, section) in runs.iter().enumerate() {
             let [run] = section.as_slice() else {
                 panic!("one run: {section:?}")
@@ -2304,7 +2352,7 @@ mod tests {
             pieces: fit(&[[0.0, 0.0, 4.0], [2.0, 1.0, 4.0], [3.0, 3.0, 4.0]]),
             joins: vec![false, true],
         };
-        let runs = loft_runs(&[corner, smooth.clone()], false, true).unwrap();
+        let runs = loft_runs(&[corner, smooth.clone()], false, true, true).unwrap();
         assert_eq!(runs[0].len(), 2);
         assert_eq!(runs[1].len(), 2);
         // The first column holds a joined run, so every run of it is on the column's knots.
@@ -2559,7 +2607,7 @@ mod tests {
             rounded_rectangle(120.0, 80.0, 30.0, 2.0, -0.2),
         ];
         assert!(joint_disagreement(&as_given(&sections), &one_loop(0, 8), true) > 0.1);
-        let runs = loft_runs(&sections, true, true).unwrap();
+        let runs = loft_runs(&sections, true, true, true).unwrap();
         let gap = joint_disagreement(&runs, &one_loop(0, 8), true);
         assert!(gap < 1e-9, "{gap}");
         for (given, runs) in sections.iter().zip(&runs) {
@@ -2594,7 +2642,7 @@ mod tests {
                 creased_section(15.0, 10.0, 0.0, pattern(0.0)),
                 creased_section(20.0, 12.0, 10.0, pattern(d)),
             ];
-            let runs = loft_runs(&sections, true, true).unwrap();
+            let runs = loft_runs(&sections, true, true, true).unwrap();
             if !matched {
                 assert_eq!(runs, as_given(&sections), "{d}");
                 continue;
@@ -2633,7 +2681,7 @@ mod tests {
         let sections = [holed(0.0, 5.0, 2.0, 0.0), holed(60.0, 15.0, 6.0, 0.3)];
         let loops = [0..8, 8..16];
         assert!(joint_disagreement(&as_given(&sections), &loops, true) > 0.1);
-        let runs = loft_runs(&sections, true, true).unwrap();
+        let runs = loft_runs(&sections, true, true, true).unwrap();
         assert!(runs.iter().all(|r| r.len() == 16));
         let gap = joint_disagreement(&runs, &loops, true);
         assert!(gap < 1e-9, "{gap}");
@@ -2670,7 +2718,7 @@ mod tests {
             section(20.0, 15.0, 6.0, 5.0, 12.0),
             section(40.0, 8.0, 3.0, 12.0, 7.0),
         ];
-        let runs = loft_runs(&sections, false, true).unwrap();
+        let runs = loft_runs(&sections, false, true, true).unwrap();
         for (given, runs) in sections.iter().zip(&runs) {
             assert_eq!(runs[1].given, Some(1), "the conic is left as given");
             assert_eq!(runs[1].curve, normalized(&given.pieces[1]));
@@ -2722,7 +2770,7 @@ mod tests {
             [0.0, -400_000.0, 0.0],
         ] {
             let sections = [circle(o, 15.00002), circle([o[0], o[1], o[2] + 20.0], 2e-5)];
-            let runs = loft_runs(&sections, true, true).unwrap();
+            let runs = loft_runs(&sections, true, true, true).unwrap();
             assert_eq!(runs, as_given(&sections), "origin {o:?}");
         }
     }

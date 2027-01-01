@@ -1,7 +1,7 @@
 //! A fillet between two parts that do not quite touch: an 8 mm plate standing on a 5 mm base, legs
 //! 6 along its 40 mm side. Touching, a gap within the silent band, a gap past it (legs grown by
 //! the whole gap), a gap past the standard's limit (ISO 5817 level D; AWS's 5 mm), an overlap,
-//! a leg off its face, a notch under a leg; volumes against (legs² / 2) × 40; the parts
+//! a leg off its face, a notch under a leg built over; volumes against (legs² / 2) × 40; the parts
 //! unchanged; the weld moving and turning with the parts (T216); a tab through a slot welded
 //! round on top in one piece, its corners wrapped (T264); beads along joints over a thick and a
 //! thin part, each gap refused by its own limit and all grown by one silent band.
@@ -86,9 +86,19 @@ fn past_the_silent_band_both_legs_grow_by_the_whole_gap_with_a_notice() {
         "{:?}",
         w.notices
     );
-    // AWS D1.1 7.21.1: past 1.6 the legs grow by the whole gap, up to 5 mm
+    // AWS D1.1 7.21.1: past 2 the legs grow by the whole gap, up to 5 mm
     let p = parts(3.0, 40.0);
     check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).unwrap(), 9.0, "AWS gap 3");
+    // in a design in inches past 1/16 in, 1.5875, up to 3/16 in, 4.7625
+    let inch = WeldSettings { inches: true, ..aws() };
+    let p = parts(1.8, 40.0);
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).unwrap(), 6.0, "AWS gap 1.8, mm");
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &inch).unwrap(), 7.8, "AWS gap 1.8, inches");
+    let p = parts(4.9, 40.0);
+    assert!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &aws()).is_ok());
+    assert!(
+        matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &inch), Err(FilletRefusal::GapPastStandard { limit, .. }) if (limit - 4.7625).abs() < 1e-9)
+    );
 }
 
 #[test]
@@ -106,6 +116,252 @@ fn past_the_standard_s_limit_the_gap_is_refused_naming_how_far_to_close_it() {
     // AWS: past 5 mm
     let p = parts(5.5, 40.0);
     assert!(matches!(weld(&p, &joint(&p, 6.0), &aws()), Err(FilletRefusal::GapPastStandard { limit, .. }) if limit == 5.0));
+}
+
+/// W30: how thick the sheet is whose end a joint is on, a sheet lapped 0.5 over a part, its end looking along x: as its sides
+/// are apart, with a chamfer or a bevel on the end too, on one 0.6 thick, on one bent up 10 behind its end, and cut off at 45
+/// degrees (2 thick, its end 2.83 high), and on one rolled to R 50. A plate's face is no end, nor the side of a plate standing on edge.
+#[test]
+fn a_sheet_is_as_thick_as_its_sides_are_apart_w30() {
+    use solidcraft_kernel::profiles::ProfileCurve as Curve;
+    let sheet = |outline: &[[f64; 2]]| {
+        let at = |i: usize| [outline[i % outline.len()][0], -20.0, outline[i % outline.len()][1]];
+        let lines: Vec<Curve> = (0..outline.len()).map(|i| Curve::Line { start: at(i), end: at(i + 1) }).collect();
+        profiles::extrude_curves(&lines, [0.0, 1.0, 0.0], 40.0, true).unwrap()
+    };
+    let plate = || cuboid([-50.0, -30.0, -5.0], [30.0, 30.0, 0.0]);
+    // (a rolled sheet's skins have no one normal: [`joint`] asks for one)
+    let on_end = |p: &[Body; 2]| {
+        let ahead = |j: &FoundJoint| {
+            let rising = j.faces[1];
+            rising.part == 1 && p[1].face_plane_normal(rising.face).unwrap().is_some_and(|n| n.value[0] > 0.5)
+        };
+        find_joints([&p[0], &p[1]], 1.0).unwrap().into_iter().find(ahead).unwrap()
+    };
+    let ends = |p: &[Body; 2]| {
+        let joint = on_end(p);
+        let normals = joint_normals([&p[0], &p[1]], &joint).unwrap();
+        ([0, 1].map(|i| sheet_end([&p[0], &p[1]], &joint, normals, i).unwrap()), joint)
+    };
+    for (what, outline, want) in [
+        ("square", vec![[-40.0, 0.5], [-40.0, 3.5], [0.0, 3.5], [0.0, 0.5]], 3.0),
+        ("chamfered", vec![[-40.0, 0.5], [-40.0, 3.5], [-1.0, 3.5], [0.0, 2.5], [0.0, 0.5]], 3.0),
+        ("bevelled to a nose of 2", vec![[-40.0, 0.5], [-40.0, 10.5], [-8.0, 10.5], [0.0, 2.5], [0.0, 0.5]], 10.0),
+        ("thin", vec![[-40.0, 0.5], [-40.0, 1.1], [0.0, 1.1], [0.0, 0.5]], 0.6),
+        ("bent up", vec![[-10.0, 0.5], [-10.0, 20.0], [-8.0, 20.0], [-8.0, 2.5], [0.0, 2.5], [0.0, 0.5]], 2.0),
+        ("cut off at 45 degrees", vec![[-40.0, 0.5], [-40.0, 2.5], [-2.0, 2.5], [0.0, 0.5]], 2.0),
+    ] {
+        let (got, _) = ends(&[plate(), sheet(&outline)]);
+        assert!(got[0].is_none() && got[1].is_some_and(|t| (t - want).abs() < 1e-6), "{what}: {got:?}, not {want}");
+    }
+    assert_eq!(ends(&parts(0.5, 40.0)).0, [None, None]);
+    // 2 thick, bent up behind its end about y through (0, 52.5), inside 50, outside 52, 30 degrees of it
+    let (sin, cos) = 30.0_f64.to_radians().det_sin_cos();
+    let at = |r: f64| [-r * sin, -20.0, 52.5 - r * cos];
+    let arc = |radius: f64, turn: f64, reference: [f64; 3]| Curve::Arc {
+        center: [0.0, -20.0, 52.5],
+        axis: [0.0, turn, 0.0],
+        reference,
+        radius,
+        start: 0.0,
+        end: 30.0_f64.to_radians(),
+    };
+    let lines = [
+        Curve::Line { start: [0.0, -20.0, 2.5], end: [0.0, -20.0, 0.5] },
+        arc(52.0, 1.0, [0.0, 0.0, -1.0]),
+        Curve::Line { start: at(52.0), end: at(50.0) },
+        arc(50.0, -1.0, [-sin, 0.0, -cos]),
+    ];
+    let rolled = [plate(), profiles::extrude_curves(&lines, [0.0, 1.0, 0.0], 40.0, true).unwrap()];
+    // (no joint is found along an edge of a round skin: the one of a flat sheet with its end in the same place)
+    let as_flat = on_end(&[plate(), sheet(&[[-40.0, 0.5], [-40.0, 2.5], [0.0, 2.5], [0.0, 0.5]])]);
+    let end = crate::weld_joints::PartFace { part: 1, face: rolled[1].nearest_face([0.0, 0.0, 1.5].into()).unwrap().1 };
+    let on_rolled = FoundJoint { faces: [as_flat.faces[0], end], ..as_flat };
+    let normals = joint_normals([&rolled[0], &rolled[1]], &on_rolled).unwrap();
+    let got = [0, 1].map(|i| sheet_end([&rolled[0], &rolled[1]], &on_rolled, normals, i).unwrap());
+    assert!(got[0].is_none() && got[1].is_some_and(|t| (t - 2.0).abs() < 1e-3), "rolled: {got:?}");
+
+    // AWS D1.3: a lap takes t/2, 1.5 on the chamfered sheet of 3. A bar 30 wide and 40 deep is no sheet welded on its end: 2
+    // thick on its narrow side is a lap too, 1, not a corner's t/4
+    let silent = |p: &[Body; 2], joint: &FoundJoint| {
+        let zone = profiles::zone_tolerance().unwrap();
+        bands([&p[0], &p[1]], joint, 1.5, &flat(), &aws(), Level::C, zone).unwrap()[0]
+    };
+    let chamfered = sheet(&[[-40.0, 0.5], [-40.0, 3.5], [-1.0, 3.5], [0.0, 2.5], [0.0, 0.5]]);
+    let chamfered = [plate(), chamfered];
+    assert!((silent(&chamfered, &on_end(&chamfered)).silent - 1.5).abs() < 1e-6);
+    assert!((silent(&rolled, &on_rolled).silent - 1.0).abs() < 1e-3);
+    let bar = [cuboid([-10.0, -20.0, -40.0], [20.0, 20.0, 0.0]), cuboid([-40.0, -20.0, 0.5], [0.0, 20.0, 2.5])];
+    let got = ends(&bar).0;
+    assert!(got[0].is_some_and(|t| (t - 30.0).abs() < 1e-6) && got[1].is_some_and(|t| (t - 2.0).abs() < 1e-6), "{got:?}");
+    let band = silent(&bar, &on_end(&bar));
+    assert!((band.silent - 1.0).abs() < 1e-6 && band.source.contains("5.2B"), "{band:?}");
+}
+
+/// ISO 5817:2023 row 3.2 goes by the thinner part: a sheet 2 thick and 40 long, lapped 0.5 over a 5 mm plate and welded on
+/// its end with legs of 1.5 (a = 1.0607), is in the row up to 3 mm: at level C 0.3 + 0.1 a = 0.4061 passes, up to level D's
+/// 0.5 + 0.1 a = 0.6061. So 0.5 is told and both legs grow to 2: 2 x 2 / 2 x 40 = 80 mm3; at 0.7 it is refused. By the
+/// sheet's length, 40, both built untold (0.5 + 0.2 a = 0.7121).
+#[test]
+fn a_thin_sheet_welded_on_its_end_takes_iso_s_row_for_thin_sheets_l4() {
+    let lap = |gap: f64| [cuboid([-50.0, -30.0, -5.0], [30.0, 30.0, 0.0]), cuboid([-40.0, -20.0, gap], [0.0, 20.0, gap + 2.0])];
+    let laid = |p: &[Body; 2]| {
+        let ahead = |j: &FoundJoint| {
+            let rising = j.faces[1];
+            rising.part == 1 && p[1].face_plane_normal(rising.face).unwrap().is_some_and(|n| n.value[0] > 0.5)
+        };
+        let joint = find_joints([&p[0], &p[1]], 1.0).unwrap().into_iter().find(ahead).unwrap();
+        fillet_weld_between([&p[0], &p[1]], &joint, 1.5, &flat(), &iso(), Level::C)
+    };
+    let throat = 1.5 / SQRT_2;
+    let built = laid(&lap(0.5)).unwrap();
+    check(&built, 2.0, "0.5 off");
+    assert!(
+        matches!(built.notices.as_slice(), [FilletNotice::Gap { largest, band, .. }]
+            if (largest - 0.5).abs() < 1e-6 && (band - (0.3 + 0.1 * throat)).abs() < 1e-9),
+        "{:?}",
+        built.notices
+    );
+    let refused = laid(&lap(0.7));
+    assert!(matches!(refused, Err(FilletRefusal::GapPastStandard { limit, .. }) if (limit - (0.5 + 0.1 * throat)).abs() < 1e-9), "{refused:?}");
+}
+
+/// A face of its own on each half, on legs grown from 6 to 8 by a gap of 2: flat beside the base, convex 1 high
+/// beside the plate. 32 mm2 and the segment 1 high over half the chord, 4 root 2 (R 4.5): 3.86390, along 40.
+#[test]
+fn past_the_silent_band_two_halves_lie_on_the_grown_legs_w505() {
+    let p = parts(2.0, 40.0);
+    let halves = Some((0, [FilletFace::Flat, FilletFace::Convex { height: 1.0 }]));
+    let w = fillet_weld_between_shaped([&p[0], &p[1]], &joint(&p, DEFAULT_REACH_MM), [6.0; 2], &flat(), halves, &iso(), Level::C, [End::Square; 2]);
+    let w = w.unwrap();
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 1434.555996);
+    assert!((got - want).abs() <= 1e-6 * want, "{got} against {want}");
+    assert!(matches!(w.notices.as_slice(), [FilletNotice::Gap { .. }]), "{:?}", w.notices);
+    // the half leaves the plate at 135 - 2 atan(1 / (2 root 2)) = 96.058 degrees, under level C's 100 (W536)
+    assert!(
+        matches!(w.crown.as_slice(), [(0, CrownNotice::ToeAngleUnderStandard { joint: 1, degrees, least, half: Some(2), .. })]
+            if (degrees - 96.058).abs() < 1e-2 && *least == 100.0),
+        "{:?}",
+        w.crown
+    );
+}
+
+/// B14-14: a gap at the limit (ISO 5817 level D, 1 + 0.3 a = 2.27), read a hair past it, was refused with
+/// "close it by 0.00 mm".
+#[test]
+fn a_gap_at_the_standard_s_limit_builds() {
+    let d = 1.0 + 0.3 * 6.0 / SQRT_2;
+    let p = parts(d + 0.005, 40.0);
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap(), 6.0 + d + 0.005, "at the limit");
+    let p = parts(d + 0.02, 40.0);
+    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::GapPastStandard { .. })));
+}
+
+/// W537 (AlexanderMech, 22 Dec 2026): the plate tilted 6 degrees along its joints, 0 to 40 sin 6 = 4.18 mm off its base:
+/// both beads, by both joints in one weld, stop where the gap reaches ISO's 1 + 0.3 a = 2.2728 and keep their
+/// legs of 6: 18 mm2 along 2.2728 / (sin 6 cos 6) on the base each.
+#[test]
+fn beads_on_both_sides_of_a_tilted_plate_stop_at_the_standard_s_limit_w537() {
+    let tilted = |degrees: f64| {
+        let turn = affine::rotation([0.0, -20.0, 0.0], [1.0, 0.0, 0.0], degrees.to_radians()).unwrap();
+        let [base, plate] = parts(0.0, 40.0);
+        let p = [base, transform_matrix(&plate, turn).unwrap()];
+        let long = |j: &FoundJoint| Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) > 39.0;
+        let joints: Vec<FoundJoint> =
+            find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap().into_iter().filter(|j| j.kind == JointKind::InsideCorner && long(j)).collect();
+        assert_eq!(joints.len(), 2, "{joints:?}");
+        (p, joints)
+    };
+    let (sin, cos) = 6.0_f64.to_radians().det_sin_cos();
+    let limit = 1.0 + 0.3 * 6.0 / SQRT_2;
+    let (p, joints) = tilted(6.0);
+    let w = fillet_weld_between_joints([&p[0], &p[1]], &joints, 6.0, &flat(), &iso(), Level::C).unwrap();
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 2.0 * 18.0 * limit / (sin * cos));
+    assert!((got - want).abs() < 1e-3, "{got} against {want}");
+    assert!((w.legs - 6.0).abs() < 1e-9, "legs {}", w.legs);
+    let bare = 40.0 - limit / sin;
+    assert!(
+        !w.notices.is_empty()
+            && w.notices.iter().all(|n| matches!(n, FilletNotice::StopsAtLimit { bare: b, kept: true, .. } if (b - bare).abs() < 1e-3)),
+        "{:?}",
+        w.notices
+    );
+    // (legs of 1 would end under the plate where its gap reaches their limit, 1 + 0.3 / root 2 = 1.21)
+    let small = fillet_weld_between([&p[0], &p[1]], &joints[0], 1.0, &flat(), &iso(), Level::C);
+    assert!(matches!(small, Err(FilletRefusal::GapGrowsPast { .. })), "{:?}", small.map(|w| w.legs));
+}
+
+/// W537 (the desk, 24 Dec 2026): a 40 mm post sawn off askew, its foot 0.075 (x + y) mm off the base. The bead along y,
+/// legs 5 at level C, stops where the gap is 1 + 0.3 a = 2.0607. One beside it from x 4 to 20, 0.3 to 1.5 off, past the
+/// 0.5 + 0.2 a = 1.21 let pass, has legs of 6.5 all the same. From x 0 it runs round the corner into the other: both 5, told with the
+/// 6.5, and a quarter cone between, 125 pi / 12 mm3. A stretch is its rise times (1 + 0.075^2) / 0.075 long on the base.
+#[test]
+fn a_joint_beside_one_that_stops_has_the_size_its_own_gap_asks_w537() {
+    let slope = 0.075;
+    let up = affine::directed_unit([-slope, -slope, 1.0]).unwrap();
+    let [x, y] = affine::frame_axes(up, [1.0, 0.0, 0.0]).unwrap();
+    let sawn = Plane { origin: Vec3::from([0.0; 3]), x: Vec3::from(x), y: Vec3::from(y) };
+    let post = half_space(&cuboid([0.0; 3], [40.0, 40.0, 60.0]), &sawn, true).unwrap().0.unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [60.0, 60.0, 0.0]), post];
+    let joints = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap();
+    let facing = |k: usize| {
+        let on = |j: &&FoundJoint| j.kind == JointKind::InsideCorner && p[1].face_plane_normal(j.faces[1].face).unwrap().unwrap().value[k] < -0.5;
+        joints.iter().find(on).unwrap().clone()
+    };
+    let front = |from: f64| {
+        let path = [[from, 0.0, slope * from], [20.0, 0.0, slope * 20.0]];
+        FoundJoint { path, gap: [slope * from, slope * 20.0], ..facing(1) }
+    };
+    let limit = 1.0 + 0.3 * 5.0 / SQRT_2;
+    let long = |rise: f64| rise * (1.0 + slope * slope) / slope;
+    for (from, want, held) in [
+        (4.0, 12.5 * long(limit) + 6.5 * 6.5 / 2.0 * long(1.2), false),
+        (0.0, 12.5 * (long(limit) + long(1.5)) + 125.0 * std::f64::consts::PI / 12.0, true),
+    ] {
+        let w = fillet_weld_between_joints([&p[0], &p[1]], &[facing(0), front(from)], 5.0, &flat(), &iso(), Level::C).unwrap();
+        let got = w.body.volume_at(1e-9).unwrap();
+        assert!((got - want).abs() < 1e-2, "from {from}: {got} against {want}, {:?}", w.notices);
+        let grown = w.notices.iter().any(|n| matches!(n, FilletNotice::Gap { legs, .. } if (legs - 6.5).abs() < 1e-6));
+        let told = w.notices.iter().any(|n| matches!(n, FilletNotice::SizeHeld { asked, legs, .. } if (asked - 6.5).abs() < 1e-6 && *legs == 5.0));
+        assert_eq!((grown, told), (!held, held), "from {from}: {:?}", w.notices);
+    }
+}
+
+/// W670: the plate's foot bevelled 45 degrees, rising into it from the edge 0.5 mm off its base on the side welded: 18 mm2
+/// along 40. Looked for square to its side, 0.2 mm in, the foot read as a side cut away at the root, and no bead was laid.
+#[test]
+fn a_plate_with_a_bevelled_foot_is_welded_across_its_gap_w670() {
+    let up = affine::directed_unit([1.0, 0.0, 1.0]).unwrap();
+    let [x, y] = affine::frame_axes(up, [1.0, 0.0, 0.0]).unwrap();
+    let bevel = Plane { origin: Vec3::from([4.0, 0.0, 0.5]), x: Vec3::from(x), y: Vec3::from(y) };
+    let [base, plate] = parts(0.5, 40.0);
+    let p = [base, half_space(&plate, &bevel, true).unwrap().0.unwrap()];
+    check(&weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap(), 6.0, "a bevelled foot");
+}
+
+/// W537: a 20 x 40 post, 1.5 mm up along its front and tilted 2 degrees about it. The front's bead has legs of 6.5, at
+/// 88 degrees and 20 long; the two at its sides keep 5 and stop at 2.0607, (2.0607 - 1.5) / (sin 2 cos 2) = 16.08 along. No corner
+/// is wrapped, the post leans: they touch the front's at one point each, and are one weld all the same.
+#[test]
+fn beads_of_two_sizes_that_only_touch_at_a_corner_are_one_weld_w537() {
+    let t = 2.0_f64.to_radians();
+    let turn = affine::rotation([0.0, 0.0, 1.5], [1.0, 0.0, 0.0], t).unwrap();
+    let post = transform_matrix(&cuboid([0.0, 0.0, 1.5], [20.0, 40.0, 41.5]), turn).unwrap();
+    let p = [cuboid([-30.0, -30.0, -5.0], [60.0, 60.0, 0.0]), post];
+    let found = find_joints([&p[0], &p[1]], DEFAULT_REACH_MM).unwrap();
+    let facing = |k: usize, sense: f64| {
+        let on =
+            |j: &&FoundJoint| j.kind == JointKind::InsideCorner && p[1].face_plane_normal(j.faces[1].face).unwrap().unwrap().value[k] * sense > 0.9;
+        found.iter().find(on).unwrap().clone()
+    };
+    let joints = [facing(1, -1.0), facing(0, -1.0), facing(0, 1.0)];
+    let w = fillet_weld_between_joints([&p[0], &p[1]], &joints, 5.0, &flat(), &iso(), Level::C).unwrap();
+    let (sin, cos) = t.det_sin_cos();
+    let along = (0.3 * 5.0 / SQRT_2 - 0.5) / (sin * cos);
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.5 * 6.5 / 2.0 * cos * 20.0 + 2.0 * 12.5 * along);
+    assert!((got - want).abs() < 1e-2, "{got} against {want}, {:?}", w.notices);
+    assert!(w.notices.iter().any(|n| matches!(n, FilletNotice::Gap { legs, .. } if (legs - 6.5).abs() < 1e-6)), "{:?}", w.notices);
+    assert!(!w.notices.iter().any(|n| matches!(n, FilletNotice::SizeHeld { .. })), "{:?}", w.notices);
 }
 
 #[test]
@@ -141,6 +397,21 @@ fn a_leg_off_its_face_is_refused() {
     // a plate 4 mm high: the leg up it (6) runs off its face
     let p = parts(0.0, 4.0);
     assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 1, .. })));
+}
+
+#[test]
+fn a_face_ending_at_the_root_is_given_no_legs_that_fit() {
+    // a plate 0.15 mm high, less than the 0.2 mm flush mark: no legs to build instead; 3 mm high,
+    // legs of 3
+    let fits = |h: f64| {
+        let p = parts(0.0, h);
+        match weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()) {
+            Err(FilletRefusal::LegPastFace { part: 1, fits, .. }) => fits,
+            got => panic!("{h} high: {:?}", got.map(|w| w.legs)),
+        }
+    };
+    assert_eq!(fits(0.15), None);
+    assert!(fits(3.0).is_some_and(|f| (f - 3.0).abs() < 1e-3), "{:?}", fits(3.0));
 }
 
 #[test]
@@ -244,13 +515,42 @@ fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
 }
 
 #[test]
-fn a_notch_under_a_leg_between_the_joint_s_ends_is_refused() {
+fn a_notch_under_a_leg_between_the_joint_s_ends_is_built_over_w586() {
     // a slot across the base from x 9 to its edge, y 6..8: under the leg on the base (x 4..10),
-    // away from the joint's ends and middle
+    // away from the joint's ends and middle. It leaves the joint whole: 18 x 40 = 720 mm3
     let [base, plate] = parts(0.0, 40.0);
     let base = boolean(&base, &cuboid([9.0, 6.0, -1.0], [31.0, 8.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
     let p = [base, plate];
-    assert!(matches!(weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()), Err(FilletRefusal::LegPastFace { part: 0, .. })));
+    let w = weld(&p, &joint(&p, DEFAULT_REACH_MM), &iso()).unwrap();
+    check(&w, 6.0, "over a slot");
+    assert!(w.notices.is_empty(), "{:?}", w.notices);
+}
+
+#[test]
+fn past_a_notch_the_legs_that_fit_end_on_the_face_s_own_edge_w586() {
+    // 1 mm under the plate, legs of 35 on a base 30 wide beside it (x 4..34), a slot in it, y 6..8, to 5 from the
+    // plate: the legs that fit are 30, as without the slot (it was 5), and they build, 30 x 30 / 2 x 40 = 18000 mm3.
+    // The same up a plate 30 high over the base (z 1..31) with a window in it from z 6 up: 31 from the root
+    let legs = |p: &[Body; 2], legs: f64| fillet_weld_between([&p[0], &p[1]], &joint(p, DEFAULT_REACH_MM), legs, &flat(), &iso(), Level::C);
+    let [_, tall] = parts(1.0, 60.0);
+    let base = cuboid([-30.0, -30.0, -5.0], [34.0, 30.0, 0.0]);
+    let slotted = boolean(&base, &cuboid([9.0, 6.0, -6.0], [35.0, 8.0, 1.0]), BoolOp::Cut).unwrap().unwrap();
+    let [wide, low] = [cuboid([-30.0, -30.0, -5.0], [60.0, 30.0, 0.0]), cuboid([-4.0, -20.0, 1.0], [4.0, 20.0, 31.0])];
+    let windowed = boolean(&low, &cuboid([-5.0, 6.0, 6.0], [5.0, 8.0, 20.0]), BoolOp::Cut).unwrap().unwrap();
+    for (what, p, off, want) in [
+        ("no slot", [base, tall.clone()], 0, 30.0),
+        ("a slot", [slotted, tall], 0, 30.0),
+        ("low", [wide.clone(), low], 1, 31.0),
+        ("a window", [wide, windowed], 1, 31.0),
+    ] {
+        match legs(&p, 35.0) {
+            Err(FilletRefusal::LegPastFace { part, fits: Some(fits), .. }) => {
+                assert!(part == off && (fits - want).abs() < 1e-3, "{what}: {fits} on part {part}");
+            }
+            got => panic!("{what}: {:?}", got.map(|w| w.legs)),
+        }
+        check(&legs(&p, want).unwrap_or_else(|e| panic!("{what}: {e}")), want, what);
+    }
 }
 
 #[test]

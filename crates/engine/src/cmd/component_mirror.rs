@@ -104,6 +104,7 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     let st = s.model.state();
     let world = occurrence_mirror::world_plane(&s.doc, Some(&st), &plane, frame).map_err(|e| bad(cmd, e.to_string()))?;
     let mut mirrored = Vec::new();
+    let mut warnings = Vec::new();
     for source in sources {
         let Some(src) = s.doc.occurrences.iter().find(|o| o.id == source).cloned() else { continue };
         let part = s.doc.components.iter().find(|c| c.id == src.component).map(|c| c.name.clone()).unwrap_or_default();
@@ -142,6 +143,10 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             MirrorAs::Instance => (src.component, None),
             MirrorAs::OppositeHand => opposite_hand(s, &st, src.component, src.parent, &part, mid, cmd)?,
         };
+        let given = |id: u64| s.doc.components.iter().any(|c| c.id == id && c.physical_override.is_some());
+        if given(src.component) && !given(component) {
+            warnings.push(no_mirrored_override(s, component));
+        }
         let occurrence = match kind {
             MirrorAs::Instance => s.doc_mut().add_occurrence(component, src.parent, solidcraft_doc::IDENTITY)?,
             MirrorAs::OppositeHand => s.doc.occurrence_of(component).map(|o| o.id).ok_or_else(|| bad(cmd, "the new part has no occurrence"))?,
@@ -175,14 +180,52 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
-    // A new opposite-hand part looks like its source, as a mirrored body does.
+    // A new opposite-hand part looks like its source and keeps its print faces, as a mirrored body does.
     for feature in mirrored.iter().filter_map(|m| m.feature) {
         let Some(FeatureKind::Mirror { bodies, .. }) = s.doc.feature(feature).map(|f| &f.kind) else { continue };
         let sources: Vec<String> = bodies.iter().map(|b| b.0.clone()).collect();
-        super::super::features::copies_keep_looks(s, &json!({"feature": feature}), &sources)?;
+        let reply = json!({"feature": feature});
+        super::super::print_face::copies_keep_print_faces(s, &reply, &sources);
+        super::super::features::copies_keep_looks(s, &reply, &sources)?;
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    // An image of a part a Combine used up a body of is a copy of the part of its own.
+    let made: Vec<u64> = mirrored.iter().filter(|m| m.feature.is_none()).map(|m| m.occurrence).collect();
+    let apart = super::super::features::place_used_parts_apart(s, cmd, &made, None)?;
+    if !apart.is_empty() {
+        for m in &mut mirrored {
+            m.occurrence = super::super::features::PlacedApart::now(&apart, m.occurrence);
+            if let Some(o) = s.doc.occurrences.iter().find(|o| o.id == m.occurrence) {
+                (m.component, m.name) = (o.component, o.name.clone());
+            }
+            m.follows &= s.doc.assembly.mirrors.iter().any(|r| r.occurrence == m.occurrence);
+        }
+    }
+    let independent = apart.into_iter().map(|a| a.said).collect();
+    // The welds between the parts mirrored together are mirrored with them (#24180 W59).
+    let path = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| [s.doc.first_path(o.parent), vec![id]].concat());
+    let copies: Vec<(Vec<u64>, Vec<u64>)> = mirrored.iter().filter_map(|m| Some((path(m.source)?, path(m.occurrence)?))).collect();
+    let bodies = super::super::weld_along::copied_bodies(s, &copies, Some(occurrence_mirror::reflection(&world)));
+    let along = super::super::weld_along::carry(s, &bodies);
+    let reply = MirrorComponentsResult {
+        occurrences: mirrored.iter().map(|m| m.occurrence).collect(),
+        mirrored,
+        independent,
+        warnings,
+        welds: along.welds,
+        weld_notes: along.notes,
+        param_warnings: Vec::new(),
+    };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// Why opposite-hand part `component` has no mass override though its source has one
+/// ([`occurrence_mirror::mirrored_override`]).
+pub(super) fn no_mirrored_override(s: &Session, component: u64) -> String {
+    let part = s.doc.components.iter().find(|c| c.id == component).map(|c| c.name.as_str()).unwrap_or_default();
+    format!(
+        "{part} has no mass override: mirrored, its centre of mass would be more than {} mm from its origin, the most a design holds",
+        solidcraft_doc::format::MAX_REAL
+    )
 }
 
 /// The occurrence a name means: an occurrence by name or id, else a component's first one. A
@@ -200,7 +243,8 @@ fn source_occurrence(s: &Session, key: &str) -> solidcraft_doc::Result<Option<u6
 }
 
 /// A new component `<part> (mirror)` in `parent`, holding a Mirror feature of `component`'s own
-/// bodies in plane `mid` of its own frame: its feature's id with the new component's.
+/// bodies in plane `mid` of its own frame, and the mirror image of its mass override: its feature's
+/// id with the new component's.
 fn opposite_hand(
     s: &mut Session,
     st: &solidcraft_doc::ModelState,
@@ -225,7 +269,11 @@ fn opposite_hand(
         }
         name = format!("{part} (mirror {k})");
     }
+    let given = s.doc.components.iter().find(|c| c.id == component).and_then(|c| c.physical_override);
     let id = s.doc_mut().add_component(Some(&name), parent)?;
+    if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == id) {
+        c.physical_override = given.and_then(|o| occurrence_mirror::mirrored_override(&o, &occurrence_mirror::reflection(&mid)));
+    }
     let kind = FeatureKind::Mirror { features: Vec::new(), plane: PlaneRef::Custom { plane: mid }, bodies, combine: false, placements: Vec::new() };
     let doc = s.doc_mut();
     let feature = doc.add_feature(kind, None)?;

@@ -24,9 +24,17 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// The bulk fit and explicit-knot spline commands need data the Sketch tools cannot collect.
+/// The two plugin commands answer only the plugin that is running.
 /// [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] =
-    &["sketch.solve", "sketch.move3d", "sketch.spline.control_knots", "sketch.spline.fit_tolerance", "view.toolbar_reset_all"];
+pub const AGENT_ONLY: &[&str] = &[
+    "plugin.own_grants",
+    "plugin.undo_own",
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -165,6 +173,7 @@ pub const SECTIONS: &[Section] = &[
             "form.pipe",
             "form.surface",
             "form.extrude",
+            "form.revolve",
             "form.edit_face",
             "form.refined_weld",
             "form.blend.import",
@@ -245,14 +254,14 @@ pub const SECTIONS: &[Section] = &[
     Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 3, ids: &["occurrence.align", "occurrence.ground", "occurrence.move"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
     // What a drag on a part moves (`drag_scope`), as the Navigation Bar's Drag menu: one button
-    // opening the four choices, its icon the one chosen.
+    // opening the choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
     // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
     // (`forms_prototype::start_from_header`).
     // The ways to start a Form's shape from the design, as Form tools.
-    Section { tab: FORM_TAB, panel: "CREATE", promoted: 3, ids: &["form.surface", "form.pipe", "form.extrude"] },
+    Section { tab: FORM_TAB, panel: "CREATE", promoted: 4, ids: &["form.surface", "form.pipe", "form.extrude", "form.revolve"] },
     Section {
         tab: FORM_TAB,
         panel: "EDIT",
@@ -472,7 +481,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "WELDMENTS",
         panel: "CREATE",
         promoted: 4,
-        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "frame.end_plate", "frame.gusset"],
+        ids: &["frame.member", "weld.create", "frame.end_cap", "frame.plate", "weld.part.place", "frame.end_plate", "frame.gusset"],
     },
     Section { tab: "WELDMENTS", panel: "MODIFY", promoted: 1, ids: &["frame.rotate_member", "frame.trim"] },
     Section { tab: "WELDMENTS", panel: "CONFIGURE", promoted: 2, ids: CONFIGURE },

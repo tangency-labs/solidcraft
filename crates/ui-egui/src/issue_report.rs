@@ -35,6 +35,10 @@ const MAX_URL: usize = GITHUB_REQUEST - HEADER_ROOM;
 /// Someone who isn't signed in is sent to sign in with the link to return to, encoded once more.
 const MAX_SIGN_IN_URL: usize = GITHUB_REQUEST - HEADER_ROOM - SIGN_IN_URL.len();
 
+/// What the description box on GitHub says when the whole report is on the clipboard instead.
+const ON_CLIPBOARD: &str =
+    "## Technical details\nThe full report is on the clipboard. Select all the text in this box and paste the report over it.\n";
+
 /// Draw CAD behind a report or native picker without delivering input or focus to editors.
 /// Fresh focus history also prevents inline editors from committing on report focus loss.
 pub(crate) struct CadInput {
@@ -126,6 +130,11 @@ impl ReportState {
     /// A report is being written: shown, or set aside for a new screenshot.
     pub(crate) fn is_open(&self) -> bool {
         self.draft.is_some() || self.aside.is_some()
+    }
+
+    /// Keys typed while a capture hid the report wait for its form.
+    pub(crate) fn holds_input(&self) -> bool {
+        !self.held.is_empty()
     }
 }
 
@@ -228,14 +237,19 @@ impl Draft {
         }
     }
 
-    fn report_body(&self) -> String {
+    /// The person's own words, without the technical details.
+    fn answers(&self) -> String {
         let answer = |text: &str| if text.trim().is_empty() { "Not provided".to_string() } else { limited_chars(text, MAX_ANSWER) };
-        let mut report = format!(
+        format!(
             "## Actual behavior\n{}\n\n## Reproduction\n{}\n\n## Expected behavior\n{}\n\n",
             answer(&self.description),
             answer(&self.steps),
             answer(&self.expected)
-        );
+        )
+    }
+
+    fn report_body(&self) -> String {
+        let mut report = self.answers();
         let room = MAX_REPORT.saturating_sub(report.len());
         if self.body.len() <= room {
             report.push_str(&self.body);
@@ -775,6 +789,15 @@ pub fn draft_url(title: &str, body: &str) -> (String, bool) {
     (base, true)
 }
 
+/// The link for a report that is too long for one and waits on the clipboard: the person's own
+/// answers, or without room for them the title, and where the rest is. With the title alone the
+/// description box opened empty, as if the report were lost (#10556, #10654).
+fn clipboard_url(draft: &Draft) -> String {
+    let title = draft.report_title();
+    let (url, too_long) = draft_url(&title, &format!("{}{ON_CLIPBOARD}", draft.answers()));
+    if too_long { draft_url(&title, ON_CLIPBOARD).0 } else { url }
+}
+
 pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dialog>, error: Option<&str>) {
     if refused(app) || keep_open_draft(app, dialog.is_some() || error.is_some()) {
         return;
@@ -1178,6 +1201,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_move_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_transform_face_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_occ_triad"));
+        crate::gizmo::cancel(ctx, egui::Id::unique(crate::dialogs_capture::TRIAD_ID));
         if let Some(focus) = app.issue_report.cad_focus.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
         }
@@ -1951,6 +1975,32 @@ mod tests {
         query.split('&').map(|pair| pair.split_once('=').map(|(k, v)| (decode(k), decode(v))).unwrap()).collect()
     }
 
+    fn opened_url(commands: &[egui::OutputCommand]) -> &str {
+        commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// A report too long for the link never opens an empty description box (#10556, #10654):
+    /// answers that fit go in whole, and longer ones leave the note that says where they are.
+    #[test]
+    fn issue_report_too_long_for_the_link_still_fills_in_the_description() {
+        for (answer, fits) in [("The body keeps its old name.\n".repeat(20), true), ("名前が元に戻る".repeat(100), false)] {
+            let mut draft = Draft::new("Body rename not working".into(), "Synthetic diagnostics\n".repeat(300), 0);
+            draft.description = answer;
+            draft.steps = "1. Double-click a body's name\n2. Type & press Enter".into();
+            assert!(draft_url(&draft.report_title(), &draft.report_body()).1);
+            let url = clipboard_url(&draft);
+            assert!(url.len() <= MAX_URL && sign_in_length(&url) <= MAX_SIGN_IN_URL);
+            let body = if fits { format!("{}{ON_CLIPBOARD}", draft.answers()) } else { ON_CLIPBOARD.to_string() };
+            assert_eq!(query(&url), [("title".to_string(), "Body rename not working".to_string()), ("body".to_string(), body)]);
+        }
+    }
+
     /// A typical report goes in the link whole (#7103, #10556). The link took at most 2,000
     /// characters, with every space and line break taking three: most reports didn't fit, and
     /// GitHub opened with the title alone.
@@ -2085,9 +2135,14 @@ mod tests {
         assert!(h.widget("Reports are public. A GitHub account is required.").is_some());
         let commands = open_commands(&mut h);
         assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text.starts_with(&reviewed) && text.contains("drag the PNG file") && text.contains(".png"))), "commands: {commands:?}");
-        assert!(
-            commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(url) if url.url.starts_with(ISSUE_URL) && !url.url.contains("&body=")))
-        );
+        // The box on GitHub is not empty: it holds the answers and says where the rest is.
+        let url = opened_url(&commands);
+        assert!(url.starts_with(ISSUE_URL));
+        let body = query(url).into_iter().find(|(key, _)| key == "body").unwrap().1;
+        for expected in ["The preview disappeared after clicking Extrude.", "2. Start Extrude", "A preview of the extrusion", "is on the clipboard"] {
+            assert!(body.contains(expected), "{expected:?} is missing from {body:?}");
+        }
+        assert!(!body.contains("Reviewed context"), "the technical details stay on the clipboard");
         assert_eq!(h.app.issue_report.draft.as_ref().unwrap().report_body(), reviewed);
         assert!(h.app.issue_report.draft.as_ref().unwrap().opened_github);
         click_commands(&mut h, "Copy screenshot");
@@ -2306,7 +2361,8 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(url) if !url.url.contains("&body="))));
+            let url = opened_url(&output.platform_output.commands);
+            assert_eq!(query(url)[1], ("body".to_string(), format!("{}{ON_CLIPBOARD}", draft.answers())));
             if saved {
                 let png = image::load_from_memory_with_format(&std::fs::read(path).unwrap(), image::ImageFormat::Png).unwrap();
                 assert_eq!(png.into_rgba8().dimensions(), (4, 3));

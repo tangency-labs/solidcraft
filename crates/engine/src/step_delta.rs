@@ -32,6 +32,12 @@ use crate::schema::inspect::BodyOutcome;
 pub const REL_TOL: f64 = 1e-9;
 /// Absolute floor of every comparison: mm³, g, mm² or mm.
 pub const ABS_TOL: f64 = 1e-9;
+/// mm two centres of mass may differ by and count as the same: a rebuild of the same body settles
+/// its integrals no closer than this.
+const COM_TOL: f64 = 1e-6;
+/// Two inertia tensors are the same when no entry moved by more than this part of the trace, as
+/// `batch`'s `report` compares them.
+const INERTIA_TOL: f64 = 1e-6;
 
 type Xyz = [f64; 3];
 
@@ -44,6 +50,8 @@ pub struct Figures {
     pub area: Option<f64>,
     pub faces: Option<u64>,
     pub edges: Option<u64>,
+    /// The centre of mass of a closed body: all that moves when a hole or boss moves inside it.
+    pub com: Option<Xyz>,
     pub bbox: Option<(Xyz, Xyz)>,
     /// Why it could not be measured.
     pub error: Option<String>,
@@ -86,6 +94,7 @@ fn figures_of(outcome: BodyOutcome) -> Figures {
                 area: finite(f.area_mm2),
                 faces: count(f.faces),
                 edges: count(f.edges),
+                com: f.center_of_mass.filter(|p| p.iter().all(|x| x.is_finite())),
                 bbox: all(f.bbox.min).zip(all(f.bbox.max)),
                 error: None,
                 notes: f.notes,
@@ -180,7 +189,8 @@ impl StepState {
                             }
                         }
                         Some(o) => {
-                            if let Some(c) = changed(name, o, f) {
+                            let respread = || respread(name, o, f, self.kept.get(name).zip(after.kept.get(name)));
+                            if let Some(c) = changed(name, o, f).or_else(respread) {
                                 change.push(c);
                             }
                             if o.closed && !f.closed && f.error.is_none() {
@@ -243,7 +253,10 @@ fn fit_hint(old: &BTreeMap<String, Figures>, new: &BTreeMap<String, Figures>) ->
     }
     let moved: Vec<&String> = new
         .iter()
-        .filter(|(name, f)| solid(f) && old.get(*name).is_none_or(|o| !solid(o) || !same_opt(o.volume, f.volume) || !same_box(o.bbox, f.bbox)))
+        .filter(|(name, f)| {
+            solid(f)
+                && old.get(*name).is_none_or(|o| !solid(o) || !same_opt(o.volume, f.volume) || !same_com(o.com, f.com) || !same_box(o.bbox, f.bbox))
+        })
         .map(|(name, _)| name)
         .collect();
     let (n, call) = match moved.len() {
@@ -263,6 +276,13 @@ fn same_opt(a: Option<f64>, b: Option<f64>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => same(x, y),
         (x, y) => x.is_none() && y.is_none(),
+    }
+}
+
+fn same_com(a: Option<Xyz>, b: Option<Xyz>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() <= COM_TOL),
+        (a, b) => a.is_none() && b.is_none(),
     }
 }
 
@@ -346,6 +366,9 @@ fn changed(name: &str, old: &Figures, new: &Figures) -> Option<Value> {
         put(&mut o, "edges", new.edges.map(Value::from));
         put(&mut o, "edges_change", count_change(old.edges, new.edges));
     }
+    if !same_com(old.com, new.com) {
+        put(&mut o, "center_of_mass", new.com.map(|p| json!(p.map(round))));
+    }
     if !same_box(old.bbox, new.bbox) {
         put(&mut o, "bbox", new.bbox.map(bbox_json));
     }
@@ -356,6 +379,21 @@ fn changed(name: &str, old: &Figures, new: &Figures) -> Option<Value> {
     out.insert("name".into(), json!(name));
     out.extend(o);
     Some(Value::Object(out))
+}
+
+/// A rebuilt body whose other figures are all equal, with its material elsewhere: holes moved
+/// apart evenly about its middle. Its inertia is worked out only then, on the geometry before and
+/// after. `None` where it has not moved or has no exact inertia.
+fn respread(name: &str, old: &Figures, new: &Figures, kept: Option<(&solidcraft_kernel::Body, &solidcraft_kernel::Body)>) -> Option<Value> {
+    let (a, b) = kept?;
+    if !old.closed || !new.closed || old.error.is_some() || new.error.is_some() || a.same(b) {
+        return None;
+    }
+    let inertia = |body| solidcraft_kernel::measure_inertia(body).ok().flatten();
+    let (p, q) = (inertia(a)?, inertia(b)?);
+    let trace = (p[0][0] + p[1][1] + p[2][2]).abs().max((q[0][0] + q[1][1] + q[2][2]).abs());
+    let moved = p.iter().flatten().zip(q.iter().flatten()).any(|(x, y)| (x - y).abs() > INERTIA_TOL * trace);
+    moved.then(|| json!({"name": name, "inertia_changed": true}))
 }
 
 fn total_volume(bodies: &BTreeMap<String, Figures>) -> f64 {

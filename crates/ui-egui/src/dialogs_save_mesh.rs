@@ -30,11 +30,17 @@ use std::collections::{BTreeMap, HashMap};
 use egui::Color32;
 use serde_json::{Value, json};
 use solidcraft_engine::apps;
+use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::expr::Kind as ValueKind;
+use solidcraft_engine::io;
 use solidcraft_engine::slicers::{self, Slicer};
+use solidcraft_ui_intent::form::Quantity;
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
-use crate::selection::{BODIES, PLANAR_FACES, SelInput};
+#[cfg(test)]
+use crate::selection::BODIES;
+use crate::selection::{PLANAR_FACES, SelInput};
 use solidcraft_engine::Sel;
 
 /// The formats, as shown and as `file.save_mesh` names them.
@@ -46,11 +52,19 @@ const SEND_FORMATS: [(&str, &str); 4] = [("STL", "stl"), ("3MF", "3mf"), ("3MF w
 /// The list key of the EasyPrint row (no slicer has it: ids are words, programs are paths).
 const EASYPRINT: &str = "easyprint";
 /// How closely the mesh follows curved faces (#4747): the label and `file.save_mesh`'s `quality`.
-const QUALITIES: [(&str, &str); 3] = [("Standard", "standard"), ("Fine", "fine"), ("Finest", "finest")];
+/// Custom ([`CUSTOM_QUALITY`]) is not one of the command's: it sends a tolerance as `chord` (#11654).
+const QUALITIES: [(&str, &str); 4] =
+    [("Standard", "standard"), ("Fine", "fine"), ("Finest", "finest"), ("ui.save_mesh.quality_custom", CUSTOM_QUALITY)];
+/// Custom as the preference keeps it. An older version, which doesn't know it, opens with Standard.
+const CUSTOM_QUALITY: &str = "custom";
+/// The tolerance Custom starts from, in mm: Standard's for a part 250 mm across.
+pub(crate) const START_TOLERANCE: f64 = 0.05;
 /// How each flat face is meshed: the label's message id and `file.save_mesh`'s `flat_faces`.
 /// Shaped is the command's default; compact meshes a flat face from its boundary alone, so a
 /// solid converted from a mesh saves with the triangles it came from, not ten times as many.
 const FLAT_FACES: [(&str, &str); 2] = [("ui.save_mesh.flat_faces_shaped", "shaped"), ("ui.save_mesh.flat_faces_compact", "compact")];
+/// Custom's choice for curved faces: the label's message id and `file.save_mesh`'s `curved_faces`.
+const CURVED_FACES: [(&str, &str); 2] = [("ui.save_mesh.flat_faces_shaped", "shaped"), ("ui.save_mesh.flat_faces_compact", "chord")];
 /// Edge of a slicer's icon in the list.
 /// Most programs the user can keep in the list.
 const MAX_CUSTOM: usize = 24;
@@ -63,8 +77,13 @@ pub struct SaveMesh {
     open: bool,
     /// Index into [`QUALITIES`] (Save As Mesh; Send to Slicer has no quality row).
     pub(crate) quality: usize,
+    /// Save As Mesh: the parts laid out beside each other in the file (`side_by_side`, #36380). A slicer
+    /// arranges what it is sent, so Send to Slicer has no such row.
+    side_by_side: bool,
     /// Index into [`FLAT_FACES`] (Save As Mesh; Send to Slicer has no such row).
     pub(crate) flat_faces: usize,
+    /// What the Custom quality asks for (Save As Mesh).
+    pub(crate) custom: CustomQuality,
     /// The chosen slicer: an installed one's id, or the path of one the user added.
     pub(crate) slicer: String,
     /// Send to Slicer: the format to send, as `file.send_to_slicer` names it. Empty until a slicer
@@ -84,6 +103,46 @@ pub struct SaveMesh {
     separate: bool,
     /// Send to App: what the dialog holds beyond Send to Slicer.
     app: AppMode,
+}
+
+/// The rows the Custom quality adds. They keep their values while another quality is chosen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CustomQuality {
+    /// How far the mesh may lie from a curved face, as typed.
+    pub(crate) tolerance: String,
+    /// Index into [`CURVED_FACES`].
+    pub(crate) curved_faces: usize,
+}
+
+impl CustomQuality {
+    /// The choices of last time, the tolerance in the design's unit.
+    fn remembered(app: &SolveApp) -> Self {
+        let p = &app.preferences;
+        // A settings file can hold any number.
+        let mm = io::MeshQuality::from_chord(p.save_mesh_tolerance).map_or(START_TOLERANCE, |_| p.save_mesh_tolerance);
+        Self {
+            tolerance: crate::length_input::model(&app.session.doc, mm),
+            curved_faces: CURVED_FACES.iter().position(|f| f.1 == p.save_mesh_curved_faces).unwrap_or(0),
+        }
+    }
+
+    /// The tolerance in mm, or why it can't be used: said before a file name is asked for.
+    fn chord(&self, doc: &Document) -> Result<f64, String> {
+        crate::length_input::no_definition(&self.tolerance, tr!("ui.save_mesh.tolerance"))?;
+        let mm = crate::length_input::eval(doc, self.tolerance.trim(), ValueKind::Length)
+            .map_err(|e| format!("{}: {e}", tr!("ui.save_mesh.tolerance")))?;
+        if io::MeshQuality::from_chord(mm).is_none() {
+            let (min, max) = (crate::length_input::model(doc, io::MIN_CHORD), crate::length_input::model(doc, io::MAX_CHORD));
+            // A limit shown in another unit is rounded and can read back a hair outside it.
+            for (limit, shown) in [(io::MIN_CHORD, &min), (io::MAX_CHORD, &max)] {
+                if crate::length_input::eval(doc, shown, ValueKind::Length).is_ok_and(|read| read == mm) {
+                    return Ok(limit);
+                }
+            }
+            return Err(tr!("ui.save_mesh.tolerance_range", min = &min, max = &max));
+        }
+        Ok(mm)
+    }
 }
 
 /// The formats an app can take, as shown and as `file.send_to_app` names them.
@@ -300,7 +359,9 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let kind = Kind::SaveMesh(SaveMesh {
         format,
         quality,
+        side_by_side: p.save_mesh_side_by_side,
         flat_faces,
+        custom: CustomQuality::remembered(app),
         open,
         slicer,
         send_format: String::new(),
@@ -312,7 +373,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         separate: p.slicer_separate_objects,
         app: AppMode { on: apps_on, ..AppMode::default() },
     });
-    let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
+    let mut inputs = vec![SelInput::new("Bodies", crate::selection::BODY_OR_FEATURE, true)];
     // The design's only body is the one to export (#13098); with more, nothing says which.
     let only = body_picks(app, false);
     if app.preferences.export_selects_only_body
@@ -381,10 +442,19 @@ fn send_to_slicer(app: &mut SolveApp, params: Value) {
         params["name"] = json!(name);
     }
     let Ok(result) = app.run("file.send_to_slicer", params.clone()) else { return };
-    if result.get("starting").is_none() {
-        return report(app, &result);
+    // Waiting for the rebuild: the status line says so, and the file is sent when it runs.
+    if crate::file_load::waits_for_rebuild(&result) {
+        return;
     }
-    begin_wait(app, params, &result);
+    after_send(app, params, &result);
+}
+
+/// What follows `file.send_to_slicer` once it has run, at once or after the rebuild it waited for.
+pub(crate) fn after_send(app: &mut SolveApp, params: Value, result: &Value) {
+    if result.get("starting").is_none() {
+        return report(app, result);
+    }
+    begin_wait(app, params, result);
 }
 
 /// The command started the slicer on its own (`result.starting`): wait for it in the background.
@@ -502,7 +572,11 @@ pub(crate) fn body_picks(app: &SolveApp, visible: bool) -> Vec<Sel> {
 /// sent. A face picked into it becomes the print face of its body, in place of the one it had; a
 /// face taken out of it clears its body's. When the bodies change, it shows their print faces.
 fn sync_print_face(app: &mut SolveApp, k: &mut SaveMesh, inputs: &mut [SelInput]) {
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let Some(input) = inputs.get_mut(1) else { return };
     match k.shown.take() {
         Some((shown_bodies, shown)) if shown_bodies == bodies && shown != input.items => {
@@ -710,7 +784,6 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
                     children: vec![Field::choice("sm_quality", "Quality", &mut quality, &QUALITIES.map(|q| q.0))],
                 },
             ),
-            Field::choice("sm_flat_faces", "ui.save_mesh.flat_faces", &mut k.flat_faces, &flat_labels).with_help(tr!("ui.save_mesh.flat_faces_tip")),
         ]);
         if !format_locked {
             k.format = format;
@@ -718,7 +791,15 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         if !quality_locked {
             k.quality = quality;
         }
-        return false;
+        // Under the quality they belong to.
+        let enter = custom_rows(host, k);
+        host.show([
+            Field::choice("sm_flat_faces", "ui.save_mesh.flat_faces", &mut k.flat_faces, &flat_labels).with_help(tr!("ui.save_mesh.flat_faces_tip"))
+        ]);
+        host.show([
+            Field::toggle("side_by_side", tr!("ui.save_mesh_side_by_side"), &mut k.side_by_side).with_help(tr!("ui.save_mesh_side_by_side_help"))
+        ]);
+        return enter;
     }
     if k.app.on {
         app_rows(app, host, k);
@@ -740,6 +821,27 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
         copy_rows(app, host, k);
     }
     false
+}
+
+/// The tolerance and the curved faces choice, while the quality is Custom; true when Enter was
+/// pressed in the tolerance.
+fn custom_rows(host: &mut impl ToolBody, k: &mut SaveMesh) -> bool {
+    if !custom_quality(k) {
+        return false;
+    }
+    let labels = CURVED_FACES.map(|f| f.0);
+    host.show([
+        Field::positive("sm_tolerance", tr!("ui.save_mesh.tolerance"), &mut k.custom.tolerance, "")
+            .with_quantity(Quantity::Length)
+            .with_help(tr!("ui.save_mesh.tolerance_tip")),
+        Field::choice("sm_curved_faces", "ui.save_mesh.curved_faces", &mut k.custom.curved_faces, &labels)
+            .with_help(tr!("ui.save_mesh.curved_faces_tip")),
+    ])
+}
+
+/// Save As Mesh with the Custom quality chosen.
+fn custom_quality(k: &SaveMesh) -> bool {
+    !k.open && QUALITIES.get(k.quality).is_some_and(|q| q.1 == CUSTOM_QUALITY)
 }
 
 /// Keep the file in a folder of the user's (#18311): the choice, the folder, and whether each send
@@ -860,17 +962,37 @@ fn add_custom(app: &mut SolveApp, path: &str) -> Result<(), String> {
 /// What the Save (or Send) button asks `file.save_mesh` or `file.send_to_slicer` to do; Save is
 /// without the file name.
 pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::selection::items(inputs, 0).body_names();
+    commands_for_names(&Document::default(), k, names)
+}
+
+/// [`commands`] resolving any upstream feature picks in `inputs[0]` against the active design.
+pub fn commands_in(app: &SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
+    let names = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
+    commands_for_names(&app.session.doc, k, names)
+}
+
+fn commands_for_names(doc: &Document, k: &SaveMesh, names: Vec<String>) -> Result<Vec<(String, Value)>, String> {
     let format = FORMATS.get(k.format).map_or("stl", |f| f.1);
     let mut p = json!({ "format": format });
-    // Standard is the command's own default, so it is left out. Sending has no quality row.
-    if let Some((_, quality)) = QUALITIES.get(k.quality).filter(|_| k.quality > 0 && !k.open) {
+    // Standard and Shaped are the command's own defaults, so they are left out. Sending has no
+    // quality row.
+    if custom_quality(k) {
+        p["chord"] = json!(k.custom.chord(doc)?);
+        if let Some((_, curved)) = CURVED_FACES.get(k.custom.curved_faces).filter(|_| k.custom.curved_faces > 0) {
+            p["curved_faces"] = json!(curved);
+        }
+    } else if let Some((_, quality)) = QUALITIES.get(k.quality).filter(|_| k.quality > 0 && !k.open) {
         p["quality"] = json!(quality);
     }
     // Shaped is the command's own default too.
     if let Some((_, flat)) = FLAT_FACES.get(k.flat_faces).filter(|_| k.flat_faces > 0 && !k.open) {
         p["flat_faces"] = json!(flat);
     }
-    let names = crate::selection::items(inputs, 0).body_names();
     // A copy of the design file takes the whole design, so it needs no bodies.
     let design_copy = k.app.on && k.app.format == "sc";
     if names.is_empty() && !design_copy {
@@ -927,12 +1049,16 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         }
         return Ok(vec![("file.send_to_slicer".into(), p)]);
     }
+    if k.side_by_side {
+        p["side_by_side"] = json!(true);
+    }
     Ok(vec![("file.save_mesh".into(), p)])
 }
 
 /// Save and Send need at least one body.
 pub fn ready(inputs: &[SelInput]) -> bool {
-    !crate::selection::items(inputs, 0).body_names().is_empty()
+    let items = crate::selection::items(inputs, 0);
+    !items.body_names().is_empty() || !crate::dialogs::sel_feature_ids(items).is_empty()
 }
 
 /// [`ready`] for the dialog as it is: a copy of the design file sent to an app needs no body.
@@ -1004,7 +1130,7 @@ pub(crate) fn remember_choices(app: &mut SolveApp, k: &SaveMesh) {
 /// Save: ask for a file name and write the file. Send: write it to the slicer folder and start the
 /// slicer with it, with no file dialog.
 pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), String> {
-    let (_, params) = commands(k, inputs)?.into_iter().next().ok_or("nothing to save")?;
+    let (_, params) = commands_in(app, k, inputs)?.into_iter().next().ok_or("nothing to save")?;
     if k.open {
         // Before the send is tried: what was picked here is kept for the next Send window also
         // when this send is refused (a slicer still starting) or fails, as it always was. It was
@@ -1021,7 +1147,11 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
         return Ok(());
     }
     let (format, ext) = FORMATS.get(k.format).map_or(("stl", "stl"), |f| (f.1, f.2));
-    let bodies = crate::selection::items(inputs, 0).body_names();
+    let bodies = crate::dialogs::resolve_sel_body_names(
+        &app.session.doc,
+        &crate::open_meshing::session_world(&app.session),
+        crate::selection::items(inputs, 0),
+    );
     let default_name = crate::export_name::default_for_bodies(app, &bodies);
     let name = crate::export_name::offered(app, bodies.first().map(String::as_str), &default_name);
     if !app.policy.locks("save_mesh_format") {
@@ -1029,7 +1159,13 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
     }
     if !app.policy.locks("save_mesh_quality") {
         app.preferences.save_mesh_quality = QUALITIES.get(k.quality).map_or("standard", |q| q.1).into();
+        // As the command got it: in mm, whatever the design's unit and the text typed.
+        if let Some(mm) = params.get("chord").and_then(Value::as_f64) {
+            app.preferences.save_mesh_tolerance = mm;
+            app.preferences.save_mesh_curved_faces = CURVED_FACES.get(k.custom.curved_faces).map_or("shaped", |f| f.1).into();
+        }
     }
+    crate::prefs::remember_send_choice(app, |p| p.save_mesh_side_by_side = k.side_by_side);
     app.preferences.save_mesh_flat_faces = FLAT_FACES.get(k.flat_faces).map_or("shaped", |f| f.1).into();
     // The file dialog answers later; the dialog closes meanwhile, as for every export.
     app.pick_save(&format!("{name}.{ext}"), &[ext], move |app, path| {
@@ -1094,8 +1230,31 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 say(app, one_window(line, s));
             }
             None => {
-                let saved = tr!("ui.saved_to", path = path);
-                let line = if skipped_suffix.is_empty() { saved } else { format!("{saved}{skipped_suffix}") };
+                let mut line = tr!("ui.saved_to", path = path);
+                // A part left out of the rows is said plainly, and stays until it is dismissed: the size
+                // would not cover it.
+                let warnings = result.get("warnings").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                let warned = |of: &str| -> Vec<&str> { warnings.iter().filter_map(Value::as_str).filter(|w| w.contains(of)).collect() };
+                let left = warned("not laid out");
+                // The rows also turn each part onto its print face: one that kept its way up is named too.
+                // Also when the rows were refused as a whole, and the reply has no size of them.
+                let asked = !left.is_empty() || result.get("side_by_side").is_some();
+                let lying = if asked { warned("was exported as it lies") } else { Vec::new() };
+                if !left.is_empty() {
+                    line = format!("{line}{skipped_suffix}\n{}", [left, lying].concat().join("\n"));
+                    app.set_localized_status_sticky(line);
+                    return;
+                }
+                // How much of the printer's bed the parts laid out side by side take.
+                if let Some(laid) = result.get("side_by_side") {
+                    let size = |key: &str| crate::prefs::show_mm(app, laid.get(key).and_then(Value::as_f64).unwrap_or_default(), 1);
+                    line = format!("{line}. {}", tr!("ui.save_mesh_laid_out", width = &size("width"), depth = &size("depth")));
+                }
+                line.push_str(&skipped_suffix);
+                if !lying.is_empty() {
+                    app.set_localized_status_sticky(format!("{line}\n{}", lying.join("\n")));
+                    return;
+                }
                 say(app, line);
             }
         },
@@ -1361,7 +1520,7 @@ pub fn tick_app_exit(app: &mut SolveApp, ctx: &egui::Context) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use solidcraft_engine::Sel;
 
@@ -1403,6 +1562,81 @@ mod tests {
         assert_eq!(bytes, std::fs::read(direct).unwrap());
     }
 
+    /// #36380: a click on Lay out side by side in the Save As Mesh window reaches the file (two parts that lie over
+    /// each other in the design lie apart in it), the status line says how much of the bed they take, and the
+    /// choice is on again the next time. The Send to Slicer window has no such row.
+    #[test]
+    fn lay_out_side_by_side_is_ticked_saved_with_and_remembered() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for (name, height) in [("Base", 10), ("Lid", 3)] {
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": height, "operation": "new", "body_name": name})).unwrap();
+        }
+        let row = format!("dialog:{}", tr!("ui.save_mesh_side_by_side"));
+        h.app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
+        h.app.start("file.send_to_slicer");
+        h.settle();
+        assert!(h.app.dialog.is_some(), "Send to Slicer is open");
+        assert!(crate::scenario::handle_at(&row).is_none(), "a slicer arranges what it is sent");
+        for (ticked, name) in [(false, "first.stl"), (true, "second.stl")] {
+            h.app.dialog = None;
+            h.app.start("file.save_mesh");
+            h.settle();
+            assert!(crate::scenario::handle_at(&row).is_some(), "Save As Mesh has the row");
+            if ticked {
+                h.step(&json!({"click": {"handle": row}})).unwrap();
+                h.settle();
+            }
+            let Some(dialog) = h.app.dialog.as_ref() else { panic!("no window") };
+            let Kind::SaveMesh(k) = &dialog.kind else { panic!("not the mesh dialog") };
+            assert_eq!(k.side_by_side, ticked, "off until it is ticked");
+            let k = k.clone();
+            let mut inputs = dialog.inputs.clone();
+            inputs[0].items = body_picks(&h.app, false);
+            let (id, params) = commands(&k, &inputs).unwrap().remove(0);
+            assert_eq!((id.as_str(), params.get("side_by_side")), ("file.save_mesh", ticked.then_some(&json!(true))));
+            let out = h.dir.join(name).to_string_lossy().into_owned();
+            let picked = out.clone();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(picked.clone())))));
+            run(&mut h.app, &k, &inputs).unwrap();
+            h.app.dialog = None;
+            h.settle();
+            let mesh = solidcraft_engine::io::read_stl(&std::fs::read(&out).unwrap()).unwrap();
+            let reach = |axis: usize| mesh.iter().flatten().map(|p| p[axis]).fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            let (x, y) = (reach(0), reach(1));
+            // Two parts of 40 x 30 mm and 5 mm between them, one above the other from above.
+            let want = if ticked { (40.0, 65.0) } else { (40.0, 30.0) };
+            assert_eq!((x.1 - x.0, y.1 - y.0), want, "{name}");
+            let size = |mm: f64| crate::prefs::show_mm(&h.app, mm, 1);
+            let together = tr!("ui.save_mesh_laid_out", width = &size(40.0), depth = &size(65.0));
+            let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+            assert!(said.contains(name) && said.contains(&together) == ticked, "{said}");
+        }
+        h.app.start("file.save_mesh");
+        let Some(Kind::SaveMesh(k)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no window") };
+        assert!(k.side_by_side, "remembered for the next file");
+    }
+
+    /// (#36380 review) The choice of a file saved while Preferences is open is still there after its Cancel,
+    /// which puts back what the window opened with.
+    #[test]
+    fn cancel_in_preferences_keeps_the_layout_a_save_chose() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 2, "width": 3, "height": 4, "body_name": "Base"})).unwrap();
+        let Some((Kind::SaveMesh(mut k), mut inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert!(!k.side_by_side, "off by default");
+        inputs[0].items = body_picks(&h.app, false);
+        k.side_by_side = true;
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        h.app.services.pick_save = Some(Box::new(|_, _| Box::pin(std::future::ready(None))));
+        run(&mut h.app, &k, &inputs).unwrap();
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open, "Cancel closed Preferences");
+        assert!(h.app.preferences.save_mesh_side_by_side, "Cancel keeps the save's choice");
+    }
+
     /// Flat faces: Compact saves each flat face from its outline alone, so a 2 × 3 × 4 box is its 12
     /// triangles; Shaped, the default, meshes the faces into more. A solid converted from a mesh is
     /// all flat faces, and Shaped saved one of 93,924 triangles as 931,224. The choice is kept for
@@ -1432,6 +1666,85 @@ mod tests {
         assert_eq!(h.app.preferences.save_mesh_flat_faces, "compact");
         let Some((Kind::SaveMesh(again), _)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
         assert_eq!(again.flat_faces, 1);
+    }
+
+    /// #11654: the Custom quality sends the tolerance typed, in mm, as `chord`, and Compact curved
+    /// faces as `curved_faces`; a finer tolerance saves more triangles and Compact fewer. Both are
+    /// kept for the next Save As Mesh, and a design in inches shows the same tolerance in inches.
+    #[test]
+    fn a_custom_quality_saves_with_the_tolerance_typed_and_is_remembered() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.cylinder", json!({"radius":10,"height":60,"body_name":"Pin"})).unwrap();
+        let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert_eq!((k.quality, k.custom.tolerance.as_str(), k.custom.curved_faces), (0, "0.05 mm", 0), "Standard is the default");
+        assert_eq!(commands_in(&h.app, &k, &inputs).unwrap().remove(0).1.get("chord"), None, "the tolerance is Custom's alone");
+        let facets = |h: &mut crate::scenario::Harness, k: &SaveMesh| {
+            let (_, mut params) = commands_in(&h.app, k, &inputs).unwrap().remove(0);
+            assert_eq!(params.get("quality"), None, "the command refuses a quality beside a chord");
+            let out = h.dir.join("pin.stl");
+            params["path"] = json!(out);
+            h.app.session.execute("file.save_mesh", &params).unwrap();
+            let bytes = std::fs::read(out).unwrap();
+            (params["chord"].as_f64().unwrap(), params.get("curved_faces").cloned(), u32::from_le_bytes(bytes[80..84].try_into().unwrap()))
+        };
+        k.quality = QUALITIES.iter().position(|q| q.1 == CUSTOM_QUALITY).unwrap();
+        k.custom.tolerance = "0.5".into();
+        let (chord, curved, coarse) = facets(&mut h, &k);
+        assert_eq!((chord, curved), (0.5, None), "a bare number is in the design's unit; Shaped is left out");
+        k.custom.tolerance = "0.02 + 0.03 mm".into();
+        let (_, _, fine) = facets(&mut h, &k);
+        k.custom.curved_faces = 1;
+        let (chord, curved, compact) = facets(&mut h, &k);
+        assert_eq!((chord, curved), (0.05, Some(json!("chord"))));
+        assert!(coarse < fine && compact < fine, "{coarse} coarse, {fine} fine, {compact} compact");
+
+        run(&mut h.app, &k, &inputs).unwrap();
+        h.frames(3);
+        h.settle();
+        let again = |h: &crate::scenario::Harness| {
+            let Some((Kind::SaveMesh(again), _)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+            again
+        };
+        assert_eq!((again(&h).quality, again(&h).custom), (k.quality, CustomQuality { tolerance: "0.05 mm".into(), curved_faces: 1 }));
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let inches = again(&h);
+        assert!(inches.custom.tolerance.starts_with("0.00196850") && inches.custom.tolerance.ends_with(" in"), "{}", inches.custom.tolerance);
+        assert!((inches.custom.chord(&h.app.session.doc).unwrap() - 0.05).abs() < 1e-9);
+        // Sending to a slicer has no quality row.
+        let (_, sent) = commands(&SaveMesh { open: true, slicer: "prusa".into(), ..k.clone() }, &inputs).unwrap().remove(0);
+        assert_eq!((sent.get("chord"), sent.get("curved_faces")), (None, None));
+    }
+
+    /// A tolerance the command would refuse is refused before a file name is asked for, and a
+    /// settings file that holds one opens with the usual start.
+    #[test]
+    fn a_custom_tolerance_out_of_range_is_refused_in_the_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.preferences.save_mesh_quality = CUSTOM_QUALITY.into();
+        h.app.preferences.save_mesh_tolerance = -3.0;
+        let Some((Kind::SaveMesh(mut k), inputs)) = start(&h.app, "file.save_mesh") else { panic!("Save As Mesh did not open") };
+        assert!(custom_quality(&k));
+        assert_eq!(k.custom.tolerance, "0.05 mm");
+        for bad in ["0", "-1", "0.0009", "1001", "", "wide", "gap = 2"] {
+            k.custom.tolerance = bad.into();
+            assert!(run(&mut h.app, &k, &inputs).is_err(), "{bad:?}");
+        }
+        k.custom.tolerance = "2000".into();
+        let e = run(&mut h.app, &k, &inputs).unwrap_err();
+        assert!(e.contains("0.001 mm") && e.contains("1000 mm"), "{e}");
+        assert_eq!(h.app.preferences.save_mesh_tolerance, -3.0, "nothing refused is remembered");
+        // The limits themselves are taken as each unit shows them (1000 mm is 39.3700787402 in,
+        // which reads as a hair more).
+        for unit in ["mm", "cm", "m", "in", "ft"] {
+            h.app.run("document.units", json!({"units": unit})).unwrap();
+            for limit in [solidcraft_engine::io::MIN_CHORD, solidcraft_engine::io::MAX_CHORD] {
+                h.app.preferences.save_mesh_tolerance = limit;
+                let shown = CustomQuality::remembered(&h.app);
+                let read = shown.chord(&h.app.session.doc).unwrap();
+                assert!((read - limit).abs() <= 1e-4 * limit, "{} read as {read} for {limit} mm", shown.tolerance);
+            }
+        }
     }
 
     #[test]
@@ -1487,6 +1800,27 @@ mod tests {
         assert!(available(&app));
     }
 
+    /// This test's turn with the programs a command may start. They are one list for the whole test
+    /// process, and running Save Mesh or Send to Slicer in an app sets it from that app's own
+    /// preferences: without a turn, another test's run could empty it between this one's setting
+    /// and its use. Empties the list at the end.
+    pub(crate) struct SlicerTurn {
+        _held: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl SlicerTurn {
+        pub(crate) fn take() -> Self {
+            static CHOSEN_PROGRAMS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            Self { _held: CHOSEN_PROGRAMS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
+        }
+    }
+
+    impl Drop for SlicerTurn {
+        fn drop(&mut self) {
+            solidcraft_engine::slicers::set_chosen_programs(&[]);
+        }
+    }
+
     /// An app with a box in it, `fake-slicer` (a script that writes its arguments to `seen`) among the
     /// user's programs, and the parameters Send to Slicer would send.
     #[cfg(unix)]
@@ -1519,6 +1853,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_menu_entries_always_ask_and_a_script_with_a_slicer_does_not() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, mut params) = app_with_fake_slicer("ask");
         app.services.pick_program = Some(Box::new(|_| Box::pin(async { None })));
         app.run("select.set", json!({"items": [{"type": "body", "name": "Part"}]})).unwrap();
@@ -1537,12 +1872,12 @@ mod tests {
         assert!(app.dialog.is_none());
         assert_eq!(sent(&seen), 1);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_folder_for_the_file_is_asked_kept_per_design_and_forgotten_when_turned_off() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, _) = app_with_fake_slicer("folder");
         let keep = seen.parent().unwrap().join("kept");
         // Only a saved design remembers its folder.
@@ -1585,12 +1920,12 @@ mod tests {
         let (Kind::SaveMesh(off), _) = start(&app, "file.send_to_slicer").unwrap() else { panic!("not the mesh dialog") };
         assert!(!off.copy && off.copy_folder.is_empty());
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_started_slicer_is_waited_for_and_then_sent_the_file_once() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("ready");
         // Ready on the third look; a second click while it waits starts and sends nothing.
@@ -1622,7 +1957,6 @@ mod tests {
         assert_eq!(sent(&seen), 1, "one send");
         assert!(app.status.as_ref().is_some_and(|(_, _, error)| !*error), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[test]
@@ -1638,6 +1972,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn the_file_that_was_written_is_sent_whatever_happens_to_the_design_meanwhile() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("same-file");
         let dir = seen.parent().unwrap().to_path_buf();
@@ -1667,12 +2002,12 @@ mod tests {
         assert_eq!(names, ["fake-slicer", "part.3mf", "seen"], "no second file");
         assert!(app.status.as_ref().is_some_and(|(m, _, error)| !*error && m.contains("Sent")), "{:?}", app.status);
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn the_launcher_gets_the_flag_on_a_send_and_after_a_start_even_when_the_preference_is_off() {
+        let _turn = SlicerTurn::take();
         use std::os::unix::fs::PermissionsExt;
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir().join(format!("solidcraft-slicer-flag-{}", std::process::id()));
@@ -1714,12 +2049,12 @@ mod tests {
         let second = std::fs::read_to_string(&seen).unwrap().lines().nth(1).unwrap().to_string();
         assert_eq!(second, "--single-instance /tmp/part.3mf");
         let _ = std::fs::remove_dir_all(dir);
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_ready_slicer_with_no_file_to_send_is_reported_and_nothing_is_started() {
+        let _turn = SlicerTurn::take();
         let ctx = egui::Context::default();
         let (mut app, seen, params) = app_with_fake_slicer("nofile");
         let slicer = slicers::custom(params["slicer"].as_str().unwrap()).unwrap();
@@ -1738,7 +2073,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert!(!seen.exists(), "the slicer was not started with an empty path");
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     #[cfg(unix)]
@@ -1977,6 +2311,7 @@ mod tests {
     /// Confirms the Send window `k` for a body the design does not have: [`run`] stores the
     /// choices, as for every send, and the command then refuses, so no program is started.
     fn confirm_send(app: &mut SolveApp, k: &SaveMesh) {
+        let _turn = SlicerTurn::take();
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "No such body".into() }];
         run(app, k, std::slice::from_ref(&input)).unwrap();
@@ -2199,12 +2534,14 @@ mod tests {
             send_format: "3mf".into(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
             separate: true,
             app: AppMode::default(),
             flat_faces: 0,
+            custom: CustomQuality::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
         input.items = vec![Sel::Body { name: "Housing".into() }, Sel::Body { name: "Lid".into() }];
@@ -2221,11 +2558,13 @@ mod tests {
             format: 1,
             quality: 0,
             flat_faces: 0,
+            custom: CustomQuality::default(),
             open: true,
             slicer: "prusa".into(),
             send_format: "3mf".into(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2272,11 +2611,13 @@ mod tests {
             format: 1,
             quality: 0,
             flat_faces: 0,
+            custom: CustomQuality::default(),
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2376,11 +2717,13 @@ mod tests {
             format: 0,
             quality: 2,
             flat_faces: 0,
+            custom: CustomQuality::default(),
             open: true,
             slicer: "prusa".into(),
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2413,11 +2756,13 @@ mod tests {
             format: 0,
             quality: 0,
             flat_faces: 0,
+            custom: CustomQuality::default(),
             open: false,
             slicer: String::new(),
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
@@ -2492,6 +2837,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn send_writes_the_file_under_the_name_the_preference_makes() {
+        let _turn = SlicerTurn::take();
         let (mut app, seen, params) = app_with_fake_slicer("name");
         app.session.doc_mut().name = "Bracket".into();
         app.preferences.slicer_file_name = "{design}-{body}".into();
@@ -2502,7 +2848,6 @@ mod tests {
         assert!(std::fs::read(&file).unwrap().starts_with(b"PK"), "the file is written");
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_dir_all(seen.parent().unwrap());
-        solidcraft_engine::slicers::set_chosen_programs(&[]);
     }
 
     /// A picked body of a multi-body design keeps its own name; selecting every body uses
@@ -2599,11 +2944,13 @@ mod tests {
                 format: 0,
                 quality: 0,
                 flat_faces: 0,
+                custom: CustomQuality::default(),
                 open: false,
                 slicer: String::new(),
                 send_format: String::new(),
                 stale: true,
                 shown: None,
+                side_by_side: false,
                 copy: false,
                 copy_folder: String::new(),
                 copy_overwrite: false,
@@ -2653,6 +3000,36 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|s| !s.2) && h.app.status_sticky_at != h.app.status.as_ref().map(|s| s.1));
     }
 
+    /// The size of the rows is said only when they hold every part: a part left out of them is named
+    /// instead, in a warning that stays, as the size would not cover it.
+    #[test]
+    fn a_part_left_out_of_the_rows_is_named_instead_of_their_size() {
+        let mut h = crate::scenario::Harness::new();
+        let warning = "`Ball` was not laid out beside the others: its size can't be measured";
+        let laid = json!({"parts": 2, "width": 45.0, "depth": 30.0});
+        let mut result = json!({"path": "/tmp/out.stl", "side_by_side": laid, "warnings": ["`Lid`: a face was meshed short of its angle"]});
+        let size = tr!("ui.save_mesh_laid_out", width = &crate::prefs::show_mm(&h.app, 45.0, 1), depth = &crate::prefs::show_mm(&h.app, 30.0, 1));
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(&size) && !sticky, "{said}");
+        // All in the rows, one of them not on the print face it was marked with: named, with the size.
+        let lying = "`Lid` was exported as it lies: its print face is gone";
+        result["warnings"] = json!([lying]);
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(lying) && said.contains(&size) && sticky, "{said}");
+        result["side_by_side"]["left"] = json!(1);
+        result["warnings"] = json!([warning, lying]);
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(lying) && said.contains(warning) && !said.contains(&size) && sticky, "{said}");
+        // No rows at all: the reply has no size of them, and both warnings are still shown.
+        let refused = "the parts were not laid out side by side: one of them has no measurable size";
+        report(&mut h.app, &json!({"path": "/tmp/out.stl", "warnings": [refused, lying]}));
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(refused) && said.contains(lying) && sticky, "{said}");
+    }
+
     /// #22558: a send to a slicer whose own one-window setting is off names that setting in the
     /// status line, also when the file was kept in the user's folder, so the next part can go to
     /// the open window; a send without it says only where the file went.
@@ -2692,11 +3069,13 @@ mod tests {
             format: 0,
             quality: 0,
             flat_faces: 0,
+            custom: CustomQuality::default(),
             open: true,
             slicer: slicer.into(),
             send_format: String::new(),
             stale: false,
             shown: None,
+            side_by_side: false,
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,

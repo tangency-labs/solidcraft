@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use solidcraft_engine::doc::{ModelBody, ModelState};
 
 use crate::SolveApp;
+use crate::viewport::ShadedEdges;
 
 /// How often a growing picture is remade at most (s).
 const REFRESH: f64 = 0.25;
@@ -92,11 +93,11 @@ impl Meshing {
     /// `plans`: the bodies are drawn from their display plans; `shared`: large meshes and parts
     /// placed more than once are drawn from shared vertices (a GPU viewport), made here too, with
     /// the parts' shared edges when the renderer draws instances' edges (`edges`).
-    fn start(world: Arc<ModelState>, caps: Caps, browser: bool) -> Meshing {
-        Self::start_inner(world, caps, browser, false)
+    fn start(world: Arc<ModelState>, caps: Caps, browser: bool, style: ShadedEdges) -> Meshing {
+        Self::start_inner(world, caps, browser, false, style)
     }
 
-    fn start_inner(world: Arc<ModelState>, caps: Caps, browser: bool, seed_ready: bool) -> Meshing {
+    fn start_inner(world: Arc<ModelState>, caps: Caps, browser: bool, seed_ready: bool, style: ShadedEdges) -> Meshing {
         let quality = caps.quality;
         let n = world.bodies.len();
         let mut already = Vec::new();
@@ -123,7 +124,7 @@ impl Meshing {
         let ready = Arc::new(Mutex::new(ready_vec));
         let (done, stop) = (Arc::new(AtomicUsize::new(seeded)), Arc::new(AtomicBool::new(false)));
         let repeated = repeated_parts(&world);
-        let parts = crate::viewport::WarmedParts::default();
+        let parts = crate::viewport::WarmedParts::new(style);
         let todo = first.clone();
         let spawned = !browser && threads() && {
             let worker_ready = ready.clone();
@@ -132,7 +133,7 @@ impl Meshing {
             let worker_parts = parts.clone();
             let spawn = if todo.len() <= 64 {
                 let bodies: Vec<(usize, ModelBody)> = todo.iter().filter_map(|&i| world.bodies.get(i).cloned().map(|b| (i, b))).collect();
-                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                solidcraft_engine::kernel::kernel_thread("open-meshing").spawn(move || {
                     solidcraft_engine::kernel::for_each_on_threads(&bodies, 16, |(i, b)| {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
@@ -142,7 +143,7 @@ impl Meshing {
                 })
             } else {
                 let weak_world = Arc::downgrade(&world);
-                std::thread::Builder::new().name("open-meshing".into()).spawn(move || {
+                solidcraft_engine::kernel::kernel_thread("open-meshing").spawn(move || {
                     solidcraft_engine::kernel::for_each_on_threads(&todo, 16, |&i| {
                         if worker_stop.load(Ordering::Acquire) {
                             return;
@@ -238,7 +239,7 @@ fn warm_index(
 pub(crate) fn start(app: &mut SolveApp, remember: Option<String>) {
     app.open_meshing_next = false;
     let browser = crate::file_load::browser_preview(app);
-    let mut meshing = Meshing::start(session_world(&app.session), Caps::of(app), browser);
+    let mut meshing = Meshing::start(session_world(&app.session), Caps::of(app), browser, ShadedEdges::of(app));
     if browser {
         meshing.follow_browser();
     }
@@ -279,7 +280,7 @@ pub(crate) fn resume_if_cold(app: &mut SolveApp, same_design: bool) {
         }
         return;
     }
-    let mut next = Meshing::start_inner(world, caps, false, true);
+    let mut next = Meshing::start_inner(world, caps, false, true, ShadedEdges::of(app));
     if let Some((framed, remember)) = carried {
         (next.framed, next.remember) = (framed, remember);
     }
@@ -361,7 +362,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         // On returning to a preview the other tab may have finished or dropped
         // its mesher. Follow only the worker's ready cells, without reframing.
         if app.open_meshing.as_ref().is_none_or(|m| !Arc::ptr_eq(&world, &m.world) || m.caps != caps) {
-            app.open_meshing = Some(Meshing::start(world.clone(), caps, true));
+            app.open_meshing = Some(Meshing::start(world.clone(), caps, true, ShadedEdges::of(app)));
         }
         if let Some(m) = app.open_meshing.as_mut() {
             m.follow_browser();
@@ -377,7 +378,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             // The design changed (an edit, an undo), or the viewport did (its GPU pipelines ready
             // after the open started): mesh the new world for it; what is made is kept.
             let (framed, remember) = (m.framed, m.remember.clone());
-            let mut next = Meshing::start(world.clone(), caps, false);
+            let mut next = Meshing::start(world.clone(), caps, false, ShadedEdges::of(app));
             (next.framed, next.remember) = (framed, remember);
             app.open_meshing = Some(next);
         }
@@ -446,6 +447,14 @@ pub(crate) fn still_world(app: &SolveApp) -> std::sync::Arc<solidcraft_engine::d
     crate::viewport::joint_motions::world(app).unwrap_or_else(|| session_world(&app.session))
 }
 
+/// The model the welds' beads are shown on: an opened design's own picture once every body is in it,
+/// as in [`shown_world`], so that all who ask for them ask on the same one.
+pub(crate) fn beads_world(app: &SolveApp) -> Arc<ModelState> {
+    let world = session_world(&app.session);
+    let picture = app.open_meshing.as_ref().filter(|m| m.complete && Arc::ptr_eq(&world, &m.world)).and_then(|m| m.shown.as_ref());
+    picture.map_or_else(|| world.clone(), |(_, st)| st.clone())
+}
+
 /// The world the viewport draws: while an opened design is being meshed, the bodies meshed so
 /// far (the picture grows a few times a second), then all of them, in the order they came, until
 /// the design changes; otherwise the session's ([`session_world`]) with the welds' beads.
@@ -461,7 +470,16 @@ pub(crate) fn shown_world(app: &SolveApp) -> Arc<ModelState> {
     // beads that have to be built again (the model changed under them) are built off the window
     // thread and drawn when they are ready; tests build them in place
     app.session.set_standard_bead_colour(app.preferences.weld_bead_colour);
-    let beads = |w: Arc<ModelState>| if cfg!(test) { app.session.with_weld_beads(w) } else { app.session.with_weld_beads_soon(w) };
+    let beads = |w: Arc<ModelState>| {
+        // (parts shown where a drag brought them, their move waiting for the bead being built: none is asked for there)
+        if crate::weld_drag::shown(app) {
+            app.session.with_weld_beads_ahead(w)
+        } else if cfg!(test) {
+            app.session.with_weld_beads(w)
+        } else {
+            app.session.with_weld_beads_soon(w)
+        }
+    };
     let welded = |w: Arc<ModelState>| crate::dialogs_weld::with_preview(app, beads(w));
     let Some(m) = app.open_meshing.as_ref().filter(|m| Arc::ptr_eq(&world, &m.world)) else {
         // A tab can switch before tick restores its filter.
@@ -521,13 +539,13 @@ pub(crate) fn refresh(app: &mut SolveApp, now: f64) {
     m.shown_at = now;
 }
 
-/// The parts placed more than once in `world` (by [`ModelBody::placed_definition`]).
+/// The parts whose placements in `world` are drawn from one shared mesh, by
+/// [`ModelBody::placed_definition`]: every placed part, also one placed once. A part drawn from a
+/// plan of its own is planned and sent to the GPU again at every new place it is given, so picking
+/// up or letting go an assembly of hundreds of different parts held the window (#35177); from its
+/// shared mesh only the row with its place is new.
 pub(crate) fn repeated_parts(world: &ModelState) -> std::collections::HashSet<usize> {
-    let mut placements: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for id in world.bodies.iter().filter_map(ModelBody::placed_definition) {
-        *placements.entry(id).or_default() += 1;
-    }
-    placements.into_iter().filter(|(_, n)| *n > 1).map(|(id, _)| id).collect()
+    world.bodies.iter().filter_map(ModelBody::placed_definition).collect()
 }
 
 /// Make what the viewport draws `b` from, so its first frames do not make it on the window's

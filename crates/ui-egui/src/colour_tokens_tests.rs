@@ -197,6 +197,9 @@ const ALLOWED_LITERALS: &[(&str, usize, &str)] = &[
     ("ui_kit/icons/mod.rs", 3, "the white tint carrying an icon's opacity, greyscale, and a pixel's brightness for a plugin tint"),
     ("ui_kit/icons/svg.rs", 1, "an icon colour role's value: the installed set's own palette data"),
     ("ui_kit/menu.rs", 1, "a menu entry's swatch: the colour is document data"),
+    ("model_notes.rs", 1, "a note's fill in the colour its author chose: the colour is document data"),
+    ("weld_check_view.rs", 1, "the colour a weld's grade has, made from the analysis tokens"),
+    ("weld_part_pictures.rs", 1, "the white tint that shows a weld-on part's picture as it is"),
     // Hidden below a mid-file test helper until #13497.
     ("blur_native.rs", 1, "a panel fill given the platform blur's alpha: the fill is the theme's"),
     ("file_load.rs", 1, "the black dimming behind the file-loading card"),

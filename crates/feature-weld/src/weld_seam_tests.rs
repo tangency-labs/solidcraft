@@ -99,6 +99,23 @@ fn a_band_along_a_line_has_round_ends_on_both_faces() {
     }
 }
 
+/// A second length of the same seam, a quarter turned and 30 along, is the first moved: every zone's
+/// closed-form area by its height, its box round its own path (y from 30 to 50, the edge zone past it).
+#[test]
+fn a_second_length_of_a_seam_is_the_first_moved() {
+    let alone = seam_weld(&band(vec![to(0.0, 20.0)])).unwrap();
+    let _repeats = weld_repeat::Repeats::start();
+    seam_weld(&band(vec![to(20.0, 0.0)])).unwrap();
+    let got = seam_weld(&SeamWeld { start: [0.0, 30.0, 0.0], ..band(vec![to(0.0, 50.0)]) }).unwrap();
+    zones_are(&got, |r| smooth(r, 20.0), "a second length");
+    for piece in got.pieces.iter().filter(|p| p.zone == SpotZone::Edge) {
+        assert_eq!(piece.body.face_count(), alone.pieces[2].body.face_count(), "{:?}", piece.side);
+        let bb = piece.body.exact_bounds().unwrap();
+        let off = [bb.min.x + R[2], bb.max.x - R[2], bb.min.y - 30.0 + R[2], bb.max.y - 50.0 - R[2]];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{bb:?}");
+    }
+}
+
 /// A line and an arc of radius 10 a quarter turn on, turning left and turning right: smooth, so
 /// no notice, and each zone the strip of the path's whole length with round ends.
 #[test]
@@ -153,6 +170,69 @@ fn overlapping_spots_are_their_union() {
     let d: f64 = 2.0;
     let lens = |r: f64| 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
     zones_are(&got, |r| 2.0 * PI * r * r - lens(r), "overlapping");
+}
+
+/// The area of `n` discs of radius `r` in a row, `d` apart: each past the first adds itself less the lens it
+/// shares with the one before (what two farther apart share, the one between them holds).
+fn row_area(r: f64, n: usize, d: f64) -> f64 {
+    let shared = if d < 2.0 * r { 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt() } else { 0.0 };
+    n as f64 * PI * r * r - (n - 1) as f64 * shared
+}
+
+/// Every mark of a row of `n` spots `d` apart, its zones of `radii`, on flat sheets.
+fn row_is(got: &Seam, radii: [f64; 3], n: usize, d: f64, what: &str) {
+    let areas = radii.map(|r| row_area(r, n, d));
+    assert_eq!(got.pieces.len(), 6, "{what}");
+    for piece in &got.pieces {
+        let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+        close(volume(&piece.body), (areas[z] - if z == 0 { 0.0 } else { areas[z - 1] }) * H, &format!("{what}: {:?} {:?}", piece.side, piece.zone));
+        check(&piece.body, what);
+    }
+}
+
+/// w872: three spots whose cores (2.75 wide), bands (5) or edge zones (5.25) would only touch: that zone is
+/// drawn 0.01 apart, its radius half of pitch less 0.01, the others as they are. The nugget is as wide as the
+/// band: at 5 apart three whole lenses of half width 2.495.
+#[test]
+fn spots_that_just_touch_are_drawn_a_hair_apart_w872() {
+    for (zone, pitch) in [(0, 2.75), (1, 5.0), (2, 5.25)] {
+        let row = seam(vec![to(2.0 * pitch, 0.0)], SeamLook::Spots { pitch });
+        let mut radii = R;
+        radii[zone] = (pitch - 0.01) / 2.0;
+        row_is(&seam_weld(&row).unwrap(), radii, 3, pitch, &format!("touching at {pitch}"));
+    }
+    let row = SeamWeld { shows: SeamShows::Nugget { depth: 0.5 }, ..seam(vec![to(10.0, 0.0)], SeamLook::Spots { pitch: 5.0 }) };
+    let got = seam_weld(&row).unwrap();
+    let cap = |h: f64| {
+        let r = (2.495 * 2.495 + h * h) / (2.0 * h);
+        PI * h * h * (3.0 * r - h) / 3.0
+    };
+    assert_eq!(got.pieces.len(), 1);
+    close(volume(&got.pieces[0].body), 3.0 * (cap(0.75) + cap(0.5)), "three nuggets");
+    check(&got.pieces[0].body, "three nuggets");
+}
+
+/// w872: AWS C1.1M/C1.1:2012 Table 3 by the thinnest sheet: 1.5 is nearest 1.57, 7 welds per inch, 25.4 / 7; 3.18 has
+/// 4.5; 5 and 0.1 are not in the table.
+#[test]
+fn a_row_s_pitch_is_proposed_by_the_thinnest_sheet_w872() {
+    assert_eq!(proposed_seam_pitch(&[3.0, 1.5]), Some(25.4 / 7.0));
+    assert_eq!(proposed_seam_pitch(&[3.18, 6.0]), Some(25.4 / 4.5));
+    assert_eq!([proposed_seam_pitch(&[5.0, 6.0]), proposed_seam_pitch(&[0.1, 1.0]), proposed_seam_pitch(&[])], [None; 3]);
+}
+
+/// w872: round a square of 10 (40 in all) a pitch of 6 goes 6.67 times: 7 spots, 40 / 7 = 5.714 along the
+/// path apart, the start's not laid twice. An open path keeps its pitch: 0, 6, 12 and 18 of 20.
+#[test]
+fn a_row_round_a_closed_path_closes_w872() {
+    let tol = profiles::zone_tolerance().unwrap();
+    let spots = |path: &[SeamPiece]| stations(&lay([0.0; 3], path, [0.0, 0.0, 1.0], tol).unwrap(), 6.0, tol).unwrap();
+    let round = spots(&[to(10.0, 0.0), to(10.0, 10.0), to(0.0, 10.0), to(0.0, 0.0)]);
+    assert_eq!(round.len(), 7, "{round:?}");
+    assert!((round[1][0] - 40.0 / 7.0).abs() < 1e-9 && (round[6][1] - 40.0 / 7.0).abs() < 1e-9, "{round:?}");
+    let open = spots(&[to(20.0, 0.0)]);
+    assert_eq!(open.len(), 4);
+    assert!((open[3][0] - 18.0).abs() < 1e-9, "{open:?}");
 }
 
 /// The nugget's volume along a smooth path of `length` (T353): on each side the circular segment
@@ -497,6 +577,25 @@ fn a_seam_on_sheets_apart_or_pressed_in_builds_as_found_with_the_marks_on_the_re
     }
 }
 
+/// w872: a row of spots on sheets 0.5 apart, along the 20 of [`as_found`]'s path: at 6 four spots clear of
+/// each other, at 3 seven overlapping ones, at 5 five whose bands would touch (drawn 4.99 wide). The faces
+/// are flat, so each zone is its discs by the marks' thickness; the nugget at 6 is four lenses.
+#[test]
+fn a_row_of_spots_lies_on_sheets_apart_w872() {
+    let (lower, apart) = (sheet(0.0, 1.5), sheet(2.0, 1.0));
+    let found = as_found(&lower, &apart).unwrap();
+    assert!(!found.notices.is_empty());
+    for (pitch, n, band) in [(6.0, 4, R[1]), (3.0, 7, R[1]), (5.0, 5, 2.495)] {
+        let look = SeamLook::Spots { pitch };
+        let got = seam_laid_fitted(&[&lower, &apart], &found, W, look, SeamShows::Marks).unwrap();
+        row_is(&got, [R[0], band, R[2]], n, pitch, &format!("apart, {pitch}"));
+    }
+    let look = SeamLook::Spots { pitch: 6.0 };
+    let got = seam_laid_fitted(&[&lower, &apart], &found, W, look, SeamShows::Nugget { depth: 0.5 }).unwrap();
+    assert_eq!(got.pieces.len(), 1);
+    close(volume(&got.pieces[0].body), 4.0 * nugget_volume(0.0, [0.75, 0.5]), "four nuggets in the gap");
+}
+
 /// As found, a sheet tilted 5° about y, across the path, touching the lower sheet at x = 0: apart
 /// by 10 tan 5° at the start and pressed in by as much at the end, both named, and each of its two
 /// faces named tilted by 5°. Its marks lie on its tilted top face, outside the sheet: each zone
@@ -650,12 +749,145 @@ fn a_seam_along_a_tube_s_axis_has_each_zone_its_closed_form() {
         close(volume(&piece.body), want, &format!("{:?} {:?}", piece.side, piece.zone));
         check(&piece.body, "tube seam zone");
     }
-    // the nugget is not built on curved sheets yet
-    let nugget = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 });
-    assert!(matches!(nugget, Err(SeamRefusal::NotBuiltOnCurved(_))), "{nugget:?}");
+    // the nugget (w692): the flat one's lens, its rims on the faying face, which falls 0.0607 away 2.5
+    // across (51.5 - root(51.5² - 2.5²)): 0.5607 high into the picked sheet, 0.6893 into the other
+    let got = seam_weld_on(&[&lower, &upper], &site, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+    assert_eq!(got.pieces.len(), 7);
+    let sag = 51.5 - (51.5_f64 * 51.5 - 2.5 * 2.5).sqrt();
+    close(volume(&got.pieces[6].body), nugget_volume(20.0, [0.5 + sag, 0.75 - sag]), "nugget along a tube");
+    check(&got.pieces[6].body, "nugget along a tube");
     // an end picked 10 mm off the picked face is refused, not seen along the line onto it
     let (_, _, off) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(62.5, phi, 10.0) }], W);
     assert!(matches!(off, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::PointOffFace })), "{off:?}");
+}
+
+/// B25-13: a face tells by its cylinder and its edges that it takes a straight seam's column: along the
+/// shells of [`on_shells`], ending 2.7 from their end (z = 15) with an edge zone of 2.625, and not 2.6
+/// from it; not at 0.9 radian round, past an eighth of a turn. A second length of the same seam, 5 along
+/// and 0.2 round, is the first moved, each zone its closed form there.
+#[test]
+fn a_round_face_tells_that_it_takes_a_seam_and_its_lengths_are_one() {
+    let tol = profiles::zone_tolerance().unwrap();
+    let (lower, upper) = (shell(50.0, 51.5, 2.0), shell(51.5, 52.5, 2.0));
+    let clear = |phi: f64, to: [f64; 3]| {
+        let start = at(52.5, phi, -10.0);
+        let u = at(-1.0, phi, 0.0);
+        let on = sub(to, scale(u, dot(sub(to, start), u)));
+        let laid = lay(start, &[SeamPiece::Line { to: on }], u, tol).unwrap();
+        let strips = strips(&laid, u, 50.0).unwrap().unwrap();
+        let hits = upper.face_hits_by_ray(add(start, scale(u, -5.0)), u).unwrap();
+        clear_by_surface(&upper, hits[0].face, &laid, &strips, u, [R[2], 50.0], tol).unwrap()
+    };
+    assert!(clear(0.9, at(52.5, 0.9, 12.3)));
+    assert!(!clear(0.9, at(52.5, 0.9, 12.4)));
+    assert!(!clear(0.9, at(52.5, 1.8, -10.0)));
+
+    let both: &[&Body] = &[&lower, &upper];
+    let _repeats = weld_repeat::Repeats::start();
+    for (phi, z) in [(0.8, -10.0), (1.0, -5.0)] {
+        let hits = upper.face_hits_by_ray(at(60.0, phi, z), at(-1.0, phi, 0.0)).unwrap();
+        let site = seam_site_curved(both, 1, hits[0].face, at(52.5, phi, z), &[SeamPiece::Line { to: at(52.5, phi, z + 8.0) }], W).unwrap();
+        let got = seam_weld_on(both, &site, W, SeamShows::Marks).unwrap();
+        assert_eq!(got.pieces.len(), 6);
+        for piece in &got.pieces {
+            let (a, b) = if piece.side == SpotSide::Lower { (52.5, 52.5 + H) } else { (50.0 - H, 50.0) };
+            let zone = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+            let want = shell_strip(a, b, R[zone], 8.0) - if zone == 0 { 0.0 } else { shell_strip(a, b, R[zone - 1], 8.0) };
+            close(volume(&piece.body), want, &format!("{:?} {:?} at {phi}", piece.side, piece.zone));
+            let there = piece.body.exact_bounds().unwrap();
+            assert!((there.min.z - (z - R[zone])).abs() < 1e-4 && (there.max.z - (z + 8.0 + R[zone])).abs() < 1e-4, "{there:?}");
+        }
+    }
+}
+
+/// W542: a column 5 wide along 8 mm on a tube of radius 52.5, reaching to the tube's axis (the model's
+/// Z axis) and as far out, builds at any angle round it, seen inwards or outwards: a strip 8 x 5 with a
+/// half disc of radius 2.5 at each end, 59.635 mm2, 105 long: 6261.67 mm3.
+#[test]
+fn a_column_that_ends_on_a_tube_s_axis_builds_all_round_it_w542() {
+    let tol = profiles::zone_tolerance().unwrap();
+    for k in 0..12 {
+        let phi = 0.3 + 0.5 * f64::from(k);
+        for side in [-1.0, 1.0] {
+            let u = at(side, phi, 0.0);
+            let laid = lay(at(52.5, phi, -10.0), &[SeamPiece::Line { to: at(52.5, phi, -2.0) }], u, tol).unwrap();
+            let quarter = affine::rotation([0.0; 3], u, FRAC_PI_2).unwrap();
+            let made = column(&laid, u, &quarter, R[1], 52.5).unwrap_or_else(|e| panic!("at {phi}, {side}: {e}"));
+            close(volume(&made), (8.0 * 5.0 + PI * 6.25) * 105.0, &format!("at {phi}, {side}"));
+        }
+    }
+}
+
+/// w692: the nugget of a seam round the shells, 0.2 radian on the picked face: its lens turned about the
+/// tube's axis, 0.5 out into the picked sheet and 0.75 in, each side's segment by the way its centroid
+/// goes, and the two half lenses at its ends. Seen along the start's line the path is 52.5 sin 0.2 =
+/// 10.4301 across, so on the faying face (51.5) it turns asin(10.4301 / 51.5) = 0.20393. A run askew to
+/// the axis has its marks and no nugget, and the panel does not offer it one.
+#[test]
+fn a_seam_round_a_tube_has_its_nugget_and_one_askew_does_not_w692() {
+    let shows = SeamShows::Nugget { depth: 0.5 };
+    let to = SeamPiece::Line { to: at(52.5, 0.5, 0.0) };
+    let (lower, upper, site) = on_shells(1.0, 0.3, 0.0, &[to], W);
+    let both: &[&Body] = &[&lower, &upper];
+    let site = site.unwrap();
+    let got = seam_weld_on(both, &site, W, shows).unwrap();
+    assert_eq!(got.pieces.len(), 1);
+    let side = |h: f64, way: f64| {
+        let r = (R[1] * R[1] + h * h) / (2.0 * h);
+        let area = r * r * ((r - h) / r).det_acos() - (r - h) * R[1];
+        let centroid = (2.0 * R[1]).det_powi(3) / (12.0 * area) - (r - h);
+        area * (51.5 + way * centroid)
+    };
+    let angle = (52.5 * 0.2_f64.det_sin() / 51.5).det_asin();
+    let want = angle * (side(0.5, 1.0) + side(0.75, -1.0)) + nugget_volume(0.0, [0.5, 0.75]);
+    close(volume(&got.pieces[0].body), want, "nugget round a tube");
+    check(&got.pieces[0].body, "nugget round a tube");
+    assert!(nugget_builds(both, &site.sheets, site.start, site.normal, &[to]));
+
+    let to = SeamPiece::Line { to: at(52.5, 0.5, 8.0) };
+    let (_, _, site) = on_shells(1.0, 0.3, 0.0, &[to], W);
+    let site = site.unwrap();
+    assert_eq!(seam_weld_on(both, &site, W, SeamShows::Marks).unwrap().pieces.len(), 6);
+    assert!(matches!(seam_weld_on(both, &site, W, shows), Err(SeamRefusal::NotBuiltOnCurved(_))));
+    assert!(!nugget_builds(both, &site.sheets, site.start, site.normal, &[to]));
+}
+
+/// w872: rows on the shells. Along their axis, 20 long, four spots at 6: each zone four discs seen on the
+/// round face, a strip of no length each, and the nugget four lenses, their rims sunk as the band's. At 5
+/// the five bands would touch: each drawn 4.99 wide. Round them the path is seen 10.43 long: two spots at 6,
+/// two whole lenses.
+#[test]
+fn a_row_of_spots_lies_on_round_sheets_w872() {
+    let phi = 0.5;
+    let (lower, upper, site) = on_shells(1.0, phi, -10.0, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
+    let both: &[&Body] = &[&lower, &upper];
+    let site = site.unwrap();
+    for (pitch, n, band) in [(6.0, 4.0, R[1]), (5.0, 5.0, 2.495)] {
+        let got = seam_laid_on(both, &site, W, SeamLook::Spots { pitch }, SeamShows::Marks).unwrap();
+        assert_eq!(got.pieces.len(), 6);
+        // (at 5 the edge zones, 5.25 wide, overlap: no closed form here)
+        for piece in got.pieces.iter().filter(|p| p.zone != SpotZone::Edge || pitch > 5.25) {
+            let (a, b) = if piece.side == SpotSide::Lower { (52.5, 52.5 + H) } else { (50.0 - H, 50.0) };
+            let disc = |r: f64| shell_strip(a, b, r, 0.0);
+            let want = match piece.zone {
+                SpotZone::Core => disc(R[0]),
+                SpotZone::Band => disc(band) - disc(R[0]),
+                _ => disc(R[2]) - disc(band),
+            };
+            close(volume(&piece.body), n * want, &format!("{pitch}: {:?} {:?}", piece.side, piece.zone));
+            check(&piece.body, "a row along a tube");
+        }
+    }
+    let nugget = SeamShows::Nugget { depth: 0.5 };
+    let look = SeamLook::Spots { pitch: 6.0 };
+    let got = seam_laid_on(both, &site, W, look, nugget).unwrap();
+    let sag = 51.5 - (51.5_f64 * 51.5 - 2.5 * 2.5).sqrt();
+    close(volume(&got.pieces[0].body), 4.0 * nugget_volume(0.0, [0.5 + sag, 0.75 - sag]), "nuggets along a tube");
+
+    let (lower, upper, site) = on_shells(1.0, 0.3, 0.0, &[SeamPiece::Line { to: at(52.5, 0.5, 0.0) }], W);
+    let got = seam_laid_on(&[&lower, &upper], &site.unwrap(), W, look, nugget).unwrap();
+    close(volume(&got.pieces[0].body), 2.0 * nugget_volume(0.0, [0.5, 0.75]), "nuggets round a tube");
+    check(&got.pieces[0].body, "nuggets round a tube");
 }
 
 /// T343: a seam ending near the shells' end (z = 15): its band past the edge is refused; with the
@@ -673,7 +905,8 @@ fn a_seam_near_a_tube_s_end_is_refused_or_drawn_without_its_edge_zone() {
 }
 
 /// T343: an upper sheet whose inside is a cone touches the lower shell at the seam's start
-/// (z = -10) and lifts 0.01 per mm along it: 0.2 apart at the end, refused there.
+/// (z = -10) and lifts 0.01 per mm along it: 0.2 apart at the end, refused there; as found (B25-6)
+/// it builds and tells those 0.2, the most it stands off.
 #[test]
 fn a_seam_whose_sheets_part_along_it_is_refused() {
     let l = |a: [f64; 3], b: [f64; 3]| profiles::ProfileCurve::Line { start: a, end: b };
@@ -691,6 +924,8 @@ fn a_seam_whose_sheets_part_along_it_is_refused() {
     let face = upper.face_hits_by_ray(add(start, scale(out, 5.0)), scale(out, -1.0)).unwrap()[0].face;
     let got = seam_site_curved(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W);
     assert!(matches!(got, Err(SeamRefusal::AtJoint { joint: 1, why: SpotRefusal::SheetsApart { gap, .. } }) if (gap - 0.2).abs() < 1e-6), "{got:?}");
+    let found = seam_site_as_found(&[&lower, &upper], 1, face, start, &[SeamPiece::Line { to: at(52.5, phi, 10.0) }], W).unwrap();
+    assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 0, gap }] if (gap - 0.2).abs() < 1e-6), "{:?}", found.notices);
 }
 
 /// T343: a seam round two radians of the tube turns past a quarter turn from its start's line:
@@ -702,8 +937,10 @@ fn a_seam_round_most_of_a_tube_is_refused() {
 }
 
 /// W24 on curved sheets: lapped shells touching take a seam as found as [`seam_site_curved`]
-/// takes it, with nothing to tell; shells 0.5 apart (the upper from 52 to 53) are refused with the
-/// gap measured and the fix, as curved sheets as found come later (#24180 review).
+/// takes it, with nothing to tell; shells 0.5 apart (the upper from 52 to 53) build too (B25-6) and
+/// tell the gap, each mark zone the shell of the marks' thickness on the outer face where it is. A
+/// seam 0.7 radian round them tells the same 0.5, not the 0.67 the shells are apart at its end along
+/// the start's line. The nugget lies in the middle of the gap.
 #[test]
 fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_where_not() {
     let path = [SeamPiece::Line { to: at(52.5, 0.5, 5.0) }];
@@ -717,10 +954,26 @@ fn a_seam_as_found_on_curved_sheets_builds_where_they_touch_and_names_the_gap_wh
 
     let apart = shell(52.0, 53.0, 1.0);
     let path = [SeamPiece::Line { to: at(53.0, 0.5, 5.0) }];
-    let got = seam_site_as_found(&[&lower, &apart], 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W);
-    let Err(SeamRefusal::AtJoint { joint: 0, why: SpotRefusal::CurvedApart { sheet: 0, gap } }) = got else {
-        panic!("{got:?}");
+    let both: &[&Body] = &[&lower, &apart];
+    let told = |found: &SeamFound| {
+        assert!(matches!(found.notices[..], [SpotNotice::Gap { sheet: 0, gap }] if (gap - 0.5).abs() < 1e-6), "{:?}", found.notices);
     };
-    assert!((gap - 0.5).abs() < 1e-6, "gap {gap}");
-    assert!(SpotRefusal::CurvedApart { sheet: 0, gap }.to_string().contains("close the gap"));
+    let found = seam_site_as_found(both, 1, face(&apart, 53.0), at(53.0, 0.5, -5.0), &path, W).unwrap();
+    told(&found);
+    let got = seam_weld_fitted(both, &found, W, SeamShows::Marks).unwrap();
+    assert_eq!(got.pieces.len(), 6);
+    for piece in &got.pieces {
+        let (a, b) = if piece.side == SpotSide::Lower { (53.0, 53.0 + H) } else { (50.0 - H, 50.0) };
+        let z = [SpotZone::Core, SpotZone::Band, SpotZone::Edge].iter().position(|&z| z == piece.zone).unwrap();
+        let want = shell_strip(a, b, R[z], 10.0) - if z == 0 { 0.0 } else { shell_strip(a, b, R[z - 1], 10.0) };
+        close(volume(&piece.body), want, &format!("{:?} {:?} as found", piece.side, piece.zone));
+        check(&piece.body, "tube seam zone as found");
+    }
+    // about radius 51.75, half way between 52 and 51.5
+    let got = seam_weld_fitted(both, &found, W, SeamShows::MarksAndNugget { depth: 0.5 }).unwrap();
+    assert_eq!(got.pieces.len(), 7);
+    let sag = 51.75 - (51.75_f64 * 51.75 - 2.5 * 2.5).sqrt();
+    close(volume(&got.pieces[6].body), nugget_volume(10.0, [0.5 + sag, 0.75 - sag]), "nugget as found");
+    let round = [SeamPiece::Line { to: at(53.0, 0.85, 0.0) }];
+    told(&seam_site_as_found(both, 1, face(&apart, 53.0), at(53.0, 0.15, 0.0), &round, W).unwrap());
 }

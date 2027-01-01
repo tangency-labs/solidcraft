@@ -1,0 +1,1 @@
+offset: smooth variable rounds are fitted as before offset-smooth-law-no-corners again: they are divided where the fit's pieces meet with another slope, and fitted in one go across the knots of the radius law (#42139)

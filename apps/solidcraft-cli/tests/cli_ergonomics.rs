@@ -179,6 +179,22 @@ fn check_recipe_and_icon_refuse_what_they_would_leave_out() {
     }
 }
 
+/// A hole recipe whose point range can't be expanded (too long, backwards, not a number) said
+/// nothing: a 4-billion range aborted the process asking for 96 GB, the others wrote no points.
+#[test]
+fn recipe_refuses_a_hole_point_range_it_cannot_expand() {
+    let dir = Scratch::new("hole-range");
+    for range in ["p1..p4000000000", "p1..pX", "p1..", "p5..p1"] {
+        let file = dir.0.join("repro.json");
+        let recipe = json!({"features": [{"op": "hole", "positions_from": format!("sketch S points {range}")}]});
+        std::fs::write(&file, recipe.to_string()).unwrap();
+        let output = cli().arg("recipe").arg(&file).current_dir(&dir.0).output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{range}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("error: recipe: hole positions_from point range") && stderr.contains(range), "{range}: {stderr}");
+    }
+}
+
 #[test]
 fn mcp_render_gpu_bridges_to_auto_discovered_running_app_with_note() {
     let dir = Scratch::new("mcp-render-gpu");
@@ -290,6 +306,57 @@ fn snapshot_refuses_an_out_name_that_is_not_a_png() {
     assert_eq!(reply["bytes"], bytes.len());
 }
 
+#[test]
+fn a_report_is_never_written_over_a_design() {
+    let dir = Scratch::new("report-over-design");
+    let design = parametric_design(&dir);
+    let saved = std::fs::read(&design).unwrap();
+    let d = design.to_str().unwrap();
+    for args in [
+        vec!["script", d, "--out", d],
+        vec!["eval", d, "--json-out", d],
+        vec!["run", "--in", d, "--json-out", d],
+        vec!["check", d, "--json-out", d],
+        vec!["export-snapshot", d, "--out", d],
+        vec!["icon", "--out", d],
+        vec!["run", "--in", d, "--profile-out", d],
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert!(message.contains("which this would replace"), "{args:?}: {message}");
+        assert_eq!(std::fs::read(&design).unwrap(), saved, "{args:?} changed the design");
+    }
+    for name in ["x.sc", "x.SCPRT", "x.scasm", "x.solidcraft", "x.scdwg", "x.scdwgt"] {
+        let file = dir.0.join(name);
+        let output = cli().args(["icon", "--out"]).arg(&file).output().unwrap();
+        assert!(String::from_utf8_lossy(&output.stderr).contains("which this would replace"), "{name}");
+        assert!(!file.exists(), "{name}");
+    }
+}
+
+#[test]
+fn render_refuses_an_existing_image_before_rendering_and_names_overwrite() {
+    let dir = Scratch::new("render-existing");
+    let design = parametric_design(&dir);
+    let image = dir.0.join("product.png");
+    std::fs::write(&image, b"an earlier picture").unwrap();
+    let render = || {
+        let mut command = cli();
+        command.env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&design).arg("--out").arg(&image).args(["--width", "16", "--height", "16"]);
+        command
+    };
+    let refused = render().output().unwrap();
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("already exists: pass --overwrite"), "{message}");
+    assert_eq!(std::fs::read(&image).unwrap(), b"an earlier picture");
+
+    let replaced = render().arg("--overwrite").output().unwrap();
+    assert!(replaced.status.success(), "{}", String::from_utf8_lossy(&replaced.stderr));
+    assert!(std::fs::read(&image).unwrap().starts_with(b"\x89PNG"));
+}
+
 /// A picture that cannot be written in full (a full disk) leaves the file that was there whole:
 /// it is written beside it and moved into place, as every export is, not truncated first. The
 /// size limit of `ulimit -f` stands in for the full disk; the signal it raises is ignored so the
@@ -370,6 +437,43 @@ fn a_script_named_as_a_design_runs_none_of_its_commands() {
     let run = cli().arg("run").arg(&json_script).arg("--quiet").output().unwrap();
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
     assert!(planted.exists(), "a .json script runs its file.export");
+}
+
+#[test]
+fn an_out_name_that_cannot_be_written_is_refused_before_the_work() {
+    let scratch = Scratch::new("out-refused-early");
+    let design = parametric_design(&scratch);
+    let good = scratch.0.join("part.stl");
+    // The design is read for neither refusal: one that does not exist is not what is reported.
+    let missing = scratch.0.join("missing.sc");
+    let bad = scratch.0.join("part.xyz");
+    let output = cli().arg("run").arg("--in").arg(&design).arg("--out").arg(&good).arg("--out").arg(&bad).output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("part.xyz"));
+    assert!(!good.exists(), "the run wrote one output before refusing the other");
+    for (out, said) in [(scratch.0.join("nowhere").join("view.png"), "there is no folder"), (scratch.0.join("view.jpg"), "ending .png")] {
+        let output = cli().env("SOLIDCRAFT_GPU", "cpu").arg("render").arg(&missing).arg("--out").arg(&out).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(said), "{stderr}");
+    }
+}
+
+#[test]
+fn an_out_name_waits_for_a_script_that_may_install_its_exporter() {
+    let scratch = Scratch::new("out-after-install");
+    let part = scratch.0.join("part.smp");
+    let setup = scratch.0.join("setup.json");
+    // The second spelling is the same command to a JSON reader.
+    for name in ["plugin.install", "plugin\\u002einstall"] {
+        std::fs::write(&setup, format!(r#"[{{"command": "{name}", "params": {{"path": "no-such-plugin"}}}}]"#)).unwrap();
+        for input in [vec!["run".into(), "--in".into(), setup.clone().into_os_string()], vec!["run".into(), setup.clone().into_os_string()]] {
+            let output = cli().args(&input).arg("--out").arg(&part).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success());
+            assert!(stderr.contains("no-such-plugin") && !stderr.contains("--out"), "{input:?}: {stderr}");
+        }
+    }
 }
 
 #[test]
@@ -587,6 +691,26 @@ fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
     assert_eq!(kept, 1, "the import is kept when the run has ended");
 }
 
+/// A file browser runs `thumbnail` for every design of a folder, so it leaves the kept STEP imports
+/// alone. A command that opens designs drops an entry of another build that went unused for weeks.
+#[test]
+fn thumbnail_does_not_go_through_the_kept_imports() {
+    let dir = Scratch::new("thumbnail-imports");
+    let design = parametric_design(&dir);
+    let imports = dir.0.join("imports");
+    std::fs::create_dir(&imports).unwrap();
+    let stale = imports.join(format!("{}.step-import", "0".repeat(64)));
+    std::fs::write(&stale, b"kept by another build").unwrap();
+    let weeks_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 60 * 60);
+    std::fs::File::options().append(true).open(&stale).unwrap().set_modified(weeks_ago).unwrap();
+    // The clean-up runs beside the command, which may end first, so one run would prove little.
+    for i in 0..10 {
+        let out = dir.0.join(format!("picture-{i}.png"));
+        json_output(cli().arg("thumbnail").arg(&design).arg("--out").arg(&out).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &imports).output().unwrap());
+        assert!(stale.exists(), "run {i} cleaned up the kept imports");
+    }
+}
+
 fn thumbnail(design: &Path, out: &Path) -> Output {
     cli().arg("thumbnail").arg(design).arg("--out").arg(out).output().unwrap()
 }
@@ -718,6 +842,74 @@ fn thumbnail_refuses_a_link_as_out_and_a_pipe_as_the_design() {
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("pipe.sc") && stderr.contains("not a regular file"), "{stderr}");
     assert!(!out.exists());
+}
+
+/// A 20 x 20 x 10 mm box on `plane`, then `features`, as a recipe.
+fn box_recipe(origin: Value, features: &[Value]) -> Value {
+    let line = |id: &str, start: [i32; 2], end: [i32; 2]| json!({"type": "line", "id": id, "start": start, "end": end});
+    let mut all = vec![
+        json!({"op": "sketch", "name": "S", "plane": {"ref": "XY", "origin": origin, "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
+            "entities": [line("a", [0, 0], [20, 0]), line("b", [20, 0], [20, 20]), line("c", [20, 20], [0, 20]), line("d", [0, 20], [0, 0])]}),
+        json!({"op": "extrude", "sketch": "S", "distance": "10 mm"}),
+    ];
+    all.extend_from_slice(features);
+    json!({"features": all})
+}
+
+/// The volume and the z range of what `recipe` builds.
+fn built(recipe: &Value) -> (f64, f64, f64) {
+    let measured = json_output(run_with_stdin(&["run", "-"], &recipe.to_string()));
+    let bbox = &measured["bodies"][0]["bbox"];
+    (measured["total"]["volume_mm3"].as_f64().unwrap(), bbox["min"][2].as_f64().unwrap(), bbox["max"][2].as_f64().unwrap())
+}
+
+/// A recipe's draft angle and plane origin may be text, as its other sizes may (#41985).
+#[test]
+fn a_recipe_uses_a_draft_angle_and_a_plane_origin_written_as_text() {
+    let draft = |angle: Value, flipped: bool| json!({"op": "draft", "angle": angle, "flipped": flipped, "faces": [{"point": [20, 10, 5]}]});
+    let at_zero = json!([0, 0, 0]);
+    // 20 x 10² x tan 5° / 2 = 87.489 mm³ goes, or comes on when flipped.
+    for (flipped, volume) in [(false, 3912.511), (true, 4087.489)] {
+        for angle in [json!(5), json!("5"), json!("5 deg"), json!("2 deg + 3 deg")] {
+            let (v, ..) = built(&box_recipe(at_zero.clone(), &[draft(angle.clone(), flipped)]));
+            assert!((v - volume).abs() < 0.01, "{angle}, flipped {flipped}: {v}");
+        }
+    }
+    for origin in [json!([0, 0, 5]), json!([0, 0, "5 mm"]), json!([0, "0 mm", "2 mm + 3 mm"])] {
+        let (_, low, high) = built(&box_recipe(origin.clone(), &[]));
+        assert!((low - 5.0).abs() < 1e-6 && (high - 15.0).abs() < 1e-6, "{origin}: {low} to {high}");
+    }
+}
+
+/// What a recipe can't use is refused with its field named, not read as 0 (#41985).
+#[test]
+fn a_recipe_names_a_value_it_cannot_use() {
+    let scratch = Scratch::new("recipe-refused");
+    let file = scratch.0.join("recipe.json");
+    let hole = |face: Value, position: Value| json!({"op": "hole", "name": "H", "face": face, "position": position, "diameter": 4, "depth": 5});
+    let round = |axis: Value| json!({"type": "cylinder", "axis_origin": [0, 0, 0], "axis": axis, "plane_normal_outward": [1, 0, 0]});
+    let helix = json!([[5, 0, 0], [0, 5, 1], [-5, 0, "2 mm"]]);
+    for (feature, field) in [
+        (json!({"op": "draft", "name": "D", "faces": [{"point": [20, 10, 5]}]}), "`D`: `angle`"),
+        (json!({"op": "draft", "name": "D", "angle": true, "faces": [{"point": [20, 10, 5]}]}), "`D`: `angle`"),
+        (hole(json!({"plane_normal_outward": [0, 0, "1"]}), json!([5, 5, 10])), "`H`: `plane_normal_outward`"),
+        (hole(json!({"normal_at_point_on_face": [0, 1]}), json!([5, 5, 10])), "`H`: `normal_at_point_on_face`"),
+        (hole(round(json!([0, 0, "1"])), json!([5, 0, 5])), "`H`: `axis`"),
+        (hole(round(json!([0, 0, 1])), json!(["5 mm", 0, 5])), "`H`: `position`"),
+        (json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": helix}]}), "`P`: `fit_points`"),
+        (
+            json!({"op": "sketch", "name": "P", "entities": [{"type": "fitted_spline", "id": "s", "fit_points": [null, [5, 0, 0]]}]}),
+            "`P`: `fit_points`",
+        ),
+        (json!({"op": "sketch", "name": "P", "plane": {"ref": "XY", "origin": "5 mm"}}), "`P`: `origin`"),
+        (json!({"op": "sketch", "name": "P", "plane": {"ref": "XY", "origin": [0, 0]}}), "`P`: `origin`"),
+    ] {
+        std::fs::write(&file, box_recipe(json!([0, 0, 0]), std::slice::from_ref(&feature)).to_string()).unwrap();
+        let output = cli().arg("recipe").arg(&file).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{feature}: {stderr}");
+        assert!(stderr.contains(field), "{feature}: {stderr}");
+    }
 }
 
 #[test]

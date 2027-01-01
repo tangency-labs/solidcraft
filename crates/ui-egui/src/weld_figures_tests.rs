@@ -49,7 +49,7 @@ fn figure_of(weld_type: WeldType) -> SizeFigure {
         WeldType::Spot => SizeFigure::Spot,
         WeldType::Seam => SizeFigure::Seam,
         WeldType::Stud => SizeFigure::Stud,
-        WeldType::Surfacing => SizeFigure::Overlay,
+        WeldType::Surfacing | WeldType::Interface => SizeFigure::Overlay,
         WeldType::Tack => SizeFigure::Tack,
     }
 }
@@ -114,7 +114,8 @@ fn check(panel: &WeldPanelState) -> Vec<(i32, i32)> {
 
 #[test]
 fn every_type_opens_with_a_sketch_of_its_sizes() {
-    for info in crate::weld_panel::TYPES {
+    // (a contact surface weld has no size, so no sketch)
+    for info in crate::weld_panel::TYPES.iter().filter(|info| info.weld_type != WeldType::Interface) {
         check(&panel(info.weld_type));
     }
 }
@@ -204,6 +205,9 @@ fn surfacing_sketch_is_one_layer_or_rows() {
     let layer = WeldPanelState { surfacing_rows: false, ..panel(WeldType::Surfacing) };
     // the thickness and the number of layers
     assert_eq!(from_panel(&layer).shown.into_iter().collect::<Vec<_>>(), ["n", "t"]);
+    // rounded with nothing chosen; square and run out are drawn so (W873)
+    let [square, run_out] = [0, 1].map(|i| check(&WeldPanelState { smooth_edges: Some(i), ..layer.clone() }));
+    assert!(square != run_out && square != check(&layer) && run_out != check(&layer));
     let mut rows = panel(WeldType::Surfacing);
     rows.size.w = "6".into();
     assert_eq!(from_panel(&rows).shown.into_iter().collect::<Vec<_>>(), ["n", "o", "t", "w"]);
@@ -247,6 +251,17 @@ fn a_touching_mitre_has_its_own_sketch_and_its_toe_width() {
     assert_ne!(check(&groove), check(&convex), "the corner, not two plates");
     check(&blended);
     check(&mark);
+    // an edge weld there is the same bead (B4-U5, U7), its flush mark as wide as asked
+    let edge = WeldPanelState { mitre_joint: true, face: Face::Convex, ..panel(WeldType::Edge) };
+    // (with the thickness of its weld metal, the number on its symbol: W639)
+    assert_eq!(edge.size_letters(), ["w", "h", "s"]);
+    assert_eq!(check(&edge), check(&convex), "the butt's sketch");
+    let blended = WeldPanelState { blend_toes: true, ..edge.clone() };
+    assert_eq!(blended.size_letters(), ["w", "h", "o", "s"]);
+    check(&blended);
+    let mark = WeldPanelState { face: Face::Flat, ..edge };
+    assert_eq!(mark.size_letters(), ["w", "s"]);
+    check(&mark);
 }
 
 #[test]
@@ -260,6 +275,16 @@ fn plug_and_stud_sketches_follow_what_has_a_box() {
     let picked = WeldPanelState { stud_picked: true, ..panel(WeldType::Stud) };
     assert!(from_panel(&picked).shown.is_empty(), "a picked stud has its own size");
     check(&picked);
+}
+
+#[test]
+fn each_stud_process_has_its_own_collar_in_the_sketch() {
+    let drawn = |process: &str| {
+        let state = from_panel(&WeldPanelState { process: process.into(), ..panel(WeldType::Stud) });
+        corners(&paint(&Context::default(), &Tokens::light(), SizeFigure::Stud, &state, 176.).1)
+    };
+    let [arc, short, tip] = ["78", "784", "786"].map(drawn);
+    assert!(arc != short && short != tip && arc != tip);
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use serde_json::json;
+use solidcraft_engine::Sel;
 
 use crate::scenario::Harness;
 
@@ -67,6 +68,1081 @@ fn the_marker_moved_computes_off_the_window_thread_then_moves() {
     assert!((v - (12500.0 - hole)).abs() < 1.0, "{v}");
 }
 
+/// A free part at 0 whose welds' beads are held as still being built while the guard lives; what is computed off the
+/// thread once they are ready is waited for, however long it takes.
+fn part_with_beads_held() -> (Harness, u64, impl Drop) {
+    let (mut h, _, part) = crate::test_support::component_box();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    (h, part, crate::weld_wait::hold())
+}
+
+fn moved(h: &mut Harness, part: u64, by: i32) -> Result<serde_json::Value, String> {
+    h.app.run("occurrence.move", json!({"occurrence": part, "translate": [by, 0, 0], "capture": true}))
+}
+
+fn x(h: &Harness, part: u64) -> f64 {
+    h.app.session.occurrence_placement(&[part]).unwrap().world[3][0]
+}
+
+/// W588: three moves while a bead is being built, 5, 7 and 30: none is done, the window goes on. An edit that
+/// would come out of turn is refused, a question is answered, and Undo takes back the last move asked for (30).
+/// The bead ready, 5 and 7 are done by themselves, each once: 12, in two undo steps.
+#[test]
+fn moves_wait_for_the_weld_beads_in_order_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    let steps = h.app.session.undo.len();
+    for by in [5, 7, 30] {
+        assert_eq!(moved(&mut h, part, by), Ok(serde_json::Value::Null));
+    }
+    h.frames(3);
+    assert!(x(&h, part).abs() < 1e-9 && h.app.computing_since().is_some() && h.app.can_cancel_computing());
+
+    assert!(h.app.run("parameters.add", json!({"name": "gap", "expression": "1 mm"})).is_err());
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "said in the status line");
+    h.app.run("doc.info", json!({})).unwrap();
+    assert!(crate::weld_wait::first(&h.app).is_some_and(|(_, weld)| weld == tr!("ui.weld.a_weld")) && crate::weld_wait::reason(&h.app).is_some());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!((h.app.deferred_queue.len(), h.app.session.undo.len()), (2, steps));
+
+    drop(held);
+    h.frames(4);
+    assert!((x(&h, part) - 12.0).abs() < 1e-9 && !crate::weld_wait::waiting(&h.app), "{}", x(&h, part));
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((x(&h, part) - 5.0).abs() < 1e-9, "nothing waits: Undo is the design's again");
+}
+
+/// W588: a saved design with a move still waiting, closed with Save: it is written and closed once the move is done, 5
+/// in the file. Cancelled meanwhile, or the move refused (its part is gone), it stays open and nothing is written.
+#[test]
+fn closing_with_save_waits_for_the_move_w588() {
+    use crate::documents::{Answer, answer_prompt, close};
+    for case in ["cancelled", "cancelled in its row", "refused", "done"] {
+        let (mut h, part, held) = part_with_beads_held();
+        let file = h.dir.join("waits.solidcraft");
+        h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+        let written = std::fs::read(&file).unwrap();
+        let design = h.app.session.document_id.clone();
+        moved(&mut h, if case == "refused" { part + 1000 } else { part }, 5).unwrap();
+        assert!(!h.app.session.is_dirty(), "the design itself has no change yet");
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing, Some(0), "asked, as for unsaved changes");
+        answer_prompt(&mut h.app, Answer::Save);
+        h.frames(2);
+        assert!(h.app.docs.closing == Some(0) && h.app.session.document_id == design && h.app.saving.is_none(), "waits for the move");
+        if case != "done" {
+            if case == "cancelled" {
+                h.app.cancel_computing();
+            } else if case == "cancelled in its row" {
+                let row = format!("history:{}", h.app.deferred_queue[0].2);
+                crate::operations::cancel(&mut h.app, &row).unwrap();
+            }
+            drop(held);
+            h.frames(3);
+            assert!(h.app.docs.closing.is_none() && h.app.session.document_id == design && x(&h, part).abs() < 1e-9);
+            assert!(std::fs::read(&file).unwrap() == written && !crate::weld_wait::waiting(&h.app), "{case}");
+            continue;
+        }
+        drop(held);
+        while crate::weld_wait::waiting(&h.app) || crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+            h.frames(1);
+        }
+        assert!(h.app.docs.closing.is_none() && h.app.session.document_id != design, "saved and closed");
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+        let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+        assert!((at - 5.0).abs() < 1e-9, "{at}");
+    }
+}
+
+/// A value changed (4 mm to 9) while a move of 5 waits for a bead goes behind it, and Save behind both: nothing is
+/// written until they are in, nor landed out of turn by the save. Then the file has the move and the value.
+#[test]
+fn a_save_waits_for_a_value_changed_behind_a_waiting_move() {
+    let (mut h, part, held) = part_with_beads_held();
+    drop(held);
+    h.app.run("parameters.add", json!({"name": "W", "expression": "4 mm"})).unwrap();
+    let file = h.dir.join("both.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let written = std::fs::read(&file).unwrap();
+    let steps = h.app.session.undo.len();
+    let held = crate::weld_wait::hold();
+    moved(&mut h, part, 5).unwrap();
+    h.app.run_heavy("parameters.change", json!({"name": "W", "expression": "9 mm"})).unwrap();
+    crate::toolbar::save(&mut h.app);
+    crate::joint_drag::land(&mut h.app);
+    h.frames(3);
+    let queued: Vec<&str> = h.app.deferred_queue.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(queued, ["occurrence.move", "parameters.change", crate::weld_wait::SAVE]);
+    assert!(h.app.session.undo.len() == steps && std::fs::read(&file).unwrap() == written, "nothing is in, nothing written");
+
+    drop(held);
+    while crate::weld_wait::waiting(&h.app) || crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert_eq!(h.app.session.undo.len(), steps + 2);
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    let width = saved.params.iter().find(|p| p.name == "W").map(|p| p.expr.clone());
+    assert!((at - 5.0).abs() < 1e-9 && width.as_deref() == Some("9 mm"), "{at}, {width:?}");
+}
+
+/// W588: a saved design with a move waiting is not torn off into a window of its own, which would read the file without
+/// the move, and a program that asks for no question gets none: its close and its quit are refused.
+#[test]
+fn a_waiting_move_is_unsaved_work_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    let file = h.dir.join("torn.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    crate::documents::check_close_without_prompt(&h.app, None, false).unwrap();
+    crate::documents::check_quit_without_prompt(&h.app, false).unwrap();
+    moved(&mut h, part, 5).unwrap();
+    assert!(crate::documents::check_close_without_prompt(&h.app, None, false).is_err());
+    assert!(crate::documents::check_quit_without_prompt(&h.app, false).is_err());
+    let (design, ctx) = (h.app.session.document_id.clone(), h.ctx.clone());
+    assert!(crate::design_view_ui::handle(&mut h.app, &ctx, crate::app_bar::TabAction::TearOff(0)));
+    assert!(h.app.session.document_id == design && h.app.deferred_queue.len() == 1, "still here, the move too");
+    drop(held);
+}
+
+/// W588: a move (5) waits, then OK of New Component is pressed, then the design is closed with Save. The save goes last:
+/// the file has the move and the second component.
+#[test]
+fn a_save_goes_after_an_ok_that_waited_w588() {
+    use crate::documents::{Answer, answer_prompt, close};
+    let (mut h, part, held) = part_with_beads_held();
+    let file = h.dir.join("last.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let design = h.app.session.document_id.clone();
+    h.app.start("component.create");
+    h.frames(2);
+    moved(&mut h, part, 5).unwrap();
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK").center();
+    h.step(&json!({"click": [ok.x, ok.y]})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.op_auto.ok_waiting.is_some()), "OK waits for the move");
+    close(&mut h.app, 0, false);
+    answer_prompt(&mut h.app, Answer::Save);
+    drop(held);
+    while h.app.docs.closing.is_some() || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert!(h.app.session.document_id != design, "saved and closed");
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    assert!((at - 5.0).abs() < 1e-9 && saved.components.len() == 2, "{at}, {} components", saved.components.len());
+}
+
+/// W588: Save As of a design never saved while a move (5) waits, and another move (7) asked for after it: the file is
+/// asked for once, when both are done, and holds both: 12.
+#[test]
+fn save_as_goes_after_every_waiting_move_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    let file = h.dir.join("both.solidcraft");
+    let (to, asked) = (file.to_string_lossy().into_owned(), std::rc::Rc::new(std::cell::Cell::new(0)));
+    let count = asked.clone();
+    h.app.services.pick_save = Some(Box::new(move |_: &str, _: &[&str]| {
+        count.set(count.get() + 1);
+        Box::pin(std::future::ready(Some(to.clone())))
+    }));
+    moved(&mut h, part, 5).unwrap();
+    crate::toolbar::save(&mut h.app);
+    moved(&mut h, part, 7).unwrap();
+    h.frames(2);
+    assert_eq!((h.app.deferred_queue.len(), asked.get()), (3, 0));
+    drop(held);
+    while h.app.session.path.is_none() || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    assert!((at - 12.0).abs() < 1e-9 && asked.get() == 1, "{at}, asked {} times", asked.get());
+}
+
+/// W588: two saved designs, a move waiting in each (5 and 7), the app quit with Save: each is saved with its move, one
+/// after the other, and only then the app quits.
+#[test]
+fn quitting_with_two_waiting_designs_saves_both_moves_w588() {
+    let (mut h, first, held) = part_with_beads_held();
+    let mut designs = Vec::new();
+    for (name, by) in [("one", 5), ("two", 7)] {
+        let part = if by == 5 {
+            first
+        } else {
+            crate::documents::new_design(&mut h.app);
+            h.app.home.open = false;
+            let made = h.app.run("component.create", json!({"name": "Block", "grounded": false})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            made["occurrence"].as_u64().unwrap()
+        };
+        let file = h.dir.join(format!("{name}.solidcraft"));
+        h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+        moved(&mut h, part, by).unwrap();
+        designs.push((file, part, by));
+    }
+    crate::documents::request_quit(&mut h.app);
+    assert!(h.app.docs.save_prompt_busy(), "asked, as for unsaved changes");
+    crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+    h.frames(2);
+    assert!(!h.app.quit_requested && h.app.saving.is_none(), "waits for the moves");
+    drop(held);
+    while !h.app.quit_requested {
+        h.frames(1);
+    }
+    for (file, part, by) in designs {
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+        let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+        assert!((at - f64::from(by)).abs() < 1e-9, "{at} of {by}");
+    }
+}
+
+/// A second design in a tab of its own, saved to `file` and changed after that.
+fn second_design(h: &mut Harness, file: &std::path::Path) {
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+}
+
+/// W588: the first design's close waits (Save answered, its move waits), and the whole window is closed: the second
+/// design's changes are asked about, not thrown away once the first is saved.
+#[test]
+fn quitting_while_a_close_waits_asks_about_the_others_w588() {
+    use crate::documents::{Answer, answer_prompt, close, request_quit, switch};
+    let (mut h, part, held) = part_with_beads_held();
+    let file = h.dir.join("first.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let other = h.dir.join("other.solidcraft");
+    second_design(&mut h, &other);
+    switch(&mut h.app, 0);
+    moved(&mut h, part, 5).unwrap();
+    close(&mut h.app, 0, false);
+    answer_prompt(&mut h.app, Answer::Save);
+    request_quit(&mut h.app);
+    drop(held);
+    h.frames(6);
+    while h.app.saving.is_some() || crate::weld_wait::pending(&h.app) {
+        h.frames(1);
+    }
+    assert!(!h.app.quit_requested && h.app.docs.save_prompt_busy() && h.app.docs.count() == 2, "asked again, nothing gone");
+    assert!((x(&h, part) - 5.0).abs() < 1e-9);
+}
+
+/// W588: quitting with Save, the first design is written; while the second waits for its move the first is changed
+/// again (by a program): it is asked about once more, not discarded.
+#[test]
+fn a_design_changed_after_its_save_is_asked_about_again_w588() {
+    use crate::documents::{Answer, answer_prompt, for_each_session_mut, request_quit, switch};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let (one, two) = (h.dir.join("one.solidcraft"), h.dir.join("two.solidcraft"));
+    second_design(&mut h, &one);
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    let made = h.app.run("component.create", json!({"name": "Block", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("file.save_as", json!({"path": two.to_string_lossy()})).unwrap();
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    let held = crate::weld_wait::hold();
+    moved(&mut h, made["occurrence"].as_u64().unwrap(), 5).unwrap();
+    // (the design shown is saved first where a move waits in it: the first is shown)
+    let first = crate::documents::open_sessions(&h.app).iter().position(|s| s.path.as_deref() == one.to_str()).unwrap();
+    switch(&mut h.app, first);
+    request_quit(&mut h.app);
+    answer_prompt(&mut h.app, Answer::Save);
+    while !crate::weld_wait::save_waits(&h.app) {
+        h.frames(1);
+    }
+    for_each_session_mut(&mut h.app, |i, _, s| {
+        if i == first {
+            s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
+        }
+    });
+    drop(held);
+    h.frames(6);
+    while h.app.saving.is_some() || crate::weld_wait::pending(&h.app) {
+        h.frames(1);
+    }
+    assert!(!h.app.quit_requested && h.app.docs.closing == Some(first), "{:?}", h.app.docs.closing);
+}
+
+/// W588: OK of New Component with bodies held for a bead, nothing in the queue: the saved design counts as unsaved, and
+/// Save waits until the component is made. The dialog closed meanwhile, the save goes too.
+#[test]
+fn a_save_waits_for_an_ok_held_alone_w588() {
+    for given_up in [true, false] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+        let file = h.dir.join("held.solidcraft");
+        h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+        let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body }];
+        h.app.start("component.create");
+        h.frames(2);
+        h.app.apply_off_thread = Some(Duration::from_secs(3600));
+        let held = crate::weld_wait::hold();
+        let ok = crate::scenario::rect_of("dialog:ok").expect("OK").center();
+        h.step(&json!({"click": [ok.x, ok.y]})).unwrap();
+        h.frames(2);
+        assert!(h.app.deferred_queue.is_empty() && !h.app.session.is_dirty());
+        assert!(crate::documents::check_close_without_prompt(&h.app, None, false).is_err(), "unsaved work");
+        crate::toolbar::save(&mut h.app);
+        h.frames(2);
+        assert!(h.app.saving.is_none() && crate::weld_wait::save_waits(&h.app));
+        if given_up {
+            crate::dialogs::cancel(&mut h.app);
+            assert!(!crate::weld_wait::save_waits(&h.app), "nor is it written without the component");
+            drop(held);
+            continue;
+        }
+        drop(held);
+        while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+            h.frames(1);
+        }
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.components.len(), 1);
+    }
+}
+
+type Computed = Result<solidcraft_engine::ComputedCommands, String>;
+
+/// A design with a 10 mm square, saved, and an Extrude of it whose OK is being computed until the returned sender answers
+/// with the result given beside it.
+fn extrude_computing(h: &mut Harness, file: &std::path::Path) -> (std::sync::mpsc::Sender<Computed>, Computed) {
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    h.app.start("solid.extrude");
+    h.frames(2);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.op_auto.manual = true;
+    let d = d.clone();
+    h.app.op_check = Default::default();
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    let cmds = crate::dialogs::apply_commands(&h.app, &d).unwrap();
+    let result = h.app.session.scratch().compute_commands(&cmds, None).map_err(|e| e.to_string());
+    let (finish, done) = std::sync::mpsc::channel();
+    let started = crate::now_ms();
+    let job = crate::dialogs::Applying { done, ready: None, seen: true, started, cmds, progress: Default::default(), quality: Default::default() };
+    h.app.applying = Some(job);
+    (finish, result)
+}
+
+/// W588: OK of an Extrude is still being computed when the design is closed with Save: it is written and closed once the
+/// extrude is in it. The computing failed or cancelled, nothing is written or closed.
+#[test]
+fn a_save_waits_for_an_ok_being_computed_w588() {
+    use crate::documents::{Answer, answer_prompt, close};
+    for case in ["done", "failed", "cancelled"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let file = h.dir.join("computing.solidcraft");
+        let (finish, result) = extrude_computing(&mut h, &file);
+        let (design, before) = (h.app.session.document_id.clone(), h.app.session.doc.features.len());
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing, Some(0), "asked, as for unsaved changes");
+        answer_prompt(&mut h.app, Answer::Save);
+        h.frames(2);
+        assert!(h.app.saving.is_none() && crate::weld_wait::save_waits(&h.app) && h.app.session.document_id == design);
+        match case {
+            "done" => finish.send(result).ok().unwrap(),
+            "failed" => finish.send(Err("no volume".into())).ok().unwrap(),
+            _ => crate::operations::cancel(&mut h.app, "apply").unwrap(),
+        }
+        while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+            h.frames(1);
+        }
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.features.len(), before + usize::from(case == "done"), "{case}");
+        assert_eq!(h.app.session.document_id != design, case == "done", "{case}: closed");
+        assert!(h.app.docs.closing.is_none());
+    }
+}
+
+/// W588: a command of the queue done, the save behind it still waits: the next frame is asked for at once, also where nothing on screen
+/// moves (here nothing is drawn at all).
+#[test]
+fn what_waits_behind_a_command_asks_for_the_next_frame_w588() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut h = Harness::new();
+    h.app.deferred_queue = vec![
+        ("solid.box".into(), json!({"length": 10, "width": 10, "height": 10}), crate::operations::serial()),
+        (crate::weld_wait::SAVE.into(), json!({}), crate::operations::serial()),
+    ];
+    let (ctx, asked) = (egui::Context::default(), std::sync::Arc::new(AtomicBool::new(false)));
+    let heard = asked.clone();
+    ctx.set_request_repaint_callback(move |info| heard.store(info.delay.is_zero(), Ordering::Relaxed));
+    h.app.poll_deferred(&ctx);
+    assert!(h.app.session.doc.features.len() == 1 && crate::weld_wait::save_waits(&h.app), "the box is made, the save is next");
+    assert!(asked.load(Ordering::Relaxed));
+}
+
+/// W588: quitting while the design shown has an OK being computed and the one in the tab before it has changes: the one
+/// shown is saved first, as leaving its tab would cancel the computing.
+#[test]
+fn quitting_saves_the_design_whose_ok_is_computed_first_w588() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let (one, two) = (h.dir.join("one.solidcraft"), h.dir.join("two.solidcraft"));
+    second_design(&mut h, &one);
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    let (finish, result) = extrude_computing(&mut h, &two);
+    let before = h.app.session.doc.features.len();
+    crate::documents::request_quit(&mut h.app);
+    crate::documents::answer_prompt(&mut h.app, crate::documents::Answer::Save);
+    h.frames(2);
+    assert!(h.app.applying.is_some() && h.app.docs.active == 1 && !h.app.quit_requested);
+    finish.send(result).ok().unwrap();
+    while !h.app.quit_requested {
+        h.frames(1);
+    }
+    let features = |file: &std::path::Path| solidcraft_engine::io::read_design(&std::fs::read(file).unwrap()).unwrap().features.len();
+    assert_eq!((features(&one), features(&two)), (2, before + 1));
+}
+
+/// W588: a Delete is still being checked when the design is closed with Save: it is written and closed once the boss is
+/// gone. Where the check has to ask (an extrude stands on the sketch), nothing is written or closed.
+#[test]
+fn a_save_waits_for_a_delete_being_checked_w588() {
+    use crate::documents::{Answer, answer_prompt, close};
+    for asks in [false, true] {
+        let mut h = block_boss_hole();
+        h.app.apply_off_thread = None;
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 5, "operation": "new"})).unwrap();
+        let file = h.dir.join("delete.solidcraft");
+        h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+        let (design, before) = (h.app.session.document_id.clone(), h.app.session.doc.features.len());
+        let gone = if asks { sketch } else { feature_ids(&h)[1] };
+        h.app.apply_off_thread = Some(Duration::ZERO);
+        crate::timeline::delete_features(&mut h.app, vec![gone]);
+        assert!(h.app.delete_check.is_some(), "checking");
+        close(&mut h.app, 0, false);
+        assert_eq!(h.app.docs.closing, Some(0), "asked, as for unsaved changes");
+        answer_prompt(&mut h.app, Answer::Save);
+        assert!(h.app.saving.is_none() && crate::weld_wait::save_waits(&h.app));
+        while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+            h.frames(1);
+        }
+        let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved.features.len(), before - usize::from(!asks), "asks: {asks}");
+        assert_eq!((h.app.session.document_id != design, h.app.dialog.is_some()), (!asks, asks));
+    }
+}
+
+/// W588: another tab clicked while an OK is computed cancels it: the status line says so, and the save that waited for it
+/// writes nothing.
+#[test]
+fn an_ok_cut_off_by_another_tab_is_told_w588() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let (one, two) = (h.dir.join("one.solidcraft"), h.dir.join("two.solidcraft"));
+    second_design(&mut h, &one);
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    let (_finish, _) = extrude_computing(&mut h, &two);
+    crate::toolbar::save(&mut h.app);
+    assert!(crate::weld_wait::save_waits(&h.app));
+    crate::documents::switch(&mut h.app, 0);
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.as_str() == tr!("ui.weld.ok_cut_off")), "{:?}", h.app.status);
+    assert!(h.app.applying.is_none() && !crate::documents::tabs_info(&h.app)[1].1, "as it was saved");
+}
+
+/// W887: the first feature of a blank design is being computed when another design comes up, as a program opens one: that
+/// one gets a tab of its own, and the status line says that the OK was cancelled.
+#[test]
+fn an_ok_cut_off_in_a_blank_design_is_told_w887() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.start("solid.box");
+    h.frames(1);
+    let (_finish, done) = std::sync::mpsc::channel::<Computed>();
+    let (cmds, started) = (Vec::new(), crate::now_ms());
+    let job = crate::dialogs::Applying { done, ready: None, seen: true, started, cmds, progress: Default::default(), quality: Default::default() };
+    h.app.applying = Some(job);
+    assert!(crate::documents::active_is_blank(&h.app));
+    assert!(crate::documents::adopt(&mut h.app, solidcraft_engine::Session::default()));
+    assert!(h.app.docs.count() == 2 && h.app.applying.is_none());
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.as_str() == tr!("ui.weld.ok_cut_off")), "{:?}", h.app.status);
+}
+
+/// W887: a file opened while an OK is computed, Wait for files to open on, comes up in its own tab: that the OK was
+/// cancelled stays in the status line, not that the file is open.
+#[test]
+fn an_ok_cut_off_by_a_file_opened_is_told_w887() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let (one, two) = (h.dir.join("one.solidcraft"), h.dir.join("two.solidcraft"));
+    second_design(&mut h, &one);
+    crate::documents::close(&mut h.app, 0, true);
+    h.app.home.open = false;
+    let (_finish, _) = extrude_computing(&mut h, &two);
+    h.app.preferences.file_operations_wait = true;
+    let (answer, _) = h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": one.to_string_lossy()}}));
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert!(h.app.docs.count() == 2 && h.app.applying.is_none());
+    assert!(h.app.status.as_ref().is_some_and(|(text, _, error)| *error && text.as_str() == tr!("ui.weld.ok_cut_off")), "{:?}", h.app.status);
+}
+
+/// W887: a Delete asks what goes with it (an extrude stands on the sketch) when the design is closed with Save: nothing is
+/// written or closed, and the question stays. Answered no, the same Save closes the design.
+#[test]
+fn a_save_waits_for_a_delete_that_asks_w887() {
+    use crate::documents::{Answer, answer_prompt, close};
+    let mut h = block_boss_hole();
+    h.app.apply_off_thread = None;
+    let file = h.dir.join("asks.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 5, "operation": "new"})).unwrap();
+    let (design, written) = (h.app.session.document_id.clone(), std::fs::read(&file).unwrap());
+    crate::timeline::delete_features(&mut h.app, vec![sketch]);
+    assert!(crate::weld_wait::delete_asked(&h.app));
+    close(&mut h.app, 0, false);
+    answer_prompt(&mut h.app, Answer::Save);
+    h.frames(1);
+    assert!(crate::weld_wait::delete_asked(&h.app) && h.app.docs.closing.is_none() && h.app.saving.is_none());
+    assert!(h.app.session.document_id == design && std::fs::read(&file).unwrap() == written);
+    crate::dialogs::cancel(&mut h.app);
+    close(&mut h.app, 0, false);
+    answer_prompt(&mut h.app, Answer::Save);
+    while h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert!(h.app.session.document_id != design && std::fs::read(&file).unwrap() != written);
+}
+
+/// W588: a parameter is computed beside the window, no weld about: the saved design counts as unsaved, in a tab not shown
+/// too. Save waits for it and for the parameter asked for after Save: the file has both.
+#[test]
+fn a_save_waits_for_a_command_being_computed_w588() {
+    let mut h = block_boss_hole();
+    let file = h.dir.join("parameter.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let gap = json!({"name": "gap", "expression": "1 mm"});
+    let (job, done) = crate::deferred::Deferred::never_done("parameters.add", gap, h.app.session.revision);
+    crate::documents::check_close_without_prompt(&h.app, None, false).unwrap();
+    h.app.deferred = Some(job);
+    assert!(crate::documents::check_close_without_prompt(&h.app, None, false).is_err());
+    crate::documents::new_tab(&mut h.app);
+    assert!(crate::documents::tabs_info(&h.app)[0].1, "unsaved, not shown");
+    crate::documents::switch(&mut h.app, 0);
+
+    crate::toolbar::save(&mut h.app);
+    h.app.run_heavy("parameters.add", json!({"name": "width", "expression": "2 mm"})).unwrap();
+    h.frames(2);
+    let queue: Vec<&str> = h.app.deferred_queue.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(queue, ["parameters.add", crate::weld_wait::SAVE]);
+    assert!(h.app.saving.is_none() && !crate::weld_wait::waiting(&h.app), "it waits for no weld");
+    done.send(None).unwrap();
+    while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(saved.params.len(), 2);
+}
+
+/// W588: three designs, two with changes, all closed with Don't Save. The third was clean when that was asked and has
+/// changed since (by a program): it is asked about, and nothing is closed yet. Don't Save again closes them all.
+#[test]
+fn a_design_changed_while_closing_all_is_asked_about_w588() {
+    use crate::documents::{Answer, answer_prompt, close_many, for_each_session_mut, open_sessions};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for name in ["one", "two", "three"] {
+        let file = h.dir.join(format!("{name}.solidcraft"));
+        second_design(&mut h, &file);
+    }
+    h.app.run("file.save", json!({})).unwrap();
+    let (last, design) = (h.app.docs.active, h.app.session.document_id.clone());
+    let all = h.app.docs.count();
+    close_many(&mut h.app, (0..all).collect());
+    assert!(h.app.docs.save_prompt_busy());
+    for_each_session_mut(&mut h.app, |i, _, s| {
+        if i == last {
+            s.execute("solid.sphere", &json!({"diameter": 8})).unwrap();
+        }
+    });
+    answer_prompt(&mut h.app, Answer::DontSave);
+    assert_eq!((h.app.docs.closing, h.app.docs.count()), (Some(last), all));
+    answer_prompt(&mut h.app, Answer::DontSave);
+    assert!(h.app.docs.count() == 1 && open_sessions(&h.app).iter().all(|s| s.document_id != design));
+}
+
+/// W588: OK of New Component with two bodies picked, a bead still being built: nothing is made until it is ready, then
+/// the component with both bodies, in one undo step and one History folder.
+#[test]
+fn new_component_with_bodies_waits_as_a_whole_w588() {
+    use crate::dialogs_assembly::Asm;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for at in [0, 40] {
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [at, 0, 0], "operation": "new"})).unwrap();
+    }
+    h.app.session.selection = ["Body1", "Body2"].map(|name| solidcraft_engine::Sel::Body { name: name.into() }).into();
+    h.app.start("component.create");
+    h.frames(2);
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    let steps = h.app.session.undo.len();
+    let held = crate::weld_wait::hold();
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK").center();
+    h.step(&json!({"click": [ok.x, ok.y]})).unwrap();
+    h.frames(3);
+    let open = h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Assembly(Asm::NewComponent { .. })));
+    assert!(open && h.app.session.doc.components.is_empty() && h.app.session.undo.len() == steps);
+    drop(held);
+    h.frames(3);
+    let doc = &h.app.session.doc;
+    assert!(h.app.dialog.is_none() && doc.components.len() == 1, "{:?}", h.app.status);
+    assert_eq!(doc.timeline_groups.iter().map(|g| g.features.len()).collect::<Vec<_>>(), [2]);
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
+/// W588b: while Save All waits for the other tab, a component picked in the tab shown stays picked, also once the move
+/// there is done; and Cancel on the toast (of a move in the tab shown) saves nothing.
+#[test]
+fn save_all_waiting_leaves_the_shown_tab_alone_w588b() {
+    let (mut h, part, held) = part_with_beads_held();
+    moved(&mut h, part, 5).unwrap();
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    let file = h.dir.join("shown.solidcraft");
+    let made = h.app.run("component.create", json!({"name": "Picked", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let written = std::fs::read(&file).unwrap();
+    crate::toolbar::save_all(&mut h.app);
+    h.app.tree.picked_components = vec![made["component"].as_u64().unwrap()];
+    h.frames(4);
+    assert!(h.app.save_all_waits && h.app.tree.picked_components.len() == 1, "nothing is swapped while the bead is built");
+    drop(held);
+    while h.app.save_all_waits || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert_eq!(h.app.tree.picked_components.len(), 1);
+
+    let held = crate::weld_wait::hold();
+    moved(&mut h, made["occurrence"].as_u64().unwrap(), 7).unwrap();
+    crate::toolbar::save_all(&mut h.app);
+    h.app.cancel_computing();
+    drop(held);
+    h.frames(3);
+    assert!(!h.app.save_all_waits && h.app.saving.is_none() && std::fs::read(&file).unwrap() == written);
+}
+
+/// W588b: a move of 7 taken back by Undo, then a feature suppressed in the timeline, computed beside the window: a new
+/// edit, so Redo does not bring the move back.
+#[test]
+fn an_edit_computed_beside_the_window_ends_redo_w588b() {
+    let (mut h, part, held) = part_with_beads_held();
+    moved(&mut h, part, 7).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(crate::weld_wait::can_redo(&h.app));
+    let feature = h.app.session.doc.features[0].id;
+    h.app.run_heavy("timeline.suppress", json!({"features": [feature], "suppressed": true})).unwrap();
+    until_settled(&mut h);
+    let _ = h.app.run("edit.redo", json!({}));
+    assert!(!crate::weld_wait::can_redo(&h.app) && h.app.deferred_queue.is_empty() && x(&h, part).abs() < 1e-9);
+    drop(held);
+}
+
+/// W588b: a design never saved whose move and Save wait in its tab, Save All in another one: no file is asked for, and
+/// the other design is written to its own.
+#[test]
+fn save_all_asks_no_file_for_a_tab_not_shown_w588b() {
+    let (mut h, part, held) = part_with_beads_held();
+    let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (count, wrong) = (asked.clone(), h.dir.join("wrong.solidcraft").to_string_lossy().into_owned());
+    h.app.services.pick_save = Some(Box::new(move |_: &str, _: &[&str]| {
+        count.set(count.get() + 1);
+        Box::pin(std::future::ready(Some(wrong.clone())))
+    }));
+    moved(&mut h, part, 5).unwrap();
+    crate::toolbar::save(&mut h.app);
+    let file = h.dir.join("own.solidcraft");
+    second_design(&mut h, &file);
+    crate::toolbar::save_all(&mut h.app);
+    drop(held);
+    while h.app.save_all_waits || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    h.frames(2);
+    assert!(asked.get() == 0 && h.app.session.path.as_deref() == file.to_str());
+    assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap().features.len(), 2);
+}
+
+/// W588b: Save All with a parameter still computed in the other tab, no weld about: nothing is written until it is done
+/// there, and its file has it.
+#[test]
+fn save_all_waits_for_a_command_computed_in_another_tab_w588b() {
+    let mut h = block_boss_hole();
+    let (first, second) = (h.dir.join("first.solidcraft"), h.dir.join("second.solidcraft"));
+    h.app.run("file.save_as", json!({"path": first.to_string_lossy()})).unwrap();
+    let gap = json!({"name": "gap", "expression": "1 mm"});
+    let (job, done) = crate::deferred::Deferred::never_done("parameters.add", gap, h.app.session.revision);
+    h.app.deferred = Some(job);
+    second_design(&mut h, &second);
+    crate::toolbar::save_all(&mut h.app);
+    h.frames(3);
+    assert!(h.app.save_all_waits && h.app.saving.is_none());
+    done.send(None).unwrap();
+    while h.app.save_all_waits || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    let read = |path: &std::path::Path| solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!((read(&first).params.len(), read(&second).features.len()), (1, 2));
+}
+
+/// W588b: Save All while an OK (New Component with a body) is held in the other tab: that design is left out and the
+/// status line says why, the one shown is written.
+#[test]
+fn save_all_names_a_tab_with_an_ok_held_w588b() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.keep_work_on_tab_switch = true;
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let (first, second) = (h.dir.join("held.solidcraft"), h.dir.join("shown.solidcraft"));
+    h.app.run("file.save_as", json!({"path": first.to_string_lossy()})).unwrap();
+    let written = std::fs::read(&first).unwrap();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body }];
+    h.app.start("component.create");
+    h.frames(2);
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    let held = crate::weld_wait::hold();
+    let ok = crate::scenario::rect_of("dialog:ok").expect("OK").center();
+    h.step(&json!({"click": [ok.x, ok.y]})).unwrap();
+    h.frames(2);
+    second_design(&mut h, &second);
+    crate::toolbar::save_all(&mut h.app);
+    while h.app.save_all_waits || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert_eq!(solidcraft_engine::io::read_design(&std::fs::read(&second).unwrap()).unwrap().features.len(), 2);
+    let said = h.app.status.as_ref().map(|(text, ..)| text.clone()).unwrap_or_default();
+    assert!(std::fs::read(&first).unwrap() == written && said.contains(tr!("ui.weld.ok_held")), "{said}");
+    drop(held);
+}
+
+/// W588b: the part hidden while its move (5) waits: hidden at once, the move goes on waiting. Undo takes the move back
+/// first, then shows the part. Redo goes the other way: hidden again, then the move.
+#[test]
+fn hiding_a_part_works_at_once_while_its_move_waits_w588b() {
+    let (mut h, part, held) = part_with_beads_held();
+    let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+    let steps = h.app.session.undo.len();
+    moved(&mut h, part, 5).unwrap();
+    h.app.run("browser.visibility", json!({"items": [body.clone()], "visible": false})).unwrap();
+    let now = |h: &Harness| (h.app.session.body_visible(&body), h.app.deferred_queue.len(), h.app.session.undo.len() - steps);
+    assert_eq!(now(&h), (false, 1, 1));
+    for (id, then) in [("edit.undo", (false, 0, 1)), ("edit.undo", (true, 0, 0)), ("edit.redo", (false, 0, 1)), ("edit.redo", (false, 1, 1))] {
+        h.app.run(id, json!({})).unwrap();
+        assert_eq!(now(&h), then, "{id}");
+    }
+    drop(held);
+    h.frames(3);
+    assert!((x(&h, part) - 5.0).abs() < 1e-9 && now(&h) == (false, 0, 2), "{}", x(&h, part));
+}
+
+/// W588b: moves of 5 and 7 taken back by Undo come back with Redo, in their order. One taken back stays for Redo when
+/// the one before it is done meanwhile, and a new edit ends it.
+#[test]
+fn redo_brings_a_waiting_move_back_w588b() {
+    use crate::toolbar::FileAction;
+    let (mut h, part, held) = part_with_beads_held();
+    for by in [5, 7] {
+        moved(&mut h, part, by).unwrap();
+    }
+    for (id, waiting) in [("edit.undo", 1), ("edit.undo", 0), ("edit.redo", 1), ("edit.redo", 2), ("edit.undo", 1)] {
+        h.app.run(id, json!({})).unwrap();
+        assert_eq!(h.app.deferred_queue.len(), waiting, "{id}");
+    }
+    drop(held);
+    h.frames(3);
+    assert!((x(&h, part) - 5.0).abs() < 1e-9 && FileAction::Redo.enabled(&h.app), "5 is done, 7 can still be redone");
+    h.app.run("edit.redo", json!({})).unwrap();
+    assert!((x(&h, part) - 12.0).abs() < 1e-9, "at once, the bead is there: {}", x(&h, part));
+
+    let held = crate::weld_wait::hold();
+    moved(&mut h, part, 30).unwrap();
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.run("parameters.add", json!({"name": "gap", "expression": "1 mm"})).unwrap();
+    assert!(!FileAction::Redo.enabled(&h.app));
+    let _ = h.app.run("edit.redo", json!({}));
+    assert!(h.app.deferred_queue.is_empty(), "a new edit ends it");
+    drop(held);
+}
+
+/// W588b: Save All with a move (5) waiting in the other tab: nothing is written until it is done there, though that tab
+/// is not shown. Then both files are, and the same tab is still the one shown.
+#[test]
+fn save_all_waits_for_a_move_in_another_tab_w588b() {
+    let (mut h, part, held) = part_with_beads_held();
+    let (first, second) = (h.dir.join("first.solidcraft"), h.dir.join("second.solidcraft"));
+    h.app.run("file.save_as", json!({"path": first.to_string_lossy()})).unwrap();
+    moved(&mut h, part, 5).unwrap();
+    crate::documents::new_design(&mut h.app);
+    h.app.home.open = false;
+    h.app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+    h.app.run("file.save_as", json!({"path": second.to_string_lossy()})).unwrap();
+    h.app.run("solid.sphere", json!({"diameter": 6})).unwrap();
+    let (shown, tabs) = (h.app.session.document_id.clone(), h.app.docs.count());
+    let read = |path: &std::path::Path| solidcraft_engine::io::read_design(&std::fs::read(path).unwrap()).unwrap();
+
+    crate::toolbar::save_all(&mut h.app);
+    h.frames(3);
+    assert!(h.app.save_all_waits && h.app.saving.is_none() && read(&second).features.len() == 1, "waits");
+    drop(held);
+    while h.app.save_all_waits || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert_eq!((h.app.session.document_id.clone(), h.app.docs.count()), (shown, tabs));
+    assert_eq!(read(&second).features.len(), 2);
+    let at = read(&first).occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    assert!((at - 5.0).abs() < 1e-9, "{at}");
+}
+
+/// W588: commands kept while a design was rebuilt, a move (5) and a parameter: the move waits for its bead, the
+/// parameter for the move, and a move asked for then (7) for both. All are done, in that order, and Save pressed
+/// meanwhile goes last: the file has them all.
+#[test]
+fn commands_kept_for_a_rebuild_wait_behind_a_move_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    let file = h.dir.join("kept.solidcraft");
+    h.app.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
+    let tab = h.app.docs.current_tab();
+    let move_by_5 = json!({"occurrence": part, "translate": [5, 0, 0], "capture": true});
+    h.app.rebuild_queue.push((tab, "occurrence.move".into(), move_by_5));
+    h.app.rebuild_queue.push((tab, "parameters.add".into(), json!({"name": "gap", "expression": "1 mm"})));
+    crate::file_load::run_after_rebuild(&mut h.app);
+    crate::toolbar::save(&mut h.app);
+    moved(&mut h, part, 7).unwrap();
+    h.frames(2);
+    assert_eq!((h.app.deferred_queue.len(), h.app.rebuild_queue.len()), (2, 2));
+    assert!(h.app.session.doc.params.is_empty() && x(&h, part).abs() < 1e-9);
+    drop(held);
+    while crate::weld_wait::save_waits(&h.app) || h.app.saving.is_some() {
+        h.frames(1);
+    }
+    assert!((x(&h, part) - 12.0).abs() < 1e-9 && h.app.session.doc.params.len() == 1, "{}", x(&h, part));
+    let saved = solidcraft_engine::io::read_design(&std::fs::read(&file).unwrap()).unwrap();
+    let at = saved.occurrences.iter().find(|o| o.id == part).unwrap().transform[3][0];
+    assert!((at - 12.0).abs() < 1e-9 && saved.params.len() == 1, "{at}");
+}
+
+/// W588: what does not wait its turn. Undo with a drawing shown is the drawing's: the move goes on waiting. Commands
+/// that open an edit, leave Assemble mode or show parts elsewhere are refused. And Undo takes back only what was asked
+/// for since something waits, not an older command in the queue.
+#[test]
+fn undo_and_edits_keep_their_turn_behind_a_waiting_move_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    // (making the drawing shows its sheet)
+    let model = h.app.docs.views.active().id;
+    h.app.run("drawing.create", json!({})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let subject = crate::sheet_views::subject(drawing.id, drawing.sheets[0].id);
+    let sheet = crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Sheet, Some(subject), false);
+    crate::documents::view_activate(&mut h.app, model);
+    moved(&mut h, part, 5).unwrap();
+    crate::documents::view_activate(&mut h.app, sheet);
+    assert!(crate::weld_wait::before(&mut h.app, "edit.undo", &json!({})).is_none(), "the drawing's own");
+    assert_eq!(h.app.deferred_queue.len(), 1);
+    crate::documents::view_activate(&mut h.app, model);
+    for id in ["sketch.edit", "assemble.cancel", "component.activate.parent", "explode.show"] {
+        assert!(crate::weld_wait::before(&mut h.app, id, &json!({})).is_some_and(|r| r.is_err()), "{id}");
+    }
+
+    h.app.deferred_queue.insert(0, ("edit.redo".into(), json!({}), 0));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.deferred_queue.iter().map(|(id, ..)| id.as_str()).collect::<Vec<_>>(), ["edit.redo"]);
+    h.app.deferred_queue.clear();
+    drop(held);
+}
+
+/// W588, with no flag held: the bead of a T is really being built. Its web is moved by a program (0.1 mm in Y), and at
+/// once again by the window: that move finds the bead out of date, starts its build and waits. (A build over before
+/// the window looks again lets the move run: tried anew.) Every move is done once, and the bead is there.
+#[test]
+fn a_move_waits_for_a_bead_really_being_built_w588() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let weld = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+    h.frames(2);
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    let y = |h: &Harness| h.app.session.world_state().unwrap().body("Web0").unwrap().body.exact_bounds().unwrap().min.y;
+    let (from, step) = (y(&h), json!({"bodies": ["Web0"], "translate": [0, 0.1, 0]}));
+    let mut asked = 0.0;
+    let waited = (0..20).any(|_| {
+        crate::control::execute(&mut h.app, "solid.move", step.clone()).unwrap();
+        asked += 0.2;
+        h.app.run("solid.move", step.clone()).unwrap().is_null()
+    });
+    assert!(waited && crate::weld_wait::waiting(&h.app));
+    assert!((y(&h) - from - asked + 0.1).abs() < 1e-6, "the last one is not done yet");
+    while crate::weld_wait::waiting(&h.app) {
+        h.frames(1);
+    }
+    assert!((y(&h) - from - asked).abs() < 1e-6, "{} of {asked}", y(&h) - from);
+    h.frames(2);
+    assert_eq!(h.app.session.weld_problem(weld), None);
+}
+
+/// The heights of Top and Under, and the undo steps.
+fn lap_at(h: &Harness) -> (f64, f64, usize) {
+    let world = h.app.session.world_state().unwrap();
+    let z = |name: &str| world.body(name).unwrap().body.exact_bounds().unwrap().min.z;
+    (z("Top"), z("Under"), h.app.session.undo.len())
+}
+
+/// Top is fixed to the grounded Base, and a spot picked on Top alone holds Under, the sheet below it. The spot, made
+/// 6 wide since, has no bead of that size yet, and the joint lifts Top by 5 with the next edit that solves it.
+fn lap_about_to_lift() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let parts = [
+        ("Base", [60.0, 40.0, 1.5], [70.0, -20.0, -1.5]),
+        ("Under", [60.0, 40.0, 1.5], [-30.0, -20.0, -1.5]),
+        ("Top", [60.0, 40.0, 1.0], [-30.0, -20.0, 0.0]),
+    ];
+    let s = &mut h.app.session;
+    for (name, size, corner) in parts {
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("component.create", &json!({"name": name, "grounded": name == "Base"})).unwrap();
+        let p = json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner, "body_name": name});
+        s.execute("solid.box", &p).unwrap();
+    }
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+    s.execute("parameters.add", &json!({"name": "lap", "expression": "1 mm"})).unwrap();
+    let (_, face) = s.world_state().unwrap().body("Top").unwrap().body.nearest_face([0.0, 0.0, 1.0].into()).unwrap();
+    let picks = json!({"point": [{"body": "Top", "index": face, "face": [0.0, 0.0, 1.0]}]});
+    s.execute("weld.create", &json!({"weld_type": "spot", "size": {"d": 5}, "picks": picks})).unwrap();
+    let _ = s.weld_beads();
+    let mut joint = s.doc.weld_joints(&s.model.state(), &[]).remove(0);
+    let at: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    (joint.id, joint.name) = (9001, "Lift".into());
+    (joint.a.occurrence, joint.b.occurrence) = (at[0], at[2]);
+    s.doc_mut().assembly.joints.push(joint);
+    s.execute("joint.solve", &json!({})).unwrap();
+    h.frames(2);
+    // (the window asks for beads built beside it; the view of a test has them built in place, and nothing ever waits)
+    let _ = h.app.session.with_weld_beads_soon(h.app.session.world_state().unwrap());
+    let doc = h.app.session.doc_mut();
+    doc.welds[0].settings.size.insert("d".into(), 6.0);
+    doc.assembly.joints[0].offset = 5.0;
+    h.app.apply_off_thread = Some(Duration::from_secs(3600));
+    h
+}
+
+/// W897: an edit after which the joint moves Top, the bead that holds Under still to be built. In the window it waits:
+/// the model stays as it was, and Undo takes the edit back with nothing done. Asked for again and the bead ready, the
+/// parts, the undo steps, Undo and Redo are those of a program's edit, which builds the bead in place.
+#[test]
+fn an_edit_that_moves_a_part_waits_and_ends_as_in_place_w897() {
+    let lap = || json!({"name": "lap"});
+    let ends = |h: &mut Harness| {
+        let mut ends = vec![lap_at(h)];
+        for id in ["edit.undo", "edit.redo"] {
+            h.app.run_now(id, json!({})).unwrap();
+            ends.push(lap_at(h));
+        }
+        ends
+    };
+    let mut program = lap_about_to_lift();
+    program.app.run_now("parameters.delete", lap()).unwrap();
+    let as_ever = ends(&mut program);
+    let (top, under, _) = as_ever[0];
+    assert!((top.abs() - 5.0).abs() < 1e-6 && (under - (top - 1.5)).abs() < 1e-6, "Under goes along: {top}, {under}");
+
+    let mut h = lap_about_to_lift();
+    let before = lap_at(&h);
+    assert!(before.0.abs() < 1e-6, "not solved yet");
+    assert!(h.app.run("parameters.delete", lap()).unwrap().is_null() && crate::weld_wait::waiting(&h.app));
+    assert_eq!(lap_at(&h), before);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(!crate::weld_wait::waiting(&h.app) && lap_at(&h) == before);
+
+    // (taken back before a frame was drawn: the bead is still to be built)
+    assert!(h.app.run("parameters.add", json!({"name": "gap", "expression": "1 mm"})).is_err(), "its caller reads the answer");
+    assert!(h.app.run("parameters.delete", lap()).unwrap().is_null());
+    while crate::weld_wait::waiting(&h.app) {
+        h.frames(1);
+    }
+    for (now, then) in ends(&mut h).into_iter().zip(as_ever) {
+        assert!((now.0 - then.0).abs() < 1e-6 && (now.1 - then.1).abs() < 1e-6 && now.2 == then.2, "{now:?}, in place {then:?}");
+    }
+}
+
+/// W966: Paste of a part goes on with the answer, so while a bead it needs is still to be built it is refused with a
+/// line and nothing done. A program's runs.
+#[test]
+fn a_paste_is_refused_while_a_bead_is_to_be_built_w966() {
+    let mut h = lap_about_to_lift();
+    let before = lap_at(&h);
+    let copy = json!({"occurrence": h.app.session.doc.occurrences[2].id, "translate": [0, 100, 0]});
+    assert!(h.app.run("occurrence.copy", copy.clone()).is_err());
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "said in the status line");
+    assert!(lap_at(&h) == before && h.app.session.doc.occurrences.len() == 3 && !crate::weld_wait::waiting(&h.app));
+    h.app.run_now("occurrence.copy", copy).unwrap();
+    assert_eq!(h.app.session.doc.occurrences.len(), 4);
+}
+
+/// W897: a configuration edit waits for the beads, as it solves the design more than once. One whose answer is read, and
+/// a feature edited, are refused with a line; a program's runs.
+#[test]
+fn configuration_edits_wait_for_the_weld_beads_w897() {
+    let (mut h, _, held) = part_with_beads_held();
+    for id in ["config.update_from_design", "timeline.redefine"] {
+        assert!(crate::weld_wait::before(&mut h.app, id, &json!({})).is_some_and(|r| r.is_err()), "{id}");
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "said in the status line");
+        assert!(h.app.at_once(|app| crate::weld_wait::before(app, id, &json!({}))).is_none(), "{id}");
+    }
+    assert!(h.app.deferred_queue.is_empty());
+    assert_eq!(h.app.run("config.row", json!({"name": "Long"})), Ok(serde_json::Value::Null));
+    assert_eq!(h.app.deferred_queue.len(), 1);
+    drop(held);
+}
+
+/// W588: what waits goes with its design's tab and with Cancel. One that no longer fits (its part is gone) says so,
+/// and the one behind it is still done. A program's command does not wait: its answer is the finished one.
+#[test]
+fn a_waiting_move_goes_with_its_design_and_says_when_it_fails_w588() {
+    let (mut h, part, held) = part_with_beads_held();
+    moved(&mut h, part, 5).unwrap();
+    let jobs = h.app.swap_jobs(Default::default());
+    assert!(!crate::weld_wait::waiting(&h.app), "another design waits for nothing");
+    let _ = h.app.swap_jobs(jobs);
+    assert!(crate::weld_wait::waiting(&h.app));
+    h.app.cancel_computing();
+    h.frames(2);
+    assert!(x(&h, part).abs() < 1e-9 && !crate::weld_wait::waiting(&h.app));
+
+    moved(&mut h, part + 1000, 1).unwrap();
+    moved(&mut h, part, 3).unwrap();
+    crate::control::execute(&mut h.app, "occurrence.move", json!({"occurrence": part, "translate": [20, 0, 0]})).unwrap();
+    assert!((x(&h, part) - 20.0).abs() < 1e-9 && h.app.deferred_queue.len() == 2, "{}", x(&h, part));
+    drop(held);
+    h.app.status = None;
+    let mut told = false;
+    for _ in 0..4 {
+        h.frames(1);
+        told |= h.app.status.as_ref().is_some_and(|(_, _, error)| *error);
+    }
+    assert!(told, "the move of no part said nothing");
+    assert!((x(&h, part) - 23.0).abs() < 1e-9 && !crate::weld_wait::waiting(&h.app), "{}", x(&h, part));
+}
+
 /// The command runs for real with what was evaluated off the window thread: nothing is
 /// evaluated twice, even once the evaluation cache no longer holds it (a large design's states
 /// are past its budget, and the window thread evaluated the whole command again).
@@ -91,6 +1167,69 @@ fn a_command_computed_off_the_thread_is_not_evaluated_again() {
     let hole = std::f64::consts::PI * 4.0 * 15.0;
     let v = h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
     assert!((v - (12500.0 - hole)).abs() < 1.0, "{v}");
+}
+
+/// #13480: a feature's value changed on the model computes off the window thread too, typed in its
+/// box or dragged by its arrowhead, and an expression that can't be read says so.
+#[test]
+fn a_value_changed_on_the_model_computes_off_the_window_thread() {
+    let mut h = block_boss_hole();
+    let volume = |h: &mut Harness| h.app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    assert_eq!(volume(&mut h), before, "the design is as it was while it computes");
+    until_settled(&mut h);
+    let v = volume(&mut h);
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    crate::feature_dims::change(&mut h.app, &length, "70 mm +".into());
+    until_settled(&mut h);
+    assert_eq!(volume(&mut h), v);
+}
+
+/// A value changed on the model is not lost to a save (#13480): one started while the change still
+/// computes writes the design with it, and a change that is done while a save runs waits for its end.
+#[test]
+fn a_value_changed_on_the_model_is_not_lost_to_a_save() {
+    let mut h = block_boss_hole();
+    // Asked of the session: the window refuses commands while a save runs.
+    let volume = |h: &mut Harness| h.app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    let before = volume(&mut h);
+    let rows = h.app.run("parameters.list", json!({})).unwrap();
+    let length = rows["parameters"].as_array().unwrap().iter().find(|r| r["value"] == 60.0).unwrap()["name"].as_str().unwrap().to_string();
+    let path = std::env::temp_dir().join(format!("solidcraft-value-and-save-{}.scraft", std::process::id()));
+    // Two changes: the second waits its turn, and both are in the file.
+    crate::feature_dims::change(&mut h.app, &length, "65 mm".into());
+    crate::feature_dims::change(&mut h.app, &length, "70 mm".into());
+    assert!(h.app.computing_since().is_some(), "computing");
+    crate::save_job::start(&mut h.app, "file.save_as", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut h) - before - 2000.0).abs() < 1.0, "in before the save");
+    for _ in 0..500 {
+        if h.app.saving.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut saved = solidcraft_engine_app::session();
+    saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let v = saved.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!((v - before - 2000.0).abs() < 1.0, "{v}");
+    // A save under way when the change is done.
+    crate::feature_dims::change(&mut h.app, &length, "80 mm".into());
+    let (_held, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    for _ in 0..30 {
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(h.app.computing_since().is_some(), "waits for the save");
+    h.app.saving = None;
+    until_settled(&mut h);
+    assert!((volume(&mut h) - before - 4000.0).abs() < 1.0);
 }
 
 /// A parameter change computed off the window thread runs here without computing a feature
@@ -242,6 +1381,81 @@ fn cancel_on_the_computing_toast_gives_up_on_the_move() {
     h.app.run_heavy("timeline.roll_to", json!({"position": 1})).unwrap();
     until_settled(&mut h);
     assert_eq!(marker(&h), Some(1));
+}
+
+/// A sketch being edited with three loose lines in it (12 degrees of freedom), and an Auto
+/// Constrain started from the ribbon that is held computing until the returned sender is used.
+fn auto_constraining() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.operations_panel = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (go, gate) = std::sync::mpsc::channel();
+    h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it computes beside the window");
+    (h, go)
+}
+
+/// The constraints and dimensions of the design's only sketch.
+fn constraints(h: &Harness) -> usize {
+    let id = h.app.session.doc.features.first().map(|f| f.id).unwrap();
+    solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, id).unwrap().constraints.len()
+}
+
+/// Auto Constrain solves the sketch up to thousands of times: the window goes on meanwhile, with
+/// the "Computing" toast and its Cancel, and the sketch being edited is no reason to wait (#40053).
+#[test]
+fn auto_constrain_computes_off_the_window_thread_and_lands_in_the_open_sketch() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    assert_eq!(constraints(&h), 0, "the sketch is as it was while it computes");
+    assert!(crate::scenario::handle_at("toast:computing:cancel").is_some(), "the toast has a Cancel");
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    // One horizontal and one vertical line, then a dimension for each of the 10 freedoms left.
+    assert_eq!(constraints(&h), 12);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(constraints(&h), 0, "one step to undo");
+}
+
+#[test]
+fn cancel_on_the_computing_toast_gives_up_on_auto_constrain() {
+    let (mut h, go) = auto_constraining();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "toast:computing:cancel"}})).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(!h.app.auto_constraining());
+    assert_eq!(constraints(&h), 0);
+    assert!(h.app.session.active_sketch.is_some(), "the sketch stays open");
+}
+
+/// Finish Sketch waits for the Auto Constrain it was asked after; Cancel Sketch gives it up.
+#[test]
+fn leaving_the_sketch_while_auto_constrain_computes() {
+    let (mut h, go) = auto_constraining();
+    h.app.finish_sketch();
+    assert!(h.app.session.active_sketch.is_some(), "Finish waits its turn");
+    // For the Auto Constrain, and for the Finish behind it.
+    go.send(()).unwrap();
+    go.send(()).unwrap();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+
+    let (mut h, go) = auto_constraining();
+    h.app.cancel_sketch();
+    drop(go);
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none() && !h.app.auto_constraining());
+    assert!(h.app.session.doc.features.is_empty(), "the new sketch is gone");
+    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
 }
 
 /// A feature edit applying has the dialog's own Cancel, so its toast has none.
@@ -863,12 +2077,17 @@ fn an_agent_continuous_frame_member_reuses_the_worker_result() {
 fn a_persons_edit_meanwhile_goes_first_and_the_agents_lands_after() {
     let (mut h, tx) = agent_harness();
     let features = h.app.session.doc.features.len();
+    let asked_at = h.app.session.design_revision();
     let hole = ask(&tx, "engine.execute", second_hole());
     h.frames(1);
     assert!(h.app.agent_computing().is_some());
     h.app.run("solid.box", json!({"corner": [40, 5, 10], "length": 5, "width": 5, "height": 5, "operation": "join"})).unwrap();
+    let theirs = h.app.session.design_revision();
     let r = reply_to(&mut h, &hole);
     assert_eq!(r["ok"], true, "{r}");
+    // The reply says it ran on the design with the person's edit in it (#41617).
+    assert!(theirs > asked_at);
+    assert_eq!(r["revisions"], json!({"before": theirs, "after": h.app.session.design_revision()}), "{r}");
     assert_eq!(h.app.session.doc.features.len(), features + 2, "both kept");
     // Undo takes the agent's hole first: it came last.
     h.app.run("edit.undo", json!({})).unwrap();
@@ -1683,6 +2902,10 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
             let want = 60.0 * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0;
             assert!((v - want).abs() < 1.0, "batch {batch}: the design at the checkpoint: {v}");
             comparable(&mut r);
+            // Their numbers differ from one run to the next: whether the design changed.
+            if let Some(revisions) = r.get("revisions").cloned() {
+                r["revisions"] = json!(revisions["after"] != revisions["before"]);
+            }
             seen.push((r, h.app.session.doc.clone(), h.app.session.undo.len()));
         }
         let ((beside, doc, history), (here, twin, twin_history)) = (&seen[0], &seen[1]);
@@ -2308,6 +3531,8 @@ fn design_notifications_retry_a_disconnected_worker_after_the_interval() {
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     let mut spawned = false;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
@@ -2331,6 +3556,8 @@ fn design_notifications_preserve_a_newer_pending_token_when_a_worker_disconnects
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     app.run("document.metadata.set", json!({"key":"description","value":"Newer state"})).unwrap();
     let latest = app.session.design_token();
@@ -3034,6 +4261,149 @@ fn an_agent_request_waiting_its_turn_is_a_row_the_x_cancels() {
     assert!(agent_rows(&mut h).is_empty());
 }
 
+/// An agent's change to the design it names in `document`, or to the one in front when it names none,
+/// lands there, also when the person opens a file while it computes: it waits for the file, which
+/// then has its own tab in front. It changed the design just opened (#42338). With its design closed
+/// meanwhile it is refused, and no other design changes.
+#[test]
+fn an_agents_change_stays_in_its_design_when_a_file_opens_meanwhile() {
+    for case in 0..8 {
+        let (batch, closed, names_it) = (case & 1 != 0, case & 2 != 0, case & 4 != 0);
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        let named = h.app.session.document_id.clone();
+        let features = h.app.session.doc.features.len();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        until_settled(&mut h);
+        assert_eq!(h.app.session.document_id, named);
+        let mut request = if batch { json!({"commands": [second_hole(), boss_step()]}) } else { second_hole() };
+        if names_it {
+            request["document"] = json!(named);
+        }
+        let reply = ask(&tx, if batch { "engine.batch" } else { "engine.execute" }, request);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        h.app.wait_control_job_for_test();
+        let ctx = h.ctx.clone();
+        h.app.poll_control_jobs(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "computed, it waits for the file");
+        if closed {
+            crate::documents::close(&mut h.app, 0, true);
+            assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        }
+        let reply = reply_to(&mut h, &reply);
+        for _ in 0..500 {
+            if !h.app.file_load.busy() {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        until_settled(&mut h);
+        let designs: Vec<_> = crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect();
+        // Closing the design the file was opened from can end that open.
+        assert!(if closed { !designs.is_empty() } else { designs.len() == 3 }, "{designs:?}: {reply}");
+        for (id, now) in &designs {
+            let want = if *id == named { features + 1 + usize::from(batch) } else { 1 };
+            assert_eq!(*now, want, "batch {batch}, names it {names_it}, {id} (its design {named}, beside {beside}): {reply}");
+        }
+        assert_eq!(reply["ok"] == true, !closed, "{reply}");
+        if closed {
+            assert!(reply["error"].as_str().unwrap().contains(&named), "it names the design: {reply}");
+        }
+    }
+}
+
+/// An agent's change waits for a file, and the design it names is closed before it runs: it is
+/// refused, also when another open design has the title it gave by then, or its id for a title
+/// (#42338).
+#[test]
+fn an_agents_change_that_waits_never_goes_by_a_title_to_another_design() {
+    for by_title in [true, false] {
+        let (mut h, tx) = agent_harness();
+        h.app.preferences.file_operations_wait = true;
+        h.app.preferences.names_from_file = false;
+        let opened = h.dir.join("opened.sc");
+        let mut other = solidcraft_engine_app::session();
+        other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        other.execute("file.save", &json!({"path": opened})).unwrap();
+        h.app.run("file.new", json!({"new_tab": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        let beside = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        std::sync::Arc::make_mut(&mut h.app.session.doc).name = "Bracket".into();
+        until_settled(&mut h);
+        let named = if by_title { "Bracket".to_owned() } else { h.app.session.document_id.clone() };
+        crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+        assert!(h.app.file_load_holds(), "the file is opening");
+        let mut request = second_hole();
+        request["document"] = json!(named);
+        let (req, reply) = crate::ControlRequest::new("engine.execute", request);
+        tx.send(req).unwrap();
+        let ctx = h.ctx.clone();
+        h.app.drain_control(&ctx);
+        assert_eq!(h.app.control_held.len(), 1, "it waits for the file");
+        let slot = h.app.docs.background_mut().next().unwrap();
+        std::sync::Arc::make_mut(&mut slot.session.doc).name = named.clone();
+        crate::documents::close(&mut h.app, 0, true);
+        assert_eq!(h.app.session.document_id, beside, "its design is closed");
+        let reply = reply_to(&mut h, &reply);
+        until_settled(&mut h);
+        assert_eq!(reply["ok"], false, "by title {by_title}: {reply}");
+        assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+        for s in crate::documents::open_sessions(&h.app) {
+            assert_eq!(s.doc.features.len(), 1, "by title {by_title}, {}: {reply}", s.document_id);
+        }
+    }
+}
+
+/// An agent's change that names no design is refused when the person turns to another design and opens
+/// a file while it computes: neither of those two changes, nor the one it was computed for (#42338).
+#[test]
+fn an_agents_unnamed_change_is_refused_after_a_turn_and_an_opened_file() {
+    let (mut h, tx) = agent_harness();
+    h.app.preferences.file_operations_wait = true;
+    let opened = h.dir.join("opened.sc");
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    other.execute("file.save", &json!({"path": opened})).unwrap();
+    h.app.run("file.new", json!({"new_tab": true})).unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    let designs = |h: &Harness| -> Vec<(String, usize)> {
+        crate::documents::open_sessions(&h.app).into_iter().map(|s| (s.document_id.clone(), s.doc.features.len())).collect()
+    };
+    let before = designs(&h);
+    let reply = ask(&tx, "engine.execute", second_hole());
+    h.frames(1);
+    assert!(h.app.agent_computing().is_some(), "computed off the window thread");
+    crate::documents::switch(&mut h.app, 1);
+    crate::file_load::begin(&mut h.app, opened.to_str().unwrap(), false);
+    assert!(h.app.file_load_holds(), "the file is opening");
+    h.app.wait_control_job_for_test();
+    let ctx = h.ctx.clone();
+    h.app.poll_control_jobs(&ctx);
+    let reply = reply_to(&mut h, &reply);
+    until_settled(&mut h);
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(reply["error"].as_str().unwrap().contains("nothing was applied"), "{reply}");
+    let after = designs(&h);
+    for design in &before {
+        assert!(after.contains(design), "{design:?} is as it was: {after:?} {reply}");
+    }
+    assert!(after.iter().all(|(id, n)| before.iter().any(|(b, _)| b == id) || *n == 1), "nor did the file's design change: {after:?}");
+}
+
 /// A batch waiting its turn is one row named for its commands ("Batch: Box, Cylinder"), and a
 /// command named the way an MCP client names it reads as its label, in the panel and in the echo
 /// the status line and the undo toast follow: never an id with `mcp` in it.
@@ -3670,6 +5040,77 @@ fn an_interference_check_of_a_motion_study_is_read_on_a_copy() {
     assert_eq!((&hits[0]["a"], &hits[0]["first_step"]), (&json!("A:1"), &json!(11.0)), "{r}");
 }
 
+/// Sweeps (unless `apply: true`), joint limit searches, motion plots and cable route checks only
+/// read the design, so they answer on a copy even with `agent_off_thread` off, matching the window
+/// thread and leaving the design and undo stack untouched.
+#[test]
+fn motion_sweeps_limits_plots_and_route_checks_are_read_on_a_copy() {
+    fn untimed(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(o) => {
+                serde_json::Value::Object(o.iter().filter(|(k, _)| *k != "ms" && !k.ends_with("_ms")).map(|(k, v)| (k.clone(), untimed(v))).collect())
+            }
+            serde_json::Value::Array(a) => serde_json::Value::Array(a.iter().map(untimed).collect()),
+            _ => v.clone(),
+        }
+    }
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("A", 0), ("B", 20)] {
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.ground", json!({"occurrence": "A:1", "grounded": true})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": {"face": [10, 5, 5]}, "b": {"face": [20, 5, 5]}, "name": "Rail"})).unwrap();
+    h.app.run("joint.drive", json!({"joint": "Rail", "value": 10})).unwrap();
+    h.app.run("motion.study", json!({"name": "Push", "steps": 15, "keys": [{"joint": "Rail", "points": [[0, 10], [15, -5]]}]})).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+
+    let readings = [
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1})),
+        ("joint.sweep", json!({"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": false})),
+        ("joint.find_limits", json!({"joint": "Rail", "step": 1})),
+        ("motion.plot", json!({"study": "Push"})),
+        (
+            "route.check",
+            json!({"anchors": [{"occurrence": "A:1", "point": [10, 5, 5]}, {"occurrence": "B:1", "point": [20, 5, 5]}], "study": "Push", "samples": 4}),
+        ),
+    ];
+    for (id, params) in readings {
+        let here = h.app.run(id, params.clone()).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let (doc, history) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        let (req, reply) = crate::ControlRequest::new("engine.execute", json!({"command": id, "params": params}));
+        assert!(crate::control_job::copy_read_for(&h.app.session, &req).is_some(), "{id} is read on a copy");
+        assert!(req.ticket.take());
+        assert!(h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App).is_none(), "{id} left the window thread");
+        assert_eq!(h.app.control_answering.len(), 1, "{id} computing on a copy off the window thread");
+        let mut beside = None;
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            beside = reply.try_recv().ok();
+            if beside.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let beside = beside.unwrap_or_else(|| panic!("{id} answered"));
+        assert_eq!(beside["ok"], true, "{id}: {beside}");
+        assert_eq!(untimed(&beside["result"]), untimed(&here), "{id}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "{id} left the design as it was");
+        assert_eq!(history, h.app.session.undo.len(), "{id}");
+    }
+
+    let (applied, _reply) = crate::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "joint.sweep", "params": {"joint": "Rail", "from": 10, "to": -5, "step": 1, "apply": true}}),
+    );
+    assert!(crate::control_job::copy_read_for(&h.app.session, &applied).is_none(), "applying a joint sweep changes the design: it runs here");
+}
+
 /// #20484: `drawing.view.snapshot`, an automatic drawing's `drawing.scene`, and `drawing.export`
 /// run on a copy off the window thread so large-assembly hidden-line projection does not block the
 /// control channel; `ui.*` answers meanwhile and the replies match running on the window thread.
@@ -3824,11 +5265,29 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
     assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }
 
+#[test]
+fn design_listener_result_survives_camera_movement() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        let (send, done) = std::sync::mpsc::channel();
+        let mut state = scratch.plugin_state;
+        state.listener_failures.insert("sample".into(), "design diagnostic".into());
+        send.send(state).unwrap();
+        Some(done)
+    });
+    app.cam.yaw += 0.5;
+    crate::plugin_events::drain(&mut app).unwrap();
+    assert_eq!(app.session.plugin_state.listener_failures.get("sample").map(String::as_str), Some("design diagnostic"));
+}
+
 /// A design saved in `folder` that links the plates `a.sc` and `b.sc` in a folder beside it by
 /// their relative paths, both picked in the Browser, and the two linked components. Every
 /// command computes off the window thread.
 fn two_linked_plates(tag: &str) -> (Harness, [u64; 2], std::path::PathBuf) {
-    let folder = std::env::temp_dir().join(format!("solidcraft-break-link-{tag}-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("solidcraft-break-links-off-thread-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(folder.join("parts")).unwrap();
     let mut h = Harness::new();
@@ -4036,4 +5495,647 @@ fn break_links_held_by_a_sketch_keep_their_order() {
         assert_eq!(linked(&h, components), [true, true]);
         let _ = std::fs::remove_dir_all(folder);
     }
+}
+
+/// A design of two components, each a drilled block, both copied; what is computed runs off the
+/// window thread.
+fn two_copied_parts() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let paths = [("Left", 0), ("Right", 60)].map(|(name, x)| {
+        let made = h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [x + 10, 10, -1], "axis": [0, 0, 1], "radius": 2, "height": 30, "operation": "cut"})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+        vec![made["occurrence"].as_u64().unwrap()]
+    });
+    let items: Vec<_> = paths.iter().map(|path| json!({"type": "occurrence", "path": path})).collect();
+    h.app.run("select.set", json!({"items": items})).unwrap();
+    assert!(crate::edit_clipboard::copy(&mut h.app));
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h
+}
+
+fn component_names(h: &Harness) -> Vec<String> {
+    h.app.session.doc.components.iter().map(|c| c.name.clone()).collect()
+}
+
+/// Paste New held the window until every copy was made and checked: most of a minute for four
+/// hundred parts (#35940). The window goes on drawing, nothing is in until a copy is whole, and
+/// then both are, selected whatever was picked meanwhile, with one message and an undo step each.
+#[test]
+fn paste_new_computes_off_the_window_thread_and_then_selects_the_copies() {
+    let mut h = two_copied_parts();
+    let (undo, features) = (h.app.session.undo.len(), h.app.session.doc.features.len());
+    let before = component_names(&h);
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.frames(3);
+    assert!(h.app.computing_since().is_some(), "it computes beside the window");
+    assert_eq!((component_names(&h), h.app.session.doc.features.len()), (before.clone(), features), "nothing half pasted");
+    h.app.run("select.clear", json!({})).unwrap();
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!(component_names(&h).len(), before.len() + 2, "{:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features, "both histories came along");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "a step for each copy");
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
+    let picked: Vec<String> = h
+        .app
+        .session
+        .selection
+        .iter()
+        .map(|sel| {
+            let Sel::Occurrence { path } = sel else { panic!("a component is selected, not {sel:?}") };
+            let component = h.app.session.occurrence_placement(path).unwrap().component;
+            h.app.session.doc.components.iter().find(|c| c.id == component).unwrap().name.clone()
+        })
+        .collect();
+    assert_eq!(picked.len(), 2);
+    assert!(picked.iter().all(|name| !before.contains(name)), "the copies are selected, not {picked:?}");
+    assert!(h.app.pastes.is_empty());
+}
+
+/// A paste waits for the sketch opened while it computed, and an Auto Constrain of that sketch goes
+/// past it: it lands in the open sketch, and after Finish Sketch the copies are in, once.
+#[test]
+fn auto_constrain_goes_past_a_paste_that_waits_for_the_sketch() {
+    let mut h = two_copied_parts();
+    let (before, features) = (component_names(&h), h.app.session.doc.features.len());
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sketch = h.app.session.active_sketch.unwrap();
+    for (a, b) in [([5, 5], [30, 5]), ([40, 8], [40, 25]), ([10, 30], [25, 42])] {
+        h.app.run("sketch.line", json!({"points": [a, b]})).unwrap();
+    }
+    h.step(&json!({"start": "sketch.auto_constrain"})).unwrap();
+    assert!(h.app.auto_constraining(), "it waits its turn behind the paste that computes");
+    let constraints = |h: &Harness| solidcraft_engine::cmd::family_support::read_sketch(&h.app.session.doc, sketch).unwrap().constraints.len();
+    assert_eq!(constraints(&h), 0);
+    drop(release);
+    for _ in 0..500 {
+        if !h.app.auto_constraining() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(constraints(&h), 12, "{:?}", status(&h));
+    assert_eq!(h.app.session.active_sketch, Some(sketch), "the sketch stays open");
+    assert_eq!(component_names(&h), before, "the paste waits for the sketch to close");
+    h.app.finish_sketch();
+    until_settled(&mut h);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(constraints(&h), 12);
+    assert_eq!(component_names(&h).len(), before.len() + 2, "both copies are in, once: {:?}", status(&h));
+    assert_eq!(h.app.session.doc.features.len(), 2 * features + 1, "their histories, and the sketch");
+}
+
+/// Cancel leaves the design as it was and drops the copies still waiting; the same paste can be
+/// asked for again.
+#[test]
+fn a_cancelled_paste_new_changes_nothing() {
+    let mut h = two_copied_parts();
+    let doc = h.app.session.doc.clone();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.cancel_computing();
+    drop(release);
+    h.frames(5);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) || doc.features == h.app.session.doc.features);
+    assert_eq!((h.app.pastes.len(), h.app.deferred_queue.len(), status(&h)), (0, 0, None));
+    h.app.apply_gate = None;
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    until_settled(&mut h);
+    assert_eq!(h.app.session.doc.features.len(), 2 * doc.features.len(), "{:?}", status(&h));
+}
+
+/// The first of two copies is in and left a joint behind, and the second is cancelled: what is in and
+/// what it left are said, which only the end of the whole paste said before (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_says_what_its_copy_left_behind() {
+    let mut h = two_copied_parts();
+    h.app.run("joint.as_built", json!({"type": "rigid", "a": "Left:1", "b": "Right:1", "name": "Seat"})).unwrap();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), status(&h)), (before + 1, None), "the second computes");
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 0));
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted a new copy of Left:1. ") && said.0.contains("Seat") && !said.1, "{said:?}");
+}
+
+/// A paste of two is cancelled with one copy in, and nothing left behind: that copy is named as well
+/// (#42177 review).
+#[test]
+fn a_paste_cancelled_midway_names_the_copies_that_are_in() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.cancel_computing();
+    h.frames(2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1".into(), false)));
+}
+
+/// A new design takes the place of one in which the first of two copies is in and the second computes:
+/// nothing is said of a copy in it (#42177 review).
+#[test]
+fn a_new_design_is_not_told_of_a_paste_into_the_old_one() {
+    let mut h = two_copied_parts();
+    h.app.status = None;
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (before + 1, 1), "the second computes");
+    h.app.run("file.new", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!((component_names(&h).len(), h.app.pastes.len()), (0, 0));
+    let said = status(&h);
+    assert!(said.as_ref().is_none_or(|(text, _)| !text.contains("Pasted")), "{said:?}");
+}
+
+/// The first of two copies is taken out again while the second computes: the second is selected. With
+/// one that is gone in the list, nothing was (#42177 review).
+#[test]
+fn a_copy_taken_out_during_the_paste_does_not_keep_the_others_unselected() {
+    let mut h = two_copied_parts();
+    let there: Vec<u64> = h.app.session.doc.components.iter().map(|c| c.id).collect();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let new = |h: &Harness| -> Vec<u64> { h.app.session.doc.components.iter().map(|c| c.id).filter(|id| !there.contains(id)).collect() };
+    let first = new(&h);
+    assert_eq!(first.len(), 1, "the second computes");
+    h.app.run("component.delete", json!({"component": first[0]})).unwrap();
+    until_settled(&mut h);
+    let second = new(&h);
+    assert_eq!(second.len(), 1, "{:?}", status(&h));
+    let placed = h.app.session.doc.occurrence_of(second[0]).unwrap().id;
+    assert_eq!(h.app.session.selection, [Sel::Occurrence { path: vec![placed] }]);
+}
+
+/// A sheet that took the focus while a paste computed keeps its own picks when the copies are in
+/// (#42177 review). One copy: here the view of the model is the active one, and a second copy that
+/// starts would take the focus back to it, as any command run there does.
+#[test]
+fn a_paste_that_ends_leaves_the_picks_of_a_focused_sheet() {
+    let mut h = two_copied_parts();
+    h.app.copied_placements.truncate(1);
+    let before = component_names(&h).len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    crate::drawing_workspace::select_receiver(&mut h.app, true);
+    let of_the_sheet = h.app.session.selection.clone();
+    drop(release);
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        h.app.poll_deferred(&ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(component_names(&h).len(), before + 1, "{:?}", status(&h));
+    assert_eq!(h.app.session.selection, of_the_sheet);
+    crate::drawing_workspace::select_receiver(&mut h.app, false);
+    assert_eq!(h.app.session.selection.len(), 2, "the model's own picks, the two parts copied, come back");
+}
+
+/// The window waits for the first of several copies alone, however quick each one is: waited for
+/// one after another, they hold it for as long as all of them take.
+#[test]
+fn many_small_copies_do_not_hold_the_window_one_after_another() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!(component_names(&h).len(), before + 1, "the first is in, the second computes");
+    assert!(h.app.computing_since().is_some());
+    assert_eq!(h.app.apply_off_thread, Some(Duration::from_secs(60)), "what is run next is waited for as before");
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 2);
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1".into(), false)));
+}
+
+/// Small copies that wait their turn go in together, those done within the moment the window grants
+/// any one command: a frame drawn for each made a paste of hundreds take twice as long (#42177 review).
+/// Two frames here: the one that the paste started beside the window, then the rest.
+#[test]
+fn small_copies_that_wait_go_in_together() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 10));
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 10));
+    let ctx = egui::Context::default();
+    while h.app.deferred.is_some() {
+        assert_eq!(h.app.deferred_queue.len(), 10, "none goes before the one that computes");
+        std::thread::sleep(Duration::from_millis(5));
+        h.app.poll_deferred(&ctx);
+    }
+    assert_eq!(component_names(&h).len(), before + 12, "the frame that found the second in took the rest");
+    assert_eq!((h.app.deferred_queue.len(), h.app.pastes.len()), (0, 0));
+}
+
+/// A copy computed beside the window wakes it as soon as it is in. The window looked every 100 ms, and
+/// a paste of hundreds stood idle for most of that in each of its frames (#42177 review).
+#[test]
+fn a_copy_that_is_in_wakes_the_window() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let woken = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ctx = egui::Context::default();
+    let wakes = woken.clone();
+    ctx.set_request_repaint_callback(move |info| wakes.lock().unwrap().push(info.delay));
+    h.app.poll_deferred(&ctx);
+    h.app.poll_deferred(&ctx);
+    assert!(h.app.deferred.is_some() && !woken.lock().unwrap().contains(&Duration::ZERO), "it still computes");
+    drop(release);
+    let since = std::time::Instant::now();
+    while !woken.lock().unwrap().contains(&Duration::ZERO) {
+        assert!(since.elapsed() < Duration::from_secs(60), "nobody woke the window");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Copies that wait behind one that computes are computed with it, and are still operations of their
+/// own: each has its undo step, and one cancelled meanwhile is not pasted, nor is its name said
+/// (#42177 review).
+#[test]
+fn copies_computed_together_stay_operations_of_their_own() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 4));
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    // The second, alone; then the third with the three behind it, one of which goes meanwhile.
+    let ctx = egui::Context::default();
+    while !h.app.deferred.as_mut().expect("the second computes").finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.poll_deferred(&ctx);
+    let job = h.app.deferred.as_ref().expect("the third computes");
+    assert_eq!((job.ahead.len(), h.app.deferred_queue.len(), component_names(&h).len()), (3, 3, before + 2));
+    let gone = h.app.deferred_queue.get(1).map(|(_, _, serial)| *serial).unwrap();
+    // It goes only once its copy is among those computed.
+    let job = h.app.deferred.as_mut().unwrap();
+    while !job.finished() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(job.computed_ahead().contains(&gone), "{gone} is not among {:?}", job.computed_ahead());
+    crate::operations::control(&mut h.app, &json!({ "cancel": format!("history:{gone}") })).unwrap();
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 5, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Left:1, Right:1, Left:1, Left:1, Left:1".into(), false)));
+    assert_eq!(h.app.session.selection.len(), 5);
+    h.app.apply_off_thread = None;
+    for left in (0..5).rev() {
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(component_names(&h).len(), before + left, "an undo step each");
+    }
+}
+
+/// What waits goes on by itself: while the next command can start, the next frame is asked for at once,
+/// whether or not anything on screen moves (#42177 review). Here two undos asked for during a paste,
+/// a frame each after its copies, looked at through a context of its own, which nothing else asks.
+#[test]
+fn the_queue_asks_for_the_next_frame_while_a_command_can_start() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    h.app.apply_off_thread = Some(Duration::from_secs(60));
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.app.undo_or_redo("edit.undo");
+    h.app.undo_or_redo("edit.undo");
+    assert_eq!((component_names(&h).len(), h.app.deferred_queue.len()), (before + 1, 2));
+    let mut waited_at_once = Vec::new();
+    while h.app.deferred.is_some() || !h.app.deferred_queue.is_empty() {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ctx = egui::Context::default();
+        let asks = asked.clone();
+        ctx.set_request_repaint_callback(move |info| asks.lock().unwrap().push(info.delay));
+        h.app.poll_deferred(&ctx);
+        let (waiting, soonest) = (h.app.deferred_queue.len(), asked.lock().unwrap().iter().min().copied());
+        if h.app.deferred.is_some() {
+            assert!(soonest.is_some_and(|delay| delay <= Duration::from_millis(100)), "{soonest:?} while one computes");
+            std::thread::sleep(Duration::from_millis(5));
+        } else if waiting > 0 {
+            assert_eq!(soonest, Some(Duration::ZERO), "{waiting} can start");
+            waited_at_once.push(waiting);
+        }
+    }
+    assert_eq!(waited_at_once, [1], "an undo in each of the last two frames");
+    assert_eq!(component_names(&h).len(), before, "both copies are taken back");
+}
+
+/// A paste of many parts keeps the operations panel: the first few that wait have a row each and one
+/// row stands for the rest, whose Cancel leaves none of them waiting (#42177 review). A row each made
+/// the panel taller than the view, and then it is not drawn.
+#[test]
+fn many_waiting_copies_keep_the_panel_and_fold_into_one_row() {
+    use crate::operations::MAX_WAITING_SHOWN;
+    let mut h = two_copied_parts();
+    let before = component_names(&h).len();
+    let again = h.app.copied_placements.first().cloned().unwrap();
+    h.app.copied_placements.extend(std::iter::repeat_n(again, 59));
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    h.frames(1);
+    assert_eq!(h.app.deferred_queue.len(), 60, "one computes, the rest wait");
+    assert!(h.app.operations.rect.is_some(), "the panel is drawn");
+    let shown = h.app.operations.rows(crate::operations::frame_ms(&h.ctx)).count();
+    assert_eq!(shown, 1 + MAX_WAITING_SHOWN + 1, "the computing one, the first that wait and the row for the rest");
+    crate::operations::cancel(&mut h.app, "history:more").unwrap();
+    assert_eq!(status(&h).map(|said| said.0).as_deref(), Some("56 waiting commands canceled"));
+    assert_eq!(h.app.deferred_queue.len(), MAX_WAITING_SHOWN, "only those with a row of their own wait still");
+    h.frames(1);
+    assert!(h.app.operations.rect.is_some());
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before + 1 + MAX_WAITING_SHOWN);
+}
+
+/// A copy that fails after another is in leaves that one selected and says both: why it failed, and
+/// what was pasted (#42177 review). Here the second part is deleted before its turn.
+#[test]
+fn a_copy_that_fails_after_another_leaves_that_one_said_and_selected() {
+    let mut h = two_copied_parts();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let right = h.app.copied_placements.last().cloned().unwrap();
+    h.app.run("selection.delete", json!({"occurrences": [right.last().unwrap()]})).unwrap();
+    let left = component_names(&h);
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), left.len() + 1, "{:?}", status(&h));
+    let (said, error) = status(&h).expect("a message");
+    assert!(error && said.ends_with(". Pasted a new copy of Left:1") && !said.starts_with("Pasted"), "{said}");
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len(), h.app.deferred_queue.len()), (1, 0, 0));
+}
+
+/// One of two copies cancelled by its own row is not said to be pasted: only the other one is.
+#[test]
+fn a_paste_new_says_only_the_copies_that_landed() {
+    let mut h = two_copied_parts();
+    let before = component_names(&h);
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste_as(&mut h.app, None, true));
+    let left = format!("history:{}", h.app.deferred.as_ref().unwrap().serial);
+    crate::operations::cancel(&mut h.app, &left).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(component_names(&h).len(), before.len() + 1, "{:?}", status(&h));
+    assert_eq!(status(&h), Some(("Pasted a new copy of Right:1".into(), false)));
+    assert_eq!((h.app.session.selection.len(), h.app.pastes.len()), (1, 0));
+}
+
+/// An empty design that a paste is computing for, and the paste of the body Alpha into it, held
+/// until the returned sender goes.
+fn paste_on_its_way_into_an_empty_design() -> (Harness, std::sync::mpsc::Sender<()>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
+    let copy = std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec!["Alpha".into()], Vec::new()).unwrap());
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copy, params, Vec::new()));
+    (h, release)
+}
+
+/// A design opened while a paste computes for the empty one gets a tab of its own: in the empty
+/// one's place it would take the bodies that were asked for there.
+#[test]
+fn a_design_opened_during_a_paste_does_not_take_its_bodies() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    let mut opened = solidcraft_engine_app::session();
+    opened.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "body_name": "Opened"})).unwrap();
+    let tabs = h.app.docs.count();
+    assert!(crate::documents::adopt(&mut h.app, opened));
+    assert_eq!(h.app.docs.count(), tabs + 1);
+    drop(release);
+    h.frames(5);
+    let bodies = |h: &Harness| -> Vec<String> { h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect() };
+    assert_eq!(bodies(&h), ["Opened"]);
+    crate::documents::switch(&mut h.app, 0);
+    until_settled(&mut h);
+    assert_eq!(bodies(&h), ["Alpha"], "{:?}", status(&h));
+}
+
+/// Bodies pasted into a browser group that went meanwhile are in, and the message says that they
+/// are not in the group.
+#[test]
+fn a_paste_into_a_group_that_went_says_so() {
+    let (mut h, release) = paste_on_its_way_into_an_empty_design();
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": 987_654})));
+    drop(release);
+    until_settled(&mut h);
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted Alpha as imported bodies") && said.0.contains("but not into the group") && said.1, "{said:?}");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+/// Bodies copied in another design come in beside the window too, are selected, and go into the
+/// browser group whose menu pasted them. Copying something else meanwhile changes nothing.
+#[test]
+fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let mut other = solidcraft_engine_app::session();
+    other.execute("solid.box", &json!({"length": 4, "width": 5, "height": 6, "body_name": "Alpha"})).unwrap();
+    other.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 1, "width": 1, "height": 1, "body_name": "Beta"})).unwrap();
+    let copied = |name: &str| std::sync::Arc::new(solidcraft_engine::ForeignCopy::of(&other, vec![name.to_string()], Vec::new()).unwrap());
+    let group = h.app.run("browser.group", json!({"component": 0, "folder": "bodies", "name": "Copies"})).unwrap()["group"].clone();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    let params = json!({"component": 0, "component_path": [], "placement": "world"});
+    assert!(crate::paste_job::foreign(&mut h.app, copied("Alpha"), params, Vec::new()));
+    assert!(crate::paste_job::then_group(&mut h.app, None, json!({"component": 0, "folder": "bodies", "group": group})));
+    h.app.session.foreign_copy = Some(copied("Beta"));
+    drop(release);
+    until_settled(&mut h);
+    let bodies: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.to_string()).collect();
+    assert_eq!(bodies, ["Alpha"], "{:?}", status(&h));
+    assert_eq!(h.app.session.selection, [Sel::Body { name: "Alpha".into() }]);
+    let said = status(&h).expect("a message");
+    assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
+    let groups = &h.app.session.doc.browser_groups;
+    assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
+}
+
+/// A waiting timer costs no frame: the window looks again when the earliest one is due.
+#[test]
+fn a_waiting_panel_timer_lets_the_window_rest() {
+    use std::time::Duration;
+    let timer = |entry: &str, due_ms| solidcraft_engine::plugin::PanelTimer {
+        plugin: "sample".into(),
+        entry: entry.into(),
+        approval: "approved".into(),
+        due_ms,
+        interval_ms: None,
+        running: false,
+        lost: 0,
+    };
+    let mut state = solidcraft_engine::Session::default().plugin_state;
+    state.timer_now_ms = 1000;
+    assert_eq!(crate::plugin_events::next_tick(false, &state), None);
+    state.timers = vec![timer("later", 91_000), timer("first", 61_000)];
+    assert_eq!(crate::plugin_events::next_tick(false, &state), Some(Duration::from_secs(60)));
+    assert_eq!(crate::plugin_events::next_tick(true, &state), Some(Duration::from_millis(50)), "a job under way is looked at soon");
+    state.timer_now_ms = 70_000;
+    assert_eq!(
+        crate::plugin_events::next_tick(false, &state),
+        Some(Duration::from_millis(50)),
+        "one already due never asks for frames without a pause"
+    );
+}
+
+#[test]
+fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    app.session.plugin_state.timers.push(solidcraft_engine::plugin::PanelTimer {
+        plugin: "closed".into(),
+        entry: "refresh".into(),
+        approval: "approved".into(),
+        due_ms: 250,
+        interval_ms: Some(250),
+        running: false,
+        lost: 0,
+    });
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("a closed panel cannot dispatch a timer");
+    });
+    assert!(app.session.plugin_state.timers.is_empty());
+    assert_eq!(app.session.plugin_state.timer_now_ms, 1000);
+}
+
+/// A 40 x 30 x 20 block and a pin beside it, the block's feature copied.
+fn copied_block() -> (Harness, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 2, "height": 30, "name": "Pin"})).unwrap();
+    copy_feature(&mut h, "Block");
+    let pin = h.app.session.doc.find_feature("Pin").unwrap().id;
+    h.app.status = None;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    (h, pin)
+}
+
+fn copy_feature(h: &mut Harness, name: &str) {
+    let id = h.app.session.doc.find_feature(name).unwrap().id;
+    h.app.run("select.set", json!({"items": [{"type": "feature", "id": id}]})).unwrap();
+    assert!(crate::edit_clipboard::copy(&mut h.app));
+}
+
+fn feature_names(h: &Harness) -> Vec<String> {
+    h.app.session.doc.features.iter().map(|f| f.name.clone()).collect()
+}
+
+/// Paste of copied features held the window until each was built and checked (#43814). They come in
+/// whole, in one undo step; what is picked meanwhile stays picked, and what is copied meanwhile is
+/// what the next Paste pastes, not this one.
+#[test]
+fn copied_features_paste_off_the_window_thread() {
+    let (mut h, pin) = copied_block();
+    let undo = h.app.session.undo.len();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    h.frames(3);
+    assert!(h.app.computing_since().is_some() && h.app.can_cancel_computing(), "it computes beside the window");
+    assert_eq!(feature_names(&h), ["Block", "Pin"], "nothing half pasted");
+    copy_feature(&mut h, "Pin");
+    drop(release);
+    let window = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+    solidcraft_engine::doc::progress::watch(window.clone(), || until_settled(&mut h));
+    assert_eq!(window.features(), (0, 0), "nothing is evaluated on the window thread");
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: pin }]);
+    assert!(h.app.pastes.is_empty());
+    h.app.apply_gate = None;
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h).last().map(String::as_str), Some("Pin (2)"), "{:?}", status(&h));
+}
+
+/// The design changed while the paste computed: it is computed again, still from what was copied
+/// when it was asked for.
+#[test]
+fn a_feature_paste_computed_again_pastes_what_was_copied_then() {
+    let (mut h, _) = copied_block();
+    let release = hold_work(&mut h);
+    assert!(crate::edit_clipboard::paste(&mut h.app, None));
+    copy_feature(&mut h, "Pin");
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+    assert_eq!(h.app.session.clipboard.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Pin"], "the later copy stays copied");
+}
+
+/// Cancel leaves the design as it was, and the timeline menu's Paste can be asked for again.
+#[test]
+fn a_cancelled_feature_paste_changes_nothing() {
+    let (mut h, _) = copied_block();
+    let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    let menu = crate::ui_kit::Item::action("timeline.paste", "Paste", "paste").with(json!({}));
+    let release = hold_work(&mut h);
+    crate::context_menu::run_item(&mut h.app, &menu, egui::Pos2::ZERO);
+    assert!(h.app.can_cancel_computing(), "the menu's Paste computes beside the window too");
+    h.app.cancel_computing();
+    drop(release);
+    h.frames(5);
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!((h.app.session.undo.len(), h.app.pastes.len(), status(&h)), (undo, 0, None));
+    h.app.apply_gate = None;
+    crate::context_menu::run_item(&mut h.app, &menu, egui::Pos2::ZERO);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Block", "Pin", "Block (2)"], "{:?}", status(&h));
+}
+
+/// A sketch copied in another design comes in beside the window and goes into the group whose menu
+/// pasted it. Copying another there meanwhile changes nothing.
+#[test]
+fn sketches_of_another_design_paste_off_the_window_thread_into_a_group() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let copied = |name: &str| {
+        let mut other = solidcraft_engine_app::session();
+        other.execute("sketch.create", &json!({"plane": "XY", "name": name})).unwrap();
+        other.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        other.execute("sketch.finish", &json!({})).unwrap();
+        let id = other.doc.features[0].id;
+        other.execute("timeline.copy", &json!({"features": [id]})).unwrap();
+        other.foreign_copy.clone().unwrap()
+    };
+    let group = h.app.run("browser.group", json!({"component": 0, "folder": "sketches", "name": "Copies"})).unwrap()["group"].clone();
+    let group = solidcraft_engine::doc::ids::ObjectId::from_json(&group).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let release = hold_work(&mut h);
+    h.app.foreign_copy = Some(copied("Outline"));
+    h.app.clipboard_stamp += 1;
+    assert!(crate::edit_clipboard::paste_into_group(&mut h.app, None, Some((0, Vec::new())), Some(group), "sketches"));
+    h.app.foreign_copy = Some(copied("Other"));
+    h.app.session.foreign_copy = Some(copied("Other"));
+    assert!(feature_names(&h).is_empty() && h.app.can_cancel_computing(), "it computes beside the window");
+    drop(release);
+    until_settled(&mut h);
+    assert_eq!(feature_names(&h), ["Outline"], "{:?}", status(&h));
+    let id = h.app.session.doc.features[0].id.to_string();
+    assert!(h.app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(&id)));
 }

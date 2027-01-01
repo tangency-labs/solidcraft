@@ -139,36 +139,41 @@ fn design_state_from_tool_result(result: &Value) -> Option<DesignState> {
 /// The `document_id` a tool's first JSON text block names, if it names one (`file.new` in a new
 /// tab, `document.activate`).
 fn document_id_from_tool_result(result: &Value) -> Option<String> {
-    let text = result.get("content")?.as_array()?.first()?.get("text")?.as_str()?;
-    let parsed: Value = serde_json::from_str(text).ok()?;
-    parsed.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+    reply_of(result)?.get("document_id")?.as_str().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
-/// The commands that turn the app to another design tab, or replace the design it shows: a new
-/// design, an opened, imported, recovered or reverted file, a switch, Edit in Place going to the
-/// part's tab and back. (A tab closed on its own keeps its id: a later call that would act on it
-/// is refused.)
-const TAB_TURNING_COMMANDS: &[&str] = &[
-    "file.new",
-    "doc.open",
-    "file.import",
-    "doc.recover",
-    "file.revert_saved",
-    "document.activate",
-    "view.next_tab",
-    "view.previous_tab",
-    "component.edit_in_place",
-    "component.finish_edit",
-];
+/// The id of the design a tool's `result` says the app started beside one with unsaved changes, which
+/// it left open (`kept_open`).
+fn opened_beside(result: &Value) -> Option<String> {
+    reply_of(result)?.get("kept_open").filter(|kept| kept.is_object())?;
+    document_id_from_tool_result(result)
+}
+
+/// The reply object in a tool's `result`: a note (an `expect` that did not match) can stand before it.
+fn reply_of(result: &Value) -> Option<Value> {
+    let texts = result.get("content")?.as_array()?.iter().filter_map(|c| c.get("text").and_then(Value::as_str));
+    texts.filter_map(|t| serde_json::from_str::<Value>(t).ok()).find(Value::is_object)
+}
+
+/// The commands that turn the app to another design tab: an opened or imported file, a switch, Edit
+/// in Place going to the part's tab and back. So does a new design in a tab of its own
+/// ([`crate::tools::command_turns_tab`]). (A tab closed on its own keeps its id: a later call that
+/// would act on it is refused. A new design in the same tab, a reverted and a recovered one stay in
+/// their tab, so these name it as any command does: sent to the tab shown, they took the unsaved
+/// work of another design.)
+const TAB_TURNING_COMMANDS: &[&str] =
+    &["doc.open", "file.import", "document.activate", "view.next_tab", "view.previous_tab", "component.edit_in_place", "component.finish_edit"];
 
 /// Whether command `id` (resolved as the engine resolves it) with `params` turns the app to another
-/// design tab: one of [`TAB_TURNING_COMMANDS`], or `document.close` told which tab to show next.
+/// design tab: one of [`TAB_TURNING_COMMANDS`], `file.new` in a tab of its own, or `document.close` told which
+/// tab to show next.
 fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
     let Some(id) = id.and_then(solidcraft_engine::normalize_command_id) else {
         return false;
     };
     let id = solidcraft_engine::find_command(id).map_or(id, |spec| spec.id);
     TAB_TURNING_COMMANDS.iter().any(|c| c.eq_ignore_ascii_case(id))
+        || (id == "file.new" && crate::tools::command_turns_tab(id, params))
         || (id.eq_ignore_ascii_case("document.close") && params.and_then(|p| p.get("then_activate")).is_some_and(|t| !t.is_null()))
 }
 
@@ -178,14 +183,13 @@ fn turns_tab_command(id: Option<&str>, params: Option<&Value>) -> bool {
 /// its `commands`; one still naming its `path` could not be read here, so its steps are unknown.
 fn turns_tab(name: &str, args: &Value) -> bool {
     match name {
-        "new_design" | "open" => true,
+        "new_design" => args.get("new_tab").and_then(Value::as_bool) == Some(true),
+        "open" => true,
         "documents" => matches!(args.get("action").and_then(Value::as_str), Some("new" | "switch")),
         "execute" | "call_command" => {
             let id = args.get(if name == "execute" { "command" } else { "id" }).and_then(Value::as_str);
             turns_tab_command(id, args.get("params"))
         }
-        // Any `file.new` too, not only one in a new tab: it replaces the design shown, and the
-        // steps after it act on that design, as before.
         "batch" => {
             args.get("path").is_some_and(|p| !p.is_null())
                 || args.get("commands").and_then(Value::as_array).is_some_and(|steps| {
@@ -199,13 +203,42 @@ fn turns_tab(name: &str, args: &Value) -> bool {
     }
 }
 
+/// Whether `name`/`args` runs an engine command that `is` holds for, by its id and params. What a
+/// script runs is not known before.
+fn runs(name: &str, args: &Value, is: impl Fn(&str, Option<&Value>) -> bool) -> bool {
+    match name {
+        "new_design" => is("file.new", Some(args)),
+        "restore_checkpoint" => is("edit.restore_checkpoint", None),
+        "execute" | "call_command" => args
+            .get(if name == "execute" { "command" } else { "id" })
+            .and_then(Value::as_str)
+            .and_then(solidcraft_engine::find_command)
+            .is_some_and(|spec| is(spec.id, args.get("params"))),
+        "batch" => args
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|steps| steps.iter().filter_map(crate::tools::batch_step_command).any(|(id, params)| is(id, Some(&params)))),
+        _ => false,
+    }
+}
+
+/// Whether `name`/`args` is a `document.close` that says which tab to show next and not which
+/// design to close: that is this client's own, not the one shown.
+fn closes_own(name: &str, args: &Value) -> bool {
+    matches!(name, "execute" | "call_command")
+        && runs(name, args, |id, params| id == "document.close" && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null))
+}
+
 /// `args` with `document` set to this client's own tab `own` (#27584), when the tool takes
 /// `document` and the client named none; `None` when nothing is added. A call that may turn to
 /// another tab acts as before: its later steps must follow the tab it turns to. So do pictures:
 /// `screenshot` and `compare_picture` show the window unless a `document` is named.
 fn with_own_document(name: &str, args: &Value, own: Option<&str>) -> Option<Value> {
-    let own =
-        own.filter(|_| crate::tools::is_document_targeted_tool(name) && !matches!(name, "screenshot" | "compare_picture") && !turns_tab(name, args))?;
+    let own = own.filter(|_| {
+        crate::tools::is_document_targeted_tool(name)
+            && !matches!(name, "screenshot" | "compare_picture")
+            && (!turns_tab(name, args) || closes_own(name, args))
+    })?;
     let map = args.as_object()?;
     if map.get("document").is_some_and(|d| !d.is_null()) {
         return None;
@@ -661,6 +694,8 @@ struct Agent {
     notification_sink: Option<NotificationSink>,
     /// Bounded queue of notifications awaiting flush in `serve` or `take_notifications`.
     pending_notifications: VecDeque<Value>,
+    /// Which clients of one HTTP server have seen the design as it is (#31720).
+    shared: crate::shared_design::SharedDesign,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     step_log: Option<crate::StepLog>,
     /// Per-session named checkpoint bookmarks (`checkpoint` / `restore_checkpoint`).
@@ -675,6 +710,16 @@ struct Agent {
 }
 
 impl Agent {
+    /// Whether the reply to a read is about the design the clients share, not one of another tab
+    /// that `document` names.
+    fn shows_current(&mut self, args: &Value, result: &Value) -> bool {
+        args.get("document").is_none_or(Value::is_null)
+            || self.backend.in_process()
+            || self.backend.design_state().is_some_and(|now| {
+                args["document"] == now.document_id.as_str() || document_id_from_tool_result(result).is_some_and(|id| id == now.document_id)
+            })
+    }
+
     fn result_says(result: &Value, what: &str) -> bool {
         result["content"].as_array().is_some_and(|c| c.iter().any(|t| t["text"].as_str().is_some_and(|t| t.contains(what))))
     }
@@ -848,6 +893,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel = flag;
+    }
+
     fn holds_work(&mut self) -> bool {
         self.backend.holds_work()
     }
@@ -888,6 +937,14 @@ impl Tools for Agent {
         tools
     }
 
+    fn set_session(&mut self, session: &str) {
+        self.shared.set_client(session);
+    }
+
+    fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
+        self.shared.keep_clients(open);
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Value {
         self.call_with_progress(name, args, None)
     }
@@ -916,7 +973,9 @@ impl Tools for Agent {
         let args = file_args.as_ref().unwrap_or(args);
         let own_args = with_own_document(name, args, self.own_document.as_deref().filter(|_| bridged && self.own_tabs));
         let args = own_args.as_ref().unwrap_or(args);
-        let track_changes = self.notifications_active() && tool_may_change_design(name, args);
+        let may_change = tool_may_change_design(name, args);
+        let before = if may_change { self.shared.before(self.backend.as_mut()) } else { None };
+        let track_changes = self.notifications_active() && may_change;
         if track_changes {
             self.ensure_design_baseline();
         }
@@ -948,8 +1007,13 @@ impl Tools for Agent {
         let mut result = vfs::scoped(scope, || call_tool_with_context(backend, name, args, options, &ctx));
         self.backend.set_progress(None);
         self.backend.set_cancel_flag(None);
+        let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+        // A refused `documents` call did nothing, so the client's tab stays what it was. A lost
+        // reply is an error too, and says nothing of what the app did.
+        let refused_documents =
+            name == "documents" && result["isError"] == true && self.backend.last_revisions() != crate::backend::Revisions::NoReply;
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
             // land behind the tab shown; a switch; a batch), a call still running, or an error
@@ -958,6 +1022,23 @@ impl Tools for Agent {
             // shown, as before.
             let named = name != "batch" && result["isError"] != true && !Self::result_unavailable(&result);
             self.own_document = if named { document_id_from_tool_result(&result) } else { None };
+        } else if let Some(design) = opened_beside(&result).filter(|_| self.own_tabs && !self.backend.in_process()) {
+            // The new design opened beside one with unsaved changes. It is this client's, whichever
+            // tab the person turns to.
+            self.own_document = Some(design);
+        } else if on_own {
+            // This client's design was replaced or taken back, which gave it another id.
+            let rereads = runs(name, args, crate::tools::rereads_design);
+            let restores = name == "run_script" || runs(name, args, |id, _| id == "edit.restore_checkpoint");
+            if let Some(design) = document_id_from_tool_result(&result).filter(|_| rereads || restores) {
+                self.own_document = Some(design);
+            } else if rereads
+                && (Self::result_unavailable(&result) || result["isError"] != true)
+                && reply_of(&result).is_none_or(|reply| reply["rolled_back"] != true)
+            {
+                // An older app does not say which: later calls act on the tab shown, as before.
+                self.own_document = None;
+            }
         }
         say_own_tab_gone(&mut result, own_args.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
@@ -982,7 +1063,25 @@ impl Tools for Agent {
         {
             content.push(json!({"type": "text", "text": note}));
         }
-        let doc_arg = args.get("document").filter(|v| !v.is_null());
+        if may_change {
+            // The bridge doesn't say which file the app saves to: a save that names one counts.
+            let saved = !self.backend.in_process()
+                && result["isError"] != true
+                && !dry_run_batch
+                && args.get("document").is_none_or(Value::is_null)
+                && !design_files(name, args).is_empty();
+            let running = Self::result_says(&result, crate::backend::STILL_RUNNING);
+            if self.shared.after(self.backend.as_mut(), before, running, saved)
+                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
+            {
+                content.push(json!({"type": "text", "text": crate::shared_design::NOTE}));
+            }
+        } else if result["isError"] != true && crate::shared_design::reads_design(name, args) && self.shows_current(args, &result) {
+            self.shared.read(self.backend.as_mut());
+        }
+        // This client's design under the id it has now.
+        let own_now = self.own_document.as_ref().filter(|_| on_own).map(|own| json!(own));
+        let doc_arg = if on_own { own_now.as_ref() } else { args.get("document").filter(|v| !v.is_null()) };
         // Reuse `document.revision` results directly before `structure()` wraps `content`.
         if self.notifications_active()
             && !ctx.is_cancelled()
@@ -1039,7 +1138,13 @@ impl Tools for Agent {
 
     fn read_resource(&mut self, uri: &str) -> Option<Result<Contents, String>> {
         match uri {
-            "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
+            "solidcraft://design" => {
+                let read = self.backend.call("document.inspect", json!({"measure": true}));
+                if read.is_ok() {
+                    self.shared.read(self.backend.as_mut());
+                }
+                Some(read.map(|v| Contents::json(&v)))
+            }
             "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
             "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
@@ -1291,6 +1396,7 @@ impl Server {
             own_tabs: true,
             notification_sink: None,
             pending_notifications: VecDeque::new(),
+            shared: crate::shared_design::SharedDesign::default(),
             step_log: None,
             checkpoints: crate::conjure::CheckpointStore::default(),
             defer_remote_baseline: false,
@@ -1313,7 +1419,7 @@ impl Server {
         self
     }
     /// Confine the files tool calls may reach to `scope` (`None`: anywhere). `solidcraft-cli mcp`
-    /// always sets one unless started with `--allow-any-path` (docs/mcp.md).
+    /// sets one when started with `--allow-path` (docs/mcp.md).
     pub fn with_path_scope(mut self, scope: Option<PathScope>) -> Self {
         self.inner.tools().scope = scope;
         self
