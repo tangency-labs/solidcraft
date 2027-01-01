@@ -2560,6 +2560,28 @@ fn a_new_features_reply_leaves_out_bodies_that_were_only_built_again() {
     assert_eq!(lists(&copy), lists(&run(&mut s, "timeline.inspect", json!({"feature": "Copy"}))));
 }
 
+/// A body an earlier feature built again stays in a new feature's reply when it came out
+/// differently, though the new feature only passed it on (#46242).
+#[test]
+fn a_new_features_reply_keeps_a_body_that_came_out_differently_when_built_again() {
+    let built = |height: f64| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": height}));
+        s.model.state()
+    };
+    let (before, same, other) = (built(10.0), built(10.0), built(12.0));
+    let listed = |before: &solidcraft_doc::ModelState, step: &solidcraft_doc::ModelState, after: &solidcraft_doc::ModelState| {
+        // No feature has the id 999: the box counts as an earlier one's.
+        let mut changes = Session::body_changes(999, before, after, false);
+        assert_eq!(changes.changed, ["A"], "another record than before");
+        changes.keep_changed_since(before, step, after);
+        changes.changed
+    };
+    assert!(listed(&before, &same, &same).is_empty(), "built again, the same: not listed");
+    assert_eq!(listed(&before, &other, &other), ["A"], "built again, another height: listed");
+    assert_eq!(listed(&before, &same, &other), ["A"], "changed by the feature itself: listed");
+}
+
 /// `timeline.inspect {features}` reads several features at one state of the design (#33000): each
 /// item is what the read of that one feature gives, plus its component (0 for the root), and the
 /// reply carries `document.revision`'s identity and revision. An id that names no feature goes

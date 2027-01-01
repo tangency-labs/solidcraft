@@ -2260,8 +2260,8 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     if !existing {
         // A new feature can have earlier ones built again: the first feature copy after a Move
         // does, and so does the first sheet after a Hole. Their bodies are other records than in
-        // `before`, and no change of this feature's (#46242).
-        changes.keep_changed_since(&s.model.state_before(id), &st);
+        // `before`, and no change of this feature's (#46242) unless they came out differently.
+        changes.keep_changed_since(before, &s.model.state_before(id), &st);
     }
     let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
     let pieces: Vec<(String, String)> =

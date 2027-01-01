@@ -118,11 +118,13 @@ pub(crate) struct BodyChanges {
 
 impl BodyChanges {
     /// Leave out of the changed bodies those that `after` passes on from `step`, the model the
-    /// feature itself started from: the very same record, so a mesh body counts too.
-    pub(crate) fn keep_changed_since(&mut self, step: &ModelState, after: &ModelState) {
-        self.changed.retain(|name| match (step.body(name), after.body(name)) {
-            (Some(was), Some(now)) => !was.body.same(&now.body),
-            _ => true,
+    /// feature itself started from: the very same record, so a mesh body counts too. One that
+    /// was built again since `before` and came out differently stays listed.
+    pub(crate) fn keep_changed_since(&mut self, before: &ModelState, step: &ModelState, after: &ModelState) {
+        self.changed.retain(|name| {
+            let (Some(old), Some(was), Some(now)) = (before.body(name), step.body(name), after.body(name)) else { return true };
+            let equal = now.body.is_mesh() || (!old.body.is_mesh() && old.body.same_content(&now.body));
+            !(was.body.same(&now.body) && equal)
         });
     }
 }
