@@ -1737,7 +1737,7 @@ mod tests {
             assert_eq!(h.app.session.undo.len(), before);
         }
         d.fields[i] = "2 * span".into();
-        assert_eq!(crate::bom_panel::quantity_preview(&h.app.session.doc, &d.fields[i]).unwrap(), "150 mm");
+        assert_eq!(crate::bom_panel::quantity_preview(&h.app.session.doc, &d.fields[i]).unwrap(), "150.00 mm");
         assert_eq!(json!(d.changes()), json!({"bom_quantity":"2 * span"}));
         assert!(super::apply(&mut h.app, &mut d));
         super::open_component(&mut h.app, id);
