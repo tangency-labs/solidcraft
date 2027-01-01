@@ -6041,7 +6041,7 @@ mod tests {
         }
 
         // Not with Extend off, nor where the nearest side alone is asked for.
-        let as_drawn = 8.0 * 336.0_f64.sqrt() + 400.0 * 0.4_f64.asin();
+        let as_drawn = 8.0 * 336.0_f64.sqrt() + 400.0 * 0.4_f64.det_asin();
         let on_it = half(0.0, 0.0);
         for (extend, sides) in [(false, ShortSides::Every), (true, ShortSides::Nearest)] {
             let (tf, _, _) = mutual_trim_noted(&floor, &on_it, kf, kw, extend, sides).unwrap();
