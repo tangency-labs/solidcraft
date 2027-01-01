@@ -10201,13 +10201,13 @@ impl Feature {
     /// a sketch of its component on the bodies it names and those about its axes
     /// ([`hole_axis_reads`]), or on every body when it is tapped or names none. Construction
     /// geometry it names is in its key already ([`construct_digest`]). Never with a face picked by
-    /// name, or an edge picked by name outside a fillet or chamfer; everything else may read
+    /// name, or an edge picked by name outside a fillet, chamfer or vertex chamfer; everything else may read
     /// anything (faces, To Object, `*` for every body).
     fn reads(&self, doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Reads> {
         let no_edge_names = |f: &Feature| f.edge_names.iter().all(String::is_empty) && f.edge_refs.is_empty();
         let no_face_names = |f: &Feature| f.face_names.iter().all(String::is_empty);
         let by_name = |f: &Feature| no_face_names(f) && no_edge_names(f);
-        let blend = matches!(self.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. });
+        let blend = matches!(self.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { body: Some(_), .. });
         let scoped_faces = matches!(
             self.kind,
             FeatureKind::Thread { .. }
@@ -10219,8 +10219,9 @@ impl Feature {
                 | FeatureKind::Dome { body: Some(_), .. }
                 | FeatureKind::TransformFace { .. }
         );
-        // A fillet or chamfer finds its edges by name on its own body alone; a thread or a
-        // body-scoped face feature may name faces on its target bodies alone.
+        // A fillet or chamfer finds its edges by name on its own body alone, and a vertex chamfer
+        // that names its body its vertices; a thread or a body-scoped face feature may name faces
+        // on its target bodies alone.
         if (!scoped_faces && !no_face_names(self)) || (!blend && !no_edge_names(self)) {
             return None;
         }
@@ -21892,6 +21893,86 @@ fn vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &
             Err(DocError::Invalid(format!("Vertex Chamfer: ambiguous vertex pick matches multiple bodies ({}); specify `body`", names.join(", "))))
         }
     }
+}
+
+/// The body a vertex chamfer applies to, its picks named `names` ([`Feature::edge_names`]): the one
+/// it names, or the one solid that has every named vertex. Without names, and where no solid has
+/// them all, by the picks' points ([`vertex_chamfer_body`]); so too where several do, as copies of
+/// one body can, but only among those.
+fn named_vertex_chamfer_body(st: &ModelState, body: &Option<crate::BodyName>, picks: &[Vec3], names: &[String]) -> Result<usize> {
+    if body.is_some() || names.iter().all(String::is_empty) {
+        return vertex_chamfer_body(st, body, picks);
+    }
+    let has_all = |b: &ModelBody| names.iter().zip(picks).all(|(n, p)| n.is_empty() || crate::naming::locate_vertex(b, n, *p).is_ok());
+    let having: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && has_all(b)).map(|(i, _)| i).collect();
+    match having.as_slice() {
+        [] => vertex_chamfer_body(st, body, picks),
+        [only] => Ok(*only),
+        several => vertex_chamfer_body(st, body, picks).ok().filter(|i| several.contains(i)).ok_or_else(|| {
+            let names: Vec<&str> = several.iter().filter_map(|&i| st.bodies.get(i).map(|b| b.name.as_str())).collect();
+            DocError::Invalid(format!("Vertex Chamfer: the picked vertices are on several bodies ({}); specify `body`", names.join(", ")))
+        }),
+    }
+}
+
+/// Where vertex `i` of vertex chamfer `f`, picked at `p`, is on its body `b` now, with what to say
+/// about how it was found: the vertex its name finds, or without a name, `p`. A name that finds
+/// none leaves the vertex at `p`, where there still is one.
+fn chamfered_vertex(b: &ModelBody, f: &Feature, i: usize, p: Vec3) -> Result<(Vec3, Option<String>)> {
+    let Some(name) = f.edge_names.get(i).filter(|n| !n.is_empty()) else { return Ok((p, None)) };
+    match crate::naming::locate_vertex(b, name, p) {
+        Ok(hit) => Ok((hit.point, hit.note(name))),
+        Err(_) if nearest_vertex_dist(b, p).is_some() => {
+            Ok((p, Some(format!("vertex `{name}` is gone; the one at the picked point was taken instead, check it"))))
+        }
+        Err(_) => Err(DocError::reselect(name.as_str())),
+    }
+}
+
+/// Where the vertices of vertex chamfer `f` are in `st`, the model just before it, as its evaluation
+/// finds them; the saved point of one that is gone. What its window shows and sends back.
+pub fn chamfered_vertices_now(st: &ModelState, f: &Feature) -> Vec<Vec3> {
+    let FeatureKind::VertexChamfer { vertices, body, .. } = &f.kind else { return Vec::new() };
+    let picks = crate::plain(vertices);
+    let on = named_vertex_chamfer_body(st, body, &picks, &f.edge_names).ok().and_then(|i| st.bodies.get(i));
+    let Some(b) = on.filter(|b| !b.body.is_mesh()) else { return picks };
+    picks.iter().enumerate().map(|(i, p)| chamfered_vertex(b, f, i, *p).map_or(*p, |(at, _)| at)).collect()
+}
+
+/// The names vertex chamfer `kind` saves for its picks in `st`, the model just before it
+/// ([`Feature::edge_names`]): each vertex by the faces that meet at it. Empty where none has a name.
+/// `old`: the feature before an edit. A point sent as it was saved then means the pick's own
+/// vertex while that is there: another, or none, may lie at the point by now.
+pub fn vertex_chamfer_names(st: &ModelState, kind: &FeatureKind, old: Option<&Feature>) -> Vec<String> {
+    let FeatureKind::VertexChamfer { vertices, body, .. } = kind else { return Vec::new() };
+    let picks = crate::plain(vertices);
+    let mut names = old.map_or_else(|| vec![String::new(); picks.len()], |old| kept_vertex_names(old, kind));
+    names.resize(picks.len(), String::new());
+    let Some(b) = named_vertex_chamfer_body(st, body, &picks, &names).ok().and_then(|i| st.bodies.get(i)) else { return Vec::new() };
+    let index = crate::naming::vertex_name_index(b);
+    for (name, p) in names.iter_mut().zip(&picks) {
+        if name.is_empty() || crate::naming::locate_vertex(b, name, *p).is_err() {
+            // Nothing there: a saved name stays, so the feature asks for that corner again.
+            if let Some(there) = crate::naming::vertex_index_at(b, *p).and_then(|v| index.names.get(v)) {
+                *name = crate::merged_side_names::named_by_line_at(b, there, *p);
+            }
+        }
+    }
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
+/// The names the picks of vertex chamfer `kind` keep from `old`, the feature before an edit: of each
+/// pick at a point `old` saved on the same body. Empty where none does.
+pub fn kept_vertex_names(old: &Feature, kind: &FeatureKind) -> Vec<String> {
+    let (FeatureKind::VertexChamfer { vertices: was, body: on, .. }, FeatureKind::VertexChamfer { vertices, body, .. }) = (&old.kind, kind) else {
+        return Vec::new();
+    };
+    if on != body {
+        return Vec::new();
+    }
+    let kept = |p: &crate::Position| was.iter().position(|w| w.0 == p.0).and_then(|k| old.edge_names.get(k)).cloned().unwrap_or_default();
+    let names: Vec<String> = vertices.iter().map(kept).collect();
+    if names.iter().all(String::is_empty) { Vec::new() } else { names }
 }
 
 /// How far `p` is from body `b`'s exact box (0 inside it).
@@ -47539,12 +47620,20 @@ fn eval_feature_kind(
             if picks.is_empty() {
                 return Err(DocError::Invalid("Vertex Chamfer: pick a vertex".into()));
             }
-            let i = vertex_chamfer_body(st, body, &picks)?;
+            let i = named_vertex_chamfer_body(st, body, &picks, &f.edge_names)?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             if mb.body.is_mesh() {
                 return Err(DocError::Invalid(format!("{} is a mesh body: a vertex chamfer needs a solid", mb.name)));
             }
-            let nb = Traced::step(kernel::chamfer_vertices(&mb.body, &picks, distances)?, &[&mb.traced()]);
+            let mut corners = Vec::with_capacity(picks.len());
+            for (k, p) in picks.iter().enumerate() {
+                let (at, note) = chamfered_vertex(&mb, f, k, *p)?;
+                corners.push(at);
+                if let Some(note) = note {
+                    append_warning(warning, note);
+                }
+            }
+            let nb = Traced::step(kernel::chamfer_vertices(&mb.body, &corners, distances)?, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

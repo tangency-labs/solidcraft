@@ -11715,6 +11715,30 @@ fn vertex_chamfer_in_a_moved_component_keeps_its_corner_through_an_edit() {
     assert!(kept(&app)[0].dist(before[0]) < 1e-9, "the same corner: {:?}", kept(&app));
 }
 
+/// #46527: after the part changes size, a Vertex Chamfer opens on its corner where that is now, and
+/// OK keeps the cut there. It showed the point the corner was picked at, in the air or in the part.
+#[test]
+fn vertex_chamfer_opens_on_its_corner_after_the_part_changes_size() {
+    let mut app = app_with(json!([
+        {"command":"parameters.add","params":{"name":"H","expression":"10 mm"}},
+        {"command":"solid.box","params":{"length":40,"width":30,"height":"H","body_name":"Block"}},
+        {"command":"solid.vertex_chamfer","params":{"vertices":[[40,30,10]],"distance":3,"name":"Corner"}},
+        {"command":"parameters.change","params":{"name":"H","expression":"14 mm"}}
+    ]));
+    let id = app.session.doc.find_feature("Corner").unwrap().id;
+    let d = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let Some(Sel::Vertex { point, .. }) = d.inputs[0].items.first() else { panic!("{:?}", d.inputs[0].items) };
+    assert!(point.dist(Vec3::new(40.0, 30.0, 14.0)) < 1e-9, "shown where the corner is: {point:?}");
+    for (command, params) in apply_commands(&app, &d).unwrap() {
+        app.session.execute(&command, &params).unwrap();
+    }
+    let result = app.session.model.result(id).unwrap();
+    assert_eq!((&result.error, &result.warning), (&None, &None));
+    // 40 x 30 x 14 less the corner's 3³ / 6.
+    let volume = app.session.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - (16800.0 - 4.5)).abs() < 1e-6, "{volume}");
+}
+
 #[test]
 fn vertex_chamfer_distances_are_read_in_the_design_unit() {
     let mut h = crate::scenario::Harness::new();

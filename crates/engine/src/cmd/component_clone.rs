@@ -805,9 +805,9 @@ pub(crate) fn edited_body_live(model: &solidcraft_doc::Model, id: u64) -> Option
     changed.next().is_none().then_some(name)
 }
 
-/// The body a fillet, chamfer or dogbone that names none rounded, where it changed only that one.
+/// The body a fillet, chamfer, vertex chamfer or dogbone that names none cut, where it changed only that one.
 fn edited_blend_body(origin: &Source<'_>, f: &Feature) -> Option<String> {
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::Dogbone { .. })
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } | FeatureKind::Dogbone { .. })
         .then(|| origin.model.edited_body(f.id))
         .flatten()
 }
