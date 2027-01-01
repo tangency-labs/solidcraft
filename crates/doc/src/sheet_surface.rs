@@ -1385,9 +1385,12 @@ fn on_grid(r: &Region2) -> Region2 {
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
 
-/// Names the step of making the flat an error came from.
+/// Names the step of making the flat an error came from. A stop stays a stop.
 fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
-    r.map_err(|e| DocError::Invalid(format!("{what}: {e}")))
+    r.map_err(|e| match e {
+        DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_)) => e,
+        e => DocError::Invalid(format!("{what}: {e}")),
+    })
 }
 
 #[cfg(test)]
