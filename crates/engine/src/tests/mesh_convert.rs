@@ -928,6 +928,33 @@ fn two_cubes_that_share_an_edge_are_refused_with_and_without_repair() {
     assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
 }
 
+/// Two cylinders of 24 sides, 10 mm thick and 5 mm high, that touch along a line still convert with
+/// the repair: 776.457 mm3 by hand, and the repair takes 0.367 off one of them at the line. The
+/// circles hold 785.398.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn two_cylinders_that_touch_along_a_line_convert_with_the_repair() {
+    let mut facets = Vec::new();
+    for to in [1., -1.] {
+        let at = |i: u32, z: f64| {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i % 24) / 24.).det_sin_cos();
+            [to * (5. * cos - 5.), to * 5. * sin, z]
+        };
+        let (low, high) = ([to * -5., 0., 0.], [to * -5., 0., 5.]);
+        for i in 0..24 {
+            let (a, b, c, d) = (at(i, 0.), at(i + 1, 0.), at(i + 1, 5.), at(i, 5.));
+            facets.extend([[low, b, a], [high, d, c], [a, b, c], [a, c, d]]);
+        }
+    }
+    let mut s = mesh_of_facets(&facets);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh() && solid.validity().is_empty());
+    let got = solidcraft_kernel::measure(solid).unwrap().volume;
+    assert!((got - 776.457).abs() < 0.4, "{got}");
+}
+
 /// #45543: the cubes 1/2048 mm apart, and two boxes of 756 and 528 mm3, convert to the two boxes
 /// with the repair as without it. The cubes came back as 2166.723 mm3 with it.
 #[cfg(feature = "mesh-convert")]

@@ -529,7 +529,8 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left. Solids that touch along a shared edge
 are refused too, as the repair cannot tell where to part them; solids a hair apart there stay
-apart.
+apart. Round ones that touch along a line, like two cylinders side by side, are closed: that changes
+them by less than their facets leave out of the round.
 
 Before converting, scripts can run `mesh.check` with `{"body":"Scan"}` or omit `body` for
 the selected mesh. The reply names the source in its component, its triangle count and
