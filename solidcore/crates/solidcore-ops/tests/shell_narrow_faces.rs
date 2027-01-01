@@ -17,6 +17,9 @@
 //!
 //! And a ball and a cone cut flat and opened there, with a wall so thick that the hollow closes
 //! before it reaches the opening (tangency-labs/solidcraft#13704).
+//!
+//! And a recess in the top of a part with a slanted side, whose rim is so narrow that the hollow
+//! ends under the recess's floor (tangency-labs/solidcraft#45701).
 
 #![allow(clippy::disallowed_methods)] // volumes in closed form, not ops geometry
 #![allow(
@@ -32,7 +35,7 @@ mod solidcraft_fixes;
 use solidcore::math::det;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::sweep::{loft, revolve, Curve};
+use solidcore_ops::sweep::{extrude, loft, revolve, Curve, DraftCorner};
 use solidcore_ops::{
     make_box, make_cone, make_cylinder, make_sphere, session, shell, Body, BooleanOp, CheckLevel,
     Contract, Error, OffsetRefusal, Order, PointClass,
@@ -620,5 +623,87 @@ fn a_cone_with_a_hole_across_it_keeps_its_hollow_below_the_opening() {
             (got - want).abs() < 1e-8 * want,
             "wall {wall}: {got} for {want}"
         );
+    }
+}
+
+/// A part 40 wide at the bottom and `top` wide at 20 up, its top cut 4 deep up to a rim `rim`
+/// wide at the slanted side: a section in x and z.
+fn recessed_section(top: f64, rim: f64) -> Vec<Curve> {
+    let inner = top - rim;
+    let at = [
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [top, 20.0],
+        [inner, 20.0],
+        [inner, 16.0],
+        [0.0, 16.0],
+    ]
+    .map(|[x, z]| [x, 0.0, z]);
+    (0..at.len())
+        .map(|i| Curve::Line {
+            start: at[i],
+            end: at[(i + 1) % at.len()],
+        })
+        .collect()
+}
+
+/// solidcraft#45701: [`recessed_section`] turned about z and pushed 60 along y, shelled 2 with the
+/// bottom open. In the section the slanted side is `x = 40 - m z`, `m = (40 - top) / 20`, and moved
+/// in `x = 40 - m z - 2 sqrt(1 + m^2)`; the recess's wall moves out to `x = top - rim + 2` and its
+/// floor down to `z = 14`. The two sides of the rim meet at the level `meets`. At or below 14
+/// neither the rim nor the recess's wall leaves anything in the hollow, which is what lies under
+/// the moved side up to 14. Above 14 the hollow goes on up between the two, to `meets` or to the
+/// moved rim at 18, whichever is lower. The rims 2.28 and 2.3 lie either side of the one at which
+/// `meets` is 14, 2.28806 at `m = 0.3`. Each with `meets` below 14 was refused.
+#[test]
+fn a_recess_whose_rim_and_wall_the_shell_uses_up_keeps_its_hollow() {
+    all_fixes();
+    let (t, floor) = (2.0, 14.0);
+    for (top, rim) in [
+        (34.0, 1.2),
+        (34.0, 2.2),
+        (34.0, 2.28),
+        (34.0, 2.3),
+        (34.0, 3.6),
+        (38.0, 1.2),
+        (39.82, 1.2),
+    ] {
+        let m = (40.0 - top) / 20.0;
+        let side = |z: f64| 40.0 - m * z - t * (1.0 + m * m).sqrt();
+        let recess = top - rim + t;
+        let meets = (side(0.0) - recess) / m;
+        let end = meets.min(18.0);
+
+        // turned: cones less the recess's cylinder
+        let cone = |a: f64, b: f64, h: f64| PI * h * (a * a + a * b + b * b) / 3.0;
+        let mut hollow = cone(side(0.0), side(floor), floor);
+        if meets > floor {
+            hollow +=
+                cone(side(floor), side(end), end - floor) - PI * recess * recess * (end - floor);
+        }
+        let whole = cone(40.0, top, 20.0) - PI * (top - rim).powi(2) * 4.0;
+        let section = recessed_section(top, rim);
+        let turned = revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        assert!((turned.volume(1e-10).unwrap() - whole).abs() < 1e-9 * whole);
+        shells_open_at(&turned, &[[0.0, 20.0, 0.0]], t, whole - hollow);
+
+        // pushed: trapezia less the recess, and 2 off the flat side and off each end
+        let strip = |a: f64, b: f64| 0.5 * (side(a) + side(b)) * (b - a);
+        let mut hollow = strip(0.0, floor) - t * floor;
+        if meets > floor {
+            hollow += strip(floor, end) - recess * (end - floor);
+        }
+        let whole = (10.0 * (40.0 + top) - 4.0 * (top - rim)) * 60.0;
+        let pushed = extrude(
+            &section,
+            [0.0, 1.0, 0.0],
+            60.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        assert!((pushed.volume(1e-10).unwrap() - whole).abs() < 1e-9 * whole);
+        shells_open_at(&pushed, &[[20.0, 30.0, 0.0]], t, whole - hollow * 56.0);
     }
 }

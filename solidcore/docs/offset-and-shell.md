@@ -575,6 +575,16 @@ the band. A band whose sides do not come out in matching arcs, or beside another
 closes at the same wall, is offset as any other face, and refused as before where its inset
 turns inside out.
 
+A strip or a band is left in where its neighbour is used up with it (`past_the_face_beyond`,
+solidcraft#45701). The flat rim of a recess in the top of a part with a slanted outer side lies
+between that side and the recess's wall, which ends in a reflex edge at the recess's floor. Beside
+a wall thick for the rim, the insets of the two sides of the rim meet below the floor's inset, so
+nothing of the recess's wall is left to mate: the slanted side's inset meets the floor's. The
+ordinary offset and its merge make that hollow
+(`a_recess_whose_rim_and_wall_the_shell_uses_up_keeps_its_hollow`,
+`solidcore-ops/tests/shell_narrow_faces.rs`). It is asked only where the neighbour lies between the
+strip and one other face that moves, over the strip's whole length.
+
 A band that runs on smoothly into a ball or a ring round (the straight side of a tank under a
 dome or a rounded edge, solidcraft#43217) has no ridge there: the two faces have one normal n at
 that rail q, so the band's inset always ends in q − d n. Its other rail, on the floor, moves along
