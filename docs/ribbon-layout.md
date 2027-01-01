@@ -56,7 +56,7 @@ SKETCH appears during sketch editing; with Preferences › Interface › **Keep 
 | SHEET METAL | RULES | **`sheet.manage_rules`** |
 | SHEET METAL | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |
 | WELDMENTS | SKETCH | **`sketch.create`** |
-| WELDMENTS | CREATE | **`frame.member`** |
+| WELDMENTS | CREATE | **`frame.member`**, **`weld.create`**, **`frame.end_cap`**, **`frame.plate`**, `weld.part.place`, `frame.end_plate`, `frame.gusset` |
 | WELDMENTS | MODIFY | **`frame.trim`** |
 | WELDMENTS | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |
 | SKETCH | CONFIGURE | **`parameters.change`**, **`config.table`**, `config.configure` |

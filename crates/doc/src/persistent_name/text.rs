@@ -21,6 +21,23 @@ pub fn split_feature(name: &str) -> Option<(u64, &str)> {
     Some((id, name.strip_prefix(&format!("F{id}:"))?))
 }
 
+/// What puts names in the order they were made in, each run of digits compared as a number: as plain text
+/// `F12:side` comes before `F1:+x`, and `F2:side:l10` before `F2:side:l2`, so a face made later took a
+/// place among the earlier ones. Names that differ only in leading zeros go by their text.
+pub(crate) fn by_number(name: &str) -> (Vec<(&str, usize, &str)>, &str) {
+    let mut runs = Vec::new();
+    let mut rest = name;
+    while !rest.is_empty() {
+        let (text, tail) = rest.split_at(rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len()));
+        let (digits, tail) = tail.split_at(tail.find(|c: char| !c.is_ascii_digit()).unwrap_or(tail.len()));
+        // Of two numbers without leading zeros the longer is the greater, however long they are.
+        let digits = digits.trim_start_matches('0');
+        runs.push((text, digits.len(), digits));
+        rest = tail;
+    }
+    (runs, name)
+}
+
 /// Whether `name` is a pattern's or mirror's copy of a face.
 pub fn is_copy(name: &str) -> bool {
     FaceName::parse(name).map_or_else(|_| name.contains('@'), |f| f.is_copy())

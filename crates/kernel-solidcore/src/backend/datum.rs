@@ -155,6 +155,19 @@ impl Datums for Solidcore {
         od::facing_point(&analytic(s), arr(at), arr(towards), angle).map(vec3).map_err(|e| err("facing_point", e))
     }
 
+    fn shared_tangent(
+        &self,
+        a: FaceSurface,
+        at_a: Vec3,
+        b: FaceSurface,
+        at_b: Vec3,
+        sides: Option<[bool; 2]>,
+    ) -> Result<([Vec3; 2], [bool; 2]), DatumRefused> {
+        od::shared_tangent(&analytic(a), arr(at_a), &analytic(b), arr(at_b), sides)
+            .map(|(at, taken)| (at.map(vec3), taken))
+            .map_err(|e| err("shared_tangent", e))
+    }
+
     fn surface_axis(&self, s: FaceSurface) -> Result<Line, DatumRefused> {
         od::surface_axis(&analytic(s)).map(line_out).map_err(|e| err("surface_axis", e))
     }

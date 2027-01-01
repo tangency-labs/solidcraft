@@ -11,7 +11,8 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::record::Vec3;
 
 pub use solidcraft_kernel_api::mesh_fit::{
-    ConvertedMesh, FACE_ORDER_VERSION, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport, Overlaps, ReconstructionKind, SourceMesh,
+    ConvertedMesh, FACE_ORDER_VERSION, HeightMesh, HeightPatch, MAX_HEIGHT_SAMPLES, MeshFitError, MeshReconstruction, MeshRepair, MeshRepairReport,
+    Overlaps, ReconstructionKind, SourceMesh,
 };
 
 #[cfg(not(feature = "solidcore"))]
@@ -71,6 +72,19 @@ pub fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<MeshRep
         Which::Solidcore => Solidcore.repair_mesh(positions, triangles, &|| crate::stop_token().is_some_and(|token| token.is_cancelled())),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(MeshFitError::Failed(format!("repairing a mesh: {NO_KERNEL}").into())),
+    }
+}
+
+/// Make open patches from measured points with one height per projected location.
+///
+/// # Errors
+/// Invalid input, a failed or cancelled triangulation, or no kernel.
+pub fn mesh_heights(points: &[Vec3], direction: Vec3, max_edge: f64) -> Result<HeightMesh, MeshFitError> {
+    match which(OpKind::MeshFit) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.mesh_heights(points, direction, max_edge),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(MeshFitError::Failed(format!("meshing a scan: {NO_KERNEL}").into())),
     }
 }
 

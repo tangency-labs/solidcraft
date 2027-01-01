@@ -654,6 +654,109 @@ fn move_copy_in_a_body_groups_menu_takes_every_body_in_the_group() {
     assert!(!item(&h.app, outer).enabled, "a locked body keeps the set from moving, as for several selected bodies");
 }
 
+/// #45672: Physical Material and Appearance in a component's menu open with that row's bodies. When
+/// there are more than a selection holds they say so and stay closed: they opened on the body
+/// selected before, and OK gave it the material or the look.
+#[test]
+fn material_and_appearance_stay_closed_when_a_component_has_more_bodies_than_a_selection_holds() {
+    use crate::context_menu::{Target, entries, run_item};
+    let (mut h, component, occurrence) = fixture();
+    let own = h.app.session.occurrence_bodies(&[occurrence], true).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Pin"})).unwrap();
+    let pin = vec![Sel::Body { name: "Pin".into() }];
+    let every: Vec<String> = h.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    // A component's Appearance is the component's own look: the design's row lists bodies.
+    for (id, row, bodies) in [("ui.material", component, own), ("ui.appearance", 0, every)] {
+        let entry = entries(&h.app, &Target::Component { id: row }).into_iter().find(|i| i.id == id).unwrap();
+        assert_eq!(entry.params, Some(json!({"bodies": bodies})), "{id}");
+
+        h.app.run("select.set", json!({"items": pin})).unwrap();
+        run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+        assert_eq!(body_names(&h.app), bodies, "{id} opens with the row's bodies");
+        h.app.dialog = None;
+
+        h.app.run("select.set", json!({"items": pin})).unwrap();
+        h.app.status = None;
+        let mut large = entry.clone();
+        large.params = Some(json!({"bodies": vec![bodies[0].as_str(); 10_001]}));
+        run_item(&mut h.app, &large, egui::pos2(0.0, 0.0));
+        assert!(h.app.dialog.is_none(), "{id} opened with {:?}", body_names(&h.app));
+        let said = h.app.status.as_ref().map(|(text, _, error)| (text.as_str(), *error));
+        assert_eq!(said, Some(("Select: too many items", true)), "{id} says why it stays closed");
+        assert_eq!(h.app.session.selection, pin, "{id} leaves the selection as it was");
+    }
+}
+
+/// #45672: while a save runs, or when the model can't be placed, a row's bodies can't be selected.
+/// Its windows stay closed then too, say why, and leave the selection as it was.
+#[test]
+fn a_rows_windows_say_why_they_stay_closed_during_a_save_and_when_nothing_can_be_placed() {
+    use crate::context_menu::{Target, entries, run_item};
+    let (mut h, component, occurrence) = fixture();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Pin"})).unwrap();
+    let pin = vec![Sel::Body { name: "Pin".into() }];
+    h.app.run("select.set", json!({"items": pin})).unwrap();
+    let entry = entries(&h.app, &Target::Component { id: component }).into_iter().find(|i| i.id == "ui.material").unwrap();
+    // Each window's entry carries the row's bodies in the same way.
+    let windows = ["ui.material", "ui.appearance", "ui.moveBodies"].map(|id| {
+        let mut entry = entry.clone();
+        entry.id = id.into();
+        entry
+    });
+    let refused = |h: &mut Harness, why: &str| {
+        for entry in &windows {
+            h.app.status = None;
+            run_item(&mut h.app, entry, egui::pos2(0.0, 0.0));
+            assert!(h.app.dialog.is_none(), "{} opened with {:?}", entry.id, body_names(&h.app));
+            let said = h.app.status.as_ref().map(|(text, _, error)| (text.contains(why), *error));
+            assert_eq!(said, Some((true, true)), "{}: {:?}", entry.id, h.app.status);
+            assert_eq!(h.app.session.selection, pin, "{} leaves the selection as it was", entry.id);
+        }
+    };
+
+    let (_save, done) = std::sync::mpsc::channel();
+    h.app.saving = Some(crate::save_job::Saving::single("file.save", done, Default::default()));
+    refused(&mut h, "file operation is in progress");
+    h.app.saving = None;
+
+    // An uncaptured move that is no rigid motion.
+    h.app.session.pending_moves.insert(occurrence, [[0.0; 4]; 4]);
+    let why = h.app.session.world_state().unwrap_err().to_string();
+    refused(&mut h, &why);
+    h.app.session.pending_moves.remove(&occurrence);
+
+    run_item(&mut h.app, &windows[0], egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_some(), "it opens again: {:?}", h.app.status);
+}
+
+/// #45672: a configuration can leave out a part's first placement, and then no body shown has the
+/// name the design's menu gives. Physical Material and Appearance take the next placement for it,
+/// and OK reaches the part's own body.
+#[test]
+fn material_and_appearance_open_when_a_parts_first_placement_is_left_out() {
+    use crate::context_menu::{Target, entries, run_item};
+    let (mut h, _, first) = fixture();
+    let own = h.app.session.occurrence_bodies(&[first], true).unwrap().remove(0);
+    let second = h.app.run("occurrence.copy", json!({"occurrence": first, "translate": [0, 30, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Pin"})).unwrap();
+    h.app.run("config.configure", json!({"occurrences": [first]})).unwrap();
+    let values = json!({format!("suppress_occurrence:{first}"): true});
+    h.app.run("config.row", json!({"name": "Without first", "values": values})).unwrap();
+    h.app.run("config.activate", json!({"row": "Without first"})).unwrap();
+    let placed = h.app.session.occurrence_bodies(&[second], true).unwrap().remove(0);
+    assert_ne!(placed, own, "the second placement's body has a name of its own");
+
+    for id in ["ui.material", "ui.appearance"] {
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Pin"}]})).unwrap();
+        let entry = entries(&h.app, &Target::Component { id: 0 }).into_iter().find(|i| i.id == id).unwrap();
+        run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+        assert_eq!(body_names(&h.app), [placed.as_str(), "Pin"], "{id}: {:?}", h.app.status);
+        h.app.dialog = None;
+    }
+    h.app.run("material.assign", json!({"bodies": [placed], "material": "Steel"})).unwrap();
+    assert_eq!(h.app.session.doc.materials.get(&own).map(String::as_str), Some("Steel"));
+}
+
 /// #4771: one click on a component adds every body it owns. The design row does the same.
 #[test]
 fn browser_move_copy_takes_a_component_clicked_in_the_tree() {

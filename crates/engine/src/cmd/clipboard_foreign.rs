@@ -317,7 +317,9 @@ fn keep_lengths(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, s
     }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
-        solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
+        solidcraft_sketch::LinkSource::Text { exprs, .. } => {
+            Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing, &mut exprs.width])
+        }
         _ => None,
     });
     for slot in points.chain(texts.flatten()) {

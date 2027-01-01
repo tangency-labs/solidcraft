@@ -143,7 +143,7 @@ fn mark_tool(taken: &Body, rim: &RimRound) -> Result<bool> {
             if made {
                 b.add_attribute(
                     EntityRef::Face(f),
-                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade(None)),
                 )?;
                 marked = true;
             }
