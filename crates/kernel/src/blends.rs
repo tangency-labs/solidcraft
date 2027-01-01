@@ -16,7 +16,59 @@ use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel, OpKind};
 
 use crate::{Body, RadiusSpline, Result, Taper, Which, which};
 use solidcraft_kernel_solidcore as adapter;
-use solidcraft_kernel_solidcore::{adopt, checks};
+use solidcraft_kernel_solidcore::{adopt, blend_choices, checks};
+
+/// The cosine of 1°: two faces of an edge that fold back on each other by less than that count as a
+/// knife edge. Solidcore draws its own line far closer; between the two it is asked.
+const FOLDED_BACK: f64 = 0.999_847_695_156_391_2;
+
+/// Why a kernel other than solidcore is not asked to chamfer `body` at `picks`: the design was saved
+/// before chamfers of a knife edge (two faces that run out into each other) were measured along its
+/// faces ([`crate::chamfers_as_before_scope`]), and one of the edges is a knife edge. Another kernel
+/// would build the newer shape there without a word; at every other edge the two rules are one.
+/// An edge that can't be read counts as a knife edge.
+pub(crate) fn only_by_the_older_rule(body: &Body, picks: &[Vec3]) -> Option<BackendError> {
+    if !adapter::chamfers_are_as_before() {
+        return None;
+    }
+    let edges = match adapter::blend_edges(body, picks) {
+        Ok(edges) => edges,
+        Err(crate::KernelError::Invalid(why)) => return Some(BackendError::Invalid(why)),
+        Err(crate::KernelError::Stopped(why)) => return Some(BackendError::Cancelled(why)),
+        Err(e) => return Some(BackendError::Failed(e.to_string())),
+    };
+    let folds_back = |edge: usize| {
+        let middle = crate::edge_middle(body, edge).ok().flatten();
+        let faces = body.topology().edge_faces(edge);
+        let (Some(at), &[f, g]) = (middle, faces.as_slice()) else { return true };
+        let normal = |face| body.face_normal_at(face, at).ok().flatten();
+        let Some((m, n)) = normal(f).zip(normal(g)) else { return true };
+        let between = m.x * n.x + m.y * n.y + m.z * n.z;
+        between.is_nan() || between < -FOLDED_BACK
+    };
+    edges.into_iter().any(folds_back).then(|| {
+        BackendError::Failed(
+            "this chamfer is from an older version, and where two faces run out into each other only solidcore builds it as it was; \
+             this edge is such a place, or can't be read. Delete the chamfer and make it again to build it the new way"
+                .into(),
+        )
+    })
+}
+
+/// `made`, which a kernel other than solidcore made of `body` by `op`: refused as too large where it
+/// is a blend that opened a closed cavity of `body` and the caller wants them closed
+/// ([`crate::with_voids_kept`]), as solidcore refuses it. The caller then tries a smaller or a
+/// tapered one.
+pub(crate) fn cavities_kept(op: OpKind, body: &Body, made: Body) -> Result<Body> {
+    if !matches!(op, OpKind::Fillet | OpKind::Chamfer) || !adapter::voids_kept() {
+        return Ok(made);
+    }
+    let cavities = |b: &Body| b.topology().void_faces().len();
+    if cavities(&made) < cavities(body) {
+        return Err(crate::KernelError::TooLarge("the blend would break through a wall into the hollow behind it".into()));
+    }
+    Ok(made)
+}
 
 /// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
 /// holds the body and `check` takes the inputs, adopted (`adopt::made_from`) with what the
@@ -38,7 +90,8 @@ fn held_checked<T>(
     if let Err(e) = check() {
         return Some(Err(e));
     }
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+    let made = crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?;
+    Some(made.and_then(|(made, extra)| cavities_kept(op, body, adopt::made_from(made, body)?).map(|b| (b, extra))))
 }
 
 /// [`held_checked`] for an operation that gives back the body alone.
@@ -58,7 +111,7 @@ fn held_body(
 /// The kernel's refusal (a size or picks out of range, a configuration it cannot blend so).
 pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_body(body, op, || checks::fillet_g2(edges, radius), |k, h| k.fillet_g2(h, edges, radius)) {
+    if let Some(made) = held_body(body, op, || checks::fillet_g2(edges, radius), |k, h| k.fillet_g2(h, edges, radius, &blend_choices())) {
         return made;
     }
     match which(op) {
@@ -98,7 +151,7 @@ pub fn fillet_g2_with_g2_corners_removing(body: &Body, edges: &[Vec3], radius: f
 /// [`fillet_g2_with_g2_corners_removing`] (`curvature`).
 fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)], curvature: bool) -> Result<(Body, Vec<Vec3>)> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_g2_corners(h, edges, radius, setbacks, curvature);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_g2_corners(h, edges, radius, setbacks, curvature, &blend_choices());
     if let Some(made) = held_checked(body, op, || checks::fillet_g2_corners(radius), ask) {
         return made;
     }
@@ -116,7 +169,7 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
 /// The kernel's refusal (distances or picks out of range, an edge it cannot round).
 pub fn fillet_two_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_two_distances(h, edges, distances, flip);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_two_distances(h, edges, distances, flip, &blend_choices());
     if let Some(made) = held_body(body, op, || checks::fillet_two_distances(edges, distances), ask) {
         return made;
     }
@@ -140,7 +193,7 @@ pub fn fillet_chord(body: &Body, edges: &[Vec3], chord: f64) -> Result<Body> {
 /// As [`fillet_chord`].
 pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<(Body, Vec<Vec3>)> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_checked(body, op, || checks::fillet_chord(edges, chord), |k, h| k.fillet_chord(h, edges, chord)) {
+    if let Some(made) = held_checked(body, op, || checks::fillet_chord(edges, chord), |k, h| k.fillet_chord(h, edges, chord, &blend_choices())) {
         return made;
     }
     match which(op) {
@@ -172,7 +225,7 @@ pub fn fillet_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &
 /// The kernel's refusal (a law that is not clamped or dips to zero, a round too large).
 pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable(h, edge_at, start, spline);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable(h, edge_at, start, spline, &blend_choices());
     if let Some(made) = held_body(body, op, || checks::fillet_variable(edge_at, start, spline), ask) {
         return made;
     }
@@ -188,7 +241,7 @@ pub fn fillet_variable_spline(body: &Body, edge_at: Vec3, start: Vec3, spline: &
 /// As [`fillet_variable_spline`], and a chain that is closed or does not join end to end.
 pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chain(h, edges, start, spline);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chain(h, edges, start, spline, &blend_choices());
     if let Some(made) = held_body(body, op, || checks::fillet_variable_chain(edges, start, spline), ask) {
         return made;
     }
@@ -205,7 +258,7 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
 /// As [`fillet_variable_spline_chain`], for any of the chains, and an edge in two of them.
 pub fn fillet_variable_spline_chains(body: &Body, chains: &[Vec<Vec3>], start: Vec3, spline: &RadiusSpline) -> Result<Body> {
     let op = OpKind::Fillet;
-    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chains(h, chains, start, spline);
+    let ask = |k: &dyn HeldKernel, h: &dyn HeldBody| k.fillet_variable_chains(h, chains, start, spline, &blend_choices());
     if let Some(made) = held_body(body, op, || checks::fillet_variable_chains(chains, start, spline), ask) {
         return made;
     }
@@ -239,7 +292,7 @@ pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize
 /// The kernel's refusal (a round too large that no taper fits).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_checked(body, op, || Ok(()), |k, h| k.fillet_tapered(h, edges, radius)) {
+    if let Some(made) = held_checked(body, op, || Ok(()), |k, h| k.fillet_tapered(h, edges, radius, &blend_choices())) {
         return made;
     }
     match which(op) {
@@ -253,7 +306,7 @@ pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body,
 /// The kernel's refusal (radii or picks out of range, an edge it cannot round).
 pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
     let op = OpKind::Fillet;
-    if let Some(made) = held_body(body, op, || checks::fillet_radii(edges), |k, h| k.fillet_radii(h, edges)) {
+    if let Some(made) = held_body(body, op, || checks::fillet_radii(edges), |k, h| k.fillet_radii(h, edges, &blend_choices())) {
         return made;
     }
     match which(op) {
@@ -281,6 +334,225 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every round and chamfer of a registered kernel comes with what holds on this thread: with
+    /// nothing held the way blends were built before there were choices, and in a feature's scopes
+    /// each choice as made.
+    #[test]
+    fn a_registered_kernel_is_handed_the_choices_of_its_blends() {
+        use solidcraft_kernel_api::{BackendId, BlendChoices, ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, FirstFace, Primitive};
+        use solidcraft_kernel_probe::ProbeKernel;
+        use std::sync::Mutex;
+
+        type Made<T = Arc<dyn HeldBody>> = Option<std::result::Result<T, BackendError>>;
+        type Gone = (Arc<dyn HeldBody>, Vec<Vec3>);
+        /// Writes down the choices each blend is handed, and takes none.
+        #[derive(Debug, Default)]
+        struct Listens(Mutex<Vec<(&'static str, BlendChoices)>>);
+        impl Listens {
+            fn hears<T>(&self, what: &'static str, choices: &BlendChoices) -> Option<T> {
+                self.0.lock().unwrap().push((what, *choices));
+                None
+            }
+        }
+        type B<'a> = &'a dyn HeldBody;
+        type C<'a> = &'a BlendChoices;
+        impl HeldKernel for Listens {
+            fn backend(&self) -> BackendId {
+                ProbeKernel.backend()
+            }
+            fn primitive(&self, p: &Primitive) -> Made {
+                ProbeKernel.primitive(p)
+            }
+            fn fillet(&self, _: B<'_>, _: &[Vec3], _: f64, _: FilletTurn, c: C<'_>) -> Made {
+                self.hears("fillet", c)
+            }
+            fn fillet_removing(&self, _: B<'_>, _: &[Vec3], _: f64, _: FilletTurn, c: C<'_>) -> Made<Gone> {
+                self.hears("fillet_removing", c)
+            }
+            fn fillet_each(&self, _: B<'_>, _: &[Vec3], _: &[f64], _: FilletTurn, c: C<'_>) -> Made {
+                self.hears("fillet_each", c)
+            }
+            fn fillet_setback(&self, _: B<'_>, _: &[Vec3], _: f64, _: &[(Vec3, f64)], c: C<'_>) -> Made {
+                self.hears("fillet_setback", c)
+            }
+            fn fillet_variable(&self, _: B<'_>, _: Vec3, _: Vec3, _: &RadiusSpline, c: C<'_>) -> Made {
+                self.hears("fillet_variable", c)
+            }
+            fn fillet_variable_chain(&self, _: B<'_>, _: &[Vec3], _: Vec3, _: &RadiusSpline, c: C<'_>) -> Made {
+                self.hears("fillet_variable_chain", c)
+            }
+            fn fillet_variable_chains(&self, _: B<'_>, _: &[Vec<Vec3>], _: Vec3, _: &RadiusSpline, c: C<'_>) -> Made {
+                self.hears("fillet_variable_chains", c)
+            }
+            fn fillet_tapered(&self, _: B<'_>, _: &[Vec3], _: f64, c: C<'_>) -> Made<(Arc<dyn HeldBody>, Vec<Option<Taper>>)> {
+                self.hears("fillet_tapered", c)
+            }
+            fn fillet_chord(&self, _: B<'_>, _: &[Vec3], _: f64, c: C<'_>) -> Made<Gone> {
+                self.hears("fillet_chord", c)
+            }
+            fn fillet_g2(&self, _: B<'_>, _: &[Vec3], _: f64, c: C<'_>) -> Made {
+                self.hears("fillet_g2", c)
+            }
+            fn fillet_g2_corners(&self, _: B<'_>, _: &[Vec3], _: f64, _: &[(Vec3, f64)], _: bool, c: C<'_>) -> Made<Gone> {
+                self.hears("fillet_g2_corners", c)
+            }
+            fn fillet_two_distances(&self, _: B<'_>, _: &[Vec3], _: [f64; 2], _: bool, c: C<'_>) -> Made {
+                self.hears("fillet_two_distances", c)
+            }
+            fn fillet_radii(&self, _: B<'_>, _: &[(Vec3, f64)], c: C<'_>) -> Made {
+                self.hears("fillet_radii", c)
+            }
+            fn chamfer(&self, _: B<'_>, _: &[Vec3], _: f64, c: C<'_>) -> Made {
+                self.hears("chamfer", c)
+            }
+            fn chamfer_carrying_face(&self, _: B<'_>, _: &[Vec3], _: f64, c: C<'_>) -> Made {
+                self.hears("chamfer_carrying_face", c)
+            }
+            fn chamfer_sides(&self, _: B<'_>, _: &[Vec3], _: f64, _: ChamferSide, _: bool, c: C<'_>) -> Made {
+                self.hears("chamfer_sides", c)
+            }
+            fn chamfer_sides_carrying_face(&self, _: B<'_>, _: &[Vec3], _: f64, _: ChamferSide, _: FirstFace, c: C<'_>) -> Made {
+                self.hears("chamfer_sides_carrying_face", c)
+            }
+        }
+
+        // What solidcore then makes of each is not looked at here.
+        let blends = |body: &Body| {
+            let (at, start) = (Vec3::new(20.0, 10.0, 20.0), Vec3::new(20.0, 0.0, 20.0));
+            let (edges, corner) = ([at, Vec3::new(10.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 10.0)], [(start, 3.0)]);
+            let law = RadiusSpline { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], radii: vec![1.0, 2.0] };
+            let side = ChamferSide::Distance(2.0);
+            let _ = crate::fillet(body, &[at], 1.0);
+            let _ = crate::fillet_removing(body, &[at], 1.0, FilletTurn::Mitre);
+            let _ = crate::fillet_each(body, &[at], &[1.0], FilletTurn::Mitre);
+            let _ = crate::fillet_setback(body, &edges, 1.0, &corner);
+            let _ = fillet_variable_spline(body, at, start, &law);
+            let _ = fillet_variable_spline_chain(body, &[at], start, &law);
+            let _ = fillet_variable_spline_chains(body, &[vec![at]], start, &law);
+            let _ = fillet_tapered(body, &[at], 1.0);
+            let _ = fillet_chord_removing(body, &[at], 1.0);
+            let _ = fillet_g2(body, &[at], 1.0);
+            let _ = fillet_g2_corners_removing(body, &edges, 1.0, &corner);
+            let _ = fillet_two_distances(body, &[at], [1.0, 2.0], false);
+            let _ = fillet_radii(body, &[(at, 1.0)]);
+            let _ = crate::chamfer(body, &[at], 1.0);
+            let _ = crate::chamfer_carrying_face(body, &[at], 1.0);
+            let _ = crate::chamfer_sides(body, &[at], 1.0, side, false);
+            let _ = crate::chamfer_sides_carrying_face(body, &[at], 1.0, side, false);
+        };
+        let kernel = Arc::new(Listens::default());
+        let chosen = BlendChoices { overflow: FilletOverflow::KeepEdges, chamfer_corner: ChamferCorner::Facet };
+        let heard = |blends: &dyn Fn()| {
+            blends();
+            std::mem::take(&mut *kernel.0.lock().unwrap())
+        };
+        crate::held_kernel::with(kernel.clone(), || {
+            let body = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+            let plain = heard(&|| blends(&body));
+            let asked = heard(&|| {
+                let _overflow = crate::fillet_overflow_scope(chosen.overflow);
+                let _corner = crate::chamfer_corner_scope(chosen.chamfer_corner);
+                blends(&body);
+            });
+            for (heard, want) in [(plain, BlendChoices::default()), (asked, chosen)] {
+                let mut methods: Vec<&str> = heard.iter().map(|(what, _)| *what).collect();
+                methods.sort_unstable();
+                methods.dedup();
+                assert_eq!(methods.len(), 17, "{methods:?}");
+                assert!(heard.iter().all(|(_, choices)| *choices == want), "{heard:?}");
+            }
+        });
+    }
+
+    /// A cube of 40 with a closed cavity 5 under its faces, on a kernel that is never told to keep
+    /// cavities closed (solidcore, asked on a thread of its own). A round of 18 opens the cavity: as
+    /// asked where nothing is said, and refused as too large where the caller wants it closed. The
+    /// search for the size that fits then ends short of the cavity's corner, 5√2 from the edge,
+    /// which a round of 5√2/(√2 - 1) = 17.07 touches, with the cavity still closed.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_round_that_opens_a_cavity_is_refused_by_the_body_it_made() {
+        use solidcraft_kernel_api::{BackendId, BlendChoices, BoolOp, FilletTurn};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        type Made<T> = Option<std::result::Result<T, BackendError>>;
+        #[derive(Debug)]
+        struct Opens;
+        impl HeldKernel for Opens {
+            fn backend(&self) -> BackendId {
+                BackendId(NAME)
+            }
+            fn fillet_removing(
+                &self,
+                body: &dyn HeldBody,
+                edges: &[Vec3],
+                radius: f64,
+                turn: FilletTurn,
+                choices: &BlendChoices,
+            ) -> Made<(Arc<dyn HeldBody>, Vec<Vec3>)> {
+                std::thread::scope(|s| s.spawn(|| LoopbackKernel.fillet_removing(body, edges, radius, turn, choices)).join().unwrap())
+            }
+        }
+        let block = |a: f64, b: f64| crate::box_solid(Vec3::new(a, a, a), Vec3::new(b, b, b)).unwrap();
+        let hollow = hold(crate::boolean(&block(0.0, 40.0), &block(5.0, 35.0), BoolOp::Cut).unwrap().unwrap());
+        let cavities = |b: &Body| b.topology().void_faces().len();
+        assert_eq!(cavities(&hollow), 1);
+        let edge = [Vec3::new(40.0, 20.0, 40.0)];
+        crate::held_kernel::WorkKernel::only(Arc::new(Opens)).run(|| {
+            let round = |r: f64| crate::fillet_removing(&hollow, &edge, r, FilletTurn::Mitre).map(|(b, _)| b);
+            assert_eq!(cavities(&round(18.0).unwrap()), 0);
+            crate::with_voids_kept(|| {
+                let refused = round(18.0).unwrap_err();
+                assert!(matches!(&refused, crate::KernelError::TooLarge(why) if why.contains("into the hollow")), "{refused:?}");
+                assert_eq!(cavities(&round(5.0).unwrap()), 1);
+                let (radii, made, _) = crate::fillet_max_each_removing(&hollow, &edge, 18.0, FilletTurn::Mitre, None).unwrap().unwrap();
+                assert!(radii.iter().all(|r| (16.0..17.0711).contains(r)), "{radii:?}");
+                assert_eq!(cavities(&made), 1);
+            });
+        });
+    }
+
+    /// A chamfer of a design saved before the rule for knife edges, on another kernel: built like any
+    /// other at a right angle and at the far end of the curved wall, and refused with the reason at
+    /// the knife edge, where that wall (radius 21) runs out into the flat back, whether by one
+    /// distance or two. Saved since, it is built there too. With an ordinary edge beside it, it is
+    /// refused as well. A pick near no edge is refused as one.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_chamfer_by_the_older_rule_is_refused_at_a_knife_edge_alone() {
+        use solidcraft_kernel_api::{BoolOp, ChamferSide};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let tip = 62.0 + 1.0 / 6.0;
+        let plate = crate::box_solid(Vec3::new(0.0, -21.0, 0.0), Vec3::new(tip, 0.0, 10.0)).unwrap();
+        let disc = crate::cylinder(Vec3::new(tip, -21.0, -1.0), Vec3::Z, 21.0, 12.0).unwrap();
+        let part = hold(crate::boolean(&plate, &disc, BoolOp::Cut).unwrap().unwrap());
+        let (knife, square, wall) = (Vec3::new(tip, 0.0, 5.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(tip - 21.0, -21.0, 5.0));
+        let refused = |made: Result<Body>| made.err().map(|e| e.to_string()).unwrap_or_default();
+        crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| {
+            for older in [true, false] {
+                let _measure = crate::chamfers_as_before_scope(older);
+                for edge in [square, wall] {
+                    for made in [crate::chamfer(&part, &[edge], 2.0), crate::chamfer_carrying_face(&part, &[edge], 2.0)] {
+                        assert!(made.unwrap().held_body().is_some(), "{edge:?}");
+                    }
+                }
+                let side = ChamferSide::Distance(2.0);
+                for made in [
+                    crate::chamfer(&part, &[knife], 2.0),
+                    crate::chamfer(&part, &[square, knife], 2.0),
+                    crate::chamfer_carrying_face(&part, &[knife], 2.0),
+                    crate::chamfer_sides(&part, &[knife], 2.0, side, false),
+                    crate::chamfer_sides_carrying_face(&part, &[knife], 2.0, side, false),
+                ] {
+                    let why = refused(made);
+                    assert_eq!(why.contains("from an older version"), older, "{why}");
+                }
+                assert!(crate::chamfer(&part, &[knife], 2.0).is_ok() != older);
+                let nowhere = refused(crate::chamfer(&part, &[Vec3::new(30.0, 40.0, 5.0)], 2.0));
+                assert!(nowhere.contains("no edge near the pick"), "{nowhere}");
+            }
+        });
+    }
 
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
     /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and

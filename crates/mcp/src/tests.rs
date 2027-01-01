@@ -9815,6 +9815,75 @@ fn notifications_cancelled_ends_an_endless_script_and_rolls_back() {
     assert_eq!(measured["body_count"], 0, "the box is undone: {measured}");
 }
 
+/// Over `--http` the calls of every client wait for the one running, so a cancel has to reach it
+/// while it runs (stdio's reader does the same).
+#[test]
+fn notifications_cancelled_ends_an_endless_script_over_http() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use solidcraft_mcp_server::{HttpConfig, HttpStop};
+
+    let token = "http-cancel-token-0123456789abcdef";
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let config = HttpConfig::new(token);
+    let stop = HttpStop::new(addr, Arc::clone(&config.shutdown));
+    let server_thread = std::thread::spawn(move || server().serve_http_listener(listener, config));
+    let post = |session: Option<&str>, body: &Value| {
+        let payload = body.to_string();
+        let session = session.map_or_else(String::new, |id| format!("Mcp-Session-Id: {id}\r\n"));
+        let mut stream = TcpStream::connect(addr).unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Accept: application/json\r\n{session}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+        .unwrap();
+        stream
+    };
+    let read = |stream: TcpStream| {
+        let mut reader = BufReader::new(stream);
+        let (mut head, mut body) = (String::new(), String::new());
+        while reader.read_line(&mut head).unwrap() > 2 && !head.ends_with("\r\n\r\n") {}
+        reader.read_to_string(&mut body).unwrap();
+        (head, body)
+    };
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSION}});
+    let (head, _) = read(post(None, &init));
+    let session = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("mcp-session-id:").map(|v| v.trim().to_string())).unwrap();
+
+    let call = json!({"name": "run_script", "arguments": {"source": "while (true) {}", "timeout_ms": 20000}});
+    let running = post(Some(&session), &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}));
+    let done = AtomicBool::new(false);
+    let started = std::time::Instant::now();
+    let reply = std::thread::scope(|scope| {
+        // Sent until answered: one that lands before the server has the call changes nothing.
+        scope.spawn(|| {
+            let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 2}});
+            let mut sent = Vec::new();
+            while !done.load(Ordering::SeqCst) && sent.len() < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                sent.push(post(Some(&session), &cancel));
+            }
+        });
+        let (_, body) = read(running);
+        done.store(true, Ordering::SeqCst);
+        body
+    });
+    stop.stop();
+    server_thread.join().unwrap().unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(15), "{:?}: {reply}", started.elapsed());
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    let body: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(body["error"]["type"], "cancelled", "{body}");
+}
+
 /// #40374 with #39579: Stop in the middle of a dry run goes back to the checkpoint held at its
 /// start, and holds it no longer.
 #[test]
@@ -12928,6 +12997,59 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");
+}
+
+/// Deleting a sketch behind a rollback marker whose extrude feeds a post-marker pattern leaves
+/// the post-marker feature absent from `StepState::failing`; `timeline.delete` reports it in
+/// `reply.failing`, so `run_script` surfaces it in the step delta and stops with `invalid_step`
+/// (#36073).
+#[test]
+fn run_script_surfaces_post_marker_failure_from_delete_reply() {
+    let mut s = Server::new(Box::new(plain_headless()));
+    let source = "sketch.create({ plane: 'XY', name: 'SeedSketch' });\n\
+        sketch.rectangle.two_point({ p0: [0, 0], p1: [10, 10] });\n\
+        sketch.finish({});\n\
+        solid.extrude({ distance: 5, operation: 'new', name: 'SeedExt', body_name: 'Seed' });\n\
+        solid.pattern.rectangular({ bodies: ['Seed'], dir1: [1, 0, 0], count1: 2, spacing1: 40, name: 'Pat' });\n\
+        timeline.rollback({ position: 2 });\n\
+        timeline.delete({ feature: 'SeedSketch' });\n\
+        'not reached'";
+    let r = failed_script(&mut s, json!({"source": source}));
+    assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
+    assert_eq!(r["failed_step"]["line"], 7, "{r}");
+    assert_eq!(r["failed_step"]["command"], "timeline.delete", "{r}");
+    assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    assert_eq!(r["failed_step"]["delta"]["valid"], false, "{r}");
+    assert!(
+        r["failed_step"]["delta"]["problems"].as_array().is_some_and(|p| p.iter().any(|e| e.as_str().is_some_and(|s| s.starts_with("Pat fails: ")))),
+        "{r}"
+    );
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("Pat fails: ")), "{r}");
+}
+
+/// `batch` reports newly failing features with `name` (not `feature`): the step delta reads
+/// `name` before falling back to `"a feature"`, so each broken feature appears once in `problems`.
+#[test]
+fn batch_delta_lists_newly_failing_feature_once() {
+    let mut s = conjure_server(true);
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({
+            "commands": [
+                {"command": "parameters.add", "params": {"name": "W", "expression": "20 mm"}},
+                {"command": "solid.box", "params": {"length": "W", "width": 20, "height": 20, "body_name": "Base"}},
+                {"command": "solid.shell", "params": {"body": "Base", "faces": [[10, 10, 20]], "thickness": 3, "name": "Hollow"}},
+            ]
+        }),
+    );
+    let r = raw_tool(&mut s, "batch", json!({"commands": [{"command": "parameters.change", "params": {"name": "W", "expression": "2 mm"}}]}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let broken: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let problems = broken["problems"].as_array().expect("problems");
+    assert_eq!(problems.len(), 1, "expected exactly one problem entry without fallback duplicate: {broken}");
+    assert!(problems[0].as_str().is_some_and(|p| p.starts_with("Hollow fails: ")), "{broken}");
 }
 
 /// #40563: a parameter change that puts a joint in conflict only warns, and `steps: false` keeps

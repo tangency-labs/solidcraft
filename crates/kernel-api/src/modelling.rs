@@ -71,6 +71,29 @@ pub enum ChamferCorner {
     Facet,
 }
 
+/// What the user chose for a feature's rounds and chamfers besides their edges and sizes, passed to
+/// each method of [`HeldKernel`](crate::HeldKernel) that rounds or chamfers edges. The default is how
+/// blends were built before there were choices, and what a call outside a feature gets.
+///
+/// Only choices saved in the feature belong here. What the app needs to know of the finished body it
+/// reads from that body. A kernel that doesn't build a shape as chosen says so (`None`, or
+/// [`BackendError::Unsupported`](crate::BackendError::Unsupported) naming the choice) instead of
+/// building another. To be told of a choice added later, take the struct apart by all its fields,
+/// without `..`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlendChoices {
+    /// What a round or chamfer bigger than a face beside its edge does at that face's far edge.
+    pub overflow: FilletOverflow,
+    /// How equal chamfers close a corner where every edge meeting it is chamfered.
+    pub chamfer_corner: ChamferCorner,
+}
+
+impl Default for BlendChoices {
+    fn default() -> Self {
+        Self { overflow: FilletOverflow::RollPast, chamfer_corner: ChamferCorner::Mitre }
+    }
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]

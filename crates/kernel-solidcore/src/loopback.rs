@@ -27,6 +27,7 @@ use std::sync::{Arc, OnceLock};
 use solidcraft_kernel_api::body_values::{Penetration, UseCurveInfo};
 use solidcraft_kernel_api::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit, HeldBody, HeldCurve, HeldMesh, HeldPlane, HeldSurface};
 
+use crate::blend::with_blend_choices;
 use crate::body::Body;
 
 /// The loopback kernel's name, as `SOLIDCRAFT_KERNEL` spells it and as its held bodies report
@@ -246,10 +247,11 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         radius: f64,
         turn: solidcraft_kernel_api::FilletTurn,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let own = Self::own(body)?;
         Self::held(match turn {
-            solidcraft_kernel_api::FilletTurn::Mitre => crate::fillet(own, edges, radius),
+            solidcraft_kernel_api::FilletTurn::Mitre => with_blend_choices(choices, || crate::fillet(own, edges, radius)),
             _ => return None,
         })
     }
@@ -260,8 +262,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         radius: f64,
         turn: solidcraft_kernel_api::FilletTurn,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
-        Self::held_removing(crate::fillet_removing(Self::own(body)?, edges, radius, turn))
+        let own = Self::own(body)?;
+        Self::held_removing(with_blend_choices(choices, || crate::fillet_removing(own, edges, radius, turn)))
     }
 
     fn fillet_each(
@@ -270,8 +274,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         radii: &[f64],
         turn: solidcraft_kernel_api::FilletTurn,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_each(Self::own(body)?, edges, radii, turn))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_each(own, edges, radii, turn)))
     }
 
     fn chamfer_sides(
@@ -281,8 +287,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         d1: f64,
         side: solidcraft_kernel_api::ChamferSide,
         flip: bool,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::chamfer_sides(own, edges, d1, side, flip)))
     }
 
     fn chamfer_end(&self, body: &dyn HeldBody, end: &solidcraft_kernel_api::EndChamfer) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -295,8 +303,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         radius: f64,
         setbacks: &[(solidcore_record::Vec3, f64)],
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_setback(Self::own(body)?, edges, radius, setbacks))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_setback(own, edges, radius, setbacks)))
     }
 
     fn chamfer_carrying_face(
@@ -304,8 +314,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         distance: f64,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer_carrying_face(Self::own(body)?, edges, distance))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::chamfer_carrying_face(own, edges, distance)))
     }
 
     fn chamfer_sides_carrying_face(
@@ -315,8 +327,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         d1: f64,
         side: solidcraft_kernel_api::ChamferSide,
         first: solidcraft_kernel_api::FirstFace,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer_sides_carrying_face(Self::own(body)?, edges, d1, side, first))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::chamfer_sides_carrying_face(own, edges, d1, side, first)))
     }
 
     fn fillet_variable(
@@ -325,8 +339,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edge_at: solidcore_record::Vec3,
         start: solidcore_record::Vec3,
         law: &solidcraft_kernel_api::op_values::RadiusSpline,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, law))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_variable_spline(own, edge_at, start, law)))
     }
 
     fn fillet_variable_chain(
@@ -335,8 +351,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         start: solidcore_record::Vec3,
         law: &solidcraft_kernel_api::op_values::RadiusSpline,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, law))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_variable_spline_chain(own, edges, start, law)))
     }
 
     fn fillet_variable_chains(
@@ -345,8 +363,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         chains: &[Vec<solidcore_record::Vec3>],
         start: solidcore_record::Vec3,
         law: &solidcraft_kernel_api::op_values::RadiusSpline,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline_chains(Self::own(body)?, chains, start, law))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_variable_spline_chains(own, chains, start, law)))
     }
 
     fn fillet_tapered(
@@ -354,8 +374,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         radius: f64,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
-        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| (Self::hold_made(made), tapers));
+        let own = Self::own(body)?;
+        let made = with_blend_choices(choices, || crate::fillet_tapered(own, edges, radius)).map(|(made, tapers)| (Self::hold_made(made), tapers));
         Some(made.map_err(BackendError::from))
     }
 
@@ -364,12 +386,21 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         chord: f64,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
-        Self::held_removing(crate::fillet_chord_removing(Self::own(body)?, edges, chord))
+        let own = Self::own(body)?;
+        Self::held_removing(with_blend_choices(choices, || crate::fillet_chord_removing(own, edges, chord)))
     }
 
-    fn fillet_g2(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], radius: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_g2(Self::own(body)?, edges, radius))
+    fn fillet_g2(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        radius: f64,
+        choices: &solidcraft_kernel_api::BlendChoices,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_g2(own, edges, radius)))
     }
 
     fn fillet_g2_corners(
@@ -379,13 +410,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         radius: f64,
         setbacks: &[(solidcore_record::Vec3, f64)],
         curvature: bool,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<(Arc<dyn HeldBody>, Vec<solidcore_record::Vec3>), BackendError>> {
         let own = Self::own(body)?;
-        Self::held_removing(if curvature {
-            crate::fillet_g2_with_g2_corners_removing(own, edges, radius, setbacks)
-        } else {
-            crate::fillet_g2_corners_removing(own, edges, radius, setbacks)
-        })
+        Self::held_removing(with_blend_choices(choices, || {
+            if curvature {
+                crate::fillet_g2_with_g2_corners_removing(own, edges, radius, setbacks)
+            } else {
+                crate::fillet_g2_corners_removing(own, edges, radius, setbacks)
+            }
+        }))
     }
 
     fn fillet_two_distances(
@@ -394,12 +428,20 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         edges: &[solidcore_record::Vec3],
         distances: [f64; 2],
         flip: bool,
+        choices: &solidcraft_kernel_api::BlendChoices,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_two_distances(Self::own(body)?, edges, distances, flip))
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_two_distances(own, edges, distances, flip)))
     }
 
-    fn fillet_radii(&self, body: &dyn HeldBody, edges: &[(solidcore_record::Vec3, f64)]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_radii(Self::own(body)?, edges))
+    fn fillet_radii(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[(solidcore_record::Vec3, f64)],
+        choices: &solidcraft_kernel_api::BlendChoices,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::fillet_radii(own, edges)))
     }
 
     fn chamfer_vertices(
@@ -411,8 +453,15 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::chamfer_vertices(Self::own(body)?, vertices, distances))
     }
 
-    fn chamfer(&self, body: &dyn HeldBody, edges: &[solidcore_record::Vec3], distance: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::chamfer(Self::own(body)?, edges, distance))
+    fn chamfer(
+        &self,
+        body: &dyn HeldBody,
+        edges: &[solidcore_record::Vec3],
+        distance: f64,
+        choices: &solidcraft_kernel_api::BlendChoices,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let own = Self::own(body)?;
+        Self::held(with_blend_choices(choices, || crate::chamfer(own, edges, distance)))
     }
 
     fn shell(&self, body: &dyn HeldBody, open: &[solidcore_record::Vec3], thickness: f64) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
@@ -2884,15 +2933,50 @@ mod tests {
     /// what solidcore knows of its own rounds on its form, as a kernel keeps its own state.
     #[test]
     fn a_registered_kernels_later_round_blends_the_corner_its_rounds_left() {
-        use solidcraft_kernel_api::{FilletTurn, HeldKernel as _};
+        use solidcraft_kernel_api::{BlendChoices, FilletTurn, HeldKernel as _};
         let bx = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
         let (a, b, c) = (Vec3::new(20.0, 10.0, 20.0), Vec3::new(10.0, 0.0, 20.0), Vec3::new(20.0, 0.0, 10.0));
         let want = crate::fillet(&crate::fillet(&bx, &[a, b], 2.0).unwrap(), &[c], 3.0).unwrap();
-        let ab = LoopbackKernel.fillet(&*LoopbackKernel::hold_made(bx), &[a, b], 2.0, FilletTurn::Mitre).unwrap().unwrap();
-        let made = LoopbackKernel.fillet(&*ab, &[c], 3.0, FilletTurn::Mitre).unwrap().unwrap();
+        let ab = LoopbackKernel.fillet(&*LoopbackKernel::hold_made(bx), &[a, b], 2.0, FilletTurn::Mitre, &BlendChoices::default()).unwrap().unwrap();
+        let made = LoopbackKernel.fillet(&*ab, &[c], 3.0, FilletTurn::Mitre, &BlendChoices::default()).unwrap().unwrap();
         let made = LoopbackKernel::own(&*made).unwrap();
         assert_eq!(want.face_count(), 10);
         assert_eq!(made.record(), want.record());
+    }
+
+    /// Rounds and chamfers handed their choices follow those, not what holds on the thread: the
+    /// corner type (a cube's corner of three chamfers, 9 faces in a point and 10 cut off) and the
+    /// overflow (a round of 3 on a plate 2 thick).
+    #[test]
+    fn a_registered_kernels_blends_follow_the_choices_they_are_handed() {
+        use solidcraft_kernel_api::{BlendChoices, ChamferCorner, FilletOverflow, FilletTurn, HeldKernel as _};
+        let block = |a: f64, b: Vec3| crate::box_solid(Vec3::new(a, a, a), b).unwrap();
+        let round = |of: &Body, at: Vec3, r: f64, choices: &BlendChoices| {
+            LoopbackKernel.fillet(&*LoopbackKernel::hold_made(of.clone()), &[at], r, FilletTurn::Mitre, choices).unwrap()
+        };
+        let plain = BlendChoices::default();
+
+        let cube = block(0.0, Vec3::new(20.0, 20.0, 20.0));
+        let corner = [Vec3::new(20.0, 10.0, 20.0), Vec3::new(10.0, 20.0, 20.0), Vec3::new(20.0, 20.0, 10.0)];
+        for (around, handed, faces) in [(ChamferCorner::Facet, ChamferCorner::Mitre, 9), (ChamferCorner::Mitre, ChamferCorner::Facet, 10)] {
+            let _around = crate::chamfer_corner_scope(around);
+            let choices = BlendChoices { chamfer_corner: handed, ..plain };
+            let made = LoopbackKernel.chamfer(&*LoopbackKernel::hold_made(cube.clone()), &corner, 2.0, &choices).unwrap().unwrap();
+            assert_eq!(LoopbackKernel::own(&*made).unwrap().face_count(), faces, "{handed:?}");
+        }
+
+        let plate = block(0.0, Vec3::new(20.0, 20.0, 2.0));
+        let edge = Vec3::new(20.0, 10.0, 2.0);
+        let [keeping, rolling] = [FilletOverflow::KeepEdges, FilletOverflow::RollPast].map(|overflow| {
+            let want = {
+                let _asked = crate::fillet_overflow_scope(overflow);
+                crate::fillet(&plate, &[edge], 3.0).unwrap()
+            };
+            let made = round(&plate, edge, 3.0, &BlendChoices { overflow, ..plain }).unwrap();
+            assert_eq!(LoopbackKernel::own(&*made).unwrap().record(), want.record(), "{overflow:?}");
+            want
+        });
+        assert_ne!(keeping.record(), rolling.record(), "the two differ here");
     }
 
     #[test]

@@ -240,7 +240,8 @@ thread_local! {
 }
 
 /// Whether [`with_voids_kept`] is running on this thread.
-pub(super) fn voids_kept() -> bool {
+#[must_use]
+pub fn voids_kept() -> bool {
     VOIDS_KEPT.with(std::cell::Cell::get)
 }
 

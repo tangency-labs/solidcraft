@@ -172,7 +172,7 @@ mod issue_871_tests;
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 pub use solidcore_ops::with_searched_sizes;
-pub use solidcore_ops::with_voids_kept;
+pub use solidcore_ops::{chamfers_are_as_before, voids_kept, with_voids_kept};
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]
@@ -351,7 +351,7 @@ pub use blend::tangent_chain_edges;
 pub use blend::tangent_chains;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
-pub use blend::{ChamferCorner, FilletOverflow, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
+pub use blend::{ChamferCorner, FilletOverflow, blend_choices, chamfer_corner_scope, chamfers_as_before_scope, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -544,6 +544,7 @@ pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
 pub use fill::patch_edges_with;
+pub use fill::patch_loops_across_with;
 pub use fill::patch_parts;
 pub use fill::patch_path;
 pub use held::RecordReadSite;
@@ -839,8 +840,6 @@ pub use step_in::step_read_pmi;
 pub use step_in::step_validate;
 pub use step_in::wait_for_kept_imports;
 pub use step_in::with_import_store;
-pub use step_out::Ap242Edition;
-pub use step_out::CurveSet;
 pub use step_out::ExportBody;
 pub use step_out::ExportProduct;
 pub use step_out::PmiDatum;
@@ -869,6 +868,7 @@ pub use step_out::step_export_bodies_with_face_names;
 pub use step_out::step_export_bodies_with_pmi;
 pub use step_out::step_export_products;
 pub use step_out::step_export_products_with_curves;
+pub use step_out::{Ap242Edition, CurveSet, LengthUnit};
 pub use stitch_split::stitch_split;
 pub use stitch_split::stitch_split_with;
 pub use surface_extend::ExtendLimit;
@@ -1164,14 +1164,10 @@ impl<T: Cause + ?Sized> Cause for &T {
 }
 
 /// Whether the wrapper's error `e` is work that was stopped (cancelled, or out of fuel) rather
-/// than an answer about the input; a call made inside another stays a failure
-/// ([`crate::body::ops_stopped`]).
+/// than an answer about the input ([`solidcraft_smlib::Error::is_stopped`]); a call made inside
+/// another stays a failure, as for [`crate::body::ops_stopped`].
 pub(crate) fn smlib_stopped(e: &solidcraft_smlib::Error) -> bool {
-    match e {
-        solidcraft_smlib::Error::Cancelled(_) => true,
-        solidcraft_smlib::Error::Refused(ops) | solidcraft_smlib::Error::RefusedWithDiagnostic { refusal: ops, .. } => crate::body::ops_stopped(ops),
-        _ => false,
-    }
+    e.is_stopped()
 }
 
 /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
