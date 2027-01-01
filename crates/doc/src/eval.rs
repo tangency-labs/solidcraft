@@ -48681,11 +48681,7 @@ fn move_turn_line(
     // With the edge no longer in the component both were in, or another component the closest around
     // both since, a copy goes as a move does.
     let own = source.map_or(0, |b| doc.model_body_component(b));
-    let seen_by_body = seen.and_then(|seen| {
-        let component = seen.component.unwrap_or(own);
-        let as_then = seen.closest.is_none_or(|closest| component_around(doc, &on, own) == Some(closest));
-        seen_line(doc, seen, component, &on).filter(|_| as_then)
-    });
+    let seen_by_body = seen.and_then(|seen| seen_line_still(doc, seen, own, &on));
     let into_bodies = seen_by_body.map(|into| crate::mat_mul(&into, &found_frame)).or(into_bodies);
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
         Some(m) => (crate::apply_point(&m, o), crate::apply_vector(&m, d)),
@@ -48742,6 +48738,29 @@ fn designed_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
 fn seen_line(doc: &Document, seen: &crate::document::TurnSeenFrom, component: u64, on: &[u64]) -> Option<Mat> {
     let around = designed_frame(doc, placement_around(doc, on, component)?)?;
     Some(crate::mat_mul(&seen.frame, &crate::mat_inverse(&around)?))
+}
+
+/// [`seen_line`] for a body of the component `own`; `None` also once another component is the closest
+/// around the body and the edge.
+fn seen_line_still(doc: &Document, seen: &crate::document::TurnSeenFrom, own: u64, on: &[u64]) -> Option<Mat> {
+    let as_then = seen.closest.is_none_or(|closest| component_around(doc, on, own) == Some(closest));
+    seen_line(doc, seen, seen.component.unwrap_or(own), on).filter(|_| as_then)
+}
+
+/// What the turn of the copy `f` goes with, `None` once it goes as a move's does. A command that puts
+/// features or components elsewhere saves this: what was seen before would count again when the body
+/// and the edge come together as they were. An edge or body that is not found now changes nothing.
+/// `st` is the model before `f`.
+pub fn turn_seen_still(doc: &Document, st: &ModelState, f: &Feature) -> Option<crate::document::TurnSeenFrom> {
+    let FeatureKind::Move { bodies, body_features, rotate_about: Some(about), turn_seen_from: Some(seen), .. } = &f.kind else { return None };
+    let turned = move_turn_bodies(doc, st, bodies, body_features);
+    let source = turned.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
+    let (Ok(cs), Some(source)) = (construction_state(doc, st, f.component), source) else { return Some(*seen) };
+    if crate::construct::model_axis_in(Some(doc), &cs, about, f.component).is_err() {
+        return Some(*seen);
+    }
+    let on = placement_of_axis(doc, st, &cs, about, f.component);
+    seen_line_still(doc, seen, doc.model_body_component(source), &on).map(|_| *seen)
 }
 
 /// What the turn of the copy `f` goes with, told by the component `within` instead: one around the

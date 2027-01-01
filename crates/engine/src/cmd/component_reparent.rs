@@ -276,6 +276,11 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     }
     reframe_captured_moves(&mut scratch, id, solidcraft_doc::mat_mul(&inverse, &from_frame), o.parent == 0, &to_path)
         .map_err(|why| bad(cmd, format!("{} {why}", o.name)))?;
+    for f in &mut scratch.doc_mut().features {
+        if let FeatureKind::Move { turn_seen_from: turned @ Some(_), .. } = &mut f.kind {
+            *turned = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_still(&s.doc, &s.model.state_before(f.id), old));
+        }
+    }
     let old_placed = s.placed_document();
     // Once all its placements sit in the new parent, the component belongs there too, so what
     // follows the component tree (the parent's eye, its bodies) takes it along.

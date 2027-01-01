@@ -1494,9 +1494,12 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
             }
             // What a copy's turn goes with is in the new design, or the component that is its root now.
             FeatureKind::Move { turn_seen_from: turned @ Some(_), .. } => {
+                let before = s.model.state_before(f.id);
+                let old = source.feature(f.id);
+                *turned = old.and_then(|old| solidcraft_doc::turn_seen_still(source, &before, old));
                 let named = turned.and_then(|seen| seen.component);
                 if named.is_some_and(|component| !goes(&component)) {
-                    *turned = source.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(source, &s.model.state_before(f.id), old, comp));
+                    *turned = old.and_then(|old| solidcraft_doc::turn_seen_within(source, &before, old, comp));
                 }
                 if let Some(seen) = turned {
                     seen.component = seen.component.map(to_root);

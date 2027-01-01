@@ -1881,6 +1881,49 @@ fn a_copy_turned_about_an_edge_keeps_it_when_its_features_move_to_another_compon
         assert_copy_at(&s, &copy, [[100.0, 110.0], at[1], at[2]], &format!("{into}, then the post moved"));
     }
 
+    // A copy that turns as an older one since the post came to its part goes on so, wherever the two
+    // are put after the part moved 30 mm along Y.
+    for then in ["the post back", "its component back", "all to the root", "extract"] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+        let stake = (then == "its component back")
+            .then(|| run(&mut s, "component.create", json!({"name": "Stake", "grounded": false}))["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", post);
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+        let made = s.doc.features.last().unwrap().id;
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let [block, post] = ["Block box", "Post box"].map(|name| s.doc.find_feature(name).unwrap().id);
+        match stake {
+            Some(stake) => run(&mut s, "occurrence.reparent", json!({"occurrence": stake, "parent": "Part"})),
+            None => run(&mut s, "component.move_features", json!({"features": [post], "component": "Part"})),
+        };
+        shift(&mut s, part, [0, 30, 0]);
+        let mut at = [[90.0, 100.0], [24.0, 30.0], [0.0, 4.0]];
+        assert_copy_at(&s, &copy, at, "the post and the block in one part");
+        match then {
+            "extract" => {
+                let dir = std::env::temp_dir().join(format!("solidcraft-extract-older-turned-copy-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join("Part.solidcraft");
+                run(&mut s, "component.extract", json!({"component": "Part", "path": path}));
+                s = Session::default();
+                run(&mut s, "doc.open", json!({"path": path}));
+                std::fs::remove_dir_all(&dir).unwrap();
+                at[1] = [-6.0, 0.0];
+            }
+            "its component back" => drop(run(&mut s, "occurrence.reparent", json!({"occurrence": stake, "parent": 0}))),
+            _ => {
+                let features = if then == "the post back" { vec![post] } else { vec![block, post, made] };
+                run(&mut s, "component.move_features", json!({"features": features, "component": "root"}));
+            }
+        }
+        assert_copy_at(&s, &copy, at, then);
+    }
+
     // The root's block copied with the post's component active, then all three put in a new component:
     // the copy goes 30 mm along Y with it.
     let mut s = Session::default();

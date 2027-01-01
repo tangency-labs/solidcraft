@@ -229,7 +229,9 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     // The line of a copy's turn goes with a component around the copied body, in that body's frame:
     // for a body that moves, one around the component it moves to.
     for f in &mut doc.features {
-        let FeatureKind::Move { bodies, turn_seen_from: Some(seen), .. } = &mut f.kind else { continue };
+        let FeatureKind::Move { bodies, turn_seen_from: turned @ Some(_), .. } = &mut f.kind else { continue };
+        *turned = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_still(&s.doc, &s.model.state_before(f.id), old));
+        let Some(seen) = turned else { continue };
         let (Some(component), Some(delta)) = (seen.component, bodies.first().and_then(|body| body_delta(body.as_ref()))) else { continue };
         let around = s.doc.common_ancestor(component, dest);
         let told = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(&s.doc, &s.model.state_before(f.id), old, around));
