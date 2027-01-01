@@ -3225,6 +3225,46 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// #46200: a weld's bead and symbol are hidden with its parts, by an Isolate as by their eyes, and come back with
+/// one of them. The beads that exports read stay, and isolating the weld itself shows its bead without its parts.
+#[test]
+fn a_weld_is_hidden_with_all_its_parts_and_not_with_one() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let corner = json!({"length": 10, "width": 10, "height": 10, "corner": [80, 0, 0], "operation": "new", "body_name": "Third"});
+    h.app.run("solid.box", corner).unwrap();
+    let shown = |h: &mut Harness| {
+        h.frames(3);
+        let world = crate::open_meshing::shown_world(&h.app);
+        ids.iter()
+            .map(|id| {
+                let names = h.app.session.weld_bead_names(&[*id]);
+                let bead = !names.is_empty() && names.iter().all(|name| world.body(name).is_some());
+                (bead, crate::model_weld_symbols::drawn_rect(*id).is_some())
+            })
+            .collect::<Vec<_>>()
+    };
+    let (on, off) = ((true, true), (false, false));
+    assert_eq!(shown(&mut h), [on, on]);
+    let beads = h.app.session.weld_beads().len();
+    h.app.run("browser.visibility", json!({"items": ["P0"], "visible": false})).unwrap();
+    assert_eq!(shown(&mut h), [on, on], "the base is still shown");
+    h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
+    assert_eq!(shown(&mut h), [off, on], "P1 is still shown");
+    h.app.run("browser.visibility", json!({"items": ["Base", "P0"], "visible": true})).unwrap();
+    assert_eq!(shown(&mut h), [on, on]);
+    h.app.run("browser.visibility", json!({"items": ["Third"], "visible": true, "isolate": true})).unwrap();
+    assert_eq!(shown(&mut h), [off, off], "isolated without them");
+    assert_eq!(h.app.session.weld_beads().len(), beads, "what exports read is as before");
+    h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
+    assert_eq!(shown(&mut h), [on, on]);
+    h.app.run("browser.visibility", json!({"items": ["Base", "P0", "P1"], "visible": false})).unwrap();
+    assert_eq!(shown(&mut h), [off, off]);
+    let key = solidcraft_engine::Session::weld_bead_key(ids[0]);
+    h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": true, "isolate": true})).unwrap();
+    assert!(shown(&mut h)[0].0, "the weld isolated shows its bead");
+}
+
 /// W927b: a click on the Welds folder's eye hides the beads of every weld and dims the folder, one undo step, and leaves each
 /// weld's own eye; the next click brings back those that were shown.
 #[test]
