@@ -1206,6 +1206,234 @@ fn copies_of_a_coil_are_named_after_its_faces() {
     }
 }
 
+/// A surface body `name`, standing on a line across the block at x, from y -10 to 50.
+fn standing_sheet(s: &mut Session, name: &str, x: f64) {
+    let line = format!("{name} line");
+    run(s, "sketch.create", json!({"plane": "XY", "name": line}));
+    run(s, "sketch.line", json!({"points": [[x, -10], [x, 50]], "ids": ["l1"]}));
+    run(s, "sketch.finish", json!({}));
+    let sheet = json!({"sketch": line, "curves": ["l1"], "distance": 120, "direction": "symmetric", "body_name": name, "name": name});
+    run(s, "surface.extrude", sheet);
+}
+
+/// A 100 x 40 x 30 block split at x = 60 by the surface body `Sheet`, whole, by its picked face or by that
+/// face extended. The faces the split cuts come from no face of the block: they are named after the face
+/// of `Sheet` they lie on, never after `Twin`, which stands in the same place and the split does not use.
+/// So a step on one stays on it when the block is changed before the split in a way that gives its faces
+/// other numbers, and when `Twin` is deleted.
+#[test]
+fn a_face_a_surface_body_cut_is_named_after_it_and_keeps_its_steps() {
+    for sheet in ["body", "faces", "extended"] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+        standing_sheet(&mut s, "Twin", 60.0);
+        standing_sheet(&mut s, "Sheet", 60.0);
+        let mut split = json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "keep_name_at": [10, 20, 15], "name": "Split"});
+        if sheet != "extended" {
+            split["tool_sheet"] = json!(sheet);
+        }
+        run(&mut s, "solid.split_body", split);
+        let cut = format!("F{}:side:l1", id(&s, "Sheet"));
+        for piece in ["Block", "Block (1)"] {
+            let named = listed(&mut s, piece).into_iter().filter(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6);
+            assert_eq!(named.map(|(name, ..)| name).collect::<Vec<_>>(), [cut.as_str()], "{sheet}: {piece}");
+        }
+        run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+        // 58 x 40 x 30.
+        assert!(has_volume(&s, "Block", 69_600.0), "{sheet}: {}", volume_of(&s, "Block"));
+        run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut", "name": "Notch"}));
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        // Less the notch's 38 x 5 x 5 up to the pushed face.
+        let less = 69_600.0 - 950.0;
+        assert_eq!(error(&s, "Push"), None, "{sheet}: with the notch");
+        assert!(has_volume(&s, "Block", less), "{sheet}, with the notch: {}", volume_of(&s, "Block"));
+        run(&mut s, "timeline.delete", json!({"features": ["Twin", "Twin line"]}));
+        assert_eq!(error(&s, "Push"), None, "{sheet}: without Twin");
+        assert!(has_volume(&s, "Block", less), "{sheet}, without Twin: {}", volume_of(&s, "Block"));
+    }
+}
+
+/// Steps on a face a surface body cut, in `s`, and their edits: a Press Pull, an Offset Face, a Draft or a
+/// Shell on the face at x = 60 of the piece `Block`.
+const STEPS_ON_THE_CUT: [(&str, &str); 4] = [
+    ("solid.press_pull", r#"{"face": [60, 20, 15], "face_body": "Block", "distance": -2}"#),
+    ("solid.offset_face", r#"{"faces": [[60, 20, 15]], "body": "Block", "distance": -2}"#),
+    ("solid.draft", r#"{"faces": [[60, 20, 15]], "body": "Block", "neutral": "XY", "angle": 5}"#),
+    ("solid.shell", r#"{"faces": [[60, 20, 15]], "body": "Block", "thickness": 2}"#),
+];
+
+/// A step on a face a surface body cut stays there through an edit of the block before the split: a hole
+/// beside the cut, a notch in the cut face, a round away from it and one that runs across it. The result is
+/// the one of a design built with that change from the start.
+#[test]
+fn steps_on_a_face_a_surface_body_cut_survive_edits_before_the_split() {
+    let edits = [
+        ("solid.box", r#"{"corner": [5, 5, -5], "length": 10, "width": 10, "height": 50, "operation": "cut"}"#),
+        ("solid.box", r#"{"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut"}"#),
+        ("solid.fillet", r#"{"edges": [[0, 0, 15]], "radius": 3}"#),
+        ("solid.fillet", r#"{"edges": [[50, 0, 30]], "radius": 3}"#),
+    ];
+    let parsed = |p: &str| serde_json::from_str::<Value>(p).unwrap();
+    let build = |edit: Option<(&str, &str)>, (step, params): (&str, &str)| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+        if let Some((command, edit)) = edit {
+            run(&mut s, command, parsed(edit));
+        }
+        standing_sheet(&mut s, "Sheet", 60.0);
+        let tool = json!({"body": "Sheet", "point": [60, 20, 1]});
+        run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "keep_name_at": [10, 20, 2], "name": "Split"}));
+        run(&mut s, step, parsed(params));
+        s
+    };
+    for step in STEPS_ON_THE_CUT {
+        for edit in edits {
+            let mut s = build(None, step);
+            let before = volume_of(&s, "Block");
+            run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+            run(&mut s, edit.0, parsed(edit.1));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{step:?} after {edit:?}: {:?}", s.model.results);
+            let want = volume_of(&build(Some(edit), step), "Block");
+            assert!((want - before).abs() > 1.0 && has_volume(&s, "Block", want), "{step:?} after {edit:?}: {}, want {want}", volume_of(&s, "Block"));
+        }
+    }
+}
+
+/// `surface-cut-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: a 100 x 40 x 30 block split at x = 60 by the
+/// surface body `Sheet`, with `Twin` in the same place. `Push` moves the cut face of the piece `Block` in by
+/// 2, and `Round` is a 2 mm round on the top edge of the other piece's. 0.79.0 named both faces after the
+/// body it met first, `Twin`; they still answer to that name, so both steps stay there through an edit.
+#[test]
+fn steps_saved_by_0_79_0_on_faces_a_surface_body_cut_keep_them() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-cut-faces-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let twins = format!("F{}:side:l1", id(&s, "Twin"));
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Push").unwrap().face_names, [twins.as_str()]);
+    // The round takes (1 - π/4) 2² off each mm of its edge.
+    let round = |edge: f64| (4.0 - std::f64::consts::PI) * edge;
+    let check = |s: &Session, push: f64, rest: f64, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        assert!(has_volume(s, "Block", push) && has_volume(s, "Block (1)", rest), "{when}: {}, {}", volume_of(s, "Block"), volume_of(s, "Block (1)"));
+    };
+    check(&s, 69_600.0, 48_000.0 - round(40.0), "as saved");
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s, 69_600.0, 48_000.0 - round(40.0), "built again");
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut", "name": "Notch"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    // The notch takes 38 x 5 x 5 and 20 x 5 x 5, and 5 mm of the rounded edge.
+    check(&s, 69_600.0 - 950.0, 48_000.0 - 500.0 - round(35.0), "with a notch");
+}
+
+/// A surface body that zigzags across the block cuts four faces into one piece. A step on the first stays
+/// on it, and does not move to another of them, when a round or a chamfer before the split gives the faces
+/// other numbers: the result is the one of a design built with that change from the start.
+#[test]
+fn a_step_on_one_of_four_faces_a_zigzag_surface_cut_does_not_move_to_another() {
+    let edits = [
+        ("solid.fillet", json!({"edges": [[50, 0, 30]], "radius": 3})),
+        ("solid.chamfer", json!({"edges": [[50, 0, 30], [50, 40, 30]], "distance": 2})),
+    ];
+    let build = |edit: Option<&(&str, Value)>| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+        if let Some((command, params)) = edit {
+            run(&mut s, command, params.clone());
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Zigzag"}));
+        let points = [[55, -10], [65, 10], [55, 20], [65, 30], [55, 50]];
+        run(&mut s, "sketch.line", json!({"points": points, "ids": ["l1", "l2", "l3", "l4"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let curves = ["l1", "l2", "l3", "l4"];
+        run(
+            &mut s,
+            "surface.extrude",
+            json!({"sketch": "Zigzag", "curves": curves, "distance": 120, "direction": "symmetric", "body_name": "Sheet", "name": "Sheet"}),
+        );
+        let tool = json!({"body": "Sheet", "point": [60, 0, 1]});
+        run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "keep_name_at": [45, 20, 15], "name": "Split"}));
+        // Halfway along y 0 to 10 of the first line, where the block holds it.
+        run(&mut s, "solid.offset_face", json!({"faces": [[62.5, 5, 15]], "body": "Block", "distance": -1, "name": "Push"}));
+        s
+    };
+    let plain = build(None);
+    let sheet = id(&plain, "Sheet");
+    let mut cut: Vec<String> = names(&plain, "Block").into_iter().map(|(name, _)| name).filter(|name| name.contains(":side:")).collect();
+    cut.sort();
+    assert_eq!(cut, ["l1", "l2", "l3", "l4"].map(|line| format!("F{sheet}:side:{line}")));
+    for edit in &edits {
+        let mut s = build(None);
+        run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+        run(&mut s, edit.0, edit.1.clone());
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        assert_eq!((error(&s, "Push"), warning(&s, "Push")), (None, None), "{edit:?}");
+        let want = volume_of(&build(Some(edit)), "Block");
+        assert!(has_volume(&s, "Block", want), "{edit:?}: {}, want {want}", volume_of(&s, "Block"));
+    }
+}
+
+/// A Solid Sweep names the faces that lie on the body it carries after that body's: an 8 mm cube carried a
+/// quarter turn about z. An Offset Face on the one at y = 0 stays there when the cube gets a notch before
+/// the sweep, as in a design built with the notch from the start.
+#[test]
+fn a_solid_sweep_names_its_end_after_the_body_it_carries_and_keeps_its_steps() {
+    let notch = json!({"corner": [19, -1, 6], "length": 4, "width": 10, "height": 5, "operation": "cut", "name": "Notch"});
+    let build = |notched: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [20, 0, 0], "length": 8, "width": 8, "height": 8, "body_name": "Cube", "name": "Cube"}));
+        if notched {
+            run(&mut s, "solid.box", notch.clone());
+        }
+        let turn = json!({"tool": "Cube", "motion": "turn", "angle": "90 deg", "axis": [0, 0, 1], "origin": [0, 0, 0], "body_name": "Swept"});
+        run(&mut s, "solid.solid_sweep", turn);
+        run(&mut s, "solid.offset_face", json!({"faces": [[25, 0, 3]], "body": "Swept", "distance": -1, "name": "Push"}));
+        s
+    };
+    let mut s = build(false);
+    let cube = id(&s, "Cube");
+    assert_eq!(s.doc.features.iter().find(|f| f.name == "Push").unwrap().face_names, [format!("F{cube}:-y")]);
+    run(&mut s, "timeline.rollback", json!({"feature": "Cube"}));
+    run(&mut s, "solid.box", notch.clone());
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!((error(&s, "Push"), warning(&s, "Push")), (None, None));
+    let want = volume_of(&build(true), "Swept");
+    assert!(has_volume(&s, "Swept", want), "{}, want {want}", volume_of(&s, "Swept"));
+}
+
+/// The same where several surface bodies cut in one split: each face is named after the one that cut it,
+/// and a step on each stays there.
+#[test]
+fn faces_two_surface_bodies_cut_in_one_split_are_named_after_their_own() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+    standing_sheet(&mut s, "Sheet", 60.0);
+    standing_sheet(&mut s, "Other", 30.0);
+    let tool = json!({"body": "Sheet", "point": [60, 20, 1]});
+    run(&mut s, "solid.split_body", json!({"body": "Block", "tool": tool, "tool_sheet": "body", "tool_bodies": ["Other"], "name": "Split"}));
+    // The piece between the two, 30 x 40 x 30, has a face of each.
+    let pieces: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|name| name.starts_with("Block")).collect();
+    let middle: Vec<String> =
+        pieces.into_iter().filter(|name| listed(&mut s, name).iter().filter(|(_, _, c)| c[0] == 30.0 || c[0] == 60.0).count() == 2).collect();
+    let [middle] = middle.as_slice() else { panic!("{middle:?}") };
+    for (x, by) in [(30.0, "Other"), (60.0, "Sheet")] {
+        let named: Vec<String> = listed(&mut s, middle).into_iter().filter(|(_, _, c)| (c[0] - x).abs() < 1e-6).map(|(name, ..)| name).collect();
+        assert_eq!(named, [format!("F{}:side:l1", id(&s, by))], "at x = {x}");
+    }
+    run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": middle, "distance": -2, "name": "Push 60"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[30, 20, 15]], "body": middle, "distance": -3, "name": "Push 30"}));
+    run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+    run(&mut s, "solid.box", json!({"corner": [20, 0, 25], "length": 60, "width": 5, "height": 10, "operation": "cut", "name": "Notch"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_eq!((error(&s, "Push 60"), error(&s, "Push 30")), (None, None));
+    // 33 to 58, by 40 x 30 less the notch's 5 x 5.
+    assert!(has_volume(&s, middle, 25.0 * 1175.0), "{}", volume_of(&s, middle));
+    let bounds = s.model.state().body(middle).unwrap().mesh().bounds();
+    assert!((bounds.min.x - 33.0).abs() < 1e-6 && (bounds.max.x - 58.0).abs() < 1e-6, "{bounds:?}");
+}
+
 /// A disc whose top a round groove along x splits into two pieces of one name, numbered by
 /// place: `F1:top#1` on the -y side, `F1:top#2` on the +y side.
 fn grooved_disc() -> Value {
