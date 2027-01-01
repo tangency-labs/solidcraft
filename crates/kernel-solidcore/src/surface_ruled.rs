@@ -140,9 +140,28 @@ struct Chosen {
 /// of [`far_curves`], where that one is valid. Not for an inside corner that can't be cut back
 /// ([`cut_back`]): there the smoother strips are as wide as nobody asked (#40960), and the corner is
 /// refused. Either way a strip that runs into itself is noted.
+///
+/// Where walls that lean alike come first ([`planned`]) and nothing can be made of them, as off a
+/// cone that has no normal at its tip, the faces closest in normal are taken instead (#45482).
 fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Chosen> {
+    let first = chosen_from(body, at, r, handles, true);
+    let refused = match &first {
+        Ok(made) => made.surface.as_ref().err(),
+        Err(why) => Some(why),
+    };
+    if refused.is_some_and(|why| !matches!(why, KernelError::Stopped(_)))
+        && let Ok(other) = chosen_from(body, at, r, handles, false)
+        && other.surface.is_ok()
+    {
+        return Ok(other);
+    }
+    first
+}
+
+/// [`chosen`] with the faces taken as [`planned`] takes them with `walls` or without.
+fn chosen_from(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], walls: bool) -> Result<Chosen> {
     let made = |follow: Follow| -> Result<(bool, Chosen)> {
-        let mut plan = planned(body, at, r, handles, follow)?;
+        let mut plan = planned(body, at, r, handles, follow, walls)?;
         let side = chain_side_state(body, &plan.chain, r.chain_side);
         let (follows, mut notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
         if let ChainSideState::NotFound(at) = side {
@@ -171,7 +190,7 @@ fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) ->
 /// ([`planned`]) where Ruled Surface falls back on a smoother far curve. The law extension's strip
 /// (Surface › Extend).
 pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64) -> Result<Body> {
-    built(body, r, planned(body, at, r, &[], Follow::Within(tol))?)
+    built(body, r, planned(body, at, r, &[], Follow::Within(tol), true)?)
 }
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
@@ -504,7 +523,10 @@ fn reaches(rulings: &[Rulings], sampled: &[Sampled], closed: bool, d: f64, tol: 
 /// along its edge: within [`solidcore_ops::ruled_strip::far_tolerance`], or as `follow` says. Where
 /// it would fold over itself, `follow` says whether it is refused or its far curve is the smoother
 /// one of [`far_curves`], solved together with the others of its kind.
-fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], follow: Follow) -> Result<Plan> {
+///
+/// With `walls`, a wall that leans as the neighbour's does comes before the face closest to it in
+/// normal where the strips' faces are carried on round a corner.
+fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], follow: Follow, walls: bool) -> Result<Plan> {
     body.require_brep("ruled surface")?;
     let d = r.distance;
     if !(d.is_finite() && d > 0.0 && d < 1e6) {
@@ -579,10 +601,11 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
     // Carried on from a chosen neighbour across the vertex they share: to a face that runs on
     // smoothly from the neighbour's there, else to the one whose normal is closest to that one's.
     // Before the second, where the chain turns a corner, comes a wall like the neighbour's: one that
-    // leans as much from the face beside it as the neighbour's does from the same face, or from one it
-    // runs on into. Strips off two such walls meet at any angle, and round a prism the walls' normals
-    // can turn by so much that the flat top beside every edge is closer than the next wall (#45482).
-    // Off walls that lean differently, as a chamfer and the wall beside it, the closest normal counts.
+    // leans as much, and to the same side, from the other face at its edge as the neighbour's does from
+    // the same face, or from one it runs on into. Strips off two such walls lean alike, and round a
+    // prism the walls' normals can turn by so much that the flat top beside every edge is closer than
+    // the next wall (#45482). Off walls that lean differently, as a chamfer and the wall beside it, or
+    // one going down from a step and one going up, the closest normal counts.
     for _ in 0..n {
         let mut changed = false;
         for j in 0..n {
@@ -601,13 +624,20 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
                 let own = chosen.get(k).copied().flatten()?;
                 let want = normal(beside.get(own)?.0, *p)?;
                 let list = around.get(j)?;
-                let corner = heading(j, *here).zip(heading(k, *there)).is_some_and(|(a, b)| cad_geom::facing::turns_a_corner(a, b, 1e-3));
-                let others = |faces: &[(usize, bool)], but: usize| -> Vec<Vec3> {
-                    faces.iter().enumerate().filter(|(k, _)| *k != but).filter_map(|(_, (i, _))| normal(*i, *p)).collect()
+                let corner = heading(j, *here).zip(heading(k, *there)).filter(|(a, b)| walls && cad_geom::facing::turns_a_corner(*a, *b, 1e-3));
+                // The other faces at an edge: their normals, and whether each lies left of it.
+                let others = |faces: &[(usize, bool)], but: usize| -> Vec<(Vec3, bool)> {
+                    let other = faces.iter().enumerate().filter(|(k, _)| *k != but);
+                    other.filter_map(|(_, &(i, along))| Some((normal(i, *p)?, along == body.face_forward(i)))).collect()
                 };
                 let smooth = (1e-3f64).det_cos();
                 let before = others(beside, own);
-                let alike = |k: usize, nn: Vec3| corner && cad_geom::facing::lean_alike((nn, &others(list, k)), (want, &before), smooth, 1e-6);
+                let alike = |k: usize, nn: Vec3| {
+                    corner.is_some_and(|(along, from)| {
+                        let wall = cad_geom::facing::Wall { normal: nn, along, beside: &others(list, k) };
+                        cad_geom::facing::lean_alike(wall, cad_geom::facing::Wall { normal: want, along: from, beside: &before }, smooth, 1e-6)
+                    })
+                };
                 (0..list.len()).max_by(|a, b| {
                     let key = |k: &usize| {
                         let Some(nn) = list.get(*k).and_then(|(i, _)| normal(*i, *p)) else { return (0, f64::NEG_INFINITY) };
@@ -2359,6 +2389,47 @@ mod tests {
         let r = ruled(RuledMode::Direction(Vec3::Y * -side), 2.0, Vec3::new(0.0, 3.0 * side, 3.0));
         let s = ruled_surface(&cone, &rim, &r).unwrap();
         assert!(rel(area(&s), 2.0 * (10.0 + 200f64.sqrt())) < 1e-9 && s.face_count() == 2, "{}", area(&s));
+    }
+
+    /// The same cone from its foot, with the disc under it picked and its foot's edge on the flat side
+    /// first: the cone stands on that side as the disc does, but has no normal at the tip, so the strip up
+    /// the other edge is ruled off the flat side.
+    #[test]
+    fn a_strip_up_to_a_cones_tip_is_ruled_off_the_flat_side() {
+        let half = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+        let cone = crate::revolve(&half, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::FRAC_PI_2).unwrap().pop().unwrap();
+        let bb = measure(&cone).unwrap().bbox;
+        let side = (bb.min.y + bb.max.y).signum();
+        let rim = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 5.0)];
+        let r = ruled(RuledMode::Direction(Vec3::Y * -side), 2.0, Vec3::new(3.0, 3.0 * side, 0.0));
+        let s = ruled_surface(&cone, &rim, &r).unwrap();
+        assert!(rel(area(&s), 2.0 * (10.0 + 200f64.sqrt())) < 1e-9 && s.face_count() == 2, "{}", area(&s));
+    }
+
+    /// A step: a box 5 high with a block on one corner of it, and the two edges of the step where the box
+    /// ends and where the block rises, ruled at 10° from Z with the box's wall picked. That wall goes down
+    /// from the step and the block's goes up, so the second strip is ruled off the step, and both lean
+    /// away from it, mitred and with a round corner: 2 · cos 10° high.
+    #[test]
+    fn strips_round_a_step_keep_to_the_step() {
+        let low = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 5.0)).unwrap();
+        let corner = Region2 { outer: Loop2::polygon(&[Vec2::new(10.0, 5.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+        let block = crate::extrude(&Plane::XY, &[corner], 0.0, 10.0).unwrap().pop().unwrap();
+        let b = crate::boolean(&low, &block, crate::BoolOp::Union).unwrap().unwrap();
+        let rim = [Vec3::new(10.0, 2.5, 5.0), Vec3::new(5.0, 7.5, 5.0)];
+        let angle = RuledMode::Angle { angle: 10f64.to_radians(), reference: Some(Vec3::Z) };
+        for corners in [RuledCorners::Mitre, RuledCorners::Round] {
+            let r = Ruled { corners, ..ruled(angle, 2.0, Vec3::new(10.0, 2.5, 2.0)) };
+            let s = ruled_surface(&b, &rim, &r).unwrap_or_else(|e| panic!("{corners:?}: {e}"));
+            let bb = measure(&s).unwrap().bbox;
+            let (out, up) = 10f64.to_radians().det_sin_cos();
+            assert!((bb.max.z - 5.0 - 2.0 * up).abs() < 1e-4 && (bb.min.z - 5.0).abs() < 1e-6, "{corners:?}: {bb:?}");
+            // The first strip leans out past the box, and the second into the block, not back over the step.
+            assert!((bb.max.x - 10.0 - 2.0 * out).abs() < 1e-4, "{corners:?}: {bb:?}");
+            let foot = Vec3::new(5.0, 7.5, 5.0) + Vec3::new(out / 5f64.sqrt(), 2.0 * out / 5f64.sqrt(), up);
+            assert!(s.nearest_distances(&[foot])[0] < 1e-6, "{corners:?}: the second strip's middle");
+        }
     }
 
     /// A curved edge a cut left (a box side cut by a cylinder of radius 40: an arc of it on the
