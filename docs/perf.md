@@ -2249,3 +2249,32 @@ Max, `profiling` builds, display on; a busy machine, load average 119 to 153). F
 | 30 views: a move, median | 40 to 47 ms | 33 ms |
 
 Screenshots of the drawn sheet from both builds are the same pixel for pixel.
+
+# Motion studies
+
+## Motion Interference: close pairs measured on several cores (2027-01-01, #287)
+
+`motion.interference` measured one pair of bodies at a time. Nearly all of its time is spent there
+on machines whose parts stand close together (screws in their holes, parts that turn in place), so
+the other cores had nothing to do.
+
+Now the pairs to measure at a position are measured on up to 16 threads (`measured_ahead` in
+`contact_sweep.rs`). The walk over the pairs takes what they gave in pair order and counts their work
+as it comes to them, so the collisions, their depths and where a work limit runs out do not depend on
+the number of threads. A check that stops at the first collision still measures one pair at a time.
+
+Two generated machines (linear axes with screws, four-bar linkages, an arm, a gear train), one study of
+17 samples that moves everything, one collision each. Medians of `motion.interference` from
+`--timings`, the builds alternating; main b30d8bc706; Windows, Core i5-12400F (6 cores, 12 threads),
+`ci` profile:
+
+| | Runs | Main | With the change |
+|---|---:|---:|---:|
+| 38 parts | 5 | 6.58 s | 2.93 s |
+| 112 parts, 6 with modelled threads | 2 | 217 s | 90.6 s |
+| 38 parts, held to one core | 5 | 6.43 s | 6.72 s |
+| 112 parts, held to one core | 1 | 215 s | 223 s |
+
+The replies are the same from both builds. The gain is less than the number of cores: a position
+waits for its slowest pair, and a modelled thread takes far longer than the rest. Held to one core the
+check is about 4 % slower.

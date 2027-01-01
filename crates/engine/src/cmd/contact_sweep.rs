@@ -9,6 +9,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::body_values::{BodyGap, Penetration};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use solidcraft_doc::joints::{self, Joint, JointKind};
@@ -455,6 +456,13 @@ pub(super) struct ContactGeometry {
 /// that placed them then. A geometry's bodies never change, so the same frames, to the bit, place
 /// the same solids and give the same answer again.
 type Measured = RefCell<HashMap<(usize, usize), (Mat, Mat, ContactDepth, usize)>>;
+
+/// Measurements made ahead of the walk that uses them ([`ContactGeometry::measured_ahead`]), by pair:
+/// what the kernel answered, and the work that took.
+type Ahead = HashMap<usize, (solidcraft_kernel::Result<Penetration>, usize)>;
+
+/// Most threads that measure the pairs of one placement.
+const MAX_MEASURING_THREADS: usize = 16;
 
 /// For pairs of bodies (by index) decided and found clear, where they were last.
 type Cleared = RefCell<HashMap<(usize, usize), ClearAt>>;
@@ -1733,13 +1741,15 @@ impl ContactGeometry {
         let mut undecided = BTreeSet::new();
         let mut booleans = MAX_INTERSECTIONS;
         let frames = self.frames(s)?;
+        // One found is enough without `all`: nothing is measured before it is asked for.
+        let mut ahead = if all { self.measured_ahead(&frames, budget.saturating_sub(*work)) } else { Ahead::new() };
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
             let key = member_pair(&oa.0, &ob.0);
             if found.contains(&key) {
                 continue;
             }
-            let depth = self.depth(i, &frames, work, budget, None)?;
+            let depth = self.depth_from(i, &frames, work, budget, None, ahead.remove(&i))?;
             // A bracket that does not decide (a face without a depth enclosure, or a depth at the
             // tolerance) leaves the pair to the exact test the drive uses: shared volume.
             let hit = if depth.lower > depth.tolerance {
@@ -1882,31 +1892,116 @@ impl ContactGeometry {
             .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
     }
 
+    /// Bodies `a` and `b` with where `frames` has them, and the tolerance their depth is told to when the
+    /// caller names none.
+    fn placed_pair<'g>(&'g self, (a, b): (usize, usize), frames: &'g [Mat]) -> Option<([(&'g CachedBody, &'g Mat); 2], f64)> {
+        let (ba, bb) = (self.bodies.get(a)?, self.bodies.get(b)?);
+        Some(([(ba, frames.get(a)?), (bb, frames.get(b)?)], 1e-4 * ba.size.max(bb.size).max(1.0)))
+    }
+
+    /// What bodies `pair` measured last, and the work that took, where they stand to the bit where they
+    /// stood then and were measured to `tol`.
+    fn measured_as_it_stands(&self, pair: (usize, usize), [(_, fa), (_, fb)]: [(&CachedBody, &Mat); 2], tol: f64) -> Option<(ContactDepth, usize)> {
+        let measured = self.measured.try_borrow().ok()?;
+        let (xa, xb, depth, cost) = measured.get(&pair)?;
+        (same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits()).then_some((*depth, *cost))
+    }
+
+    /// The pairs [`ContactGeometry::hits`] is about to measure where `frames` has them, measured on
+    /// several threads, each as it would be with all of `allowed` left to it. The walk takes them in
+    /// pair order and counts their work as it comes to them, so its answer, and where its budget runs
+    /// out, do not depend on the threads. A pair left out here is measured when the walk comes to it:
+    /// one not asked for once its members are found colliding, or past what `allowed` can pay.
+    fn measured_ahead(&self, frames: &[Mat], allowed: usize) -> Ahead {
+        struct Job<'g> {
+            pair: usize,
+            placed: [(&'g solidcraft_kernel::Body, &'g Mat); 2],
+            tol: f64,
+            /// The first pair of the same two members found colliding.
+            hit: Arc<AtomicUsize>,
+        }
+        let mut hits: BTreeMap<(MemberKey, MemberKey), Arc<AtomicUsize>> = BTreeMap::new();
+        let mut jobs: Vec<Job<'_>> = Vec::new();
+        for (pair, (a, b, ma, mb)) in self.pairs.iter().enumerate() {
+            let Some((placed, tol)) = self.placed_pair((*a, *b), frames) else { continue };
+            // The kernel tells a pair whose boxes are apart, or overlap by no more than `tol`, for no work.
+            let [xa, xb] = placed.map(|(body, frame)| world_box(body.exact_box, frame));
+            if !(xa.meets(&xb) && xa.may_penetrate(&xb, tol)) || self.measured_as_it_stands((*a, *b), placed, tol).is_some() {
+                continue;
+            }
+            let hit = hits.entry(member_pair(&ma.0, &mb.0)).or_insert_with(|| Arc::new(AtomicUsize::new(usize::MAX))).clone();
+            jobs.push(Job { pair, placed: placed.map(|(body, frame)| (&body.body, frame)), tol, hit });
+        }
+        if jobs.len() < 2 {
+            return Ahead::new();
+        }
+        #[cfg(test)]
+        if ONE_BY_ONE.with(Cell::get) {
+            return Ahead::new();
+        }
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_MEASURING_THREADS);
+        let spent = AtomicUsize::new(0);
+        let measured = solidcraft_kernel::map_on_threads(&jobs, threads, |job| {
+            if job.hit.load(Ordering::Relaxed) < job.pair || spent.load(Ordering::Relaxed) > allowed {
+                return None;
+            }
+            let [(a, fa), (b, fb)] = job.placed;
+            let mut remaining = allowed;
+            let depth = solidcraft_kernel::penetration_at(a, fa, b, fb, job.tol, &mut remaining);
+            let cost = allowed.saturating_sub(remaining);
+            spent.fetch_add(cost, Ordering::Relaxed);
+            if matches!(depth, Ok(Penetration::Bracket([lower, _])) if lower > job.tol) {
+                job.hit.fetch_min(job.pair, Ordering::Relaxed);
+            }
+            Some((depth, cost))
+        });
+        let ahead: Ahead = jobs.iter().zip(measured).filter_map(|(job, done)| Some((job.pair, done.flatten()?))).collect();
+        #[cfg(test)]
+        AHEAD.with(|c| c.set(c.get() + ahead.len()));
+        ahead
+    }
+
     /// Bracket the depth of the bodies of pair `i` in the given placement. A
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
     fn depth(&self, i: usize, frames: &[Mat], work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
+        self.depth_from(i, frames, work, budget, tolerance, None)
+    }
+
+    /// [`ContactGeometry::depth`], with what [`ContactGeometry::measured_ahead`] measured of the pair in
+    /// this placement, when it did, taken in place of asking the kernel.
+    fn depth_from(
+        &self,
+        i: usize,
+        frames: &[Mat],
+        work: &mut usize,
+        budget: usize,
+        tolerance: Option<f64>,
+        ahead: Option<(solidcraft_kernel::Result<Penetration>, usize)>,
+    ) -> Result<ContactDepth> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
-        let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
-            return Err(limit("invalid contact geometry pair"));
-        };
-        let tol = tolerance.unwrap_or(1e-4 * ba.size.max(bb.size).max(1.0));
-        if let Some((depth, cost)) = self.measured.try_borrow().ok().and_then(|m| {
-            m.get(&(*a, *b))
-                .filter(|(xa, xb, depth, _)| same_bits(xa, fa) && same_bits(xb, fb) && depth.tolerance.to_bits() == tol.to_bits())
-                .map(|k| (k.2, k.3))
-        }) {
-            if cost > budget.saturating_sub(*work) {
+        let Some((placed, own_tol)) = self.placed_pair((*a, *b), frames) else { return Err(limit("invalid contact geometry pair")) };
+        let tol = tolerance.unwrap_or(own_tol);
+        let allowed = budget.saturating_sub(*work);
+        if let Some((depth, cost)) = self.measured_as_it_stands((*a, *b), placed, tol) {
+            if cost > allowed {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));
             }
             *work += cost;
             return Ok(depth);
         }
-        let allowed = budget.saturating_sub(*work);
-        let mut remaining = allowed;
-        let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
-        let cost = allowed.saturating_sub(remaining);
+        let [(ba, fa), (bb, fb)] = placed;
+        let (depth, cost) = match ahead {
+            // More than is left now: the kernel would have stopped part way.
+            Some((_, cost)) if cost > allowed => (Ok(Penetration::WorkLimit), allowed),
+            Some(measured) => measured,
+            None => {
+                let mut remaining = allowed;
+                let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
+                (depth, allowed.saturating_sub(remaining))
+            }
+        };
         #[cfg(test)]
         MEASURED.with(|c| c.set(c.get() + usize::from(cost > 0)));
         *work += cost;
@@ -2516,6 +2611,9 @@ thread_local! {
 thread_local! {
     /// Pairs [`ContactGeometry::depth`] measured on the exact bodies (tests).
     static MEASURED: Cell<usize> = const { Cell::new(0) };
+    /// Pairs [`ContactGeometry::measured_ahead`] measured, and whether it measures none (tests).
+    static AHEAD: Cell<usize> = const { Cell::new(0) };
+    static ONE_BY_ONE: Cell<bool> = const { Cell::new(false) };
     /// Pairs of bodies [`ContactGeometry::flat_pair`] made flat parts of where they stand (tests).
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
     /// Whether every search on curved faces is taken as out of steps, with half the gap found (tests).

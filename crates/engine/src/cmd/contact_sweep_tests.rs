@@ -1472,6 +1472,74 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     }
 }
 
+/// A comb of three posts, two bodies apiece, and a rake whose three teeth a slider takes along x past
+/// and through them, two more teeth beside it, a plate under all: several pairs to measure at every
+/// position, some of the same two members, some of them hits.
+fn comb() -> (Session, ContactGeometry) {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, -10.0], [200.0, 100.0, 0.0], "new")]);
+    let post = |k: f64, z: f64| block([20.0 + 60.0 * k, 40.0, z], [30.0 + 60.0 * k, 50.0, z + 10.0], "new");
+    part(&mut s, "Comb", &[post(0.0, -1.0), post(1.0, -1.0), post(2.0, -1.0), post(0.0, 12.0), post(1.0, 12.0), post(2.0, 12.0)]);
+    for name in ["Base", "Comb"] {
+        let o = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": o, "grounded": true}));
+    }
+    // The teeth reach round the posts' boxes: an L whose box holds the post it passes.
+    let tooth = |k: f64| {
+        [
+            block([22.0 + 55.0 * k, 30.0, 2.0], [26.0 + 55.0 * k, 52.0, 6.0], "new"),
+            block([22.0 + 55.0 * k, 30.0, 6.0], [26.0 + 55.0 * k, 34.0, 20.0], "join"),
+        ]
+    };
+    part(&mut s, "Rake", &[tooth(0.0), tooth(1.0), tooth(2.0)].concat());
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Rake", "at": at, "name": "Joint"}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Base", "Comb", "Rake"]}));
+    let g = ContactGeometry::new(&s).unwrap();
+    run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+    (s, g)
+}
+
+/// Pairs measured on several threads give what measuring them one after another gives, to the bit: the
+/// hits and their depths, the work counted, and the budget running out at the same pair.
+#[test]
+fn pairs_measured_at_once_answer_as_one_by_one() {
+    let (mut s, g) = comb();
+    let one_by_one = |s: &Session, work: &mut usize, budget: usize, all: bool| {
+        super::ONE_BY_ONE.with(|c| c.set(true));
+        let answer = hit_bits(uncached(&g, |fresh| fresh.hits(s, work, budget, all)));
+        super::ONE_BY_ONE.with(|c| c.set(false));
+        answer
+    };
+    let ahead = || super::AHEAD.with(Cell::get);
+    let mut rng = Lcg(45_037);
+    let (mut errors, mut hits_found) = (0, 0);
+    for step in 0..60 {
+        drive(&mut s, json!((rng.draw() % 400) as f64 / 10.0 - 20.0));
+        // What the whole check takes, so that some budgets run out at each of its pairs.
+        let mut whole = 0;
+        one_by_one(&s, &mut whole, usize::MAX, true).unwrap();
+        let budget = if rng.draw().is_multiple_of(3) { usize::MAX } else { (rng.draw() as usize) % (whole + whole / 4 + 1) };
+        let all = !rng.draw().is_multiple_of(4);
+        let (mut new_work, mut old_work) = (0, 0);
+        let before = ahead();
+        let new = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut new_work, budget, all)));
+        assert!(all || ahead() == before, "the first hit alone is asked for: nothing is measured ahead");
+        let old = one_by_one(&s, &mut old_work, budget, all);
+        same(&new, &old, &format!("step {step}, budget {budget} of {whole}, all {all}"));
+        assert_eq!(new_work, old_work, "work at step {step}");
+        errors += usize::from(new.is_err());
+        hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        // The geometry that keeps what it measured answers the same.
+        let (mut kept_work, mut old_work) = (0, 0);
+        let kept = hit_bits(g.hits(&s, &mut kept_work, usize::MAX, true));
+        same(&kept, &one_by_one(&s, &mut old_work, usize::MAX, true), &format!("kept, step {step}"));
+        assert_eq!(kept_work, old_work, "kept work at step {step}");
+    }
+    assert!(errors > 5 && hits_found > 5, "{errors} errors, {hits_found} hits");
+    assert!(ahead() > 60, "{} measured ahead", ahead());
+}
+
 /// A budget that runs out at a pair held still runs out there as before, though the pair is not
 /// measured again: its work is counted all the same.
 #[test]
