@@ -301,6 +301,24 @@ fn solids_that_share_an_edge_are_not_closed_by_taking_facets_off_it() {
         assert_eq!(r.shells_sharing_edges, shells, "{name}: {r:?}");
     }
 
+    // A tetrahedron with three more on the sides of one of its faces, which has no other edge and
+    // faces one way: 290 mm³, and 587.5 came back.
+    let tetra = |corners: [V3; 4]| {
+        let facets = vec![[0, 1, 2], [0, 2, 3], [0, 3, 1], [1, 3, 2]];
+        (corners.to_vec(), facets)
+    };
+    let (a, b, c) = ([0.0; 3], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]);
+    let (points, triangles) = together(&[
+        tetra([a, b, [0.0, 0.0, 10.0], c]),
+        tetra([a, b, [5.0, -2.0, -5.0], [5.0, -5.0, -2.0]]),
+        tetra([a, c, [-5.0, 5.0, -2.0], [-2.0, 5.0, -5.0]]),
+        tetra([b, c, [7.0, 7.0, -5.0], [9.0, 9.0, -2.0]]),
+    ]);
+    let r = repaired(&points, &triangles).report;
+    assert!(!r.closed(), "{r:?}");
+    assert_eq!((r.crowded_edges, r.open_edges), (3, 0), "{r:?}");
+    assert_eq!(r.triangles_after, 16, "{r:?}");
+
     // The same with one facet missing: one of the top, far from the edge, and one at the edge,
     // which leaves it an odd number.
     for (name, (points, triangles)) in [

@@ -1127,6 +1127,9 @@ const MOST_HOLE: f64 = 0.25;
 /// the edge, an odd number is left and two run one way in a row; its other two sides are open
 /// edges.
 ///
+/// Edges like these can also go all round a part of a solid's boundary, a sheet of its own then
+/// that faces one way. It counts too, as no side of it is open.
+///
 /// A flap, a fin or a wall inside is no such sheet, and where solids run through each other, or
 /// stand face to face, the facets do not take turns.
 fn touching_edges(points: &[V3], tris: &[Tri]) -> BTreeSet<(u32, u32)> {
@@ -1162,38 +1165,52 @@ fn touching_edges(points: &[V3], tris: &[Tri]) -> BTreeSet<(u32, u32)> {
             }
         }
     }
-    // Of each sheet, its facets' doubled areas added up, and the same with their directions, which
-    // over a closed surface add up to nothing.
-    let mut sheets: HashMap<usize, (f64, V3)> = HashMap::new();
-    for (i, t) in tris.iter().enumerate() {
-        let n = area_vector(points, t[0], t[1], t[2]);
-        let (area, facing) = sheets.entry(root(&mut sheet, i)).or_default();
-        *area += dot(n, n).sqrt();
-        *facing = [facing[0] + n[0], facing[1] + n[1], facing[2] + n[2]];
-    }
-    let mut bounds_a_solid = |facet: usize| {
-        sheets
-            .get(&root(&mut sheet, facet))
-            .is_some_and(|(area, facing)| dot(*facing, *facing).sqrt() <= MOST_HOLE * area)
-    };
     let facet_missing = |(a, b): (u32, u32)| match (open.get(&a), open.get(&b)) {
         (Some(from_a), Some(from_b)) => !from_a.is_disjoint(from_b),
         _ => false,
     };
-    let mut touching = BTreeSet::new();
-    for (edge, round) in rounds {
-        let next = round.iter().cycle().skip(1);
-        let in_a_row = round.iter().zip(next).filter(|(x, y)| x.1 == y.1).count();
-        let take_turns = match round.len() {
-            0..=2 => false,
-            n if n.is_multiple_of(2) => in_a_row == 0,
-            _ => in_a_row == 1 && facet_missing(edge),
-        };
-        if take_turns && round.iter().all(|(facet, _)| bounds_a_solid(*facet)) {
-            touching.insert(edge);
-        }
+    // The edges where the facets take turns, those with a round of two among them.
+    let in_turns: BTreeSet<_> = rounds
+        .iter()
+        .filter(|(edge, round)| {
+            let next = round.iter().cycle().skip(1);
+            match round.iter().zip(next).filter(|(x, y)| x.1 == y.1).count() {
+                0 => !round.is_empty(),
+                1 => round.len() > 2 && facet_missing(*edge),
+                _ => false,
+            }
+        })
+        .map(|(edge, _)| *edge)
+        .collect();
+    // Of each sheet, its facets' doubled areas added up, the same with their directions, which
+    // over a closed surface add up to nothing, and whether it is open at some edge.
+    let mut sheets: HashMap<usize, (f64, V3, bool)> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        let n = area_vector(points, t[0], t[1], t[2]);
+        let (area, facing, is_open) = sheets.entry(root(&mut sheet, i)).or_default();
+        *area += dot(n, n).sqrt();
+        *facing = [facing[0] + n[0], facing[1] + n[1], facing[2] + n[2]];
+        *is_open |= sides(*t).into_iter().any(|(a, b)| {
+            let side = key(a, b);
+            uses.get(&side) != Some(&2) && !in_turns.contains(&side)
+        });
     }
-    touching
+    let mut bounds_a_solid = |facet: usize| {
+        sheets
+            .get(&root(&mut sheet, facet))
+            .is_some_and(|(area, facing, is_open)| {
+                !is_open || dot(*facing, *facing).sqrt() <= MOST_HOLE * area
+            })
+    };
+    rounds
+        .iter()
+        .filter(|(edge, round)| {
+            round.len() > 2
+                && in_turns.contains(edge)
+                && round.iter().all(|(facet, _)| bounds_a_solid(*facet))
+        })
+        .map(|(edge, _)| *edge)
+        .collect()
 }
 
 /// Every edge of more than two facets but those in `touching` left with two: of the facets that
