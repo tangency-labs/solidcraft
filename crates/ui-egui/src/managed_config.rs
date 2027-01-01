@@ -68,7 +68,7 @@ fn read_capped(path: &std::path::Path, cap: usize) -> Result<Vec<u8>, String> {
 pub(crate) fn save(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("cache has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    solidcraft_io::safe_write::write_atomic(path, bytes, false).map_err(|e| e.to_string())
+    solidcraft_engine::io::safe_write::write_atomic(path, bytes, false).map_err(|e| e.to_string())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
