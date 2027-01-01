@@ -4071,6 +4071,59 @@ mod native {
     }
 
     #[test]
+    fn closed_view_subscription_preserves_separate_design_listener() {
+        let f = Fixture::new("i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "design@0.1", "view@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["entries"] = json!([
+            {"name":"make","effect":"read","input_schema":{"type":"object"}},
+            {"name":"refresh","effect":"read","input_schema":{"type":"object"}}
+        ]);
+        m["runtime"]["listeners"] = json!([
+            {"entry":"make","on":["design.changed"]},
+            {"entry":"refresh","on":["view.changed"]}
+        ]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        for open in [None, Some(BTreeSet::new())] {
+            s.plugin_state.listener_open_plugins = open;
+            s.plugin_state.listener_data = Default::default();
+            view_notifications(&mut s, Some(token.clone()), true, &[], true);
+            assert_eq!(s.plugin_state.listener_data["sample.make"], json!({"design":token}));
+            assert!(!s.plugin_state.listener_data.contains_key("sample.refresh"));
+            assert!(s.plugin_state.listener_failures.is_empty(), "{:?}", s.plugin_state.listener_failures);
+        }
+    }
+
+    #[test]
+    fn view_listeners_run_only_while_open() {
+        let f = Fixture::new("i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store");
+        let mut m = manifest();
+        m["capabilities"] = json!(["commands@0.2", "view@0.1"]);
+        m["runtime"]["commands"] = json!([]);
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        m["runtime"]["listeners"] = json!([{"entry":"make","on":["view.changed"]}]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let mut s = Session::default();
+        f.install(&mut s, json!({}));
+        let token = s.design_token();
+        view_notifications(&mut s, Some(token.clone()), false, &[], true);
+        assert!(s.plugin_state.listener_data.is_empty());
+        s.plugin_state.listener_open_plugins = Some(BTreeSet::from(["sample".into()]));
+        view_notifications(&mut s, Some(token.clone()), false, &[], true);
+        assert_eq!(s.plugin_state.listener_data["sample.make"], json!({"design":token}));
+        s.plugin_state.listener_data = Default::default();
+        view_notifications(&mut s, Some(token.clone()), true, &[], false);
+        assert!(s.plugin_state.listener_data.is_empty());
+        s.plugin_state.listener_open_plugins = Some(BTreeSet::new());
+        view_notifications(&mut s, Some(token), false, &[], true);
+        assert!(s.plugin_state.listener_data.is_empty());
+    }
+
+    #[test]
     fn linked_file_listeners_name_observed_and_read_sources_without_changing_legacy_payloads() {
         let f = Fixture::new("i32.const 4 local.get 2 i32.store i32.const 8 local.get 3 i32.store");
         let mut m = manifest();
@@ -5353,7 +5406,8 @@ mod native {
     }
 
     /// A last failed run belongs to the package that ran: after the plugin is replaced or removed,
-    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing.
+    /// its panel and `plugin.last_failure` do not report it. A dry run installs nothing. So do its
+    /// listeners' failures (shown in Preferences and its panels) and what they returned.
     #[test]
     fn replacing_or_removing_a_plugin_forgets_its_last_failed_run() {
         let f = Fixture::new("call $box");
@@ -5368,16 +5422,27 @@ mod native {
         let fail = |s: &mut Session| {
             for plugin in ["sample", "another"] {
                 s.plugin_state.run_failures.record(plugin, "make", "an earlier trap");
+                s.plugin_state.listener_failures.insert(plugin.into(), "watch: an earlier trap".into());
+                s.plugin_state.listener_entry_failures.entry(plugin.into()).or_default().insert("watch".into(), "an earlier trap".into());
+                std::sync::Arc::make_mut(&mut s.plugin_state.listener_data).insert(format!("{plugin}.watch"), json!(1));
             }
+        };
+        let kept = |s: &Session| {
+            let state = &s.plugin_state;
+            let mut kept: Vec<String> = state.listener_failures.keys().chain(state.listener_entry_failures.keys()).cloned().collect();
+            kept.extend(state.listener_data.keys().cloned());
+            kept
         };
         fail(&mut s);
         s.execute("plugin.install", &json!({"path":zip,"replace":true,"dry_run":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_some(), "a dry run replaces nothing");
         s.execute("plugin.install", &json!({"path":zip,"replace":true})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "replaced");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "replaced");
         fail(&mut s);
         s.execute("plugin.remove", &json!({"id":"sample","remove_user_data":false})).unwrap();
         assert!(s.plugin_state.run_failures.get("sample").is_none(), "removed");
+        assert_eq!(kept(&s), ["another", "another", "another.watch"], "removed");
         assert!(s.plugin_state.run_failures.get("another").is_some(), "another plugin keeps its own");
         std::fs::remove_dir_all(&f.0).unwrap();
     }
