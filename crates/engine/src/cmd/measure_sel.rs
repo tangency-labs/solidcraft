@@ -1398,8 +1398,9 @@ fn resolve_pick(st: &solidcraft_doc::ModelState, face: bool, value: &Value) -> s
             Some(i) => i,
             None => solidcraft_doc::appearance::face_index_at(b, point).ok_or_else(|| format!("no face of '{body}' at the picked point"))?,
         };
-        // A number the body has no face for would be measured as a face of no area.
-        if face_tris(&m, index).is_empty() {
+        // A number the body has no face for would be measured as a face of no area. One of its
+        // faces the display mesh left out is still measured on its surface.
+        if index >= b.body.face_count() && face_tris(&m, index).is_empty() {
             return Err(format!("'{body}' has no face {index}"));
         }
         let index = m.surface_patch(index).first().copied().unwrap_or(index);
