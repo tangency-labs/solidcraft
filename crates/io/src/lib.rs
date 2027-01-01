@@ -55,6 +55,7 @@ pub use design::design_content_sha256;
 pub use design::design_stamp_facts;
 pub use design::design_stamp_facts_file;
 pub use design::design_text;
+pub use design::exceeds_expanded_limits;
 pub use design::file_kind;
 pub use design::has_design_provenance;
 pub use design::has_form_recovery_draft;
@@ -89,7 +90,6 @@ pub use design::read_design_with_stale_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
-pub use design::read_stale_model;
 pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
@@ -107,6 +107,7 @@ pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
 pub use design::{DesignPreview, PreviewInstance};
+pub use design::{read_kept_model, read_kept_on_solidcore, read_kept_on_solidcore_bytes, read_stale_model};
 pub use formats::Format;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -127,7 +128,12 @@ mod native_cad;
 pub use native_cad::CadmpegOptions;
 pub use native_cad::CouplingForm;
 pub use native_cad::DecalPlan;
+pub use native_cad::Exported;
+pub use native_cad::FileJoint;
+pub use native_cad::FileSide;
+pub use native_cad::FileValue;
 pub use native_cad::Hidden;
+pub use native_cad::JointSetting;
 pub use native_cad::NATIVE_CAD_EXTS;
 pub use native_cad::NativeDesign;
 pub use native_cad::OpticsPlan;
@@ -136,6 +142,7 @@ pub use native_cad::Simulation;
 pub use native_cad::SurfaceMap;
 pub use native_cad::SurfacePlan;
 pub use native_cad::USD_EXTS;
+pub use native_cad::WrittenJoint;
 pub use native_cad::cad_extension;
 pub use native_cad::cadmpeg_export;
 pub use native_cad::cadmpeg_iges_records;
@@ -146,6 +153,7 @@ pub use native_cad::is_creo_path;
 pub use native_cad::is_freecad_path;
 pub use native_cad::is_native_cad_path;
 pub use native_cad::is_usd_path;
+pub use native_cad::match_joints;
 pub use native_cad::named_origin;
 pub use native_cad::native_cad_design;
 pub use native_cad::native_cad_history;
@@ -154,7 +162,9 @@ pub use native_cad::native_cad_shapeless_sketches;
 pub use native_cad::native_cad_sketches;
 pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
+pub use native_cad::read_usd_joints;
 pub use native_cad::usd_from_design;
+pub use native_cad::usd_joint_values;
 pub use native_cad::usd_records;
 pub use native_cad::{NativeHistory, NativeSketches};
 pub use native_cad::{dialog_extensions, dialog_last_extensions, dialog_patterns};
@@ -370,7 +380,7 @@ use cad_values::Vec3;
 use solidcraft_doc::{Document, Metadata, ModelState};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{MassProperties, Mesh, weld_distance};
-use solidcraft_kernel::{Ap242Edition, CurveSet, StepReadMode};
+use solidcraft_kernel::{Ap242Edition, CurveSet, LengthUnit, StepReadMode};
 
 static SOURCE_COMMIT: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -1676,6 +1686,17 @@ pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], a
     triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
 }
 
+/// What an export says of the welded mesh of body `name`: the defect `note` tells of, if any. A body
+/// with no facet left in the file is told as skipped, as one that could not be meshed is, so that
+/// the replies count it among the bodies left out.
+fn welded_note(name: &str, note: Option<String>, positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    if has_surviving_facets(positions, triangles, as_f32) {
+        return note.map(|note| format!("{name}: {note}"));
+    }
+    let why = note.unwrap_or_else(|| "its mesh has no triangle to write".into());
+    Some(format!("{name}: skipped: {why}"))
+}
+
 /// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
 pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
     bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
@@ -2138,9 +2159,7 @@ fn prepare_grouped_mesh(
         let source: Vec<u32> = (0..count).collect();
         let (positions, triangles, origin, _, _, note) =
             weld_closed_lines(&m.positions, raw_tris, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
-        if let Some(note) = note {
-            n.push(format!("{}: {note}", b.name));
-        }
+        n.extend(welded_note(&b.name, note, &positions, &triangles, false));
         Ok(((positions, triangles, origin, raw_tri_faces.to_vec()), n))
     })?;
 
@@ -2663,6 +2682,15 @@ fn exact_bodies_named<'a>(
     Ok((exact, notes))
 }
 
+/// What a STEP file says of itself, with the same model in each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepForm {
+    /// The AP242 edition the file declares.
+    pub edition: Ap242Edition,
+    /// The unit the file states its lengths in.
+    pub length_unit: LengthUnit,
+}
+
 /// An edge shorter than this (mm) gets a warning in a STEP export ([`tiny_edges_note`]).
 /// Bodies whose edges went down to 0.0002 mm came out of OpenCascade's mesher with open edges
 /// where the same bodies' 3MF was closed (#37033). A thousandth of a millimetre leaves a margin
@@ -2715,14 +2743,8 @@ fn tiny_edges_in_products(products: &[solidcraft_kernel::ExportProduct], start: 
 /// Write each selected body (all when `bodies` is empty) as its own STEP product under one
 /// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
 /// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
-pub fn export_step_products(
-    state: &ModelState,
-    bodies: &[String],
-    name: &str,
-    meta: &Metadata,
-    edition: Ap242Edition,
-) -> Result<(Vec<u8>, Vec<String>)> {
-    export_step_products_with_curves(state, bodies, &[], name, meta, edition)
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata, form: StepForm) -> Result<(Vec<u8>, Vec<String>)> {
+    export_step_products_with_curves(state, bodies, &[], name, meta, form)
 }
 
 /// [`export_step_products`] with the curves of sketches, placed as the bodies are, in the top
@@ -2733,7 +2755,7 @@ pub fn export_step_products_with_curves(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, mut notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
@@ -2754,7 +2776,7 @@ pub fn export_step_products_with_curves(
         bodies: vec![ExportBody { name: b.name.clone(), body: body.as_ref(), color: b.body.color() }],
         children: Vec::new(),
     }));
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &[curves.to_vec()], 0, &header)?.into_bytes(), notes))
 }
 
@@ -2767,7 +2789,7 @@ pub type StepFaceNames = FaceNames;
 /// Resolve face references on the exported bodies before writing anything. With `persistent`,
 /// every face that `names` leaves out is named by its persistent name
 /// ([`solidcraft_doc::naming::face_names`], what `model.faces` lists); `names` wins where it
-/// names a face. With neither, the faces are unnamed. The file declares `edition`.
+/// names a face. With neither, the faces are unnamed. The file is written as `form` says.
 pub fn export_named_step(
     state: &ModelState,
     bodies: &[String],
@@ -2775,9 +2797,9 @@ pub fn export_named_step(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, edition)
+    export_named_step_with_curves(state, bodies, &[], names, persistent, name, meta, form)
 }
 
 /// [`export_named_step`] with the curves of sketches beside the bodies, placed as they are.
@@ -2790,11 +2812,11 @@ pub fn export_named_step_with_curves(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let names = (persistent || !names.is_empty()).then_some((names, persistent));
     let bodies = selected_beside(state, bodies, curves)?;
-    export_step_bodies(&bodies, curves, name, meta, edition, names, None).map(|(bytes, notes, _)| (bytes, notes))
+    export_step_bodies(&bodies, curves, name, meta, form, names, None).map(|(bytes, notes, _)| (bytes, notes))
 }
 
 /// A flat STEP export of the given bodies (all when `bodies` is empty) with the model annotations'
@@ -2811,7 +2833,7 @@ pub fn export_step_with_pmi(
     persistent: bool,
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     annotations: &solidcraft_doc::annotations::Annotations,
     sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
     units: &str,
@@ -2822,8 +2844,49 @@ pub fn export_step_with_pmi(
         None => persistent.then_some((&none, true)),
     };
     let bodies = selected_beside(state, bodies, curves)?;
-    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, edition, names, Some((annotations, sketches, units)))?;
+    let (bytes, notes, report) = export_step_bodies(&bodies, curves, name, meta, form, names, Some((annotations, sketches, units)))?;
     Ok((bytes, notes, report.unwrap_or_default()))
+}
+
+/// What [`export_step_with_pmi`] says it left out, without writing the file: the same notes and
+/// report, and the same refusal of a name in `names`. The kernel's writer does not run.
+pub fn step_pmi_report(
+    state: &ModelState,
+    bodies: &[String],
+    curves: &[CurveSet],
+    names: &StepFaceNames,
+    annotations: &solidcraft_doc::annotations::Annotations,
+    sketches: &[solidcraft_doc::sketch_pmi::SketchPmi],
+    units: &str,
+) -> Result<(Vec<String>, PmiReport)> {
+    let (bodies, notes) = exact_bodies(&selected_beside(state, bodies, curves)?, "STEP", !curves.is_empty())?;
+    named_faces(&bodies, names)?;
+    Ok((notes, step_pmi::step_pmi(annotations, sketches, units, &bodies).1))
+}
+
+/// The faces of `bodies` that `names` names, by body and face index, each with its name. A body
+/// outside the export, a face it does not have and a name that is empty or ambiguous are refused.
+fn named_faces<'a>(bodies: &[&solidcraft_doc::ModelBody], names: &'a StepFaceNames) -> Result<std::collections::BTreeMap<(usize, usize), &'a str>> {
+    let mut resolved = std::collections::BTreeMap::new();
+    let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    for (body, wanted) in names {
+        let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
+        let placed = bodies.get(index).ok_or(IoError::Empty)?;
+        let refs = solidcraft_doc::naming::face_names(placed);
+        let mut seen = std::collections::BTreeSet::new();
+        for (face, reference) in refs.iter().enumerate() {
+            if let Some(label) = wanted.get(reference) {
+                if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
+                    return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
+                }
+                resolved.insert((index, face), label.as_str());
+            }
+        }
+        if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
+            return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
+        }
+    }
+    Ok(resolved)
 }
 
 fn export_step_bodies(
@@ -2831,12 +2894,12 @@ fn export_step_bodies(
     curves: &[CurveSet],
     name: &str,
     meta: &Metadata,
-    edition: Ap242Edition,
+    form: StepForm,
     names: Option<(&StepFaceNames, bool)>,
     pmi: Option<(&solidcraft_doc::annotations::Annotations, &[solidcraft_doc::sketch_pmi::SketchPmi], &str)>,
 ) -> Result<(Vec<u8>, Vec<String>, Option<PmiReport>)> {
     let (bodies, mut notes) = exact_bodies(selected, "STEP", !curves.is_empty())?;
-    let header = solidcraft_kernel::StepHeader { edition, ..step_header(format!("{name}.step"), meta) };
+    let header = solidcraft_kernel::StepHeader { edition: form.edition, length_unit: form.length_unit, ..step_header(format!("{name}.step"), meta) };
     let exchange: Vec<std::borrow::Cow<'_, solidcraft_kernel::Body>> =
         bodies.iter().map(|b| b.exchange_body()).collect::<std::result::Result<_, _>>()?;
     notes.extend(bodies.iter().zip(&exchange).filter_map(|(b, body)| tiny_edges_note(&b.name, body)));
@@ -2849,28 +2912,7 @@ fn export_step_bodies(
         return Ok((solidcraft_kernel::step_export_bodies(&exported, &header)?.into_bytes(), notes, None));
     }
     let persistent = names.is_some_and(|(_, persistent)| persistent);
-    let names = names.map(|(names, _)| names);
-    let mut resolved = std::collections::BTreeMap::new();
-    if let Some(names) = names {
-        let by_body: std::collections::BTreeMap<_, _> = bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
-        for (body, wanted) in names {
-            let index = *by_body.get(body.as_str()).ok_or_else(|| IoError::Invalid(format!("STEP face names: body {body} is outside the export")))?;
-            let placed = bodies.get(index).ok_or(IoError::Empty)?;
-            let refs = solidcraft_doc::naming::face_names(placed);
-            let mut seen = std::collections::BTreeSet::new();
-            for (face, reference) in refs.iter().enumerate() {
-                if let Some(label) = wanted.get(reference) {
-                    if label.trim().is_empty() || label.chars().any(char::is_control) || reference.is_empty() || !seen.insert(reference) {
-                        return Err(IoError::Invalid(format!("STEP face names: invalid name or ambiguous reference on {body}, face {reference}")));
-                    }
-                    resolved.insert((index, face), label.as_str());
-                }
-            }
-            if let Some(missing) = wanted.keys().find(|key| !seen.contains(key)) {
-                return Err(IoError::Invalid(format!("STEP face names: body {body} has no face {missing}")));
-            }
-        }
-    }
+    let resolved = names.map(|(names, _)| named_faces(&bodies, names)).transpose()?.unwrap_or_default();
     let (pmi, report) = match pmi {
         Some((annotations, sketches, units)) => {
             let (pmi, report) = step_pmi::step_pmi(annotations, sketches, units, &bodies);
@@ -3681,9 +3723,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
     let source: Vec<u32> = (0..n).collect();
     let (positions, triangles, origin, _, _, note) =
         weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
-    if let Some(note) = note {
-        notes.push(format!("{}: {note}", b.name));
-    }
+    notes.extend(welded_note(&b.name, note, &positions, &triangles, !tagged));
     Ok((positions, triangles, origin))
 }
 
@@ -3751,13 +3791,13 @@ pub struct StepAssemblyOptions {
     /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
     /// names for downstream CAE/EM tools (#31153).
     pub instance_suffix: bool,
-    /// The AP242 edition the file declares.
-    pub edition: Ap242Edition,
+    /// The edition and the length unit the file is written in.
+    pub form: StepForm,
 }
 
 impl Default for StepAssemblyOptions {
     fn default() -> Self {
-        Self { instance_suffix: true, edition: Ap242Edition::default() }
+        Self { instance_suffix: true, form: StepForm::default() }
     }
 }
 
@@ -3885,7 +3925,11 @@ pub fn step_assembly_from(
         }
     };
     notes.extend(tiny_edges_in_products(&products, start));
-    let mut header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let mut header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     // A part's file says which part it is, and has the design's author.
     if let StepAssemblyRoot::Part { component, .. } = root
         && let Some(part) = doc.components.iter().find(|c| c.id == component)
@@ -3893,7 +3937,8 @@ pub fn step_assembly_from(
         header = solidcraft_kernel::StepHeader {
             author: header.author,
             organization: header.organization,
-            edition: options.edition,
+            edition: options.form.edition,
+            length_unit: options.form.length_unit,
             ..step_header(header.file_name, &part.metadata)
         };
     }
@@ -4032,7 +4077,11 @@ pub fn step_assembly_of(
         root.children = content.children;
         *set = own;
     }
-    let header = solidcraft_kernel::StepHeader { edition: options.edition, ..step_header(format!("{name}.step"), &doc.metadata) };
+    let header = solidcraft_kernel::StepHeader {
+        edition: options.form.edition,
+        length_unit: options.form.length_unit,
+        ..step_header(format!("{name}.step"), &doc.metadata)
+    };
     Ok((solidcraft_kernel::step_export_products_with_curves(&products, &sets, 0, &header)?.into_bytes(), notes))
 }
 
@@ -5428,6 +5477,24 @@ mod tests {
         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
     }
 
+    /// (#36380 review) With a solid per face too, a body whose triangles all go when they are welded (two
+    /// that lie on each other, facing apart) is told as skipped, as in the plain STL: the reply counts it
+    /// among the bodies left out and not in what the row takes. Before, only the weld's own note was told.
+    #[test]
+    fn a_body_left_without_triangles_is_told_as_skipped_with_a_solid_per_face() {
+        let (_, m) = model();
+        let mut state = (*m.state()).clone();
+        let corners = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let mut folded = state.bodies[0].clone();
+        folded.name = "Folded".into();
+        folded.body = solidcraft_kernel::mesh_body(&corners, &[[0, 1, 2], [0, 2, 1]]).unwrap();
+        state.bodies.push(folded);
+        let (bytes, notes) = export_stl_face_solids(&state, &[], MeshQuality::Standard).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("Folded: skipped: ")), "{notes:?}");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("solid ") && !text.contains("solid Folded"), "the other body alone is written");
+    }
+
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out
     /// with a note naming it; when every body asked for is a mesh, the refusal names them.
     #[test]
@@ -5453,11 +5520,11 @@ mod tests {
         let solid_body = st.bodies.iter().find(|b| b.name == solid).unwrap();
         let face = solidcraft_doc::naming::face_names(solid_body)[0].clone();
         let names = [(solid.clone(), [(face.clone(), "outer".to_string())].into())].into();
-        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).unwrap();
+        let (bytes, notes) = export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).unwrap();
         assert_eq!(String::from_utf8(bytes).unwrap().matches("ADVANCED_FACE('outer',").count(), 1);
         assert!(matches!(notes.as_slice(), [note] if note.starts_with(&format!("{mesh}: skipped: "))));
         let names = [(mesh, [(face, "outer".to_string())].into())].into();
-        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), Ap242Edition::default()).is_err());
+        assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default(), StepForm::default()).is_err());
     }
 
     /// A body with edges of 0.0002 mm gets one warning from every STEP export, which names it,
@@ -5469,8 +5536,8 @@ mod tests {
         let every_step = |doc: &Document, st: &ModelState| {
             let meta = Metadata::default();
             let flat = export_with_parts_noted(st, &[], &[], Format::STEP, "t", &meta, MeshQuality::Standard, None).unwrap().1;
-            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, Ap242Edition::default()).unwrap().1;
-            let products = export_step_products(st, &[], "t", &meta, Ap242Edition::default()).unwrap().1;
+            let named = export_named_step(st, &[], &StepFaceNames::new(), true, "t", &meta, StepForm::default()).unwrap().1;
+            let products = export_step_products(st, &[], "t", &meta, StepForm::default()).unwrap().1;
             let assembly = step_assembly(doc, st, "t").unwrap().1;
             [flat, named, products, assembly]
         };
@@ -5799,7 +5866,7 @@ mod tests {
 
         let flat = export(&st, &[], Format::STEP, "ball").unwrap();
         check_step("flat", &flat);
-        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, Ap242Edition::default()).unwrap();
+        let (prods, _) = export_step_products(&st, &[], "ball", &doc.metadata, StepForm::default()).unwrap();
         check_step("products", &prods);
         let (asm, _) = step_assembly_with_options(&doc, &st, "ball", StepAssemblyOptions::default()).unwrap();
         check_step("assembly", &asm);

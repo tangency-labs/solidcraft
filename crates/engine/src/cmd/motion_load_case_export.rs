@@ -26,7 +26,7 @@ pub(super) const HEADER: &str = "time_s,source,name,fx_n,fy_n,fz_n,mx_nm,my_nm,m
 /// A text as one CSV field. A spreadsheet reads a text that starts with `=`, `+`, `-`, `@`, a tab
 /// or a carriage return as a formula, so such a text gets a `'` in front (the OWASP advice). Only
 /// the text fields come through here: the numbers keep their sign (`-1.5`).
-pub(super) fn field(text: &str) -> String {
+pub(in crate::cmd::motion_simulate) fn field(text: &str) -> String {
     let text = if text.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{text}") } else { text.to_string() };
     if text.contains([',', '"', '\n', '\r']) { format!("\"{}\"", text.replace('"', "\"\"")) } else { text }
 }

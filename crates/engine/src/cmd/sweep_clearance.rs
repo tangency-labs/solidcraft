@@ -1077,7 +1077,7 @@ pub(super) fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_ke
 
 /// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
 /// be told, with why.
-fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+pub(super) fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
     parts_share_volume(std::slice::from_ref(a), b)
 }
 

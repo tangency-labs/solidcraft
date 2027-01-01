@@ -38,6 +38,7 @@ fn schemas_and_the_key_check_agree() {
             "objects",
             "path",
             "quality",
+            "side_by_side",
             "single_instance",
             "slicer",
             "solids",
@@ -257,6 +258,9 @@ fn replies_match_the_output_schema() {
         assert_eq!(keys(&r), ["bytes", "format", "path", "print_faces"].map(String::from).into(), "{p}: {r}");
         assert_eq!(r["print_faces"], json!(["Block"]), "{p}");
     }
+    let r = s.execute("file.save_mesh", &json!({"path": at("t.stl"), "side_by_side": true})).unwrap();
+    matches(&r);
+    assert_eq!(keys(&r), ["bytes", "format", "path", "print_faces", "side_by_side"].map(String::from).into(), "{r}");
     s.execute("body.print_face", &json!({"body": "Block"})).unwrap();
 
     // A misspelt key runs in warn and says so; the reply still matches. Strict refuses it.
@@ -318,6 +322,7 @@ fn the_reply_type_serializes_as_before() {
         units: None,
         solid_groups: Vec::new(),
         print_faces: Vec::new(),
+        side_by_side: None,
         warnings: Vec::new(),
         delivery,
         param_warnings: Vec::new(),
@@ -353,6 +358,7 @@ fn the_one_window_setting_goes_beside_the_slicer() {
         units: None,
         solid_groups: Vec::new(),
         print_faces: Vec::new(),
+        side_by_side: None,
         warnings: Vec::new(),
         delivery: SlicerDelivery {
             slicer: Some("OrcaSlicer".into()),

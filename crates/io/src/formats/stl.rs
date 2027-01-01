@@ -36,7 +36,7 @@ pub(super) static BINARY: WriteKind = WriteKind {
     reply: "StlBinary",
     label: "STL",
     extension: "stl",
-    takes: &["flat_faces", "lay_on_print_faces", "units", "visible_only"],
+    takes: &["flat_faces", "lay_on_print_faces", "side_by_side", "units", "visible_only"],
     thumbnail: false,
     writer: &Stl { binary: true },
     cadmpeg: None,
@@ -52,6 +52,7 @@ pub(super) static ASCII: WriteKind = WriteKind {
         "lay_on_print_faces",
         "named_selections",
         "require_named_faces",
+        "side_by_side",
         "solids",
         "units",
         "unnamed_solid",
@@ -93,19 +94,14 @@ impl FormatWriter for Stl {
         let (items, notes) = crate::per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
             let (m, mut n) = crate::body_mesh(b, body, what.quality)?;
             let (positions, triangles, note) = crate::weld_body_mesh(&b.body, &m.positions, &m.triangles, self.binary);
-            if let Some(note) = note {
-                n.push(format!("{}: {note}", b.name));
-            } else if self.binary {
-                let survives = if what.mm_per_unit == 1.0 {
-                    crate::has_surviving_facets(&positions, &triangles, true)
-                } else {
-                    let scaled = cad_geom::export_mesh::scaled_positions(&positions, what.mm_per_unit);
-                    crate::has_surviving_facets(&scaled, &triangles, true)
-                };
-                if !survives {
-                    n.push(format!("{}: every triangle collapsed at 32-bit float precision; no facets written", b.name));
-                }
-            }
+            let scaled;
+            let written = if what.mm_per_unit == 1.0 {
+                &positions
+            } else {
+                scaled = cad_geom::export_mesh::scaled_positions(&positions, what.mm_per_unit);
+                &scaled
+            };
+            n.extend(crate::welded_note(&b.name, note, written, &triangles, self.binary));
             Ok((Mesh { positions, triangles, ..Mesh::default() }, n))
         })?;
         let meshes: Vec<Mesh> = items.into_iter().map(|(_, m)| m).collect();
