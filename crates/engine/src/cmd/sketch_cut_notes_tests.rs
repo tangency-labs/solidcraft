@@ -657,6 +657,22 @@ fn a_piece_beyond_another_one_moved_out_of_line_is_bent_too() {
     }
 }
 
+/// A Trim takes the middle of the side away, where a notch is drawn: a bend stays on each piece left.
+#[test]
+fn a_trim_of_the_middle_leaves_a_bend_on_each_piece() {
+    let mut s = sheet();
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 10, 0]], "height": 25, "name": "Lip"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    for (id, points) in [("n1", [[100, 20], [90, 20]]), ("n2", [[90, 20], [90, 40]]), ("n3", [[90, 40], [100, 40]])] {
+        run(&mut s, "sketch.line", json!({"points": points, "ids": [id]}));
+    }
+    let reply = run(&mut s, "sketch.trim", json!({"curve": "r", "at": [100, 30]}));
+    assert!(warnings(&reply).is_empty(), "{reply}");
+    run(&mut s, "sketch.finish", json!({}));
+    all_built(&s);
+    assert_eq!(bends(&mut s), [20.0, 20.0]);
+}
+
 /// Another value changed, the flange stays on the whole side. Its edges sent again say which pieces it stands on: one of
 /// them, or both, which are one bend again.
 #[test]
