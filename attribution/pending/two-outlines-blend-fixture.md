@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/two-outlines-blend-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: two blocks and a blend surface between their outlines, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
