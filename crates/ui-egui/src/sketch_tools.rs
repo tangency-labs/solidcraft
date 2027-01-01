@@ -76,6 +76,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.slot.arc_three_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.slot.arc_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.fit_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
+    ToolModifiers { tool: FREEHAND, scopes: NONE, bindings: &[], audit: Audit::VerifiedNoOp },
     ToolModifiers { tool: "sketch.spline.control_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.control_point_5", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.text", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -155,6 +156,9 @@ thread_local! {
     /// last point is on screen.
     static TRIM_REMOVED: RefCell<Vec<Vec<Vec2>>> = const { RefCell::new(Vec::new()) };
     static TRIM_LAST: Cell<Option<Pos2>> = const { Cell::new(None) };
+    /// A Free Draw stroke: where it was pressed and where its last point is, on screen.
+    static FREEHAND_PRESS: Cell<Option<Pos2>> = const { Cell::new(None) };
+    static FREEHAND_LAST: Cell<Option<Pos2>> = const { Cell::new(None) };
 }
 
 /// Screen distance the pointer moves before a Trim drag's path takes another point.
@@ -256,6 +260,105 @@ pub fn trim_drag_end(app: &mut SolveApp) -> bool {
     }
     let _ = app.run("sketch.trim.path", json!({"points": points}));
     true
+}
+
+/// The Free Draw tool's command: a stroke drawn by press and drag becomes one smooth spline.
+pub(crate) const FREEHAND: &str = "sketch.spline.freehand";
+/// Screen distance the pointer moves before a Free Draw stroke takes another point.
+const FREEHAND_STEP_PX: f32 = 4.0;
+/// Most points a Free Draw stroke keeps (the command's limit).
+const FREEHAND_MAX: usize = 10_000;
+/// Fewest points of a stroke: a press that barely moved draws nothing.
+const FREEHAND_MIN: usize = 3;
+/// How far (screen pixels) the spline may stray from the stroke: the fit's tolerance at the
+/// view's zoom, so a stroke is smoothed by what the eye sees and not by a fixed length.
+const FREEHAND_TOLERANCE_PX: f64 = 2.5;
+/// A stroke let go this near (screen pixels) its start closes on it.
+const FREEHAND_CLOSE_PX: f32 = 14.0;
+/// Fewest points of a stroke that can close: a short flick near its start stays open.
+const FREEHAND_CLOSE_MIN: usize = 10;
+/// The tolerance range `sketch.spline.freehand` takes (mm).
+const FREEHAND_TOLERANCE_MM: (f64, f64) = (1e-4, 10.0);
+
+/// A press and drag with Free Draw starts a stroke at `press`; true when it started one. The
+/// start takes the sketch snap, so a stroke can begin on an existing point.
+pub fn freehand_drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
+    let Some(start) = sketch_point_at(app, proj, press) else { return false };
+    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == FREEHAND) else { return false };
+    tool.pts = vec![start];
+    FREEHAND_PRESS.with(|c| c.set(Some(press)));
+    FREEHAND_LAST.with(|c| c.set(Some(press)));
+    true
+}
+
+/// The Free Draw stroke reaches `pos`.
+pub fn freehand_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
+    if FREEHAND_LAST.with(Cell::get).is_some_and(|last| (pos - last).length() < FREEHAND_STEP_PX) {
+        return;
+    }
+    let Some(q) = on_sketch_plane(app, proj, pos) else { return };
+    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == FREEHAND && !t.pts.is_empty()) else { return };
+    if tool.pts.len() >= FREEHAND_MAX {
+        return;
+    }
+    tool.pts.push((q, None));
+    FREEHAND_LAST.with(|c| c.set(Some(pos)));
+}
+
+/// The Free Draw stroke is let go at `at`: it becomes one spline, in one undo step, and the tool
+/// stays on for the next stroke. Let go near its start the stroke closes; otherwise its end
+/// takes the sketch snap, as its start did. A press that barely moved draws nothing.
+pub fn freehand_drag_end(app: &mut SolveApp, proj: &Proj, at: Option<Pos2>) {
+    let press = FREEHAND_PRESS.with(Cell::take);
+    FREEHAND_LAST.with(|c| c.set(None));
+    let Some(tool) = app.tool.as_mut().filter(|t| t.cmd == FREEHAND) else { return };
+    let mut stroke: Vec<Vec2> = std::mem::take(&mut tool.pts).iter().map(|p| p.0).collect();
+    if stroke.len() < FREEHAND_MIN {
+        return;
+    }
+    let closed = stroke.len() >= FREEHAND_CLOSE_MIN && press.zip(at).is_some_and(|(a, b)| (b - a).length() < FREEHAND_CLOSE_PX);
+    if !closed
+        && let Some(pos) = at
+        && let Some((end, _)) = sketch_point_at(app, proj, pos)
+    {
+        // The snapped end takes the place of a last sample it all but repeats.
+        if stroke.last().is_some_and(|last| last.dist(end) < 1e-6) {
+            stroke.pop();
+        }
+        stroke.push(end);
+    }
+    // The palette's Tolerance row when it holds a tolerance, else the one that follows the view.
+    let typed = freehand_typed_tolerance(app, &app.ui.free_draw_tolerance).and_then(Result::ok);
+    let Some(tolerance) = typed.or_else(|| at.or(press).and_then(|pos| freehand_tolerance(app, proj, pos))) else { return };
+    let points: Vec<[f64; 2]> = stroke.iter().map(|p| [p.x, p.y]).collect();
+    let draw = |app: &mut SolveApp, tolerance: f64| app.run(FREEHAND, json!({"points": points, "tolerance": tolerance, "periodic": closed}));
+    let Err(e) = draw(app, tolerance) else { return };
+    // A stroke too long and detailed for one spline at the view's tolerance gets one more try,
+    // looser. A typed tolerance is kept as typed.
+    if typed.is_some() {
+        app.set_status(e, true);
+    } else if let Err(e) = draw(app, (tolerance * 2.0).min(FREEHAND_TOLERANCE_MM.1)) {
+        app.set_status(e, true);
+    }
+}
+
+/// The tolerance (mm) typed in the palette's Tolerance row: none for an empty row, which leaves
+/// the tolerance to the view, and an error for text that is no length the command takes.
+pub(crate) fn freehand_typed_tolerance(app: &SolveApp, text: &str) -> Option<Result<f64, ()>> {
+    let value = crate::length_input::eval_optional(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Length)?;
+    Some(value.ok().filter(|mm| (FREEHAND_TOLERANCE_MM.0..=FREEHAND_TOLERANCE_MM.1).contains(mm)).ok_or(()))
+}
+
+/// The fit tolerance (mm) of a stroke drawn around screen position `pos`: [`FREEHAND_TOLERANCE_PX`]
+/// as a length on the sketch plane there.
+fn freehand_tolerance(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<f64> {
+    let here = on_sketch_plane(app, proj, pos)?;
+    let pixel = [egui::vec2(1.0, 0.0), egui::vec2(0.0, 1.0)]
+        .into_iter()
+        .filter_map(|step| on_sketch_plane(app, proj, pos + step))
+        .map(|beside| beside.dist(here))
+        .fold(0.0, f64::max);
+    (pixel.is_finite() && pixel > 0.0).then(|| (pixel * FREEHAND_TOLERANCE_PX).clamp(FREEHAND_TOLERANCE_MM.0, FREEHAND_TOLERANCE_MM.1))
 }
 
 /// Run an analysis and keep its result as a marker.
@@ -1919,6 +2022,8 @@ enum Mode {
     Entities(usize),
     /// Model faces / sketch curves in steps (see the command).
     Steps,
+    /// Press and drag draws a stroke (`freehand_drag_*`); a click does nothing.
+    Stroke,
 }
 
 /// Whether a tool places points on the sketch plane (and so takes snap points, #11229).
@@ -1952,6 +2057,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.ellipse" | "sketch.conic" | "sketch.slot.center_point" => Mode::Points(3),
         "sketch.slot.arc_three_point" | "sketch.slot.arc_center" => Mode::Points(4),
         "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5" => Mode::Points(0),
+        FREEHAND => Mode::Stroke,
         "sketch.text" => Mode::Points(1),
         "sketch.edit_text" => Mode::Entities(1),
         "sketch.blend_curve" => Mode::Points(2),
@@ -2039,6 +2145,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.slot.arc_three_point" => tr!("sketch.hint.slot.arc_three_point"),
             "sketch.slot.arc_center" => tr!("sketch.hint.slot.arc_center"),
             "sketch.spline.fit_point" => tr!("sketch.hint.spline.fit_point"),
+            FREEHAND => tr!("sketch.hint.freehand"),
             "sketch.spline.control_point" | "sketch.spline.control_point_5" => tr!("sketch.hint.spline.control_point"),
             "sketch.text" => tr!("sketch.hint.text"),
             "sketch.edit_text" => tr!("sketch.hint.edit_text"),
@@ -2595,6 +2702,8 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 }
             }
         }
+        // Free Draw draws by press and drag (`freehand_drag_*`); a click draws nothing.
+        Mode::Stroke => {}
         Mode::Steps => match cmd {
             "sketch.intersection_curve" => {
                 // Either side is a face or a curve of another sketch (#11048).
@@ -3303,6 +3412,12 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         });
         let path: Vec<Pos2> = t.pts.iter().filter_map(|p| to(p.0)).collect();
         painter.add(egui::Shape::line(path, stroke));
+        return;
+    }
+    // A Free Draw stroke: the path drawn so far.
+    if t.cmd == FREEHAND && !t.pts.is_empty() {
+        let path: Vec<Pos2> = t.pts.iter().filter_map(|p| to(p.0)).collect();
+        painter.add(egui::Shape::line(path, Stroke::new(2.0, tk.preview_new)));
         return;
     }
     if !crate::tools::is_constraint_pick_tool(t)

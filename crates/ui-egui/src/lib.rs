@@ -653,6 +653,10 @@ pub struct UiState {
     /// while the row holds text that is no degree (#12323). Not saved.
     #[serde(skip)]
     pub spline_degree_last: u8,
+    /// The Tolerance row of the sketch palette while Free Draw runs (#33466): the length typed
+    /// there, kept for the next stroke. Empty, the tolerance follows the view. Not saved.
+    #[serde(skip)]
+    pub free_draw_tolerance: String,
     /// The Continuity row of the sketch palette while Blend Curve runs: the level, 1 (Tangent,
     /// G1, the command's default) to 4, kept for the next blend curve. Not saved.
     #[serde(skip)]
@@ -755,6 +759,7 @@ impl UiState {
             ribbon_open,
             spline_degree,
             spline_degree_last,
+            free_draw_tolerance,
             blend_curve_continuity,
             ribbon_context,
             dimension_hide_design_unit,
@@ -766,6 +771,7 @@ impl UiState {
         self.ribbon_open = *ribbon_open;
         self.spline_degree.clone_from(spline_degree);
         self.spline_degree_last = *spline_degree_last;
+        self.free_draw_tolerance.clone_from(free_draw_tolerance);
         self.blend_curve_continuity = *blend_curve_continuity;
         self.ribbon_context.clone_from(ribbon_context);
         self.dimension_hide_design_unit = *dimension_hide_design_unit;
@@ -785,6 +791,7 @@ impl Default for UiState {
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
+            free_draw_tolerance: String::new(),
             blend_curve_continuity: 1,
             show_browser: true,
             show_timeline: true,
