@@ -3263,6 +3263,38 @@ fn a_weld_is_hidden_with_all_its_parts_and_not_with_one() {
     let key = solidcraft_engine::Session::weld_bead_key(ids[0]);
     h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": true, "isolate": true})).unwrap();
     assert!(shown(&mut h)[0].0, "the weld isolated shows its bead");
+    h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
+
+    // one weld isolated while a part is: its bead shows, until a part is isolated again
+    h.app.run("browser.visibility", json!({"items": ["Base", "P0", "P1"], "visible": true})).unwrap();
+    for _ in 0..2 {
+        h.app.run("browser.visibility", json!({"items": ["Third"], "visible": true, "isolate": true})).unwrap();
+        assert_eq!(shown(&mut h), [off, off]);
+        h.app.run("browser.visibility", json!({"tree_folders": [key], "visible": true, "isolate": true})).unwrap();
+        let world = shown(&mut h);
+        assert!(world[0].0 && !world[1].0, "{world:?}");
+    }
+    h.app.run("browser.visibility", json!({"visible": true, "unisolate": true})).unwrap();
+    assert_eq!(shown(&mut h), [on, on], "Unisolate brings back all of it");
+}
+
+/// #46200: a weld put at a fixed point has no body in its picks but the part its point goes with: it is hidden with
+/// that part. One at a point on no part stays.
+#[test]
+fn a_weld_at_a_fixed_point_is_hidden_with_the_part_it_goes_with() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    for (id, part) in ids.iter().zip([Some("P0"), None]) {
+        let weld = h.app.session.doc_mut().welds.iter_mut().find(|w| w.id == *id).unwrap();
+        for pick in weld.settings.picks.values_mut().flatten() {
+            pick.body = None;
+            pick.from_edges = part.map(|part| solidcraft_engine::doc::weld::FromEdges { part: Some(part.into()), ..Default::default() });
+        }
+    }
+    let gone = |h: &Harness| crate::hidden_welds::with_their_parts(&h.app.session).iter().copied().collect::<Vec<_>>();
+    assert!(gone(&h).is_empty());
+    h.app.run("browser.visibility", json!({"items": ["P0", "P1", "Base"], "visible": false})).unwrap();
+    assert_eq!(gone(&h), [ids[0]]);
 }
 
 /// W927b: a click on the Welds folder's eye hides the beads of every weld and dims the folder, one undo step, and leaves each

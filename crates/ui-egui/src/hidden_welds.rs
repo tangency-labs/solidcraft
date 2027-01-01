@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, Weak};
 
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::weld::{WeldPick, WeldRecord};
 use solidcraft_engine::doc::{Document, ModelState};
 
 /// What the hidden welds were worked out from: the design, its model, and what is hidden in it.
@@ -40,20 +41,25 @@ thread_local! {
     static LEFT: RefCell<Option<(Weak<ModelState>, Arc<BTreeSet<u64>>, Arc<ModelState>)>> = const { RefCell::new(None) };
 }
 
-/// The welds whose parts, all those they were picked on, are hidden. None while welds alone are isolated, which shows
-/// the beads asked for whatever their parts are.
+/// The part a pick is on: a fixed point names no body, but the part it goes with.
+fn part_of(pick: &WeldPick) -> Option<&str> {
+    pick.body.as_deref().or_else(|| pick.from_edges.as_ref()?.part.as_deref())
+}
+
+/// The welds whose parts, all those they were picked on, are hidden. None while the last Isolate was of
+/// welds, which shows the beads asked for whatever their parts are.
 pub(crate) fn with_their_parts(s: &Session) -> Arc<BTreeSet<u64>> {
     let v = &s.visibility;
     let none_hidden = v.hidden_bodies.is_empty() && v.hidden_occurrences.is_empty() && v.hidden_folders.is_empty() && s.active_sketch.is_none();
-    if s.doc.welds.is_empty() || none_hidden || v.before_isolate.as_ref().is_some_and(|before| before.only_welds) {
+    if s.doc.welds.is_empty() || none_hidden || v.before_isolate.as_ref().is_some_and(|before| before.welds_last) {
         return Arc::default();
     }
     let model = s.model.state();
     if let Some(kept) = WELDS.with(|c| c.borrow().as_ref().filter(|(of, _)| of.is(s, &model)).map(|(_, welds)| welds.clone())) {
         return kept;
     }
-    let hidden = |weld: &&solidcraft_engine::doc::weld::WeldRecord| {
-        let mut parts = weld.settings.picks.values().flatten().filter_map(|pick| pick.body.as_deref()).peekable();
+    let hidden = |weld: &&WeldRecord| {
+        let mut parts = weld.settings.picks.values().flatten().filter_map(part_of).peekable();
         // (a weld along a sketch is on no part)
         parts.peek().is_some() && parts.all(|part| !s.body_visible(part))
     };
