@@ -27,11 +27,15 @@
 //!   summed to [`TERMS`] terms: `A0 = 2h I(0, 1/2)`, `Y1 = 2h² I(1, 1/2)`,
 //!   `X2 = (2/3) h I(0, 3/2)`, `Y2 = 2h³ I(2, 1/2)`.
 //!
+//! A span of a rational spline of degree 2 is such an arc too, once the weights of its ends are
+//! scaled to one ([`arc`]).
+//!
 //! Not upstream. Deviations: none. No recursion: at most [`MAX_LEVELS`] halvings, so at most
 //! `2^MAX_LEVELS` pieces.
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 
+use crate::bezier::HPoint;
 use crate::vec_geom::Vec2Geom as _;
 
 /// The largest `|q| = |w - 1| / (w + 1)` a piece is summed at, without halving it again. Each
@@ -91,6 +95,79 @@ pub fn moments(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> [f64; 6] {
         add(&mut out, mapped(canonical, a, apex, b));
     }
     out
+}
+
+/// The conic arc that a rational Bézier piece of degree 2 is (a span of a rational spline, from
+/// its homogeneous controls `[x w, y w, z w, w]`): its start, its middle control point and its
+/// end, and its weight with the weights of its ends scaled to one, `w1 / sqrt(w0 w2)`. Scaling
+/// them moves only the parameter along the arc (Farin, ch. 12), so this is the arc [`moments`]
+/// takes. `None` for a piece of another degree, or one whose weights are not all positive and
+/// finite.
+#[must_use]
+pub fn arc(piece: &[[f64; 4]]) -> Option<([Vec3; 3], f64)> {
+    let &[h0, h1, h2] = piece else {
+        return None;
+    };
+    let [w0, w1, w2] = [h0, h1, h2].map(|[.., w]| w);
+    if ![w0, w1, w2].iter().all(|w| w.is_finite() && *w > 0.0) {
+        return None;
+    }
+    let point = |[x, y, z, w]: [f64; 4]| HPoint { x, y, z, w }.project();
+    let points = [point(h0)?, point(h1)?, point(h2)?];
+    // Each end's root apart, so that large weights can't overflow.
+    let w = w1 / (w0.sqrt() * w2.sqrt());
+    w.is_finite().then_some((points, w))
+}
+
+/// The signed area between a chain of conic arcs and the chord from the chain's start to its end:
+/// each arc `[a, apex, b]` with its weight starts where the one before it ends. It is the arcs'
+/// segments ([`moments`]) and the polygon of their chords, closed by that chord, positive where the
+/// arcs run counter-clockwise round it. All of it is taken from the chain's start, so far from the
+/// origin the figure loses no more digits than the arcs' own coordinates hold. 0 for no arc.
+#[must_use]
+pub fn chain_area(arcs: &[([Vec2; 3], f64)]) -> f64 {
+    let Some(&([start, ..], _)) = arcs.first() else {
+        return 0.0;
+    };
+    arcs.iter()
+        .map(|&([a, apex, b], w)| {
+            let [a, apex, b] = [a, apex, b].map(|p| p - start);
+            let [segment, ..] = moments(a, apex, b, w);
+            segment + 0.5 * a.cross(b)
+        })
+        .sum()
+}
+
+/// Whether the conic arc `next` (`[a, apex, b]` with its weight, end weights 1) is a further
+/// piece of the ellipse that `piece` is on, starting where that ends and over an equal step of its
+/// angle, as an ellipse cut into equal steps is. The two meet with one direction and one
+/// curvature there, and have one centre: a point, a tangent, a curvature and the centre leave one
+/// ellipse. Compared to 1e-9 of the pieces' size. `false` for a weight outside `(0, 1)`: those
+/// pieces are no ellipse's, or half of one and more.
+#[must_use]
+pub fn same_ellipse_runs_on(piece: ([Vec2; 3], f64), next: ([Vec2; 3], f64)) -> bool {
+    const SAME: f64 = 1e-9;
+    let ((first, w), (second, v)) = (piece, next);
+    // From the point where they meet, so a small ellipse far from the origin loses no digits.
+    let [_, _, at] = first;
+    let ([a, p, b], [c, q, d]) = (first.map(|x| x - at), second.map(|x| x - at));
+    if !(w > 0.0 && w < 1.0 && (w - v).abs() <= SAME) {
+        return false;
+    }
+    let (into, out) = (b - p, q - c);
+    let (l, m) = (into.len(), out.len());
+    let size = l.max(m).max(a.dist(b));
+    // At an end, a conic's curvature is `cross(leg, other leg) / (2 w² |leg|³)`.
+    let bend = |leg: f64, twice: f64| twice / (2.0 * w * w * leg * leg * leg);
+    let (before, after) = (bend(l, (p - a).cross(into)), bend(m, out.cross(d - q)));
+    // The centre is on the line from the middle of the chord away from the control point.
+    let centre =
+        |from: Vec2, apex: Vec2, to: Vec2| ((from + to) * 0.5 - apex * (w * w)) / (1.0 - w * w);
+    b.dist(c) <= SAME * size
+        && into.cross(out).abs() <= SAME * l * m
+        && into.dot(out) > 0.0
+        && (before - after).abs() <= SAME * before.abs().max(after.abs())
+        && centre(a, p, b).dist(centre(c, q, d)) <= SAME * size / (1.0 - w * w)
 }
 
 /// `q = (w - 1) / (w + 1)`: 0 for a parabola, below 0 for an ellipse, above 0 for a hyperbola.
@@ -192,6 +269,36 @@ mod tests {
         }
     }
 
+    /// Quarters of the ellipse with half axes 5 and 3 run on in each other; the quarter of a
+    /// circle of radius 3, or of the ellipse 4 by 3, that starts at the same point in the same
+    /// direction doesn't, nor does a quarter after one that ends elsewhere, nor an eighth.
+    #[test]
+    fn quarters_of_one_ellipse_run_on() {
+        let quarter = |x: f64, y: f64| ([v(x, 0.0), v(x, y), v(0.0, y)], FRAC_1_SQRT_2);
+        let next = |x: f64, y: f64| ([v(0.0, y), v(-x, y), v(-x, 0.0)], FRAC_1_SQRT_2);
+        assert!(same_ellipse_runs_on(quarter(5.0, 3.0), next(5.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), next(3.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), next(4.0, 3.0)));
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), quarter(5.0, 3.0)));
+        let (points, _) = next(5.0, 3.0);
+        let eighth = det::cos(PI / 8.0);
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), (points, eighth)));
+        // Seen from the other side of the bend: the same start, direction and size of curvature.
+        let turned = ([v(0.0, 3.0), v(-5.0, 3.0), v(-5.0, 6.0)], FRAC_1_SQRT_2);
+        assert!(!same_ellipse_runs_on(quarter(5.0, 3.0), turned));
+        // A thousandth of the size, and a kilometre away.
+        let far =
+            |(points, w): ([Vec2; 3], f64)| (points.map(|p| p * 0.001 + Vec2::new(1e6, 1e6)), w);
+        assert!(same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(5.0, 3.0))
+        ));
+        assert!(!same_ellipse_runs_on(
+            far(quarter(5.0, 3.0)),
+            far(next(4.0, 3.0))
+        ));
+    }
+
     /// The parabola `v = (1 - u²) / 2` (weight 1) over its chord from `(-1, 0)` to `(1, 0)`:
     /// area `∫(1 - u²)/2 du = 2/3`; `∫v = ∫(1 - u²)²/8 du = 2/15`; `∫u² = ∫u²(1 - u²)/2 du = 2/15`;
     /// `∫v² = ∫(1 - u²)³/24 du = 4/105`. The loop runs over the top and back: clockwise.
@@ -267,6 +374,68 @@ mod tests {
                 c,
             );
         }
+    }
+
+    /// A span with weights 2, 1, 1 at its start, control point and end is the conic of weight
+    /// `1 / sqrt(2 · 1)`: with the controls `(r, 0)`, `(r, r)` and `(0, r)` that is the quarter
+    /// circle of the test above, whose segment is `r²(π/4 - 1/2)` (counter-clockwise). A piece of
+    /// degree 1 or 3, or with a weight that is not positive, is no conic arc.
+    #[test]
+    fn a_rational_span_of_degree_two_is_the_conic_arc_of_its_ends_scaled_to_one() {
+        let r = 3.0_f64;
+        let piece = [
+            [2.0 * r, 0.0, 0.0, 2.0],
+            [r, r, 0.0, 1.0],
+            [0.0, r, 0.0, 1.0],
+        ];
+        let ([a, apex, b], w) = arc(&piece).unwrap();
+        assert_eq!(
+            [a, apex, b],
+            [
+                Vec3::new(r, 0.0, 0.0),
+                Vec3::new(r, r, 0.0),
+                Vec3::new(0.0, r, 0.0)
+            ]
+        );
+        // (a root, a product and a division round)
+        assert!((w - FRAC_1_SQRT_2).abs() <= 2.0 * f64::EPSILON, "{w}");
+        let flat = |p: Vec3| v(p.x, p.y);
+        let area = moments(flat(a), flat(apex), flat(b), w)[0];
+        let expected = r * r * (PI / 4.0 - 0.5);
+        assert!((area - expected).abs() <= 1e-14 * expected, "{area}");
+        let line = [[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]];
+        let cubic = [[0.0, 0.0, 0.0, 1.0]; 4];
+        let unweighted = [
+            [0.0, 0.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0],
+        ];
+        for other in [&line[..], &cubic[..], &unweighted[..]] {
+            assert_eq!(arc(other), None, "{other:?}");
+        }
+    }
+
+    /// Two quarter circles of radius `r` from `(r, 0)` through `(0, r)` to `(-r, 0)` and their chord
+    /// make the half disc, `πr²/2`: the two quarters' segments, `r²(π/4 - 1/2)` each, and the
+    /// triangle of their chords, `r²`. Moved a million millimetres away (its coordinates still whole
+    /// numbers, so held exactly), the chain gives the same figure: it is taken from the chain's
+    /// start. Taken about the origin, products of a million squared would lose about 1e-5 of it. No
+    /// arc, no area.
+    #[test]
+    fn a_chain_of_arcs_is_its_segments_and_the_polygon_of_its_chords() {
+        let r = 3.0_f64;
+        let chain = |o: f64| {
+            [
+                ([v(o + r, o), v(o + r, o + r), v(o, o + r)], FRAC_1_SQRT_2),
+                ([v(o, o + r), v(o - r, o + r), v(o - r, o)], FRAC_1_SQRT_2),
+            ]
+        };
+        let half = PI * r * r / 2.0;
+        for o in [0.0, 1e6] {
+            let area = chain_area(&chain(o));
+            assert!((area - half).abs() <= 1e-14 * half, "{o}: {area}");
+        }
+        assert_eq!(chain_area(&[]), 0.0);
     }
 
     /// Halving never meets a weight it can't bring to [`Q_MAX`]: the largest and the smallest

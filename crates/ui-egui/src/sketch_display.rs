@@ -287,7 +287,9 @@ fn sample_region(
             };
             budget.remaining_vertices = left;
         }
-        let closed = points.first().zip(points.last()).is_some_and(|(first, last)| first.dist(*last) <= 1e-8);
+        // A cut boundary is refused above, curve by curve; what is left here is the gap the
+        // profile itself was found with, which must not depend on where its loop starts (#42300).
+        let closed = points.first().zip(points.last()).is_some_and(|(first, last)| first.dist(*last) <= solidcraft_engine::sketch::END_TOL);
         if points.len() < 3 || !closed {
             return Err(FillFailure::Unclosed);
         }

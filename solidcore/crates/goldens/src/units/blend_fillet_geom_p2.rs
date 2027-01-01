@@ -1665,7 +1665,7 @@ mod tests {
                 Ok(o) if o.deferred.is_some() => {
                     format!(
                         "deferred {}",
-                        o.deferred.map(|d| d.unit).unwrap_or_default()
+                        o.deferred.map_or_default(|d| d.unit)
                     )
                 }
                 Ok(o) => match o.values.get("status").and_then(|v| v.first()).copied() {

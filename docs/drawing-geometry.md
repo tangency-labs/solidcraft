@@ -248,6 +248,6 @@ fonts, profiles and PDF are not prerequisites for standalone section work.
 [producer-pr]: https://github.com/tangency-labs/solidcraft/pull/2068
 [section-source]: ../crates/geom/src/section.rs
 [tests-source]: ../crates/geom/src/section_tests.rs
-[plane-source]: ../crates/geom/src/plane.rs
-[segment-source]: ../crates/geom/src/profile.rs
+[plane-source]: ../solidcore/crates/cad-values/src/plane.rs
+[segment-source]: ../solidcore/crates/cad-values/src/profile.rs
 [section-command]: ../crates/engine/src/cmd/section.rs

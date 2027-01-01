@@ -242,6 +242,29 @@ the number. Test:
 `a_round_saved_with_the_other_caps_number_finds_its_edge_at_its_pick`
 (`crates/engine/tests/unit/naming_history_tests.rs`).
 
+Surface Loft walls numbered before #22436 (#22855): a loft with one tangent end numbered its one
+wall (`F3:face:0`); it now names it after its section curve. A face saved as face 0 of a feature
+that numbers no face now is found as the one wall that feature makes, when the saved pick lies on
+it; a wall split into pieces at its section's joins counts as one wall, and the piece under the
+pick is taken. Several walls, or another number, ask to be picked again. A tangent plane on that
+wall keeps the side the wall faced when it was saved (from the first section to the next, crossed
+with the first section's direction), which is not always the side it faces now; where that can't be
+read any more (on a body sewn together with other faces, for one), the plane says so. Tests:
+`what_stands_on_a_tangent_plane_saved_by_0_50_0_stays_on_its_side_of_the_loft_wall`,
+`what_stands_on_a_plane_through_a_point_of_the_saved_loft_wall_stays_on_its_side`
+(`crates/engine/src/tests/surface_loft_tangent_ends_saved.rs`),
+`plane_tangent_keeps_a_tangent_loft_wall_saved_by_number` (`crates/engine/tests/unit/construct_tests.rs`).
+
+Which way tie numbers count (#38805): builds up to 0.75 chose the axis at every rebuild, the one the
+faces spread furthest along, so a changed dimension could swap `#2` and `#3`. The feature that
+numbered the faces now keeps the direction (`piece_axes` in the file) for each such name in a
+feature's picked faces and edges, planes, construction references, sketch links and Align frames. A
+design saved before has none: it is read from the numbers the faces have as the design opens, so
+nothing moves then, and later changes keep the numbers. A design an earlier build had already
+swapped opens as it was saved. Test:
+`numbered_pieces_keep_their_numbers_when_a_dimension_changes`
+(`crates/engine/tests/unit/naming_history_tests.rs`).
+
 Round edge numbers (#14479): where a fillet or chamfer rounded one of several edges between the
 same two faces (`F2:side:c1|F2:side:l1~2`), 0.30.1 wrote an edge of that round in the older form,
 with the round's edge number at the end (`F2:top|F3:blend:F2:side:c1|F2:side:l1~2`). That form

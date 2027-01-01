@@ -204,9 +204,11 @@ impl Document {
                     sketch == producer_sketch && untapered(extent) && role == format!("side:{curve}")
                         && self.feature(*sketch).is_some_and(|feature| matches!(&feature.kind, FeatureKind::Sketch { sketch, .. } if sketch.curves.iter().any(|candidate| candidate.id == *curve && !candidate.construction && matches!(candidate.kind, solidcraft_sketch::CurveKind::Line { .. } | solidcraft_sketch::CurveKind::Circle { .. } | solidcraft_sketch::CurveKind::Arc { .. }))))
                 }
-                // A linked design's face is named after its name there (`link:…`, see lineage::link_role).
+                // A linked design's face is named after its name there (`link:…`, see lineage::link_role), and
+                // one of a hollow the file lists before the solid round it `within:<k>` (lineage::imported_tool).
                 (super::FaceCertificate::Imported { .. }, FeatureKind::Import { .. }) => {
-                    role.strip_prefix("face:").is_some_and(|index| index.parse::<usize>().is_ok()) || role.starts_with("link:")
+                    ["face:", "within:"].iter().any(|of| role.strip_prefix(of).is_some_and(|index| index.parse::<usize>().is_ok()))
+                        || role.starts_with("link:")
                 }
                 (super::FaceCertificate::Lineage, _) => !role.is_empty(),
                 (super::FaceCertificate::ShellPlanar { source_producer, source, inner }, FeatureKind::Shell { .. }) => {
@@ -525,6 +527,14 @@ impl Document {
         }
         Ok(result)
     }
+    /// The cells of the columns [`Self::remove_configuration_bodies`] removes for `body`, row by row:
+    /// its material's and its appearance's.
+    pub(crate) fn configuration_cells(&self, body: &str) -> [Option<Vec<&str>>; 2] {
+        let cells = |column: usize| self.configs.rows.iter().map(|row| row.cells.get(column).map_or("", String::as_str)).collect::<Vec<&str>>();
+        let of = |is: fn(&Column) -> Option<&String>| self.configs.columns.iter().position(|c| is(c).is_some_and(|b| b == body)).map(cells);
+        [of(|c| if let Column::Material(b) = c { Some(b) } else { None }), of(|c| if let Column::Appearance(b) = c { Some(b) } else { None })]
+    }
+
     /// Maintain columns and row cell alignment when component definitions are deleted.
     pub fn remove_configuration_bodies(&mut self, gone: &std::collections::BTreeSet<String>) {
         let keep: Vec<bool> =

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use cad_geom::disjoint::root;
 use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::query::api_queries::curve_arc_length;
@@ -37,17 +38,6 @@ fn curve_kind(b: &Brep, e: EdgeId) -> String {
         }
         _ => "none".to_owned(),
     }
-}
-
-/// The root of `i` in the union-find `p`.
-fn root(p: &[usize], mut i: usize) -> usize {
-    while let Some(&up) = p.get(i) {
-        if up == i {
-            break;
-        }
-        i = up;
-    }
-    i
 }
 
 /// The non-mutating features of the picked edges of `b`.
@@ -123,14 +113,16 @@ fn read_features(k: &mut Kernel, b: &Brep, picked: &[EdgeId]) -> Vec<(&'static s
                 .zip(vs.get(j))
                 .is_some_and(|(a, c)| a.iter().any(|v| c.contains(v)));
             if meet {
-                let (ri, rj) = (root(&parent, i), root(&parent, j));
+                let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
                 if let Some(slot) = parent.get_mut(ri) {
                     *slot = rj;
                 }
             }
         }
     }
-    let chains = (0..picked.len()).filter(|&i| root(&parent, i) == i).count();
+    let chains = (0..picked.len())
+        .filter(|&i| root(&mut parent, i) == i)
+        .count();
     out.push(("chains", chains.to_string()));
     out.push(("body_faces", b.face_list().len().to_string()));
     out
