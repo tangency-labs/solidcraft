@@ -896,6 +896,7 @@ frame.rotate_member .face<FacePick>.face Point3
 frame.rotate_member .move_across LengthExpr
 frame.rotate_member .move_up LengthExpr
 frame.trim .gap LengthExpr
+inspect.cavity_openings .min_opening LengthExpr
 inspect.classify_points .face<FaceRef> Point3
 inspect.classify_points .face<FaceRef>.point Point3
 inspect.classify_points .points[] Point3

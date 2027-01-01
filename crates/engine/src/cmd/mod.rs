@@ -75,6 +75,7 @@ mod bom;
 pub(crate) mod browser;
 pub use browser::bodies_hidden_in;
 pub use browser::camera_of as named_view_camera;
+mod cavity_openings;
 mod cell_grid;
 mod check_body;
 mod clash_review;
@@ -588,6 +589,7 @@ mod split_files;
 pub mod state;
 mod surface;
 mod surface_analysis;
+pub use cavity_openings::{CavityCheck, CavityJob, CavityMark, DEFAULT_MIN_OPENING, MAX_MIN_OPENING};
 pub use surface_analysis::ThicknessJob;
 pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
@@ -1115,6 +1117,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_3d::COMMANDS.iter());
     v.extend(sketch_3d::ink::COMMANDS.iter());
     v.extend(surface_analysis::COMMANDS.iter());
+    v.extend(cavity_openings::COMMANDS.iter());
     v.extend(surface_boundary::COMMANDS.iter());
     v.extend(surface::COMMANDS.iter());
     v.extend(surface_match::COMMANDS.iter());

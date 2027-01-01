@@ -3152,6 +3152,37 @@ impl Body {
         self.on_copies("surface distances", points, |own, order, _, xyz| own.surface_distances(order, xyz, slack))
     }
 
+    /// The body's hollows, and whether a ball of diameter `width` gets out of each along some way,
+    /// on its exact faces ([`solidcore_ops::Body::cavities`]). Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a `width` that is not finite and above 0;
+    /// [`KernelError::Stopped`] for a stop; [`KernelError::Failed`] for a mesh body, a sheet and the
+    /// kernel's failure.
+    pub fn cavities(&self, width: f64) -> Result<solidcraft_kernel_api::cavities::Cavities> {
+        use solidcore_ops::cavity::Verdict;
+        use solidcraft_kernel_api::cavities::{Cavities, Cavity, CavityOpening, CavityVerdict};
+        const WHAT: &str = "cavities";
+        let form = self.exact_form(WHAT)?;
+        let (body, order) = &*form;
+        let found = crate::watch::under_stop(|| body.cavities(order, width)).map_err(|e| ops_failure(WHAT, e))?;
+        let line = |points: Vec<[f64; 3]>| points.into_iter().map(v3).collect::<Vec<Vec3>>();
+        let cavity = |c: solidcore_ops::cavity::Cavity| Cavity {
+            verdict: match c.verdict {
+                Verdict::Sealed => CavityVerdict::Sealed,
+                Verdict::TooNarrow => CavityVerdict::TooNarrow,
+                Verdict::WideEnough => CavityVerdict::WideEnough,
+                Verdict::Unknown => CavityVerdict::Unknown,
+            },
+            ball: c.ball.map(|(at, width)| (v3(at), width)),
+            outline: c.outline.into_iter().map(line).collect(),
+            opening: c.opening.map(|o| CavityOpening { at: v3(o.at), along: v3(o.along), width: o.width, at_least: o.at_least, rim: line(o.rim) }),
+            at_most: c.at_most,
+            faces: c.faces,
+        };
+        Ok(Cavities { list: found.list.into_iter().map(cavity).collect(), smallest: found.smallest, complete: found.complete })
+    }
+
     /// Whether each of `points` lies in the material, `None` for one the kernel cannot tell (on a
     /// face, say), where `clear` holds for each a distance no face is nearer than
     /// ([`solidcore_ops::Body::material_at_points`]: neighbours that near share an answer). For the

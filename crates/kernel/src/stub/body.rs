@@ -493,6 +493,14 @@ impl Body {
         refused("Body::surface_distances")
     }
 
+    /// The body's hollows and their widest ways out: refused, the stub has no kernel to find them.
+    ///
+    /// # Errors
+    /// Always: the stub's refusal.
+    pub fn cavities(&self, _width: f64) -> Result<solidcraft_kernel_api::cavities::Cavities> {
+        refused("Body::cavities")
+    }
+
     /// Whether many points lie in the material: refused, the stub has no kernel to tell.
     ///
     /// # Errors

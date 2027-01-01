@@ -72,6 +72,7 @@ pub mod bom;
 pub mod browser;
 pub mod cam;
 pub mod canvas;
+pub mod cavity_openings;
 pub mod cell_grid;
 pub mod check_body;
 pub mod clash_review;

@@ -52,6 +52,7 @@ pub mod assembly;
 pub mod axes;
 pub mod body_values;
 pub mod brep_values;
+pub mod cavities;
 pub mod continuity;
 pub mod curves;
 pub mod datum;

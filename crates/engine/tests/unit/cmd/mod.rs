@@ -27,6 +27,11 @@ pub(crate) mod assembly_stability {
 }
 mod cam_tests;
 #[path = "."]
+pub(crate) mod cavity_openings {
+    #[path = "cavity_openings_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod cell_grid {
     #[path = "cell_grid_tests.rs"]
     mod tests;

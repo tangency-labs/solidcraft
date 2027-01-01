@@ -739,7 +739,7 @@ pub(super) fn edge_margin_mm(s: &Session, p: &Value, cmd: &str, default: f64) ->
 }
 
 /// Length parameter `key` in mm: a number in the design's length unit or an expression.
-fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
+pub(super) fn length_mm(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<f64> {
     let e = crate::params::req_expr(cmd, p, key)?;
     expr_mm(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))
 }
