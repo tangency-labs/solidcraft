@@ -215,6 +215,128 @@ pub fn tangent_face_chain_and_undecided(body: &Body, faces: &[usize], angle: f64
         .map_err(|e| KernelError::Failed(format!("a face chain: {e}")))
 }
 
+/// The faces a tangent chain of a feature takes from `faces`: these (each once, in order), then every
+/// face joined to one of them across an edge smooth all along it ([`smooth_all_along`]), and so on.
+/// [`tangent_face_chain_of_faces`] takes only edges proved smooth, so it stops at a round whose ball
+/// rolls on a curved face, after tens of seconds spent on its edges: here a pipe, the round at its
+/// foot and the pipe below it are one chain, at once.
+pub fn smooth_face_chain_of_faces(body: &Body, faces: &[usize], angle: f64) -> Result<Vec<usize>> {
+    body.require_brep("a face chain")?;
+    if faces.is_empty() || faces.len() > 10_000 || faces.iter().any(|&f| f >= body.face_count()) {
+        return Err(KernelError::Invalid("pick 1 to 10000 faces of the body".into()));
+    }
+    let topology = body.topology();
+    let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); body.face_count()];
+    for e in 0..topology.edge_count() {
+        if let [f, g] = *topology.edge_faces(e).as_slice()
+            && f != g
+        {
+            for (from, to) in [(f, g), (g, f)] {
+                if let Some(edges) = around.get_mut(from) {
+                    edges.push((e, to));
+                }
+            }
+        }
+    }
+    let mut joined = std::collections::BTreeSet::new();
+    let mut chain: Vec<usize> = faces.iter().copied().filter(|&f| joined.insert(f)).collect();
+    let mut next = 0;
+    // The faces found last, all their edges asked together: the body is read once for them.
+    while next < chain.len() {
+        if crate::blend::cancelled() {
+            return Err(KernelError::Stopped("a face chain: cancelled".into()));
+        }
+        let last = chain.split_off(next);
+        let beside: Vec<(usize, usize)> =
+            last.iter().filter_map(|&f| around.get(f)).flatten().copied().filter(|(_, to)| !joined.contains(to)).collect();
+        next += last.len();
+        chain.extend(last);
+        let mut edges: Vec<usize> = beside.iter().map(|&(e, _)| e).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let smooth = crate::watch::under_stop(|| smooth_all_along(body, &edges, angle))?;
+        chain.extend(beside.into_iter().filter(|(e, to)| smooth.contains(e) && joined.insert(*to)).map(|(_, to)| to));
+    }
+    Ok(chain)
+}
+
+/// Which of `edges` have their two faces meeting smoothly all along them, within `angle` radians.
+///
+/// Between planes, cylinders, cones, spheres and tori the kernel decides that
+/// ([`crate::blend::edges_within`]), without every proof whatever the design asks for: this chooses
+/// faces, it builds none. At a spline face or a round that keeps its definition the kernel can spend
+/// minutes on an edge and leave it undecided. So a round's edge is smooth where the blend's own test
+/// finds it so ([`crate::blend::found_smooth`]), as [`crate::smooth_picks`] reads it, and at any other
+/// the faces' exact normals are compared at [`PLACES`] places along it. An edge whose points lie a
+/// little off its faces has few normals or none: the blend's test decides, then the kernel.
+fn smooth_all_along(body: &Body, edges: &[usize], angle: f64) -> Result<std::collections::BTreeSet<usize>> {
+    use crate::blend::{edges_within, found_smooth};
+    use solidcore_record::brep::Surface as S;
+    /// Evenly spread, the first and the last near the edge's ends, where faces tend to part.
+    const PLACES: usize = 24;
+    let (topology, faces) = (body.topology(), &body.record().faces);
+    let of = |f: &usize| faces.get(*f).map(|f| &f.surface);
+    let round = |f: &usize| matches!(of(f), Some(S::Blend { .. }));
+    let simple = |f: &usize| {
+        matches!(
+            of(f),
+            Some(
+                S::Plane { .. }
+                    | S::PlaneThrough { .. }
+                    | S::Cylinder { .. }
+                    | S::Cone { .. }
+                    | S::Sphere { .. }
+                    | S::Torus { .. }
+                    | S::BallPatch { .. }
+            )
+        )
+    };
+    // Those of `asked` the blend's test finds smooth, and the others.
+    let tested = |asked: Vec<usize>| -> Result<(Vec<usize>, Vec<usize>)> {
+        let found = found_smooth(body, &asked)?;
+        let (yes, no): (Vec<_>, Vec<_>) = asked.into_iter().zip(found).partition(|&(_, found)| found);
+        Ok((yes.into_iter().map(|(e, _)| e).collect(), no.into_iter().map(|(e, _)| e).collect()))
+    };
+    let (mut ask, curved): (Vec<usize>, Vec<usize>) = edges.iter().copied().partition(|&e| topology.edge_faces(e).iter().all(simple));
+    let (rounds, mut others): (Vec<usize>, Vec<usize>) = curved.into_iter().partition(|&e| topology.edge_faces(e).iter().any(round));
+    let (found, sharper) = tested(rounds)?;
+    let mut smooth: std::collections::BTreeSet<usize> = found.into_iter().collect();
+    others.extend(sharper);
+
+    let mut places = Vec::new();
+    for &e in &others {
+        let (Some(curve), &[f, g]) = (body.edge_curve(e), topology.edge_faces(e).as_slice()) else { continue };
+        let [from, to] = curve.interval();
+        let at = |i: usize| curve.point(from + (to - from) * (i as f64 + 0.5) / PLACES as f64);
+        places.extend((0..PLACES).filter_map(at).flat_map(|p| [(e, (f, p)), (e, (g, p))]));
+    }
+    let normals = body.face_normals_at(&places.iter().map(|&(_, of)| of).collect::<Vec<_>>())?;
+    // For each edge, at how many places both faces have a normal, and whether these agree at all of them.
+    let mut meet: std::collections::BTreeMap<usize, (usize, bool)> = std::collections::BTreeMap::new();
+    let least = angle.det_cos();
+    for (&[(e, _), _], normals) in places.as_chunks::<2>().0.iter().zip(normals.as_chunks::<2>().0) {
+        if let &[Some(n), Some(m)] = normals
+            && let Some(cosine) = cad_geom::affine::direction_cosine(n.into(), m.into())
+        {
+            let (places, agree) = meet.entry(e).or_insert((0, true));
+            *places += 1;
+            *agree &= cosine > least;
+        }
+    }
+    // One place where they part is enough to say no; to say yes takes most of the places.
+    let answer = |e: &usize| meet.get(e).and_then(|&(places, agree)| (!agree || 2 * places > PLACES).then_some(agree));
+    smooth.extend(others.iter().copied().filter(|e| answer(e) == Some(true)));
+    let (found, unsure) = tested(others.into_iter().filter(|e| answer(e).is_none()).collect())?;
+    smooth.extend(found);
+    ask.extend(unsure);
+
+    let decided = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || edges_within(body, &ask, angle))?;
+    let open: Vec<usize> = ask.iter().zip(&decided).filter(|(_, d)| d.is_none()).map(|(&e, _)| e).collect();
+    smooth.extend(ask.into_iter().zip(decided).filter(|(_, d)| *d == Some(true)).map(|(e, _)| e));
+    smooth.extend(tested(open)?.0);
+    Ok(smooth)
+}
+
 /// Whether a chain of `body`'s edges closes back on itself.
 pub fn chain_closes(body: &Body, chain: &Chain) -> bool {
     closes(body.record(), chain)

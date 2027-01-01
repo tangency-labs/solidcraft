@@ -17254,6 +17254,79 @@ fn shell_tangent_chain_that_opens_every_face_explains_how_to_keep_walls() {
     assert_eq!(s.model.state().bodies.len(), 1);
 }
 
+/// #44078: a round bar of radius 5 bent once at a square mitre, 40 mm along x and 40 mm up y. Its two
+/// walls meet along the mitre at an angle that runs from 0, on top and below, to 90 degrees. Tangent
+/// Chain looked at the middle of the edge alone, on top, and took the second wall with the first: a
+/// Surface Offset got two walls, and a Shell opened both and left two loose discs of the bar.
+#[test]
+fn tangent_chain_stops_at_the_mitre_of_a_bent_bar() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 40]], "ids": ["along", "up"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Ring", "path_sketch": "Path", "path": ["along", "up"], "operation": "new", "body_name": "Bar"}));
+    assert!(rel(volume(&mut s), PI * 25.0 * 80.0) < 1e-9);
+    // The picked wall 1 mm out: radius 6, on the average as long as its axis, 40 mm.
+    for (chain, name) in [(false, "Alone"), (true, "Chained")] {
+        run(&mut s, "surface.offset", json!({"body": "Bar", "faces": [[20, 0, 5]], "distance": 1, "chain": chain, "body_name": name}));
+        let m = run(&mut s, "inspect.measure", json!({"bodies": [name]}));
+        let st = s.model.state();
+        let sheet = &st.body(name).unwrap().body;
+        assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.vertex_count()], [1, 4, 3], "chain {chain}");
+        let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+        assert!(rel(area, 2.0 * PI * 6.0 * 40.0) < 1e-9, "chain {chain}: {area}");
+    }
+    // A Shell opens the picked wall alone as well, the chain on or off. The other wall can't be moved
+    // in then, and both say so.
+    let mut said = Vec::new();
+    for chain in [false, true] {
+        let shell = json!({"body": "Bar", "faces": [[20, 0, 5]], "thickness": 1, "tangent_chain": chain});
+        said.push(s.execute("solid.shell", &shell).unwrap_err().to_string());
+    }
+    assert!(said[0].contains("no longer meet at their corner") && said[0] == said[1], "{said:?}");
+}
+
+/// #44078, between spline walls: the two front walls of a loft meet at a corner that lies 10 mm
+/// outside the front at the bottom and 10 mm inside it at the top. They are flush at half height only:
+/// at both ends their normals are 2 atan(1/2) = 53 degrees apart. The chain takes the picked wall alone.
+#[test]
+fn tangent_chain_stops_at_an_edge_of_spline_walls_that_is_smooth_only_at_its_middle() {
+    let mut s = Session::default();
+    for (name, z, corner) in [("Lower", 0, -10), ("Upper", 20, 10)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, corner], [40, 0], [40, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Lower"}, {"sketch": "Upper"}], "operation": "new", "body_name": "Block"}));
+    // What the corner adds to the 40 x 20 block below half height it takes away above.
+    assert!(rel(volume(&mut s), 40.0 * 20.0 * 20.0) < 1e-9);
+    run(&mut s, "surface.offset", json!({"body": "Block", "faces": [[10, 0, 10]], "distance": 2, "chain": true, "body_name": "Off"}));
+    let st = s.model.state();
+    let sheet = &st.body("Off").unwrap().body;
+    assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.vertex_count(), sheet.shell_count()], [1, 4, 4, 1]);
+}
+
+/// Tangent Chain still goes round a smooth edge: a 40 x 30 x 20 box with a 4 mm round on one long
+/// top edge, offset 2 mm out from its top. The sheet is the top (40 x 26), the round grown to 6 mm
+/// and the side below it (40 x 16).
+#[test]
+fn tangent_chain_of_a_surface_offset_takes_the_round_and_the_side_below_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 20]], "radius": 4}));
+    // the top picked twice, and beside its face as a click on the screen may be
+    run(&mut s, "surface.offset", json!({"faces": [[20, 15, 20], [21, 15, 20.01]], "distance": 2, "chain": true, "body_name": "Off"}));
+    let m = run(&mut s, "inspect.measure", json!({"bodies": ["Off"]}));
+    let st = s.model.state();
+    let sheet = &st.body("Off").unwrap().body;
+    assert_eq!([sheet.face_count(), sheet.edge_count(), sheet.vertex_count()], [3, 10, 8]);
+    let area = m["bodies"][0]["area_mm2"].as_f64().unwrap();
+    assert!(rel(area, 40.0 * 26.0 + 40.0 * PI / 2.0 * 6.0 + 40.0 * 16.0) < 1e-9, "{area}");
+}
+
 #[test]
 fn shell_explicitly_opening_every_face_explains_how_to_keep_walls() {
     for (command, params, faces) in [

@@ -151,3 +151,32 @@ fn a_loose_strip_in_a_surface_offset_saved_by_0_76_0_says_it_came_out_differentl
     run(&mut opened, "edit.undo", json!({}));
     holds(&mut opened, 3, right, "rebuilt");
 }
+
+/// #44078: SolidCraft 0.77.0 saved `surface-offset-mitred-bar-chain-0.77.0.sc`: a round bar of radius 5
+/// bent once at a square mitre, 40 mm to either side (Bar), and one of its two walls offset by 1 with
+/// its Tangent Chain (Off). 0.77.0 looked at the middle of the mitre alone, where the walls are flush,
+/// and took both: 2 (2 pi 6 40). This build takes the picked wall alone (the offset family's pending
+/// result version, `offset-tangent-chain-whole-edge.txt`), and says that Off came out differently.
+#[test]
+fn a_tangent_chain_over_a_mitre_saved_by_0_77_0_says_it_came_out_differently() {
+    let off = |s: &mut Session, walls: u32, what: &str| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Off"]}));
+        let b = &m["bodies"][0];
+        let kernel = &b["kernel"];
+        assert_eq!(
+            ["faces", "edges", "vertices", "shells"].map(|k| kernel[k].as_u64()),
+            [1, 4, 3, 1].map(|n| Some(n * u64::from(walls))),
+            "{what}: {b}"
+        );
+        assert!(rel(b["area_mm2"].as_f64().unwrap(), f64::from(walls) * 2.0 * PI * 6.0 * 40.0) < 1e-9, "{what}: {b}");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-offset-mitred-bar-chain-0.77.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    off(&mut opened, 2, "shown as 0.77.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Off") && said.contains("Undo"), "{said}");
+    off(&mut opened, 2, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    off(&mut opened, 1, "rebuilt");
+}

@@ -7136,6 +7136,45 @@ fn a_face_chain_by_face_index_runs_round_a_slots_tangent_side() {
     assert!(crate::tangent_face_chain_of_faces(&b, &[], solidcraft_geom::TANGENT_CHAIN).is_err());
 }
 
+/// A pipe of radius 8 standing on one of radius 20 with a 3 mm round at its foot (#44078): the round
+/// joins both pipes smoothly, though the proof along its two curved contact edges stays undecided.
+/// From any of the three faces the chain is the three, and never one of the three flat ends.
+#[test]
+fn a_smooth_face_chain_runs_over_the_round_where_one_pipe_stands_on_another() {
+    let along = cylinder(Vec3::new(-50.0, 0.0, 0.0), Vec3::X, 20.0, 100.0).unwrap();
+    let up = cylinder(Vec3::ZERO, Vec3::Z, 8.0, 40.0).unwrap();
+    let tee = crate::boolean(&along, &up, crate::BoolOp::Union).unwrap().unwrap();
+    let foot = 8.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let tee = fillet(&tee, &[Vec3::new(foot, foot, (400.0 - foot * foot).sqrt())], 3.0).unwrap();
+    // the two pipes' seams and the round's, the three ends and the round's two contact edges
+    assert_eq!([tee.face_count(), tee.edge_count(), tee.vertex_count(), tee.shell_count()], [6, 8, 5, 1]);
+    let face = |p: Vec3| tee.face_at_point(p).unwrap().unwrap();
+    let pipes = [face(Vec3::new(-40.0, 0.0, 20.0)), face(Vec3::new(8.0, 0.0, 35.0))];
+    let ends = [face(Vec3::new(-50.0, 0.0, 0.0)), face(Vec3::new(50.0, 0.0, 0.0)), face(Vec3::new(0.0, 0.0, 40.0))];
+    let mut joined: Vec<usize> = (0..6).filter(|f| !ends.contains(f)).collect();
+    joined.sort_unstable();
+    assert!(joined.len() == 3 && pipes.iter().all(|f| joined.contains(f)), "{joined:?}");
+    let foot = joined.iter().find(|f| !pipes.contains(f)).unwrap();
+    assert!(matches!(tee.record().faces[*foot].surface, Surface::Blend { .. }), "the round keeps the definition the proof can't enclose");
+    for &from in &joined {
+        let mut chain = crate::smooth_face_chain_of_faces(&tee, &[from], solidcraft_geom::TANGENT_CHAIN).unwrap();
+        assert_eq!(chain.first(), Some(&from));
+        chain.sort_unstable();
+        assert_eq!(chain, joined, "from {from}");
+    }
+    assert_eq!(crate::smooth_face_chain_of_faces(&tee, &ends[..1], solidcraft_geom::TANGENT_CHAIN).unwrap(), ends[..1]);
+    // Cancelled, the walk stops and says so: a part of the chain is no answer.
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let walk = || crate::smooth_face_chain_of_faces(&tee, &joined[..1], solidcraft_geom::TANGENT_CHAIN);
+    assert!(matches!(crate::watch::watching(std::sync::Arc::new(Cancelled), walk), Err(KernelError::Stopped(_))));
+}
+
 /// Whether a path of body edges lies in one plane is decided over each free-form span's whole
 /// length from its control points, not from its directions at sampled points. A degree 9 span
 /// along x whose height is the integral of `c (t - 1/8) (t - 2/8) … (t - 1)` runs level at eight

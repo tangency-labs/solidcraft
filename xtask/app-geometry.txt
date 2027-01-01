@@ -112,7 +112,6 @@ crates/doc/src/eval.rs:build_import_mesh triangles=2
 crates/doc/src/eval.rs:curved_face cross=1
 crates/doc/src/eval.rs:eval_feature_kind components=5
 crates/doc/src/eval.rs:face_plane closest_on_triangle=1,components=2,dot=10,triangles=1
-crates/doc/src/eval.rs:face_samples triangles=1
 crates/doc/src/eval.rs:face_through dot=5,normalized=6
 crates/doc/src/eval.rs:feature_tools_with_constructor cross=4,dot=9,normalized=5
 crates/doc/src/eval.rs:flat_to_end dot=1
@@ -147,7 +146,6 @@ crates/doc/src/eval.rs:seg_at cross=1,normalized=4
 crates/doc/src/eval.rs:sketch_line_plane normalized=1
 crates/doc/src/eval.rs:slanted_plane dot=1
 crates/doc/src/eval.rs:source_pattern_transforms cross=1,dot=2,normalized=1
-crates/doc/src/eval.rs:tangent_face_chain dot=1,normalized=1,triangles=1
 crates/doc/src/eval.rs:trim_to_curved_face dot=1
 crates/doc/src/eval.rs:trim_to_face dot=1
 crates/doc/src/eval.rs:trim_to_plane dot=1

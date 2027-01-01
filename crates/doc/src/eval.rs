@@ -42667,81 +42667,119 @@ fn trim_to_plane(tools: Vec<Traced>, face_plane: &Plane, plane: &Plane, start: f
     Ok(out)
 }
 
-/// One point on each face of a body (a triangle centre, so it lies on the face).
-fn face_samples(b: &ModelBody) -> Vec<Vec3> {
-    let m = b.mesh();
-    let mut out: Vec<Option<Vec3>> = Vec::new();
-    for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-        let f = *f as usize;
-        if out.len() <= f {
-            out.resize(f + 1, None);
-        }
-        if let (Some(slot @ None), Some([a, bb, c])) = (out.get_mut(f), m.tri(t)) {
-            *slot = Some((a + bb + c) * (1.0 / 3.0));
+/// `b` with every face but those in `open` moved by `distance`, the walls of an outward shell: by
+/// number, so no point has to name a face. With `by_point`, for a body another kernel holds or whose
+/// face order the kernel doesn't know, and for one wall alone, whose second try in the kernel picks it
+/// again by its point, by an exact point inside each.
+///
+/// # Errors
+/// The kernel's refusal; with points, a wall it can place none in.
+fn walls_moved(b: &ModelBody, open: &std::collections::HashSet<Option<usize>>, by_point: bool, distance: f64) -> kernel::Result<Body> {
+    let walls: Vec<usize> = (0..b.body.face_count()).filter(|f| !open.contains(&Some(*f))).collect();
+    if !by_point
+        && walls.len() != 1
+        && b.body.held_body().is_none()
+        && let Some(moved) = kernel::offset_faces_numbered(&b.body, &walls, distance)?
+    {
+        return Ok(moved);
+    }
+    let mut at = Vec::new();
+    for f in walls {
+        let p = b.body.point_inside_face(f)?;
+        // Where solids touch, a point on one's face may name the other's, which may be open.
+        if !open.contains(&crate::appearance::face_index_at(b, p)) {
+            at.push(p);
         }
     }
-    out.into_iter().flatten().collect()
+    kernel::offset_faces(&b.body, &at, distance)
 }
 
-/// The picked faces and every face joined to them smoothly (across tangent edges).
-/// Each face appears once, with a point on it. Shell evaluation and selection feedback use
-/// the same expansion; callers keep the original picks when saving the feature.
-pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
-    let m = b.mesh();
-    let samples = face_samples(b);
-    let face_of = |p: Vec3| crate::appearance::face_index_at(b, p);
-    // The surface normal of face f at its mesh vertex nearest q (vertex normals are the
-    // surface's, so a tangent edge reads the same from both sides).
-    let normal_near = |f: u32, q: Vec3| -> Option<Vec3> {
-        m.triangles
-            .iter()
-            .zip(&m.tri_face)
-            .filter(|(_, tf)| **tf == f)
-            .flat_map(|(t, _)| t.iter().copied())
-            .filter_map(|i| Some((m.positions.get(i as usize)?.dist(q), *m.normals.get(i as usize)?)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .and_then(|(_, n)| n.normalized())
+/// The faces `picks` are on, in face order, each with the first pick on it.
+fn picked_faces(b: &ModelBody, picks: &[Vec3]) -> BTreeMap<usize, Vec3> {
+    let mut picked = BTreeMap::new();
+    for p in picks {
+        if let Some(f) = crate::appearance::face_index_at(b, *p) {
+            picked.entry(f).or_insert(*p);
+        }
+    }
+    picked
+}
+
+/// The faces `picked`, each once, then every face joined to one of them smoothly all along an edge,
+/// and so on ([`kernel::smooth_face_chain_of_faces`], exact). A mesh body's faces join no others.
+///
+/// # Errors
+/// The kernel's, where it can't walk the chain.
+pub(crate) fn tangent_faces(b: &ModelBody, picked: &[usize]) -> Result<Vec<usize>> {
+    if picked.is_empty() || b.body.is_mesh() {
+        return Ok(picked.to_vec());
+    }
+    Ok(kernel::smooth_face_chain_of_faces(&b.body, picked, solidcraft_geom::TANGENT_CHAIN)?)
+}
+
+/// An exact point of face `f` of `b` that names it: the kernel's point inside it. That one can lie
+/// off a small corner patch, or where another face lies too: then, of the places on the face nearest
+/// it and the kernel's points over the face ([`kernel::Body::area_samples`]), the one farthest from
+/// the face's edges that names it. `None` where no point does.
+///
+/// # Errors
+/// [`kernel::KernelError::Stopped`] alone.
+fn point_naming(b: &ModelBody, f: usize) -> kernel::Result<Option<Vec3>> {
+    use crate::appearance::face_index_at;
+    use kernel::{KernelError, Members, point_closest};
+    /// The points over the body for each side of its box, and the most of them.
+    const ACROSS: f64 = 64.0;
+    const MOST: usize = 4096;
+    // (a Shell takes the nearest exact face, the document's lookup a display triangle's first)
+    let tolerance = b.body.tolerance();
+    let names = |p: &Vec3| b.body.face_within(*p, tolerance).is_ok_and(|g| g == Some(f)) && face_index_at(b, *p) == Some(f);
+    let inside = match b.body.point_inside_face(f) {
+        Ok(p) if names(&p) => return Ok(Some(p)),
+        Err(stop @ KernelError::Stopped(_)) => return Err(stop),
+        inside => inside.ok(),
     };
-    let mut chosen: Vec<u32> = picks.iter().filter_map(|p| face_of(*p).map(|f| f as u32)).collect();
-    chosen.sort_unstable();
-    chosen.dedup();
-    let mut k = 0;
-    while k < chosen.len() && chosen.len() < 10_000 {
-        let f = chosen[k];
-        k += 1;
-        for (e, fs) in m.edges.iter().zip(&m.edge_faces) {
-            let (Some(&a), Some(&bb)) = (fs.first(), fs.get(1)) else { continue };
-            let other = if a == f {
-                bb
-            } else if bb == f {
-                a
-            } else {
-                continue;
-            };
-            if chosen.contains(&other) {
-                continue;
-            }
-            let Some(mid) = e.get(e.len() / 2).copied() else { continue };
-            if let (Some(n1), Some(n2)) = (normal_near(f, mid), normal_near(other, mid))
-                && n1.dot(n2) > solidcraft_geom::TANGENT_CHAIN.det_cos()
-            {
-                chosen.push(other);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for f in chosen {
-        if let Some(p) = picks.iter().chain(&samples).find(|p| face_of(**p) == Some(f as usize)) {
-            out.push((f as usize, *p));
-        }
-    }
-    out
+    let over = match b.body.area_samples(b.body.size() / ACROSS, MOST, kernel::api::AreaPart::ALL) {
+        Err(stop @ KernelError::Stopped(_)) => return Err(stop),
+        over => over.map(|over| over.points).unwrap_or_default(),
+    };
+    let topology = b.body.topology();
+    let edges: Vec<usize> = (0..topology.edge_count()).filter(|&e| topology.edge_faces(e).contains(&f)).collect();
+    let nearest = |p: Vec3, to: Members<'_>| point_closest(p, &b.body, to).ok().flatten();
+    let near = inside.into_iter().chain(over.iter().filter(|p| p.face == f).map(|p| p.point.into()));
+    let on = near.filter_map(|p| Some(nearest(p, Members::Faces(&[f]))?.to)).filter(names);
+    // (all may be on its edges: the kernel finds no nearest place inside some corner patches, #44686)
+    let clear = on.map(|p| (nearest(p, Members::Edges(&edges)).map_or(0.0, |c| c.distance), p));
+    Ok(clear.max_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, p)| p))
 }
 
-fn smooth_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<Vec3> {
-    let mut out = picks.to_vec();
-    out.extend(tangent_face_chain(b, picks).into_iter().map(|(_, point)| point));
-    out
+/// [`tangent_faces`] of the faces `picks` are on, each with a point on it: its pick, or one that
+/// names it ([`point_naming`]). A face no point names can't be opened by one and is left out.
+///
+/// # Errors
+/// The kernel's, where it can't walk the chain.
+fn smooth_faces(b: &ModelBody, picks: &[Vec3]) -> Result<Vec<(usize, Vec3)>> {
+    let picked = picked_faces(b, picks);
+    let chain = tangent_faces(b, &picked.keys().copied().collect::<Vec<_>>())?;
+    let mut faces = Vec::with_capacity(chain.len());
+    for f in chain {
+        let on = match picked.get(&f) {
+            Some(pick) => Some(*pick),
+            None => point_naming(b, f)?,
+        };
+        match on {
+            Some(p) => faces.push((f, p)),
+            None => log::warn!("Tangent Chain: no point names face {f} of `{}`; it is left out", b.name),
+        }
+    }
+    Ok(faces)
+}
+
+/// The faces a tangent chain from `picks` takes, each once with a point on it, to show them: the
+/// picked faces alone where the kernel can't walk the chain, which the feature then says. Shell
+/// evaluation and selection feedback use the same expansion; callers keep the original picks when
+/// saving the feature.
+pub fn tangent_face_chain(b: &ModelBody, picks: &[Vec3]) -> Vec<(usize, Vec3)> {
+    smooth_faces(b, picks).unwrap_or_else(|_| picked_faces(b, picks).into_iter().collect())
 }
 
 /// Why `plane` finds no face when it is attached to a sheet face by the sheet's name for it (see
@@ -45082,7 +45120,7 @@ fn eval_feature_kind(
                 }
             }
             let open = if *tangent_chain {
-                let chain = tangent_face_chain(&mb, &picks);
+                let chain = smooth_faces(&mb, &picks)?;
                 if !chain.is_empty() && chain.len() == mb.body.face_count() {
                     // A pick on another body adds nothing to this body's chain: name the bodies,
                     // as a build would, rather than blame Tangent Chain (#29460).
@@ -45127,31 +45165,28 @@ fn eval_feature_kind(
                             ));
                         }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                        let samples = face_samples(&mb);
-                        // Each pick's face found once, not again for every sample (#28161: up to
-                        // 4096 picks); a pick on no face still matches a sample on none.
+                        // Each pick's face found once, not again for every wall (#28161: up to 4096
+                        // picks); a pick on no face still matches a wall's point on none.
                         let open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
-                        let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
                         // Solids that touch have faces on each other, where a point names either (#41893).
                         let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
                         let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
                         // The halves of a round wall are one face to whoever picks it, and open together.
                         let open_whole = kernel::with_same_surface(&mb.body, &open_named);
-                        let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        // The walls moved by number, or by points on them where `numbered` is none.
+                        // The walls of solids that touch moved by number, or all of them ([`walls_moved`]) where `numbered` is none.
                         let hollowed = |numbered: Option<&crate::shell_outward::Walls>| -> Result<_> {
                             let grown = match numbered {
                                 Some(w) => w.moved(&mb.body, &w.free, out)?,
-                                None => kernel::offset_faces(&mb.body, &walls, out)?,
+                                None => walls_moved(&mb, &open_faces, apart.is_some(), out)?,
                             };
                             let outer = Traced::step(grown, &[&input]);
                             let mut cavity = if inn > 0.0 {
                                 let moved = match numbered {
                                     Some(w) => w.moved(&mb.body, &w.all, -inn),
-                                    None => kernel::offset_faces(&mb.body, &walls, -inn),
+                                    None => walls_moved(&mb, &open_faces, apart.is_some(), -inn),
                                 };
                                 let moved = moved.map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
                                 Traced::step(moved, &[&inner])
@@ -50594,6 +50629,102 @@ mod chain_tests {
             assert_eq!(crate::appearance::face_index_at(b, *point), Some(*index));
         }
         assert_eq!(tangent_face_chain(b, &[Vec3::new(20.0, 15.0, 20.0); 2]), pts);
+    }
+
+    /// The faces a chain takes, and the point it gives on each, come from the exact body: the
+    /// same without a triangle to look at. A pick on the face is its point, also one a little beside it.
+    #[test]
+    fn a_tangent_chain_and_its_points_do_not_need_the_display_mesh() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
+        let round = kernel::fillet(&block, &[Vec3::new(20.0, 0.0, 20.0)], 4.0).unwrap();
+        assert_eq!([round.face_count(), round.edge_count(), round.vertex_count()], [7, 15, 10]);
+        let at = |x, y, z| round.face_at_point(Vec3::new(x, y, z)).unwrap().unwrap();
+        // the top, the round (4 mm, about x at y 4, z 16) and the side below it
+        let corner = 4.0 - 4.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let mut joined = vec![at(20.0, 15.0, 20.0), at(20.0, corner, 20.0 - corner), at(20.0, 0.0, 8.0)];
+        joined.sort_unstable();
+        let body = ModelBody::new("Part".into(), round.clone(), 1);
+        let bare = body.clone().with_reference_mesh_for_test(Mesh::default());
+        assert!(!body.mesh().triangles.is_empty() && bare.mesh().triangles.is_empty());
+        for (what, body) in [("with triangles", &body), ("without triangles", &bare)] {
+            // Every wall 1 mm out: a 42 x 32 x 22 box, its edge rounded by 5 mm.
+            for by_point in [false, true] {
+                let grown = walls_moved(body, &Default::default(), by_point, 1.0).unwrap();
+                assert_eq!([grown.face_count(), grown.edge_count(), grown.vertex_count()], [7, 15, 10], "{what}, by point {by_point}");
+                let volume = kernel::measure(&grown).unwrap().volume;
+                let want = 42.0 * 32.0 * 22.0 - 42.0 * 25.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+                assert!((volume - want).abs() < 1e-6 * want, "{what}, by point {by_point}: {volume}, not {want}");
+            }
+            let pick = Vec3::new(20.0, 15.0, 20.01);
+            let chain = tangent_face_chain(body, &[pick]);
+            let mut faces: Vec<usize> = chain.iter().map(|(f, _)| *f).collect();
+            assert_eq!(chain.first(), Some(&(at(20.0, 15.0, 20.0), pick)), "{what}: the pick first, as it was made");
+            for (face, p) in chain.iter().skip(1) {
+                assert!(round.point_lies_on_face(*face, *p, 1e-9).unwrap().is_some(), "{what}: {p:?} is off face {face}");
+            }
+            faces.sort_unstable();
+            assert_eq!(faces, joined, "{what}");
+        }
+        assert_eq!(tangent_face_chain(&bare, &[Vec3::new(500.0, 0.0, 0.0)]), [], "a pick on no face joins none");
+        // A mesh body's faces join no others, and its walls can't be moved.
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+        let mesh = kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]]).unwrap();
+        let mesh = ModelBody::new("Scan".into(), mesh, 1);
+        assert_eq!(tangent_faces(&mesh, &[0]).unwrap(), [0]);
+        assert!(walls_moved(&mesh, &Default::default(), false, 1.0).is_err());
+    }
+
+    /// Each face of a chain has a point that names it, as a Shell opens the faces its points name. The
+    /// rounds along a bar's top edge and round the boss it runs into meet in a corner patch that lies
+    /// on the boss's round in part (the kernel case `1207-fillet-bar-top-edge-and-boss-arc-together`). The
+    /// kernel's point inside the patch lies off it and names that round: the patch would stay closed, and
+    /// the Shell be refused.
+    #[test]
+    fn each_point_of_a_tangent_chain_names_its_face() {
+        let bar = kernel::box_solid(Vec3::new(0.0, -15.0, 0.0), Vec3::new(100.0, 15.0, 10.0)).unwrap();
+        let boss = kernel::cylinder(Vec3::ZERO, Vec3::Z, 20.0, 20.0).unwrap();
+        let arm = kernel::boolean(&bar, &boss, BoolOp::Union).unwrap().unwrap();
+        let arm = kernel::fillet(&arm, &[Vec3::new(60.0, -15.0, 10.0), Vec3::new(16.0, 12.0, 10.0)], 2.0).unwrap();
+        let arm = ModelBody::new("Arm".into(), arm, 1);
+        let chain = tangent_face_chain(&arm, &[Vec3::new(70.0, 0.0, 10.0)]);
+        // the bar's top and front, the round between them, the boss's wall, the round at its foot on
+        // either side of the bar, and the patch
+        assert_eq!(chain.len(), 7, "{chain:?}");
+        for (face, p) in chain {
+            assert_eq!(arm.body.face_within(p, arm.body.tolerance()).unwrap(), Some(face), "{p:?}");
+            assert_eq!(crate::appearance::face_index_at(&arm, p), Some(face), "{p:?}");
+        }
+    }
+
+    /// Faces are joined where they meet within 2°: a prism whose sides turn by 1.9°, 1.9° and 2.1° chains
+    /// the first three from any of them, and neither the fourth nor the ends.
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn a_face_chain_stops_where_the_faces_turn_by_more_than_two_degrees() {
+        let mut at = Vec2::ZERO;
+        let mut section = vec![at];
+        let mut middles = Vec::new();
+        for heading in [0.0_f64, 1.9, 3.8, 5.9] {
+            let a = heading.to_radians();
+            let next = at + Vec2::new(10.0 * a.det_cos(), 10.0 * a.det_sin());
+            let middle = (at + next) * 0.5;
+            middles.push(Vec3::new(middle.x, middle.y, 5.0));
+            section.push(next);
+            at = next;
+        }
+        section.extend([Vec2::new(at.x, 30.0), Vec2::new(0.0, 30.0)]);
+        let region = Region2 { outer: cad_values::Loop2::polygon(&section), holes: Vec::new() };
+        let prism = kernel::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+        let b = ModelBody::new("Prism".into(), prism, 1);
+        let side = |p: Vec3| crate::appearance::face_index_at(&b, p).unwrap();
+        let sides: Vec<usize> = middles.iter().map(|p| side(*p)).collect();
+        for (picked, chained) in [(0, &sides[..3]), (1, &sides[..3]), (2, &sides[..3]), (3, &sides[3..])] {
+            let mut faces: Vec<usize> = tangent_face_chain(&b, &[middles[picked]]).into_iter().map(|(face, _)| face).collect();
+            faces.sort_unstable();
+            let mut chained = chained.to_vec();
+            chained.sort_unstable();
+            assert_eq!(faces, chained, "side {picked}");
+        }
     }
 
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
