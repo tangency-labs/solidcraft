@@ -159,6 +159,10 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         h.app.bom = None;
         // Properties (Inspect → Measure) opens the Properties card.
         h.app.menu.props = None;
+        // Import Weld Points asks for its file in a window of its own, which stays beside the next dialog.
+        if spec.id == "weld.import_points" {
+            h.step(&json!({"key":"Escape"})).unwrap();
+        }
         if spec.id == "material.properties.validate" {
             h.step(&json!({"click":{"handle":"dialog:close"}})).unwrap();
         }

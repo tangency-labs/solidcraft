@@ -247,6 +247,9 @@ const PLAIN: Look = Look {
     colour: Colour::Blue,
     passes: false,
 };
+/// What the Weld Check view hatches a bead past a limit with: dark lines crossing over its red, so that it does not
+/// rest on its colour alone.
+pub const CHECK_FAULT: Look = Look { pyramid: Some(2.0), ..PLAIN };
 /// [`PLAIN`] of a process that lays passes.
 const PASS: Look = Look { passes: true, ..PLAIN };
 
