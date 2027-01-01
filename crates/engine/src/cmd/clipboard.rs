@@ -1257,7 +1257,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         name_pieces_by_target(s, &splits);
     }
     for (from, pasted) in &looks {
-        super::features::pasted_bodies_keep_looks(s, from, pasted);
+        super::features::pasted_bodies_keep_looks(s, from, pasted, &sketches);
     }
     let errors: Vec<PasteError> = made
         .iter()

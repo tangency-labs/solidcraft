@@ -620,7 +620,7 @@ fn unmarked_bodies_keep_their_look_beside_identification_colors() {
         let resolved = super::resolve_appearance(app, &app.session.doc, state.body(name).unwrap());
         let mut faces: Vec<_> = resolved.face_looks.iter().map(|(f, l)| (*f, l.color, l.opacity.to_bits())).collect();
         faces.sort_unstable();
-        (resolved.component, resolved.body, resolved.opacity.to_bits(), resolved.pbr.is_some(), faces)
+        (resolved.component, resolved.body, resolved.opacity.to_bits(), resolved.pbr, faces)
     };
     let (plate, guard) = (look(&app, "Plate"), look(&app, "Guard"));
     app.run("appearance.identification_color", json!({"feature":cut,"color":[200,20,20]})).unwrap();

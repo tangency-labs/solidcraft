@@ -53,7 +53,9 @@ impl Targets {
     /// its body, as a right-click in the view does.
     pub(crate) fn selected(app: &SolveApp, faces: bool) -> Targets {
         let doc = &app.session.doc;
-        let bodies = if faces { crate::context_menu::touched_bodies(app) } else { crate::context_menu::sel_bodies(app) };
+        // Select All names no body in a large design: it stands for every shown one.
+        let touched = faces && !app.session.all_bodies_selected();
+        let bodies = if touched { crate::context_menu::touched_bodies(app) } else { crate::context_menu::sel_bodies(app) };
         let mut targets = Targets::bodies(app, &bodies);
         targets.features = crate::timeline::selected_feature_ids(app)
             .into_iter()
@@ -63,7 +65,7 @@ impl Targets {
             Sel::Occurrence { path } => app.session.occurrence_placement(path).ok().map(|placement| placement.component),
             _ => None,
         });
-        for id in placed.chain(app.tree.picked_components.iter().copied()) {
+        for id in placed.chain(crate::browser::selected_components(app)) {
             if !targets.components.contains(&id) {
                 targets.components.push(id);
             }

@@ -240,27 +240,36 @@ impl<'a> Scope<'a> {
 }
 
 /// Whether some of what `lineage` says of a body, made by `o`'s feature, its names leave out: it is
-/// made from a body that model does not have, or from faces that are named without it.
+/// made from a body that model does not have or has changed since, or from faces that are named
+/// without it.
 pub(crate) fn leaves_history_out(o: &NamingOrigin, lineage: &Lineage) -> bool {
     lineage.operands.iter().enumerate().any(|(k, operand)| match operand.as_ref() {
-        Operand::Body(name) | Operand::Copy { body: name, .. } => match o.before.body(name) {
-            Some(body) => body.names.known_names().is_some_and(|names| names.info.iter().any(|info| info.exact.is_some())),
-            None => lineage.placed.get(k).is_some_and(|placed| placed.earlier.is_some()),
-        },
+        Operand::Body(name) | Operand::Copy { body: name, .. } => {
+            let earlier = lineage.placed.get(k).and_then(|placed| placed.earlier.as_deref());
+            match o.before.body(name) {
+                Some(body) => {
+                    earlier.is_some_and(|earlier| earlier.body.mesh_cell_id() != body.mesh_cell_id())
+                        || body.names.known_names().is_some_and(|names| names.info.iter().any(|info| info.exact.is_some()))
+                }
+                None => earlier.is_some(),
+            }
+        }
         Operand::Stage(stage) => leaves_history_out(o, &stage.lineage),
         _ => false,
     })
 }
 
 /// `names` of body `b`, those that do not follow exact history also with the one that does, where
-/// the lineage has it ([`FaceInfo::exact`]).
+/// the lineage has it ([`FaceInfo::exact`]). A name read from a body that was changed since names
+/// another face than the one the history tells of.
 pub(crate) fn with_exact(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, mut names: Names) -> Names {
     if b.body.is_mesh() || !leaves_history_out(o, lineage) {
         return names;
     }
     let Some(exact) = derive_into(b, o, lineage, Scope { exact: true, ..Scope::of(b, o) }) else { return names };
-    for (face, (name, info)) in names.info.iter_mut().zip(exact.faces.iter().zip(exact.info)) {
-        if info.verified && !face.verified {
+    for ((own, face), (name, info)) in names.faces.iter().zip(&mut names.info).zip(exact.faces.iter().zip(exact.info)) {
+        let another = taken_faces::key(name) != taken_faces::key(own) || info.taken != face.taken;
+        if info.verified && (!face.verified || another) {
             face.exact = Some(Box::new(ExactFace { name: name.clone(), aliases: info.aliases, taken: info.taken }));
         }
     }
@@ -1005,7 +1014,8 @@ impl<'a> OperandNames<'a> {
         if let Operand::Body(name) | Operand::Copy { body: name, .. } = operand
             && scope.exact
         {
-            let body = o.before.body(name).or(earlier.map(|earlier| &earlier.body))?;
+            // The body the faces were counted on: the model can have changed it since.
+            let body = earlier.map(|earlier| &earlier.body).or(o.before.body(name))?;
             let (names, any) = exact_names(body);
             let edges = OnceLock::new();
             if any {
@@ -1126,12 +1136,24 @@ impl<'a> OperandNames<'a> {
         }
     }
 
-    /// The bodies the two faces a blend named `blend` lies between were on, as the blend tells of them.
-    fn taken_beside(&self, blend: &str) -> TakenFaces {
+    /// The bodies the two faces a blend of edge `edge`, named `blend`, lies between were on, as the
+    /// blend tells of them: the faces beside the edge, as other pieces and copies of them can have
+    /// come from other bodies.
+    fn taken_beside(&self, edge: usize, blend: &str) -> TakenFaces {
         if self.taken.is_none() && self.names.info.iter().all(|info| info.taken.is_empty()) {
             return TakenFaces::new();
         }
         let Some((a, b)) = taken_faces::sides(blend) else { return TakenFaces::new() };
+        let uses = self.body.as_ref().and_then(|body| body.body.topology().edge_uses(edge));
+        let faces: BTreeSet<usize> = uses.into_iter().flatten().map(|u| u.face as usize).collect();
+        let next_to: Vec<(&String, TakenFaces)> = faces
+            .iter()
+            .filter_map(|face| Some((self.names.faces.get(*face)?, self.taken_of(&self.names.faces, *face, self.names.info.get(*face)?))))
+            .collect();
+        let named = |side| next_to.iter().any(|(name, _)| taken_faces::key(name) == taken_faces::key(side));
+        if named(a) && named(b) {
+            return taken_faces::together(next_to.iter().map(|(name, taken)| (vec![name.as_str()], taken)));
+        }
         let of = |side: &str| -> Vec<(String, TakenFaces)> {
             let key = taken_faces::key(side);
             let same = self.names.faces.iter().zip(&self.names.info).enumerate().filter(|(_, (name, _))| taken_faces::key(name) == key);
@@ -1542,7 +1564,7 @@ fn from_origins(face: &FaceProv, operands: &[OperandNames], fid: u64) -> Option<
                 let former = op.former_edge(&name).map(|then| format!("F{fid}:blend({then})"));
                 let earlier = op.edge_earlier(edge, &name).into_iter().map(|(e, alone)| (format!("F{fid}:blend({e})"), alone)).collect();
                 let name = format!("F{fid}:blend({name})");
-                let taken = op.taken_beside(&name);
+                let taken = op.taken_beside(edge, &name);
                 Named { name, synonyms, earlier, verified, former, taken, ..Named::default() }
             }
             FaceOrigin::Offset { operand, face } => {

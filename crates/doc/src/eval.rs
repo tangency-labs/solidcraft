@@ -16888,10 +16888,9 @@ impl Model {
     /// Name body `old` `new` in the results from `at` on, with the names worked out from its
     /// name and the threads on it.
     fn name_body(&mut self, doc: &Document, at: usize, old: &str, new: &str) {
-        // Faces of a body a feature takes into another one say whose they were by its name.
-        let taken = doc.features.iter().skip(at).any(crate::taken_faces::takes_bodies)
-            && (self.results.iter().skip(at).any(|r| r.state.body(old).is_none())
-                || doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Combine { tools, .. } if tools.iter().any(|tool| *tool == *new))));
+        // Faces of a body a feature takes into another one say whose they were by its name, also
+        // while the body itself stays.
+        let taken = doc.features.iter().skip(at).any(crate::taken_faces::takes_bodies);
         // States shared between results stay shared.
         let mut renamed: std::collections::HashMap<*const ModelState, Arc<ModelState>> = std::collections::HashMap::new();
         for r in self.results.iter_mut().skip(at) {
