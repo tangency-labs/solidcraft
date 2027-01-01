@@ -7,7 +7,7 @@
 //! (`crate::native::smlib_shared_operand_ordered`); where that fails, the operation is done again
 //! with the operands as the record keeps them, as before.
 
-pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stopped, union_all as smlib_union_all};
+pub(crate) use smlib::{boolean as smlib_boolean, cut_in_turn, stands, stopped, union_all as smlib_union_all};
 #[cfg(test)]
 pub(crate) use smlib::{boolean_as_read, refuse_ahead, tries};
 
@@ -582,7 +582,7 @@ mod smlib {
     /// Whether the answer of a boolean stands, asked where a contact in it was in doubt: a body
     /// the full check accepts, an empty result, or stopped work. A step that leaves its check to
     /// the end of the feature is checked here, while the operation can still be done another way.
-    fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
+    pub(crate) fn stands(r: std::result::Result<Option<&Body>, &KernelError>) -> bool {
         match r {
             // (at [`Step::Check`] the operation has checked its result already)
             Ok(Some(body)) if crate::validation::step() == Step::Defer => match crate::validation::check_decoded("SMLib boolean", body.record()) {
