@@ -1235,6 +1235,12 @@ impl<O: ClassObject> CurveClassification<O> {
         self.source_edge_zone = zone;
     }
 
+    /// Not upstream (#13645): the tolerance of the edge the classified curve copies, if any.
+    #[must_use]
+    pub(crate) const fn source_edge_zone(&self) -> Option<f64> {
+        self.source_edge_zone
+    }
+
     /// Not upstream: sets how far across itself the classified curve is known.
     pub fn set_source_reach(&mut self, source_reach: SourceReach) {
         self.source_reach = Some(source_reach);

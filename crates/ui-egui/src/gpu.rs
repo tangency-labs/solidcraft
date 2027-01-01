@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use egui_wgpu::wgpu;
 pub use solidcraft_viewport_gpu::view::{
-    AccessMap, BlockBuilder, BlockBytes, BlockTris, DrawStats, DrawStatsHandle, Frame, GpuImage, GpuScene, GpuTarget, INSTANCE_SIZE, InstanceLook,
-    InstancedMesh, LINE_SIZE, LOD_PX, LitEdges, MAX_MOTIONS, MAX_PALETTE, Material, MotionRows, Motions, MovingLayer, PBR_SIZE, Palette,
-    PaletteIndex, PlannedBody, Renderer, SHARED_SIZE, SceneBlock, SceneSlot, SharedEdges, SharedTris, TRI_SIZE, TriClass, UNMOVED_SLOT, UploadError,
-    extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
+    AccessMap, BlockBuilder, BlockBytes, BlockTris, DrawStats, DrawStatsHandle, EdgePolylines, Frame, GpuImage, GpuScene, GpuTarget, INSTANCE_SIZE,
+    InstanceLook, InstancedMesh, LINE_SIZE, LOD_PX, LitEdges, MAX_MOTIONS, MAX_PALETTE, Material, MotionRows, Motions, MovingLayer, PBR_SIZE,
+    Palette, PaletteIndex, PlannedBody, Renderer, SHARED_SIZE, SceneBlock, SceneSlot, SharedEdges, SharedTris, TRI_SIZE, TriClass, UNMOVED_SLOT,
+    UploadError, extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, sided_width, supersampled_size,
 };
 
 pub(crate) mod mesh_picture;
@@ -26,10 +26,12 @@ fn background_uv(image: egui::Vec2, rect: egui::Rect, window: egui::Rect) -> egu
 }
 
 /// A picture's pixels, at most `limit` on a side (what the GPU takes).
-fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
+pub(crate) fn decode_background(bytes: &[u8], limit: u32) -> Result<egui::ColorImage, String> {
     // Upright, as every viewer shows it: a photo stored turned by its EXIF orientation (#19138).
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|e| e.to_string())?;
-    let (mut image, _) = solidcraft_engine::render::image_orientation::decode_upright(reader).map_err(|e| e.to_string())?;
+    let mut image = crate::ref_images::decode_bounded_upright(
+        bytes,
+        &[image::ImageFormat::Png, image::ImageFormat::Jpeg, image::ImageFormat::WebP, image::ImageFormat::Bmp, image::ImageFormat::Tiff],
+    )?;
     if image.width().max(image.height()) > limit {
         image = image.resize(limit, limit, image::imageops::FilterType::Triangle);
     }
@@ -94,6 +96,11 @@ pub(crate) fn tick_tessellation(app: &mut crate::SolveApp) {
             solidcraft_engine::note!("SolidCraft graphics: GPU tessellation ready; bodies are evaluated on the GPU from now on");
         }
     }
+}
+
+/// Have the light of the saved 3D look built with the pipelines. A host calls it before it builds them.
+pub fn expect_look(preferences: &crate::prefs::Prefs) {
+    solidcraft_viewport_gpu::view::expect_classic(preferences.viewport_look == crate::prefs::ViewportLook::Classic);
 }
 
 /// SolidCraft's report of a GPU error no error scope caught
@@ -961,6 +968,8 @@ fn offscreen_layers(
         slot: Arc::new(Mutex::new(Some(scene))),
         sketch_key: u64::from(sketch.is_some()),
         sketch_slot: Arc::new(Mutex::new(sketch)),
+        grid_key: 0,
+        grid_slot: Default::default(),
         hl_key: u64::from(highlight.is_some()),
         hl_slot: Arc::new(Mutex::new(highlight)),
         pv_key: u64::from(preview.is_some()),

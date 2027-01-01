@@ -178,6 +178,7 @@ mod fields {
     #[test]
     fn dropdown_popups_own_escape_and_return_focus_without_canceling_the_window() {
         use std::cell::Cell;
+        crate::test_support::host_data();
         let previous = solidcraft_theme::is_dark();
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
@@ -199,12 +200,8 @@ mod fields {
                                     dropdown(ui, "units", &mut 0, &["mm", "in"]);
                                 });
                                 row(ui, "Visual style", |ui| {
-                                    let options = crate::navigation_slots::VISUAL_STYLES.map(|(_, label)| label);
-                                    let icons = crate::navigation_slots::VISUAL_STYLES
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(index, (_, label))| (*label, crate::navigation_slots::visual_style_icon(index as u8)))
-                                        .collect::<Vec<_>>();
+                                    let icons = crate::navigation_slots::visual_style_options();
+                                    let options = icons.map(|(label, _)| label);
                                     let mut choice = selected.get();
                                     let choices = |ui: &mut Ui| {
                                         for (index, option) in options.iter().enumerate() {
@@ -354,6 +351,7 @@ mod fields {
     #[test]
     fn navigation_dropdown_popups_own_escape_and_return_focus_without_canceling_the_window() {
         use std::cell::Cell;
+        crate::test_support::host_data();
         let previous = solidcraft_theme::is_dark();
         for dark in [false, true] {
             solidcraft_theme::set_dark(dark);
@@ -375,7 +373,7 @@ mod fields {
                                     dropdown(ui, "units", &mut 0, &["mm", "in"]);
                                 });
                                 row(ui, "Visual style", |ui| {
-                                    let options = crate::navigation_slots::VISUAL_STYLES.map(|(_, label)| label);
+                                    let options = crate::navigation_slots::visual_style_options().map(|(label, _)| label);
                                     let mut choice = selected.get();
                                     let choices = |ui: &mut Ui| {
                                         for (index, option) in options.iter().enumerate() {
@@ -636,9 +634,7 @@ mod layout {
                             PictureChoice {
                                 key: "axes",
                                 label: "Axes (signed)",
-                                figure: |p, rect| {
-                                    paint_navigation_axes(p, rect, &crate::viewport::navigator_axes(&solidcraft_viewport::Camera::default()))
-                                },
+                                figure: |p, rect| paint_navigation_axes(p, rect, &solidcraft_ui_kit::prefs_navigation_page::default_navigator_axes()),
                             },
                             PictureChoice { key: "custom", label: "Custom", figure: paint_navigation_custom },
                         ],
@@ -1080,7 +1076,7 @@ mod view_compass {
     fn hover_text(snap_hint: bool) -> Vec<String> {
         let front = ViewAxes { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], back: [0.0, -1.0, 0.0] };
         let centre = pos2(200.0, 200.0);
-        let at = tips(&front, centre).iter().find(|tip| tip.0 == "x").map(|tip| tip.2).unwrap();
+        let at = tips(&front, centre, 1.0).iter().find(|tip| tip.0 == "x").map(|tip| tip.2).unwrap();
         let ctx = crate::ui_kit::test_support::context();
         ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
         let mut texts = Vec::new();
@@ -1095,6 +1091,7 @@ mod view_compass {
                 let compass = Compass {
                     clip: ui.max_rect(),
                     centre,
+                    scale: 1.0,
                     axes: front,
                     hover: Some(at),
                     orbiting: false,

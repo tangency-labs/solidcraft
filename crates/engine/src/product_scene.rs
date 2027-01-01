@@ -1,11 +1,13 @@
 //! Product extraction shares evaluated placement and appearance resolution, not viewport policy.
 
-use solidcraft_doc::ModelBody;
+use solidcraft_doc::{ModelBody, ModelState};
+use solidcraft_kernel::history::FaceOrigin;
 
-use crate::geom::Aabb3;
+use crate::geom::{Aabb3, Mesh};
 use crate::render::{FaceAppearance, ProductMesh, ProductScene};
 use crate::{EngineError, Result, Session};
 use solidcraft_geom::MeshGeom;
+use std::sync::Arc;
 
 pub const MAX_PRODUCT_BODIES: usize = solidcraft_render::job::MAX_CPU_BODIES;
 
@@ -18,22 +20,83 @@ pub fn extract(s: &Session) -> Result<ProductScene> {
 /// [`extract`] for the bodies `keep` picks, whatever the browser shows: a drawing view draws every
 /// body the design places.
 pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
+    extract_with(s, keep, crate::view::picture_mesh)
+}
+
+/// Shaded drawings choose parts by their world indices, independently of browser visibility.
+/// Leave a failed part's slot empty so that later parts still get their own roles and colours.
+/// The display reader reports a failure once per definition and never retries it on a frame.
+pub(crate) fn for_drawing(s: &Session) -> Result<ProductScene> {
+    extract_with(s, |_| true, |body| Ok(body.mesh()))
+}
+
+fn extract_with(s: &Session, keep: impl Fn(&ModelBody) -> bool, read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>) -> Result<ProductScene> {
     if s.model.is_stale() {
         return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
     }
     let world = s.world_state()?;
+    extract_bodies(s, &world, None, keep, read)
+}
+
+/// A section keeps the original placement indices but a Boolean can split and
+/// renumber its faces. Resolve picks on the original, including points in the
+/// discarded half. Only faces traced back to the model inherit its overrides.
+fn face_looks(s: &Session, body: &ModelBody, original: Option<&ModelBody>) -> Vec<(usize, solidcraft_doc::appearance::Look)> {
+    let Some(original) = original.filter(|b| b.name == body.name) else {
+        return s.doc.face_colors(body);
+    };
+    if original.body.same(&body.body) {
+        return s.doc.face_colors(original);
+    }
+    let Some(history) = body.body.history().filter(|h| h.operands == 2) else {
+        return s.doc.face_colors(body);
+    };
+    let looks: std::collections::BTreeMap<_, _> = s.doc.face_colors(original).into_iter().collect();
+    if looks.is_empty() {
+        return Vec::new();
+    }
+    history
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(index, face)| {
+            let mut origins = face.origins.iter().filter_map(|origin| match origin {
+                FaceOrigin::Face { operand: 0, face } => Some(face),
+                _ => None,
+            });
+            let look = looks.get(origins.next()?)?;
+            // A merged face with incompatible looks has no single inherited colour.
+            origins.all(|from| looks.get(from) == Some(look)).then(|| (index, look.clone()))
+        })
+        .collect()
+}
+
+/// A drawing section supplies its cut bodies in world order and the original
+/// state they were cut from. All other products use their own face topology.
+pub(crate) fn extract_state(s: &Session, world: &ModelState, original: Option<&ModelState>) -> Result<ProductScene> {
+    extract_bodies(s, world, original, |_| true, |body| Ok(body.mesh()))
+}
+
+fn extract_bodies(
+    s: &Session,
+    world: &ModelState,
+    original: Option<&ModelState>,
+    keep: impl Fn(&ModelBody) -> bool,
+    read: impl Fn(&ModelBody) -> Result<Arc<Mesh>>,
+) -> Result<ProductScene> {
+    if s.model.is_stale() {
+        return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
+    }
     let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
-    for body in world.bodies.iter().filter(|b| keep(b)) {
+    for (index, body) in world.bodies.iter().enumerate().filter(|(_, b)| keep(b)) {
         if scene.meshes.len() >= MAX_PRODUCT_BODIES {
             return Err(EngineError::Other("render scene exceeds 262144 bodies".into()));
         }
-        let mesh = body.mesh();
+        let mesh = read(body)?;
         scene.bounds = scene.bounds.union(&mesh.bounds());
         let to8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         let color = s.doc.body_color(body).map(|c| c.map(to8)).unwrap_or([176, 186, 198]);
-        let faces = s
-            .doc
-            .face_colors(body)
+        let faces = face_looks(s, body, original.and_then(|state| state.bodies.get(index)))
             .into_iter()
             .map(|(face, look)| {
                 Ok(FaceAppearance {
@@ -66,7 +129,7 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
 /// that draws one copy of the triangles at many placements can use it; the scene's own
 /// world-space meshes stay authoritative. `None` for a mesh that is not, or no longer, the
 /// body's mesh.
-pub fn placements(s: &Session, scene: &ProductScene) -> Vec<Option<(std::sync::Arc<crate::geom::Mesh>, crate::doc::Mat)>> {
+pub fn placements(s: &Session, scene: &ProductScene) -> Vec<Option<(Arc<Mesh>, crate::doc::Mat)>> {
     // A model that cannot be placed has no bodies whose meshes the scene could share.
     let Ok(world) = s.world_state() else {
         return scene.meshes.iter().map(|_| None).collect();
@@ -79,7 +142,7 @@ pub fn placements(s: &Session, scene: &ProductScene) -> Vec<Option<(std::sync::A
             let body = bodies.get(m.name.as_str())?;
             // Only the mesh this body has (made once and kept): a scene from another state
             // names other meshes.
-            if !body.cached_mesh().is_some_and(|mesh| std::sync::Arc::ptr_eq(&mesh, &m.mesh)) {
+            if !body.cached_mesh().is_some_and(|mesh| Arc::ptr_eq(&mesh, &m.mesh)) {
                 return None;
             }
             Some(body.mesh_in_place())
@@ -96,7 +159,6 @@ mod tests {
     use solidcraft_geom::Vec3Geom;
     use solidcraft_kernel::api::record::Vec3;
     use solidcraft_viewport::{Camera, UpAxis};
-    use std::sync::Arc;
 
     /// A part placed twice is two product meshes moved from one shared mesh; a body of the root
     /// is its own mesh, unmoved, and a mesh from another state names nothing.
@@ -153,7 +215,7 @@ mod tests {
         }
         s.selection = vec![Sel::Body { name: first.meshes[0].name.clone() }];
         s.section = vec![crate::SectionPlane { id: 1, origin: Vec3::ZERO, normal: Vec3::X }];
-        s.analysis = Some(crate::SurfaceAnalysis::Zebra { stripes: 10.0 });
+        s.analysis = Some(crate::SurfaceAnalysis::Zebra { stripes: 10.0, light: None });
         let after = extract(&s).unwrap();
         for (a, b) in first.meshes.iter().zip(&after.meshes) {
             assert!(Arc::ptr_eq(&a.mesh, &b.mesh));

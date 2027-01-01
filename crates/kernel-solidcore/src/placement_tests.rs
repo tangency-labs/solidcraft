@@ -1,6 +1,8 @@
 use super::*;
 use crate::history::BodyHistory;
 use cad_geom::det::DetMath;
+use solidcore_record::brep::Surface;
+use solidcore_record::{Loop2, Plane, Region2, Vec2};
 
 /// `p` moved by the column-major affine `matrix`.
 fn moved(matrix: [[f64; 4]; 4], p: [f64; 3]) -> Vec3 {
@@ -182,6 +184,35 @@ fn a_box_scaled_or_sheared_keeps_its_planes() {
     assert!((volume(&mirrored) - 2000.).abs() < 1e-6);
     let stretched = transform_matrix(&periodic_cylinder(), [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 2., 0.], [0., 0., 0., 1.]]).unwrap();
     assert!((volume(&stretched) - 4000. * std::f64::consts::PI).abs() < 5., "{}", volume(&stretched));
+}
+
+/// A turned L-block with a square hole, scaled by different factors, has faces whose planes' axes
+/// are no longer square to each other. Each face still measures its own area and centroid: the
+/// map takes the centroid with it, and the area grows by the length of the unit normal's image
+/// under the map's cofactors. Equal factors, which keep the axes square, measure so too.
+#[test]
+fn a_turned_body_scaled_unevenly_measures_each_face() {
+    use solidcore_record::{Loop2, Region2, Vec2};
+    let square = |a: f64, b: f64| vec![Vec2::new(a, a), Vec2::new(a, b), Vec2::new(b, b), Vec2::new(b, a)];
+    let ell = [(0., 0.), (20., 0.), (20., 10.), (10., 10.), (10., 20.), (0., 20.)].map(|(x, y)| Vec2::new(x, y));
+    let region = Region2 { outer: Loop2::polygon(&ell), holes: vec![Loop2::polygon(&square(2., 6.))] };
+    let mut plane = solidcore_record::Plane::XY;
+    (plane.origin, plane.x, plane.y) = (Vec3::new(3., -2., 5.), Vec3::new(0.8, 0.6, 0.), Vec3::new(-0.36, 0.48, 0.8));
+    let source = crate::extrude(&plane, &[region], 0.0, 4.0).unwrap().pop().unwrap();
+    let before = source.faces(0.01).unwrap();
+    assert_eq!(before.len(), 12);
+    for by in [[2., 1., 1.], [0.5, 1., 1.], [1., 3., 0.25], [2., 2., 2.]] {
+        let [a, b, c] = by;
+        let matrix = [[a, 0., 0., 0.], [0., b, 0., 0.], [0., 0., c, 0.], [1., 2., 3., 1.]];
+        let scaled = transform_matrix(&source, matrix).unwrap();
+        for (was, is) in before.iter().zip(scaled.faces(0.01).unwrap()) {
+            let n = was.plane_normal.unwrap();
+            let area = was.area * Vec3::new(b * c * n.x, a * c * n.y, a * b * n.z).len();
+            assert!((is.area - area).abs() < 1e-6 * area, "{by:?}, face {}: {} mm2, not {area}", is.index, is.area);
+            let centre = moved(matrix, was.centroid.into());
+            assert!(is.centroid.dist(centre) < 1e-6, "{by:?}, face {}: at {:?}, not {centre:?}", is.index, is.centroid);
+        }
+    }
 }
 
 /// The kind of each blend face's definition: "procedural" or "exact".
@@ -374,6 +405,30 @@ fn a_placed_body_is_moved_only_when_its_geometry_is_read() {
     assert!(again.record.pending(), "meshed from the part's display");
 }
 
+/// A part whose numbers are small is asked once and then placed without its record being walked
+/// (#35177); the answer has to be the walk's. Every kind of record here is near the origin, and so
+/// fits after the longest turned motion the shortcut takes. A record or a motion past the
+/// shortcut's own bounds is walked as before, and refused past the ceiling.
+#[test]
+fn a_part_near_the_origin_fits_the_ceiling_after_every_short_motion() {
+    use crate::placement::{near_origin, within_coordinate_ceiling};
+    let (sin, cos) = 0.7_f64.det_sin_cos();
+    let turned = |x: f64| Rigid::of_matrix(&[[cos, sin, 0., 0.], [-sin, cos, 0., 0.], [0., 0., 1., 0.], [x, -x, x, 1.]]).unwrap();
+    let mut bodies = rounded_bodies();
+    bodies.push(("ball", crate::sphere(Vec3::ZERO, 4.0).unwrap()));
+    for (name, body) in &bodies {
+        assert!(near_origin(body.record()), "{name}");
+        assert!(turned(1e8).is_short() && within_coordinate_ceiling(body.record(), &turned(1e8)), "{name}");
+        assert!(!turned(1.01e8).is_short() && !turned(2e12).is_short(), "{name}");
+        assert!(!within_coordinate_ceiling(body.record(), &turned(2e12)), "{name}");
+        let mut far = body.record().clone();
+        far.vertices[0].point[1] = 1.01e8;
+        assert!(!near_origin(&far), "{name}: one far vertex");
+        far.vertices[0].point[1] = f64::NAN;
+        assert!(!near_origin(&far), "{name}: a vertex that is not a number");
+    }
+}
+
 #[test]
 fn a_lazy_placement_moves_the_exact_screw_offset_source() {
     use solidcore_record::brep::{Surface, sweep::NormalOffset};
@@ -441,7 +496,7 @@ fn offsets(body: &Body) -> Vec<(solidcore_record::brep::blend::OffsetDefinitionR
         .iter()
         .filter_map(|f| match (&f.surface, &f.nurbs) {
             (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
-                BlendDefinition::Offset(o) => Some(((**o).clone(), net.clone())),
+                BlendDefinition::Offset(o) => Some(((**o).clone(), (**net).clone())),
                 _ => None,
             },
             _ => None,
@@ -755,5 +810,172 @@ fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
     for (got, want) in [(bb.min, template.min), (bb.max, template.max)] {
         assert!((got.x - (want.x + 100.0)).abs() < 1e-6, "{got:?} against {want:?} moved 100 along x");
         assert!((got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} against {want:?}");
+    }
+}
+
+/// Whether two measures agree to the last digit, as a design saved with one and evaluated again
+/// with the other is asked to.
+fn same_digits(what: &str, got: &crate::MassMeasure, own: &crate::MassMeasure) {
+    assert_eq!([got.volume, got.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {got:?} against {own:?}");
+    assert_eq!((got.centroid, got.bbox), (own.centroid, own.bbox), "{what}");
+}
+
+/// #26513: the first measure of a rigidly moved part reads its record moved to be looked at, not
+/// the copy's own, which takes seconds to write and read back where a face is an offset. So the
+/// record is still unmoved after it, no form of the copy is kept, and the copy's own record
+/// measures the same to the last digit. By hand: a box
+/// 10 x 20 x 30 from the origin holds 6000 with the area 2 (200 + 300 + 600) = 2200 and the centre
+/// (5, 10, 15). The rotation takes x to (0.36, 0.48, -0.8), y to (-0.8, 0.6, 0) and z to (0.48,
+/// 0.64, 0.6), so the box reaches from -16 to 3.6 + 14.4 along x, 0 to 4.8 + 12 + 19.2 along y and
+/// -8 to 18 along z, its centre at (1, 18, 5); the move adds (5, -7, 3).
+#[test]
+fn measuring_a_placed_copy_leaves_its_record_unmoved() {
+    let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // The source's form at hand, then let go (as when the part has left the model).
+    for released in [false, true] {
+        source.smlib().unwrap();
+        if released {
+            source.release_kernel_form();
+        }
+        let placed = transform_matrix(&source, turn).unwrap();
+        let got = crate::measure_mass(&placed).unwrap();
+        assert!(placed.record.pending() && !placed.holds_kernel_form(), "released {released}: measured without the copy's record");
+        assert!((got.volume - 6000.0).abs() < 1e-9 * 6000.0 && (got.area - 2200.0).abs() < 1e-9 * 2200.0, "{got:?}");
+        assert!(got.centroid.dist(Vec3::new(6.0, 11.0, 8.0)) < 1e-9, "{got:?}");
+        assert!(got.bbox.min.dist(Vec3::new(-11.0, -7.0, -5.0)) < 1e-9 && got.bbox.max.dist(Vec3::new(23.0, 29.0, 21.0)) < 1e-9, "{got:?}");
+        // Read back from its own record, the copy measures the same.
+        let own = crate::measure_mass(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        same_digits("the box", &got, &own);
+    }
+    // Rounded parts, their rounds held by definitions: a move keeps the volume and the area.
+    for (what, body) in rounded_bodies() {
+        let before = crate::measure_mass(&body).unwrap();
+        let placed = transform_matrix(&body, turn).unwrap();
+        let after = crate::measure(&placed).unwrap();
+        assert!(placed.record.pending(), "{what}: measured without moving the record");
+        // The merged counts are the ones the moved record gives.
+        placed.record();
+        assert!(!placed.record.pending(), "{what}");
+        assert_eq!(after.merged, crate::merged_topology(&placed).unwrap(), "{what}");
+        let own = crate::measure(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        assert_eq!([after.volume, after.area].map(f64::to_bits), [own.volume, own.area].map(f64::to_bits), "{what}: {after:?} against {own:?}");
+        assert_eq!((after.centroid, after.bbox), (own.centroid, own.bbox), "{what}");
+        assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
+        assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
+        let c = [before.centroid.x, before.centroid.y, before.centroid.z];
+        assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
+    }
+}
+
+/// #26513: a measure of a placed copy stopped while its form is made ends as a stop; it
+/// does not go on to write and read back the copy's own record, the slow way for a copy that is
+/// not read so. Nothing of the stop is kept: the next measure gives the box its volume.
+#[test]
+fn a_stopped_measure_of_a_placed_copy_does_not_move_its_record() {
+    let turn = [[0.6, 0.8, 0.0, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    source.smlib().unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    let stop = crate::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| placed.measured_form().map(|_| ()));
+    assert!(matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+    assert!(matches!(stop.within(|| crate::measure_mass(&placed)), Err(crate::KernelError::Stopped(_))));
+    assert!(placed.record.pending() && !placed.holds_kernel_form(), "the stopped measure moved the copy's record");
+    let volume = crate::measure_mass(&placed).unwrap().volume;
+    assert!((volume - 6000.0).abs() < 1e-9 * 6000.0, "{volume}");
+}
+
+/// #26513: the kernel's own move takes a turn under 1e-12 for none and leaves the body, but far
+/// from the origin such a turn moves it by more than rounding. By hand: a turn of 9e-13 about z
+/// moves a point at x = 1e8 by 0.00009 along y, so the box 10 x 20 x 30 there reaches from
+/// y = 0.00009 to 20.00009, its centre at 10.00009.
+#[test]
+fn a_tiny_turn_of_a_far_part_is_measured_where_it_moves_it() {
+    let turn = [[1.0, 9e-13, 0.0, 0.0], [-9e-13, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let source = crate::box_solid(Vec3::new(1e8, 0.0, 0.0), Vec3::new(1e8 + 10.0, 20.0, 30.0)).unwrap();
+    let placed = transform_matrix(&source, turn).unwrap();
+    assert!(placed.record.pending(), "a rigid move, its record not moved yet");
+    let got = crate::measure_mass(&placed).unwrap();
+    assert!((got.bbox.min.y - 9e-5).abs() < 1e-9 && (got.bbox.max.y - 20.00009).abs() < 1e-9, "{got:?}");
+    assert!((got.centroid.y - 10.00009).abs() < 1e-9 && (got.volume - 6000.0).abs() < 1e-9 * 6000.0, "{got:?}");
+}
+
+/// #42759: a scale with uneven factors makes a ball's face a spline whose parameter box is the
+/// whole turn, not the face's own. A face of less than half a turn between the ball's two poles
+/// was then read back one whole turn too wide: half a ball joined to the +X face of a box, whose
+/// round is two faces of a quarter turn there, came out 10 % too large, and so did a slice cut
+/// from a ball. By hand: the box and half a ball, or a quarter and three quarters of a ball,
+/// times the three factors.
+#[test]
+fn an_uneven_scale_keeps_the_volume_of_part_of_a_ball() {
+    let ball = 4.0 / 3.0 * std::f64::consts::PI * 15.0_f64.det_powi(3);
+    let slab = crate::box_solid(Vec3::ZERO, Vec3::new(100.0, 70.0, 40.0)).unwrap();
+    let mut parts = Vec::new();
+    for at in [[100.0, 35.0, 20.0], [0.0, 35.0, 20.0], [50.0, 70.0, 20.0], [50.0, 0.0, 20.0], [50.0, 35.0, 40.0], [50.0, 35.0, 0.0]] {
+        let round = crate::sphere(Vec3::from(at), 15.0).unwrap();
+        let part = crate::boolean(&slab, &round, crate::BoolOp::Union).unwrap().unwrap();
+        parts.push((format!("half a ball at {at:?}"), part, 280_000.0 + 0.5 * ball));
+    }
+    let round = crate::sphere(Vec3::ZERO, 15.0).unwrap();
+    for (x, y) in [(0.0, 0.0), (-20.0, 0.0), (0.0, -20.0), (-20.0, -20.0)] {
+        let quarter = crate::box_solid(Vec3::new(x, y, -20.0), Vec3::new(x + 20.0, y + 20.0, 20.0)).unwrap();
+        for (op, share) in [(crate::BoolOp::Intersect, 0.25), (crate::BoolOp::Cut, 0.75)] {
+            let part = crate::boolean(&round, &quarter, op).unwrap().unwrap();
+            parts.push((format!("{share} of a ball, corner {x} {y}"), part, share * ball));
+        }
+    }
+    for [x, y, z] in [[1.0, 1.0, 3.0], [1.0, 1.05, 1.0], [2.0, 0.5, 1.3]] {
+        let matrix = [[x, 0.0, 0.0, 0.0], [0.0, y, 0.0, 0.0], [0.0, 0.0, z, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        for (what, part, volume) in &parts {
+            let scaled = transform_matrix(part, matrix).unwrap();
+            let want = volume * x * y * z;
+            let got = crate::measure(&scaled).unwrap().volume;
+            assert!((got - want).abs() < 1e-7 * want, "{what}, scaled {x} {y} {z}: {got}, not {want}");
+            assert!(scaled.validity().is_empty(), "{what}, scaled {x} {y} {z}: {:?}", scaled.validity());
+        }
+    }
+}
+
+/// The cone of radius `5 s` and height `12 s` as Solid > Cone makes it: its half section turned about
+/// z, then placed with its axis along (0, -0.6, 0.8) and its apex at the origin.
+fn cone_with_its_apex_at_the_origin(s: f64) -> Body {
+    let (radius, height) = (5.0 * s, 12.0 * s);
+    let section = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(radius, 0.0), Vec2::new(0.0, height)]), holes: vec![] };
+    let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let cone = crate::revolve(&plane, &[section], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().remove(0);
+    let axis = Vec3::new(0.0, -0.6, 0.8).normalized().unwrap();
+    let base = Vec3::new(0.0, 7.2 * s, -9.6 * s);
+    let x = Plane::from_normal(base, axis).unwrap().x;
+    let y = axis.cross(x);
+    transform_matrix(&cone, [[x.x, x.y, x.z, 0.0], [y.x, y.y, y.z, 0.0], [axis.x, axis.y, axis.z, 0.0], [base.x, base.y, base.z, 1.0]]).unwrap()
+}
+
+/// tangency-labs/solidcraft#41119: a placed cone of 2.5 to 10 m in radius is valid and its tip cuts
+/// off flat, `2 s` below an apex at the origin. The placement moves the record's control points, and
+/// those of the apex came out a few 1e-12 apart, more than the body check allows at the origin, so
+/// some sizes gave no cone (5750: "Face Loop has bad orientation"). The tip's volume is
+/// `pi d^3 (100 / 2197) / K^(3/2)`, `d = 2 s` and `K = 0.64 - 25/169`: the ellipse in which the
+/// plane cuts a cone of slope 5/12 that leans by asin 0.6, on a height `d`.
+#[test]
+fn a_large_cone_placed_with_its_apex_at_the_origin_is_cut_flat_at_every_size() {
+    for radius in [2500.0, 3250.0, 4418.0, 5000.0, 5500.0, 5750.0, 6500.0, 7250.0, 7774.0, 8250.0, 8500.0, 9750.0, 10000.0] {
+        let s = radius / 5.0;
+        let cone = cone_with_its_apex_at_the_origin(s);
+        let valid = |body: &Body| matches!(crate::validity(body).smlib, Some(crate::SmlibCheck::Valid));
+        assert!(valid(&cone), "radius {radius}: {:?}", crate::validity(&cone).smlib);
+        let corner = Vec3::new(-40.0 * s, -40.0 * s, -2.0 * s);
+        let above = crate::box_solid(corner, corner + Vec3::new(80.0 * s, 80.0 * s, 40.0 * s)).unwrap();
+        let tip = crate::boolean(&cone, &above, crate::BoolOp::Intersect).unwrap().unwrap();
+        assert!(valid(&tip), "radius {radius}: {:?}", crate::validity(&tip).smlib);
+        let record = tip.record();
+        assert_eq!((record.shells.len(), record.faces.len(), record.edges.len(), record.vertices.len()), (1, 2, 3, 3), "radius {radius}");
+        let kinds = |is: fn(&Surface) -> bool| record.faces.iter().filter(|f| is(&f.surface)).count();
+        assert_eq!((kinds(|s| matches!(s, Surface::Cone { .. })), kinds(|s| matches!(s, Surface::Plane { .. }))), (1, 1), "radius {radius}");
+        let k = 0.64_f64 - 25.0 / 169.0;
+        let want = std::f64::consts::PI * (8.0 * s * s * s) * (100.0 / 2197.0) / (k * k.sqrt());
+        let got = crate::measure(&tip).unwrap().volume;
+        assert!((got - want).abs() < 1e-9 * want, "radius {radius}: volume {got}, expected {want}");
     }
 }
