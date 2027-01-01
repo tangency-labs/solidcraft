@@ -20,7 +20,9 @@
 //! A cone that runs to its own tip has no crossings to find there either. Each of its points moved
 //! along its own normal leaves the tip: the offset is cut off short of it or opens round it, and
 //! the faces beside the cone meet it there no more. The cone that the offset is a part of is the
-//! same cone further along its axis, tip and all.
+//! same cone further along its axis, tip and all. The plane that its tip lies on closes over the
+//! place a cone leaves. A hole that ends under the cone, or a pin that reaches into the groove, would
+//! come through the plane there, so such a move is refused.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -45,7 +47,7 @@ use crate::surface::recognise::analytic_of;
 use crate::surface::surface::Surface;
 use crate::topology::brep::p2::{self, OldSurface};
 use crate::topology::brep::p3::edit_brep;
-use crate::topology::brep::validation::crossing::faces_through_others;
+use crate::topology::brep::validation::crossing::{faces_run_into, faces_through_others};
 use crate::topology::edgeuse::p1::{self as eu, UvTrimCurveArg};
 use crate::topology::face::{p1 as face1, p2 as face_ops};
 use crate::topology::topology_traverser::face_edges;
@@ -146,7 +148,8 @@ pub fn slide_cone(
 }
 
 /// Makes `slide` of `face` where the body it gives is sound. `smooth`: only where the face runs
-/// smoothly into a wall, for a face that the local operation moves in every other case.
+/// smoothly into a wall, for a face that the local operation moves in every other case. For any
+/// other face the walls that got shorter are asked about too ([`runs_through`]).
 fn made(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide, smooth: bool) -> Result<bool> {
     let made = b.with_rollback_untouched(
         |b| {
@@ -157,7 +160,7 @@ fn made(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide, smooth: bool)
             let mut input = InputStanding::of(b)?;
             apply(k, b, face, slide)?;
             refuse_unsound(k, b, &mut input)?;
-            runs_through(k, b, face, slide).map(|through| !through)
+            runs_through(k, b, face, slide, !smooth).map(|through| !through)
         },
         |r| matches!(r, Ok(true)),
     );
@@ -444,24 +447,34 @@ fn apply(k: &mut Kernel, b: &mut Brep, face: FaceId, slide: &Slide) -> Result<()
 
 /// Whether, after the slide, the moved face or a wall that got longer runs through another face, or
 /// that cannot be told. The moved face and its walls meet as they did before it, so of two of them
-/// only a crossing that is found counts.
-fn runs_through(k: &Kernel, b: &Brep, face: FaceId, slide: &Slide) -> Result<bool> {
+/// only a crossing that is found counts. `every_wall`: the same of a wall that got shorter, which
+/// may have closed over the place the face left, and whether one of them all lies on another face
+/// of the body now, as on the end of a hole.
+fn runs_through(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    slide: &Slide,
+    every_wall: bool,
+) -> Result<bool> {
     let mut changed = vec![face];
     for &wall in &slide.walls {
         let beside = face_edges(b, wall)?;
-        if slide
-            .runners
-            .iter()
-            .any(|r| r.longer && beside.contains(&r.edge))
+        if every_wall
+            || slide
+                .runners
+                .iter()
+                .any(|r| r.longer && beside.contains(&r.edge))
         {
             changed.push(wall);
         }
     }
     let found = faces_through_others(k, b, &changed)?;
     let one_piece = |f: &FaceId| *f == face || slide.walls.contains(f);
-    Ok(!found.crossings.is_empty()
+    let through = !found.crossings.is_empty()
         || found
             .unread
             .iter()
-            .any(|(f, g)| !(one_piece(f) && one_piece(g))))
+            .any(|(f, g)| !(one_piece(f) && one_piece(g)));
+    Ok(through || every_wall && !faces_run_into(k, b, &changed)?.is_empty())
 }
