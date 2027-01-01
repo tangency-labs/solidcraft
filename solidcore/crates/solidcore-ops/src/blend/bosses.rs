@@ -23,7 +23,7 @@ use std::cell::RefCell;
 
 use solidcore::blend::bosses::{
     depths, flat_walls, flats_on_walls, height_over, is_missing, over_all, size_beside, under_wall,
-    walls_may_go, Looks, OnWall, WallEnd,
+    walls_may_go, Gaps, Looks, OnWall, WallEnd,
 };
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
 use solidcore::prism::profile::Region2;
@@ -36,6 +36,7 @@ use crate::{Body, BooleanOp, Contract, Error, Order, Result};
 const CALL: &str = "blend_bosses";
 
 impl crate::session::Answer for Vec<WallEnd> {}
+impl crate::session::Answer for Gaps {}
 
 /// The end of something on a wall that a blend took away.
 #[derive(Debug)]
@@ -293,7 +294,7 @@ impl Hanging {
                     Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     // under a boss a little past a round's edge nothing may be missing, or a gap thinner
                     // than the booleans can cut out
-                    Err(_) if self.stands_on(on, size)? => None,
+                    Err(_) if self.stands_on(on, size)? => continue,
                     Err(e) => return Err(e),
                 };
             let Some(missing) = missing else {
@@ -338,21 +339,19 @@ impl Hanging {
         let Some(end) = ends.iter().find(|end| end.is_at(self.on.at)) else {
             return Ok(false);
         };
-        let inside = |body: &Body, points: &[[f64; 3]]| -> Result<Vec<bool>> {
-            body.classify_points(points)?
-                .into_iter()
-                .map(|class| Ok(class? == PointClass::Inside))
-                .collect()
-        };
-        end.stands_on(part, |points| {
-            let (now, then) = (inside(made, points)?, inside(&self.before, points)?);
-            // where the part had nothing before, nothing is missing
-            Ok(now
-                .into_iter()
-                .zip(then)
-                .map(|(now, then)| now || !then)
-                .collect())
-        })
+        let gaps = with_body(CALL, made, |k, b| end.gaps_under(k, b))?;
+        if !gaps.count(part) {
+            return Ok(true);
+        }
+        // where the part had nothing before, nothing is missing
+        let had: Vec<bool> = self
+            .before
+            .classify_points(&gaps.points())?
+            .into_iter()
+            .map(|class| Ok(class? == PointClass::Inside))
+            .collect::<Result<_>>()?;
+        let gaps = with_body(CALL, &self.before, |k, b| gaps.where_there_was(k, b, &had))?;
+        Ok(!gaps.count(part))
     }
 
     /// The boss alone, no further than `reach` out from its wall, with its end there. `None` where

@@ -14,7 +14,10 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::prism::profile::{self, Loop2, Region2, Seg2};
 use crate::prism::sheet::planar_face_regions;
-use crate::query::api_queries::{brep_bounding_box, face_internal_point, face_normal_at_point};
+use crate::query::api_queries::{
+    brep_bounding_box, face_bounding_box, face_internal_point, face_normal_at_point,
+};
+use crate::query::face_line_hits;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edge, Brep, EdgeId, FaceId};
 
@@ -277,53 +280,21 @@ impl WallEnd {
         self.holds(at) || (self.outline.is_empty() && (at - self.on.at).length() <= self.near)
     }
 
-    /// Whether the body has its material right under the end, all but a gap that holds no more of the
-    /// boss's `part` under the wall than may be missing ([`is_missing`]). `inside` tells of points
-    /// whether they lie in the body's material, farther from its faces than its zone tolerance.
-    ///
-    /// The gap is measured in the [`Cell`]s of the end: looked at deeper and deeper under each one until
-    /// there is material.
+    /// The gaps under this end of `b`: from the middle of each [`Cell`] of it straight down to the next
+    /// face.
     ///
     /// # Errors
-    /// Those of `inside`.
-    pub fn stands_on<E>(
-        &self,
-        part: f64,
-        mut inside: impl FnMut(&[[f64; 3]]) -> std::result::Result<Vec<bool>, E>,
-    ) -> std::result::Result<bool, E> {
-        let mut open = self.cells();
-        let whole: f64 = open.iter().map(|c| c.area).sum();
-        // (as deep under every cell, this gap would hold a fifth of what may be missing)
-        let mut gap = (self.near * 0.05).min(part * MISSING * 0.2 / whole);
-        if !(whole > 0.0 && gap > 0.0 && gap.is_finite()) {
-            return Ok(false);
-        }
-        let (mut above, mut missing) = (0.0, 0.0);
-        loop {
-            // material `gap` under the end is told from its face only the tolerance farther down
-            let down = self.on.out * (self.near + gap);
-            let points: Vec<[f64; 3]> = open
-                .iter()
-                .map(|c| c.at - down)
-                .map(|p| [p.x, p.y, p.z])
-                .collect();
-            let mut found = inside(&points)?.into_iter();
-            open.retain(|c| {
-                let material = found.next() == Some(true);
-                if material {
-                    missing += c.area * 0.5 * (above + gap);
-                }
-                !material
-            });
-            let least: f64 = open.iter().map(|c| c.area * gap).sum();
-            if is_missing(missing + least, part) {
-                return Ok(false);
-            }
-            if open.is_empty() {
-                return Ok(true);
-            }
-            (above, gap) = (gap, gap * 1.5);
-        }
+    /// Those of the line solve.
+    pub fn gaps_under(&self, k: &Kernel, b: &mut Brep) -> Result<Gaps> {
+        let own = b.face_list().get(self.place).copied();
+        let mut gaps = Gaps {
+            cells: self.cells(),
+            depths: Vec::new(),
+            down: self.on.out * -1.0,
+            near: self.near,
+        };
+        gaps.depths = gaps.drops(k, b, |f, depth| Some(f) != own && depth > -self.near)?;
+        Ok(gaps)
     }
 
     /// The end in cells, thinnest by its edges, where a gap that a round leaves is a sliver.
@@ -373,6 +344,83 @@ impl WallEnd {
 struct Cell {
     at: Point3,
     area: f64,
+}
+
+/// The gaps under a [`WallEnd`] ([`WallEnd::gaps_under`]).
+#[derive(Debug)]
+pub struct Gaps {
+    cells: Vec<Cell>,
+    /// How deep the gap under each cell is; endless where nothing is under it.
+    depths: Vec<f64>,
+    down: Vec3,
+    near: f64,
+}
+
+impl Gaps {
+    /// Whether they hold more of the boss's `part` under the wall than may be missing
+    /// ([`is_missing`]), or can't be measured, as the end has no area.
+    #[must_use]
+    pub fn count(&self, part: f64) -> bool {
+        let area: f64 = self.cells.iter().map(|c| c.area).sum();
+        let each = self.cells.iter().zip(&self.depths);
+        let missing: f64 = each.map(|(c, depth)| c.area * depth).sum();
+        // (an area or a depth that is no number is no answer)
+        !(area > 0.0 && missing.is_finite()) || is_missing(missing, part)
+    }
+
+    /// A point under each cell, just deep enough to be told from a face at the end.
+    #[must_use]
+    pub fn points(&self) -> Vec<[f64; 3]> {
+        let down = self.down * (self.near * 1.05);
+        let under = self.cells.iter().map(|c| c.at + down);
+        under.map(|p| [p.x, p.y, p.z]).collect()
+    }
+
+    /// The gaps only where `before`, the body before, had its material, `had` at each of
+    /// [`Self::points`], and no deeper than it went there.
+    ///
+    /// # Errors
+    /// Those of the line solve.
+    pub fn where_there_was(mut self, k: &Kernel, before: &mut Brep, had: &[bool]) -> Result<Self> {
+        let ends = self.drops(k, before, |_, depth| depth > self.near)?;
+        for ((depth, had), end) in self.depths.iter_mut().zip(had).zip(ends) {
+            *depth = if *had { depth.min(end) } else { 0.0 };
+        }
+        Ok(self)
+    }
+
+    /// How far down from each cell the first face of `b` lies that `counts` takes, asked with the
+    /// depth it is met at (0 for one a little above); endless where there is none.
+    fn drops(
+        &self,
+        k: &Kernel,
+        b: &mut Brep,
+        counts: impl Fn(FaceId, f64) -> bool,
+    ) -> Result<Vec<f64>> {
+        let mut depths = vec![f64::INFINITY; self.cells.len()];
+        for f in b.face_list().to_vec() {
+            let bounds = face_bounding_box(k, b, f, true)?;
+            let middle = bounds.min() + (bounds.max() - bounds.min()) * 0.5;
+            let reach = (bounds.max() - middle).length() + self.near;
+            for (cell, depth) in self.cells.iter().zip(&mut depths) {
+                let to = middle - cell.at;
+                let along = to.dot(self.down);
+                // the face's box lies beside the way down, above the cell, or under a nearer face
+                if (to - self.down * along).length() > reach
+                    || along < -reach
+                    || along - reach > *depth
+                {
+                    continue;
+                }
+                for hit in face_line_hits(k, b, f, cell.at, self.down)? {
+                    if counts(f, hit.parameter) {
+                        *depth = depth.min(hit.parameter.max(0.0));
+                    }
+                }
+            }
+        }
+        Ok(depths)
+    }
 }
 
 /// Which way a face looks for [`flats_on_walls`].
