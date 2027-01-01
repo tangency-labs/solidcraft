@@ -9982,10 +9982,27 @@ struct Reads {
 /// reads are envelopes or meshes, are in [`Reads::extra`]. A body it does not read and its cut would change makes no reusable change
 /// anyway ([`ModelState::change_from`] refuses it).
 fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &ModelState) -> Option<Reads> {
-    let FeatureKind::Hole { position, at, direction: d, diameter, hole, points: None, to: None, references, position_in_component, .. } = &f.kind
+    let FeatureKind::Hole {
+        position,
+        at,
+        direction: d,
+        diameter,
+        hole,
+        far,
+        measure_from,
+        points: None,
+        to: None,
+        references,
+        position_in_component,
+        ..
+    } = &f.kind
     else {
         return None;
     };
+    // How wide the leaning wall of such a counterbore opens is not told by its sizes alone (#37694).
+    if hole_leans_from_position(hole, *measure_from) || matches!(far, Some(crate::HoleSeat::Counterbore { cb_angle: Some(_), .. })) {
+        return None;
+    }
     if !references.is_empty() || !f.edge_refs.is_empty() || f.edge_names.iter().any(|n| !n.is_empty()) || !st.surface_sheets.is_empty() {
         return None;
     }
@@ -10005,11 +10022,16 @@ fn hole_reads(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &
         return None;
     }
     let grow = hole_allowance(vals, f).ok()?.unwrap_or(0.0).max(0.0) / 2.0;
-    let half = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|v| v.is_finite() && *v > 0.0).map(|v| v / 2.0 + grow);
-    let r = match hole {
-        crate::HoleKind::Counterbore { cb_diameter, .. } => half(diameter)?.max(half(cb_diameter)?),
-        crate::HoleKind::Countersink { cs_diameter, .. } => half(diameter)?.max(half(cs_diameter)?),
-        crate::HoleKind::Simple | crate::HoleKind::Drilled { .. } => half(diameter)?,
+    let half = |v: f64| Some(v).filter(|v| v.is_finite() && *v > 0.0).map(|v| v / 2.0 + grow);
+    let bore = half(val(vals, diameter, Kind::Length).ok()?)?;
+    let r = match hole_mouth(vals, hole).ok()? {
+        Some(mouth) => bore.max(half(mouth)?),
+        None => bore,
+    };
+    // A far seat is cut as wide as it opens where the hole comes out (#17908).
+    let r = match far {
+        Some(seat) => r.max(half(seat_mouth(vals, seat).ok()?)?),
+        None => r,
     };
     let size = st.bodies.iter().map(|b| b.body.size()).fold(1.0, f64::max);
     let reach = st.bodies.iter().map(ModelBody::display_tol).fold(0.0, f64::max);
@@ -25571,6 +25593,27 @@ pub(crate) fn hole_measure_shifts(
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
+/// What the depths of hole `f`, measured from its position (#21556), are shortened by to count from
+/// the face it enters on the model `st` before it ([`hole_axis_shift`]): 0 for a hole measured from
+/// its entry face. Of several spots the least, where the counterbore goes deepest below the face.
+fn hole_entry_shift(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<f64> {
+    if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
+        return Ok(0.0);
+    }
+    // On the bodies where the hole's tools meet them ([`hole_feature_tools`]).
+    let shown = targets_as_shown(st, f, &[])?;
+    let (spots, dir, _) = hole_spots(doc, vals, &shown, f)?;
+    let least = hole_measure_shifts(doc, vals, &shown, f, &spots, dir)?.into_iter().fold(f64::INFINITY, f64::min);
+    Ok(if least.is_finite() { least } else { 0.0 })
+}
+
+/// Whether a hole has a counterbore whose wall leans out (#37694) from a depth measured from the
+/// hole's position (#21556): its mouth is as wide as its depth below the face it enters makes it,
+/// which its sizes alone do not tell.
+fn hole_leans_from_position(hole: &HoleKind, from: crate::HoleMeasure) -> bool {
+    matches!(hole, HoleKind::Counterbore { cb_angle: Some(_), .. }) && matches!(from, crate::HoleMeasure::Position)
+}
+
 /// A depth measured from the hole's position as counted from its entry face: `shift` less. The
 /// material it would reach must lie past the entry face.
 pub(crate) fn hole_depth_shifted(vals: &BTreeMap<String, Value>, depth: &crate::Expr, shift: f64, what: &str) -> Result<crate::Expr> {
@@ -25588,14 +25631,66 @@ pub(crate) fn hole_depth_shifted(vals: &BTreeMap<String, Value>, depth: &crate::
 /// entry face ([`hole_depth_shifted`]).
 pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind, shift: f64) -> Result<HoleKind> {
     match hole {
-        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } if shift != 0.0 => Ok(HoleKind::Counterbore {
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge, cb_angle } if shift != 0.0 => Ok(HoleKind::Counterbore {
             cb_diameter: cb_diameter.clone(),
             cb_depth: hole_depth_shifted(vals, cb_depth, shift, "counterbore depth")?,
             tip_angle: tip_angle.clone(),
             bridge: bridge.clone(),
+            cb_angle: cb_angle.clone(),
         }),
         other => Ok(other.clone()),
     }
+}
+
+/// The widest a counterbore's wall may lean out from the hole's axis (#37694), in degrees. At 90°
+/// it would lie in the face and have no mouth.
+pub const MAX_COUNTERBORE_ANGLE_DEG: f64 = 89.0;
+
+/// Why a counterbore's wall can't lean out by `angle` (radians), or `None` when it can: the
+/// command and the evaluation refuse it alike.
+pub fn counterbore_angle_problem(angle: f64) -> Option<String> {
+    (!(angle >= 0.0 && angle <= MAX_COUNTERBORE_ANGLE_DEG.to_radians() + 1e-12)).then(|| {
+        format!(
+            "the counterbore's wall angle must be from 0° to {MAX_COUNTERBORE_ANGLE_DEG}° from the hole's axis, not {}°: the wall leans out from the floor to the mouth, and at 90° it would have no mouth",
+            (angle.to_degrees() * 1e6).round() / 1e6
+        )
+    })
+}
+
+/// How far a counterbore's wall leans out from the hole's axis (#37694), in radians: 0 for one
+/// without an angle.
+pub(crate) fn counterbore_angle(vals: &BTreeMap<String, Value>, cb_angle: Option<&crate::Expr>) -> Result<f64> {
+    let Some(e) = cb_angle else { return Ok(0.0) };
+    let angle = val(vals, e, Kind::Angle)?;
+    counterbore_angle_problem(angle).map_or(Ok(angle), |why| Err(DocError::Invalid(why)))
+}
+
+/// The diameter (mm) of a hole's recess where it is widest, at the face it is cut into: a
+/// countersink's own, and a counterbore's with the room its wall leans out by over its depth
+/// (#37694). `None` for a hole without one.
+fn hole_mouth(vals: &BTreeMap<String, Value>, hole: &HoleKind) -> Result<Option<f64>> {
+    match hole {
+        HoleKind::Counterbore { cb_diameter, cb_depth, cb_angle, .. } => counterbore_mouth(vals, cb_diameter, cb_depth, cb_angle.as_ref()).map(Some),
+        HoleKind::Countersink { cs_diameter: w, .. } => val(vals, w, Kind::Length).map(Some),
+        HoleKind::Simple | HoleKind::Drilled { .. } => Ok(None),
+    }
+}
+
+/// [`hole_mouth`] of a far seat.
+fn seat_mouth(vals: &BTreeMap<String, Value>, seat: &crate::HoleSeat) -> Result<f64> {
+    match seat {
+        crate::HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => counterbore_mouth(vals, cb_diameter, cb_depth, cb_angle.as_ref()),
+        crate::HoleSeat::Countersink { cs_diameter: w, .. } => val(vals, w, Kind::Length),
+    }
+}
+
+fn counterbore_mouth(vals: &BTreeMap<String, Value>, seat: &crate::Expr, depth: &crate::Expr, angle: Option<&crate::Expr>) -> Result<f64> {
+    let seat = val(vals, seat, Kind::Length)?;
+    let angle = counterbore_angle(vals, angle)?;
+    if angle == 0.0 {
+        return Ok(seat);
+    }
+    Ok(2.0 * cad_geom::axis_geom::leaning_wall_radius(seat / 2.0, val(vals, depth, Kind::Length)?, angle))
 }
 
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
@@ -26044,11 +26139,12 @@ pub(crate) fn hole_recess(vals: &BTreeMap<String, Value>, f: &Feature, hole: &Ho
     let Some(a) = (if from_head { hole_allowance(vals, f)? } else { None }) else { return Ok(hole.clone()) };
     let grown = |e: &crate::Expr| -> Result<crate::Expr> { Ok(crate::Expr::new(format!("{} mm", val(vals, e, Kind::Length)? + a))) };
     Ok(match hole {
-        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => HoleKind::Counterbore {
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge, cb_angle } => HoleKind::Counterbore {
             cb_diameter: grown(cb_diameter)?,
             cb_depth: cb_depth.clone(),
             tip_angle: tip_angle.clone(),
             bridge: bridge.clone(),
+            cb_angle: cb_angle.clone(),
         },
         HoleKind::Countersink { cs_diameter, cs_angle, tip_angle, head_clearance } => HoleKind::Countersink {
             cs_diameter: grown(cs_diameter)?,
@@ -26070,8 +26166,8 @@ pub(crate) fn hole_far_seat(vals: &BTreeMap<String, Value>, f: &Feature, far: Op
     let Some(seat) = far else { return Ok(None) };
     let grown = |e: &crate::Expr| -> Result<crate::Expr> { Ok(crate::Expr::new(format!("{} mm", val(vals, e, Kind::Length)? + a))) };
     Ok(Some(match seat {
-        crate::HoleSeat::Counterbore { cb_diameter, cb_depth } => {
-            crate::HoleSeat::Counterbore { cb_diameter: grown(cb_diameter)?, cb_depth: cb_depth.clone() }
+        crate::HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => {
+            crate::HoleSeat::Counterbore { cb_diameter: grown(cb_diameter)?, cb_depth: cb_depth.clone(), cb_angle: cb_angle.clone() }
         }
         crate::HoleSeat::Countersink { cs_diameter, cs_angle } => {
             crate::HoleSeat::Countersink { cs_diameter: grown(cs_diameter)?, cs_angle: cs_angle.clone() }
@@ -26087,7 +26183,9 @@ pub struct HoleDrilled {
     pub diameter: f64,
     /// The diameter without the allowance (mm): the size the hole stands for.
     pub nominal: f64,
-    /// The counterbore's or countersink's diameter at the face (mm), for a hole that has one.
+    /// The counterbore's or countersink's diameter at the face (mm), for a hole that has one. A
+    /// counterbore's that leans out from a depth measured from the hole's position is as wide as the
+    /// face it enters makes it: told by [`Document::hole_drilled_in`] only.
     pub recess: Option<f64>,
     /// The far seat's diameter (mm), for a hole that has one.
     pub far_recess: Option<f64>,
@@ -26122,7 +26220,25 @@ impl Document {
     /// number in its sizes is in the design's length unit, as the feature reads it, also with
     /// [`Document::param_values`] given.
     pub fn hole_drilled_with(&self, f: &Feature, vals: &BTreeMap<String, Value>) -> Option<HoleDrilled> {
-        let FeatureKind::Hole { diameter, hole, far, .. } = &f.kind else { return None };
+        self.hole_drilled_on(f, vals, None)
+    }
+
+    /// [`Document::hole_drilled_with`] of a hole drilled in the model `before` it, whose faces say how
+    /// deep below its mouth a counterbore measured from the hole's position goes (#21556). Of several
+    /// spots the widest mouth.
+    pub fn hole_drilled_in(&self, f: &Feature, vals: &BTreeMap<String, Value>, before: &ModelState) -> Option<HoleDrilled> {
+        self.hole_drilled_on(f, vals, Some(before))
+    }
+
+    /// How much less deep than saved the depths of hole `f`, measured from its position (#21556), go
+    /// below the face it enters in the model `before` it, in mm: negative for a position inside the
+    /// part, 0 for a hole measured from its entry face. `None` when that face can't be told.
+    pub fn hole_entry_shift(&self, f: &Feature, before: &ModelState) -> Option<f64> {
+        hole_entry_shift(self, &self.evaluation_values(), before, f).ok()
+    }
+
+    fn hole_drilled_on(&self, f: &Feature, vals: &BTreeMap<String, Value>, before: Option<&ModelState>) -> Option<HoleDrilled> {
+        let FeatureKind::Hole { diameter, hole, far, measure_from, .. } = &f.kind else { return None };
         let with_unit;
         let mm = !matches!(expr::unit_info(self.units.trim()), Some((Kind::Length, scale)) if scale != 1.0);
         let vals = if mm || vals.contains_key(DESIGN_LEN) {
@@ -26135,14 +26251,19 @@ impl Document {
         let drill = hole_diameter(self, vals, f, diameter).ok()?;
         let d = length(&drill)?;
         let nominal = length(&hole_size(self, vals, f, diameter).ok()?)?;
-        let recess = match hole_recess(vals, f, hole).ok()? {
-            HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => Some(length(&w)?),
-            HoleKind::Simple | HoleKind::Drilled { .. } => None,
+        let hole = hole_recess(vals, f, hole).ok()?;
+        let recess = hole_mouth(vals, &hole).ok()?;
+        if recess.is_some_and(|w| !w.is_finite()) {
+            return None;
+        }
+        let recess = if hole_leans_from_position(&hole, *measure_from) {
+            // Its depth below the face it enters is read off the model there.
+            let cut = |st: &ModelState| hole_mouth(vals, &hole_kind_shifted(vals, &hole, hole_entry_shift(self, vals, st, f)?)?);
+            before.and_then(|st| cut(st).ok().flatten()).filter(|w| w.is_finite())
+        } else {
+            recess
         };
-        let far_recess = match hole_far_seat(vals, f, far.as_ref()).ok()? {
-            Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) => length(&w),
-            None => None,
-        };
+        let far_recess = hole_far_seat(vals, f, far.as_ref()).ok()?.and_then(|seat| seat_mouth(vals, &seat).ok()).filter(|w| w.is_finite());
         let bore = modelled_crest(self, vals, f, &drill).map(|r| 2.0 * r);
         Some(HoleDrilled { diameter: d, nominal, recess, far_recess, bore })
     }
@@ -26400,9 +26521,12 @@ fn hole_axis_size(st: &ModelState, position: &Vec3, dir: Vec3) -> f64 {
 /// every body whose box is not known, is read. `None` when an axis meets no body (the tools are
 /// then sized by the largest body of the model), or when a diameter does not evaluate. The bodies
 /// it cuts decide where along an axis each spot starts, so only where along it a column stands is
-/// theirs.
+/// theirs. `None` too for a mouth its sizes do not tell ([`hole_leans_from_position`]).
 fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState) -> Option<Vec<usize>> {
-    let FeatureKind::Hole { diameter, hole, far, points: Some(sp), .. } = &f.kind else { return None };
+    let FeatureKind::Hole { diameter, hole, far, measure_from, points: Some(sp), .. } = &f.kind else { return None };
+    if hole_leans_from_position(hole, *measure_from) {
+        return None;
+    }
     let ss = st.sketch(sp.sketch.0)?;
     let spots: Vec<Vec3> = sketch_hole_spots(sp, ss, 10_001).into_iter().map(|spot| spot.at).collect();
     let n = ss.plane.normal();
@@ -26418,12 +26542,12 @@ fn hole_axis_reads(f: &Feature, vals: &BTreeMap<String, Value>, st: &ModelState)
     let grow = hole_allowance(vals, f).ok()?.unwrap_or(0.0).max(0.0);
     let width = |e: &crate::Expr| val(vals, e, Kind::Length).ok().filter(|w| w.is_finite() && *w > 0.0).map(|w| w + grow);
     let mut wide = width(diameter)?;
-    match hole {
-        HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => wide = wide.max(width(w)?),
-        HoleKind::Simple | HoleKind::Drilled { .. } => {}
+    let mouth = |w: f64| Some(w).filter(|w| w.is_finite() && *w > 0.0).map(|w| w + grow);
+    if let Some(w) = hole_mouth(vals, hole).ok()? {
+        wide = wide.max(mouth(w)?);
     }
-    if let Some(crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. }) = far {
-        wide = wide.max(width(w)?);
+    if let Some(seat) = far {
+        wide = wide.max(mouth(seat_mouth(vals, seat).ok()?)?);
     }
     Some(
         st.bodies
@@ -26742,12 +26866,7 @@ fn hole_reach(
     // after another, widest first.
     let plane = Plane::from_normal(*position, -dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
     // The widest tool's radius at the face, where it runs on above it.
-    let wide = match hole {
-        HoleKind::Counterbore { cb_diameter: w, .. } | HoleKind::Countersink { cs_diameter: w, .. } => {
-            val(vals, w, Kind::Length).map_or(r, |d| (d / 2.0).max(r))
-        }
-        HoleKind::Simple | HoleKind::Drilled { .. } => r,
-    };
+    let wide = hole_mouth(vals, hole).ok().flatten().map_or(r, |d| (d / 2.0).max(r));
     let wide = if wide.is_finite() { wide } else { r };
     // The entry face may slant or curve across the axis: it then rises above the entry point within
     // the tools' reach, and the tools must start clear of all of it, or a wedge or lip of it is
@@ -26827,11 +26946,7 @@ fn hole_reach(
     };
     let far = match (far, exit) {
         (Some(FarSeat { seat, .. }), Some(exit)) => {
-            let wide = match seat {
-                crate::HoleSeat::Counterbore { cb_diameter: w, .. } | crate::HoleSeat::Countersink { cs_diameter: w, .. } => {
-                    val(vals, w, Kind::Length).map_or(r, |d| (d / 2.0).max(r))
-                }
-            };
+            let wide = seat_mouth(vals, seat).map_or(r, |d| (d / 2.0).max(r));
             let wide = if wide.is_finite() { wide } else { r };
             let exit_at = at(-exit);
             let exit_plane = Plane::from_normal(exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
@@ -26843,13 +26958,16 @@ fn hole_reach(
         }
         _ => None,
     };
-    let recess = match hole {
-        HoleKind::Counterbore { cb_depth: d, .. } | HoleKind::Countersink { head_clearance: Some(d), .. } if depth.is_none() => {
-            val(vals, d, Kind::Length)?
+    // Its depth, and its radius at its floor: a counterbore whose wall leans out is narrower there
+    // than at the face.
+    let (recess, floor) = match hole {
+        HoleKind::Counterbore { cb_depth: d, cb_diameter, .. } if depth.is_none() => {
+            (val(vals, d, Kind::Length)?, val(vals, cb_diameter, Kind::Length).map_or(wide, |w| (w / 2.0).max(r)))
         }
-        _ => 0.0,
+        HoleKind::Countersink { head_clearance: Some(d), .. } if depth.is_none() => (val(vals, d, Kind::Length)?, wide),
+        _ => (0.0, wide),
     };
-    let recess_end = if recess > 0.0 { recess_past_exit(st, position, dir, recess, wide, -bottom, cut) } else { None };
+    let recess_end = if recess > 0.0 { recess_past_exit(st, position, dir, recess, floor, -bottom, cut) } else { None };
     Ok(HoleReach { size, top, rise, above, full_run_on: top == column_top, exits, bottom, bore_end, recess_end, far })
 }
 
@@ -27051,8 +27169,9 @@ fn hole_tools_reaching(
     match hole {
         HoleKind::Simple => tools.extend(bore(None)?),
         HoleKind::Drilled { tip_angle } => tools.extend(bore(Some(tip_angle))?),
-        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
+        HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge, cb_angle } => {
             let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
+            let lean = counterbore_angle(vals, cb_angle.as_ref())?;
             // Each limit is told apart, with the values: a counterbore of no depth is not one too
             // narrow or too deep.
             if !(rc > r) {
@@ -27074,9 +27193,13 @@ fn hole_tools_reaching(
                     show_mm(dc)
                 )));
             }
-            let dc = recess_end.unwrap_or(dc);
+            let floor = recess_end.unwrap_or(dc);
             // Wide and shallow first: the narrow hole then crosses the pocket floor.
-            tools.push(cyl(rc, -dc, top, "cbore")?);
+            match leaning_counterbore(position, -dir, [rc, dc, lean], [floor, top], "cbore")? {
+                Some(tool) => tools.push((tool, None)),
+                None => tools.push(cyl(rc, -floor, top, "cbore")?),
+            }
+            let dc = floor;
             if let Some(layer) = bridge {
                 let layer = val(vals, layer, Kind::Length)?;
                 tools.extend(bridge_tools(&plane, r, rc, dc, bottom, layer)?);
@@ -27261,6 +27384,35 @@ fn leave_out_above(
     kept
 }
 
+/// How much wider, in mm of radius, a counterbore's mouth must be than its seat to be cut with a
+/// wall that leans out: less is the straight wall.
+const COUNTERBORE_LEAN: f64 = 1e-6;
+
+/// The tool of a counterbore whose wall leans out from the hole's axis by `lean` radians
+/// (#37694), `seat` in radius at its floor, `depth` under `mouth_at`, with `up` the way out of the
+/// material there. It goes down to `floor` and up to `top`, over the mouth as wide as the mouth: the
+/// cone widening on above the face would cut what stands beside the rim, as a countersink's would
+/// (#5041). `None` for a straight wall. Its faces have a straight counterbore's names (`cbore:side:0`
+/// the wall, `cbore:base` the floor), so what refers to them holds when the angle is set or cleared.
+fn leaning_counterbore(
+    mouth_at: &Vec3,
+    up: Vec3,
+    [seat, depth, lean]: [f64; 3],
+    [floor, top]: [f64; 2],
+    part: &'static str,
+) -> Result<Option<Traced>> {
+    if !(cad_geom::axis_geom::leaning_wall_radius(seat, depth, lean) - seat > COUNTERBORE_LEAN) {
+        return Ok(None);
+    }
+    let section = cad_geom::axis_geom::leaning_pocket_section(seat, depth, lean, floor, top)
+        .ok_or_else(|| DocError::Invalid("the counterbore's wall has no size at this angle and depth".into()))?;
+    let plane = Plane::new(*mouth_at, up.any_perp(), up).ok_or_else(|| DocError::Invalid("hole axis".into()))?;
+    let region = Region2 { outer: Loop2::polygon(&section), holes: vec![] };
+    let tool = kernel::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU)?;
+    let tool = tool.into_iter().next().ok_or_else(|| DocError::Invalid("hole tool".into()))?;
+    Ok(Some(crate::lineage::pocket_tool(tool, part)))
+}
+
 /// The tools of a far-side seat (#17908) at `exit_at`, where a hole of radius `r` drilling along
 /// `dir` comes out of the part, `fr.exit` from its entry: a counterbore or a countersink cut back
 /// into the material from that face, running on `fr.top` past it. Their faces are named
@@ -27275,10 +27427,14 @@ fn far_seat_tools(
     fr: &FarReach,
 ) -> Result<Vec<(Traced, Option<more::PrimitivePrism>)>> {
     match seat {
-        crate::HoleSeat::Counterbore { cb_diameter, cb_depth } => {
+        crate::HoleSeat::Counterbore { cb_diameter, cb_depth, cb_angle } => {
             let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
+            let lean = counterbore_angle(vals, cb_angle.as_ref())?;
             if !(rc > r && dc > 0.0 && dc < fr.exit) {
                 return Err(DocError::Invalid("the far counterbore must be wider than the hole and shallower than it".into()));
+            }
+            if let Some(tool) = leaning_counterbore(exit_at, dir, [rc, dc, lean], [dc, fr.top], "far_cbore")? {
+                return Ok(vec![(tool, None)]);
             }
             // The frame turned about: its normal out of the material at the far face.
             let plane = Plane::from_normal(*exit_at, dir).ok_or_else(|| DocError::Invalid("hole axis".into()))?;

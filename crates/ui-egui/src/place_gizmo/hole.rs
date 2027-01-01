@@ -14,7 +14,6 @@
 
 use cad_values::Vec3;
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::geom::prelude::*;
 
 use super::{Freedom, Place, PlaceSource, Spec, circle, face_pick_hit, vec3_of};
@@ -104,18 +103,21 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
     }
 }
 
-/// The hole's mouth on the face: the counterbore's or countersink's diameter, else the bore's (a
-/// tapped hole's tap drill), each as it is cut with the print allowance (#36051).
+/// The hole's mouth on the face: the counterbore's or countersink's diameter there, else the bore's
+/// (a tapped hole's tap drill), each as it is cut with the print allowance (#36051).
 fn footprint(app: &SolveApp, d: &Dialog, base: Vec3, n: Vec3) -> Vec<Vec3> {
-    let Kind::Hole { diameter, kind, cb_diameter, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
-    let doc = &app.session.doc;
-    let changed = crate::hole_params::values(doc, &d.kind);
-    let read = |text: &str, kind: ValueKind| crate::hole_params::read(doc, changed.as_ref(), text, kind);
-    let mouth = match kind {
-        1 => crate::dialogs_hole::recess_diameter(doc, opts, 1, cb_diameter, &read),
-        2 => crate::dialogs_hole::recess_diameter(doc, opts, 2, cs_diameter, &read),
-        _ => crate::dialogs_hole::bore_diameter(doc, diameter, opts, &read),
+    let Kind::Hole { diameter, kind, cb_diameter, cb_depth, cs_diameter, opts, .. } = &d.kind else { return Vec::new() };
+    let mouth = |doc: &solidcraft_engine::doc::Document| {
+        let eval = crate::dialogs_hole::as_cut(doc);
+        match kind {
+            1 => crate::dialogs_hole::rim_diameter(doc, opts, 1, [cb_diameter, cb_depth], crate::dialogs_hole::entry_shift(d), &eval),
+            2 => crate::dialogs_hole::recess_diameter(doc, opts, 2, cs_diameter, &eval),
+            _ => crate::dialogs_hole::bore_diameter(doc, diameter, opts, &eval),
+        }
     };
+    // With the parameters as the window's fields change them (#41261).
+    let doc = &app.session.doc;
+    let mouth = crate::hole_params::values(doc, &d.kind).as_ref().and_then(mouth).or_else(|| mouth(doc));
     circle(base, n, mouth.unwrap_or(0.0).abs() * 0.5)
 }
 

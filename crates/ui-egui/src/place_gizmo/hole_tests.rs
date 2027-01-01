@@ -558,6 +558,15 @@ fn the_dragged_footprint_is_the_holes_mouth() {
     assert!((radius(&h) - 2.0).abs() < 1e-9, "a simple hole: the bore");
     set(&mut h, 1);
     assert!((radius(&h) - 4.0).abs() < 1e-9, "a counterbore: its diameter");
+    // One whose wall leans out 45° over its 4 mm is 4 mm wider all round at the face (#37694).
+    let lean = |h: &mut Harness, angle: &str| {
+        if let Some(crate::dialogs::Kind::Hole { cb_depth, opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*cb_depth, opts.cb_angle) = ("4 mm".into(), angle.into());
+        }
+    };
+    lean(&mut h, "45 deg");
+    assert!((radius(&h) - 8.0).abs() < 1e-9, "a leaning counterbore: its mouth, got {}", radius(&h));
+    lean(&mut h, "");
     set(&mut h, 2);
     assert!((radius(&h) - 6.0).abs() < 1e-9, "a countersink: its diameter");
     // A tapped hole has no Diameter field (the thread sets it): the bore is the tap drill.
@@ -566,6 +575,29 @@ fn the_dragged_footprint_is_the_holes_mouth() {
         (opts.tapped, opts.thread, opts.drill) = (true, "M5".into(), None);
     }
     assert!((radius(&h) - 2.1).abs() < 1e-9, "a tapped M5: its 4.2 mm tap drill, got {}", radius(&h));
+}
+
+/// A bare number in an inch design is in inches here too, as the hole reads it (#37694): each type's
+/// mouth is 0.3 in across, and a counterbore whose wall leans out 45° over 0.1 in is 0.2 in wider.
+#[test]
+fn the_dragged_footprint_reads_a_bare_number_in_the_designs_unit() {
+    let mut h = blocks();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).units = "in".into();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let base = Vec3::new(10.0, 10.0, 20.0);
+    for (k, lean, inches) in [(0, "", 0.3), (1, "", 0.3), (1, "45 deg", 0.5), (2, "", 0.3)] {
+        if let Some(crate::dialogs::Kind::Hole { diameter, kind, cb_diameter, cb_depth, cs_diameter, opts, .. }) =
+            h.app.dialog.as_mut().map(|d| &mut d.kind)
+        {
+            (*kind, opts.cb_angle, *cb_depth) = (k, lean.into(), "0.1".into());
+            for size in [diameter, cb_diameter, cs_diameter] {
+                *size = "0.3".into();
+            }
+        }
+        let pts = super::footprint(&h.app, h.app.dialog.as_ref().expect("a dialog is open"), base, Vec3::new(0.0, 0.0, 1.0));
+        let across = 2.0 * pts.iter().map(|p| p.dist(base)).fold(0.0, f64::max);
+        assert!((across - inches * 25.4).abs() < 1e-9, "Hole Type {k}, {lean}: {across} mm for {inches} in");
+    }
 }
 
 // The sizes pulled in the model (#41261), on a plate of 40 × 40 × 10 mm.

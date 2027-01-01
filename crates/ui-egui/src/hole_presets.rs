@@ -98,8 +98,17 @@ struct Clearance {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum FarSeat {
-    Counterbore { diameter: String, depth: String },
-    Countersink { diameter: String, angle: String },
+    Counterbore {
+        diameter: String,
+        depth: String,
+        /// Its wall angle, as `cb_angle` of the command's `far`: none with a straight wall.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cb_angle: Option<String>,
+    },
+    Countersink {
+        diameter: String,
+        angle: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +136,10 @@ struct Preset {
     /// and a preset without one, have none and save the same bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     allowance: Option<String>,
+    /// A counterbore's wall angle, as the command's `cb_angle` (#37694). Older presets, and one
+    /// with a straight wall, have none and save the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cb_angle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     far: Option<FarSeat>,
     /// A counterbore's bridge layer.
@@ -158,13 +171,17 @@ impl Preset {
         if expressions.into_iter().any(|text| !valid_text(text, MAX_EXPRESSION))
             || self.allowance.as_ref().is_some_and(|text| text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
             || (self.allowance.is_some() && self.tapped && self.thread_options.modeled)
+            || self
+                .cb_angle
+                .as_ref()
+                .is_some_and(|text| self.style != Style::Counterbore || text.trim().is_empty() || !valid_text(text, MAX_EXPRESSION))
         {
             return Err("hole_presets.invalid_parameters");
         }
         let far = match &self.far {
-            Some(FarSeat::Counterbore { diameter, depth }) => [Some(diameter), Some(depth)],
-            Some(FarSeat::Countersink { diameter, angle }) => [Some(diameter), Some(angle)],
-            None => [None, None],
+            Some(FarSeat::Counterbore { diameter, depth, cb_angle }) => [Some(diameter), Some(depth), cb_angle.as_ref()],
+            Some(FarSeat::Countersink { diameter, angle }) => [Some(diameter), Some(angle), None],
+            None => [None; 3],
         };
         if far
             .into_iter()
@@ -332,10 +349,12 @@ impl Preset {
                 .filter(|text| !text.is_empty() && !(opts.tapped && opts.modeled))
                 .map(|text| portable_length(text, true))
                 .transpose()?,
+            cb_angle: Some(opts.cb_angle.trim()).filter(|text| *kind == 1 && !text.is_empty()).map(Into::into),
             far: match opts.far {
                 1 => Some(FarSeat::Counterbore {
                     diameter: portable_length(&opts.far_diameter, true)?,
                     depth: portable_length(&opts.far_depth, true)?,
+                    cb_angle: Some(opts.far_cb_angle.trim()).filter(|text| !text.is_empty()).map(Into::into),
                 }),
                 2 => Some(FarSeat::Countersink { diameter: portable_length(&opts.far_diameter, true)?, angle: opts.far_angle.clone() }),
                 _ => None,
@@ -376,13 +395,14 @@ impl Preset {
     fn validate_active(&self, doc: &Document) -> Result<(), &'static str> {
         let length = |text: &str| doc.eval(text, expr::Kind::Length).is_ok_and(|v| v.is_finite() && v > 0.0);
         let angle = |text: &str| doc.eval(text, expr::Kind::Angle).is_ok_and(|v| v.is_finite() && v > 0.0 && v < std::f64::consts::PI);
+        let wall = |text: &str| doc.eval(text, expr::Kind::Angle).is_ok_and(|v| solidcraft_engine::doc::counterbore_angle_problem(v).is_none());
         let style_valid = match self.style {
             Style::Counterbore => length(&self.cb_diameter) && length(&self.cb_depth),
             Style::Countersink => length(&self.cs_diameter) && angle(&self.cs_angle),
             Style::Simple | Style::Drilled => true,
         };
         let far_valid = match &self.far {
-            Some(FarSeat::Counterbore { diameter, depth }) => length(diameter) && length(depth),
+            Some(FarSeat::Counterbore { diameter, depth, cb_angle }) => length(diameter) && length(depth) && cb_angle.as_deref().is_none_or(wall),
             Some(FarSeat::Countersink { diameter, angle: a }) => length(diameter) && angle(a),
             None => true,
         };
@@ -404,6 +424,7 @@ impl Preset {
             || (self.tapped && !self.thread_options.full_length && self.thread_options.depth.as_deref().is_none_or(|text| !length(text)))
             // An allowance may be negative: any finite length.
             || self.allowance.as_deref().is_some_and(|text| !doc.eval(text, expr::Kind::Length).is_ok_and(f64::is_finite))
+            || self.cb_angle.as_deref().is_some_and(|text| !wall(text))
         {
             return Err("hole_presets.invalid_parameters");
         }
@@ -446,13 +467,15 @@ impl Preset {
         // parameter is not sent for it (#36051).
         opts.clearance_follows = None;
         opts.allowance = self.allowance.clone().unwrap_or_default();
+        opts.cb_angle = self.cb_angle.clone().unwrap_or_default();
         opts.thread_class.clone_from(&self.thread_options.class);
         opts.bridge = self.bridge.clone().unwrap_or_default();
         opts.head_clearance = self.head_clearance.clone().unwrap_or_default();
         opts.far = match &self.far {
-            Some(FarSeat::Counterbore { diameter, depth }) => {
+            Some(FarSeat::Counterbore { diameter, depth, cb_angle }) => {
                 opts.far_diameter.clone_from(diameter);
                 opts.far_depth.clone_from(depth);
+                opts.far_cb_angle = cb_angle.clone().unwrap_or_default();
                 1
             }
             Some(FarSeat::Countersink { diameter, angle }) => {
@@ -857,6 +880,72 @@ mod tests {
         let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
         assert_eq!(*opts.refs, *references);
         assert_eq!(dialog.inputs, inputs);
+    }
+
+    /// #37694: a counterbore's preset keeps its wall angle; recalled over a hole with another one it
+    /// brings its own back, a straight wall included. Without an angle, and on another hole type,
+    /// the preset saves the same bytes as before, and an angle no hole takes is refused.
+    #[test]
+    fn hole_presets_keep_a_counterbores_wall_angle() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let set = |dialog: &mut Dialog, to: usize, angle: &str| {
+            let Kind::Hole { kind, opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+            (*kind, opts.cb_angle) = (to, angle.into());
+        };
+        let angle = |dialog: &Dialog| {
+            let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
+            opts.cb_angle.clone()
+        };
+        set(&mut dialog, 1, "");
+        let straight = Preset::capture(&dialog, "Straight", &doc).unwrap();
+        assert!(serde_json::to_value(&straight).unwrap().get("cb_angle").is_none());
+        set(&mut dialog, 1, " 2 deg ");
+        let leaning = Preset::capture(&dialog, "Leaning", &doc).unwrap();
+        let saved = serde_json::to_value(&leaning).unwrap();
+        assert_eq!(saved["cb_angle"], "2 deg", "{saved}");
+        let read: Preset = serde_json::from_value(saved).unwrap();
+        assert_eq!(read, leaning);
+        assert!(read.validate_active(&doc).is_ok() && !read.same_parameters(&straight));
+        straight.recall(&mut dialog).unwrap();
+        assert_eq!(angle(&dialog), "", "the straight one's own wall");
+        read.recall(&mut dialog).unwrap();
+        assert_eq!(angle(&dialog), "2 deg");
+        // Behind another hole type the text is not the hole's, and is not saved.
+        set(&mut dialog, 2, "2 deg");
+        assert!(serde_json::to_value(Preset::capture(&dialog, "Sunk", &doc).unwrap()).unwrap().get("cb_angle").is_none());
+        for bad in ["90 deg", "-1 deg", "3 mm"] {
+            set(&mut dialog, 1, bad);
+            assert!(Preset::capture(&dialog, "Bad", &doc).map_or(true, |p| p.validate_active(&doc).is_err()), "{bad}");
+        }
+    }
+
+    /// The same for the wall of a counterbore on the far side: its preset brings its own angle, or its
+    /// straight wall, in place of the one in the dialog, and saves nothing for a straight one.
+    #[test]
+    fn hole_presets_keep_the_far_counterbores_wall_angle() {
+        let harness = crate::scenario::Harness::new();
+        let doc = Document::default();
+        let mut dialog = Dialog::for_command(&harness.app, "solid.hole").unwrap();
+        let mut capture = |angle: &str| {
+            let Kind::Hole { opts, .. } = &mut dialog.kind else { panic!("expected Hole") };
+            (opts.all, opts.far, opts.far_diameter, opts.far_depth) = (true, 1, "13 mm".into(), "4 mm".into());
+            opts.far_cb_angle = angle.into();
+            Preset::capture(&dialog, "Far", &doc)
+        };
+        let (straight, leaning) = (capture("").unwrap(), capture(" 2 deg ").unwrap());
+        assert!(capture("90 deg").map_or(true, |p| p.validate_active(&doc).is_err()));
+        assert_eq!(serde_json::to_value(&straight).unwrap()["far"], serde_json::json!({"type": "counterbore", "diameter": "13 mm", "depth": "4 mm"}));
+        let saved = serde_json::to_value(&leaning).unwrap();
+        assert_eq!(saved["far"]["cb_angle"], "2 deg", "{saved}");
+        let read: Preset = serde_json::from_value(saved).unwrap();
+        assert!(read.validate_active(&doc).is_ok() && !read.same_parameters(&straight));
+        for (preset, angle) in [(&straight, ""), (&read, "2 deg"), (&straight, "")] {
+            preset.recall(&mut dialog).unwrap();
+            let Kind::Hole { opts, .. } = &dialog.kind else { panic!("expected Hole") };
+            assert_eq!((opts.far, opts.far_cb_angle.as_str()), (1, angle));
+        }
     }
 
     /// A parameter pulled in the model stands in the window as its name with its new value
