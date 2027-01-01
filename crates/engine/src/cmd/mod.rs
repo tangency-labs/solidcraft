@@ -469,7 +469,7 @@ mod shaft_spline;
 pub use clipboard::CopiedFeatures;
 pub(crate) use clipboard::component_path_form;
 pub(crate) use clipboard::copy_keys;
-pub(crate) use clipboard::{CopiedProfile, MadeIn};
+pub(crate) use clipboard::{CopiedFace, CopiedProfile, MadeIn};
 pub(crate) use component::base_transform;
 pub(crate) use component::matrix::rigid as rigid_matrix;
 pub(crate) use component::matrix::tolerance as matrix_tolerance;
