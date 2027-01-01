@@ -5,15 +5,15 @@
 use cad_geom::prelude::*;
 use scx_brep::{Brep, Document, FaceId};
 use scx_make::MakeError;
-use scx_num::frame::Frame;
 use scx_num::units::Length;
-use scx_num::vector3d::{Point3, Vec3 as XVec3};
 use solidcraft_kernel_api::history::FaceOrigin;
 use solidcraft_kernel_api::op_values::SEAM_ANGLE;
 use solidcraft_kernel_api::{BackendError, Plane, Primitive, Vec3};
 
 use crate::body::ScxBody;
-use crate::{failed, with_cx};
+use crate::call::with_cx;
+use crate::frame::{frame, upright};
+use crate::refusal::sorted;
 
 /// Primitive `p`, or `None` for one this adapter does not make.
 ///
@@ -91,27 +91,6 @@ fn primitive(
     what: &str,
     make: impl FnOnce(&mut scx_brep::op::Cx<'_>) -> Result<(Brep, Vec<(FaceId, FaceOrigin)>), MakeError>,
 ) -> Result<ScxBody, BackendError> {
-    let (body, roles) = with_cx(what, &Document::default(), |cx| make(cx).map_err(|e| refused(what, &e)))?;
+    let (body, roles) = with_cx(what, &Document::default(), |cx| make(cx).map_err(|e| sorted(what, e.kind(), e)))?;
     ScxBody::from_nothing(body, &roles)
-}
-
-/// scx's refusal of a primitive as the interface sorts them.
-fn refused(what: &str, e: &MakeError) -> BackendError {
-    match e {
-        MakeError::Refused(_) => BackendError::Invalid(format!("{what}: {e}")),
-        MakeError::Stopped(_) => BackendError::Cancelled(what.to_owned()),
-        e => failed(what, e),
-    }
-}
-
-/// The frame at `origin` along the world's axes.
-fn upright(origin: Vec3) -> Result<Frame, BackendError> {
-    frame(origin, Vec3::Z, Vec3::X)
-}
-
-/// The frame at `origin` with z along `z` and x towards `x`.
-fn frame(origin: Vec3, z: Vec3, x: Vec3) -> Result<Frame, BackendError> {
-    let vector = |v: Vec3| XVec3::new(v.x, v.y, v.z);
-    Frame::new(Point3::new(origin.x, origin.y, origin.z), vector(z), vector(x))
-        .ok_or_else(|| BackendError::Invalid("a zero or non-finite position or axis".into()))
 }

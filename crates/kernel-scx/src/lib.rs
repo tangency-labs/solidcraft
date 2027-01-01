@@ -8,6 +8,11 @@
 //! ([`ScxBody`]). Nothing here makes a record: solidcore reads one from the neutral model where
 //! something still asks for it.
 //!
+//! What every family of operations needs is in a module of its own: a call with its budget and its
+//! cancel (`call`), the sorting of scx's errors (`refusal`), the words for its warnings (`warned`),
+//! a new body's history over its operands (`history`), the faces and edges named by points (`picks`) and positions and axes in scx's types
+//! (`frame`). A family's own errors, warnings and faces stay in its module, which hands them to these.
+//!
 //! Only a build with `solidcraft-cli`'s `kernel-scx` feature, off by default, holds it; there
 //! `--kernel scx` or `SOLIDCRAFT_KERNEL=scx` chooses it. Without this crate's `scx` feature the
 //! crate is empty and no scx crate is compiled.
@@ -18,19 +23,21 @@
 
 mod body;
 mod boolean;
+mod call;
+mod frame;
 mod history;
+mod picks;
 mod primitive;
 mod read;
+mod refusal;
 mod store;
 #[cfg(test)]
 mod tests;
+mod warned;
 
 use std::sync::Arc;
 
-use scx_brep::Document;
-use scx_brep::op::{Cx, PlainCx};
-use scx_num::budget::Stop;
-use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Primitive, StoredBody, watch};
+use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Primitive, StoredBody};
 
 pub use body::ScxBody;
 
@@ -40,9 +47,6 @@ pub const NAME: &str = "scx";
 /// The scx release this is built with, which the workspace manifest pins (a test holds the two
 /// together).
 const RELEASE: &str = "0.10.0";
-
-/// The most work one call of scx may do, in scx's units: a call that runs away ends in an error.
-const WORK_BUDGET: u64 = 1 << 30;
 
 /// The scx kernel.
 #[derive(Debug, Default)]
@@ -83,30 +87,4 @@ fn held(made: Result<ScxBody, BackendError>) -> Result<Arc<dyn HeldBody>, Backen
 /// `body` as scx holds it.
 fn ours(body: &dyn HeldBody) -> Result<&ScxBody, BackendError> {
     body.as_any().downcast_ref().ok_or_else(|| BackendError::Invalid(format!("a body {} holds, given to scx", body.backend().0)))
-}
-
-/// `call` run with a context for one call of scx over `doc`, unless the work it is for was
-/// cancelled. A cancel while it runs sets the flag scx asks as it works, so the call ends at scx's
-/// next look at it. Whatever a cancelled call still gives is not used: a read of the neutral model
-/// comes back whole, with the stop as one body's error.
-fn with_cx<T>(what: &str, doc: &Document, call: impl FnOnce(&mut Cx<'_>) -> Result<T, BackendError>) -> Result<T, BackendError> {
-    let stop = Arc::new(Stop::new());
-    // Kept to the end of the call: the watch holds the hook weakly.
-    let _hook = watch::current().map(|watch| {
-        let flag = stop.clone();
-        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || flag.set());
-        watch.on_cancel(&hook);
-        hook
-    });
-    let cancelled = || stop.is_set() || watch::cancelled();
-    if cancelled() {
-        return Err(BackendError::Cancelled(what.to_owned()));
-    }
-    let made = call(&mut PlainCx::with_budget(WORK_BUDGET).cx_stopping(doc, &stop));
-    if cancelled() { Err(BackendError::Cancelled(what.to_owned())) } else { made }
-}
-
-/// scx's error `e` at `what`, for a reason that is neither the input nor a cancel.
-fn failed(what: &str, e: impl std::fmt::Display) -> BackendError {
-    BackendError::Failed(format!("scx {what}: {e}"))
 }

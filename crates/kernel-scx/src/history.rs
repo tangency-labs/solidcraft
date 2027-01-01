@@ -1,4 +1,4 @@
-//! What a boolean made of its operands' faces and edges: scx's [`Changes`] in the interface's words.
+//! What an operation made of its operands' faces and edges: scx's [`Changes`] in the interface's words.
 //!
 //! scx tells the changes from the first operand's side: a face or edge with an id of that operand is
 //! that one, kept, and a new one names what it came from in either.
@@ -12,16 +12,25 @@ use solidcraft_kernel_api::history::{Change, EdgeOrigin, FaceOrigin, FaceProv, S
 use solidcraft_kernel_api::{BackendError, HeldHistory};
 
 use crate::body::ScxBody;
+use crate::refusal::fault;
 
 /// How far a place may be from an edge and still lie along it, mm.
 const ALONG: f64 = 1e-7;
 /// The most work one look at an edge may do, in scx's units.
 const LOOK: u64 = 10_000;
 
-/// The history of `made` over `operands`. A face that comes from one face alone, where another of
+/// The history of `made` over `operands`. `own` names where a face comes from that the operation made
+/// itself, such as a round from its edge or a wall from the face it is offset from; `None` leaves the
+/// face to scx's `changes`, and one that comes from no face of the operands is then an error. A face that comes from one face alone, where another of
 /// the result comes from that one too, is a piece of it: also where the other took in more.
-pub(crate) fn of(made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -> Result<HeldHistory, BackendError> {
-    let mut provs = made.ids().faces.iter().map(|&f| face(f, made, changes, operands)).collect::<Result<Vec<_>, _>>()?;
+pub(crate) fn of(
+    made: &ScxBody,
+    changes: &Changes,
+    operands: &[&ScxBody],
+    own: impl Fn(FaceId) -> Option<FaceProv>,
+) -> Result<HeldHistory, BackendError> {
+    let whence = |&f: &FaceId| own(f).map_or_else(|| face(f, made, changes, operands), Ok);
+    let mut provs = made.ids().faces.iter().map(whence).collect::<Result<Vec<_>, _>>()?;
     let mut pieces: HashMap<FaceOrigin, usize> = HashMap::new();
     for origin in provs.iter().flat_map(|prov| &prov.origins) {
         *pieces.entry(*origin).or_default() += 1;
@@ -51,7 +60,7 @@ fn named(origin: Origin) -> Option<(usize, Entity)> {
 }
 
 fn number(id: u64) -> Result<usize, BackendError> {
-    usize::try_from(id).map_err(|_| BackendError::Failed("scx: a body with too many faces to number".into()))
+    usize::try_from(id).map_err(|_| fault("history", "a body with too many faces to number"))
 }
 
 /// The operands' entities that `id` of the result is, is a piece of, took in or took the place of.
@@ -63,8 +72,8 @@ fn sources<I: Tracked>(id: I, changes: &EntityChanges<I>) -> impl Iterator<Item 
     own.into_iter().chain(absorbed).chain(under).filter_map(named)
 }
 
-/// Where face `f` of `made` came from. A boolean makes no surface, so it came from somewhere.
-fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -> Result<FaceProv, BackendError> {
+/// Where face `f` of `made` came from: a face of the operands.
+fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> Result<FaceProv, BackendError> {
     let c = &changes.faces;
     let mut origins = BTreeSet::new();
     let mut from = None;
@@ -75,7 +84,7 @@ fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -
         }
     }
     let Some((operand, body, g)) = from else {
-        return Err(BackendError::Failed(format!("scx: face {} of the result comes from no face of the two bodies", made.ids().face(f)?)));
+        return Err(fault("history", format_args!("face {} of the result comes from no face of the bodies it was made from", made.ids().face(f)?)));
     };
     let change = if c.merged.iter().any(|m| m.survivor == f) || origins.len() > 1 {
         Change::Merged
@@ -91,7 +100,7 @@ fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2]) -
 
 /// Where edge `e` of `made` came from: the edges it is a piece of, or else the two faces it is where
 /// they meet (`faces`: where each face of `made` came from).
-fn edge(e: EdgeId, made: &ScxBody, changes: &Changes, operands: [&ScxBody; 2], faces: &[FaceProv]) -> Result<Vec<EdgeOrigin>, BackendError> {
+fn edge(e: EdgeId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody], faces: &[FaceProv]) -> Result<Vec<EdgeOrigin>, BackendError> {
     let mut origins = BTreeSet::new();
     for (operand, entity) in sources(e, &changes.edges) {
         if let (Entity::Edge(from), Some(body)) = (entity, operands.get(operand)) {

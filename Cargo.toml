@@ -70,6 +70,7 @@ scx-make = "=0.10.0"
 scx-num = "=0.10.0"
 scx-record = "=0.10.0"
 scx-repair = "=0.10.0"
+scx-surface = "=0.10.0"
 # A kernel of its own built against the kernel interface alone (tests of the seam)
 solidcraft-kernel-probe = { path = "crates/kernel-probe" }
 # scx's adapter to the kernel interface: only the composition root (the CLI) names it, behind its

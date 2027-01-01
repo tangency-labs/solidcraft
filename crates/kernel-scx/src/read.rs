@@ -11,7 +11,8 @@ use solidcraft_kernel_api::neutral::BodyKind;
 use solidcraft_kernel_api::{BackendError, HandedOver, NeutralBody};
 
 use crate::body::ScxBody;
-use crate::{failed, with_cx};
+use crate::call::with_cx;
+use crate::refusal::{not_asked, sorted};
 
 const WHAT: &str = "read of the neutral model";
 
@@ -20,30 +21,30 @@ pub(crate) fn from_neutral(given: &NeutralBody) -> Result<HandedOver<ScxBody>, B
     let model = &given.model;
     let kind = match model.bodies.as_slice() {
         [body] => body.kind,
-        bodies => return Err(BackendError::Unsupported(format!("scx reads one solid or one sheet at a time: {} bodies were given", bodies.len()))),
+        bodies => return Err(not_asked(WHAT, format_args!("{} bodies were given as one", bodies.len()))),
     };
-    let read = with_cx(WHAT, &Document::default(), |cx| scx_cadir::read(model, Gaps::AsWritten, cx).map_err(|e| failed(WHAT, e.name())))?;
-    let body = only(read.bodies, "body")?.outcome.map_err(|e| failed(WHAT, e.name()))?;
+    let read = with_cx(WHAT, &Document::default(), |cx| scx_cadir::read(model, Gaps::AsWritten, cx).map_err(|e| sorted(WHAT, e.kind(), e.name())))?;
+    let body = only(read.bodies, "body")?.outcome.map_err(|e| sorted(WHAT, e.kind(), e.name()))?;
     if body.placement.is_some() {
-        return Err(BackendError::Unsupported("scx reads no body that the neutral model places elsewhere".into()));
+        return Err(not_asked(WHAT, "the model places the body elsewhere"));
     }
     let region = only(body.regions, "region")?;
     if let Some(refused) = region.refused.first() {
-        return Err(failed(WHAT, format!("face {}: {}", refused.face, refused.cause.name())));
+        return Err(sorted(WHAT, refused.cause.kind(), format_args!("face {}: {}", refused.face, refused.cause.name())));
     }
-    let read = region.outcome.map_err(|e| failed(WHAT, e.name()))?;
+    let read = region.outcome.map_err(|e| sorted(WHAT, e.kind(), e.name()))?;
     if let Some((kind, name)) = read.unread.first() {
-        return Err(BackendError::Unsupported(format!("scx reads no wire edge and no free vertex beside a body's faces: {kind:?} {name}")));
+        return Err(not_asked(WHAT, format_args!("a wire edge or free vertex lies beside the body's faces: {kind:?} {name}")));
     }
     if let Some(note) = read.notes.first() {
-        return Err(failed(WHAT, format!("the body can't be read as it is written: {note:?}")));
+        return Err(BackendError::Invalid(format!("scx {WHAT}: the body can't be read as it is written: {note:?}")));
     }
     if !read.findings.is_clean() {
         let first = read.findings.list.first().map(|f| format!("{f:?}")).or_else(|| read.findings.undecided.first().map(|u| format!("{u:?}")));
         return Err(BackendError::InvalidResult(format!("scx {WHAT}: the body read fails scx's check: {}", first.unwrap_or_default())));
     }
     if kind == BodyKind::Solid && !read.body.regions().any(|r| r.is_solid()) {
-        return Err(failed(WHAT, "a solid was given, and its faces don't close"));
+        return Err(BackendError::Invalid(format!("scx {WHAT}: a solid was given, and its faces don't close")));
     }
 
     let keys = read.key_map();
@@ -68,7 +69,8 @@ pub(crate) fn from_neutral(given: &NeutralBody) -> Result<HandedOver<ScxBody>, B
 fn only<T>(mut items: Vec<T>, what: &str) -> Result<T, BackendError> {
     match (items.pop(), items.len()) {
         (Some(item), 0) => Ok(item),
-        (_, more) => Err(BackendError::Unsupported(format!("scx reads a body of one {what}, not {}", if more == 0 { "none" } else { "several" }))),
+        (None, _) => Err(BackendError::Invalid(format!("scx {WHAT}: the body has no {what}"))),
+        (Some(_), more) => Err(not_asked(WHAT, format_args!("the body has {} {what}s", more + 1))),
     }
 }
 

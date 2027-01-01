@@ -1,8 +1,9 @@
 //! A body scx holds, as SolidCraft reads it.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use scx_brep::{Brep, Document, EdgeId, EdgeShape, FaceId, FaceSide, VertexId};
+use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, FaceId, FaceSide, VertexId};
 use scx_num::frame::Sense;
 use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
@@ -12,7 +13,9 @@ use solidcraft_kernel_api::{
     StoredBody,
 };
 
-use crate::{NAME, failed, held, store, with_cx};
+use crate::call::with_cx;
+use crate::refusal::{fault, not_asked, sorted};
+use crate::{NAME, held, history, store};
 
 /// How far from square and unit length a matrix's axes may be and still be a rotation.
 const RIGID: f64 = 1e-9;
@@ -65,7 +68,7 @@ impl Ids {
 
 /// Where `id` is in `ids`, which are in order.
 fn place<T: Ord>(ids: &[T], id: T, what: &str) -> Result<u64, BackendError> {
-    let at = ids.binary_search(&id).map_err(|_| BackendError::Failed(format!("scx: a {what} the body does not list")))?;
+    let at = ids.binary_search(&id).map_err(|_| fault("numbering", format_args!("a {what} the body does not list")))?;
     Ok(at as u64)
 }
 
@@ -75,24 +78,34 @@ impl ScxBody {
         ScxBody { ids: Ids::of(&body), body, history: None, notes: Vec::new() }
     }
 
-    /// `body` made from no other: every edge new, and each face with its one role in `roles`.
+    /// `body` made from no other: every edge new, and each face with its roles in `roles` (a wall over
+    /// several segments of a profile has one for each).
     pub(crate) fn from_nothing(body: Brep, roles: &[(FaceId, FaceOrigin)]) -> Result<ScxBody, BackendError> {
         let mut made = ScxBody::hold(body);
+        let mut of: HashMap<FaceId, BTreeSet<FaceOrigin>> = HashMap::new();
+        for &(face, origin) in roles {
+            of.entry(face).or_default().insert(origin);
+        }
         let mut faces = Vec::with_capacity(made.ids.faces.len());
         for (place, id) in (0..).zip(&made.ids.faces) {
-            let role = roles.iter().find(|(face, _)| face == id);
-            let &(_, origin) = role.ok_or_else(|| BackendError::Failed(format!("scx: face {place} of the primitive has no role")))?;
-            faces.push((place, FaceProv { origins: vec![origin], change: Change::Generated }));
+            let origins = of.remove(id).ok_or_else(|| fault("numbering", format_args!("face {place} of the new body has no role")))?;
+            faces.push((place, FaceProv { origins: origins.into_iter().collect(), change: Change::Generated }));
         }
         let edges = (0..).zip(&made.ids.edges).map(|(place, _)| (place, Vec::new())).collect();
         made.history = Some(HeldHistory { operands: 0, faces, edges });
         Ok(made)
     }
 
-    /// `body` made from others: `of` reads its history over them.
-    pub(crate) fn from_operands(body: Brep, of: impl FnOnce(&ScxBody) -> Result<HeldHistory, BackendError>) -> Result<ScxBody, BackendError> {
+    /// `body` made from `operands` with scx's `changes`: with its history over them ([`history::of`],
+    /// where `own` is explained).
+    pub(crate) fn from_operands(
+        body: Brep,
+        changes: &Changes,
+        operands: &[&ScxBody],
+        own: impl Fn(FaceId) -> Option<FaceProv>,
+    ) -> Result<ScxBody, BackendError> {
         let mut made = ScxBody::hold(body);
-        made.history = Some(of(&made)?);
+        made.history = Some(history::of(&made, changes, operands, own)?);
         Ok(made)
     }
 
@@ -159,7 +172,7 @@ impl ScxBody {
         }
         let mut edges = Vec::with_capacity(ids.edges.len());
         for (id, &edge) in (0..).zip(&ids.edges) {
-            let edge = self.body.edge(edge).ok_or_else(|| BackendError::Failed(format!("scx: the body has no edge {id}")))?;
+            let edge = self.body.edge(edge).ok_or_else(|| fault("numbering", format_args!("the body has no edge {id}")))?;
             let [start, end] = edge.ends();
             edges.push(HeldEdge { id, vertices: [ids.vertex(start)?, ids.vertex(end)?] });
         }
@@ -168,11 +181,11 @@ impl ScxBody {
 
     fn write_neutral(&self) -> Result<NeutralBody, BackendError> {
         let what = "write in the neutral model";
-        let written = with_cx(what, &Document::default(), |cx| scx_cadir::write(&self.body, cx).map_err(|e| failed(what, e.name())))?;
+        let written = with_cx(what, &Document::default(), |cx| scx_cadir::write(&self.body, cx).map_err(|e| sorted(what, e.kind(), e.name())))?;
         // No body made here has a surface the model holds only as a net. One that does must name it
         // (`NeutralBody::not_kept`), so until that is written it is refused, never passed on in silence.
         if !written.approximations.is_empty() {
-            return Err(BackendError::Unsupported("an scx body with a surface the neutral model holds only as its net".into()));
+            return Err(not_asked(what, "the neutral model holds a surface of the body only as its net"));
         }
         let faces = written.faces.iter().map(|(f, name)| Ok((self.ids.face(*f)?, name.clone()))).collect::<Result<_, BackendError>>()?;
         let edges = written.edges.iter().map(|(e, name)| Ok((self.ids.edge(*e)?, name.clone()))).collect::<Result<_, BackendError>>()?;
@@ -182,12 +195,12 @@ impl ScxBody {
     fn placed(&self, by: &Affine) -> Result<ScxBody, BackendError> {
         let doc = Document::default();
         let mut draft = self.body.edit();
-        draft.transform(by, &doc).map_err(|e| failed("move", e))?;
-        let (body, _) = draft.finish(&doc).map_err(|e| failed("move", e))?;
+        draft.transform(by, &doc).map_err(|e| sorted("move", e.kind(), e))?;
+        let (body, _) = draft.finish(&doc).map_err(|e| sorted("move", e.kind(), e))?;
         let moved = ScxBody::hold(body);
         // Numbered as before, or the move's history would not be the identity.
         if moved.ids != self.ids {
-            return Err(BackendError::Failed("scx move: the moved body is numbered afresh".into()));
+            return Err(fault("move", "the moved body is numbered afresh"));
         }
         Ok(moved)
     }

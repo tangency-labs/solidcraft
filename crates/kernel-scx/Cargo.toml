@@ -23,6 +23,7 @@ scx = [
     "dep:scx-num",
     "dep:scx-record",
     "dep:scx-repair",
+    "dep:scx-surface",
 ]
 
 [dependencies]
@@ -38,3 +39,4 @@ scx-make = { workspace = true, optional = true }
 scx-num = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }
 scx-repair = { workspace = true, optional = true }
+scx-surface = { workspace = true, optional = true }
