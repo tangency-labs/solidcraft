@@ -1877,6 +1877,68 @@ fn the_ruled_product_form_extends_past_a_second_side() {
     }
 }
 
+/// The surface a ball rolls out at a tight corner (#42251), a ball of radius 0.1 under a round of
+/// 3.6: its rows' weight ratios differ along both seams, each row's own line past them ends within
+/// 0.2, and the product form's degree would double at each seam, to 32. The side's weight divides
+/// out, so all sides reach 4.8 (here and 900 away) on the source's own net and degrees, straight
+/// past the seams along the surface's own tangent there.
+#[test]
+fn a_rolling_balls_corner_extends_past_both_seams_on_its_own_net() {
+    use crate::blend::blend_corner::tight_spec::TightCornerSpec;
+    for origin in [Vec3::ZERO, Vec3::new(500.0, -700.0, 300.0)] {
+        let spec = TightCornerSpec::new(
+            origin,
+            Vec3::new(0.0, 0.0, 1.0),
+            [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)],
+            0.1,
+            3.6,
+        )
+        .unwrap();
+        let s = Surface::from(
+            spec.ball_patch_from_points(
+                false,
+                spec.sharp_corner().unwrap(),
+                spec.base_apex().unwrap(),
+            )
+            .unwrap()
+            .unwrap(),
+        );
+        let e = s
+            .extended_sides_keeping_parameters(&k(), &BoxSide::ALL, Continuity::Ruled, 4.8)
+            .unwrap();
+        assert!(e.source.abs() <= 0.0, "{}", e.source);
+        assert!(e.extension <= 1e-6 * 4.8, "{}", e.extension);
+        let SurfaceKind::BSpline(b) = e.surface.kind() else {
+            panic!()
+        };
+        let net = b.gw_nurb().unwrap();
+        assert_eq!((net.p(), net.q()), (2, 8));
+        let d = dom(&e.surface);
+        for (joint, far) in [(0.0, d.min().x), (1.0, d.max().x)] {
+            for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+                let at = |u: f64| {
+                    e.surface
+                        .evaluate_point(&k(), Vec2::new(joint + u * (far - joint), t))
+                        .unwrap()
+                };
+                let c = extract_iso_crv(net, t, Direction::U).unwrap();
+                let l = c.derivs(joint, Side::Left, 1).unwrap()[1];
+                let r = c.derivs(joint, Side::Right, 1).unwrap()[1];
+                assert!(
+                    l.distance(r) <= 1e-8 * l.length() + 1e-10,
+                    "{t}: {l:?} {r:?}"
+                );
+                let chord = at(1.0) - at(0.0);
+                for i in 1..8 {
+                    let p = at(f64::from(i) / 8.0) - at(0.0);
+                    let off = p.cross(chord).length();
+                    assert!(off <= 1e-9 * chord.length().max(1.0), "{t}: {off}");
+                }
+            }
+        }
+    }
+}
+
 /// A degree across whose double has no B-spline form here keeps the rows' refusal, naming a
 /// distance that works.
 #[test]
@@ -2938,6 +3000,52 @@ fn ruled_bounds_the_rounding_of_its_weight_ratio() {
         let off = (at - Vec3::new(1e8 / 0.14, 0.0, z)).length();
         assert!(off > 1.0 && off <= bound, "{off} {bound}");
     }
+}
+
+/// (#42251) The direction a side is continued in on its own net is worked out from the derivative
+/// along the rows, a difference of terms as large as the net is far from the origin. Every number
+/// of this net, a million away, is exact, so its true continuation is the one at the origin moved
+/// by a million. Taken from the origin, the subtraction put the end 6.2e-6 off, with a bound of
+/// 2.1e-6; about a point of the side it loses next to nothing, and the bound covers it.
+#[test]
+fn ruled_on_its_own_net_bounds_the_rounding_of_the_derivative_far_from_the_origin() {
+    let weights = [1.0, 2.0, 4.0];
+    let grown = |away: f64| {
+        let row = |x: f64, drop: f64| -> Vec<[f64; 4]> {
+            [1.0, 1.5, 2.0]
+                .iter()
+                .zip(weights)
+                .zip([0.0, 0.5, 2.0])
+                .map(|((step, w), y)| {
+                    let w = w - drop * step;
+                    [x * w, y, 0.0, w]
+                })
+                .collect()
+        };
+        let s = spline(
+            &[row(away - 1.0, 1.0 / 2048.0), row(away, 0.0)],
+            1,
+            2,
+            &[0.0, 0.0, 0.3, 0.3],
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            true,
+        );
+        let SurfaceKind::BSpline(b) = s.kind() else {
+            panic!()
+        };
+        let source = Local::of(b.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+        let leg = source.ruled_leg().unwrap().unwrap();
+        source.ruled_divided(&leg, 20480.0).unwrap()
+    };
+    let (home, far) = (grown(0.0), grown(1e6));
+    let bound = home.bound() + far.bound();
+    let mut worst = 0.0_f64;
+    for (a, b) in home.rows.iter().zip(&far.rows) {
+        let (a, b) = (a.last().unwrap(), b.last().unwrap());
+        let at = |h: &H| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        worst = worst.max((at(b) - Vec3::new(1e6, 0.0, 0.0) - at(a)).length());
+    }
+    assert!(worst <= bound && bound < 1e-2, "{worst} {bound}");
 }
 
 /// No knot of `s` repeated past its degree plus one, in either direction (the knot fixup

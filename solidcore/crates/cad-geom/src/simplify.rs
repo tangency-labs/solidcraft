@@ -26,6 +26,7 @@ use cad_values::Vec3;
 use nearest::{Aabb3, Bvh};
 
 pub(crate) mod nearest;
+pub mod preview;
 
 pub use nearest::{MeshDistance, closest_on_triangle};
 

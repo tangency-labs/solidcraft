@@ -11,7 +11,7 @@
     "forms.edit_face.kept_help": "تُحفظ المسافة التي تذكر معاملًا: يتبع الوجه تغيّر المعامل.",
     "forms.edit_face.kept_move": "{points}: {offsets}",
     "forms.edit_face.kept_moves": "حركات تتبع المعاملات",
-    "forms.edit_face.needs_unit": "اكتب وحدة بعد كل رقم، مثل 1 mm."
+    "forms.edit_face.needs_unit": "اكتب وحدة بعد كل رقم، مثل ‎1 mm‎."
   },
   "de": {
     "cmd.form.edit_face.move": "Punkte per Ausdruck verschieben",

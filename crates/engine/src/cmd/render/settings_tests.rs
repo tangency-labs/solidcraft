@@ -138,6 +138,23 @@ fn environment_editor_preserves_source_and_refuses_absent_or_incompatible_enviro
 }
 
 #[test]
+fn environment_editor_on_a_setup_that_does_not_exist_says_so() {
+    let mut s = Session::default();
+    save(&mut s, json!({"job":{"method":"raster"}}));
+    let before = s.doc.clone();
+    let history = (s.revision, s.undo.len(), s.redo.len());
+    for params in [json!({"name":"Typo","intensity":2}), json!({"name":"Typo","set":{},"rotation_deg":30})] {
+        let error = s.execute("render.environment.set", &params).unwrap_err().to_string();
+        assert!(error.contains("there is no render setup named `Typo`"), "{params}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.doc));
+        assert_eq!(history, (s.revision, s.undo.len(), s.redo.len()));
+    }
+    // A saved setup whose job is the wrong kind keeps its own message.
+    let error = s.execute("render.environment.set", &json!({"name":"Studio","intensity":2})).unwrap_err().to_string();
+    assert!(error.contains("requires a typed raytrace setup"), "{error}");
+}
+
+#[test]
 fn environment_editor_command_has_schemas_and_strict_validation() {
     let command = crate::find_command("render.environment.set").unwrap();
     assert!(command.contract.is_some());

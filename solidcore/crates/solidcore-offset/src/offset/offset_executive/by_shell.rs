@@ -51,7 +51,7 @@ use crate::Result;
 use super::p2::{offset_brep_simple, OffsetOptions, ShellOptions};
 use crate::mass::enclosure::{volume_sign, VolumeSign};
 use crate::offset::offset_faces::OffsetFacesExecutive;
-use crate::offset::thin_features::{shell_brep_with_walls, ThickWall};
+use crate::offset::thin_features::{shell_brep_noted, ShellNotes};
 use crate::offset::wall_room::{face_offset_room_of_proved, shell_wall_room_of_proved, WallRoom};
 
 /// The bounded regions of `b` that are empty space.
@@ -171,6 +171,10 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
     // the solid inside the outer shell: every cavity wall deleted
     let mut outer = without_faces(k, b, |c, voids, f| borders(c, f, voids))?;
     let mut grown = offset_brep_simple(k, &mut outer, options)?;
+    if faces(&grown, None)?.is_empty() {
+        // moved in past its middle (solidcraft#39494): nothing is left to take the cavities from
+        return Ok(Some(grown));
+    }
     for i in 0..count {
         // the cavity as a solid: every face but its walls deleted
         let mut cavity = without_faces(k, b, |c, voids, f| {
@@ -202,19 +206,19 @@ pub fn offset_by_shell(k: &mut Kernel, b: &Brep, options: OffsetOptions) -> Resu
 ///
 /// `None` for a zero distance, a sheet's shell (`!options.create_offset_solid`), a body without
 /// cavities, a cavity containing another solid, an open face that is a cavity's wall, and
-/// outward also a body of several pieces ([`cavities`]): those shell as before. With it, the
-/// walls left thicker than asked.
+/// outward also a body of several pieces ([`cavities`]): those shell as before. With it, what
+/// the shells made otherwise than asked.
 ///
 /// # Errors
 ///
-/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep_with_walls`]),
+/// Those of the copies, the face deletion, the outer solid's shell ([`shell_brep_noted`]),
 /// the room check, the cavities' offsets/shells and the booleans.
 pub fn shell_by_shell(
     k: &mut Kernel,
     b: &Brep,
     options: ShellOptions,
     open: &[FaceId],
-) -> Result<Option<(Brep, Vec<ThickWall>)>> {
+) -> Result<Option<(Brep, ShellNotes)>> {
     let distance = options.offset.distance;
     if distance == 0.0 || !distance.is_finite() || !options.create_offset_solid {
         return Ok(None);
@@ -253,7 +257,7 @@ pub fn shell_by_shell(
     if outer.selected.len() != open.len() {
         return Ok(None);
     }
-    let (mut made, mut walls) = shell_brep_with_walls(k, &outer.solid, options, &outer.selected)?;
+    let (mut made, mut notes) = shell_brep_noted(k, &outer.solid, options, &outer.selected)?;
     if !inward {
         let wall = distance;
         let into_cavity = ShellOptions {
@@ -274,9 +278,10 @@ pub fn shell_by_shell(
             // when the inward shell proves no cavity (`ShellLeavesNoCavity`), or when it fails
             // because the inset walls crossed past each other and the zone-tolerance sealed
             // room check (`shell_wall_room_of_proved`, margin = zone tolerance) finds no witness.
-            let piece = match shell_brep_with_walls(k, &cavity, into_cavity, &[]) {
-                Ok((hollow, cavity_walls)) => {
-                    walls.extend(cavity_walls);
+            let piece = match shell_brep_noted(k, &cavity, into_cavity, &[]) {
+                Ok((hollow, in_cavity)) => {
+                    notes.walls.extend(in_cavity.walls);
+                    notes.sharp_inside.extend(in_cavity.sharp_inside);
                     hollow
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -303,7 +308,7 @@ pub fn shell_by_shell(
             }
         }
         put_outer_shells_first(&mut made)?;
-        return Ok(Some((made, walls)));
+        return Ok(Some((made, notes)));
     }
     let wall = -distance;
     let mut emptied = Vec::new();
@@ -334,7 +339,7 @@ pub fn shell_by_shell(
         made = boolean(k, made, cavity, BooleanOperation::Difference)?.result;
     }
     put_outer_shells_first(&mut made)?;
-    Ok(Some((made, walls)))
+    Ok(Some((made, notes)))
 }
 
 /// The faces `picked` of the solid `b` moved by `distance` along their outward normals, where a

@@ -693,6 +693,34 @@ fn a_face_with_its_own_look_gets_its_own_material() {
     assert_eq!(red_bindings, 1, "{text}");
 }
 
+/// A mesh body has one look, so the import says that a face painted otherwise is not kept, and
+/// says nothing where the face looks as the body does.
+#[test]
+fn a_mesh_import_says_that_a_face_of_another_colour_is_not_kept() {
+    let warnings = |face: [u8; 3], opacity: f64| {
+        let (mut doc, model) = one_box();
+        let body = model.state().bodies[0].name.clone();
+        doc.appearances.bodies.insert(body.clone(), Look::custom([200, 200, 200], 1.0));
+        doc.appearances.faces.push(solidcraft_doc::appearance::FaceLook {
+            body,
+            point: Vec3::new(5.0, 10.0, 30.0),
+            look: Look::custom(face, opacity),
+            name: None,
+            strict_name: false,
+            certificate: None,
+        });
+        let (bytes, _) = usd_of(&doc, &model, "painted.usda");
+        let (g, _) = crate::read_usd(&bytes, "painted.usda").unwrap();
+        assert_eq!(g.looks[0].as_ref().map(|l| l.color), Some([200, 200, 200]));
+        g.feature.warnings
+    };
+    for (face, opacity) in [([255, 0, 0], 1.0), ([200, 200, 200], 0.5)] {
+        let said = warnings(face, opacity);
+        assert!(said.iter().any(|w| w.starts_with("1 mesh has parts with a colour or material of their own")), "{said:?}");
+    }
+    assert_eq!(warnings([200, 200, 200], 1.0), Vec::<String>::new());
+}
+
 /// The model holds the placements the design's own walk reaches, however deep: a chain nested two
 /// levels past [`solidcraft_doc::MAX_PLACEMENT_DEPTH`] is walked to one level past it, and the
 /// walk says it did not reach every placement.

@@ -777,4 +777,63 @@ mod tests {
             assert!(d < 1e-6, "angle {angle}: expected ~0, got {d}");
         }
     }
+
+    /// A curve's farthest point along a direction counts only where the curve turns back there
+    /// (#28319): half an ellipse from (30, 0) over (0, 20) to (-30, 0) turns back at
+    /// (0, 20), and at both its ends along x; along -y and at a slant below it is only cut off.
+    /// Along its axis every point is as far. It reads the same from a kernel that holds the edge on
+    /// another parameter than its exact form's, backwards or 90 long, and from one that gives the
+    /// ellipse as a spline over [0, 1]. The side a turn was picked on is told too, though the
+    /// ellipse's turn along (1, -0.1) is cut away.
+    #[test]
+    fn a_curves_farthest_turn_is_where_it_turns_back_and_never_where_it_is_cut_off() {
+        #[derive(Debug)]
+        struct Half {
+            held: [f64; 2],
+            exact: solidcraft_kernel_api::EdgeExact,
+        }
+        impl solidcraft_kernel_api::HeldCurve for Half {
+            fn interval(&self) -> [f64; 2] {
+                self.held
+            }
+            fn point(&self, _: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn tangent(&self, _: f64) -> Option<[f64; 3]> {
+                None
+            }
+            fn exact(&self) -> Option<solidcraft_kernel_api::EdgeExact> {
+                Some(self.exact.clone())
+            }
+        }
+        let pi = std::f64::consts::PI;
+        let frame = b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] };
+        let ellipse = solidcraft_kernel_api::EdgeExact { curve: b::Curve::Ellipse { frame, radii: [30.0, 20.0] }, form: None, interval: [0.0, pi] };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let spline = b::Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [30.0, 0.0, 0.0, 1.0],
+                [30.0 * w, 20.0 * w, 0.0, w],
+                [0.0, 20.0, 0.0, 1.0],
+                [-30.0 * w, 20.0 * w, 0.0, w],
+                [-30.0, 0.0, 0.0, 1.0],
+            ],
+        };
+        let own = solidcraft_kernel_api::EdgeExact { curve: spline.clone(), form: None, interval: [0.0, 1.0] };
+        let form = solidcraft_kernel_api::EdgeExact { form: Some(spline), interval: [0.0, 1.0], ..ellipse.clone() };
+        for (held, exact) in [([0.0, pi], &ellipse), ([pi, 0.0], &ellipse), ([0.0, 90.0], &ellipse), ([0.0, 90.0], &own), ([1.0, 0.0], &form)] {
+            let curve = crate::EdgeCurve::from_held(Box::new(Half { held, exact: exact.clone() }));
+            let turn = |x: f64, y: f64, z: f64| curve.farthest_turn(Vec3::new(x, y, z));
+            for (way, at) in [([0.0, 3.0], [0.0, 20.0]), ([1.0, 0.0], [30.0, 0.0]), ([-1.0, 0.0], [-30.0, 0.0])] {
+                let found = turn(way[0], way[1], 0.0).unwrap();
+                assert!(found.dist(Vec3::new(at[0], at[1], 0.0)) < 1e-12, "{held:?} {way:?}: {found:?}");
+            }
+            assert_eq!([turn(0.0, -1.0, 0.0), turn(1.0, -1.0, 0.0), turn(0.0, 0.0, 1.0), turn(0.0, 0.0, 0.0)], [None; 4], "{held:?}");
+        }
+        let curve = crate::EdgeCurve::from_held(Box::new(Half { held: [pi, 0.0], exact: ellipse }));
+        let (picked, way) = (Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, -0.1, 0.0));
+        assert_eq!((curve.turn_side(way, picked), curve.farthest_turn(way)), (Some(std::cmp::Ordering::Greater), None));
+        assert_eq!(curve.turn_side(-way, picked), Some(std::cmp::Ordering::Less));
+    }
 }

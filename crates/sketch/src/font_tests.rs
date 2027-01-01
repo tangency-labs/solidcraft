@@ -31,11 +31,16 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
 pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
-    build_font_with(family, glyphs, [800, -200, 0], &[])
+    build_font_with(family, glyphs, [800, -200, 0], &[], None)
 }
 
 /// The same font with explicit hhea ascent, descent and line gap, and format-12 characters mapped to glyph zero.
-fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
+fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char], os2: Option<Vec<u8>>) -> Vec<u8> {
+    build_font_named(family, &format!("{family} Regular"), glyphs, metrics, notdef, os2)
+}
+
+/// The same font with an explicit full name.
+fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char], os2: Option<Vec<u8>>) -> Vec<u8> {
     fn u16s(out: &mut Vec<u8>, values: &[u16]) {
         values.iter().for_each(|v| out.extend(v.to_be_bytes()));
     }
@@ -101,7 +106,7 @@ fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[
         u32s(&mut cmap, &[c, c, g]);
     }
     // name: family (1), style (2), full name (4), all Windows Unicode.
-    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, format!("{family} Regular"))];
+    let strings = [(1u16, family.to_string()), (2, "Regular".to_string()), (4, full.to_string())];
     let (mut name, mut storage) = (Vec::new(), Vec::new());
     u16s(&mut name, &[0, strings.len() as u16, 6 + 12 * strings.len() as u16]);
     for (id, s) in &strings {
@@ -111,7 +116,7 @@ fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[
     }
     name.extend(storage);
     // The table directory, tables sorted by tag.
-    let tables: [(&[u8; 4], Vec<u8>); 8] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -121,6 +126,8 @@ fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[
         (b"maxp", maxp),
         (b"name", name),
     ];
+    // Upper case sorts first.
+    tables.splice(0..0, os2.map(|table| (b"OS/2", table)));
     let (mut dir, mut body) = (Vec::new(), Vec::new());
     u32s(&mut dir, &[0x0001_0000]);
     u16s(&mut dir, &[tables.len() as u16, 128, 3, 0]);
@@ -428,7 +435,7 @@ fn a_nonpositive_font_pitch_uses_one_and_a_half_heights_for_measurement_and_outl
         [("zero", [800, -200, -1000], [13.125, 26.25]), ("negative", [800, -200, -1100], [13.125, 26.25]), ("positive", [800, -200, 0], [12.5, 25.0])]
     {
         let path = folder.0.join(format!("{name}.ttf")).to_string_lossy().into_owned();
-        std::fs::write(&path, build_font_with("Pitch", &glyphs, metrics, &[])).unwrap();
+        std::fs::write(&path, build_font_with("Pitch", &glyphs, metrics, &[], None)).unwrap();
         let font = font_data(Some(&path)).unwrap();
         let face = ttf_parser::Face::parse(font.bytes(), 0).unwrap();
         assert_eq!([face.ascender(), face.descender(), face.line_gap()], metrics);
@@ -464,7 +471,7 @@ fn format_twelve_missing_characters_keep_their_order_and_repetitions() {
             glyphs.push(Glyph { ch: '?', advance: 300, contours: vec![block(0, 0, 200, 700)] });
         }
         let path = folder.0.join(format!("fallback-{fallback}.ttf")).to_string_lossy().into_owned();
-        std::fs::write(&path, build_font_with("Missing", &glyphs, [800, -200, 0], &notdef)).unwrap();
+        std::fs::write(&path, build_font_with("Missing", &glyphs, [800, -200, 0], &notdef, None)).unwrap();
         let font = font_data(Some(&path)).unwrap();
         let face = ttf_parser::Face::parse(font.bytes(), 0).unwrap();
         for ch in notdef {
@@ -565,6 +572,78 @@ fn installed_families_are_listed_by_name_once_without_the_built_in_one() {
         assert!(find_family_in(std::slice::from_ref(&folder.0), family).unwrap().is_some(), "{family}");
     }
     assert!(crate::families_in(&[folder.0.join("missing")]).is_empty());
+}
+
+/// The tiny font with these names in place of its own: `(Windows language, name id, name)`.
+fn font_named(names: &[(u16, u16, &str)]) -> Vec<u8> {
+    let (mut table, mut storage) = (Vec::new(), Vec::new());
+    [0, names.len() as u16, 6 + 12 * names.len() as u16].iter().for_each(|v| table.extend(v.to_be_bytes()));
+    for (language, id, name) in names {
+        let text: Vec<u8> = name.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        [3, 1, *language, *id, text.len() as u16, storage.len() as u16].iter().for_each(|v| table.extend(v.to_be_bytes()));
+        storage.extend(text);
+    }
+    table.extend(storage);
+    let mut font = tiny_font();
+    let (at, len) = (font.len() as u32, table.len() as u32);
+    let record = font[12..].as_chunks_mut::<16>().0.iter_mut().find(|record| record.starts_with(b"name")).unwrap();
+    record[8..12].copy_from_slice(&at.to_be_bytes());
+    record[12..].copy_from_slice(&len.to_be_bytes());
+    font.extend(table);
+    font
+}
+
+#[test]
+fn installed_families_know_their_names_in_other_languages() {
+    let (english, china, taiwan, japan, brazil) = (0x409, 0x804, 0x404, 0x411, 0x416);
+    let folder = Folder::new("other-names");
+    let add = |file: &str, names: &[(u16, u16, &str)]| std::fs::write(folder.0.join(file), font_named(names)).unwrap();
+    add("a.ttf", &[(china, 1, "正黑简"), (taiwan, 1, "正黑繁"), (english, 1, "Alpha Hei")]);
+    // The typographic family counts only where there is no plain one, and a name no list can hold is left out.
+    add("b.ttf", &[(english, 1, "Beta"), (taiwan, 16, "明體 W3"), (taiwan, 1, "明體"), (japan, 1, "明/朝"), (brazil, 16, "Letra")]);
+    let families = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let find = |name: &str| families.iter().find(|family| family.name == name).unwrap();
+    let (alpha, beta, tiny) = (find("Alpha Hei"), find("Beta"), find("Tiny Block"));
+    for (family, language, shown) in [
+        (alpha, "zh", "正黑简"),
+        (alpha, "zh-TW", "正黑繁"),
+        (alpha, "en", "Alpha Hei"),
+        (alpha, "ja", "Alpha Hei"),
+        (alpha, "", "Alpha Hei"),
+        (beta, "zh-TW", "明體"),
+        // The other region's name reads better to someone using Chinese than the English one.
+        (beta, "zh", "明體"),
+        (beta, "ja", "Beta"),
+        (beta, "pt-PT", "Letra"),
+        (tiny, "zh", "Tiny Block"),
+    ] {
+        assert_eq!(family.name_in(language), shown, "{} in {language}", family.name);
+    }
+    // Any of its names finds a family, whatever the case, and so does a part of one.
+    for query in ["正黑", "简", "alpha", "HEI", ""] {
+        assert!(alpha.is_called(query), "{query}");
+    }
+    assert!(!alpha.is_called("明體") && !tiny.is_called("正黑"));
+    // A real font: BIZ UDPGothic has a Japanese name too.
+    let real = crate::family_faces_in(&[web_fonts().join("BIZUDPGothic-Regular.ttf")]);
+    assert_eq!((real[0].name.as_str(), real[0].name_in("ja")), ("BIZ UDPGothic", "BIZ UDPゴシック"));
+}
+
+#[test]
+fn a_family_keeps_the_names_that_repeat_or_sit_beside_its_own() {
+    let (english, china, japan) = (0x409, 0x804, 0x411);
+    let folder = Folder::new("beside-its-own");
+    // Chinese calls the family by the name designs keep, Japanese gives only blanks, and English has
+    // a second name, for the typographic family.
+    let names = [(english, 1, "Gamma"), (english, 16, "Gamut W3"), (china, 1, "Gamma"), (china, 16, "Gamma 粗"), (japan, 1, "  ")];
+    std::fs::write(folder.0.join("c.ttf"), font_named(&names)).unwrap();
+    let families = crate::family_faces_in(std::slice::from_ref(&folder.0));
+    let gamma = &families[0];
+    assert_eq!(gamma.name, "Gamma");
+    for language in ["zh", "ja", "en", "de"] {
+        assert_eq!(gamma.name_in(language), "Gamma", "{language}");
+    }
+    assert!(gamma.is_called("gamut") && gamma.is_called("粗") && !gamma.is_called("delta"));
 }
 
 #[test]
@@ -851,11 +930,11 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     let (_, custom_missing) = sk.text_source_geometry_with_missing(&make_src("HxO\u{2161}x", Some(&custom_font), false)).unwrap();
     assert_eq!(custom_missing, ['x', '\u{2161}']);
 
-    // Bold saved text falling back to the requested font's regular face has used_builtin == false.
-    let reg_fallback = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
-    assert!(!reg_fallback.used_builtin);
-    assert!(reg_fallback.note.is_some());
-    assert_eq!(reg_fallback.missing, ['x']);
+    // Bold saved text in a font without a bold face is set in that font, drawn heavier.
+    let heavier = sk.saved_text_source_geometry_with_missing(&make_src("Hx", Some(&custom_font), true)).unwrap();
+    assert!(!heavier.used_builtin);
+    assert!(heavier.note.is_none());
+    assert_eq!(heavier.missing, ['x']);
 
     // Unknown saved font falling back to built-in Liberation Sans has used_builtin == true.
     let builtin_fallback = sk.saved_text_source_geometry_with_missing(&make_src("A\u{2161}H", Some("NoSuchFamily 98765"), false)).unwrap();
@@ -919,6 +998,87 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
     assert!(!seq_unresolved);
     assert!(seq_used_fallback);
     assert!(seq_missing.is_empty());
+}
+
+/// #33849: a character the font lacks is named once, with the installed fonts that have it; the outlines stay as they were.
+#[test]
+fn missing_characters_are_named_with_the_installed_fonts_that_have_them() {
+    use crate::text::sketch_text_missing_characters_in;
+    let folder = Folder::new("missing-characters");
+    let square = || vec![block(100, 0, 600, 700)];
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: square() };
+    std::fs::write(folder.0.join("a.ttf"), build_font("Test Arrows", &[glyph('\u{25B6}'), glyph('\u{2713}')])).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font("Test Numerals", &[glyph('\u{2161}')])).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    // The search runs on a thread of its own: asked again until it's done, as the window does.
+    let searched = |text: &str| {
+        for _ in 0..1000 {
+            match sketch_text_missing_characters_in(dirs, None, text, false, false) {
+                Some(missing) if missing.fonts.is_none() => std::thread::sleep(std::time::Duration::from_millis(10)),
+                answer => return answer,
+            }
+        }
+        panic!("the font search didn't finish");
+    };
+    let named = |characters: &[char], fonts: &[(&str, &[char])]| {
+        let fonts = fonts.iter().map(|(family, has)| (family.to_string(), has.to_vec())).collect();
+        Some(MissingCharacters { characters: characters.to_vec(), more: false, fonts: Some(fonts) })
+    };
+
+    assert_eq!(searched("AB"), None);
+    assert_eq!(searched("A\u{25B6}B\n\u{25B6}"), named(&['\u{25B6}'], &[("Test Arrows", &['\u{25B6}'])]));
+    // One font is named for all it has, another for the rest, and none for a character no font has.
+    assert_eq!(
+        searched("\u{25B6}\u{2161}\u{2713}\u{E123}"),
+        named(&['\u{25B6}', '\u{2161}', '\u{2713}', '\u{E123}'], &[("Test Arrows", &['\u{25B6}', '\u{2713}']), ("Test Numerals", &['\u{2161}'])])
+    );
+    assert_eq!(searched("\u{E123}"), named(&['\u{E123}'], &[]));
+    // The face its family gives lacks what another face of it has: choosing the family wouldn't help, so the file is named.
+    std::fs::write(folder.0.join("c.ttf"), build_font("Test Split", &[glyph('A')])).unwrap();
+    std::fs::write(folder.0.join("d.ttf"), build_font("Test Split", &[glyph('\u{2605}')])).unwrap();
+    let file = folder.0.join("d.ttf").display().to_string();
+    assert_eq!(searched("\u{2605}"), named(&['\u{2605}'], &[(file.as_str(), &['\u{2605}'])]));
+    // A font without a space draws its box or `?` there, so the space is named.
+    let tiny = folder.font();
+    let spaced = sketch_text_missing_characters_in(&[], Some(&tiny), "H O", false, false).unwrap();
+    assert_eq!(spaced.characters, [' ']);
+    // Characters that print nothing aren't named, and a complex script has its own note.
+    assert_eq!(searched("A\u{200B}\u{FE0F}\tB"), None);
+    assert_eq!(searched("A\u{0915}B"), None);
+    // Without font folders (the browser) there is nothing to wait for.
+    assert_eq!(sketch_text_missing_characters_in(&[], None, "\u{25B6}", false, false), named(&['\u{25B6}'], &[]));
+    // A text that lacks many names the first few.
+    let many: String = ('\u{E100}'..'\u{E110}').collect();
+    let few = sketch_text_missing_characters_in(&[], None, &many, false, false).unwrap();
+    let first: Vec<char> = ('\u{E100}'..'\u{E108}').collect();
+    assert_eq!((few.characters, few.more), (first, true));
+
+    let drawn = crate::text::text_geometry_styled_in(dirs, None, "A\u{25B6}B", Vec2::ZERO, 10.0, 0.0, &TextStyle::default(), None).unwrap();
+    assert_eq!(drawn, text_geometry("A?B", Vec2::ZERO, 10.0, 0.0).unwrap(), "the note changes no outline");
+}
+
+/// A bold text asks a family without a bold face for its nearest one; with Bold turned off the family can give another.
+/// The character is looked for in that one, so a family that would not show it isn't named.
+#[test]
+fn a_family_without_bold_is_checked_in_the_face_it_gives_once_bold_is_off() {
+    use crate::fonts::fallback::Han;
+    let folder = Folder::new("missing-characters-bold");
+    let glyph = |ch: char| Glyph { ch, advance: 700, contours: vec![block(100, 0, 600, 700)] };
+    let metrics = [800, -200, 0];
+    let has = folder.0.join("a.ttf");
+    std::fs::write(&has, build_font_named("Test Pair", "Test Pair Book", &[glyph('\u{2605}')], metrics, &[], None)).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font_named("Test Pair", "Test Pair", &[glyph('A')], metrics, &[], None)).unwrap();
+    let dirs = std::slice::from_ref(&folder.0);
+    let star = |bold: bool| {
+        let (face, _, _) = crate::fonts::find_style_in(dirs, "Test Pair", bold, false).unwrap().expect("a face of the family");
+        let metrics = TextMetrics::new(&face, &TextStyle::default()).unwrap();
+        metrics.missing("\u{2605}").is_empty()
+    };
+    assert!(star(true) && !star(false), "the two styles give two faces");
+    for bold in [true, false] {
+        let found = crate::text::search_fonts_with(&(dirs.to_vec(), Han::SimplifiedChinese, bold, false, vec!['\u{2605}']));
+        assert_eq!(found, [(has.display().to_string(), vec!['\u{2605}'])], "bold: {bold}");
+    }
 }
 
 #[test]
@@ -1131,4 +1291,75 @@ fn a_kept_font_lookup_is_trusted_inside_its_recheck_window() {
     crate::fonts::set_recheck_ms(0);
     assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none(), "outside it the change is seen");
     assert!(crate::fonts::dir_walks() > walks);
+}
+
+/// Some of macOS's own Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) do not say
+/// they are bold, only that their weight is 700, and a family can hold a heavier bold face than
+/// Bold (Charter Black). Each style is still given its own face.
+#[test]
+fn a_family_style_is_chosen_by_weight_as_well_as_by_the_bold_flag() {
+    let folder = Folder::new("style-by-weight");
+    let dir = folder.0.join("weights");
+    std::fs::create_dir_all(&dir).unwrap();
+    let glyphs = [Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] }];
+    // An OS/2 table (version 0) with a weight class and the italic (1) and bold (32) flags.
+    let face = |family: &str, weight: u16, selection: u16| {
+        let mut os2 = vec![0u8; 78];
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[62..64].copy_from_slice(&selection.to_be_bytes());
+        build_font_with(family, &glyphs, [800, -200, 0], &[], Some(os2))
+    };
+    // A collection, the faces in the order given: the wrong one of each pair comes first.
+    let collection = |family: &str, faces: &[(u16, u16)]| {
+        let mut out = b"ttcf\0\x01\0\0".to_vec();
+        out.extend((faces.len() as u32).to_be_bytes());
+        let mut at = out.len() + 4 * faces.len();
+        let mut body = Vec::new();
+        for &(weight, selection) in faces {
+            let mut font = face(family, weight, selection);
+            out.extend((at as u32).to_be_bytes());
+            // A collection's table offsets count from the start of the file.
+            for record in 0..usize::from(u16::from_be_bytes([font[4], font[5]])) {
+                let offset = 12 + 16 * record + 8;
+                let table = u32::from_be_bytes(font[offset..offset + 4].try_into().unwrap()) + at as u32;
+                font[offset..offset + 4].copy_from_slice(&table.to_be_bytes());
+            }
+            at += font.len();
+            body.extend(font);
+        }
+        out.extend(body);
+        std::fs::write(dir.join(format!("{family}.ttc")), out).unwrap();
+    };
+    // Bold and Bold Italic unflagged, then Regular and Italic.
+    collection("Alpha", &[(700, 0), (700, 1), (400, 0), (400, 1)]);
+    // Black, Bold, Regular.
+    collection("Beta", &[(900, 32), (700, 32), (400, 0)]);
+    let chosen = |dirs: &[PathBuf], family: &str, bold: bool, italic: bool| {
+        let (data, is_bold, is_italic) = crate::fonts::find_style_in(dirs, family, bold, italic).unwrap().unwrap();
+        assert_eq!((is_bold, is_italic), (bold, italic), "{family}: bold {bold}, italic {italic}");
+        (data.path().unwrap().parent().unwrap().to_path_buf(), data.index)
+    };
+    let one = std::slice::from_ref(&dir);
+    for (family, bold, italic, index) in [
+        ("Alpha", false, false, 2),
+        ("Alpha", false, true, 3),
+        ("Alpha", true, false, 0),
+        ("Alpha", true, true, 1),
+        ("Beta", true, false, 1),
+        ("Beta", false, false, 2),
+    ] {
+        assert_eq!(chosen(one, family, bold, italic).1, index, "{family}: bold {bold}, italic {italic}");
+    }
+    // A bold face in an earlier folder is kept, whatever its weight says.
+    let first = folder.0.join("first");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::write(first.join("Beta.ttf"), face("Beta", 400, 32)).unwrap();
+    assert_eq!(chosen(&[first.clone(), dir.clone()], "Beta", true, false), (first.clone(), 0));
+    // A file given by its path: an unflagged Bold is not made heavier again, a Regular is.
+    for (weight, heavier) in [(700, false), (400, true)] {
+        let file = first.join(format!("Gamma{weight}.ttf"));
+        std::fs::write(&file, face("Gamma", weight, 0)).unwrap();
+        let (data, _) = crate::fonts::font_data_styled(file.to_str(), true, false).unwrap();
+        assert_eq!(data.heavier, heavier, "weight {weight}");
+    }
 }

@@ -71,11 +71,11 @@ pub(super) fn open_github(draft: &mut Draft, ctx: &egui::Context, path: &str) {
         }
         // Always keep the full text on the clipboard once the image paste version exceeds
         // the URL limit, even if the fallback wording would fit.
-        let url = format!("{}?title={}", super::ISSUE_URL, super::encode(&super::limited(&title, 160)));
         ctx.copy_text(body);
-        ctx.open_url(egui::OpenUrl::new_tab(url));
+        ctx.open_url(egui::OpenUrl::new_tab(super::clipboard_url(draft)));
     } else {
-        let (url, _) = draft_url(&title, &body);
+        let (url, copy_needed) = draft_url(&title, &body);
+        let url = if copy_needed { super::clipboard_url(draft) } else { url };
         ctx.copy_text(body);
         ctx.open_url(egui::OpenUrl::new_tab(url));
     }

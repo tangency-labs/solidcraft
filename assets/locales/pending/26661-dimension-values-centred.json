@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.palette_dimension_values_centred": "Values in the middle",
+    "ui.palette_dimension_values_centred_tip": "Put each new dimension's value halfway between the ends of its dimension line, at the distance of the pointer. A radius or diameter stays at the pointer. Drag a value to move it afterwards."
+  },
+  "ar": {
+    "ui.palette_dimension_values_centred": "القيم في المنتصف",
+    "ui.palette_dimension_values_centred_tip": "ضع قيمة كل بُعد جديد في منتصف المسافة بين طرفي خط البُعد، على مسافة المؤشر. يبقى نصف القطر أو القطر عند المؤشر. اسحب القيمة لتحريكها بعد ذلك."
+  },
+  "de": {
+    "ui.palette_dimension_values_centred": "Werte in der Mitte",
+    "ui.palette_dimension_values_centred_tip": "Den Wert jeder neuen Bemaßung mittig zwischen die Enden ihrer Maßlinie setzen, im Abstand des Zeigers. Ein Radius oder Durchmesser bleibt am Zeiger. Einen Wert danach durch Ziehen verschieben."
+  },
+  "he": {
+    "ui.palette_dimension_values_centred": "ערכים באמצע",
+    "ui.palette_dimension_values_centred_tip": "הערך של כל מידה חדשה ממוקם באמצע הדרך בין קצות קו המידה, במרחק של המצביע. רדיוס או קוטר נשארים במקום המצביע. גררו ערך כדי להזיז אותו אחר כך."
+  },
+  "ja": {
+    "ui.palette_dimension_values_centred": "値を中央に配置",
+    "ui.palette_dimension_values_centred_tip": "新しい寸法の値を、ポインターの距離で、寸法線の両端の中央に置きます。半径や直径はポインターの位置のままです。あとから値をドラッグして移動できます。"
+  },
+  "ko": {
+    "ui.palette_dimension_values_centred": "값을 가운데에 배치",
+    "ui.palette_dimension_values_centred_tip": "새 치수의 값을 포인터 거리에서 치수선 양 끝의 가운데에 놓습니다. 반지름이나 지름은 포인터 위치에 그대로 놓입니다. 나중에 값을 끌어서 옮길 수 있습니다."
+  },
+  "vi": {
+    "ui.palette_dimension_values_centred": "Giá trị ở giữa",
+    "ui.palette_dimension_values_centred_tip": "Đặt giá trị của mỗi kích thước mới ở chính giữa hai đầu đường kích thước, ở khoảng cách của con trỏ. Bán kính hoặc đường kính vẫn ở chỗ con trỏ. Kéo một giá trị để di chuyển nó sau đó."
+  },
+  "zh": {
+    "ui.palette_dimension_values_centred": "数值居中",
+    "ui.palette_dimension_values_centred_tip": "将每个新尺寸的数值放在尺寸线两端的正中间，距离由指针决定。半径或直径仍位于指针处。之后可拖动数值来移动它。"
+  }
+}
