@@ -8,6 +8,10 @@
 //! After an edit each piece takes the name of a piece it shares a copy with, and no other. A name
 //! that has to make way is dropped: a later step can miss its body and say so, but never moves to
 //! another one.
+//!
+//! Where one copy makes several pieces (a pattern of another pattern's copies), its place doesn't
+//! tell them apart. Their faces do: a face's name has the number of its copy, which stays when a
+//! count changes (`Feature::copy_places`). Each piece then takes the name of one it shares a face with.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -32,6 +36,11 @@ pub struct PatternPieces {
     source: String,
     /// The highest number `n` of a body `source (n)` of another feature.
     others: u32,
+    /// The names of each piece's faces that follow exact history, where the copies may not tell the
+    /// pieces apart. `None` where they do, or where a piece has no such face. Not saved: a Pattern
+    /// opened suppressed or past the marker has none.
+    #[serde(skip)]
+    faces: Option<Vec<BTreeSet<String>>>,
 }
 
 /// Copy places become indices into the stored names. Check them before they can grow
@@ -124,7 +133,98 @@ pub fn pattern_pieces(doc: &Document, before: &ModelState, after: &ModelState, i
     let names = named.iter().map(|b| b.name.clone()).collect();
     let source = sources.first().map(|b| b.name.clone())?;
     let others = after.bodies.iter().filter(|b| b.feature != id).filter_map(|b| numbered_after(&b.name, &source)).max().unwrap_or_default();
-    Some(PatternPieces { copies, made, pieces, names, source, others })
+    let of_copies = || {
+        features.iter().filter_map(|g| doc.feature(g.0)).any(|g| matches!(g.kind, FeatureKind::Pattern { .. } | FeatureKind::Mirror { .. }))
+    };
+    let faces = if pieces.is_none() || of_copies() { named.iter().map(|b| exact_faces(b)).collect() } else { None };
+    Some(PatternPieces { copies, made, pieces, names, source, others, faces })
+}
+
+/// The names of `b`'s faces that follow exact history, with those of the faces merged into them.
+/// `None` when it has none.
+fn exact_faces(b: &ModelBody) -> Option<BTreeSet<String>> {
+    let names = crate::naming::names(b);
+    let faces: BTreeSet<String> = names
+        .faces
+        .iter()
+        .zip(&names.info)
+        .filter(|(_, info)| info.verified)
+        .flat_map(|(name, info)| std::iter::once(name).chain(&info.aliases))
+        // A face's number on its body has the body's name in it, which is what is asked for here.
+        .filter(|name| !crate::naming::is_number(name))
+        .cloned()
+        .collect();
+    (!faces.is_empty()).then_some(faces)
+}
+
+/// For each piece of `now`, the piece of `was` whose name it takes: the first with a face of its own
+/// that is a face of this piece alone now, and whose name no piece before it took.
+fn followed_by_faces(was: &[BTreeSet<String>], now: &[BTreeSet<String>]) -> Vec<Option<usize>> {
+    // The piece each face is on; none for a name on several pieces, which tells none of them apart.
+    fn owners(pieces: &[BTreeSet<String>]) -> BTreeMap<&str, Option<usize>> {
+        let mut owners = BTreeMap::new();
+        for (k, face) in pieces.iter().enumerate().flat_map(|(k, piece)| piece.iter().map(move |face| (k, face.as_str()))) {
+            owners.entry(face).and_modify(|owner| *owner = None).or_insert(Some(k));
+        }
+        owners
+    }
+    let was_on = owners(was);
+    let mut shared = vec![BTreeSet::new(); now.len()];
+    for (face, on) in owners(now) {
+        if let Some(pieces) = on.and_then(|k| shared.get_mut(k)) {
+            pieces.extend(was_on.get(face).copied().flatten());
+        }
+    }
+    let mut taken = BTreeSet::new();
+    shared.into_iter().map(|pieces| pieces.into_iter().find(|old| taken.insert(*old))).collect()
+}
+
+/// Where the names of `count` pieces stored by place are read, of the places `made` of the copies
+/// made (`eval::joined_name_places`): with more pieces than copies, one after another.
+fn read_at(made: &[usize], count: usize) -> Vec<usize> {
+    made.get(..count).map_or_else(|| (0..count).collect(), <[usize]>::to_vec)
+}
+
+/// [`pattern_with_names_followed`] by the pieces' faces, `was` before the edit and `now` after it.
+fn followed_by_face_names(
+    doc: &Document,
+    f: &Feature,
+    old: &Feature,
+    (was, was_faces): (&PatternPieces, &[BTreeSet<String>]),
+    (now, now_faces): (&PatternPieces, &[BTreeSet<String>]),
+) -> Option<Feature> {
+    if was_faces == now_faces {
+        return None;
+    }
+    let from = followed_by_faces(was_faces, now_faces);
+    let highest = was.names.iter().chain(&old.body_names).filter_map(|name| numbered_after(name, &now.source)).max().unwrap_or(1);
+    let mut highest_ever = highest.max(now.others).max(highest_number_asked(doc, f.id, &now.source));
+    let names: Vec<String> = from
+        .iter()
+        .map(|old| {
+            old.and_then(|k| was.names.get(k)).cloned().unwrap_or_else(|| {
+                // As below: a new piece isn't given the number of one that had it.
+                highest_ever = highest_ever.saturating_add(1);
+                format!("{} ({highest_ever})", now.source.trim())
+            })
+        })
+        .collect();
+    if names == now.names {
+        return None;
+    }
+    let mut new = f.clone();
+    let was_read: Vec<usize> = if old.pattern_names_by_place { read_at(&was.made, was.names.len()) } else { (0..was.names.len()).collect() };
+    let mut requested = Vec::new();
+    new.body_names = Vec::new();
+    for ((place, name), old_piece) in read_at(&now.made, names.len()).into_iter().zip(names).zip(from) {
+        set(&mut new.body_names, place, name);
+        let asked = old_piece.and_then(|k| was_read.get(k)).and_then(|at| old.requested_body_names.get(*at));
+        set(&mut requested, place, asked.cloned().unwrap_or_default());
+    }
+    new.requested_body_names = Feature::requests(&requested);
+    new.pattern_names_by_place = true;
+    new.pattern_names_in_order = false;
+    Some(new)
 }
 
 /// The place of each piece's first copy, with the one the piece's name is stored in (that of made
@@ -213,7 +313,15 @@ fn highest_number_asked(doc: &Document, id: u64, source: &str) -> u32 {
 /// it, with the pieces `was`, and it makes the pieces `now`. `None` when the names stay as they are.
 pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: &PatternPieces, now: &PatternPieces) -> Option<Feature> {
     let f = doc.feature(id)?;
-    if !names_follow_copies(old) || !names_follow_copies(f) || was.same_copies(now) {
+    if !names_follow_copies(old) || !names_follow_copies(f) {
+        return None;
+    }
+    if (was.pieces.is_none() || now.pieces.is_none())
+        && let (Some(was_faces), Some(now_faces)) = (&was.faces, &now.faces)
+    {
+        return followed_by_face_names(doc, f, old, (was, was_faces), (now, now_faces));
+    }
+    if was.same_copies(now) {
         return None;
     }
     let mut new = f.clone();
@@ -290,4 +398,27 @@ pub fn pattern_with_names_followed(doc: &Document, id: u64, old: &Feature, was: 
         && new.pattern_names_by_place == f.pattern_names_by_place
         && new.pattern_names_in_order == f.pattern_names_in_order;
     (!same).then_some(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn faces(pieces: &[&[&str]]) -> Vec<BTreeSet<String>> {
+        pieces.iter().map(|piece| piece.iter().map(|face| (*face).to_string()).collect()).collect()
+    }
+
+    /// A piece takes the name of one it shares a face with and no other, and no name goes to two.
+    #[test]
+    fn pieces_are_followed_by_the_faces_only_they_have() {
+        let was = faces(&[&["a1", "a2"], &["b"], &["c"]]);
+        // In another order, with a new piece in between and one gone.
+        assert_eq!(followed_by_faces(&was, &faces(&[&["c"], &["new"], &["a2"]])), [Some(2), None, Some(0)]);
+        // Two that grew together have the first one's name; of one that came apart the first part has it.
+        assert_eq!(followed_by_faces(&was, &faces(&[&["a1", "b"], &["c"]])), [Some(0), Some(2)]);
+        assert_eq!(followed_by_faces(&was, &faces(&[&["a1"], &["a2"], &["b"]])), [Some(0), None, Some(1)]);
+        // A name on two pieces, before or after, says nothing.
+        assert_eq!(followed_by_faces(&was, &faces(&[&["b"], &["b"], &["c"]])), [None, None, Some(2)]);
+        assert_eq!(followed_by_faces(&faces(&[&["x"], &["x", "y"]]), &faces(&[&["x"], &["y"]])), [None, Some(1)]);
+    }
 }
