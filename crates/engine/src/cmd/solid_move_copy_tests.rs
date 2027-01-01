@@ -1523,6 +1523,42 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
     let pole = s.doc.find_feature("Pole box").unwrap().id;
     run(&mut s, "timeline.edit", json!({"feature": pole, "set": {"corner": [55, 0, 0]}}));
     assert_copy_at(&s, &copy, [[100.0, 110.0], [24.0, 30.0], [0.0, 4.0]], "the component's own pole moved");
+
+    // The component has moved 10 mm along Y since, and the copy with it.
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let stand = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    shift(&mut s, stand, [0, 10, 0]);
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [55, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[100.0, 110.0], [4.0, 10.0], [0.0, 4.0]], "the component moved, then the post");
+
+    // Made in the first of a component's two placements.
+    let (mut s, _, names) = block_twice_beside_a_post();
+    let first = run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}));
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": first}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [105, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[200.0, 210.0], [-6.0, 0.0], [0.0, 4.0]], "made in a first placement, the post moved far");
+
+    // Block and post are two parts of one assembly, which moves 10 mm; the post then goes 5 mm
+    // along X in it. The copy is the root's: x 110 - (0 to 10).
+    let mut s = Session::default();
+    let assembly = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false, "parent": "Assembly"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    run(&mut s, "component.create", json!({"name": "Stake", "grounded": false, "parent": "Assembly"}));
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    run(&mut s, "solid.box", post);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+    shift(&mut s, assembly, [10, 0, 0]);
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [55, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[100.0, 110.0], [-6.0, 0.0], [0.0, 4.0]], "the assembly moved, then the post in it");
 }
 
 /// Put under an assembly placed twice, an occurrence keeps its own transform while its part gets

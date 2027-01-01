@@ -47879,7 +47879,7 @@ fn move_turn_line(
             let sources: Vec<&ModelBody> = bodies.iter().filter_map(|n| st.bodies.iter().find(|b| b.name == *n)).collect();
             let part = on.as_deref().and_then(|path| sources.iter().find_map(|b| Some((*b, placement_on(doc, b, path)?))));
             let (source, part) = part.map_or((source, None), |(b, path)| (b, Some(path)));
-            crate::mat_inverse(&copied_from(doc, source, copied_at, (comp, &found_frame), part, *line, (origin, axis)))
+            crate::mat_inverse(&copied_from(doc, source, copied_at, (comp, &found_frame), (on.as_deref(), part), *line, (origin, axis)))
         }
         _ => source.and_then(|b| crate::mat_inverse(&body_world(doc, b))).map(|inverse| crate::mat_mul(&inverse, &found_frame)),
     };
@@ -47920,7 +47920,8 @@ fn placement_on<'a>(doc: &Document, body: &ModelBody, path: &'a [u64]) -> Option
 }
 
 /// The placement of `source` that a turned copy takes its line from, in the frame the line is found
-/// in: `found` is the component the Move is made in and that frame in the world. `part` is the
+/// in: `found` is the component the Move is made in and that frame in the world. `line_on` is the
+/// placement of the part the line is on, `None` for a line on no part. `part` is the
 /// placement of `source` that holds the line, `None` for a line on another part.
 ///
 /// The copy stands where `source` stood when it was copied (`copied_at`), so its line is taken from
@@ -47938,7 +47939,7 @@ fn copied_from(
     source: &ModelBody,
     copied_at: &Mat,
     (made_in, found_frame): (u64, &Mat),
-    part: Option<&[u64]>,
+    (line_on, part): (Option<&[u64]>, Option<&[u64]>),
     line: (Vec3, Vec3),
     saved: (Vec3, Vec3),
 ) -> Mat {
@@ -47971,19 +47972,27 @@ fn copied_from(
     if let Some(unchanged) = std::iter::once(copied_at).chain(placed.iter().map(|(_, m)| m)).find(|m| off(m) <= SAVED_LINE_TOL) {
         return *unchanged;
     }
-    // The line was edited.
+    // The line was edited. Under one occurrence of the root, a source placed once has moved together
+    // with it.
+    if made_in == 0
+        && let [(path, only)] = placed.as_slice()
+        && path.first().is_some_and(|top| line_on.and_then(<[u64]>::first) == Some(top))
+    {
+        return *only;
+    }
+    // A line on the component the Move is made in goes with the placement of it that was edited, as
+    // `copied_at` does.
+    let in_made_in =
+        made_in != 0 && line_on.is_some_and(|on| on.iter().any(|id| doc.occurrences.iter().any(|o| o.id == *id && o.component == made_in)));
     match now {
-        // A line on the copied part, which stands at one place only: the two have moved together.
-        // Not seen from a component: the line can then be on that component's own first placement.
-        Some(now) if made_in == 0 && placed.len() == 1 => now,
+        Some(_) if in_made_in && component == 0 => *copied_at,
         // A component finds it at the part's first placement for every one it can have been picked
         // on: the nearer to the saved line is the one.
         Some(now) if off(copied_at) < off(&now) => *copied_at,
         Some(now) => now,
-        // A line on another part: `copied_at` is from the placement of the component the Move is made
-        // in that was edited, and the line from its first one. With one placement the two are the
-        // same; with more they may not be, and the nearest to the saved line is the one.
-        None if doc.placements_as_designed().iter().filter(|(c, ..)| *c == made_in).count() <= 1 => *copied_at,
+        None if made_in == 0 || in_made_in || placed.iter().any(|(_, m)| copied_here(m)) => *copied_at,
+        // A line on another part, seen from a component that has moved or was edited at another
+        // placement than its first: the nearest to the saved line is the one.
         None => placed.iter().fold(*copied_at, |best, (_, m)| if off(m) < off(&best) { *m } else { best }),
     }
 }
