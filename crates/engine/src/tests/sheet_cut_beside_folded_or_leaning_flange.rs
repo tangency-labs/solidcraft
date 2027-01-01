@@ -1,6 +1,6 @@
 //! Cuts beside the bend relief of a flange that folds back over its plate, or whose sides lean
 //! outwards: a box, read off the body it cuts, and an Extrude cut, read straight from its sketch
-//! where it meets the plate alone. All volumes are worked out by hand.
+//! where it meets the plate alone. All volumes are worked out by hand but one, which says so.
 
 use super::*;
 use cad_geom::det::DetMath;
@@ -169,5 +169,51 @@ fn a_second_cut_up_to_a_folded_flanges_end_takes_the_piece_the_first_parted() {
         let want = 2.0 * (10.0 * 397.0 - 4.0 * relief);
         let took = whole - volume(&mut s);
         assert!((took - want).abs() < 1e-3, "after a first cut to {first:?}: took {took}, not {want}");
+    }
+}
+
+/// A plate 571 x 320 x 2 with a flange on y = 0 drawn from x = 10.8 to 560.2, 19.4 high and 4 wider
+/// at the top on each side, its obround reliefs 2 wide and 2 deep: the bend leans out over them.
+fn leaning_wide() -> Session {
+    let mut s = Session::default();
+    let rule =
+        json!({"name": "Q", "active": true, "thickness": 2, "k_factor": 0.44, "bend_radius": 2, "gap": 0.5, "relief_width": 2, "relief_depth": 2});
+    run(&mut s, "sheet.manage_rules", rule);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [571.0, 320.0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "E"}));
+    let front = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": front, "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[10.8, 0], [560.2, 0], [564.2, 19.4], [6.800000000000001, 19.4]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[285.5, 0, 2]], "height": 1, "profile": "Profile", "bend_relief_shape": "obround"}));
+    s
+}
+
+/// The plate's corner off up to the flange's end, x = 10.8, and the bend's line, y = 4, but only up
+/// to z = 3, lower than the bend stands (#43134): the cut takes the plate past the relief, and of
+/// the bend where it leans out over the relief only what lies below z = 3. The sheet can't hold
+/// the rest of the bend there yet, so the cut is refused and the sheet stays as it was. It came
+/// out as 383181.2482 without a message, 0.3456 lighter than the body the kernel cuts, 383181.5938
+/// (measured, not worked out by hand: the bend's end is no plane). Once the sheet holds it, it
+/// weighs that, less at most what a shadow squared through the bend takes more (0.056 in 0.78.0).
+#[test]
+fn a_cut_up_to_a_leaning_flanges_end_lower_than_its_bend_is_right_or_refused() {
+    const CUT: f64 = 383_181.593_8;
+    let mut s = leaning_wide();
+    let whole = volume(&mut s);
+    let cut = json!({"corner": [-5, -5, -5], "length": 15.8, "width": 9, "height": 8.0, "operation": "cut", "targets": ["E"]});
+    match s.execute("solid.box", &cut) {
+        Ok(_) => {
+            let got = volume(&mut s);
+            assert!(got < CUT + 1e-3 && got > CUT - 0.1, "the cut left {got}, not {CUT}");
+        }
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains("takes part of a bend where it leans out over its relief: not supported yet"), "{e}");
+            let kept = volume(&mut s);
+            assert!((kept - whole).abs() < 1e-6, "the refused cut changed the sheet: {kept}, not {whole}");
+        }
     }
 }

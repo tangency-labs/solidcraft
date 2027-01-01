@@ -3195,6 +3195,8 @@ fn onto_panels(
     let mut known = sk.sheet.cuts.len();
     // What the panels' own readings took of them, in the flat.
     let mut from_panels: Vec<Region2> = Vec::new();
+    // The slots whose outlines went from their panels with what the cut took there.
+    let mut with_slots: Vec<&Slot> = Vec::new();
     // A cut whose walls cross a joint is read once across every piece it reaches, its shadow in
     // the flat, and kept as a cut of the sheet's, drawn in the flat chart of a panel it reaches;
     // the panels' own reading leaves it be. Unfolded, where the cut's walls are square to the
@@ -3696,15 +3698,20 @@ fn onto_panels(
                     own.push(across_laps(sk, p, g, &rips, tol)?);
                 }
             }
+            let mut met_here: Vec<&Slot> = Vec::new();
             let slotted = match dev.placements.get(p).copied().flatten() {
                 Some(place) if !own.is_empty() => {
                     let gone: Vec<Region2> = own.iter().map(|g| place.region(g)).collect();
                     let back = place.inverse();
                     from_panels.extend(gone.iter().cloned());
-                    let met = slots.gone_with(&gone, Some(p), tol)?.into_iter().flat_map(|slot| &slot.outline).map(|g| back.region(g));
+                    let with = slots.gone_with(&gone, Some(p), tol)?;
+                    let met = with.iter().flat_map(|slot| slot.outline.iter()).map(|g| back.region(g));
                     match met.collect::<Vec<_>>() {
                         met if met.is_empty() => own.clone(),
-                        met => union(own.iter().cloned().chain(met).collect(), tol).map_err(|e| e.to_string())?,
+                        met => {
+                            met_here = with;
+                            union(own.iter().cloned().chain(met).collect(), tol).map_err(|e| e.to_string())?
+                        }
                     }
                 }
                 _ => own.clone(),
@@ -3715,7 +3722,14 @@ fn onto_panels(
                 [] => Ok(Left::Kept(region.clone(), origins.clone(), Vec::new())),
                 own => left(&region, origins.clone(), own, &holders, &on_joint, tol),
             };
+            let alone = own.len();
+            let plain = area(&own);
             let (own, left) = joined_best(own, slotted, cut, |pieces| each_has_metal(pieces, p, &dev, tol))?;
+            // The slots went with it unless the reading without them was the better one: that has
+            // the regions that went through alone, which the slots add to or join.
+            if own.len() != alone || area(&own) > plain {
+                with_slots.extend(met_here);
+            }
             match left {
                 Left::Kept(kept, origins, parted) => {
                     out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
@@ -3818,6 +3832,9 @@ fn onto_panels(
             out.sheet.cuts.push(Cut { panel: anchor, region: back.region(region) });
             taken.bend_gone = true;
         }
+    }
+    if strict {
+        bends_over_slots_whole(&slots, &with_slots, out.sheet.cuts.get(known..).unwrap_or_default(), &from_panels, &dev, tol)?;
     }
     out.sheet.cuts = cuts_with_slots(&out.sheet.cuts, known, &slots, &from_panels, &dev, tol)?;
     if strict {
@@ -3951,6 +3968,53 @@ impl Slots {
         }
         Ok(out)
     }
+}
+
+/// Refuses a cut that took part of a bend where it leans out over its relief's slot. Each of `with`
+/// (of `slots`) went from its panel's outline whole, with what lies under its own bend there (see
+/// [`Slot::outline`]): the panel has no material under the bend, and the bend stays as it is where
+/// the cut took none of it, or goes where the cut took all of it. Where the cut took some of it
+/// (`cuts`, the sheet's cuts it made, in their panels' charts, and `from_panels`, in the flat), as
+/// one that ends at the flange's end but lower than the bend stands, the sheet built again came out
+/// lighter than the cut body, by about what the cut left of the bend there, and within what the
+/// weighing of a shadow allows (#43134): refused until the bend can keep that.
+fn bends_over_slots_whole(
+    slots: &Slots,
+    with: &[&Slot],
+    cuts: &[Cut],
+    from_panels: &[Region2],
+    dev: &Development,
+    tol: f64,
+) -> std::result::Result<(), String> {
+    let without = |of: Vec<Region2>, tool: &Region2| match of.is_empty() {
+        true => Ok(of),
+        false => planar_regions_boolean(&of, std::slice::from_ref(tool), BoolOp::Cut, tol).map_err(|e| e.to_string()),
+    };
+    let taken = || {
+        from_panels.iter().cloned().chain(cuts.iter().filter_map(|cut| Some(dev.placements.get(cut.panel).copied().flatten()?.region(&cut.region))))
+    };
+    for slot in with {
+        // What of the slot's outline lies under its own bend. One tool at a time: the planar
+        // booleans don't take several that share an edge.
+        let mut under = slot.outline.clone();
+        for other in slots.slots.iter().filter(|other| other.panel == slot.panel) {
+            under = without(under, &other.region)?;
+        }
+        // A sliver as wide as the rounding of an edge is nothing.
+        let (whole, some) = (area(&under), perimeter(&under) * tol * 10.0);
+        if whole <= some {
+            continue;
+        }
+        let mut rest = under;
+        for tool in taken() {
+            rest = without(rest, &tool)?;
+        }
+        let left = area(&rest);
+        if whole - left > some && left > perimeter(&rest) * tol * 10.0 {
+            return Err("takes part of a bend where it leans out over its relief: not supported yet".into());
+        }
+    }
+    Ok(())
 }
 
 /// The sheet's `cuts`, those past the first `known` with the slots that go with them (see
