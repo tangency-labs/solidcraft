@@ -773,10 +773,11 @@ corner over a box's is a valley as well, and so is the inside corner of a notch 
 chamfered (the back chamfer above the edge, the back wall below it). One plane carried on over the whole end closes a solid all
 the same in a valley, of a slightly wrong volume. The end rib is two pieces, one on each end
 face, joined at S, where the fourth edge's line continued past the vertex meets the blend: the ray
-w* = |g_1| b_0 + |g_0| b_1, against the ball's circle or the chamfer's chord.
+w* = |g_1| b_0 + |g_0| b_1, against the ball's circle, the chamfer's chord or the curvature
+round's section.
 The cap is two faces cut along the line from S to the vertex
-(`fillet_corner/topology/nx1_end/ridge.rs`). Built between planes, for a round of one radius and a
-chamfer; the same construction serves a blend that adds material and one that takes it away. Where
+(`fillet_corner/topology/nx1_end/ridge.rs`). Built between planes, for a round of one radius, circular or
+curvature-continuous, and a chamfer; the same construction serves a blend that adds material and one that takes it away. Where
 one of the planes does end both rails (a side edge in the other end face's plane), the End stays on
 that face.
 

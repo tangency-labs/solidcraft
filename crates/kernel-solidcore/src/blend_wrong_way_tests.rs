@@ -79,6 +79,38 @@ fn inner_edge(axis: usize) -> Vec3 {
     Vec3::new(at[0], at[1], at[2])
 }
 
+/// The area a curvature-continuous round of radius 1 leaves in a square corner, and the integral of
+/// max(x, y) over it, x and y from the corner along its two sides: the area is a circle's,
+/// 1 - pi / 4, which settles the thumbweight w of the section
+/// x(t) = (1 - t)^3 / ((1 - t)^3 + t^3) (1 - t) (1 - w) / (1 - w (1 - t)), y(t) = x(1 - t).
+/// Both are summed over the triangles from the corner to 20,000 steps of the curve.
+fn smooth_section() -> (f64, f64) {
+    const STEPS: u32 = 20_000;
+    let sums = |w: f64| {
+        let x = |i: u32| {
+            let t = f64::from(i) / f64::from(STEPS);
+            let q = 1.0 - t;
+            q * q * q / (q * q * q + t * t * t) * q * (1.0 - w) / (1.0 - w * q)
+        };
+        // the half where x is the larger, twice
+        (0..STEPS / 2).fold((0.0, 0.0), |(area, moment), i| {
+            let (x0, y0, x1, y1) = (x(i), x(STEPS - i), x(i + 1), x(STEPS - i - 1));
+            let twice = x0 * y1 - x1 * y0;
+            (area + twice, moment + twice * (x0 + x1) / 3.0)
+        })
+    };
+    let (mut low, mut high) = (-1.0, 0.9);
+    for _ in 0..50 {
+        let w = 0.5 * (low + high);
+        if sums(w).0 > 1.0 - std::f64::consts::FRAC_PI_4 {
+            low = w;
+        } else {
+            high = w;
+        }
+    }
+    sums(low)
+}
+
 /// #15509: an inner edge between two walls whose ends are both chamfered stops, at 76, at a vertex
 /// on the ridge between the two sloped faces. Its blend was refused there: "Unable to Process
 /// Rollover", or "Fillet Face Creation Error" along another axis. It runs from the third wall, at
@@ -103,12 +135,17 @@ fn a_blend_ending_between_two_chamfered_wall_ends_builds() {
         72.0 * r * r * (1.0 - FRAC_PI_4) - (2.0 / 3.0 * r * r * r - over_disc)
     };
     let flat = |d: f64| 36.0 * d * d - d * d * d / 4.0;
-    let cases: [(&str, Blend, f64, f64); 5] = [
+    // #46081: a curvature-continuous one ended on one of the two slopes
+    let (area, moment) = smooth_section();
+    let smooth = |r: f64| 72.0 * r * r * area - r * r * r * moment;
+    let cases: [(&str, Blend, f64, f64); 7] = [
         ("round", fillet, 0.2, round(0.2)),
         ("round", fillet, 0.5, round(0.5)),
         ("round", fillet, 1.0, round(1.0)),
         ("chamfer", chamfer, 0.5, flat(0.5)),
         ("chamfer", chamfer, 1.0, flat(1.0)),
+        ("curvature round", fillet_g2, 0.5, smooth(0.5)),
+        ("curvature round", fillet_g2, 1.0, smooth(1.0)),
     ];
     for axis in 0..3 {
         let guard = corner_guard(axis);
@@ -145,11 +182,15 @@ fn a_blend_ending_in_a_valley_between_two_sloped_ends_is_closed_on_both() {
         20.0 * r * r * (1.0 - FRAC_PI_4) + 2.0 / 3.0 * r * r * r - over_disc
     };
     let flat = |d: f64| 10.0 * d * d + d * d * d / 4.0;
-    let cases: [(&str, Blend, f64, f64); 4] = [
+    let (area, moment) = smooth_section();
+    let smooth = |r: f64| 20.0 * r * r * area + r * r * r * moment;
+    let cases: [(&str, Blend, f64, f64); 6] = [
         ("round", fillet, 1.0, round(1.0)),
         ("round", fillet, 4.0, round(4.0)),
         ("chamfer", chamfer, 1.0, flat(1.0)),
         ("chamfer", chamfer, 4.0, flat(4.0)),
+        ("curvature round", fillet_g2, 1.0, smooth(1.0)),
+        ("curvature round", fillet_g2, 4.0, smooth(4.0)),
     ];
     // the square prism under 20 + x or 20 + y: 30 high, its far top edge chamfered over its width
     let sloped = |edge: Vec3| {

@@ -93,6 +93,40 @@ fn a_chamfer_ending_in_a_valley_saved_by_0_79_0_opens_as_saved() {
     holds(&mut s, "rebuilt", &[("L", 6374.0 + 1.0 / 3.0, 10)]);
 }
 
+/// #46081: `curvature-round-between-two-ends-0.79.0.sc`, saved by SolidCraft 0.79.0, is a 20 mm cube
+/// with a block 30 mm square joined round its top, the part of it above both planes 16 + x / 2 and
+/// 16 + y / 2 up to z = 40. The cube's edge at x = y = 0, which ends where the two planes cross, has
+/// a curvature-continuous fillet of 3 mm.
+///
+/// Without the fillet: 14850 mm³ of block, 21600 less half the integral of max(x, y) over the square
+/// from -5 to 25, and 7914 2/3 of cube below it. The fillet takes off its section up to the higher
+/// plane, 16 * 9 * (1 - pi / 4) and half of 27 * 0.074557991, the integral of max(x, y) over the
+/// section of radius 1, worked out from the section's formula outside the kernel: 22732.75749.
+/// 0.79.0 closed the end on one plane only: 22733.12335. It opens as saved and says so; Undo takes
+/// the right one.
+#[test]
+fn a_curvature_round_between_two_sloped_ends_saved_by_0_79_0_opens_as_saved() {
+    let volume = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"].as_array().unwrap().len(), 1, "{m}");
+        m["bodies"][0]["volume_mm3"].as_f64().unwrap()
+    };
+    let right = 14850.0 + 7914.0 + 2.0 / 3.0 - 144.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 13.5 * 0.074_557_991;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-round-between-two-ends-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s) - right;
+    assert!((saved - 0.36586).abs() < 1e-4, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&mut s) - right;
+    assert!((kept - 0.36586).abs() < 1e-4, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let rebuilt = volume(&mut s) - right;
+    assert!(rebuilt.abs() < 1e-4, "rebuilt: {rebuilt}");
+}
+
 /// #15082: `chamfer-under-round-wall-refused-0.69.0.sc`, saved by SolidCraft 0.69.0: a plate 4 thick,
 /// x 0 to 30 and y 5 to 40, its corner at (0, 5) rounded 8, and on it a wall 8 high from y = 10, its
 /// corner rounded 5. The plate's top edge is chamfered 1 from x = 30 round the 8 to (0, 15), where

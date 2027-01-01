@@ -1,0 +1,1 @@
+blend: a curvature-continuous round that ends between two sloped end faces, on a ridge, in a valley or at the inside corner of a chamfered notch, is closed on both of them and split where they cross, as round fillets and chamfers are. It was closed on one of the two, a slightly wrong volume (#46081)

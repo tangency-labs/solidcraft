@@ -25,11 +25,13 @@
 //! is, so it is the same for a blend that adds material and for one that takes it away.
 //!
 //! Not upstream: there the cap of such an End is put on one of the two end faces. Built between
-//! planes, where every quantity above is a closed form, for a round of one radius and a chamfer.
-//! No recursion.
+//! planes, where every quantity above is a closed form but the place on a curvature-continuous
+//! section, which is bisected, for a round of one radius, circular or curvature-continuous, and a
+//! chamfer. No recursion.
 
 use super::need;
 use crate::blend::fillet_executive::session::SolverObject;
+use crate::blend::fillet_section::section::GnSectionFsg;
 use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
 use crate::error::Result;
 use crate::kernel::Kernel;
@@ -62,6 +64,60 @@ enum Section {
     Arc,
     /// The segment between the two rails' feet.
     Segment,
+    /// The section of contact `order` with both side faces and this thumbweight
+    /// ([`crate::blend::fillet_section`]), on the feet of a ball touching them.
+    Smooth { order: usize, thumbweight: f64 },
+}
+
+impl Section {
+    /// The section between two side faces whose rays meet at the angle of cosine `cos`: a smooth
+    /// one's thumbweight can depend on it.
+    fn between(self, k: &Kernel, cos: f64) -> Result<Self> {
+        let Self::Smooth { order, thumbweight } = self else {
+            return Ok(self);
+        };
+        // the ball's radii to its contacts stand square to the rays
+        let thumbweight = GnSectionFsg::new(order, thumbweight).thumbweight_at(k, -cos)?;
+        Ok(Self::Smooth { order, thumbweight })
+    }
+}
+
+/// How far along its first ray, in parts of the rail's foot there, the section of contact `order`
+/// and thumbweight `w` lies at its parameter `t`, and by its symmetry along the second at `1 - t`:
+/// `f(t) (1 - p1(t))` of [`crate::blend::fillet_section`]. Between planes a side face's foot moves
+/// along its ray as far as the ball's radius grows, so the faces' expansions are their first terms
+/// `T_i(u) = u e_i`, and with `q = 1 - t`
+///
+/// ```text
+/// f(t) (1 - p1(t)) = q^(n+1) / (q^(n+1) + t^(n+1)) * q (1 - w) / (1 - w q).
+/// ```
+///
+/// It falls from 1 at `t = 0` to 0 at `t = 1`.
+fn smooth_part(order: usize, w: f64, t: f64) -> f64 {
+    let q = 1.0 - t;
+    let power = |x: f64| (0..order).fold(x, |p, _| p * x);
+    let (near, far) = (power(q), power(t));
+    near / (near + far) * q * (1.0 - w) / (1.0 - w * q)
+}
+
+/// The place along the rays, in parts of the feet, where the section of contact `order` and
+/// thumbweight `w` meets the ray `a_0 b_0 + a_1 b_1` of parts `a0` and `a1`, both over 0.
+fn smooth_crossing(order: usize, w: f64, a0: f64, a1: f64) -> [f64; 2] {
+    let parts = |t: f64| [smooth_part(order, w, t), smooth_part(order, w, 1.0 - t)];
+    // the first part falls and the second rises along the section
+    let (mut low, mut high) = (0.0, 1.0);
+    loop {
+        let t = 0.5 * (low + high);
+        let [x, y] = parts(t);
+        if t <= low || t >= high {
+            return [x, y];
+        }
+        if x * a1 > y * a0 {
+            low = t;
+        } else {
+            high = t;
+        }
+    }
 }
 
 /// The section of a blend between two planes: the unit rays `b` its side faces leave the edge
@@ -137,6 +193,10 @@ impl Wedge {
             }
             // s w = x b_0 + y b_1 with x / f_0 + y / f_1 = 1
             Section::Segment => length / (a0 / f0 + a1 / f1),
+            Section::Smooth { order, thumbweight } => {
+                let [x, y] = smooth_crossing(order, thumbweight, a0 / f0, a1 / f1);
+                length * (x * f0 + y * f1) / (a0 + a1)
+            }
         };
         let (x, y) = (a0 * s / length, a1 * s / length);
         let split = b0 * x + b1 * y + self.u * (h00 * x + h01 * y);
@@ -170,7 +230,7 @@ fn into_face(k: &Kernel, target: &mut Brep, eu: EdgeuseId, vertex: VertexId) -> 
 }
 
 /// The blend's section and its centre's offsets from the two side planes, in the order of the
-/// solver's rails; `None` for a section that is neither a ball's arc nor a chamfer's segment.
+/// solver's rails; `None` for a section that is none of [`Section`]'s.
 fn section_of(solver: &SolverObject) -> Result<Option<(Section, [f64; 2])>> {
     let SolverObject::ConstantRadius(cr) = solver else {
         return Ok(None);
@@ -182,6 +242,10 @@ fn section_of(solver: &SolverObject) -> Result<Option<(Section, [f64; 2])>> {
             Some((Section::Arc, r))
         }
         Some(FilletSurfaceGenerator::Linear) => Some((Section::Segment, r)),
+        Some(FilletSurfaceGenerator::GnSection(g)) if r0.to_bits() == r1.to_bits() => {
+            let (order, thumbweight) = (g.order, g.thumbweight);
+            Some((Section::Smooth { order, thumbweight }, r))
+        }
         _ => None,
     })
 }
@@ -265,6 +329,7 @@ pub(super) fn ridge_end(
     let Some(wedge) = Wedge::new([b0, b1], -leaving.unitize()?, [n0, n1]) else {
         return Ok(None);
     };
+    let section = section.between(k, b0.dot(b1))?;
     let Some(found) = wedge.split([r0, r1], section, tol) else {
         return Ok(None);
     };
@@ -285,7 +350,7 @@ pub(super) fn ridge_end(
 
 #[cfg(test)]
 mod tests {
-    use super::{Section, Wedge};
+    use super::{smooth_crossing, smooth_part, Section, Wedge};
     use crate::math::{det, Vec3};
 
     const X: Vec3 = Vec3::new(1.0, 0.0, 0.0);
@@ -320,6 +385,39 @@ mod tests {
             (found.split - Vec3::new(x, x, -x)).length() < 1e-14,
             "{found:?}"
         );
+    }
+
+    /// The section without a thumbweight is its own mirror image: on the bisector at its middle,
+    /// where `f = 1/2` and each part is 1/4. Off it, S is on the section and on the ray.
+    #[test]
+    fn a_smooth_section_meets_the_ridge_where_it_crosses_its_ray() {
+        let r = 0.5;
+        let section = Section::Smooth {
+            order: 2,
+            thumbweight: 0.0,
+        };
+        let found = square_ridge().split([r, r], section, 1e-6).unwrap();
+        let x = r / 4.0;
+        assert!(
+            (found.split - Vec3::new(x, x, -x)).length() < 1e-14,
+            "{found:?}"
+        );
+        assert!((found.rails[0] - Vec3::new(r, 0.0, -r)).length() < 1e-14);
+        for (w, a0, a1) in [(0.0, 1.0, 3.0), (0.2, 5.0, 1.0), (-1.5, 1.0, 40.0)] {
+            let [x, y] = smooth_crossing(2, w, a0, a1);
+            assert!((x * a1 - y * a0).abs() < 1e-14 * (a0 + a1), "{x}, {y}");
+            // the parameter that gives x gives y on the other side
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..60 {
+                let t = 0.5 * (low + high);
+                if smooth_part(2, w, t) > x {
+                    low = t;
+                } else {
+                    high = t;
+                }
+            }
+            assert!((smooth_part(2, w, 1.0 - low) - y).abs() < 1e-12);
+        }
     }
 
     /// At any angle between the side faces, S is on the ball, on both planes, and between the
