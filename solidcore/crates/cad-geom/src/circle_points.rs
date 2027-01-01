@@ -15,7 +15,9 @@
 //! ([`onto_plane`]).
 
 use crate::prelude::*;
-use cad_values::{Plane, Vec2, Vec3};
+use crate::profile::Seg2Geom;
+use cad_values::{Plane, Seg2, Vec2, Vec3};
+use std::f64::consts::TAU;
 
 /// The distances from the projected centre of an open arc to its supporting ellipse
 /// along the two axes of an orthonormal view. A closed rim or an edge-on projection
@@ -29,10 +31,7 @@ pub fn projected_arc_radii(
     same_angle: f64,
     edge_on: f64,
 ) -> Option<[f64; 2]> {
-    if !(same_angle..std::f64::consts::TAU - same_angle).contains(&angle)
-        || !radius.is_finite()
-        || radius <= 0.0
-    {
+    if !(same_angle..TAU - same_angle).contains(&angle) || !radius.is_finite() || radius <= 0.0 {
         return None;
     }
     let cosine = |v: Vec3| crate::affine::direction_cosine(axis.into(), v.into());
@@ -75,6 +74,36 @@ pub fn centre_cross_ends(
 #[must_use]
 pub fn off_line(a: Vec2, along: Vec2, p: Vec2) -> f64 {
     along.cross(p - a)
+}
+
+/// How far `corner` stands off the line from `p` to `q`: positive on its right. `None` when the two
+/// coincide.
+#[must_use]
+pub fn off_chord(p: Vec2, q: Vec2, corner: Vec2) -> Option<f64> {
+    Some(-off_line(p, (q - p).normalized()?, corner))
+}
+
+/// The arc counter-clockwise from `p` to `q` round `corner`, which stands on the right of the line
+/// between them: it crosses the line through the corner square to that one `reach` from it. `None`
+/// when the corner does not stand between the two, or for a `reach` that is no length.
+#[must_use]
+pub fn arc_round(p: Vec2, q: Vec2, corner: Vec2, reach: f64) -> Option<Seg2> {
+    let along = (q - p).normalized()?;
+    let (before, after) = ((corner - p).dot(along), (q - corner).dot(along));
+    if !(before > 0.0 && after > 0.0 && reach > 0.0 && reach.is_finite()) {
+        return None;
+    }
+    // the chord p-q and the one square to it through the corner cut each other in parts of one
+    // product, so that one runs `before * after / reach` past p-q on the other side; the centre
+    // stands off p-q as its middle does
+    let centre = p.lerp(q, 0.5) - along.perp() * ((reach - before * after / reach) / 2.0);
+    let start = (p - centre).angle();
+    Some(Seg2::Arc {
+        center: centre,
+        radius: p.dist(centre),
+        start,
+        sweep: ((q - centre).angle() - start).rem_euclid(TAU),
+    })
 }
 
 /// Whether every one of `points` stands within `tol` of the line through `a` and `b`. False where
@@ -158,6 +187,19 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     let unit = out * (1.0 / len);
     let reach = unit * half;
     Some(([at - reach, at + reach], unit.angle()))
+}
+
+/// The two sides along `way` of the circle round `centre` through `rim`: the centre a radius back
+/// and a radius on along it, the ends a diameter shown as a linear dimension measures between.
+/// `None` for a `way` of no length, a rim on the centre, or a value that isn't finite.
+#[must_use]
+pub fn sides_along(centre: Vec2, rim: Vec2, way: Vec2) -> Option<[Vec2; 2]> {
+    let radius = centre.dist(rim);
+    if !(centre.is_finite() && radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let reach = way.normalized()? * radius;
+    Some([centre - reach, centre + reach])
 }
 
 /// A gapped cross's segments, each from one end to the other: its four arms, then its small cross's
@@ -284,6 +326,73 @@ pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
     by.is_finite().then(|| end + way * by)
 }
 
+/// A sheet's straight end carried on to a circle about the origin: [`end_on_circle`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct EndOnCircle {
+    /// The end and a piece of the sheet behind it, counter-clockwise: the end from the circle to
+    /// its far point, the arcs through both of those about the origin, and a straight side between
+    /// the arcs' ends.
+    pub outline: Vec<Seg2>,
+    /// Where the end's line meets the circle.
+    pub root: Vec2,
+    /// A point of the circle in front of the end.
+    pub ahead: Vec2,
+}
+
+/// The end of a sheet lapped on a circle of `radius` about the origin, from its `far` point through
+/// its `near` one on to the circle, and the sheet behind it. The end looks along `front`; `reach`:
+/// how far along the circle the piece goes back, and the point in front of the end lies. `None` for
+/// an end with no length, or one whose line misses the circle beyond `near`.
+#[must_use]
+pub fn end_on_circle(
+    [near, far]: [Vec2; 2],
+    front: Vec2,
+    radius: f64,
+    reach: [f64; 2],
+) -> Option<EndOnCircle> {
+    let way = (near - far).normalized()?;
+    let along = near.dot(way);
+    let square = along * along + radius * radius - near.dot(near);
+    if !(square >= 0.0 && radius > 0.0) {
+        return None;
+    }
+    let half = square.sqrt();
+    let by = [-along - half, half - along]
+        .into_iter()
+        .find(|t| *t >= 0.0)?;
+    let root = near + way * by;
+    let out = far.len();
+    // (back: against the way the end looks)
+    let turn = if root.cross(front) > 0.0 { -1.0 } else { 1.0 };
+    let [back, ahead] = reach.map(|d| turn * d / radius);
+    let on = |r: f64, angle: f64| Vec2::from_angle(angle) * r;
+    let arc = |radius: f64, start: f64, sweep: f64| Seg2::Arc {
+        center: Vec2::ZERO,
+        radius,
+        start,
+        sweep,
+    };
+    let outline = vec![
+        Seg2::Line { a: root, b: far },
+        arc(out, far.angle(), back),
+        Seg2::Line {
+            a: on(out, far.angle() + back),
+            b: on(radius, root.angle() + back),
+        },
+        arc(radius, root.angle() + back, -back),
+    ];
+    let outline = if (out > radius) == (back > 0.0) {
+        outline
+    } else {
+        outline.iter().rev().map(Seg2Geom::reversed).collect()
+    };
+    Some(EndOnCircle {
+        outline,
+        root,
+        ahead: on(radius, root.angle() - ahead),
+    })
+}
+
 /// [`moved_along`] in model space: a centre line's end carried past its point by its overshoot,
 /// as a dimension to it reaches.
 #[must_use]
@@ -392,6 +501,47 @@ pub fn arc_cover(spans: &[(f64, f64)]) -> Option<f64> {
         covered += hi - lo;
     }
     Some(covered.min(TAU))
+}
+
+/// A circle in space, to tell which points lie on it.
+#[derive(Clone, Copy, Debug)]
+pub struct SpaceCircle {
+    centre: Vec3,
+    normal: Vec3,
+    radius: f64,
+    /// How far off it a point still counts as on it: a millionth of its radius.
+    pub tol: f64,
+}
+
+impl SpaceCircle {
+    /// The circle through three points, `None` where they lie on one line.
+    #[must_use]
+    pub fn through(a: Vec3, b: Vec3, c: Vec3) -> Option<SpaceCircle> {
+        let (u, v) = (b - a, c - a);
+        let n = u.cross(v);
+        let square = n.len2();
+        // (written so that a NaN is no circle either)
+        if square.is_nan() || square <= u.len2() * v.len2() * 1e-12 {
+            return None;
+        }
+        let centre = a + (v.cross(n) * u.len2() + n.cross(u) * v.len2()) / (2.0 * n.len2());
+        let radius = centre.dist(a);
+        let normal = n.normalized().unwrap_or(Vec3::ZERO);
+        radius.is_finite().then_some(SpaceCircle {
+            centre,
+            normal,
+            radius,
+            tol: (radius * 1e-6).max(1e-9),
+        })
+    }
+
+    /// Whether `q` lies on it.
+    #[must_use]
+    pub fn holds(&self, q: Vec3) -> bool {
+        q.is_finite()
+            && (q.dist(self.centre) - self.radius).abs() <= self.tol
+            && (q - self.centre).dot(self.normal).abs() <= self.tol
+    }
 }
 
 /// The most points [`hole_grid`] reads; past it no grid is looked for. Its work and memory grow
@@ -534,6 +684,49 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
 mod tests {
     use super::*;
 
+    /// A circle's sides along x, along y and along a slant, each a radius from the centre; no sides
+    /// for a way of no length, a rim on the centre, or a value that isn't finite.
+    #[test]
+    fn a_circles_sides_lie_a_radius_either_way_along_the_way() {
+        let centre = Vec2::new(10.0, 20.0);
+        let rim = Vec2::new(10.0, 23.0);
+        assert_eq!(
+            sides_along(centre, rim, Vec2::new(5.0, 0.0)),
+            Some([Vec2::new(7.0, 20.0), Vec2::new(13.0, 20.0)])
+        );
+        assert_eq!(
+            sides_along(centre, rim, Vec2::new(0.0, -1.0)),
+            Some([Vec2::new(10.0, 23.0), Vec2::new(10.0, 17.0)])
+        );
+        let [a, b] = sides_along(centre, Vec2::new(15.0, 20.0), Vec2::new(3.0, 4.0)).unwrap();
+        assert!(
+            a.dist(Vec2::new(7.0, 16.0)) < TOL && b.dist(Vec2::new(13.0, 24.0)) < TOL,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(
+            sides_along(centre, rim, Vec2::ZERO),
+            None,
+            "a way of no length"
+        );
+        assert_eq!(
+            sides_along(centre, centre, Vec2::new(1.0, 0.0)),
+            None,
+            "a rim on the centre"
+        );
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                sides_along(centre, Vec2::new(bad, 0.0), Vec2::new(1.0, 0.0)),
+                None,
+                "rim {bad}"
+            );
+            assert_eq!(
+                sides_along(Vec2::new(bad, 0.0), rim, Vec2::new(1.0, 0.0)),
+                None,
+                "centre {bad}"
+            );
+        }
+    }
+
     const TOL: f64 = 1e-6;
 
     fn on_circle(centre: Vec2, radius: f64, degrees: &[f64]) -> Vec<Vec2> {
@@ -566,7 +759,7 @@ mod tests {
         assert_eq!(read(Vec3::X, half, &plane), None);
         assert_eq!(read(Vec3::new(1.0, 0.0, 5e-7), half, &plane), None);
         assert!(read(Vec3::new(1.0, 0.0, 2e-6), half, &plane).is_some());
-        assert_eq!(read(axis, std::f64::consts::TAU, &plane), None);
+        assert_eq!(read(axis, TAU, &plane), None);
         assert_eq!(read(axis, 1e-10, &plane), None);
     }
 
@@ -611,6 +804,20 @@ mod tests {
         assert_eq!(off_line(a, along, Vec2::new(9.0, 1.0)), 0.0);
     }
 
+    /// Toes 4 out from a square corner, the arc 4 from the line between them (the corner stands
+    /// 4/√2 from it, half that line is as long): radius (4² + 8) / (2·4) = 3, the centre 1 from the
+    /// line towards the corner, the farthest point 1/√2 + 3/√2 the same way from its middle (2, 2).
+    #[test]
+    fn an_arc_round_a_corner_runs_through_both_toes_and_its_depth() {
+        let (p, q, corner) = (Vec2::new(0.0, 4.0), Vec2::new(4.0, 0.0), Vec2::ZERO);
+        assert!((off_chord(p, q, corner).unwrap() - 8.0_f64.sqrt()).abs() < TOL);
+        let arc = arc_round(p, q, corner, 4.0).unwrap();
+        assert!(arc.start().dist(p) < TOL && arc.end().dist(q) < TOL);
+        let deepest = 2.0 - 8.0_f64.sqrt();
+        assert!(arc.mid().dist(Vec2::new(deepest, deepest)) < TOL);
+        assert!(arc_round(p, q, Vec2::new(9.0, -9.0), 4.0).is_none());
+    }
+
     /// A square of four: the first, the opposite one, then the one farthest from the line between
     /// them (of two as far, the last listed, as `max_by` keeps).
     #[test]
@@ -625,6 +832,36 @@ mod tests {
         );
         let fan = on_circle(Vec2::new(40.0, -12.5), 25.0, &[0.0, 5.0, 10.0]);
         assert_eq!(spread_three(&fan, TOL), Some([0, 2, 1]));
+    }
+
+    /// A sheet from r 100.1 to 101.6 ending at angle 0 and looking up, on a circle of 100: its root
+    /// is (100, 0), and the piece behind it goes back below the x axis. A sheet inside a circle of
+    /// 100.1 alike, and an upright end from (3, 6) to (3, 5), which meets the circle of 5 at (3, 4).
+    #[test]
+    fn a_sheet_s_end_is_carried_on_to_a_circle() {
+        let up = Vec2::new(0.0, 1.0);
+        let at = |x: f64| Vec2::new(x, 0.0);
+        for (near, far, radius) in [(100.1, 101.6, 100.0), (100.0, 98.5, 100.1)] {
+            let made = end_on_circle([at(near), at(far)], up, radius, [10.0, 1.0]).unwrap();
+            assert!(made.root.dist(at(radius)) < TOL, "{:?}", made.root);
+            assert!((made.ahead.len() - radius).abs() < TOL && (made.ahead.y - 1.0).abs() < 1e-3);
+            let corners: Vec<Vec2> = made.outline.iter().map(Seg2Geom::start).collect();
+            for (k, seg) in made.outline.iter().enumerate() {
+                assert!(
+                    seg.end().dist(corners[(k + 1) % 4]) < TOL,
+                    "{:?}",
+                    made.outline
+                );
+            }
+            let turned: f64 = (0..4).map(|k| corners[k].cross(corners[(k + 1) % 4])).sum();
+            assert!(turned > 0.0, "counter-clockwise");
+            assert!(corners.iter().all(|p| p.y < TOL) && corners.iter().any(|p| p.y < -9.0));
+        }
+        let upright = [Vec2::new(3.0, 5.0), Vec2::new(3.0, 6.0)];
+        let made = end_on_circle(upright, Vec2::new(1.0, 0.0), 5.0, [1.0, 1.0]).unwrap();
+        assert!(made.root.dist(Vec2::new(3.0, 4.0)) < TOL && made.ahead.x > 3.0);
+        let beside = [Vec2::new(6.0, 5.0), Vec2::new(6.0, 6.0)];
+        assert!(end_on_circle(beside, up, 5.0, [1.0, 1.0]).is_none());
     }
 
     /// Points on one line, or all on one point, or none, have no three to make a circle.
@@ -961,6 +1198,57 @@ mod tests {
             assert_eq!(moved_along(from, end, bad), None);
             assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
+    }
+
+    /// Fuzz (#32741): for circles from tiny to huge anywhere, and any way, both sides lie a radius
+    /// from the centre on a line along the way, either side of it; no sides only for a way of no
+    /// length or a rim on the centre, and none for a value that isn't a number.
+    #[test]
+    fn a_circles_sides_lie_a_radius_either_way_for_any_circle_and_way() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1002);
+        for case in 0..4000 {
+            let centre = rng.point(1e4);
+            let size = rng.wide();
+            let rim = centre + rng.point(size);
+            let wide = rng.wide();
+            let way = rng.point(wide);
+            let radius = centre.dist(rim);
+            match sides_along(centre, rim, way) {
+                Some([back, on]) => {
+                    let tol = 1e-9 * (1.0 + centre.len() + radius);
+                    assert!(
+                        (back.dist(centre) - radius).abs() <= tol,
+                        "case {case}: back side"
+                    );
+                    assert!(
+                        (on.dist(centre) - radius).abs() <= tol,
+                        "case {case}: on side"
+                    );
+                    let unit = way.normalized().unwrap();
+                    assert!(
+                        (on - back).dot(unit) > 0.0,
+                        "case {case}: sides along the way"
+                    );
+                    assert!(
+                        (on - back).cross(unit).abs() <= tol,
+                        "case {case}: sides off the way"
+                    );
+                }
+                None => assert!(
+                    radius == 0.0 || way.normalized().is_none(),
+                    "case {case}: no sides"
+                ),
+            }
+        }
+        let nan = Vec2::new(f64::NAN, 0.0);
+        let one = Vec2::new(1.0, 0.0);
+        assert_eq!(sides_along(nan, one, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, nan, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, one, nan), None);
+        assert_eq!(
+            sides_along(Vec2::ZERO, Vec2::new(f64::INFINITY, 0.0), one),
+            None
+        );
     }
 
     #[test]

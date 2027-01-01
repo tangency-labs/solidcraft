@@ -55,7 +55,8 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
     }
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     let effect = h.app.session.status_items().remove(0);
-    assert!(matches!(crate::viewport_details::description(&h.app,&effect).settings[0].value,V::Slider{value,..} if value==14.5));
+    let settings = crate::viewport_details::description(&h.app, &effect).settings;
+    assert!(settings.iter().any(|field| field.id == "stripes" && matches!(field.value,V::Slider{value,..} if value==14.5)));
     assert_eq!(
         crate::viewport_details::edit_params(&h.app, &effect, "stripes", &V::Slider { value: 18.75, min: 1.0, max: 200.0 }).unwrap()["stripes"],
         18.75
@@ -67,6 +68,32 @@ fn details_descriptions_are_pure_and_live_edits_preserve_custom_companions() {
         crate::viewport_details::description(&h.app, &effect);
     }
     assert_eq!(h.app.session.analysis, before, "drawing never snaps arbitrary vectors to an axis");
+}
+
+/// A limit given as an expression goes on following its parameter after another setting of the
+/// card is changed; a limit edited on the card is the number typed.
+#[test]
+fn thickness_details_keep_a_limit_that_follows_a_parameter() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("parameters.add", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    h.app.run("inspect.thickness", json!({"min": "wall", "max": "wall * 3", "edge_margin": "wall / 4"})).unwrap();
+    let limits = |h: &Harness| match h.app.session.analysis {
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness { min, max, edge_margin, .. }) => (min, max, edge_margin),
+        _ => panic!("the analysis stays on"),
+    };
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run(&effect.command, params).unwrap();
+    };
+    edit(&mut h, "focus", V::Check(true));
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "4 mm"})).unwrap();
+    assert_eq!(limits(&h), (4.0, Some(12.0), 1.0), "all three still follow");
+    edit(&mut h, "max", V::Length { value: 20.0, units: "mm".into(), decimals: 2 });
+    h.app.run("parameters.change", json!({"name": "wall", "expression": "2 mm"})).unwrap();
+    assert_eq!(limits(&h), (2.0, Some(20.0), 0.5), "the typed limit stays, the others follow");
 }
 
 /// Thickness Analysis's card edits its thinnest and thickest wall, in mm whatever the design's
@@ -209,6 +236,85 @@ fn section_details_live_fields_reconstruct_arbitrary_plane_without_losing_compan
     assert!((plane(&h).1 - flipped.1).len() < 1e-9);
 }
 
+/// A saved section of two planes, XY at 10 and XZ at 15: its planes' ids and origins.
+fn saved_pair() -> (Harness, impl Fn(&Harness) -> Vec<(u64, [f64; 3])>) {
+    let mut h = Harness::new();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":15,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    (h, |h: &Harness| h.app.session.doc.saved_sections[0].planes.iter().map(|p| (p.id, [p.origin.x, p.origin.y, p.origin.z])).collect())
+}
+
+/// Editing one plane of a saved section in the Section card keeps its others.
+#[test]
+fn section_details_keep_the_other_planes_of_a_saved_section() {
+    use crate::ui_kit::DetailValue as V;
+    let (mut h, planes) = saved_pair();
+    let before = planes(&h);
+    let effect = h.app.session.status_items().remove(0);
+    let params =
+        crate::viewport_details::edit_params(&h.app, &effect, "offset", &V::Length { value: 12.0, units: "mm".into(), decimals: 2 }).unwrap();
+    h.app.run("inspect.section", params).unwrap();
+    let after = planes(&h);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[0].1, [0.0, 0.0, 12.0], "the plane edited");
+    assert_eq!(after[1], before[1], "the plane left alone");
+}
+
+/// So does the Section Analysis dialog, on the section as shown and on one that is not on show.
+#[test]
+fn section_dialog_keeps_the_other_planes_of_a_saved_section() {
+    for shown in [true, false] {
+        let (mut h, planes) = saved_pair();
+        let before = planes(&h);
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+        h.frames(2);
+        h.step(&json!({"widget":"Save"})).unwrap();
+        h.frames(3);
+        assert!(h.app.dialog.is_none(), "shown {shown}: Save closes the dialog");
+        let after = planes(&h);
+        assert_eq!(after, before, "shown {shown}");
+    }
+}
+
+/// The Section card saves its edit to the saved section on show, which stays on the plane it follows.
+#[test]
+fn section_details_keep_a_saved_section_on_the_plane_it_follows() {
+    use crate::ui_kit::DetailValue as V;
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"station","expression":"10 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"gap","expression":"2 mm"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"name":"Datum","base":"XY","offset":"station"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"Datum","offset":"gap","follow":true,"save":"Cut"})).unwrap();
+    let edit = |h: &mut Harness, id: &str, value: V| {
+        let effect = h.app.session.status_items().remove(0);
+        let params = crate::viewport_details::edit_params(&h.app, &effect, id, &value).unwrap();
+        h.app.run("inspect.section", params).unwrap();
+    };
+    let offset = |h: &Harness| h.app.session.doc.saved_sections[0].planes[0].attachment.as_ref().map(|a| a.offset.clone());
+    let height = |h: &Harness| h.app.session.section[0].origin.z;
+    let start = height(&h);
+    edit(&mut h, "hatch", V::Check(false));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "hatch lines");
+    assert!(!h.app.session.section_hatch);
+    assert!((height(&h) - start).abs() < 1e-9);
+    let flip = h.app.session.section[0].normal.z < 0.0;
+    edit(&mut h, "flip", V::Check(!flip));
+    assert_eq!(offset(&h).as_deref(), Some("gap"), "flip");
+    assert!((height(&h) - start).abs() < 1e-9);
+    assert_eq!(h.app.session.section[0].normal.z < 0.0, !flip);
+    h.app.run("parameters.change", json!({"name":"gap","expression":"4 mm"})).unwrap();
+    assert!((height(&h) - start).abs() > 1.0, "the typed offset still drives the cut");
+    // A new distance replaces the typed offset; the cut still follows its plane.
+    edit(&mut h, "offset", V::Length { value: 25.0, units: "mm".into(), decimals: 2 });
+    assert!((height(&h) - 25.0).abs() < 1e-9);
+    h.app.run("parameters.change", json!({"name":"station","expression":"13 mm"})).unwrap();
+    assert!((height(&h) - 28.0).abs() < 1e-9, "{}", height(&h));
+}
+
 #[test]
 fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_camera() {
     use crate::ui_kit::{DetailEvent, DetailValue as V};
@@ -257,6 +363,65 @@ fn details_record_scope_preserves_mixed_limits_and_stale_targets_never_move_came
     let effect = h.app.session.status_items().remove(0);
     assert!(crate::viewport_details::edit_params(&h.app, &effect, "gap", &V::Length { value: 1.0, units: "in".into(), decimals: 2 }).is_none());
     assert!(crate::viewport_details::description(&h.app, &effect).findings.iter().all(|row| !row.target));
+}
+
+/// Zebra's card (#39291): the pattern is a choice in it, the light shows for the isophotes only,
+/// and each edit keeps the other settings.
+#[test]
+fn zebra_details_switch_the_pattern_and_place_the_light() {
+    use crate::ui_kit::{DetailEvent, DetailValue as V};
+    use cad_values::Vec3;
+    use solidcraft_engine::SurfaceAnalysis;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    let undo = h.app.session.undo.len();
+    h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
+    h.frames(3);
+    let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+    h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+    h.frames(3);
+    let settings = |h: &Harness| -> Vec<(String, V)> {
+        let effect = h.app.session.status_items().remove(0);
+        crate::viewport_details::description(&h.app, &effect).settings.into_iter().map(|field| (field.id, field.value)).collect()
+    };
+    let ids = |h: &Harness| settings(h).into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    // An axis row gives no rectangle of its own, so the light's row shows in how far the stripes
+    // lie below the pattern.
+    let stripes_below_pattern = || {
+        let top = |field: &str| crate::scenario::rect_of(&format!("details:field:{field}")).map(|rect| rect.top());
+        top("stripes").zip(top("pattern")).map(|(stripes, pattern)| stripes - pattern).expect("both rows are drawn")
+    };
+    let zebra = |light| Some(SurfaceAnalysis::Zebra { stripes: 14.5, light });
+    assert_eq!(ids(&h), ["pattern", "stripes"]);
+    let without_light = stripes_below_pattern();
+    assert!(without_light > 0.0);
+
+    // Choosing an entry of the dropdown sends the choice with its index.
+    let pick = |h: &mut Harness, selected: usize| {
+        let Some((_, V::Choice { options, .. })) = settings(h).into_iter().find(|(id, _)| id == "pattern") else { panic!("a choice") };
+        assert_eq!(options, ["Reflection", "Isophotes"]);
+        crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("pattern".into(), V::Choice { selected, options }));
+        h.frames(3);
+    };
+    pick(&mut h, 1);
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::Z)), "the light starts along Z and the stripes stay");
+    assert_eq!(ids(&h), ["pattern", "light", "stripes"]);
+    assert!(stripes_below_pattern() > 1.5 * without_light, "the light's row lies between them");
+
+    let along_x = V::Axis { value: [1.0, 0.0, 0.0], current: "X".into() };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("light".into(), along_x));
+    assert_eq!(h.app.session.analysis, zebra(Some(Vec3::X)));
+    let more = V::Slider { value: 20.0, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), more));
+    assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 20.0, light: Some(Vec3::X) }), "the light stays");
+    let fewer = V::Slider { value: 14.5, min: 1.0, max: 200.0 };
+    crate::viewport_details::dispatch(&mut h.app, &h.ctx, &owner, DetailEvent::Change("stripes".into(), fewer));
+
+    pick(&mut h, 0);
+    assert_eq!(h.app.session.analysis, zebra(None));
+    assert_eq!(stripes_below_pattern(), without_light, "the light's row is gone");
+    assert_eq!(h.app.session.undo.len(), undo, "a view setting makes no undo step");
 }
 
 #[test]
@@ -329,7 +494,7 @@ fn details_native_value_edits_run_real_commands_without_design_history() {
         h.frames(3);
         let value = match h.app.session.status_items()[0].setting {
             solidcraft_engine::status_items::StatusSetting::Draft { angle_deg, .. } => angle_deg,
-            solidcraft_engine::status_items::StatusSetting::Zebra { stripes } => stripes,
+            solidcraft_engine::status_items::StatusSetting::Zebra { stripes, .. } => stripes,
             solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
             _ => panic!("real edited setting expected"),
         };
@@ -554,7 +719,7 @@ fn details_outside_close_returns_live_owner_focus_and_replacement_reconciles() {
     h.app.run("inspect.zebra", json!({"stripes":14.5})).unwrap();
     h.frames(3);
     assert!(h.app.viewport_status.open_key.is_none());
-    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes}) if stripes==14.5));
+    assert!(matches!(h.app.session.analysis,Some(solidcraft_engine::SurfaceAnalysis::Zebra{stripes, ..}) if stripes==14.5));
     assert!(crate::scenario::rect_of("viewport_status:card").is_none());
 }
 
@@ -876,6 +1041,27 @@ fn draw(ctx: &egui::Context, paint: impl FnMut(&mut egui::Ui)) -> egui::FullOutp
     let mut output = ctx.run_ui(egui::RawInput::default(), paint);
     output.textures_delta.clear();
     output
+}
+
+#[test]
+fn swap_visibility_hatches_only_the_edges_of_each_view() {
+    let ctx = egui::Context::default();
+    let rect = egui::Rect::from_min_max(egui::pos2(32.0, 40.0), egui::pos2(512.0, 360.0));
+    let inside = rect.shrink(solidcraft_theme::Tokens::view().space_6 + 1.0);
+    let output = draw(&ctx, |ui| crate::ui_kit::present::viewport_overlay::swapped_visibility(ui.painter(), rect));
+    let mut edges = [false; 4];
+    for clipped in &output.shapes {
+        if let Shape::LineSegment { points: [a, b], .. } = &clipped.shape {
+            assert!(rect.contains(*a) && rect.contains(*b));
+            let bounds = egui::Rect::from_two_pos(*a, *b);
+            assert!(!inside.intersects(bounds));
+            edges[0] |= bounds.right() < inside.left();
+            edges[1] |= bounds.left() > inside.right();
+            edges[2] |= bounds.bottom() < inside.top();
+            edges[3] |= bounds.top() > inside.bottom();
+        }
+    }
+    assert_eq!(edges, [true; 4]);
 }
 
 fn sketch_stroke(shape: &Shape, color: Color32) -> bool {
@@ -2235,6 +2421,7 @@ fn live_analysis_status_uses_session_settings_and_declared_clear_without_history
     let before = (h.app.session.doc.to_json(), h.app.session.undo.len());
     for (command, params, expected, key) in [
         ("inspect.zebra", json!({"stripes":14.5}), "14.5 stripes", false),
+        ("inspect.zebra", json!({"stripes":14.5,"pattern":"isophote"}), "Isophotes · 14.5 stripes", false),
         ("inspect.draft", json!({"pull":[0,0,1],"angle":7.5}), "Z · 7.5°", true),
         ("inspect.environment_map", json!({}), "", false),
         ("inspect.accessibility", json!({"direction":[0,0,1]}), "from Z", true),
@@ -3835,6 +4022,42 @@ fn a_note_callout_edits_deletes_and_hides_like_the_rest_of_the_model() {
     assert!(h.at(&callout).is_err(), "a hidden note has no callout");
 }
 
+/// #36559: Part of the requirements, in Add Note's panel: off for a new note, which is personal;
+/// switched on, the note is added with it; a double-click on the note shows it as it is, and
+/// switching it off makes the note personal again, one undo step each. Typing goes on after a
+/// click on the switch.
+#[test]
+fn the_note_panels_switch_makes_a_note_part_of_the_requirements() {
+    let mut h = notes_block();
+    let flags = |h: &Harness| h.app.session.doc.notes.iter().map(|n| (n.text.clone(), n.requirement)).collect::<Vec<_>>();
+    let switch = json!({"handle": "dialog:note_requirement"});
+    let on = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Note(k)) => k.requirement,
+        _ => panic!("the note tool is open"),
+    };
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [15, 10, 10]}}, {"text": "Personal"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h), [("Personal".to_string(), false)], "off unless switched on");
+
+    let undo = h.app.session.undo.len();
+    h.run(&json!([{"start": "note.add"}, {"click": {"world": [30, 20, 10]}}, {"text": "Ream after"}, {"click": switch.clone()}])).unwrap();
+    assert!(on(&h));
+    h.run(&json!([{"text": " plating"}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), true));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    let callout = json!({"handle": format!("note:{}", h.app.session.doc.notes[1].id)});
+    h.run(&json!([{"click": callout.clone()}, {"click": callout, "double": true}])).unwrap();
+    assert!(on(&h), "the switch shows what the note is");
+    h.run(&json!([{"click": switch}, {"key": "Enter"}])).unwrap();
+    h.settle();
+    assert_eq!(flags(&h)[1], ("Ream after plating".to_string(), false), "a personal note again, its text as it was");
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(flags(&h)[1].1);
+}
+
 /// Add Note Here, in the view's right-click menu over the model, starts the tool with its point
 /// at the exact place right-clicked, so typing and Enter add the note there.
 #[test]
@@ -4230,6 +4453,37 @@ fn an_analysis_takes_its_direction_from_the_selection_and_reverses_it() {
         h.app.session.selection = vec![axis, plane];
         refused(&mut h, &press);
         near(direction(&h), [1.0, 0.0, 0.0]);
+    }
+}
+
+/// At 100 mm radius the 0.01° arc stays within 0.000000381 mm of its chord. Even when
+/// drawn straight, it gives the same Z axis as a quarter turn.
+#[test]
+fn an_analysis_uses_the_circle_axis_even_for_a_short_arc() {
+    use solidcraft_engine::status_items::StatusSetting;
+    use solidcraft_kernel::EdgeCurveKind;
+
+    for angle in ["0.01 deg", "90 deg"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Profile"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[90,0],"p1":[100,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.revolve", json!({"sketch":"Profile","axis":"Z","angle":angle,"body_name":"Ring"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let ring = state.body("Ring").unwrap();
+        let index = (0..ring.body.edge_count())
+            .find(|&i| matches!(ring.body.edge_curve_kind(i), EdgeCurveKind::Circle { radius, .. } if (radius - 100.0).abs() < 1e-9))
+            .expect("outer circular edge");
+        let point = ring.mesh().edges[index][0];
+        h.app.run("inspect.accessibility", json!({"direction":[1,0,0]})).unwrap();
+        let key = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.app.session.selection = vec![Sel::Edge { body: "Ring".into(), index, point }];
+        for (action, want) in [("direction_selection", [0.0, 0.0, 1.0]), ("direction_reverse", [0.0, 0.0, -1.0])] {
+            crate::viewport_details::dispatch(&mut h.app, &h.ctx, &key, crate::ui_kit::DetailEvent::Action(action.into()));
+            let StatusSetting::Accessibility { direction } = h.app.session.status_items().remove(0).setting else { panic!("expected Accessibility") };
+            assert_eq!(direction, want, "{angle} {action}");
+        }
     }
 }
 

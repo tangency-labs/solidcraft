@@ -19,6 +19,7 @@ use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
 use super::interference::{BothOrders, CheckedOrder};
+use super::motion::{CableJunctions, Elsewhere};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
     Clearance as ClearanceReply, ClearanceParams, IntendedPair, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds,
@@ -41,8 +42,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
      below it is contact, 0); review?: bool (default false; true compares with the last saved check, assembly.clash_review.save_check, whose settings count where this call gives none: each pair of overlaps, near and intended then has review: {state: new | changed | open | to_fix | accepted, decision?: accepted | to_fix | open and reason? (what assembly.clash_review.set or assembly.intended_contact.add saved), change?: moved | value, was?: {volume_mm3?, center?, distance_mm?}, moved_mm?}, and the reply has review: {compared_with? (the saved check), counts {new, changed, open, to_fix, accepted, fixed, not_checked}, fixed: [{a, b, was, decision?, reason?, gone?: [names of the bodies the design no longer has]}], not_checked: [{a, b, why, was?, decision?, reason?}]}; changed: the volume or gap differs by more than 1 % and more than min_volume or tolerance, or the overlap moved by more than 0.1 mm as seen from one of the bodies, or the bodies against each other (not when both moved together, or one only turned about its own centre); a finding is fixed only when the pair was measured clear or a body is gone) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence? | gone_body?}} (the saved contact's sides: pass each one's value, a body's name or an occurrence's id, to assembly.intended_contact.remove; absent for a pair declared for this session only), session?: true (declared for this session, whose reason is shown; removing the saved contact leaves it intended until the session ends)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
-     a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
-     nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
+     a contact's shared volume below min_volume, exact?: false when measured on the meshes, or where the search for the nearest points ended while the gap was still closing}], nearest by body (the same for pairs that overlap: 0); \
+     nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false as in near; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); truncated (true when more than 200000 pairs have boxes that meet, each box grown by half the clearance: the pairs past 200000 are not measured); ms and elapsed_ms (how long it took); note?: string (when the call makes no pair, so nothing was checked: one body in `bodies` and no `against`, or fewer than two solid bodies, or `bodies`, `against`, `pairs`, `skip_within` or `envelopes` leave none). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
@@ -423,6 +424,9 @@ pub(super) struct Checked {
     pub found: Vec<(String, String, Found)>,
     /// For each pair asked for, what the check says of it.
     pub answers: Vec<PairAnswer>,
+    /// For each two cables whose split is listed as intended, what the check says of them away from
+    /// that split, and the gap it found there. `found` and `answers` are about the split itself.
+    pub elsewhere: Vec<(String, String, PairAnswer, Option<Found>)>,
 }
 
 /// What a check says of one pair of bodies.
@@ -1086,14 +1090,53 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
     } else {
         Vec::new()
     };
-    // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
+    // Pairs declared intended, for the session or saved in the design (#32248), or cable bodies
+    // meeting right at their shared branch split anchor (#32650), are listed apart.
     // A review names the contact that is the pair's decision.
     let (declared, reviewed) = (super::interference::Declared::new(s), pairs_asked.is_some());
+    let cable_junctions = CableJunctions::new(s, &st);
     let mut intended = Vec::new();
+    // A split says nothing about the rest of the two cables (#44956): where they come near each
+    // other again is measured away from it.
+    let (mut near_elsewhere, mut unread_elsewhere) = (Vec::new(), Vec::new());
+    let mut elsewhere = Vec::new();
+    let mut check_elsewhere = |a: &str, b: &str| {
+        let (Some(&i), Some(&j)) = (solid_by_name.get(a), solid_by_name.get(b)) else { return };
+        let (Some(x), Some(y)) = (solid.get(i), solid.get(j)) else { return };
+        let mut say = |answer: PairAnswer, value: Option<Found>| {
+            if reviewed {
+                elsewhere.push((a.to_string(), b.to_string(), answer, value));
+            }
+        };
+        if gap <= 0.0 {
+            say(PairAnswer::Clear, None);
+            return;
+        }
+        match cable_junctions.elsewhere((a, &x.body), (b, &y.body), gap) {
+            Elsewhere::Clear => say(PairAnswer::Clear, None),
+            Elsewhere::Near(d) => {
+                let distance_mm = if d.distance < tolerance { 0.0 } else { d.distance };
+                say(PairAnswer::Found, Some(Found::Gap(distance_mm)));
+                near_elsewhere.push(NearPair {
+                    a: a.to_string(),
+                    b: b.to_string(),
+                    distance_mm,
+                    from: d.from.into(),
+                    to: d.to.into(),
+                    overlap_mm3: None,
+                    exact: (!d.exact).then_some(false),
+                });
+            }
+            Elsewhere::Unknown(reason) => {
+                say(PairAnswer::Unmeasured(reason.clone()), None);
+                unread_elsewhere.push(Unchecked { a: a.to_string(), b: Some(b.to_string()), reason, distance_mm: None, exact: None });
+            }
+        }
+    };
     let overlaps: Vec<_> = overlaps
         .into_iter()
-        .filter(|o| match declared.declaration(&o.a, &o.b, reviewed) {
-            Some(d) => {
+        .filter(|o| {
+            if let Some(d) = declared.declaration(&o.a, &o.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: o.a.clone(),
@@ -1104,15 +1147,30 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&o.a, &o.b)
+                && let Some(reason) = cable_junctions.why_overlap(&o.a, &o.b, o.bbox.min, o.bbox.max)
+            {
+                check_elsewhere(&o.a, &o.b);
+                intended.push(IntendedPair {
+                    a: o.a.clone(),
+                    b: o.b.clone(),
+                    reason,
+                    volume_mm3: Some(o.volume_mm3),
+                    distance_mm: None,
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
-    let near: Vec<_> = near
+    let mut near: Vec<_> = near
         .into_iter()
-        .filter(|n| match declared.declaration(&n.a, &n.b, reviewed) {
-            Some(d) => {
+        .filter(|n| {
+            if let Some(d) = declared.declaration(&n.a, &n.b, reviewed) {
                 let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
                 intended.push(IntendedPair {
                     a: n.a.clone(),
@@ -1123,11 +1181,31 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
                     saved,
                     session,
                 });
-                false
+                return false;
             }
-            None => true,
+            if !declared.has_undone_decision(&n.a, &n.b)
+                && let Some(reason) = cable_junctions.why_near(&n.a, &n.b, n.from, n.to, n.distance_mm)
+            {
+                check_elsewhere(&n.a, &n.b);
+                intended.push(IntendedPair {
+                    a: n.a.clone(),
+                    b: n.b.clone(),
+                    reason,
+                    volume_mm3: None,
+                    distance_mm: Some(n.distance_mm),
+                    saved: None,
+                    session: false,
+                });
+                return false;
+            }
+            true
         })
         .collect();
+    if !near_elsewhere.is_empty() {
+        near.append(&mut near_elsewhere);
+        near.sort_by(|x, y| x.distance_mm.total_cmp(&y.distance_mm));
+    }
+    unchecked.append(&mut unread_elsewhere);
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -1165,7 +1243,7 @@ pub(super) fn clearance(s: &Session, p: &Value, cmd: &str, pairs_asked: Option<&
         review: None,
         param_warnings: Vec::new(),
     };
-    Ok(Checked { reply, found, answers })
+    Ok(Checked { reply, found, answers, elsewhere })
 }
 
 struct PairContext<'a> {

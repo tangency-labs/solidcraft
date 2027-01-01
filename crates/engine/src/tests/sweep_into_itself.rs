@@ -69,7 +69,8 @@ fn a_sweep_into_itself_saved_by_0_67_1_is_kept_and_its_refusal_said_when_opened(
 /// rounded 2, and a 2 x 2 square swept as a cut along the top edges round it, reaching exactly to
 /// the round's axis. 0.69.0 refused that sweep ("a profile curve runs along the path") and saved
 /// the block uncut, `200000 - 20 (4 - π)`. This version makes the cut: less two straight 98 mm
-/// prisms of 2² and a quarter cylinder of radius 2 and height 2, `199136 + 18 π`.
+/// prisms of 2² and a quarter cylinder of radius 2 and height 2, `199136 + 18 π`. Opened, the block is
+/// shown as saved, then cut, the note naming the sweep, and Undo shows it as saved.
 #[test]
 fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-touching-round-centre-0.69.0.sc");
@@ -81,11 +82,11 @@ fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - old).abs() < 1e-5, "the uncut block");
     assert!(error_of(&opened, "Groove").is_some_and(|e| e.contains("a profile curve runs along the path")), "{:?}", error_of(&opened, "Groove"));
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Base") && said.contains("came out differently"), "{said}");
     assert_eq!(error_of(&opened, "Groove"), None, "the rebuilt sweep succeeds");
-    assert!((volume(&mut opened) - old).abs() < 1e-5, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
-    assert!((volume(&mut opened) - want).abs() < 1e-5, "Undo shows the rebuilt cut");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Base");
+    assert!((volume(&mut opened) - old).abs() < 1e-5, "Undo: as saved");
+    run(&mut opened, "edit.redo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-5, "Redo shows the rebuilt cut");
 }
 
 /// `sweep-self-crossing-profile-0.69.0.sc` was saved by the released SolidCraft 0.69.0: a cubic

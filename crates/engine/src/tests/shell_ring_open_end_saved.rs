@@ -12,8 +12,8 @@ fn holds(s: &mut Session, when: &str, volume: f64, faces: u64) {
 }
 
 /// A quarter ring rounded 3 mm at its open end, and a shell whose wall was changed from 3.2 to 1.5
-/// mm. 0.69.0 refused it and saved the ring whole. Opened, it is shown as saved, the rebuild says it came out differently and keeps it,
-/// and Undo shows it built.
+/// mm. 0.69.0 refused it and saved the ring whole. Opened, it is shown as saved, then built, the note
+/// naming the shell, and Undo shows it as saved.
 #[test]
 fn a_ring_with_a_rounded_open_end_refused_by_0_69_0_builds_when_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-ring-rounded-open-end-0.69.0.sc");
@@ -21,9 +21,9 @@ fn a_ring_with_a_rounded_open_end_refused_by_0_69_0_builds_when_opened() {
     run(&mut s, "doc.open", json!({"path": path}));
     holds(&mut s, "when opened", 5851.73570274224, 7);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
     holds(&mut s, "kept as saved", 5851.73570274224, 7);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     holds(&mut s, "rebuilt", 2335.981922435683, 14);
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }

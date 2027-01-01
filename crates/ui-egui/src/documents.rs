@@ -45,6 +45,8 @@ pub struct DocSlot {
     forms: Option<Box<crate::forms_prototype::State>>,
     pub(crate) pending_feature_edit: Option<crate::feature_edit::PendingFeatureEdit>,
     pre_sketch_cam: Option<crate::PreSketchView>,
+    /// The view its open Extrude turns back to when it closes (#9176).
+    pre_extrude_cam: Option<Camera>,
     pub(crate) sketch_last_views: crate::SketchLastViews,
     pre_sketch_component: Option<crate::PreSketchComponent>,
     pre_edit_component: Option<crate::PreEditComponent>,
@@ -220,7 +222,9 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         }
         None => {
             app.ui.ribbon_context = None;
-            app.ui.tab = "MODEL".into();
+            // A design that comes back on a sheet is in its drawing, not in the model (#44004).
+            let drawing = app.preferences.workspace_follows_view && crate::workspace::sheet_scope(app);
+            app.ui.tab = if drawing { "DRAWING LAYOUT" } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);
@@ -261,6 +265,7 @@ impl DocSlot {
             forms: None,
             pending_feature_edit: None,
             pre_sketch_cam: None,
+            pre_extrude_cam: None,
             sketch_last_views: Default::default(),
             pre_sketch_component: None,
             pre_edit_component: None,
@@ -322,6 +327,8 @@ impl LayoutFill {
 pub struct Documents {
     /// What the places of a layout without a view show ([`LayoutFill`]).
     pub(crate) layout_fill: LayoutFill,
+    /// A temporary picture, never part of a design's saved layout.
+    pub(crate) selection_preview: Option<Box<crate::view_tiles::SelectionPreview>>,
     slots: Vec<Option<DocSlot>>,
     pub active: usize,
     /// A tab waiting for the answer to "save changes?".
@@ -468,7 +475,7 @@ fn finish_group(app: &mut SolveApp) {
 fn save_group_next(app: &mut SolveApp) {
     let next = app.docs.group.as_mut().and_then(|g| g.pending.pop());
     let Some(i) = next else {
-        finish_group(app);
+        group_saved(app);
         return;
     };
     switch(app, i);
@@ -480,6 +487,24 @@ fn save_group_next(app: &mut SolveApp) {
     }
 }
 
+/// Every ticked design was saved, or none is to be. That can take minutes (a weld being built): one that has changes
+/// again, or for the first time, is asked about before any tab goes. Only an unticked one is discarded.
+fn group_saved(app: &mut SolveApp) {
+    let scope = if app.docs.quitting.is_some() { (0..app.docs.count()).collect() } else { app.docs.batch.clone().unwrap_or_default() };
+    let rows = app.docs.group.as_ref().map(|g| g.rows.clone()).unwrap_or_default();
+    let discarded = |i: usize| rows.iter().any(|(row, ticked)| *row == i && !ticked);
+    let left: Vec<usize> = scope.into_iter().filter(|i| dirty(app, *i) && !discarded(*i)).collect();
+    let Some(first) = left.first().copied() else {
+        finish_group(app);
+        return;
+    };
+    if let Some(group) = app.docs.group.as_mut() {
+        group.rows.extend(left.into_iter().filter(|i| !rows.iter().any(|(row, _)| row == i)).map(|i| (i, true)));
+        group.rows.sort_unstable();
+    }
+    app.docs.closing = Some(first);
+}
+
 /// Answer one grouped row through the same save flow as Save Selected.
 fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
     if app.file_picker_busy() || app.docs.saving || !app.docs.group.as_ref().is_some_and(|g| g.rows.iter().any(|(row, _)| *row == i)) {
@@ -487,6 +512,10 @@ fn answer_row(app: &mut SolveApp, i: usize, save: bool) {
     }
     if !save {
         close_group_row(app, i);
+        return;
+    }
+    if i == app.docs.active && crate::weld_wait::delete_asked(app) {
+        answer_prompt(app, Answer::Cancel);
         return;
     }
     let previous = (app.docs.active, app.docs.closing.unwrap_or(i));
@@ -539,7 +568,7 @@ fn close_group_row(app: &mut SolveApp, i: usize) {
     let done = group.rows.is_empty();
     app.docs.group = Some(group);
     if done {
-        finish_group(app);
+        group_saved(app);
     }
 }
 
@@ -550,6 +579,21 @@ impl Documents {
         }
         self.recent_tabs.retain(|&id| id != tab);
         self.recent_tabs.push(tab);
+    }
+
+    /// The tabs a question or a close under way is about, by their places.
+    fn asked_places(&mut self) -> impl Iterator<Item = &mut usize> {
+        let lists = self.quitting.iter_mut().chain(&mut self.batch).flatten();
+        self.closing.iter_mut().chain(&mut self.closing_busy).chain(lists)
+    }
+
+    /// Put `slot` in at place `at`: the shown design, and the tabs a question is about, move along.
+    fn insert_slot(&mut self, at: usize, slot: DocSlot) {
+        self.slots.insert(at, Some(slot));
+        if self.active >= at {
+            self.active += 1;
+        }
+        self.asked_places().filter(|place| **place >= at).for_each(|place| *place += 1);
     }
 
     /// Whether a close, busy-assistant close, quit, batch-close, or grouped-save prompt is active.
@@ -728,6 +772,11 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
     }
     let shared_chat = app.preferences.agent_shared_session;
     let reveals = crate::browser::take_reveals(app);
+    // A playing filter stops with its tab, unwritten: on the way back it would jump on by the
+    // whole time away.
+    if !presenting && let Some(card) = app.tree.cloud_panel.as_mut() {
+        card.play = None;
+    }
     let picks = crate::browser::take_picks(app);
     let stand_up = crate::stand_up::take_offer(app, presenting);
     let mut shared_follow_held = Vec::new();
@@ -856,6 +905,7 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         forms: Some(std::mem::take(&mut app.forms_prototype)),
         pending_feature_edit: std::mem::replace(&mut app.pending_feature_edit, slot.pending_feature_edit),
         pre_sketch_cam: std::mem::replace(&mut app.pre_sketch_cam, slot.pre_sketch_cam),
+        pre_extrude_cam: std::mem::replace(&mut app.pre_extrude_cam, slot.pre_extrude_cam),
         sketch_last_views: std::mem::replace(&mut app.sketch_last_views, slot.sketch_last_views),
         pre_sketch_component: std::mem::replace(&mut app.pre_sketch_component, slot.pre_sketch_component),
         pre_edit_component: std::mem::replace(&mut app.pre_edit_component, slot.pre_edit_component),
@@ -961,6 +1011,12 @@ pub fn moved_index(i: usize, from: usize, to: usize) -> usize {
     }
 }
 
+/// Whether leaving the design shown for another tab cancels an OK not done yet: it goes with its dialog ([`take_work`]).
+pub(crate) fn cuts_off_ok(app: &SolveApp) -> bool {
+    let held = !app.preferences.keep_work_on_tab_switch && app.dialog.as_ref().is_some_and(crate::weld_wait::ok_held);
+    app.applying.is_some() || held
+}
+
 /// Make tab `i` the active design.
 pub fn switch(app: &mut SolveApp, i: usize) {
     if app.file_picker_busy() {
@@ -979,9 +1035,15 @@ pub fn switch(app: &mut SolveApp, i: usize) {
         }
         return;
     }
+    // Its close waits for a save, which waits for a weld's bead: left meanwhile, it is not closed. (It is saved when
+    // it is shown again.)
+    if app.docs.saving && crate::weld_wait::save_waits(app) {
+        save_dropped(app);
+    }
     let Some(incoming) = app.docs.slots.get_mut(i).and_then(Option::take) else {
         return;
     };
+    let cut_off = cuts_off_ok(app);
     let prev_tab = app.docs.active_tab();
     let incoming_tab = incoming.tab;
     crate::linked_source::note_unread(app);
@@ -996,6 +1058,10 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // A network question pending for the old design is about its links; its answer must not act
     // on this one.
     app.network_prompt = None;
+    // The other cards of the menus are about the old design as well. (A Delete asked there keeps its card: it knows its
+    // design, and waits until that is shown again.)
+    app.menu.link_copies = None;
+    app.menu.joint_move_warning = None;
     crate::open_meshing::resume_if_cold(app, false);
     if fit && !app.docs.restore_views {
         app.fit_view();
@@ -1023,6 +1089,9 @@ pub fn switch(app: &mut SolveApp, i: usize) {
     // workspace came back too (`put_work`).
     sync_views(app);
     crate::plugin_events::observe(app);
+    if cut_off {
+        app.set_localized_status(tr!("ui.weld.ok_cut_off").to_string(), true);
+    }
 }
 
 /// Show the next design tab (`forward`) or the previous one, going round from the last to the
@@ -2159,6 +2228,9 @@ pub(crate) fn live_view_picture_slots(app: &mut SolveApp) -> Vec<u64> {
         }
     }
     let mut slots = vec![0];
+    if let Some(preview) = &app.docs.selection_preview {
+        slots.push(preview.slot);
+    }
     collect(&app.docs.views, &mut app.docs.navigation, &mut slots);
     for slot in app.docs.slots.iter_mut().flatten() {
         collect(&slot.views, &mut slot.navigation, &mut slots);
@@ -2225,6 +2297,12 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
     let asked = v.get("id").and_then(Value::as_u64).unwrap_or(active);
     let place = |key: &str| v.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
     let id = match command {
+        "tab.view.preview_selection" => {
+            let request: solidcraft_engine::schema::tab_views::TabViewPreviewParams =
+                serde_json::from_value(v.clone()).map_err(|error| error.to_string())?;
+            app.docs.selection_preview = request.bodies.map(|names| crate::view_tiles::SelectionPreview::new(app, &names)).transpose()?;
+            return Ok(v);
+        }
         "tab.view.open" => {
             let kind = v.get("kind").and_then(Value::as_str).and_then(ViewKind::from_key).unwrap_or(app.docs.views.active().kind);
             let mut subject = v.get("subject").and_then(Value::as_str).map(str::to_owned);
@@ -2460,6 +2538,11 @@ pub(crate) fn session_at_mut<'a>(app: &'a mut SolveApp, path: &str) -> Option<&'
     app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| saved_at(s))
 }
 
+/// The design `uid` behind another tab.
+pub(crate) fn session_behind_mut(app: &mut SolveApp, uid: u64) -> Option<&mut Session> {
+    app.docs.slots.iter_mut().flatten().map(|s| &mut s.session).find(|s| s.uid == uid)
+}
+
 /// The background `DocSlot` saved at `path` (if open in a non-active tab).
 pub(crate) fn slot_for_path<'a>(app: &'a SolveApp, path: &str) -> Option<&'a DocSlot> {
     app.docs.slots.iter().flatten().find(|s| s.session.path.as_deref().is_some_and(|p| same_path(p, path)))
@@ -2545,12 +2628,180 @@ fn is_true(params: Option<&Value>, key: &str) -> bool {
     params.and_then(|p| p.get(key)).and_then(Value::as_bool) == Some(true)
 }
 
+/// The command `id` with `params` when it puts another design in the place of the one it runs on. A
+/// control request for one keeps unsaved changes there: see [`run_beside`].
+pub(crate) fn replaces_design(id: &str, params: Option<&Value>) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(id)?.id;
+    matches!(id, "file.new" | "doc.recover").then_some(id).filter(|id| *id != "file.new" || !is_true(params, "new_tab"))
+}
+
+/// [`replaces_design`] where the design in front has changes to keep.
+pub(crate) fn replaces_unsaved(app: &SolveApp, id: &str, params: Option<&Value>) -> Option<&'static str> {
+    replaces_design(id, params).filter(|_| shown_unsaved(app))
+}
+
+/// Whether a page that embeds the app shows its designs: it has no tabs, so nobody would see a
+/// design kept in another one.
+fn has_no_tabs(app: &SolveApp) -> bool {
+    app.embedded || app.embed_editor
+}
+
+/// The design in front, as a reply names the one left open: its id, and its name as its tab shows it.
+fn left_open(app: &SolveApp) -> Value {
+    json!({"document_id": app.session.document_id, "name": tab_name(app, &app.session)})
+}
+
+/// What a control request did instead of dropping the unsaved changes of the design in front: the
+/// tab it opened, and the one it left as it was.
+pub(crate) struct Beside {
+    opened: u64,
+    left: u64,
+    /// The design left open, for the reply ([`left_open`]).
+    kept: Value,
+    /// The checkpoint a batch holds in the tab opened for it: a recovery copy its steps discard goes
+    /// once the tab stays open, not when the batch is taken back.
+    held: Option<u64>,
+}
+
+impl Beside {
+    /// Say in `reply` which design was left open, and the id of the one started.
+    pub(crate) fn tell(&self, document_id: &str, reply: &mut Value) {
+        if let Some(o) = reply.as_object_mut() {
+            o.entry("document_id").or_insert_with(|| json!(document_id));
+            o.insert("kept_open".into(), self.kept.clone());
+        }
+    }
+
+    /// Hold a checkpoint in the tab opened, until [`Beside::stays`] or the tab closes.
+    pub(crate) fn hold(&mut self, app: &mut SolveApp) {
+        self.held = Some(app.session.held_checkpoint());
+    }
+
+    /// The design in the tab opened, shown or behind another one.
+    fn session<'a>(&self, app: &'a mut SolveApp) -> Option<&'a mut Session> {
+        if app.docs.current_tab() == self.opened {
+            return Some(&mut app.session);
+        }
+        app.docs.slot_for_tab_mut(self.opened).map(|slot| &mut slot.session)
+    }
+
+    /// The tab stays open, but its batch did not end well: a recovery copy it discarded is kept.
+    pub(crate) fn stays_unfinished(&self, app: &mut SolveApp) {
+        if let Some((held, session)) = self.held.zip(self.session(app)) {
+            session.dry_checkpoint(held);
+            session.drop_checkpoint(held);
+        }
+    }
+
+    /// [`Beside::tell`] for a batch whose tab stays open: what it recovered needs its copy no more.
+    pub(crate) fn stays(&self, app: &mut SolveApp, document_id: &str, reply: &mut Value) {
+        self.tell(document_id, reply);
+        let Some((held, session)) = self.held.zip(self.session(app)) else { return };
+        let kept = session.drop_checkpoint(held);
+        if !kept.is_empty() {
+            reply["recovery_kept"] = json!(kept);
+        }
+    }
+
+    /// Nothing is to stay of what ran in the new tab: it closes, and the design left open is shown
+    /// again where the new one was.
+    pub(crate) fn take_back(&self, app: &mut SolveApp) {
+        let Some(at) = app.docs.tab_index(self.opened) else { return };
+        if at == app.docs.active
+            && let Some(left) = app.docs.tab_index(self.left)
+        {
+            crate::agent_chat::follow_new_tab(app, |app| switch(app, left));
+        }
+        if let Some(at) = app.docs.tab_index(self.opened) {
+            close_opened(app, at);
+        }
+    }
+}
+
+/// Why the design in front can't stay open beside another one, where a page embeds the app.
+fn no_tab_to_keep(app: &SolveApp, command: &str) -> Option<String> {
+    has_no_tabs(app).then(|| {
+        format!(
+            "{} `{command}` would drop the unsaved changes of the open design, and this window has no tabs to keep it in; save it first, or \
+             close it with document.close and `discard: true`",
+            solidcraft_control::NOT_RUN
+        )
+    })
+}
+
+/// Why no other design fits beside the one in front, which has unsaved changes, and what to do.
+fn room_beside(app: &SolveApp) -> Result<(), String> {
+    if app.docs.count() < MAX_OPEN {
+        return Ok(());
+    }
+    Err(format!(
+        "{} at most {MAX_OPEN} designs can be open, and the one in front has unsaved changes; save it, or close a design with document.close \
+         and `discard: true`, then send this again",
+        solidcraft_control::NOT_RUN
+    ))
+}
+
+/// Run `id`, which [`replaces_unsaved`] work, in a tab of its own, so that the design in front stays
+/// open as it is. Nothing asks: the reply names the design left open (`kept_open`).
+pub(crate) fn run_beside(app: &mut SolveApp, id: &str, mut params: Value) -> Result<Value, String> {
+    if let Some(why) = no_tab_to_keep(app, id) {
+        return Err(why);
+    }
+    room_beside(app)?;
+    // Asked for the same tab: it goes to one of its own.
+    take_new_tab(&mut params);
+    // Checked at the level of the design left open: the new tab's design has its own.
+    let warnings = crate::control::contract_check_before_run(id, &params, app.session.param_check)?;
+    let beside = Beside { opened: 0, left: 0, kept: left_open(app), held: None };
+    let mut reply = run_in_new_tab(app, id, params)?;
+    beside.tell(&app.session.document_id, &mut reply);
+    if !warnings.is_empty() {
+        reply["param_warnings"] = json!(warnings);
+    }
+    Ok(reply)
+}
+
+/// An empty design in a tab of its own, for a batch or script whose first step `id`
+/// [`replaces_unsaved`] work: all its steps then run there. Not for an assistant that opens its tabs
+/// behind the one shown: its steps would run on the design in front.
+pub(crate) fn open_beside(app: &mut SolveApp, id: &str) -> Result<Beside, String> {
+    if let Some(why) = no_tab_to_keep(app, id) {
+        return Err(why);
+    }
+    let from_assistant = crate::agent_chat::dispatching_turn(app).is_some() || app.agent_chat.following_document;
+    if from_assistant && !app.preferences.agent_follow_opened_tabs {
+        return Err(format!(
+            "{} the design in front has unsaved changes, and these steps would run there; send `{id}` on its own first, then the other steps",
+            solidcraft_control::NOT_RUN
+        ));
+    }
+    room_beside(app)?;
+    let left = tab_id_mut(app, app.docs.active);
+    let kept = left_open(app);
+    let level = app.session.param_check;
+    open_tab(app, Session::new_design("Untitled"))?;
+    crate::prefs::apply_new_design(app);
+    app.session.param_check = level;
+    Ok(Beside { opened: tab_id_mut(app, app.docs.active), left, kept, held: None })
+}
+
+/// Why step `id` of a batch or script, or a line of the command search, is not run: it can't change
+/// tabs, and without one it [`replaces_unsaved`] work.
+pub(crate) fn keeps_unsaved(app: &SolveApp, id: &str) -> String {
+    format!(
+        "{} `{id}` would drop the unsaved changes of the design in front, `{}` ({}); send it on its own, or as the first step of a batch, and \
+         it opens beside that design",
+        solidcraft_control::NOT_RUN,
+        tab_name(app, &app.session),
+        app.session.document_id
+    )
+}
+
 /// The command `id` with `params` when it drops the unsaved changes of the design it runs on.
 fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(id)?.id;
     let drops = match id {
-        "file.revert_saved" | "doc.recover" => true,
-        "file.new" => !is_true(params, "new_tab"),
+        "file.revert_saved" => true,
         "document.close" => is_true(params, "discard") && params.and_then(|p| p.get("document_id")).is_none_or(Value::is_null),
         _ => false,
     };
@@ -2558,9 +2809,20 @@ fn drops_changes(id: &str, params: Option<&Value>) -> Option<&'static str> {
 }
 
 /// [`drops_changes`] for a command started as a button does (`ui.start`, a result of the command
-/// search): one with no dialog runs, but New Design opens a tab of its own.
+/// search): one with no dialog runs.
 fn start_drops_changes(id: &str) -> Option<&'static str> {
-    drops_changes(id, None).filter(|id| *id != "file.new")
+    drops_changes(id, None)
+}
+
+/// Why a `ui.intent` is not run, whichever design it names: a line it runs in the command search
+/// [`replaces_unsaved`] work. A result picked there runs as its button does: New Design opens a tab.
+pub(crate) fn intent_replaces_unsaved(app: &SolveApp, p: &Value) -> Option<String> {
+    let steps = app.intent_commands(p);
+    let id = steps.iter().filter(|step| step.get("unread").is_some_and(Value::is_boolean)).find_map(|step| {
+        let id = step.get("command")?.as_str()?;
+        replaces_unsaved(app, id, step.get("params"))
+    })?;
+    Some(keeps_unsaved(app, id))
 }
 
 /// The command a `ui.intent` runs from the command search that drops the unsaved changes of the
@@ -2594,8 +2856,8 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
         "engine.execute" | "command" => of(p)?,
         "ui.start" => start_drops_changes(p["command"].as_str()?)?,
         "document.close" => drops_changes("document.close", Some(p))?,
-        // Its design takes the place of the one in front.
-        "document.import" => "document.import",
+        // Its design takes the place of the one in front, where there is no tab to keep that in.
+        "document.import" if has_no_tabs(app) => "document.import",
         "ui.intent" => intent_drops_changes(app, p)?,
         // [`control`] reads an `index` that is no whole number as the tab in front.
         "ui.documents" if p["action"] == "close" && is_true(Some(p), "force") && p["index"].as_u64().is_none() => {
@@ -2617,15 +2879,9 @@ fn unnamed_loss(app: &SolveApp, req: &crate::control::ControlRequest) -> Option<
         }
         _ => return None,
     };
-    // A tool started, or a line run in the command search, takes no `new_tab` from the request.
-    let instead = if command == "file.new" && !req.method.starts_with("ui.") {
-        ", or pass `new_tab: true` to start the new design in a tab of its own"
-    } else {
-        ""
-    };
     Some(format!(
         "{} `{command}` would drop the unsaved changes of the design in front, {front}, and several designs are open; name the design it is \
-         for in `document` (document.list names the open designs){instead}",
+         for in `document` (document.list names the open designs)",
         solidcraft_control::NOT_RUN
     ))
 }
@@ -2932,10 +3188,7 @@ pub(crate) fn open_tab_behind_at(app: &mut SolveApp, mut session: Session, at: u
     let mut slot = DocSlot::new(session);
     slot.fit = true;
     slot.link_scope = app.docs.opening_scope.clone();
-    app.docs.slots.insert(at, Some(slot));
-    if at <= app.docs.active {
-        app.docs.active += 1;
-    }
+    app.docs.insert_slot(at, slot);
     Ok(())
 }
 
@@ -2980,11 +3233,7 @@ pub fn open_tab_at(app: &mut SolveApp, mut session: Session, at: usize) -> Resul
     session.plugin_state.publish_user_settings().map_err(|e| e.to_string())?;
     let mut slot = DocSlot::new(session);
     slot.link_scope = app.docs.opening_scope.clone();
-    app.docs.slots.insert(at, Some(slot));
-    // The shown design's slot moves along with the tabs before it.
-    if at <= app.docs.active {
-        app.docs.active += 1;
-    }
+    app.docs.insert_slot(at, slot);
     crate::agent_chat::follow_new_tab(app, |app| switch(app, at));
     crate::history_folds::load(app);
     app.fit_view();
@@ -2998,9 +3247,14 @@ pub fn active_is_blank(app: &SolveApp) -> bool {
 }
 
 /// Whether [`adopt`] may replace the active blank design in place rather than opening a new tab.
-/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab.
+/// An active, busy, queued, or starting Assistant turn/prompt on that tab keeps its own tab, and so
+/// does a command still computing for that design: a paste into it would land in the other one.
 pub(crate) fn can_replace_blank_on_adopt(app: &SolveApp) -> bool {
-    if !active_is_blank(app) || crate::plugin_menu::form_waits_with_file(app) {
+    if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return false;
+    }
+    // (its first feature is being computed: it is blank no longer, and leaving it says that the OK is cut off)
+    if !active_is_blank(app) || app.applying.is_some() || crate::plugin_menu::form_waits_with_file(app) {
         return false;
     }
     if app.agent_chat.following_document {
@@ -3149,7 +3403,7 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String
     .map_err(|e| format!("doc.open: {e}"))
 }
 
-/// Run `id` (`file.new` or `doc.open`, given `new_tab`) in a tab of its own: a blank tab opens
+/// Run `id` (`file.new` or `doc.open`, given `new_tab`, or one that [`run_beside`] keeps apart) in a tab of its own: a blank tab opens
 /// after the active one and is shown, then the command runs in it as it would in any tab. When the
 /// command fails the tab closes again and the design that was shown comes back, as nothing had
 /// happened. `new_tab` is taken off the parameters: the engine has no tabs.
@@ -3171,24 +3425,29 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
     if from_assistant && !app.preferences.agent_follow_opened_tabs {
-        open_tab_behind(app, Session::default())?;
+        open_tab_behind(app, Session::new_design("Untitled"))?;
         let at = app.docs.active + 1;
+        let app_only = app.docs.app_only_caller;
         let result = {
             let SolveApp { docs, personal_materials, preferences, ui, .. } = app;
             let Some(slot) = docs.slots.get_mut(at).and_then(Option::as_mut) else {
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
-            let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
-            if id == "doc.open" {
-                home_when_shown(slot, ui.up_axis);
-            }
-            if id == "file.new"
-                && let Some(obj) = reply.as_object_mut()
-            {
-                obj.insert("document_id".into(), json!(slot.session.document_id));
-            }
-            Ok((slot.tab, reply))
+            slot.session.execute(id, &params).map_err(|e| e.to_string()).map(|mut reply| {
+                // Shown later, it reads its links by itself within the folders of the model that opened
+                // it, as a design opened in front does (`SolveApp::run`).
+                slot.link_scope = solidcraft_engine::io::vfs::current_scope().filter(|_| app_only);
+                if matches!(id, "doc.open" | "doc.recover") {
+                    home_when_shown(slot, ui.up_axis);
+                }
+                if id == "file.new"
+                    && let Some(obj) = reply.as_object_mut()
+                {
+                    obj.insert("document_id".into(), json!(slot.session.document_id));
+                }
+                (slot.tab, reply)
+            })
         };
         return match result {
             Ok((tab_id, reply)) => {
@@ -3200,13 +3459,13 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
                 Ok(reply)
             }
             Err(e) => {
-                close(app, at, true);
+                close_opened(app, at);
                 Err(e)
             }
         };
     }
     let before = app.docs.active;
-    open_tab(app, Session::default())?;
+    open_tab(app, Session::new_design("Untitled"))?;
     crate::prefs::apply_new_design(app);
     let at = app.docs.active;
     match app.run(id, params) {
@@ -3221,7 +3480,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         Err(e) => {
             // Back to the design that was shown, then the tab that was opened for this goes.
             switch(app, before);
-            close(app, at, true);
+            close_opened(app, at);
             Err(e)
         }
     }
@@ -3372,7 +3631,8 @@ pub fn export(session: &mut Session) -> Result<Value, String> {
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
 /// a design file (its JSON, as `document.export` gives it). It opens saved, with nothing to undo,
 /// in the active design's place: as a design opened in a tab of its own, with that tab closed
-/// without asking. A text that does not read changes nothing.
+/// without asking. An active design with unsaved changes stays open instead (`kept_open`), except
+/// where a page embeds the app: that page keeps the designs. A text that does not read changes nothing.
 pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     if app.file_picker_busy() || app.file_load.busy() || app.docs.save_prompt_busy() {
         return Err("a file is being opened or saved, or designs are being closed: try again".into());
@@ -3388,12 +3648,22 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         doc.print_faces.clear();
     }
     let replaced = app.docs.active;
-    let session = Session::opened_validating(doc, None, app.session.validation());
+    let left = (shown_unsaved(app) && !has_no_tabs(app)).then(|| Beside { opened: 0, left: 0, kept: left_open(app), held: None });
+    if left.is_some() {
+        room_beside(app)?;
+    }
+    let session = Session::opened_from_text(doc, app.session.validation());
     open_tab(app, session)?;
-    close(app, replaced, true);
+    if left.is_none() {
+        close(app, replaced, true);
+    }
     let errors = app.session.model.results.iter().filter(|r| r.error.is_some()).count();
     let revision = app.session.design_revision();
-    Ok(json!({"name": app.session.doc.name, "features": app.session.doc.features.len(), "errors": errors, "revision": revision}))
+    let mut reply = json!({"name": app.session.doc.name, "features": app.session.doc.features.len(), "errors": errors, "revision": revision});
+    if let Some(left) = left {
+        left.tell(&app.session.document_id, &mut reply);
+    }
+    Ok(reply)
 }
 
 /// The host saved the design at `revision` (`document.saved`): it counts as saved from there.
@@ -3422,7 +3692,7 @@ pub fn new_design(app: &mut SolveApp) {
         app.session.save_extension = None;
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3440,7 +3710,7 @@ pub fn new_tab(app: &mut SolveApp) {
         return;
     }
     app.home.open = false;
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3455,7 +3725,7 @@ pub fn prepare_open(app: &mut SolveApp) {
         crate::prefs::apply_new_design(app);
         return;
     }
-    if let Err(e) = open_tab(app, Session::default()) {
+    if let Err(e) = open_tab(app, Session::new_design("Untitled")) {
         app.set_status(e, true);
     } else {
         crate::prefs::apply_new_design(app);
@@ -3560,31 +3830,37 @@ pub(crate) fn close_clean_tab(
     }
     let discard = request.discard.unwrap_or(false);
     if !discard && dirty(app, at) {
-        return Err(dirty_close_error(slot.session.read_only));
+        return Err(if slot_pending(app, slot) { WAITING_CLOSE_ERROR.into() } else { dirty_close_error(slot.session.read_only) });
     }
     let closed = slot.session.document_id.clone();
-    // The turn closing the tab it works on goes on in the tab shown after the close, as when it
-    // shows that design first; otherwise the close would wait for the user to confirm it.
+    // The turn moves onto `then_activate` whenever its own request names it (like
+    // `document.activate`), or goes on in the tab shown after closing the tab it worked on.
     if let Some(turn) = own_turn
-        && app.agent_chat.is_busy_on_tab(tab_id)
+        && (activate_after.is_some() || app.agent_chat.is_busy_on_tab(tab_id))
     {
         let landing = activate_after.unwrap_or_else(|| app.docs.active_tab());
         crate::agent_chat::rebind_turn_to_background_tab_for(app, turn, landing);
     }
+    // An Assistant that does not show the tabs it opens does not change the tab shown either: it
+    // goes on in that design behind, as after its `document.activate`.
+    let shows = turn.is_none_or(|_| app.preferences.agent_follow_opened_tabs);
     close_with_next(app, at, false, discard, None);
     if app.docs.tab_open(tab_id) {
         return Err("the targeted design could not be closed".into());
     }
-    if let Some(target_tab) = activate_after
+    if let Some(target_tab) = activate_after.filter(|_| shows)
         && let Some(new_idx) = app.docs.tab_index(target_tab)
         && new_idx != app.docs.active
     {
         switch(app, new_idx);
     }
+    let active_idx =
+        own_turn.and_then(|t| crate::agent_chat::turn_target_tab(app, t)).and_then(|tab| app.docs.tab_index(tab)).unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3635,7 +3911,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     }
     let discard = request.discard.unwrap_or(false);
     if !discard && dirty(app, app.docs.active) {
-        return Err(dirty_close_error(app.session.read_only));
+        return Err(if crate::weld_wait::pending(app) { WAITING_CLOSE_ERROR.into() } else { dirty_close_error(app.session.read_only) });
     }
     // Agents act for the user and may close any tab, including one whose assistant is busy: the
     // busy-tab question is for people clicking the tab's ×, so `document.close` answers it here.
@@ -3648,10 +3924,15 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     if app.session.document_id == closed {
         return Err("the active design could not be closed".into());
     }
+    let active_idx = crate::agent_chat::dispatching_turn(app)
+        .and_then(|t| crate::agent_chat::turn_target_tab(app, &t))
+        .and_then(|tab| app.docs.tab_index(tab))
+        .unwrap_or(app.docs.active);
+    let active_id = open_sessions(app).get(active_idx).unwrap_or(&&app.session).document_id.clone();
     serde_json::to_value(DocumentCloseResult {
         closed_document_id: closed,
-        document_id: app.session.document_id.clone(),
-        active_document_id: app.session.document_id.clone(),
+        document_id: active_id.clone(),
+        active_document_id: active_id,
         documents: app.docs.count(),
         param_warnings: Vec::new(),
     })
@@ -3667,6 +3948,14 @@ fn close_guard_error(app: &SolveApp, id: &str) -> String {
         "no open design has that document_id; nothing was closed (document.list names the open designs)".into()
     }
 }
+
+/// [`crate::weld_wait::pending`] of a design in a tab not shown.
+pub(crate) fn slot_pending(app: &SolveApp, slot: &DocSlot) -> bool {
+    let kept = !slot.session.provisional && app.rebuild_queue.iter().any(|(tab, _, _)| *tab == slot.tab);
+    kept || slot.jobs.is_busy() || slot.work.dialog.as_ref().is_some_and(crate::weld_wait::ok_held)
+}
+
+const WAITING_CLOSE_ERROR: &str = "something the user asked for in the design is not done yet (it is computed, or waits for a weld): call document.close again, or pass discard: true to drop it";
 
 fn dirty_close_error(read_only: bool) -> String {
     if read_only {
@@ -3700,6 +3989,25 @@ pub(crate) fn tab_assistant_busy(app: &SolveApp, i: usize) -> bool {
 /// (`force`: close anyway).
 pub fn close(app: &mut SolveApp, i: usize, force: bool) {
     close_with_next(app, i, force, force, None);
+}
+
+/// Close the tab at `at` that was opened for a request, with nothing asked. A question that waits for
+/// an answer about another tab stays, and stays about that tab.
+fn close_opened(app: &mut SolveApp, at: usize) {
+    let (count, docs) = (app.docs.count(), &mut app.docs);
+    let asked = (docs.closing, docs.closing_busy, docs.busy_close_confirmed);
+    close(app, at, true);
+    if app.docs.count() == count {
+        return;
+    }
+    let docs = &mut app.docs;
+    docs.closing = asked.0.filter(|place| *place != at);
+    docs.closing_busy = asked.1.filter(|place| *place != at);
+    docs.busy_close_confirmed = asked.2;
+    for list in docs.quitting.iter_mut().chain(&mut docs.batch) {
+        list.retain(|place| *place != at);
+    }
+    docs.asked_places().filter(|place| **place > at).for_each(|place| *place -= 1);
 }
 
 /// [`close`], showing tab `next_override` next when given. `discard` drops unsaved changes
@@ -3762,6 +4070,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         // What it had computing goes with it: the blank design waits for none of it, nor is told
         // which of the closed one's links were broken.
         app.breaking_links.clear();
+        app.pastes.clear();
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
@@ -3770,7 +4079,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.tool = None;
         app.bom = None;
         crate::stand_up::clear_offer(app);
-        let mut old = app.session.replace_design_keeping_old(Session::default());
+        let mut old = app.session.replace_design_keeping_old(Session::new_design("Untitled"));
         old.release_for_close();
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
@@ -3883,6 +4192,7 @@ pub(crate) fn release_panels(app: &mut SolveApp) {
 pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
     app.sketch_last_views = Default::default();
     app.pre_sketch_cam = None;
+    app.pre_extrude_cam = None;
     app.pre_sketch_component = None;
 }
 
@@ -4046,6 +4356,17 @@ fn batch_step(app: &mut SolveApp) {
     if app.docs.batch.is_none() {
         return;
     }
+    // (the design shown first where something is still to come in it, as in [`answer_prompt`]: the tabs after it move up)
+    let shown = app.docs.active;
+    if crate::weld_wait::pending(app)
+        && let Some(tabs) = app.docs.batch.as_mut()
+        && tabs.contains(&shown)
+    {
+        tabs.retain(|i| *i != shown);
+        tabs.iter_mut().filter(|i| **i > shown).for_each(|i| *i -= 1);
+        app.docs.closing = Some(shown);
+        return;
+    }
     // The tabs left stay in `batch` while each closes, so the tabs shown on the way know it.
     while let Some(i) = app.docs.batch.as_mut().and_then(Vec::pop) {
         if i >= app.docs.count() {
@@ -4070,6 +4391,10 @@ pub fn request_quit(app: &mut SolveApp) {
     }
     // Someone is here to answer: the background programs at work are asked about.
     app.updater.at_quit.unattended = false;
+    // A close answered with Save whose save has not begun is given up: its question is asked again, with the others.
+    if std::mem::take(&mut app.docs.saving) {
+        crate::weld_wait::drop_saves(app);
+    }
     if app.docs.quitting.is_none() {
         // Quit replaces a pending tab-close group with this window's complete set. The
         // legacy preference keeps an existing individual question before moving on.
@@ -4095,7 +4420,9 @@ fn quit_step(app: &mut SolveApp) {
     if app.docs.closing.is_some() || app.docs.closing_busy.is_some() {
         return;
     }
-    match (0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
+    // (the design shown first where something is still to come in it, as in [`answer_prompt`])
+    let first = crate::weld_wait::pending(app).then_some(app.docs.active);
+    match first.into_iter().chain(0..app.docs.count()).find(|i| !skip.contains(i) && dirty(app, *i)) {
         Some(i) => {
             switch(app, i);
             app.docs.closing = Some(i);
@@ -4178,9 +4505,9 @@ fn dirty(app: &SolveApp, i: usize) -> bool {
     let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
     if i == app.docs.active || app.docs.slots.is_empty() {
         // A part drag's release still computing is a change too.
-        return app.released.is_some() || asks(&app.session);
+        return app.released.is_some() || asks(&app.session) || crate::weld_wait::pending(app);
     }
-    app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| s.jobs.has_release() || asks(&s.session))
+    app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| s.jobs.has_release() || asks(&s.session) || slot_pending(app, s))
 }
 
 /// A tab's name: the file a saved design was opened or saved as (without its extension), so a
@@ -4208,14 +4535,14 @@ fn shown_unsaved(app: &SolveApp) -> bool {
 /// Tab names (with an unsaved-changes flag), in order.
 pub fn tabs_info(app: &SolveApp) -> Vec<(String, bool)> {
     if app.docs.slots.is_empty() {
-        return vec![(tab_name(app, &app.session), shown_unsaved(app))];
+        return vec![(tab_name(app, &app.session), shown_unsaved(app) || crate::weld_wait::pending(app))];
     }
     app.docs
         .slots
         .iter()
         .map(|s| match s {
-            Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty()),
-            None => (tab_name(app, &app.session), shown_unsaved(app)),
+            Some(d) => (tab_name(app, &d.session), d.jobs.has_release() || d.session.is_dirty() || slot_pending(app, d)),
+            None => (tab_name(app, &app.session), shown_unsaved(app) || crate::weld_wait::pending(app)),
         })
         .collect()
 }
@@ -4489,6 +4816,28 @@ pub(crate) fn check_close_without_prompt(app: &SolveApp, index: Option<&Value>, 
         return Err(format!("design `{name}` has unsaved changes; save it first or use force: true to discard them"));
     }
     Ok(())
+}
+
+/// Refuse a `new` or `switch` of [`control`] that would do nothing, which its reply (the list of
+/// tabs, as after any call) does not tell apart from one that worked.
+pub(crate) fn check_new_or_switch(app: &SolveApp, action: &str, index: Option<&Value>) -> Result<(), String> {
+    if !matches!(action, "new" | "switch") {
+        return Ok(());
+    }
+    if app.file_picker_busy() {
+        return Err("a file dialog is open: try again".into());
+    }
+    if action == "new" {
+        // A blank design shown is kept as the new one, so it needs no room for another tab.
+        return if active_is_blank(app) { Ok(()) } else { tab_room(app) };
+    }
+    let index = index.and_then(Value::as_u64).ok_or("`switch` needs `index`, a nonnegative tab index")?;
+    let count = app.docs.count();
+    if usize::try_from(index).is_ok_and(|i| i < count) {
+        Ok(())
+    } else {
+        Err(format!("no design tab at index {index}: {count} open (indices start at 0)"))
+    }
 }
 
 /// Refuse a noninteractive quit before changing the active tab or creating a save prompt.
@@ -5275,7 +5624,7 @@ pub fn revert(app: &mut SolveApp) {
     if app.session.path.is_none() {
         return;
     }
-    if app.session.is_dirty() {
+    if app.session.is_dirty() || crate::weld_wait::pending(app) {
         app.docs.reverting = true;
         app.docs.reverting_tab = app.docs.active_tab();
     } else {
@@ -5296,7 +5645,7 @@ fn revert_now(app: &mut SolveApp) {
         return;
     }
     if !solidcraft_engine::io::vfs::is_file(&path) {
-        app.set_localized_status(format!("{path}: the file is not there to revert to"), true);
+        app.set_localized_status(tr!(app, "file.revert_missing", path = &path), true);
         return;
     }
     // Read again: a file read-only on disk is seen as it is now, and the design keeps the reason.
@@ -5386,8 +5735,8 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     }
     quit_step(app);
     // Saved, it asks the Capture Position question first (#9736): that question is the one to
-    // answer meanwhile, not this one again.
-    if app.tree.capture_prompt.is_some() {
+    // answer meanwhile, not this one again. Nor while the save it was answered with waits for a weld's bead.
+    if app.tree.capture_prompt.is_some() || (app.docs.saving && crate::weld_wait::save_waits(app)) {
         return;
     }
     let Some(i) = app.docs.closing else { return };
@@ -5552,19 +5901,39 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
     if app.file_picker_busy() || app.tree.capture_prompt.is_some() {
         return;
     }
+    // Answered Save already, which waits for a weld's bead: only Cancel is still an answer.
+    if app.docs.saving && crate::weld_wait::save_waits(app) {
+        if answer != Answer::Cancel {
+            return;
+        }
+        crate::weld_wait::drop_saves(app);
+        app.docs.saving = false;
+    }
     let Some(i) = app.docs.closing else { return };
+    // A Delete of the design shown still asks: its question is answered first, nothing is saved or closed without it.
+    let shown = app.docs.active;
+    let saves_shown = app.docs.group.as_ref().map_or(i == shown, |g| g.rows.iter().any(|(row, ticked)| *ticked && *row == shown));
+    let asked = answer == Answer::Save && saves_shown && crate::weld_wait::delete_asked(app);
+    let answer = if asked { Answer::Cancel } else { answer };
     app.docs.choice = Answer::Save;
     if app.docs.group.is_some() {
         match answer {
             Answer::Save => {
+                // (the design shown first where something is still to come in it: leaving its tab cancels a feature
+                // being computed)
+                let first = crate::weld_wait::pending(app).then_some(app.docs.active);
                 if let Some(group) = app.docs.group.as_mut() {
                     group.pending = group.rows.iter().rev().filter(|(_, checked)| *checked).map(|(i, _)| *i).collect();
+                    group.pending.sort_by_key(|i| Some(*i) == first);
                 }
                 save_group_next(app);
                 return;
             }
             Answer::DontSave => {
-                finish_group(app);
+                if let Some(group) = app.docs.group.as_mut() {
+                    group.rows.iter_mut().for_each(|(_, ticked)| *ticked = false);
+                }
+                group_saved(app);
                 return;
             }
             Answer::Cancel => {
@@ -5608,17 +5977,30 @@ pub(crate) fn saving_to_close(app: &SolveApp) -> bool {
     app.docs.saving
 }
 
+/// The save a closing tab waited for was cancelled before it began, or the tab left: nothing is closed.
+pub(crate) fn save_dropped(app: &mut SolveApp) {
+    if std::mem::take(&mut app.docs.saving) {
+        answer_prompt(app, Answer::Cancel);
+    }
+}
+
 /// Resume Close/Quit only after Save As has answered and the write succeeded.
 pub(crate) fn saved_for_close(app: &mut SolveApp) {
     // Save asks the Capture Position question first while a move isn't captured (#9736): the
-    // close waits for its answer.
-    if app.tree.capture_prompt.is_some() {
+    // close waits for its answer. It waits for a save that waits for a weld's bead too.
+    if app.tree.capture_prompt.is_some() || crate::weld_wait::save_waits(app) {
         return;
     }
-    if !std::mem::take(&mut app.docs.saving) || app.docs.closing.is_none() {
+    if !std::mem::take(&mut app.docs.saving) {
         return;
     }
-    let saved = !app.session.is_dirty();
+    let Some(asked) = app.docs.closing else { return };
+    // Another tab may be shown by now: a request opened it while the save was written.
+    let saved = match app.docs.slot(asked) {
+        Some(slot) => !slot.session.is_dirty(),
+        // (a save refused while a move waits saved nothing, though the design itself has no change yet)
+        None => !app.session.is_dirty() && !crate::weld_wait::pending(app),
+    };
     let row_save = app.docs.group.as_mut().and_then(|g| g.saving_row.take());
     if let Some((previous, closing)) = row_save {
         if saved {
@@ -5645,7 +6027,7 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
             crate::linked_source::update_changed(app);
         }
     } else if saved {
-        close(app, app.docs.active, true);
+        close(app, asked, true);
     } else {
         // Save As cancelled: the tabs not closed yet stay, the one in front reads what it missed.
         app.docs.batch = None;
@@ -5713,6 +6095,27 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The diagnostics and a report name the kernel of the design that is shown, not
+    /// the program's: a design on the probe beside one on the program's own.
+    #[test]
+    fn the_reports_name_the_shown_designs_kernel() {
+        use solidcraft_engine::doc::kernel_stamp::RunsOn;
+        use solidcraft_engine::kernel::held_kernel::WorkKernel;
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.home.open = false;
+        let says_probe = |app: &SolveApp| {
+            let ticket = crate::issue_report::ticket::system(app, None).1;
+            let diagnostics = crate::help::diagnostics(app);
+            [ticket.contains("Kernel: all probe ("), diagnostics.contains("Kernel: all probe (")]
+        };
+        assert_eq!(says_probe(&app), [false; 2]);
+        let probe = WorkKernel::only(std::sync::Arc::new(solidcraft_kernel_probe::ProbeKernel));
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::only(probe);
+        assert_eq!(says_probe(&app), [true; 2]);
+        std::sync::Arc::make_mut(&mut app.session.doc).runs_on = RunsOn::default();
+        assert_eq!(says_probe(&app), [false; 2]);
     }
 
     #[test]
@@ -8412,14 +8815,14 @@ mod tests {
         h.app.home.open = false;
         let first = h.app.docs.views.active().id;
         let second = view_open(&mut h.app, ViewKind::Model, None, false);
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None });
         h.app.session.colored_components = Some(());
         assert!(view_activate(&mut h.app, first));
         assert!(h.app.session.colored_components.is_none());
         assert_eq!(h.app.session.analysis, None, "the first view never had the analysis");
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         assert!(view_activate(&mut h.app, second));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 8.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, first));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
@@ -8431,20 +8834,20 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         let source = h.app.docs.views.active().id;
-        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        h.app.session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         h.app.session.colored_components = Some(());
         let other = view_open(&mut h.app, ViewKind::Model, None, false);
         h.app.session.analysis = Some(SurfaceAnalysis::Environment);
         h.app.session.colored_components = None;
         let copy = view_duplicate(&mut h.app, source).unwrap();
         assert_ne!(copy, source);
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(h.app.session.colored_components.is_some());
         assert!(view_activate(&mut h.app, other));
         assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Environment));
         assert!(h.app.session.colored_components.is_none());
         assert!(view_activate(&mut h.app, copy));
-        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(h.app.session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
     }
 
     #[test]
@@ -8454,7 +8857,7 @@ mod tests {
         let mut session = solidcraft_engine_app::session();
         session.execute("solid.cylinder", &serde_json::json!({"name": "Cylinder", "radius": 10, "height": 20})).unwrap();
         session.execute("inspect.curvature_comb", &serde_json::json!({"edges": [[10, 0, 20]], "density": 4})).unwrap();
-        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0 });
+        session.analysis = Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None });
         session.colored_components = Some(());
         session.isocurves = vec![IsoPick { body: "Body1".into(), at: Vec3::ZERO, count: 4 }];
         let before = session.comb().unwrap();
@@ -8471,7 +8874,7 @@ mod tests {
         assert_eq!(comb.density, 4, "the requested comb settings remain available");
         assert_eq!(comb.picks.len(), 1);
         assert!(session.continuity.is_empty());
-        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0 }));
+        assert_eq!(session.analysis, Some(SurfaceAnalysis::Zebra { stripes: 7.0, light: None }));
         assert!(session.colored_components.is_some());
         assert_eq!(session.isocurves.len(), 1, "face picks are resolved against the current model");
     }
@@ -10011,6 +10414,30 @@ mod tests {
         assert!((zoom_percent(&a, &ctx) - 50.0).abs() < 1.0, "at 50 %: {}", zoom_percent(&a, &ctx));
     }
 
+    /// #44004: a design left on its sheet comes back in its drawing: the ribbon's tab is one of the
+    /// drawing's, also when no tab was kept for it. A design left in the model comes back there.
+    #[test]
+    fn a_design_left_on_its_sheet_comes_back_in_its_drawing() {
+        for keep in [false, true] {
+            let mut a = app();
+            assert!(a.preferences.workspace_follows_view, "on by default");
+            a.preferences.keep_work_on_tab_switch = keep;
+            let [sheet, _] = two_sheet_drawing(&mut a);
+            crate::drawing_sheet_page::select_sheet(&mut a, sheet);
+            assert!(crate::drawing_workspace::active(&a), "on the sheet, keep = {keep}");
+            a.ui.tab = "DRAWING ANNOTATE".into();
+            new_design(&mut a);
+            assert_eq!(a.ui.tab, "MODEL");
+            switch(&mut a, 0);
+            assert!(crate::workspace::sheet_scope(&a), "the sheet is back, keep = {keep}");
+            let expected = if keep { "DRAWING ANNOTATE" } else { "DRAWING LAYOUT" };
+            assert_eq!(a.ui.tab, expected, "the kept tab, or Layout, keep = {keep}");
+            assert!(crate::workspace::visible_tabs(&a).contains(&a.ui.tab.as_str()));
+            switch(&mut a, 1);
+            assert_eq!(a.ui.tab, "MODEL", "the other design was in its model, keep = {keep}");
+        }
+    }
+
     /// K10 (#3890): `ui.documents` says which drawing each tab has open, and the entries follow
     /// their tabs when a tab moves.
     #[test]
@@ -10350,7 +10777,7 @@ mod tests {
         h.app.session.path = Some(path.clone());
         revert(&mut h.app);
         let said = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-        assert_eq!(said, format!("{path}: the file is not there to revert to"));
+        assert_eq!(said, format!("{path}: Zurücksetzen ist nicht möglich, die Datei existiert nicht mehr"));
         assert!(!said.contains(&stitch), "{said}");
     }
 
@@ -10544,6 +10971,115 @@ mod tests {
         assert_eq!(a.docs.closing_busy, None, "no confirmation is asked");
         assert!(turn.load(std::sync::atomic::Ordering::Relaxed), "the turn goes on");
         assert_eq!(a.agent_chat.target_tab(), Some(main_tab), "in the tab shown");
+    }
+
+    /// `then_activate` names where the Assistant goes on. It changes the tab shown only when the
+    /// Assistant shows the tabs it opens; a client that is no Assistant turn still shows the one it names.
+    #[test]
+    fn an_assistant_working_behind_does_not_change_the_tab_shown_as_it_closes_one() {
+        for follows in [false, true] {
+            let mut a = app();
+            a.preferences.agent_shared_session = true;
+            a.preferences.agent_follow_opened_tabs = follows;
+            let mut first_bg = Session::default();
+            first_bg.mark_saved();
+            let id_first = first_bg.document_id.clone();
+            open_tab_behind(&mut a, first_bg).unwrap();
+            let tab_first = a.docs.slot(1).expect("first background slot").tab;
+
+            let mut working_bg = Session::default();
+            working_bg.mark_saved();
+            open_tab_behind(&mut a, working_bg).unwrap();
+            let tab_working = a.docs.slot(1).expect("a tab opened behind goes next to the one shown").tab;
+            let shown_tab = a.docs.active_tab();
+
+            a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+            let turn = a.agent_chat.active_turn().unwrap();
+            close_clean_tab(&mut a, tab_working, &json!({"then_activate": id_first}), Some(&turn)).unwrap();
+            assert_eq!(a.docs.current_tab(), if follows { tab_first } else { shown_tab }, "follows {follows}");
+            assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+            assert_eq!(a.agent_chat.target_tab(), Some(tab_first), "follows {follows}: turn goes on there");
+        }
+        let mut a = app();
+        let mut first_bg = Session::default();
+        first_bg.mark_saved();
+        let id_first = first_bg.document_id.clone();
+        open_tab_behind(&mut a, first_bg).unwrap();
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let extra_tab = a.docs.slot(1).expect("extra background slot").tab;
+        close_clean_tab(&mut a, extra_tab, &json!({"then_activate": id_first}), None).unwrap();
+        assert_eq!(a.session.document_id, id_first, "asked for by a client of its own");
+    }
+
+    #[test]
+    fn an_assistant_closing_behind_with_follow_off_replies_with_its_own_active_document_id() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let id_shown = a.session.document_id.clone();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        let id_working = working_bg.document_id.clone();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let mut extra_bg = Session::default();
+        extra_bg.mark_saved();
+        let id_extra = extra_bg.document_id.clone();
+        open_tab_behind(&mut a, extra_bg).unwrap();
+        let tab_extra = a.docs.slot(1).expect("extra background slot").tab;
+        let tab_working = a.docs.slot(2).expect("working background slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_extra, &json!({"document_id": id_extra}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.session.document_id, id_shown, "shown tab stays untouched");
+        assert_eq!(closed["document_id"], id_working, "reply follows the turn, not the shown tab: {closed}");
+        assert_eq!(closed["active_document_id"], id_working, "reply active_document_id follows the turn: {closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
+    }
+
+    #[test]
+    fn an_assistant_working_behind_closing_another_tab_moves_to_then_activate() {
+        let mut a = app();
+        a.preferences.agent_shared_session = true;
+        a.preferences.agent_follow_opened_tabs = false;
+        let shown_tab = a.docs.active_tab();
+
+        let mut target_bg = Session::default();
+        target_bg.mark_saved();
+        let id_target = target_bg.document_id.clone();
+        open_tab_behind(&mut a, target_bg).unwrap();
+
+        let mut closing_bg = Session::default();
+        closing_bg.mark_saved();
+        open_tab_behind(&mut a, closing_bg).unwrap();
+
+        let mut working_bg = Session::default();
+        working_bg.mark_saved();
+        open_tab_behind(&mut a, working_bg).unwrap();
+
+        let tab_working = a.docs.slot(1).expect("working slot").tab;
+        let tab_closing = a.docs.slot(2).expect("closing slot").tab;
+        let tab_target = a.docs.slot(3).expect("target slot").tab;
+
+        a.agent_chat.start_test_turn(&a.session, Some(tab_working));
+        let turn = a.agent_chat.active_turn().unwrap();
+        let closed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| {
+            close_clean_tab(app, tab_closing, &json!({"then_activate": id_target}), Some(&turn)).unwrap()
+        });
+        assert_eq!(a.docs.current_tab(), shown_tab, "shown tab does not move when Follow is off");
+        assert!(turn.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(a.agent_chat.target_tab(), Some(tab_target), "turn moves onto then_activate even when closing another tab");
+        assert_eq!(closed["document_id"], id_target, "{closed}");
+        assert_eq!(closed["active_document_id"], id_target, "{closed}");
+        let listed = crate::agent_chat::with_tool_request(&mut a, Some(&turn), |app| command(app, "document.list", &json!({})).unwrap());
+        assert_eq!(listed["active_document_id"], closed["active_document_id"], "{listed}");
     }
 
     /// `document.close` with `discard: true` closes a design with unsaved changes, behind the shown

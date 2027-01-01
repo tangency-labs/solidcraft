@@ -70,6 +70,10 @@ pub struct SelectionDeleteParams {
     /// false.
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// With the history rolled back, check only the features before the marker: the ones after it
+    /// are not built, and `unchecked` names them. Default: false, the whole history is checked.
+    #[serde(default)]
+    pub to_marker: Option<bool>,
 }
 
 fn contents_schema(_: &mut SchemaGenerator) -> Schema {
@@ -140,6 +144,7 @@ impl JsonSchema for SelectionItems {
                 item("external_sketch_curve", &[("sketch", &count), ("id", &text)], &[]),
                 item("external_sketch_point", &[("sketch", &count), ("id", &text)], &[]),
                 item("sketch_constraint", &[("id", &text)], &[]),
+                item("sketch_pattern", &[("id", &text)], &[]),
                 item("profile", &[("sketch", &count), ("index", &count)], &[]),
                 item("plane", &[("name", &text)], &[]),
                 item("construction_point", &[("name", &text)], &[]),
@@ -253,6 +258,9 @@ pub struct SelectionDeleteResult {
     /// The names of the features that would fail (or now fail) to rebuild without what went,
     /// also those after a rolled-back marker.
     pub would_fail: Vec<String>,
+    /// The features after the marker that `to_marker` left unchecked. Left out when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<String>,
     /// The names of the joints and mates that solved before and cannot now (the face, edge or
     /// origin they hold would go or went). They stay in the design. Left out when none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

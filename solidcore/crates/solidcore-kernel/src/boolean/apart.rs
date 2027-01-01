@@ -41,11 +41,15 @@ use crate::boolean::apart_across::{apart_across, Side};
 use crate::boolean::api_brep::{glue_self_touching_edges, Cracks};
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{with_mark_lock, ALL_MARKS};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{brep_xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots;
 use crate::query::face::p1::{probe, proved_face_box};
+use crate::query::faces_continue::outward_orientation;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
 use crate::topology::face::p2 as face;
@@ -407,9 +411,8 @@ fn shell_boxes(k: &Kernel, b: &Brep, shells: &[Vec<FaceId>]) -> Result<Option<Ve
 /// ([`proved_face_box`]): it may touch any other. To find faces that touch, such a face counts with
 /// the box of its vertices.
 ///
-/// Two faces touch where they are on one plane, facing each other, or on one cone, sphere or
-/// torus, and their boxes have more than a line in common. Faces on other surfaces are not
-/// compared.
+/// Two faces touch where they are on one plane, cone, sphere or torus, facing each other, and
+/// their boxes have more than a line in common. Faces on other surfaces are not compared.
 ///
 /// # Errors
 /// A cancellation; those of comparing two faces.
@@ -507,22 +510,70 @@ fn more_than_a_line(a: &Extent3d, b: &Extent3d, margin: f64) -> bool {
     common.iter().all(|&c| c > -margin) && common.iter().filter(|&&c| c > 10.0 * margin).count() > 1
 }
 
-/// Whether `f` and `g` lie on one plane and face each other, or lie on one curved analytic
-/// surface.
+/// Whether `f` and `g` lie on one plane, cone, sphere or torus and face each other. On a curved one
+/// they count as facing each other where the side of one is not known ([`faces_away`]).
 fn faces_touch(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
     use crate::boolean::merge::coincident_edges::{
         faces_back_to_back_coincident, same_analytic_faces_coincide,
     };
-    use crate::surface::surface::SurfaceKind;
     let flat = matches!(
         b.face(f)?.surface.as_ref().map(Surface::kind),
         Some(SurfaceKind::Plane(_))
     );
     if flat {
-        faces_back_to_back_coincident(k, b, f, g)
-    } else {
-        same_analytic_faces_coincide(k, b, f, b, g)
+        return faces_back_to_back_coincident(k, b, f, g);
     }
+    if !same_analytic_faces_coincide(k, b, f, b, g)? {
+        return Ok(false);
+    }
+    // two walls of one round: a rod's in a bore faces the bore's, two pieces of one rod do not
+    Ok(match (faces_away(k, b, f)?, faces_away(k, b, g)?) {
+        (Some(ours), Some(theirs)) => ours != theirs,
+        _ => true,
+    })
+}
+
+/// Whether the outward side of face `f` is away from the axis of its cylinder or cone, the centre
+/// of its sphere, or the middle of its ring torus's tube (`false`: towards it). That is the same
+/// for every face on one such surface whose material is on the same side, however the surface is
+/// parameterised. `None` for another surface, for a face with material on both sides, and where
+/// the surface has no normal in the middle of the face's domain.
+fn faces_away(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<bool>> {
+    let face = b.face(f)?;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(None);
+    };
+    let uv = face.uv_domain.evaluate(0.5, 0.5);
+    let Some(p) = probe(surface.evaluate_point(k, uv))? else {
+        return Ok(None);
+    };
+    let off_axis = |at: &Axis2Placement| {
+        let off = p - at.origin();
+        off - at.z_axis() * off.dot(at.z_axis())
+    };
+    let away = match surface.kind() {
+        SurfaceKind::Cone(c) => off_axis(&c.rev.position),
+        SurfaceKind::Sphere(s) => p - s.base.position.origin(),
+        SurfaceKind::Torus(t) if t.minor_radius < t.major_radius => {
+            let at = &t.base.position;
+            let Some(out) = probe(off_axis(at).unitize())? else {
+                return Ok(None);
+            };
+            p - (at.origin() + out * t.major_radius)
+        }
+        _ => return Ok(None),
+    };
+    let at = knots::Side::Right;
+    let Some(normal) = probe(surface.evaluate_normal(k, uv, at, at))? else {
+        return Ok(None);
+    };
+    let along = normal.dot(away);
+    let outward = match outward_orientation(b, f)? {
+        Some(OrientType::Same) => along,
+        Some(OrientType::Opposite) => -along,
+        _ => return Ok(None),
+    };
+    Ok((outward != 0.0 && outward.is_finite()).then_some(outward > 0.0))
 }
 
 /// Certified union bounding box of closed manifold solid `b` (all solid shells' certified
