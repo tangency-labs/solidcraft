@@ -1046,9 +1046,74 @@ pub fn differs_between_design_units(e: &str, lookup: &dyn Fn(&str) -> Result<Val
     first.is_none() || DESIGN_UNIT_SCALES.iter().any(|len| at(*len) != first)
 }
 
+/// Whether `e` is a length that is the same whatever unit the design is in, for every value of the
+/// parameters. Unlike [`eval_with_units_given`] this doesn't let a count pass that is 0 now:
+/// `w + if(gt(n, 100), 1, 0)` adds a number without a unit, whatever `n` is. A `0` written out needs
+/// no unit.
+pub fn length_needs_no_unit(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> bool {
+    let refused = Defaults { len: f64::INFINITY, area: f64::INFINITY, vol: f64::INFINITY, ..Defaults::default() };
+    let given = |e: &str| eval_with_defaults(e, lookup, refused).is_ok_and(|v| v.kind() == Some(Kind::Length));
+    given(e) || with_unit_on_zeros(e).is_some_and(|e| given(&e))
+}
+
+/// `s` with `mm` after each bare `0` that is not in a product, or `None` when it has none.
+fn with_unit_on_zeros(s: &str) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let token = |k: usize| spans.get(k).map(|x| &x.0);
+    let scaling = |t: Option<&Tok>| matches!(t, Some(Tok::Op('*' | '/' | '^' | '%')));
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    for (i, (t, _, end)) in spans.iter().enumerate() {
+        let has_unit = matches!(token(i + 1), Some(Tok::Id(id)) if unit_info(id).is_some());
+        if matches!(t, Tok::Num(v) if *v == 0.0) && !has_unit && !scaling(token(i + 1)) && !scaling(i.checked_sub(1).and_then(token)) {
+            out.push_str(s.get(last..*end)?);
+            out.push_str(" mm");
+            last = *end;
+        }
+    }
+    out.push_str(s.get(last..)?);
+    (last > 0).then_some(out)
+}
+
+/// The length `s`, whose bare numbers are in `unit` (`scale` mm), written so that it is the same in
+/// every design unit: each length parameter as a number of `unit`s, and the whole in `unit`.
+/// `max(w, 1/4)` is `(max((w / 1 mm), 1/4)) * 1 mm`. For a formula in which a unit has no place;
+/// `None` where this can't be done either (it has a unit, or an area or a volume parameter).
+pub fn in_numbers_of(s: &str, unit: &str, scale: f64, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<String> {
+    let spans = lex_spans(s).ok()?;
+    let mut out = String::from("(");
+    let mut last = 0;
+    for (i, (t, start, end)) in spans.iter().enumerate() {
+        let next = spans.get(i + 1).map(|x| &x.0);
+        match t {
+            Tok::Op('.' | '=') => return None,
+            Tok::Num(_) if matches!(next, Some(Tok::Id(_))) => return None,
+            Tok::Id(name) if !matches!(next, Some(Tok::Op('('))) => match lookup(name).ok().map(|v| v.kind()) {
+                Some(Some(Kind::Length)) => {
+                    out.push_str(s.get(last..*start)?);
+                    out.push_str(&format!("({} / 1 {unit})", s.get(*start..*end)?));
+                    last = *end;
+                }
+                // A count, an angle, or a constant.
+                Some(Some(Kind::Unitless | Kind::Angle)) | None => {}
+                Some(_) => return None,
+            },
+            _ => {}
+        }
+    }
+    out.push_str(s.get(last..)?);
+    out.push_str(&format!(") * 1 {unit}"));
+    let read = |e: &str, len: f64| {
+        let d = Defaults { len, ..Defaults::default() };
+        eval_with_defaults(e, lookup, d).and_then(|v| v.to_kind_in(Kind::Length, d)).ok()
+    };
+    let (was, now) = (read(s, scale)?, read(&out, 1.0)?);
+    (length_needs_no_unit(&out, lookup) && (now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+}
+
 /// `s` with `unit` written after each bare number that is added to or taken from something
-/// (`w + 1` as `w + 1 mm`), so that it keeps the length it has when a design's units read a bare
-/// number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
+/// (`w + 1` as `w + 1 mm`, and a fraction as one, `w + 1/8 mm`), so that it
+/// keeps the length it has when a design's units read a bare number as another unit. A number that scales (`2 * w`, `w * -2`) is left alone. `None` when
 /// a bare number would stay that neither scales nor got the unit (`max(w, 1)`), and unless the
 /// result reads the same in every unit a design can be in, as `s` does with a bare number read
 /// as `scale` millimetres.
@@ -1079,6 +1144,20 @@ pub fn with_unit_on_added_numbers(s: &str, unit: &str, scale: f64, lookup: &dyn 
             k = j.checked_sub(1);
         }
         let prev = k.and_then(token);
+        // `1/8` is one number before a unit, as sizes are written.
+        let fraction = matches!((token(i + 1), token(i + 2)), (Some(Tok::Op('/')), Some(Tok::Num(_))));
+        let after = if fraction { i + 3 } else { i + 1 };
+        if let (true, Some((.., end))) = (fraction, spans.get(i + 2))
+            && (additive(prev) || additive(token(after)))
+            && edge(prev, false)
+            && edge(token(after), true)
+        {
+            out.push_str(s.get(last..*end)?);
+            out.push(' ');
+            out.push_str(unit);
+            last = *end;
+            continue;
+        }
         let next = token(i + 1);
         if (additive(prev) || additive(next)) && edge(prev, false) && edge(next, true) {
             out.push_str(s.get(last..*end)?);
@@ -1117,6 +1196,15 @@ pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn F
     let was = eval_with_defaults(s, lookup, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok()?;
     let mut choices: Vec<u32> = (1..1 << bare.len()).collect();
     choices.sort_by_key(|choice| choice.count_ones());
+    // The powers of a unit follow an exponent: `2 in^n` is a length only while `n` is 1. So a choice must
+    // be the length `s` is at other counts too, wherever `s` is one there.
+    let holds = |out: &str| {
+        [(1.0, 1.0), (2.0, 3.0)].into_iter().all(|(by, plus)| {
+            let moved = |name: &str| lookup(name).map(|v| if v.unitless() { Value::num(v.v * by + plus) } else { v });
+            let length = |e: &str| eval_with_defaults(e, &moved, read).and_then(|v| v.to_kind_in(Kind::Length, read)).ok();
+            length(s).is_none_or(|was| length(out).is_some_and(|now| (now - was).abs() <= 1e-9 * was.abs().max(1.0)))
+        })
+    };
     choices.into_iter().find_map(|choice| {
         let (mut out, mut last) = (String::with_capacity(s.len() + 24), 0);
         for (_, end) in bare.iter().enumerate().filter(|(i, _)| (choice >> i) & 1 == 1) {
@@ -1127,7 +1215,7 @@ pub fn with_unit_on_bare_lengths(s: &str, unit: &str, scale: f64, lookup: &dyn F
         }
         out.push_str(s.get(last..)?);
         let now = eval_with_units_given(&out, lookup).filter(|v| v.kind() == Some(Kind::Length))?.v;
-        ((now - was).abs() <= 1e-9 * was.abs().max(1.0)).then_some(out)
+        ((now - was).abs() <= 1e-9 * was.abs().max(1.0) && holds(&out)).then_some(out)
     })
 }
 
@@ -1533,12 +1621,13 @@ impl<N: Number> Parser<'_, N> {
 }
 
 /// A unit-less number next to a value with these powers, in that value's default unit. 0 is 0 in
-/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]).
+/// every unit. A default that is NaN refuses the number ([`eval_with_units_given`]), and one that is
+/// infinite refuses a 0 too ([`length_needs_no_unit`]).
 fn scale_bare(x: Value, dims: Dims, d: Defaults) -> Result<f64, DocError> {
     match Kind::of_dims(dims) {
-        Some(k) if x.unitless() && x.v != 0.0 => {
+        Some(k) if x.unitless() && (x.v != 0.0 || d.scale(k).is_infinite()) => {
             let scale = d.scale(k);
-            if scale.is_nan() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
+            if !scale.is_finite() { Err(DocError::Expr("a number needs a unit".into())) } else { Ok(x.v * scale) }
         }
         _ => Ok(x.v),
     }
@@ -2260,6 +2349,49 @@ mod tests {
         }
     }
 
+    /// A length that is the same in every design unit is so for every value of the parameters: a
+    /// number without a unit added only for some of them (`n` past 100, or not 0) still needs one.
+    #[test]
+    fn a_length_needs_no_unit_only_when_no_value_brings_one_in() {
+        let look = |name: &str| match name {
+            "w" => Ok(Value::length(10.0)),
+            "n" => Ok(Value::num(0.0)),
+            "a" => Ok(Value::with_dims(4.0, [2, 0, 0])),
+            _ => Err(DocError::Expr(format!("unknown parameter `{name}`"))),
+        };
+        for e in ["w", "2 * w", "w + 1 mm", "max(w, 0)", "if(gt(w, 0), w, 0)", "if(gt(n, 100), w, 2 * w)", "w * sin(30)", "(n / 8) * 1 in", "sqrt(a)"]
+        {
+            assert!(length_needs_no_unit(e, &look), "{e}");
+        }
+        for e in [
+            "w + 1",
+            "w + n",
+            "w + if(gt(n, 100), 1, 0)",
+            "w + max(n - 100, 0) / 8",
+            "w + floor(n / 100)",
+            "max(w, 1)",
+            "round(w)",
+            "sqrt(a + n)",
+            "n",
+            "7",
+        ] {
+            assert!(!length_needs_no_unit(e, &look), "{e}");
+        }
+        // In a formula with no place for the unit the lengths become numbers instead.
+        for (e, want) in [
+            ("max(w, 1/4)", Some("(max((w / 1 mm), 1/4)) * 1 mm")),
+            ("w + if(gt(n, 100), 1, 0)", Some("((w / 1 mm) + if(gt(n, 100), 1, 0)) * 1 mm")),
+            ("round(w)", Some("(round((w / 1 mm))) * 1 mm")),
+            ("max(w, 1 in)", None),
+            ("sqrt(a + 1)", None),
+        ] {
+            assert_eq!(in_numbers_of(e, "mm", 1.0, &look).as_deref(), want, "{e}");
+        }
+        let inches = in_numbers_of("w + if(gt(n, 100), 1, 0)", "in", INCH_MM, &look).unwrap();
+        let past = |name: &str| if name == "n" { Ok(Value::num(101.0)) } else { look(name) };
+        assert!((eval_with(&inches, &past).unwrap().v - 35.4).abs() < 1e-9, "{inches}");
+    }
+
     /// The unit goes where a bare number is a length: into an argument, a product and a branch, and nowhere when
     /// no place makes it mean the same in every unit.
     #[test]
@@ -2285,6 +2417,18 @@ mod tests {
             ("w + 1*1*1*1*1*1*1", None),
         ] {
             assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &look).as_deref(), want, "{e}");
+        }
+        // `2 in^n` is a length only while `n` is 1: it would be an area at 2.
+        let once = |name: &str| if name == "n" { Ok(Value::num(1.0)) } else { look(name) };
+        for (e, want) in [
+            ("w + 2^n", None),
+            ("max(w, pow(2, n))", None),
+            ("w + 3 * 2^n", Some("w + 3 in * 2^n")),
+            ("w + n * 2", Some("w + n * 2 in")),
+            // The unit is on the whole power here, 4 in: nothing in it can change.
+            ("w + 2^2", Some("w + 2^2 in")),
+        ] {
+            assert_eq!(with_unit_on_bare_lengths(e, "in", INCH_MM, &once).as_deref(), want, "{e}");
         }
     }
 

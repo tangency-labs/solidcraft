@@ -190,6 +190,78 @@ fn edit_reopens_the_helix_and_ok_changes_it_in_place() {
     assert_eq!(helix.end, HelixEnd::Angle(90.00000000000001));
 }
 
+/// Edit Helix in a component that has been moved (#45515), far away and by less than the part's size
+/// (where the stored point (10, 0, 20) lies on the top as it is shown), and at a second placement: the
+/// dialog opens with the wall and the start and end points where they are shown, on the placement being
+/// edited, and OK leaves the helix as it was.
+#[test]
+fn edit_in_a_moved_component_reopens_with_its_picks_and_ok_keeps_the_helix() {
+    for (second, by) in [(false, [100.0, 0.0, 20.0]), (false, [5.0, 0.0, -20.0]), (true, [50.0, 0.0, 0.0])] {
+        let mut h = Harness::new();
+        let run = |h: &mut Harness, c: &str, p: Value| h.app.run(c, p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut h, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut h, "solid.cylinder", json!({"radius": 10, "height": 40, "body_name": "Bar"}));
+        run(&mut h, "component.activate", json!({"component": "root"}));
+        if second {
+            run(&mut h, "occurrence.copy", json!({"component": "Part", "translate": by}));
+        } else {
+            run(&mut h, "occurrence.move", json!({"occurrence": "Part:1", "translate": by}));
+            run(&mut h, "component.capture_position", json!({}));
+        }
+        run(&mut h, "component.activate", json!({"component": "Part", "occurrence": if second { "Part:2" } else { "Part:1" }}));
+        run(&mut h, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let shown = |p: [f64; 3]| Vec3::new(p[0] + by[0], p[1] + by[1], p[2] + by[2]);
+        let (wall, start, end) = (shown([10.0, 0.0, 20.0]), shown([0.0, -10.0, 5.0]), shown([0.0, 10.0, 30.0]));
+        let pt = |p: Vec3| json!([p.x, p.y, p.z]);
+        let given = json!({"face": pt(wall), "body": "Bar", "turns": 3, "start": {"point": pt(start)}, "end": {"point": pt(end)}});
+        let link = run(&mut h, "sketch.helix", given)["link"].as_str().unwrap().to_string();
+        h.settle();
+        let stored = |h: &Harness| match links(h).as_slice() {
+            [(id, LinkSource::Helix { body, at, helix })] => (id.clone(), body.clone(), *at, helix.clone()),
+            other => panic!("{by:?}: one helix: {other:?}"),
+        };
+        // The helix's points, in the part's frame.
+        let drawn = |h: &Harness| -> Vec<Vec3> {
+            let sk = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+            sk.link_wires(&link).iter().flat_map(|w| sk.wires[*w].pts.clone()).collect()
+        };
+        let (before, curve) = (stored(&h), drawn(&h));
+        assert!(curve.len() > 2, "{by:?}: {curve:?}");
+        assert_eq!((before.0.as_str(), before.1.as_str()), (link.as_str(), "Bar"));
+        assert!(before.2.dist(Vec3::new(10.0, 0.0, 20.0)) < 1e-9, "{by:?}: kept in the part's frame: {:?}", before.2);
+
+        assert!(edit(&mut h.app, &link));
+        h.settle();
+        assert_eq!(labels(&h), [FACE, START_POINT, END_POINT]);
+        let on_bar = if second { "Bar (Part:2)" } else { "Bar" };
+        for (label, at) in [(FACE, wall), (START_POINT, start), (END_POINT, end)] {
+            let Some(Sel::Face { index: expected, .. }) = crate::dialogs::face_sel_on(&h.app.session, Some(on_bar), at) else {
+                panic!("{by:?}: the wall is shown at {at:?}")
+            };
+            match input_mut(&mut h, label).items.as_slice() {
+                [Sel::Face { body, index, point }] => {
+                    assert_eq!((body.as_str(), *index), (on_bar, expected), "{by:?} {label}");
+                    assert!(point.dist(at) < 1e-9, "{by:?} {label}: {point:?}");
+                }
+                other => panic!("{by:?} {label}: {other:?}"),
+            }
+        }
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{by:?}: {:?}", h.app.status);
+        let after = stored(&h);
+        assert_eq!((&after.0, &after.1), (&before.0, &before.1), "{by:?}");
+        assert!(after.2.dist(before.2) < 1e-9, "{by:?}: {:?}", after.2);
+        for (a, b) in [(after.3.start, before.3.start), (after.3.end, before.3.end)] {
+            let (HelixEnd::Point(a), HelixEnd::Point(b)) = (a, b) else { panic!("{by:?}: a start and an end point") };
+            assert!(a.dist(b) < 1e-9, "{by:?}: {a:?}");
+        }
+        assert_eq!(after.3.turns, before.3.turns, "{by:?}");
+        let now = drawn(&h);
+        assert!(now.len() == curve.len() && now.iter().zip(&curve).all(|(a, b)| a.dist(*b) < 1e-9), "{by:?}: the helix moved");
+    }
+}
+
 #[test]
 fn a_point_pick_hides_while_its_condition_is_an_angle_and_keeps_its_point() {
     let mut h = bar();

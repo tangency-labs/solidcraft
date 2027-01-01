@@ -59,6 +59,8 @@ struct OwnedJob {
     generation: u64,
     revision: u64,
     target: u32,
+    /// Whether its picture has no room for the welds, until the user is told.
+    welds_left_out: Option<bool>,
 }
 struct Pending {
     receiver: mpsc::Receiver<Result<OwnedJob, String>>,
@@ -397,7 +399,8 @@ fn capture(app: &SolveApp, identity: &Identity, generation: u64) -> Result<Pendi
                 }
                 // The UI must keep this handle until work_released, even if cancellation
                 // raced submission. A terminal/cancelled status alone does not release work.
-                Ok(OwnedJob { _owner: owner, handle, generation, revision, target })
+                let welds_left_out = Some(reply["welds_left_out"].as_bool() == Some(true));
+                Ok(OwnedJob { _owner: owner, handle, generation, revision, target, welds_left_out })
             });
             let _ = sender.send(result);
         })
@@ -445,15 +448,13 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
         return;
     }
     let request = request(app);
-    let mut visibility = std::collections::hash_map::DefaultHasher::new();
-    app.session.visibility.hidden_bodies.hash(&mut visibility);
-    app.session.visibility.hidden_occurrences.hash(&mut visibility);
+    app.render_workspace.beads = super::shown_beads(app);
     let identity = Identity {
         document: Arc::downgrade(&app.session.doc),
         revision: app.session.revision,
         model: Arc::downgrade(&app.session.model.state()),
         moves: app.session.pending_moves.clone(),
-        visibility: visibility.finish(),
+        visibility: visibility(app),
         shot: app.render_workspace.view.name.clone(),
         request: request.as_ref().cloned().unwrap_or_else(|error| json!({"error":error})),
     };
@@ -485,7 +486,12 @@ fn tick_at(app: &mut SolveApp, ctx: &Context, now: f64) {
         state.attempted = true;
     }
     state.poll_pixels(ctx);
-    if !navigating && state.pending.is_none() && state.running.is_none() && state.draining.is_empty() && !state.attempted && now >= state.due {
+    if let Some(left_out) = state.running.as_mut().and_then(|job| job.welds_left_out.take()) {
+        super::tell_welds_left_out(app, left_out);
+    }
+    // (beads still being built: the picture would only wait for them, and is out of date once they are)
+    let hold = navigating || app.session.weld_beads_building();
+    if !hold && state.pending.is_none() && state.running.is_none() && state.draining.is_empty() && !state.attempted && now >= state.due {
         state.attempted = true;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(identity) = &state.identity {
@@ -555,14 +561,19 @@ pub(super) fn final_pending(app: &SolveApp) -> bool {
 pub(super) fn cancel_final(app: &mut SolveApp) -> bool {
     app.render_workspace.live.final_request.take().is_some()
 }
+/// What decides which bodies and welds a picture shows, and the welds' beads themselves.
+fn visibility(app: &SolveApp) -> u64 {
+    let mut visibility = std::collections::hash_map::DefaultHasher::new();
+    app.session.visibility.hidden_bodies.hash(&mut visibility);
+    app.session.visibility.hidden_occurrences.hash(&mut visibility);
+    app.render_workspace.beads.hash(&mut visibility);
+    visibility.finish()
+}
 fn picture_current(app: &SolveApp) -> bool {
     let state = &app.render_workspace.live;
     let Some(identity) = &state.identity else { return false };
     let Some(viewport) = app.viewport.rect.filter(|rect| rect.is_finite() && rect.is_positive()) else { return false };
     let [width, height] = size(app, super::shot::render_rect(app, viewport));
-    let mut visibility = std::collections::hash_map::DefaultHasher::new();
-    app.session.visibility.hidden_bodies.hash(&mut visibility);
-    app.session.visibility.hidden_occurrences.hash(&mut visibility);
     // Navigation runs after the frame's lifecycle tick. Check geometry/camera again before
     // picking or painting feedback, so this frame cannot overlay a new camera on old pixels.
     enabled(app)
@@ -572,7 +583,7 @@ fn picture_current(app: &SolveApp) -> bool {
         && identity.revision == app.session.revision
         && Weak::ptr_eq(&identity.model, &Arc::downgrade(&app.session.model.state()))
         && identity.moves == app.session.pending_moves
-        && identity.visibility == visibility.finish()
+        && identity.visibility == visibility(app)
         && identity.request.pointer("/settings/camera") == Some(&json!(app.cam))
         && identity.request.pointer("/settings/width").and_then(Value::as_u64) == Some(u64::from(width))
         && identity.request.pointer("/settings/height").and_then(Value::as_u64) == Some(u64::from(height))

@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.weld.smooth_edges": "Edges",
+    "ui.weld.smooth_edges.square": "Square",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "Rounded"
+  },
+  "ar": {
+    "ui.weld.smooth_edges": "الحواف",
+    "ui.weld.smooth_edges.square": "قائمة",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "مدورة"
+  },
+  "he": {
+    "ui.weld.smooth_edges": "קצוות",
+    "ui.weld.smooth_edges.square": "ישרים",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "מעוגלים"
+  },
+  "ja": {
+    "ui.weld.smooth_edges": "縁",
+    "ui.weld.smooth_edges.square": "直角",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "丸み"
+  },
+  "vi": {
+    "ui.weld.smooth_edges": "Mép",
+    "ui.weld.smooth_edges.square": "Vuông",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "Bo tròn"
+  },
+  "zh": {
+    "ui.weld.smooth_edges": "边缘",
+    "ui.weld.smooth_edges.square": "直角",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "圆角"
+  },
+  "de": {
+    "ui.weld.smooth_edges": "Kanten",
+    "ui.weld.smooth_edges.square": "Rechtwinklig",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "Abgerundet"
+  },
+  "ko": {
+    "ui.weld.smooth_edges": "가장자리",
+    "ui.weld.smooth_edges.square": "직각",
+    "ui.weld.smooth_edges.run_out": "45°",
+    "ui.weld.smooth_edges.rounded": "둥글게"
+  }
+}
