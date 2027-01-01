@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
-    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections,
-    intersections_within, touches_by_corner,
+    ConstraintKind, ConvexOffsetFit, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, SketchPatternKind, TwoCircles, Wire, WireSpace,
+    intersections, intersections_within, touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, measured_now, solve_current, unsolved};
@@ -8937,6 +8937,19 @@ fn place_stretched_ellipses(sk: &mut Sketch, axes: Vec<(usize, f64, Vec<(usize, 
     }
 }
 
+/// Whether the originals and every copy of `pattern` are among `curves` and `points`.
+fn whole_pattern_in(sk: &Sketch, pattern: &solidcraft_sketch::SketchPattern, curves: &[usize], points: &[usize]) -> bool {
+    !pattern.instances.is_empty()
+        && pattern
+            .entities
+            .iter()
+            .all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)) || sk.point_index(id).is_some_and(|pi| points.contains(&pi)))
+        && pattern.instances.iter().all(|inst| {
+            inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
+                && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
+        })
+}
+
 /// The driving lengths wholly inside a transformed selection scale with it. Keep formulas
 /// tied to their user parameters, and compensate references between scaled dimensions so a
 /// dimension such as `d1 / 2` does not get the factor twice.
@@ -8957,16 +8970,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
                 if c.param.is_none() && sk.is_closed_group_pattern(pattern) {
                     return false;
                 }
-                return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| {
-                    !pat.instances.is_empty()
-                        && pat.entities.iter().all(|id| {
-                            sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)) || sk.point_index(id).is_some_and(|pi| points.contains(&pi))
-                        })
-                        && pat.instances.iter().all(|inst| {
-                            inst.curves.iter().all(|id| sk.curve_index(id).is_some_and(|ci| curves.contains(&ci)))
-                                && inst.points.iter().all(|(_, q)| sk.point_index(q).is_some_and(|pi| points.contains(&pi)))
-                        })
-                });
+                return sk.patterns.iter().find(|p| p.id == *pattern).is_some_and(|pat| whole_pattern_in(sk, pat, curves, points));
             }
             let pts = sk.constraint_points(&c.kind);
             !pts.is_empty()
@@ -9004,7 +9008,85 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
         }
         doc.set_param(&name, &expression, None, None)?;
     }
+    scale_pattern_lengths(sk, doc, (curves, points), factor, &expressions)
+}
+
+/// The lengths of a rectangular pattern that no spacing dimension holds scale with it when its
+/// originals and all its copies are in the selection: an extent, a list of spacings, and the
+/// spacing that goes with an extent. `dimensions` are the parameters [`scale_dimensions`] scaled,
+/// so a length that reads one does not get the factor twice. A closed group scales the patterns
+/// it carries itself.
+fn scale_pattern_lengths(
+    sk: &mut Sketch,
+    doc: &solidcraft_doc::Document,
+    (curves, points): (&[usize], &[usize]),
+    factor: f64,
+    dimensions: &std::collections::BTreeMap<String, String>,
+) -> Result<()> {
+    let whole: Vec<usize> = sk
+        .patterns
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !sk.is_closed_group_pattern(&p.id) && !sk.pattern_has_open_seed_group(p) && whole_pattern_in(sk, p, curves, points))
+        .map(|(i, _)| i)
+        .collect();
+    let length = |expression: &str| {
+        let mut scaled = scaled_length(expression, factor);
+        for name in solidcraft_doc::expr::references(&scaled) {
+            if dimensions.contains_key(&name) {
+                scaled = solidcraft_doc::expr::rename_reference(&scaled, &name, &format!("({name} / {factor})"));
+            }
+        }
+        scaled
+    };
+    for index in whole {
+        let Some(pattern) = sk.patterns.get(index) else { continue };
+        let (mut kind, mut expressions) = (pattern.kind.clone(), pattern.expressions.clone());
+        let dimensioned = [false, true].map(|second| {
+            sk.constraints
+                .iter()
+                .any(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern: id, second: s, .. } if *id == pattern.id && *s == second))
+        });
+        let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, .. } = &mut kind else { continue };
+        // A spacing dimension of every direction with a copy along it: those have been scaled.
+        if [*count > 1, *count2 > 1].into_iter().zip(dimensioned).all(|(steps, dimensioned)| dimensioned || !steps) {
+            continue;
+        }
+        for ((value, key), dimensioned) in [(spacing, "spacing"), (spacing2, "spacing2")].into_iter().zip(dimensioned) {
+            if !dimensioned {
+                *value *= factor;
+            }
+            if let Some(expression) = expressions.get_mut(key) {
+                *expression = length(expression.as_str());
+            }
+        }
+        for expression in kind.row_expressions_mut() {
+            *expression = length(expression.as_str());
+        }
+        // The counts and places the scaled lengths come to, as the pattern's own command finds them.
+        solidcraft_doc::resolve_sketch_pattern_rows(&doc.param_values().0, &mut kind, &expressions)?;
+        if let Some(slot) = sk.patterns.get_mut(index) {
+            slot.expressions = expressions;
+        }
+        sk.update_pattern(index, kind)?;
+    }
     Ok(())
+}
+
+/// A length expression times `factor`: a plain number keeps its unit, and a formula stays one.
+fn scaled_length(expression: &str, factor: f64) -> String {
+    let text = solidcraft_doc::expr::without_formula_marker(expression).trim();
+    let (number, unit) = text.split_once(char::is_whitespace).map_or((text, ""), |(number, unit)| (number, unit.trim()));
+    match number.parse::<f64>() {
+        Ok(value) if value.is_finite() && matches!(unit, "" | "mm" | "cm" | "m" | "in" | "ft") => {
+            let exact = value * factor;
+            // Without the last digits' float noise, such as 7.700000000000001 for 7 times 1.1.
+            let tidy = (exact * 1e9).round() / 1e9;
+            let scaled = if (tidy - exact).abs() <= 1e-12 * exact.abs() { tidy } else { exact };
+            format!("{scaled} {unit}").trim_end().to_string()
+        }
+        _ => format!("({text}) * {factor}"),
+    }
 }
 
 /// The constraints that tie the points about to move to points that stay (a corner on the
