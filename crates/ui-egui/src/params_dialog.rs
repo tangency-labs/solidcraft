@@ -682,7 +682,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         resize = SIZE.edges(ui, side, panel.last_body_scrollbar(ui.ctx()));
     });
     if live_choice != live {
-        app.preferences.parameters_apply_live = live_choice;
+        crate::prefs::remember_send_choice(app, |p| p.parameters_apply_live = live_choice);
         if live_choice {
             apply_held(app, &mut d, &all);
         }
@@ -1142,6 +1142,10 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                 crate::scenario::publish_target_as(&format!("param:{}", r.name), &format!("param:{}", r.name), response.rect);
                 if self.salt == "fav" {
                     crate::scenario::publish_handle(&format!("param:favorite:{}", r.name), response.rect.center());
+                }
+                // The open box shows it through `complete`.
+                if !editing {
+                    crate::parameter_hover::show(ui, response, self.expression(r), is_text_param(r));
                 }
             }
             COMMENT => crate::scenario::publish_handle(&format!("param:comment:{}", r.name), response.rect.center()),
@@ -1849,7 +1853,11 @@ fn apply_live_checkbox(ui: &mut egui::Ui, live: &mut bool, status: Option<&str>)
 /// "Group model parameters by component" (#20648), remembered across sessions; off lists the model
 /// parameters flat, in listing order.
 fn group_checkbox(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut app.preferences.params_group_by_component);
+    let mut grouped = app.preferences.params_group_by_component;
+    let response = ui_kit::checkbox(ui, tr!("parameters.group_by_component"), &mut grouped);
+    if grouped != app.preferences.params_group_by_component {
+        crate::prefs::remember_send_choice(app, |p| p.params_group_by_component = grouped);
+    }
     crate::scenario::publish_handle("params:group_by_component", response.rect.center());
 }
 
@@ -2098,6 +2106,8 @@ struct Cache {
     doc_revision: u64,
     state: std::sync::Weak<solidcraft_engine::doc::ModelState>,
     all: Arc<Vec<Suggestion>>,
+    /// The parameters in `all`, for the value of one ([`with_parameter`]).
+    rows: Arc<Vec<solidcraft_engine::doc::ParamRow>>,
     /// How many parameters Down arrow lists (`Prefs::parameter_list_rows`).
     every: usize,
 }
@@ -2215,7 +2225,8 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
     publish_count::record();
     use solidcraft_engine::schema::parameters::CompletionKind;
     let mut seen = std::collections::HashSet::new();
-    let all = solidcraft_engine::cmd::completion_catalog(&app.session)
+    let (catalog, rows) = solidcraft_engine::cmd::completion_catalog(&app.session);
+    let all = catalog
         .into_iter()
         .filter(|s| seen.insert(s.text.clone()))
         .map(|s| {
@@ -2230,7 +2241,7 @@ pub fn publish(app: &mut SolveApp, ctx: &egui::Context) {
         })
         .collect();
     ctx.data_mut(|d| {
-        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), every });
+        d.insert_temp(cache_id(), Cache { doc: doc_weak, doc_revision, state: state_weak, all: Arc::new(all), rows: Arc::new(rows), every });
     });
 }
 
@@ -2287,6 +2298,13 @@ pub(crate) fn suggestions_for(ctx: &egui::Context, word: &str, explicit: bool) -
 pub(crate) fn every_parameter(ctx: &egui::Context) -> Vec<Suggestion> {
     let Some(cache) = ctx.data(|d| d.get_temp::<Cache>(cache_id())) else { return Vec::new() };
     cache.all.iter().filter(|s| matches!(s.kind.as_str(), "parameter" | "group")).take(cache.every).cloned().collect()
+}
+
+/// What `read` makes of the parameter called `name`; nothing while there is none, or the list is
+/// not made yet (see [`request_completions`]).
+pub(crate) fn with_parameter<R>(ctx: &egui::Context, name: &str, read: impl FnOnce(&solidcraft_engine::doc::ParamRow) -> R) -> Option<R> {
+    let rows = ctx.data(|d| d.get_temp::<Cache>(cache_id())).map(|c| c.rows)?;
+    rows.iter().find(|r| r.name == name).map(read)
 }
 
 /// Is `word` itself one of the known tokens (a parameter or dimension name, a constant or a

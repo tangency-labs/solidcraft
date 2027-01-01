@@ -35,6 +35,7 @@ fn nan() -> cad_values::Vec3 {
 /// Control cages: primitives, extrusion, projection, offsets and cubic tensor fits.
 pub mod form_cage {
     use super::{Result, refused};
+    use crate::stub::unanswered;
     use cad_values::Vec3;
 
     /// The most controls an editable cage may have (solidcore's bound).
@@ -158,6 +159,45 @@ pub mod form_cage {
         refused("Form smoothing")
     }
 
+    /// Where an inner point of an inset goes from the point on the outline it starts at.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum InsetWay {
+        /// Along the cage edge to this point.
+        Along(usize),
+        /// Into the four-sided face whose corner the point is: the corners after, opposite and before it.
+        Into([usize; 3]),
+    }
+
+    /// One inner point of an inset.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct InsetCut {
+        /// The point of the cage it starts at.
+        pub point: usize,
+        /// Where it goes from there.
+        pub way: InsetWay,
+    }
+
+    /// How far each inner point of an inset goes in.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum InsetWidth {
+        /// This share of every edge it moves along.
+        Share(f64),
+        /// This far along every edge it moves along, in mm.
+        Length(f64),
+    }
+
+    /// A width that leaves no room.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct NoRoom {
+        /// The width that would close the narrowest place.
+        pub limit: f64,
+    }
+
+    /// Refused: no kernel insets the faces of a cage.
+    pub fn inset_points(points: &[Vec3], cuts: &[InsetCut], width: InsetWidth) -> Result<std::result::Result<Vec<Vec3>, NoRoom>> {
+        refused("Form inset")
+    }
+
     /// Where interpolated points end.
     #[derive(Clone, Debug, PartialEq)]
     pub struct Interpolated {
@@ -216,7 +256,14 @@ pub mod form_cage {
     }
 
     /// Refused: no kernel places the rings of a bridge.
-    pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
+    pub fn bridge_rings(
+        points: &[Vec3],
+        faces: &[Vec<usize>],
+        strands: &[[usize; 2]],
+        joined: &[[usize; 2]],
+        segments: usize,
+        blend: f64,
+    ) -> Result<Vec<Vec3>> {
         refused("Form bridge")
     }
 
@@ -248,6 +295,11 @@ pub mod form_cage {
     /// Refused: no kernel offsets a limit surface.
     pub fn offset_limit(points: &[Vec3], rows: &[Vec<(usize, f64)>], aims: &[Vec3], distance: f64) -> Result<Vec<Vec3>> {
         refused("Form limit offset")
+    }
+
+    /// Unanswered: false.
+    pub fn face_opposite_ways(first: [Vec3; 2], second: [Vec3; 2]) -> bool {
+        unanswered("form_services::face_opposite_ways", false)
     }
 
     /// Refused: no kernel measures whether a face's corners lie on one line.

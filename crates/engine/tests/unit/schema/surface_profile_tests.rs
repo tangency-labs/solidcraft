@@ -23,6 +23,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "exact_regions",
+            "from",
             "name",
             "omit_construction",
             "participants",

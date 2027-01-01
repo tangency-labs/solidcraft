@@ -51,7 +51,6 @@ use crate::error::ignored;
 use crate::error::query::QueryFailure;
 use crate::geom::certified::{above, gamma};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::{coincidence_tol_3d, xsect_tol_3d_from_zones, zone_tol3d};
@@ -1156,7 +1155,7 @@ pub(super) fn proved_domain(
     b: &Brep,
     f: FaceId,
     scratch: &mut Option<Brep>,
-) -> Result<Option<(Extent2d, f64)>> {
+) -> Result<Option<(crate::geom::extent2d::Extent2d, f64)>> {
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
@@ -1207,12 +1206,6 @@ pub(super) fn proved_domain(
             }
         }
     }
-    Ok(face_zone_on(k, b, f, trims_on)?.map(|zone| (domain, zone)))
-}
-
-/// How far from its surface a point within the tolerances of face `f` of `b` can lie, its trims
-/// read on `trims_on`. `None` when a tolerance cannot be read.
-fn face_zone_on(k: &Kernel, b: &Brep, f: FaceId, trims_on: &Brep) -> Result<Option<f64>> {
     // the largest tolerance of the face, its edges and vertices, on `b` and where the trims
     // were read (a trim made there can have raised its edge's tolerance to cover it)
     let mut tol: f64 = 0.0;
@@ -1224,7 +1217,7 @@ fn face_zone_on(k: &Kernel, b: &Brep, f: FaceId, trims_on: &Brep) -> Result<Opti
     }
     // twice it: the trims the intersections make on `b` later, which may differ from those
     // made on the copy by up to their own raise of that tolerance, are covered too
-    Ok(Some(zone_tol3d(k, 2.0 * tol)))
+    Ok(Some((domain, zone_tol3d(k, 2.0 * tol))))
 }
 
 /// A box that holds every point of face `f` of `b` within the tolerances of the face, its edges
@@ -1258,18 +1251,9 @@ pub fn proved_face_box(
             x
         }));
     }
-    match plane_face_boundary(k, b, f, scratch)? {
-        Some(boundary) => plane_boundary_box(k, b, &boundary),
-        None => Ok(None),
-    }
-}
-
-/// The box of the hull `boundary` (of a face of `b` on a plane) spans, grown by its zone.
-fn plane_boundary_box(
-    k: &Kernel,
-    b: &Brep,
-    boundary: &PlaneFaceBoundary,
-) -> Result<Option<Extent3d>> {
+    let Some(boundary) = plane_face_boundary(k, b, f, scratch)? else {
+        return Ok(None);
+    };
     let mut held = Extent3d::new();
     for &p in &boundary.vertices {
         held.add_point(p);
@@ -1334,16 +1318,6 @@ pub(super) fn plane_face_boundary(
             None => return Ok(None),
         }
     };
-    plane_face_boundary_on(k, b, f, trims_on)
-}
-
-/// [`plane_face_boundary`] with the tolerances read on `b` and on `trims_on`.
-fn plane_face_boundary_on(
-    k: &Kernel,
-    b: &Brep,
-    f: FaceId,
-    trims_on: &Brep,
-) -> Result<Option<PlaneFaceBoundary>> {
     let Some(mut tol) = probe(fp2::tolerance(b, f))? else {
         return Ok(None);
     };
@@ -1392,41 +1366,6 @@ fn plane_face_boundary_on(
     }))
 }
 
-/// [`proved_face_box`] for selection on the body's current geometry, without making missing
-/// trims or a scratch copy. Curved faces keep their entire stored UV domain instead of
-/// narrowing it by trims. The same certified surface/curve bounds and tolerance margins are
-/// used; the result may be looser. No certificate means `None`.
-///
-/// # Errors
-/// A cancellation; other failures leave the box unproved.
-pub fn proved_face_box_as_stored(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
-    let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
-        return Ok(None);
-    };
-    if matches!(surface.kind(), SurfaceKind::Plane(_)) {
-        return match plane_face_boundary_on(k, b, f, b)? {
-            Some(boundary) => plane_boundary_box(k, b, &boundary),
-            None => Ok(None),
-        };
-    }
-    let bound = surface.procedural_definition().map_or(0.0, |d| d.bound());
-    if !(bound.is_finite() && bound >= 0.0) {
-        return Ok(None);
-    }
-    let Some(domain) = probe(fp2::uv_domain(b, f))? else {
-        return Ok(None);
-    };
-    let Some(Some(mut held)) = probe(surface.certified_bounding_box(k, &domain))? else {
-        return Ok(None);
-    };
-    let Some(zone) = face_zone_on(k, b, f, b)? else {
-        return Ok(None);
-    };
-    held.expand_absolute(zone);
-    held.expand_absolute(bound);
-    Ok(Some(held))
-}
-
 /// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
 /// when none is proved; for bounds over the face read from its surface's parameters
 /// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
@@ -1448,7 +1387,7 @@ pub(crate) fn proved_uv_box(
     b: &Brep,
     f: FaceId,
     scratch: &mut Option<Brep>,
-) -> Result<Option<Extent2d>> {
+) -> Result<Option<crate::geom::extent2d::Extent2d>> {
     let Some(Some(surface)) = probe(fp2::surface(b, f))? else {
         return Ok(None);
     };
@@ -1532,8 +1471,8 @@ fn trim_strips_outside(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    stored: &Extent2d,
-    inner: &Extent2d,
+    stored: &crate::geom::extent2d::Extent2d,
+    inner: &crate::geom::extent2d::Extent2d,
 ) -> Result<bool> {
     let (s0, s1, i0, i1) = (stored.min(), stored.max(), inner.min(), inner.max());
     let mid_v = 0.5 * (s0.y + s1.y);
@@ -1578,7 +1517,7 @@ fn trim_strips_outside(
 fn surface_box(
     k: &Kernel,
     surface: &Surface,
-    uv_domain: &Extent2d,
+    uv_domain: &crate::geom::extent2d::Extent2d,
     face_tolerance: f64,
 ) -> Result<Extent3d> {
     let missing = || SolidError::invalid_input(OP_FACE_BOX, "missing surface box");
@@ -2174,6 +2113,22 @@ pub fn point_on_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<Point3>> {
+    point_on_face_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_on_face`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written only where
+/// the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_on_face_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
     point_on_face_within(k, b, f, point, tolerance, Point3dClassifyOptions::default())
 }
 
@@ -2190,6 +2145,22 @@ pub fn point_on_face(
 pub fn point_within_face_outline(
     k: &Kernel,
     b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<Point3>> {
+    point_within_face_outline_edit(k, b.into(), f, point, tolerance)
+}
+
+/// [`point_within_face_outline`] on a B-rep lent as a [`BrepEdit`] (not upstream): it is written
+/// only where the classification makes a lazy edit ([`point_3d_classify_edit`]).
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_edit`].
+pub fn point_within_face_outline_edit(
+    k: &Kernel,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
@@ -2251,14 +2222,16 @@ pub fn point_inside_face_edit(
 /// [`point_on_face`] with the classification's loop options `opts`.
 fn point_on_face_within(
     k: &Kernel,
-    b: &mut Brep,
+    mut b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     tolerance: f64,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point3>> {
     let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
-    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+    let Some(uv) =
+        point_3d_classify_edit(k, b.reborrow(), f, point, tolerance, true, &mut pc, opts)?
+    else {
         return Ok(None);
     };
     if !matches!(
@@ -2267,7 +2240,7 @@ fn point_on_face_within(
     ) {
         return Ok(None);
     }
-    let surface = fp2::surface(b, f)?
+    let surface = fp2::surface(&b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
     let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
         return Ok(None);

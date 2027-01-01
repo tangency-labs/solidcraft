@@ -1042,6 +1042,7 @@ pub fn plane_sheet_face(plane: &crate::PlaneRef) -> Option<&str> {
     match plane {
         crate::PlaneRef::Face { name: Some(name), anchor: None, .. } if split_sheet_face_name(name).is_some() => Some(name),
         crate::PlaneRef::Offset { base, .. }
+        | crate::PlaneRef::Attached { base, .. }
         | crate::PlaneRef::ThroughPoint { base, .. }
         | crate::PlaneRef::AtAngle { base, .. }
         | crate::PlaneRef::Flipped { base, .. } => plane_sheet_face(base),
@@ -1135,6 +1136,54 @@ impl PolyRegion {
     pub(crate) fn contains(&self, p: Vec2) -> bool {
         self.outer.0.contains(p) && self.outer.1.contains(p) && !self.holes.iter().any(|(b, h)| b.contains(p) && h.contains(p))
     }
+}
+
+/// The most holes one perforation field lays out in the flat. Its grid is walked hole by hole, and
+/// every use of the flat (the flat pattern, the DXF, a measure) holds every hole, so a pitch tiny
+/// beside the flat would otherwise run for hours and ask for gigabytes. Sheets of nine million holes are used and stay in:
+/// measured in the `ci` profile, such a field took 16 s and 1.7 GB to measure and 29 s and 4 GB to write as DXF (a 1 GB file),
+/// and one of 20 million holes took 35 s and 3.7 GB, then 64 s and 8.9 GB.
+pub const MAX_PERFORATION_HOLES: f64 = 10_000_000.0;
+
+/// The refusal for a field that lays out more holes than [`MAX_PERFORATION_HOLES`].
+pub fn perforation_too_many() -> String {
+    format!(
+        "a perforation with this pitch lays out too many holes for one sheet, which takes {:.0}: give it a wider pitch, or an outline that covers less of the flat",
+        MAX_PERFORATION_HOLES
+    )
+}
+
+/// The most grid places one perforation field walks, the empty ones included. A frame or an L shape walks the air
+/// inside its bounding box without holding a hole there, so this is far above [`MAX_PERFORATION_HOLES`].
+const MAX_PERFORATION_PLACES: f64 = 100_000_000.0;
+
+/// Whether the field `p` on the flat `regions` is too large to lay out: its holes, estimated as the material inside
+/// the field over the area one hole takes, pass [`MAX_PERFORATION_HOLES`], or its grid over the flat's bounding box
+/// (or the outline's part of it) has more places than [`MAX_PERFORATION_PLACES`]. A quick sum, made before any hole
+/// is laid out.
+pub fn perforation_over_limit(regions: &[Region2], p: &SheetPerforation) -> bool {
+    let bounds = |regions: &[Region2]| regions.iter().map(|r| PolyRegion::from_region(r).outer.0).fold(Aabb2::EMPTY, |all, one| all.union(&one));
+    let mut field = bounds(regions);
+    if let Some(outline) = &p.outline {
+        field = field.intersection(&bounds(outline));
+    }
+    if field.is_empty() || !(p.pitch > 0.0) {
+        return false;
+    }
+    // A staggered field's rows are 0.866 pitches apart (a hair less, so the sums err high).
+    let row = if p.square { p.pitch } else { p.pitch * 0.866 };
+    let size = field.size();
+    let (wide, high) = (size.x, size.y);
+    let places = (wide / p.pitch + 1.0) * (high / row + 1.0);
+    if places <= MAX_PERFORATION_HOLES {
+        return false;
+    }
+    // The holes of a loop run clockwise, so their areas are negative.
+    let material = |regions: &[Region2]| {
+        regions.iter().map(|r| r.outer.signed_area().abs() - r.holes.iter().map(|h| h.signed_area().abs()).sum::<f64>()).sum::<f64>()
+    };
+    let area = p.outline.as_deref().map_or(f64::INFINITY, material).min(material(regions));
+    places > MAX_PERFORATION_PLACES || area / (p.pitch * row) > MAX_PERFORATION_HOLES
 }
 
 /// Hole centers of a perforation field (#732) on a flat `regions`: a staggered (60°, odd rows

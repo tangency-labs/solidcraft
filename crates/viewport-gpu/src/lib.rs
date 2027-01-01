@@ -17,6 +17,7 @@
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
+use cad_geom::affine::{homogeneous_about, near_point};
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -789,14 +790,15 @@ fn pack_at(plans: &[&dyn DisplayPlan], origin: Vec3) -> Result<PackedPlans> {
                 head[6] = word(data.len())?;
                 data.extend(knots[1].iter().map(|k| *k as f32));
                 head[7] = word(data.len())?;
-                if shift == Vec3::ZERO {
-                    data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
-                } else {
-                    data.extend(
-                        ctrl.iter().flat_map(|h| {
-                            [(h[0] - h[3] * shift.x) as f32, (h[1] - h[3] * shift.y) as f32, (h[2] - h[3] * shift.z) as f32, h[3] as f32]
-                        }),
-                    );
+                let shifted = if shift == Vec3::ZERO { None } else { Some(homogeneous_about(ctrl, [shift.x, shift.y, shift.z])) };
+                let local = shifted.as_deref().unwrap_or(ctrl);
+                match near_point(local) {
+                    Some(o) => {
+                        data.extend(homogeneous_about(local, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        head[8] = word(data.len())?;
+                        data.extend(o.map(|x| x as f32));
+                    }
+                    None => data.extend(local.iter().flat_map(|h| h.map(|x| x as f32))),
                 }
             }
             PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
@@ -804,15 +806,16 @@ fn pack_at(plans: &[&dyn DisplayPlan], origin: Vec3) -> Result<PackedPlans> {
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
                 // Rebase the local profile around its revolution origin so the Rodrigues step
-                // runs near zero, then fold `R * origin + t - shift` into the transform in f64.
-                let local_shift = if shift == Vec3::ZERO || !origin.is_finite() { Vec3::ZERO } else { origin };
+                // runs near zero (also when far from world origin with no render shift), then
+                // fold `R * local_shift + t - shift` into the transform in f64.
+                let local_shift = if origin.is_finite() && (shift != Vec3::ZERO || near_point(profile.ctrl).is_some()) { origin } else { Vec3::ZERO };
                 let (k, c) = push_curve(&mut data, &profile, local_shift)?;
                 head[5] = k;
                 head[7] = c;
                 head[8] = word(data.len())?;
                 push3(&mut data, origin - local_shift);
                 push3(&mut data, axis);
-                if shift == Vec3::ZERO {
+                if shift == Vec3::ZERO && local_shift == Vec3::ZERO {
                     data.extend(transform.iter().flatten().map(|x| *x as f32));
                 } else {
                     let s = [shift.x, shift.y, shift.z];

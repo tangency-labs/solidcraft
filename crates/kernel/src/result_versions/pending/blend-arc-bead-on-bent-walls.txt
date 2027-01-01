@@ -1,1 +1,0 @@
-blend: a weld bead with a convex or concave face on a face that is no plane and no outside of a cylinder, cone or sphere (a saddle, a dished head, a loft, a bore, a torus) is built where its arc is proved clear of the face, where it was refused

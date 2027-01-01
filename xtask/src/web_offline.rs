@@ -223,9 +223,26 @@ mod tests {
         let web = &manifest["profile"]["web-release"];
         assert_eq!(web["inherits"].as_str(), Some("release"));
         assert_eq!(web["opt-level"].as_str(), Some("s"));
-        // Geometry, the sketch solver and drawing stay optimised for speed.
-        for name in ["solidcore", "solidcraft-kernel", "solidcraft-sketch", "solidcraft-render"] {
+        // Geometry, the sketch solver, rendering, libm and UI drawing stay optimised for speed.
+        for name in [
+            "solidcore",
+            "solidcore-kernel",
+            "solidcore-blend",
+            "solidcore-tess",
+            "solidcore-hlr",
+            "solidcraft-kernel",
+            "solidcraft-kernel-solidcore",
+            "solidcraft-sketch",
+            "solidcraft-render",
+            "libm",
+            "egui",
+            "epaint",
+            "emath",
+        ] {
             assert_eq!(web["package"][name]["opt-level"].as_integer(), Some(3), "{name}");
         }
+        assert_eq!(web["package"]["cad-values"]["opt-level"].as_str(), Some("s"));
+        assert_eq!(web["package"]["*"]["opt-level"].as_str(), Some("z"));
+        assert_eq!(web["codegen-units"].as_integer(), Some(2));
     }
 }

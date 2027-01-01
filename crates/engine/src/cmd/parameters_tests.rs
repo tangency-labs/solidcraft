@@ -1174,6 +1174,25 @@ fn a_text_with_its_own_quotes_or_a_space_at_an_end_exports_so_an_import_gives_it
     }
 }
 
+/// A comment keeps the spaces at its ends through `parameters.export` and `parameters.import`, in
+/// the default table and in the one with the model's own values (#41986).
+#[test]
+fn a_comment_keeps_the_spaces_at_its_ends_through_an_export_and_import() {
+    let comments = ["  indented ", " start", "end ", "   ", "\u{a0}no-break\u{a0}", " a, b ", " =x ", "plain"];
+    let mut s = Session::default();
+    for (i, comment) in comments.iter().enumerate() {
+        run(&mut s, "parameters.add", json!({"name": format!("p{i}"), "expression": "1", "comment": comment}));
+    }
+    let of = |s: &Session| s.doc.param_rows().into_iter().map(|r| r.comment).collect::<Vec<_>>();
+    assert_eq!(of(&s), comments);
+    for export in [json!({"format": "csv"}), json!({"format": "csv", "include_model": true}), json!({"format": "json"})] {
+        let text = run(&mut s, "parameters.export", export.clone())["text"].as_str().unwrap_or_default().to_string();
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        assert_eq!(of(&t), comments, "{export}: {text}");
+    }
+}
+
 /// A long text with many apostrophes and a space at its end, typed inside double quotes, is
 /// exported inside double quotes too. Exported inside single quotes, each apostrophe would be
 /// doubled, and the import would refuse the export as longer than 4096 bytes.
@@ -3128,7 +3147,12 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
     assert_eq!(rewritten("w + 1 + max(30 mm, 1)"), None);
     assert_eq!(rewritten("max(w, 1) + 2"), None);
     assert_eq!(rewritten("w + 2*3"), None);
+    assert_eq!(rewritten("w + 1/8*3"), None);
     assert_eq!(rewritten("w * -2 + 20").as_deref(), Some("w * -2 + 20 mm"));
+    // A fraction is one number (#43694), where it is added and not where it scales.
+    assert_eq!(rewritten("w + 1/8").as_deref(), Some("w + 1/8 mm"));
+    assert_eq!(rewritten("1/8 + w * 1/2 - 3 / 4").as_deref(), Some("1/8 mm + w * 1/2 - 3 / 4 mm"));
+    assert_eq!(rewritten("(w + 2 1/8) * 2").as_deref(), Some("(w + 2 1/8 mm) * 2"));
     assert_eq!(rewritten("w + max(30 mm, w * 2) + 1").as_deref(), Some("w + max(30 mm, w * 2) + 1 mm"));
 
     let mut s = Session::default();
@@ -3140,6 +3164,16 @@ fn a_unit_change_writes_a_length_only_when_it_reads_the_same_in_every_unit() {
         run(&mut s, "document.units", json!({"units": unit}));
         assert!(rel(volume(&mut s), before) < 1e-9, "{unit}: {}", volume(&mut s));
     }
+
+    // From an inch design, where `w + 1/8` is 0.44 in: it was 8.125 mm after the change.
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"length": "w + 1/8", "width": 1, "height": 1}));
+    let before = volume(&mut s);
+    assert!(rel(before, 11.175 * 25.4 * 25.4) < 1e-9, "{before}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "{}", volume(&mut s));
 }
 
 /// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
@@ -3764,6 +3798,37 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     // The same through `changes`.
     let many = run(&mut s, "parameters.change", json!({"changes": {"G": "8 mm"}}));
     assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
+}
+
+/// A mate that was saved failing or in conflict is no news of the first change after the design is
+/// opened, whose joints nothing has solved yet (#43993); one that this change breaks is.
+#[test]
+fn the_first_change_after_opening_names_only_the_mates_it_breaks() {
+    let mut s = Session::default();
+    plate_and_block(&mut s, "5 mm");
+    second_mate(&mut s, "10 mm - G");
+    run(&mut s, "parameters.add", json!({"name": "other", "expression": "1 mm"}));
+    let reopened = |s: &Session| Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let first_changes = [
+        ("parameters.change", json!({"name": "other", "expression": "2 mm"})),
+        ("parameters.change", json!({"changes": {"other": "2 mm"}})),
+        ("parameters.import", json!({"text": "name,expression\nother,2 mm\n"})),
+    ];
+    let broke = run(&mut reopened(&s), "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert_eq!(broke["mate_warnings"].as_array().map(Vec::len), Some(1), "{broke}");
+    let mut in_conflict = reopened(&s);
+    run(&mut in_conflict, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
+    assert!(!in_conflict.joint_issues().conflicts.is_empty());
+    let mut failing = reopened(&s);
+    let plate = failing.doc.features[0].id;
+    run(&mut failing, "timeline.suppress", json!({"feature": plate, "suppressed": true}));
+    assert!(!failing.joint_issues().errors.is_empty());
+    for saved in [&in_conflict, &failing] {
+        for (command, params) in &first_changes {
+            let r = run(&mut reopened(saved), command, params.clone());
+            assert!(r.get("mate_warnings").is_none(), "{command} {params}: {r}");
+        }
+    }
 }
 
 #[test]
@@ -4455,4 +4520,41 @@ fn a_dimensions_first_point_stays_when_the_edit_turns_the_step_beside_it() {
     let (a, b) = (sketch.points[a].pos, sketch.points[b].pos);
     assert!((a.x - 35.0).abs() < 1e-6 && (a.y - 5.0).abs() < 1e-6, "{a:?}");
     assert!((b.x - 35.0).abs() < 1e-6 && (b.y - 13.0).abs() < 1e-6, "{b:?}");
+}
+
+/// An imported value moves a sketch as the same value typed in Parameters does: a rounded
+/// corner keeps its sides and a negative distance flips to the other side.
+#[test]
+fn an_imported_value_moves_a_sketch_as_a_change_does() {
+    let fillet: &[(&str, Value)] = &[
+        ("parameters.add", json!({"name": "R", "expression": "4 mm"})),
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 10], [50, 10], [50, 40]], "ids": ["a", "b"]})),
+        ("sketch.fillet", json!({"point": "a.end", "radius": "R"})),
+    ];
+    let distance: &[(&str, Value)] = &[
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[10, 0], [10, 50]], "ids": ["ref"]})),
+        ("sketch.constraint.fix", json!({"entities": ["ref"]})),
+        ("sketch.point", json!({"point": [30, 20], "id": "p"})),
+        ("sketch.dimension", json!({"entities": ["p", "ref"], "value": "20"})),
+    ];
+    for (setup, name, value) in [(fillet, "R", "10"), (distance, "d1", "-15")] {
+        let solve = |command: &str, params: Value| {
+            let mut s = Session::default();
+            for (command, params) in setup {
+                run(&mut s, command, params.clone());
+            }
+            let sketch = s.active_sketch.unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, command, params);
+            s.doc.sketch(sketch).unwrap().points.iter().map(|p| (p.id.clone(), p.pos)).collect::<Vec<_>>()
+        };
+        let changed = solve("parameters.change", json!({"name": name, "expression": value}));
+        let imported = solve("parameters.import", json!({"text": format!("name,unit,expression\n{name},mm,{value}\n")}));
+        assert_eq!(imported.len(), changed.len(), "{name} = {value}");
+        for ((id, at), (_, want)) in imported.iter().zip(&changed) {
+            assert!(at.dist(*want) < 1e-6, "{name} = {value}: {id} at {at:?}, a change puts it at {want:?}");
+        }
+    }
 }

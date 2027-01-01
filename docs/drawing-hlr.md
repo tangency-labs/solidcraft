@@ -25,6 +25,8 @@ hidden_lines(&[Prepared], &[Placement], &View, &Options, &cancel) -> Result<Draw
   its trim and classifies each edge as sharp, tangent or seam. `Prepared::report` says
   what it found: surfaces and curves by kind, tangent and seam edges, faces whose trim is
   unsupported, freeform faces and the largest boundary chord error.
+- `prepare_face(&Brep, face, prior, &Options)` prepares a body only for the `silhouettes` of one
+  face, with the same result for that face. Its body is not for `hidden_lines`.
 - A `Placement` puts a prepared body in the scene: `world = rotation * local +
   translation`, the rotation given by its columns. Several placements may share one
   prepared body. A placement that is not a proper rotation (a mirror, a scale) is refused

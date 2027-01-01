@@ -67,6 +67,12 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// Instead of `quality`: one chord tolerance for every body, in mm, from 0.001 to 1000 (the
+    /// farthest a facet may stand off a curved face; coarser gives fewer triangles). Refused with
+    /// `quality`. Default: none, `quality` decides.
+    #[serde(default, deserialize_with = "super::file::chord_mm")]
+    #[schemars(schema_with = "super::file::chord_schema")]
+    pub chord: Option<f64>,
     /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
     /// face's boundary alone; a box is 12 triangles). Default: shaped.
     #[serde(default)]
@@ -89,6 +95,12 @@ pub struct SaveMeshKeys {
     /// this says. Default: false.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// True lays the parts out beside each other in rows, 5 mm apart and each standing on Z = 0, so
+    /// none lies over another: on its print face if it has one, unless `lay_on_print_faces` is
+    /// false. An object with parts (`objects: component`) is laid out as one. The design itself is not
+    /// changed. Default: false, every body where it lies.
+    #[serde(default)]
+    pub side_by_side: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,
@@ -369,12 +381,16 @@ pub struct SaveMeshResult {
     pub bytes: usize,
     /// The format written: StlBinary, StlAscii, ThreeMf or ThreeMfTagged.
     pub format: String,
-    /// With `slicer` or `lay_on_print_faces` only: the bodies that were saved laid on their print face.
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: the bodies that were saved laid on
+    /// their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
-    /// With `slicer` or `lay_on_print_faces` only: a warning for each body that has a print face but
-    /// was saved as it lies, and for each face the mesh path left short of its smallest angle or
-    /// chord tolerance (led by its body's name).
+    /// With `side_by_side` only: how the parts were laid out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_by_side: Option<Box<super::print_face::SideBySide>>,
+    /// With `slicer`, `lay_on_print_faces` or `side_by_side` only: a warning for each body that has a
+    /// print face but was saved as it lies, for each part that was not laid out, and for each face
+    /// the mesh path left short of its smallest angle or chord tolerance (led by its body's name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     /// The bodies left out because they could not be meshed (each also has a line in `warnings`).

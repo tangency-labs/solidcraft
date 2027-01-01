@@ -198,6 +198,44 @@ fn far_origin_rebases_scene_ground_section_and_invalidates_caches() {
 }
 
 #[test]
+fn far_origin_rebases_sketch_grid_and_invalidates_key() {
+    let origin = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.ui.show_grid = true;
+    app.run("sketch.create", json!({"plane": {"origin": [origin.x, origin.y, origin.z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap();
+    app.cam = Camera { target: origin, distance: 1.6, pitch: 0.7, yaw: -0.8, fov: 0.0, ..Default::default() };
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(render_origin(&app), origin);
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(256.0, 256.0));
+    let proj = projection(&app, rect);
+    let place = GridPlace::new(&app, &proj).expect("the sketch grid is on");
+    let render_cam = proj.cam.shifted(origin);
+    let render_vp = render_cam
+        .view_proj_bounds(1.0, &solidcraft_engine::render::view_bounds(&Aabb3 { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) }));
+    let picture = Picture { vp: render_vp, size_px: [256.0, 256.0] };
+    refresh_grid_scene(&mut app, &proj, &picture);
+    assert_ne!(app.viewport.grid_key, 0);
+    let drawn = app.viewport.grid_slot.lock().unwrap().clone().expect("grid scene");
+    assert_eq!(drawn.origin, origin);
+    assert!(!drawn.under.is_empty(), "origin-relative culling must keep the visible sketch grid");
+    for line in drawn.under.as_chunks::<{ crate::gpu::LINE_SIZE }>().0 {
+        for i in [0, 4, 8, 12, 16, 20] {
+            let coord = f32::from_le_bytes(line[i..i + 4].try_into().unwrap());
+            assert!(coord.abs() < place.fade.end as f32 + 10.0, "expected shifted grid vertex near zero, got {coord}");
+        }
+    }
+
+    let far_key = place.key(&app, &picture, [[0; 4]; 2]);
+    app.cam.target = Vec3::ZERO;
+    let cam = app.cam;
+    sync_render_origin(&mut app, &cam);
+    assert_eq!(app.viewport.grid_key, 0, "changing render origin must invalidate the cached grid key");
+    assert_ne!(place.key(&app, &picture, [[0; 4]; 2]), far_key);
+}
+
+#[test]
 fn view_scenes_swap_preserves_each_tiles_render_origin() {
     let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
     let far = Vec3::new(100_000.0, -200_000.0, 50_000.0);

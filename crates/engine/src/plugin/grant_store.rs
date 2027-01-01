@@ -23,7 +23,7 @@ pub const FOLDER: &str = ".grants";
 /// The most records read, as many as preferences keep.
 pub const MAX_RECORDS: usize = 256;
 /// The largest record read.
-const MAX_RECORD_BYTES: u64 = 64 << 10;
+const MAX_RECORD_BYTES: u64 = 1 << 20;
 /// The most folder entries looked at while reading the store.
 const MAX_ENTRIES: usize = 1024;
 

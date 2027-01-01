@@ -1071,6 +1071,14 @@ pub struct Stitch<'c> {
     /// Two loose copies of each known shared edge, in both directions. Only the
     /// solid stitch uses these pairs: it neither splits nor squeezes the edges.
     pub(crate) edge_pairs: Option<&'c BTreeMap<EdgeId, EdgeId>>,
+    /// Not upstream (#37170): where a squeeze leaves its kept vertex short of the edge ends
+    /// moved onto it, the vertex's tolerance grows to state the gap once, when the stitch
+    /// ends ([`Stitch::state_squeezed`]; default `FALSE`; the Sew at a requested gap limit
+    /// sets it). Construction stitches leave the squeeze as upstream's.
+    pub(crate) state_squeezed_gaps: bool,
+    /// Not upstream (#37170): the vertices squeezed edges' ends now stand at, each with a
+    /// bound on how far those ends came, until [`Stitch::state_squeezed`].
+    squeezed: Vec<(VertexId, f64)>,
     /// Not upstream (tangency-labs/solidcraft#38412): the faces to join at their seam before any
     /// other pair is, where more than two sheets end on one curve and the order the edges are
     /// stored in would choose; empty by default, and then the gluing is upstream's.
@@ -1211,8 +1219,14 @@ impl<'c> Stitch<'c> {
         wire: Option<&[EdgeId]>,
         scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
+        // (not upstream, #37170: a squeeze's ends at `delete` go on to `keep`)
+        let carried = if self.squeezed.iter().any(|&(v, _)| v == delete) {
+            Some(vertex::point(b, keep)?.distance(vertex::point(b, delete)?))
+        } else {
+            None
+        };
         if let Some(edits) = self.edits.as_deref_mut() {
-            edits.glue_vertices(k, b, keep, delete, wire)
+            edits.glue_vertices(k, b, keep, delete, wire)?;
         } else if let Some(env) = scope {
             crate::topology::brep::p3::ready_for_next_edit(b, env);
             crate::topology::brep::p5::glue_with_notifications(
@@ -1222,10 +1236,49 @@ impl<'c> Stitch<'c> {
                 Some(delete),
                 wire,
                 Some(env),
-            )
+            )?;
         } else {
-            glue_vertices(k, b, keep, delete, wire)
+            glue_vertices(k, b, keep, delete, wire)?;
         }
+        if let Some(distance) = carried {
+            self.carry_squeezed(delete, keep, distance);
+        }
+        Ok(())
+    }
+    /// Not upstream (#37170): the squeezed ends at `from` are now at `to`, `distance` away.
+    fn carry_squeezed(&mut self, from: VertexId, to: VertexId, distance: f64) {
+        for (v, moved) in &mut self.squeezed {
+            if *v == from {
+                *v = to;
+                *moved += distance;
+            }
+        }
+    }
+    /// Not upstream (#37170): at the end of a stitch, each vertex a squeeze left short of
+    /// its edge ends grows to state the gap ([`vertex::cover_squeezed_ends`]). A vertex
+    /// whose tolerance already covers its ends, as the stitch's joins leave most, keeps it.
+    /// Stating the gap at the squeeze instead would let a later vertex glue add its
+    /// distance on top, and a later cut near the corner would be refused.
+    ///
+    /// # Errors
+    ///
+    /// `outcome`'s; [`SolidError::NotFound`] for a dangling id.
+    pub(crate) fn state_squeezed<T>(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        outcome: Result<T>,
+    ) -> Result<T> {
+        let squeezed = core::mem::take(&mut self.squeezed);
+        if outcome.is_ok() {
+            for (v, moved) in squeezed {
+                // (a vertex removed since, with its faces, has nothing to state)
+                if b.vertex(v).is_ok() {
+                    vertex::cover_squeezed_ends(k, b, v, moved)?;
+                }
+            }
+        }
+        outcome
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_remove_faces(
@@ -1307,7 +1360,9 @@ impl<'c> Stitch<'c> {
     /// final trims and faces: each live edge's tolerance is raised to cover the proved
     /// distance of its curve from each face a join gave it that holds none of its trims
     /// ([`crate::topology::edgeuse::p3::cover_joined_faces`]). A trim set or fitted after the
-    /// join raised the tolerance for its own face when it was set, so only trimless faces
+    /// join raised the tolerance for its own face when it was set, and one the edge brought
+    /// into the stitch is covered by the stitch's entry points
+    /// ([`crate::topology::edgeuse::p3::cover_joined_trims`]), so only trimless faces
     /// are covered here, against the faces and curve the operation ends with. `outcome` is
     /// the operation's; after a failure the covers still run (the joins made stand), unless
     /// it was cancelled or unported, and the failure is returned.
@@ -1370,15 +1425,33 @@ impl<'c> Stitch<'c> {
         keep: VertexId,
         scope: Option<&mut edge::NotifyEnv<'_>>,
     ) -> Result<()> {
+        // Not upstream (#37170): the other vertex's edges now end at `keep`, a squeezed
+        // edge's length away; [`Stitch::state_squeezed`] states that gap if it is left.
+        let gone = match e {
+            Some(e) if self.state_squeezed_gaps => edge::other_vertex(b, e, Some(keep))?,
+            _ => None,
+        };
+        let moved = match gone {
+            Some(gone) => {
+                let distance = vertex::point(b, keep)?.distance(vertex::point(b, gone)?);
+                Some((gone, distance, distance + vertex::tolerance(b, gone)?))
+            }
+            None => None,
+        };
         if let Some(edits) = self.edits.as_deref_mut() {
-            edits.squeeze_edge(k, b, e, keep)
+            edits.squeeze_edge(k, b, e, keep)?;
         } else if let Some(env) = scope {
             let e = e.ok_or_else(|| null_defect(SQUEEZE_OP, NO_SQUEEZE_EDGE))?;
             crate::topology::brep::p3::ready_for_next_edit(b, env);
-            crate::topology::brep::p3::squeeze_edge(k, b, env, e, keep)
+            crate::topology::brep::p3::squeeze_edge(k, b, env, e, keep)?;
         } else {
-            squeeze_edge_to(k, b, e, keep)
+            squeeze_edge_to(k, b, e, keep)?;
         }
+        if let Some((gone, distance, moved)) = moved {
+            self.carry_squeezed(gone, keep, distance);
+            self.squeezed.push((keep, moved));
+        }
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn edit_split_edge(
@@ -1476,6 +1549,8 @@ impl<'c> Stitch<'c> {
             strict_tolerance: false,
             keep_edge_ends: false,
             edge_pairs: None,
+            state_squeezed_gaps: false,
+            squeezed: Vec::new(),
             join_first: Vec::new(),
             report_gaps: None,
             pending_covers: Vec::new(),
