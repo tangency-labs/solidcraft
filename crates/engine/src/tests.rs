@@ -17548,15 +17548,52 @@ mod naming {
         run(s, "solid.extrude", json!({"sketch": "N", "distance": 10, "operation": "cut", "name": "Notch"}));
     }
 
-    /// The notch leaves the filleted edge in two pieces: neither is the edge, so the fillet fails,
-    /// asking for its edge again, and never rounds the piece nearest the pick.
+    /// The notch leaves the filleted edge in two pieces. The whole edge was picked, so the fillet
+    /// takes both, never the piece nearest the pick alone (#41229).
     #[test]
-    fn a_split_edge_fails_the_fillet_asking_for_the_edge_again() {
+    fn a_split_edge_keeps_the_fillet_on_both_pieces() {
         let mut s = block();
         run(&mut s, "timeline.roll_to", json!({"feature": "Hole"}));
         notch(&mut s, [36.0, 12.0], [44.0, 18.0]);
         run(&mut s, "timeline.roll_to", json!({}));
-        assert_eq!(reselect(&s, "Round").as_deref(), Some("F2:side:l2|F2:top"));
+        assert_eq!(reselect(&s, "Round"), None);
+        // The block less the hole and the 4 x 6 x 10 notch, and the strip along 24 of the 30 mm.
+        let want = 12000.0 - std::f64::consts::PI * 160.0 - 240.0 - STRIP * 24.0 / 30.0;
+        assert!((volume(&mut s) - want).abs() < 0.1, "{} {want}", volume(&mut s));
+    }
+
+    /// A pocket and a boss over the middle of the filleted edge leave the same two pieces (#41229).
+    #[test]
+    fn a_pocket_or_a_boss_over_the_edge_keeps_the_fillet_on_both_pieces() {
+        // Of the 8 x 6 x 8 box, 4 x 6 x 4 mm are inside the block: the pocket takes them, the boss
+        // adds the rest.
+        for (operation, change) in [("cut", -96.0), ("join", 384.0 - 96.0)] {
+            let mut s = block();
+            run(&mut s, "timeline.roll_to", json!({"feature": "Hole"}));
+            run(&mut s, "solid.box", json!({"corner": [36, 12, 6], "length": 8, "width": 6, "height": 8, "operation": operation}));
+            run(&mut s, "timeline.roll_to", json!({}));
+            assert_eq!(reselect(&s, "Round"), None, "{operation}");
+            let want = 12000.0 - std::f64::consts::PI * 160.0 + change - STRIP * 24.0 / 30.0;
+            assert!((volume(&mut s) - want).abs() < 0.1, "{operation}: {} {want}", volume(&mut s));
+        }
+    }
+
+    /// A hole that grows through the filleted edge gives the part that picking both pieces makes.
+    #[test]
+    fn a_hole_grown_through_the_edge_keeps_the_fillet_on_both_pieces() {
+        let plate = |radius: &str, edges: Value| {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "r", "expression": radius}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 12, "corner": [0, 0, 0]}));
+            run(&mut s, "solid.cylinder", json!({"base": [30, 20, -5], "radius": "r", "height": 30, "operation": "cut"}));
+            run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 3, "name": "Round"}));
+            s
+        };
+        let mut grown = plate("4", json!([[40, 20, 12]]));
+        run(&mut grown, "parameters.change", json!({"name": "r", "expression": "11"}));
+        assert_eq!(reselect(&grown, "Round"), None);
+        let mut picked = plate("11", json!([[40, 5, 12], [40, 35, 12]]));
+        assert!((volume(&mut grown) - volume(&mut picked)).abs() < 1e-6, "{} {}", volume(&mut grown), volume(&mut picked));
     }
 
     /// A fillet on a piece of a split edge, its notch then suppressed: the edge is whole again, and
