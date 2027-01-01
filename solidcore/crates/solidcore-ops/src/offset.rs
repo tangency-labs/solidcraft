@@ -891,8 +891,8 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// is not made a second time.
 ///
 /// A dome of which a part is open keeps its rim there as far as the splits beside that part; where a
-/// shell with such a rim is refused, it is made as it was before those were kept
-/// ([`crate::session::settling_split_rims`], solidcraft#46125). A caller under [`Contract::Closed`]
+/// shell with such a rim is refused, it is made by the next way, at last as it was before those were
+/// kept ([`crate::session::settling_split_rims`], solidcraft#46125). A caller under [`Contract::Closed`]
 /// asks for that around its own check too.
 ///
 /// A shell the validity check refuses that left a hair of an offset closing to a point is made once
@@ -1036,7 +1036,7 @@ pub fn shell_noted(
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
-        k.split_rims.take(crate::session::takes_split_rims());
+        k.split_rims.begin(crate::session::split_rim_way());
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
         } else {
@@ -1049,9 +1049,10 @@ pub fn shell_noted(
         if k.narrow_gaps.met() {
             crate::session::note_narrow_gaps();
         }
-        if k.split_rims.take(false) {
-            crate::session::note_split_rims();
+        if let Some(next) = k.split_rims.take_next() {
+            crate::session::note_split_rim(next);
         }
+        k.split_rims.begin(solidcore::kernel::SplitRim::default());
         k.narrow_gaps
             .close(solidcore::kernel::GapClosing::default());
         match made {

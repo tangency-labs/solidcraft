@@ -2015,23 +2015,53 @@ impl WholeRims {
     }
 }
 
-/// Not upstream (tangency-labs/solidcraft#46125): whether a shell takes a split past which an open
-/// dome goes on, closed or open, for an end of the dome's rim, and whether the shell it made has such
-/// a rim. Only a caller that makes the shell again where it does not stand asks for it
-/// (`solidcore_ops::session::settling_split_rims`): what was made before such rims were taken is then
+/// Not upstream (tangency-labs/solidcraft#46125): how an inward shell takes the rim of an open dome
+/// where a split ends it, past which the dome goes on, closed or open. In the order they are tried,
+/// the last first.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SplitRim {
+    /// The split is an edge in the rim's way, as before any such rim was kept.
+    #[default]
+    InTheWay,
+    /// The rim is kept up to its splits, and the dome's pieces are placed about the axis of the
+    /// wall below first: on a pin that does not stand along Z the ball's poles are elsewhere.
+    Placed,
+    /// The rim is kept up to its splits, on the dome as it lies.
+    AsItLies,
+}
+
+/// How this kernel's shells take such rims ([`SplitRim`]), and how to make the last one where it
+/// does not stand. Only a caller that makes the shell again so asks for anything but the first way
+/// (`solidcore_ops::session::settling_split_rims`): what was made before such rims were kept is then
 /// made as it was.
 #[derive(Debug, Default)]
 pub struct SplitRims {
-    taken: Cell<bool>,
+    way: Cell<SplitRim>,
     met: Cell<bool>,
     kept: Cell<bool>,
+    leans: Cell<bool>,
+    next: Cell<Option<SplitRim>>,
 }
 
 impl SplitRims {
-    /// Whether such splits are taken for ends of a rim.
+    /// How they are taken.
+    #[must_use]
+    pub fn way(&self) -> SplitRim {
+        self.way.get()
+    }
+
+    /// Whether they are kept up to their splits.
     #[must_use]
     pub fn taken(&self) -> bool {
-        self.taken.get()
+        self.way.get() != SplitRim::InTheWay
+    }
+
+    /// Takes them by `way` from here on, in a shell begun now.
+    pub fn begin(&self, way: SplitRim) {
+        self.way.set(way);
+        self.met.set(false);
+        self.kept.set(false);
+        self.leans.set(false);
     }
 
     /// Notes that the body has one that the way the shell is made hangs on, whatever becomes of it.
@@ -2039,10 +2069,16 @@ impl SplitRims {
         self.met.set(true);
     }
 
-    /// Notes that one was taken so, in the try at hand.
-    pub fn note(&self) {
+    /// Notes that one was kept, in the try at hand.
+    pub fn keep(&self) {
         self.met.set(true);
         self.kept.set(true);
+    }
+
+    /// Notes that the body has one on a dome that is not placed about its wall's axis.
+    pub fn lean(&self) {
+        self.met.set(true);
+        self.leans.set(true);
     }
 
     /// Starts the next try at the shell.
@@ -2050,17 +2086,35 @@ impl SplitRims {
         self.kept.set(false);
     }
 
-    /// Whether the try at hand has no such rim, where one before it had.
+    /// Whether the try at hand kept none, where the body has one.
     #[must_use]
     pub fn given_up(&self) -> bool {
         self.met.get() && !self.kept.get()
     }
 
-    /// Takes them so from here on, or not. Whether one was since this was last called.
-    pub fn take(&self, taken: bool) -> bool {
-        self.taken.set(taken);
-        self.kept.set(false);
-        self.met.replace(false)
+    /// The way to make the shell begun last by, where it does not stand; `None` where it met no such
+    /// rim, and no other way makes another shell. It is always a later one than the shell's own.
+    #[must_use]
+    pub fn next_way(&self) -> Option<SplitRim> {
+        let placing = self.leans.get() && self.way.get() == SplitRim::AsItLies;
+        let next = if placing {
+            SplitRim::Placed
+        } else {
+            SplitRim::InTheWay
+        };
+        (self.met.get() && self.taken()).then_some(next)
+    }
+
+    /// Ends a shell that `next` is the next way of; the shells after it are taken by `way`.
+    pub fn end(&self, way: SplitRim, next: Option<SplitRim>) {
+        self.begin(way);
+        self.next.set(self.next.get().max(next));
+    }
+
+    /// The next way to make the shells that ended since this was last called by, the first to try
+    /// where they have several.
+    pub fn take_next(&self) -> Option<SplitRim> {
+        self.next.take()
     }
 }
 

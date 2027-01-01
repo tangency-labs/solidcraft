@@ -31,8 +31,8 @@
 //! was before.
 //!
 //! Where only some pieces of the dome are open, they keep their part of the rim as it ends at the
-//! splits ([`super::reach::opening_crossing`]). The dome's pieces are then placed about the wall's
-//! axis too ([`place`]), as pieces that are joined are.
+//! splits ([`super::reach::opening_crossing`]). Where a shell of the dome as it lies is refused, its
+//! pieces are placed about the wall's axis too ([`place`]), as pieces that are joined are.
 //!
 //! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
 //! and a group is tried on the surface of each of its pieces at most once, and on the whole
@@ -42,8 +42,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::{cone_equation, inset_surface};
 use super::reach::{opening_crossing, smooth_openings, Held};
-use crate::error::{ignored, Result};
-use crate::kernel::Kernel;
+use crate::error::offset::{OffsetFailure, Unsoundness};
+use crate::error::{ignored, Failure, Result, SolidError};
+use crate::kernel::{Kernel, SplitRim};
 use crate::math::Vec3;
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
 use crate::offset::shell_seams::{sphere_about, turn_on_copy};
@@ -52,7 +53,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{sphere_placed, turn_seam};
 use crate::topology::brep::{p1 as bp1, p5};
 use crate::topology::trimming_tools::check_face;
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId};
 
 const OP: &str = "offset::offset_executive::open_splits";
 
@@ -169,26 +170,38 @@ pub(super) fn join(
 }
 
 /// Places the pieces of a dome of `source` about the axis of the wall below it, which runs through
-/// the ball's centre: where one of them is in `open` (the faces an inward shell with the wall
-/// `wall` > 0 keeps open) and holds the wall's crossing by the splits at its rim's ends, that one and
-/// those past the splits. Whether any was.
+/// the ball's centre, where one of them is in `open` (the faces an inward shell with the wall
+/// `wall` > 0 keeps open) and holds the wall's crossing by the splits at its rim's ends. Whether any
+/// were. Where the kernel takes such rims on the dome as it lies ([`SplitRim::AsItLies`]), it is
+/// told that there is one to place, and the dome is left.
 ///
 /// A ball's poles are not a feature of the body, but on a pin that lies along X or Y they are on the
-/// rim of its dome. The steps the shell makes beside the splits of an open half then failed the body
-/// check, where the same pin stood upright passes it (solidcraft#46125).
+/// rim of its dome. The steps the shell makes beside the splits of an open half then fail the body
+/// check at some angles of the split, where the same pin stood upright passes it
+/// (solidcraft#46125).
 ///
 /// # Errors
 ///
-/// Those of the tangency test, of `source`'s faces and of copying it; a cancellation, or an
-/// unported step, of a turn, whose other failures leave the face as it was.
+/// Those of the tangency test, of `source`'s faces and of copying it; those of a turn. Where no seam
+/// keeps the pieces whole, which of them are open is not said by `open`: [`OffsetFailure::Unsound`],
+/// for the shell to be made in another way.
 pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f64) -> Result<bool> {
-    if !k.split_rims.taken() || !any_sphere(source, open)? {
+    if !k.split_rims.taken() {
+        return Ok(false);
+    }
+    let mut domes = Vec::new();
+    for &face in open {
+        if is_sphere(source, face)? {
+            domes.push(face);
+        }
+    }
+    if domes.is_empty() {
         return Ok(false);
     }
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
     let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
     let mut turns = BTreeMap::new();
-    for at in smooth_openings(k, source, open, tangency)? {
+    for at in smooth_openings(k, source, &domes, tangency)? {
         k.check_cancelled(OP)?;
         let wall_axis = source
             .face(at.wall)?
@@ -196,10 +209,18 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
             .as_ref()
             .and_then(cone_equation)
             .map(|cone| cone.axis);
-        let Some(axis) = wall_axis else {
+        let (Some(axis), false) = (wall_axis, turns.contains_key(&at.open)) else {
             continue;
         };
-        if sphere_about(k, source, at.open, axis)?.is_none() {
+        let pieces = pieces_of(k, source, at.open)?;
+        let (mut leans, mut defined) = (false, false);
+        for &piece in &pieces {
+            leans |= sphere_about(k, source, piece, axis)?.is_some();
+            let surface = source.face(piece)?.surface.as_ref();
+            defined |= surface.is_some_and(|s| s.procedural_definition().is_some());
+        }
+        // (a procedural definition is kept, and so the placement it was made with)
+        if !leans || defined {
             continue;
         }
         let Some(moved) = inset(source, at.wall)? else {
@@ -213,48 +234,164 @@ pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f6
             open,
             &inset,
         ))?;
-        if met
+        if !met
             .flatten()
             .is_some_and(|met| met.by_splits && met.held != Held::No)
         {
-            // (a shell refused for the turns below is made again without them)
-            k.split_rims.meet();
-            for piece in pieces_of(k, source, at.open)? {
-                if let Some(placed) = sphere_about(k, source, piece, axis)? {
-                    turns.insert(piece, placed);
-                }
+            continue;
+        }
+        k.split_rims.lean();
+        if k.split_rims.way() != SplitRim::Placed {
+            return Ok(false);
+        }
+        let Some(x) = way_to_a_split(k, source, at.open, open, axis)? else {
+            return Err(not_placed());
+        };
+        for piece in pieces {
+            let surface = source.face(piece)?.surface.as_ref();
+            if let Some(SurfaceKind::Sphere(sphere)) = surface.map(Surface::kind) {
+                turns.insert(piece, sphere_placed(k, sphere, x, axis.cross(x))?);
             }
         }
     }
-    let mut any = false;
-    for (face, placed) in turns {
-        any |= turn_on_copy(k, source, face, placed)?.is_none();
+    if turns.is_empty() {
+        return Ok(false);
     }
-    Ok(any)
-}
-
-/// Whether the surface of any of `faces` is a sphere.
-fn any_sphere(b: &Brep, faces: &[FaceId]) -> Result<bool> {
-    for &face in faces {
-        let surface = b.face(face)?.surface.as_ref();
-        if surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_))) {
-            return Ok(true);
+    let mut trial = source.clone_standing_for_self_keeping_definitions()?;
+    for (face, placed) in turns {
+        if let Some(cause) = turn_on_copy(k, &mut trial, face, placed)? {
+            return Err(cause);
         }
     }
-    Ok(false)
+    if trial.face_list().len() != source.face_list().len() {
+        return Err(not_placed());
+    }
+    *source = trial;
+    Ok(true)
 }
 
-/// `face` and the faces of `b` on its surface that share an edge with it.
-fn pieces_of(k: &Kernel, b: &Brep, face: FaceId) -> Result<BTreeSet<FaceId>> {
-    let mut pieces = BTreeSet::from([face]);
+/// The refusal of a dome that cannot be placed about its wall's axis ([`place`]).
+fn not_placed() -> SolidError {
+    let what = Unsoundness::NotManifoldSolid;
+    Failure::new(OP, OffsetFailure::Unsound { what }).into_error()
+}
+
+/// The direction, square to `axis`, from the centre of the ball of `face` to the end of an edge that
+/// runs from the top of the dome to its rim, a radius out from the axis, between `face` and another
+/// piece of the dome: a seam there parts none of the pieces. One between two faces of `open` comes
+/// first, as it can be the seam the ball had, across which two pieces are not made one face
+/// ([`join`]). `None` where there is none.
+fn way_to_a_split(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    open: &[FaceId],
+    axis: Vec3,
+) -> Result<Option<Vec3>> {
+    let Some(SurfaceKind::Sphere(sphere)) = b.face(face)?.surface.as_ref().map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    let centre = sphere.base().position().origin();
+    let radius = sphere.radius();
+    let within = b.tolerance();
+    let mut found = None;
     for e in bp1::edges(b, None)? {
         let faces = edge::faces(b, e, None)?;
-        if !faces.contains(&face) {
+        let &[f, g] = faces.as_slice() else {
+            continue;
+        };
+        if f == g || !faces.contains(&face) || !one_surface(k, b, f, g)? {
             continue;
         }
-        for other in faces {
-            if !pieces.contains(&other) && one_surface(k, b, face, other)? {
+        let both_open = open.contains(&f) && open.contains(&g);
+        if found.is_some() && !both_open {
+            continue;
+        }
+        let (Some(start), Some(end)) = edge::start_end_vertices(b, e)? else {
+            continue;
+        };
+        let out =
+            |v| -> Result<Vec3> { Ok((vertex::point(b, v)? - centre).project_to_plane(axis)) };
+        let (mut foot, mut top) = (out(start)?, out(end)?);
+        if foot.length() < top.length() {
+            std::mem::swap(&mut foot, &mut top);
+        }
+        // its other end is at the top, or across it on the rim
+        let Some((_, way)) = foot.length_and_unit() else {
+            continue;
+        };
+        if foot.length() < radius - within
+            || way.cross(top).length() > within
+            || way.dot(top) > within
+        {
+            continue;
+        }
+        found = Some(way);
+        if both_open {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// The sphere of `face` placed about `axis` as [`sphere_about`], with its seam at a split
+/// ([`way_to_a_split`]), where the kernel keeps rims up to their splits and the dome goes on closed
+/// past one. `None` where either gives none.
+///
+/// # Errors
+///
+/// Those of both and of the sphere's construction.
+fn about_at_a_split(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    open: &[FaceId],
+    axis: Vec3,
+) -> Result<Option<Surface>> {
+    if !k.split_rims.taken() || sphere_about(k, b, face, axis)?.is_none() {
+        return Ok(None);
+    }
+    if pieces_of(k, b, face)?.iter().all(|f| open.contains(f)) {
+        return Ok(None);
+    }
+    let Some(x) = way_to_a_split(k, b, face, open, axis)? else {
+        return Ok(None);
+    };
+    let Some(SurfaceKind::Sphere(sphere)) = b.face(face)?.surface.as_ref().map(Surface::kind)
+    else {
+        return Ok(None);
+    };
+    sphere_placed(k, sphere, x, axis.cross(x)).map(Some)
+}
+
+/// Whether the surface of `face` is a sphere.
+fn is_sphere(b: &Brep, face: FaceId) -> Result<bool> {
+    let surface = b.face(face)?.surface.as_ref();
+    Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_))))
+}
+
+/// `face` and the faces of `b` on its surface that edges between such faces lead to from it.
+///
+/// Bounds: no recursion; each round takes a face in or is the last.
+fn pieces_of(k: &Kernel, b: &Brep, face: FaceId) -> Result<BTreeSet<FaceId>> {
+    let mut beside = Vec::new();
+    for e in bp1::edges(b, None)? {
+        if let &[f, g] = edge::faces(b, e, None)?.as_slice() {
+            beside.push((f, g));
+        }
+    }
+    let mut pieces = BTreeSet::from([face]);
+    let mut reached = vec![face];
+    while let Some(from) = reached.pop() {
+        for &(f, g) in &beside {
+            let other = if f == from { g } else { f };
+            if (f == from || g == from)
+                && !pieces.contains(&other)
+                && one_surface(k, b, from, other)?
+            {
                 pieces.insert(other);
+                reached.push(other);
             }
         }
     }
@@ -346,7 +483,8 @@ fn inset_of_wall(
 /// `face`'s sphere, and so its seam; with `whole`, that sphere made exact from pole to pole, and
 /// `false` where it is so already or is no sphere ([`whole_sphere`]). The joined sphere is then
 /// placed about `axis`, the axis of the wall, which runs through its centre: with a pole beside the
-/// rim the offset's rim can pass over it.
+/// rim the offset's rim can pass over it. Where the dome goes on closed past a split, the seam goes
+/// there ([`about_at_a_split`]): one inside the joined face would part it again.
 fn joined(
     k: &mut Kernel,
     b: &mut Brep,
@@ -405,7 +543,15 @@ fn joined(
         .collect();
     for &f in &left {
         if let Some(axis) = axis {
-            if let Some(placed) = sphere_about(k, b, f, axis)? {
+            if let Some(placed) = about_at_a_split(k, b, f, open, axis)? {
+                // (a shell with it that does not stand is made again without)
+                k.split_rims.meet();
+                let count = b.face_list().len();
+                turn_seam(k, b, f, placed)?;
+                if b.face_list().len() != count {
+                    return Ok(false);
+                }
+            } else if let Some(placed) = sphere_about(k, b, f, axis)? {
                 turn_seam(k, b, f, placed)?;
             }
         }

@@ -100,7 +100,7 @@ use crate::heal::stitch::p1::{BorrowedStitchEdits, DefaultStitchCallback, Stitch
 use crate::heal::stitch::p2 as stitch;
 use crate::heal::stitch::p2::MinGapRequest;
 use crate::heal::tolerance_defects::collapse_short_edge_onto_within;
-use crate::kernel::{GapClosing, Kernel};
+use crate::kernel::{GapClosing, Kernel, SplitRim};
 use crate::math::Vec3;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::api_queries::{brep_is_closed_manifold, brep_is_manifold_solid, BrepRef};
@@ -6834,10 +6834,12 @@ fn shell_trying_splits(
     })
 }
 
-/// The shell `make` gives with the rims of open domes taken whole, and where the kernel takes them
-/// so, those that end at splits past which the dome goes on ([`crate::kernel::SplitRims`]). Where
-/// such a rim is met and no shell with it comes of it, the shell is made as it was before they were
-/// taken.
+/// The shell `make` gives with the rims of open domes taken whole, and those that end at splits past
+/// which the dome goes on as the kernel says ([`crate::kernel::SplitRims`]). Where such a rim is met
+/// and no shell with it comes of it, the shell is made by the next way ([`SplitRim`]), and last as it
+/// was before any was kept.
+///
+/// Bounds: each round takes a later way, of three.
 ///
 /// # Errors
 ///
@@ -6846,21 +6848,19 @@ fn taking_rims_whole(
     kernel: &mut Kernel,
     make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
 ) -> Result<SimpleShell> {
-    if !kernel.split_rims.taken() {
-        return taking_closed_rims_whole(kernel, &make);
+    let asked = kernel.split_rims.way();
+    let mut way = asked;
+    loop {
+        kernel.split_rims.begin(way);
+        let made = taking_closed_rims_whole(kernel, &make);
+        match (made, kernel.split_rims.next_way()) {
+            (Err(e), Some(next)) if !e.is_cancelled() => way = next,
+            (made, next) => {
+                kernel.split_rims.end(asked, next);
+                return made;
+            }
+        }
     }
-    let before = kernel.split_rims.take(true);
-    let first = taking_closed_rims_whole(kernel, &make);
-    let met = kernel.split_rims.take(false);
-    let (made, met) = match first {
-        Err(e) if met && !e.is_cancelled() => (taking_closed_rims_whole(kernel, &make), false),
-        made => (made, met),
-    };
-    kernel.split_rims.take(true);
-    if before || met {
-        kernel.split_rims.note();
-    }
-    made
 }
 
 /// The shell `make` gives with the rims of open domes taken whole ([`crate::kernel::WholeRims`]);
@@ -6894,7 +6894,7 @@ fn shell_joined_or_apart(
             Err(e) if !e.is_cancelled() => e,
             r => return r,
         };
-    if options.offset.distance >= 0.0 {
+    if options.offset.distance >= 0.0 || places_a_dome_next(kernel) {
         return Err(refused);
     }
     match super::open_splits::any(kernel, original, faces) {
@@ -6907,6 +6907,13 @@ fn shell_joined_or_apart(
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
+}
+
+/// Whether a shell refused now is made next with the pieces of a dome placed about its wall's axis
+/// ([`taking_rims_whole`]). That turns their seams: turning them in another way first, or taking
+/// the open pieces apart, is left to that shell.
+fn places_a_dome_next(kernel: &Kernel) -> bool {
+    kernel.split_rims.next_way() == Some(SplitRim::Placed)
 }
 
 /// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
@@ -6923,6 +6930,9 @@ fn shell_trying_clearances(
     let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
     let first = shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits);
     let left_open = kernel.open_insets.take();
+    if places_a_dome_next(kernel) {
+        return first;
+    }
     let refused = match first {
         // (#24729) An offset face whose trims cannot be implanted refuses the shape this
         // shell made, not the source: the retries make theirs from the source again.
@@ -7482,7 +7492,7 @@ fn run_shell_offset_closing(
         // its surface, at a split from the next open face on that surface
         let joined = splits != OpenSplits::Apart
             && super::open_splits::join(kernel, &mut source, &mut open, t)?;
-        // (not upstream, solidcraft#46125) an open piece that keeps its part of a dome's rim
+        // (not upstream, solidcraft#46125) the dome of an open piece that keeps its part of the rim
         let placed = super::open_splits::place(kernel, &mut source, &open, t)?;
         let trims = super::cap_trims::defer(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {

@@ -1772,15 +1772,20 @@ Splits are taken so only where the rim ends at one at both its ends, and only wh
 to it (`SplitAt::ends`, `reach/opening.rs`). One beside the dome's axis runs past the end of the
 side's offset, and the shell has no face to close that gap (solidcraft#46154). Nor is one where the
 wall below is split there too and the next piece of each is open: nothing past it bounds the dome
-(`a_split_that_ends_no_rim_is_shelled_as_before`). The pieces on either side of such a split are
-placed about the wall's axis on the shell's own copy (`open_splits::place`): a ball's poles are along
-Z, on the rim of a pin that lies, and the steps beside the open piece then failed the body check
-(`one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans`).
+(`a_split_that_ends_no_rim_is_shelled_as_before`).
 
-All of this is asked for under `Kernel::split_rims`, by the caller that checks the shell
-(`session::settling_split_rims`). Where a shell has such a rim and is refused, by the kernel, by that
-check, or for want of the rim once the seams are turned, it is made again without, and that is the
-answer, a refusal too. So what was built before such rims were kept still is, with the same faces.
+The shell with such a rim is asked for by the caller that checks it (`session::settling_split_rims`),
+and made in up to three ways (`kernel::SplitRim`), the next where one is refused, by the kernel, by
+that check, or for want of the rim once the seams are turned:
+
+1. on the dome as it lies;
+2. with the dome's pieces placed about the wall's axis on the shell's own copy
+   (`open_splits::place`), where they are not about it yet. A ball's poles are along Z, on the rim of
+   a pin that lies, and at some angles of the split the steps beside the open piece then fail the body
+   check (`one_open_half_of_a_dome_keeps_its_rim_on_a_pin_that_lies_or_leans`). The seam goes to a
+   split: one inside an open piece parts it in two, and only one of them would be open;
+3. without the rim, as before any was kept. That is the answer then, a refusal too, so what was built
+   before still is, with the same faces.
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to

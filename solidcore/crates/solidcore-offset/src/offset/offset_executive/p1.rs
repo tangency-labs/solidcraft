@@ -1643,7 +1643,7 @@ impl OffsetExecutive {
             };
             let found_at = (at.edge, at.wall, met.reach);
             if met.by_splits && met.held != Held::No {
-                kernel.split_rims.note();
+                kernel.split_rims.keep();
             }
             match met.held {
                 Held::Clear => found.push(found_at),

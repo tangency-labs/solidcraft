@@ -33,37 +33,71 @@ fn a_panic_is_an_error_and_the_kernel_is_fresh_after() {
     assert!(inside);
 }
 
-/// A shell that has a dome's rim ended at a split and does not stand is made once more without, and
-/// that is the answer, a refusal too; no other shell is made twice (tangency-labs/solidcraft#46125).
+/// A shell that keeps a dome's rim up to its splits and does not stand is made by the next way the
+/// kernel names, at last by the one from before such rims were kept, and that is the answer, a
+/// refusal too; no other shell is made twice (tangency-labs/solidcraft#46125).
 #[test]
 fn a_shell_with_a_split_rim_is_made_again_only_where_it_does_not_stand() {
-    // what each try is asked for, and the answer, for a shell that is refused with such a rim
-    // (`with`) and without (`plain`), and has one or not
-    let tries = |has_one: bool, with: bool, plain: bool| {
+    use SplitRim::{AsItLies, InTheWay, Placed};
+    // the ways asked for, and the answer, for a shell that comes out by `builds` alone and where
+    // the kernel names `next` after the first way
+    let tries = |next: Option<SplitRim>, builds: Option<SplitRim>| {
         let mut asked = Vec::new();
         let answer = settling_split_rims(
             || {
-                let taken = takes_split_rims();
-                asked.push(taken);
-                if taken && has_one {
-                    note_split_rims();
+                let way = split_rim_way();
+                asked.push(way);
+                let rims = solidcore::kernel::SplitRims::default();
+                rims.begin(way);
+                if way != InTheWay && next.is_some() {
+                    rims.keep();
                 }
-                let refused = if taken { with } else { plain };
-                if refused {
-                    Err(taken)
+                if way != InTheWay && next == Some(Placed) {
+                    rims.lean();
+                }
+                if let Some(next) = rims.next_way() {
+                    note_split_rim(next);
+                }
+                if builds == Some(way) {
+                    Ok(way)
                 } else {
-                    Ok(taken)
+                    Err(way)
                 }
             },
             std::result::Result::is_ok,
         );
-        assert!(!takes_split_rims(), "left on");
+        assert_eq!(split_rim_way(), InTheWay, "left on");
         (asked, answer)
     };
-    assert_eq!(tries(true, false, false), (vec![true], Ok(true)));
-    assert_eq!(tries(true, true, false), (vec![true, false], Ok(false)));
-    assert_eq!(tries(true, true, true), (vec![true, false], Err(false)));
-    assert_eq!(tries(false, true, false), (vec![true], Err(true)));
+    let upright = Some(InTheWay);
+    let lying = Some(Placed);
+    assert_eq!(
+        tries(upright, Some(AsItLies)),
+        (vec![AsItLies], Ok(AsItLies))
+    );
+    assert_eq!(
+        tries(upright, Some(InTheWay)),
+        (vec![AsItLies, InTheWay], Ok(InTheWay))
+    );
+    assert_eq!(
+        tries(upright, None),
+        (vec![AsItLies, InTheWay], Err(InTheWay))
+    );
+    assert_eq!(tries(lying, Some(AsItLies)), (vec![AsItLies], Ok(AsItLies)));
+    assert_eq!(
+        tries(lying, Some(Placed)),
+        (vec![AsItLies, Placed], Ok(Placed))
+    );
+    assert_eq!(
+        tries(lying, Some(InTheWay)),
+        (vec![AsItLies, Placed, InTheWay], Ok(InTheWay))
+    );
+    assert_eq!(
+        tries(lying, None),
+        (vec![AsItLies, Placed, InTheWay], Err(InTheWay))
+    );
+    // no such rim: the one try, whatever comes of it
+    assert_eq!(tries(None, None), (vec![AsItLies], Err(AsItLies)));
 }
 
 /// After a panic the kernel is replaced (a mark the panicking call left on it is gone, and the

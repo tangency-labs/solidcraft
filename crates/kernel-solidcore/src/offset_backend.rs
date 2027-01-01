@@ -470,7 +470,7 @@ pub(crate) fn shell_and_thinner(b: &Body, open: &[Vec3], thickness: f64, thinner
     // A refusal comes with the kernel's own, where the shell itself was refused.
     let stands = |done: &std::result::Result<_, ShellRefusal>| done.as_ref().err().is_none_or(|refusal| crate::smlib_boolean::stopped(&refusal.0));
     // A shell that kept the rim of a dome of which a part is open, and is refused, by that check
-    // too, is made as it was before such rims were kept (#46125).
+    // too, is made by the next way, at last as it was before such rims were kept (#46125).
     let once_open_at = |opened: &[usize], t: f64, rules: ShellRules| {
         let made = || {
             crate::validation::validating(crate::Validation::EachStep, || {
