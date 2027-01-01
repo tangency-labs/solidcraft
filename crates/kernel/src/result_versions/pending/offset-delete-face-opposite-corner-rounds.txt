@@ -1,0 +1,1 @@
+offset: Delete Face on corner rounds that later rounds end in no longer cuts a later round off short of the corner, which left a wrong volume with no message: all those later rounds come off and go back on, or it refuses (#40891)
