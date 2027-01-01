@@ -14,7 +14,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<OccurrenceBomTypeParams>(), &["bom_type", "occurrence", "path"]);
     assert_keys(
         input_schema_for::<BomParams>(),
-        &["component", "format", "group_by", "group_children", "levels", "mass", "path", "show_purchased_contents", "show_suppressed_parts"],
+        &["component", "format", "group_by", "group_children", "levels", "mass", "path", "show_purchased_contents", "show_suppressed_parts", "welds"],
     );
     assert_keys(input_schema_for::<ComponentMetadataParams>(), &["component"]);
     assert_keys(
@@ -137,6 +137,7 @@ fn strict_keeps_todays_errors_of_a_bill_of_materials() {
         ("assembly.bom", json!({"group_by": 5})),
         ("assembly.bom", json!({"group_children": "yes"})),
         ("assembly.bom", json!({"mass": "yes"})),
+        ("assembly.bom", json!({"welds": "yes"})),
         ("assembly.bom", json!({"show_purchased_contents": 1})),
         ("assembly.bom", json!({"show_suppressed_parts": "yes"})),
         ("assembly.bom", json!({"path": file.replace(".csv", ".txt")})),

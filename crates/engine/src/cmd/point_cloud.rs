@@ -375,6 +375,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let id = c.id;
     let slot = s.doc_mut().point_clouds.get_mut(i).ok_or_else(|| bad(cmd, "point cloud"))?;
     *slot = c;
+    s.doc_mut().settle_scan_points(id);
     serde_json::to_value(PointCloudEditResult { cloud: id, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -432,13 +433,19 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         warnings: read.warnings,
     };
     let out = serde_json::to_value(out).map_err(|e| EngineError::Other(e.to_string()))?;
+    let id = c.id;
+    s.doc_mut().settle_scan_points(id);
     let slot = s.doc_mut().point_clouds.get_mut(i).ok_or_else(|| bad(cmd, "point cloud"))?;
     *slot = c;
+    s.doc_mut().settle_scan_points(id);
     Ok(out)
 }
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = find(s, p, "pointcloud.delete")?;
+    if let Some(id) = s.doc.point_clouds.get(i).map(|c| c.id) {
+        s.doc_mut().settle_scan_points(id);
+    }
     let c = s.doc_mut().point_clouds.remove(i);
     serde_json::to_value(PointCloudDeleteResult { deleted: c.id, param_warnings: Vec::new() }).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -807,6 +814,57 @@ mod tests {
         s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
         assert!(s.doc.point_clouds[0].filters.is_empty());
         s.execute("pointcloud.edit", &json!({"cloud": id, "point_size": 4})).unwrap();
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A saved design names a cloud's file from its own folder, so it doesn't tell whose folders it
+    /// was made in (#44829), and reads it again there after the two have moved together. A design
+    /// saved with the whole path still reads it.
+    #[test]
+    fn a_saved_design_names_a_clouds_file_from_its_own_folder() {
+        let d = dir("relative-source");
+        let project = d.join("someones-project");
+        std::fs::create_dir_all(project.join("scans")).unwrap();
+        let scan = project.join("scans").join("scan.ply");
+        layered(&scan, 3, false);
+        let mut s = Session::default();
+        s.execute("pointcloud.insert", &json!({"path": scan})).unwrap();
+        let whole = s.doc.point_clouds[0].source.clone();
+        let design = project.join("design.sc");
+        s.execute("file.save", &json!({"path": design})).unwrap();
+        assert_eq!(s.doc.point_clouds[0].source, whole, "the open design keeps the whole path");
+        let saved = |design: &std::path::Path| solidcraft_io::read_design(&std::fs::read(design).unwrap()).unwrap().point_clouds[0].source.clone();
+        assert_eq!(saved(&design), "scans/scan.ply");
+        std::fs::create_dir_all(project.join("v2")).unwrap();
+        s.execute("file.save", &json!({"path": project.join("v2").join("design.sc")})).unwrap();
+        assert_eq!(saved(&project.join("v2").join("design.sc")), "../scans/scan.ply", "Save As follows");
+
+        let moved = d.join("elsewhere");
+        std::fs::rename(&project, &moved).unwrap();
+        layered(&moved.join("scans").join("scan.ply"), 5, false);
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": moved.join("design.sc")})).unwrap();
+        let r = opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
+        assert_eq!(r["points"].as_u64(), Some(5));
+
+        // As an earlier version saved it.
+        let mut old = opened.doc.as_ref().clone();
+        old.point_clouds[0].source = moved.join("scans").join("scan.ply").to_string_lossy().into_owned();
+        let path = d.join("old.sc");
+        std::fs::write(&path, solidcraft_io::write_design_container(&old).unwrap()).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        opened.execute("pointcloud.reload", &json!({"cloud": "scan"})).unwrap();
+        opened.execute("file.save", &json!({"path": path})).unwrap();
+        assert_eq!(saved(&path), "elsewhere/scans/scan.ply", "its next save names it from its folder");
+
+        // A path from another system names nothing here, and is kept for that system.
+        let foreign = if cfg!(windows) { "/home/someone/scan.ply" } else { r"C:\Users\someone\scan.ply" };
+        opened.doc_mut().point_clouds[0].source = foreign.into();
+        opened.execute("file.save", &json!({"path": path})).unwrap();
+        assert_eq!(saved(&path), foreign);
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(opened.doc.point_clouds[0].source, foreign);
         let _ = std::fs::remove_dir_all(d);
     }
 

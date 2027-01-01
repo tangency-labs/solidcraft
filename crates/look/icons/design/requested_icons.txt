@@ -234,6 +234,7 @@ list	false
 living_hinge	false
 loft	false
 lookat	false
+mass_properties	false
 material	false
 measure	false
 merge_lines	false
@@ -464,16 +465,19 @@ warning	false
 web	false
 wedge	false
 weld	false
+weld_check	false
 weld_contour_fillet_blended	false
 weld_contour_fillet_concave	false
 weld_contour_fillet_convex	false
 weld_contour_fillet_flat	false
 weld_contour_fillet_none	false
+weld_part	false
 weld_side_arrow	false
 weld_side_both	false
 weld_side_other	false
 weld_symbol_edge	false
 weld_symbol_fillet	false
+weld_symbol_interface	false
 weld_symbol_plug	false
 weld_symbol_seam	false
 weld_symbol_spot	false
