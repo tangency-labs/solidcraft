@@ -498,6 +498,28 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
     tied.then_some(e)
 }
 
+/// Edge name `name` without the numbers of the sheet edges its walls were made on
+/// (`F6:blend(F2:face:0~2)|F6:inner(F2:face:0)` is `F6:blend(F2:face:0)|F6:inner(F2:face:0)`), nor its
+/// own: the same for every edge that can trade such a number with it. `None` when it has no such wall.
+/// A round's own face is named after an edge between two faces, whose number is another matter.
+pub(crate) fn without_wall_numbers(name: &str) -> Option<crate::persistent_name::EdgeName> {
+    use crate::persistent_name::{Base, EdgeName, Rounds};
+    if !name.contains('~') || !crate::persistent_name::holds_a_name(name) {
+        return None;
+    }
+    let mut e = EdgeName::parse(name).ok()?;
+    let mut numbered = false;
+    for f in &mut e.faces {
+        if let Base::Blend { rounds: Rounds::Edge(on), .. } = &mut f.base
+            && on.faces.len() == 1
+        {
+            numbered |= on.tie.take().is_some();
+        }
+    }
+    e.tie = None;
+    numbered.then_some(e)
+}
+
 /// The edge a blend's stored edge name `name` meant when it found edge `found` of body `b` and the
 /// blend's own pick `near` does not lie on it, or found no edge at all
 /// (`found` is `None`): the edge `near` lies on (exactly, clear of its ends, see

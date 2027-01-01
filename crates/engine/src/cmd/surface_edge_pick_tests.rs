@@ -1066,6 +1066,103 @@ fn window(path: &std::path::Path) -> Session {
     s
 }
 
+/// The sheet of #46034 saved by 0.73.0: a flat patch, x from -20 to 20 and y from 0 to 28, trimmed at
+/// x = `cut` (2), thickened by 1.2 into `T` and its left side's top edge rounded by 0.36 (`Fillet1`). The
+/// walls are named by the numbers of the patch's edges, and the numbers run along the axis the edges'
+/// middles spread widest on. Trimmed, that is y: front 1, left 2, trimmed side 3, back 4. Whole, it is
+/// x: left 1, front 2, back 3, right 4.
+fn trimmed_patch() -> Session {
+    let mut s = window(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/trimmed-patch-round-0.73.0.sc"));
+    let told = s.settle_recheck(true).join(" ");
+    assert!(!told.contains("came out differently"), "{told}");
+    s
+}
+
+fn trim(s: &mut Session, on: bool) {
+    run(s, "timeline.suppress", json!({"feature": "TRIM", "suppressed": !on}));
+}
+
+/// The middles in x and y, rounded to whole mm, of the faces blend `id` made on `T`.
+fn blended(s: &mut Session, id: u64) -> Vec<[i64; 2]> {
+    let r = run(s, "model.faces", json!({"body": "T"}));
+    let made = r["faces"].as_array().unwrap().iter().filter(|f| f["name"].as_str().unwrap().starts_with(&format!("F{id}:")));
+    let mut at: Vec<[i64; 2]> = made.map(|f| std::array::from_fn(|i| f["centroid"][i].as_f64().unwrap().round() as i64)).collect();
+    at.sort_unstable();
+    at
+}
+
+/// With the trim off, each wall's number is another wall's, and the round or chamfer goes with the
+/// number, as in every release before: a saved design keeps its shape. It says so now. With the trim
+/// back on it is on its side again and says nothing.
+#[test]
+fn a_blend_on_a_thickened_patch_says_when_its_number_went_to_another_side() {
+    let mut s = trimmed_patch();
+    for cut in ["2 mm", "-4 mm"] {
+        // 22 or 16 wide and 28 deep: the numbers still run along y.
+        set(&mut s, "cut", cut);
+        assert_eq!((blended(&mut s, 7), said(&mut s, "Fillet1")), (vec![[-20, 14]], String::new()), "{cut}");
+    }
+    set(&mut s, "cut", "2 mm");
+    let sides = [
+        // (picked, its middle, the side with its number in the whole sheet, that edge's middle)
+        ("[-20, 14, 1.2]", [-20, 14], [0, 0], "[0, 0, 1.2]"),
+        ("[2, 14, 1.2]", [2, 14], [0, 28], "[0, 28, 1.2]"),
+        ("[-9, 0, 1.2]", [-9, 0], [-20, 14], "[-20, 14, 1.2]"),
+        ("[-9, 28, 1.2]", [-9, 28], [20, 14], "[20, 14, 1.2]"),
+    ];
+    for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+        for (pick, on, other, now) in sides {
+            let mut s = trimmed_patch();
+            run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+            let at: Value = serde_json::from_str(pick).unwrap();
+            let made = run(&mut s, command, json!({"body": "T", "edges": [at], size: 0.36}));
+            let (name, id) = (made["name"].as_str().unwrap().to_string(), made["feature"].as_u64().unwrap());
+            assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![on], String::new()), "{command} {pick}");
+            trim(&mut s, false);
+            let warned = format!("may be on a different edge than was picked: {pick} (now the edge through {now}); check it, or pick it again");
+            assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![other], warned), "{command} {pick}");
+            trim(&mut s, true);
+            assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![on], String::new()), "{command} {pick}");
+        }
+    }
+}
+
+/// A round of all four top edges is the same round whichever edge has which number. With a radius for
+/// each edge it is not.
+#[test]
+fn a_round_of_all_sides_of_a_thickened_patch_says_nothing_unless_their_radii_differ() {
+    for (radii, silent) in [(json!([]), true), (json!([0.36, 0.3, 0.36, 0.3]), false)] {
+        let mut s = trimmed_patch();
+        run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+        let edges = json!([[-20, 14, 1.2], [2, 14, 1.2], [-9, 0, 1.2], [-9, 28, 1.2]]);
+        let mut params = json!({"body": "T", "edges": edges, "radius": 0.36});
+        if !silent {
+            params["edge_radii"] = radii;
+            params["tangent_chain"] = json!(false);
+        }
+        let made = run(&mut s, "solid.fillet", params);
+        let name = made["name"].as_str().unwrap().to_string();
+        assert_eq!(said(&mut s, &name), "");
+        trim(&mut s, false);
+        assert_eq!(said(&mut s, &name).is_empty(), silent, "{}", said(&mut s, &name));
+    }
+}
+
+/// The plate itself turned by a Move before the round, by 180 and then by 90 degrees about the origin:
+/// its walls keep their names, so the round stays on the left side, now along y = -20, and says nothing.
+#[test]
+fn a_round_on_a_turned_plate_of_a_patch_says_nothing() {
+    let mut s = trimmed_patch();
+    run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "180 deg"}));
+    run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "angle": "turn"}));
+    let made = run(&mut s, "solid.fillet", json!({"body": "T", "edges": [[20, -14, 1.2]], "radius": 0.36}));
+    let (name, id) = (made["name"].as_str().unwrap().to_string(), made["feature"].as_u64().unwrap());
+    assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![[20, -14]], String::new()));
+    set(&mut s, "turn", "90 deg");
+    assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![[-14, -20]], String::new()));
+}
+
 /// SolidCraft 0.75.0 cut 75 mm² off the right leg of the sheet U with its extension, which it held by
 /// an edge's number (#42540): 1375 for 1450. The window shows and keeps the 1375. Saved and opened
 /// again, the sheet is as it was kept and nothing is said a second time.
