@@ -26,6 +26,7 @@ mod drawn_twice;
 mod ellipse_axes;
 mod ends;
 mod equation;
+mod fit_limits;
 mod fonts;
 mod freeform_offset;
 mod group;
@@ -428,6 +429,8 @@ mod continuation_tests;
 mod degenerate_line_tests;
 #[cfg(test)]
 mod ends_tests;
+#[cfg(test)]
+mod fit_limits_tests;
 #[cfg(test)]
 mod font_tests;
 #[cfg(test)]
