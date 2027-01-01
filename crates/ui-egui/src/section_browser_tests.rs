@@ -1820,6 +1820,176 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }
 
+/// A block with the saved section "Pair" of two planes, XY at 10 and XZ at 10 (one plane: XY only),
+/// on show or not, open in the dialog.
+fn saved_section_open(planes: usize, shown: bool) -> Harness {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    if planes == 2 {
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+    }
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    if !shown {
+        h.app.run("inspect.section", json!({"clear":true})).unwrap();
+    }
+    crate::dialogs::edit_saved_section(&mut h.app, "Pair");
+    h.frames(3);
+    h
+}
+
+fn rename_in_browser(h: &mut Harness, old: &str, new: &str) {
+    context_menu::start_rename(&mut h.app, context_menu::RenameWhat::SavedSection(old.into()), pos2(0.0, 0.0));
+    let mut rename = h.app.menu.rename.take().unwrap();
+    rename.text = new.into();
+    context_menu::commit_rename(&mut h.app, &rename).unwrap();
+    h.frames(3);
+}
+
+/// The names of the saved sections with the number of their planes.
+fn saved_names(h: &Harness) -> Vec<(String, usize)> {
+    h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.planes.len())).collect()
+}
+
+/// #46082: a saved section of two planes, not on show, opened and then deleted in the dialog's list
+/// or in the browser. Save asked for a plane of the section that was gone, and was refused each time.
+/// It makes the dialog's plane, saved as "Section 1"; so it does with the section on show.
+#[test]
+fn a_dialog_on_a_deleted_section_of_two_planes_saves_a_new_one() {
+    for (browser, shown) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = saved_section_open(2, shown);
+        if browser {
+            crate::browser::delete_saved_section(&mut h.app, "Pair");
+            h.frames(3);
+        } else {
+            click(&mut h, "section:delete:Pair");
+        }
+        assert!(h.app.session.doc.saved_sections.is_empty(), "browser {browser}, shown {shown}");
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Section 1".to_string(), 1)], "browser {browser}, shown {shown}");
+        assert!((only_cut(&h).0.z - 10.0).abs() < 1e-9, "browser {browser}, shown {shown}");
+    }
+}
+
+/// The same with the section renamed there: Save keeps it under its new name, with the other plane.
+/// One of two planes was refused, and one of a single plane came back under its old name too. After
+/// Undo it is the old name again.
+#[test]
+fn a_dialog_on_a_renamed_section_saves_it_under_the_new_name() {
+    for (planes, browser, shown, undo) in [
+        (1, false, false, false),
+        (1, true, false, false),
+        (2, false, false, false),
+        (2, true, false, false),
+        (2, false, true, false),
+        (1, false, false, true),
+        (2, false, false, true),
+    ] {
+        let case = format!("planes {planes}, browser {browser}, shown {shown}, undo {undo}");
+        let mut h = saved_section_open(planes, shown);
+        let before = h.app.session.doc.saved_sections[0].planes.clone();
+        if browser {
+            rename_in_browser(&mut h, "Pair", " Both ");
+        } else {
+            click(&mut h, "section:rename:Pair");
+            type_into(&mut h, "Name", " Both ");
+            click(&mut h, "dialog:action:save_section");
+        }
+        assert_eq!(saved_names(&h), [("Both".to_string(), planes)], "{case}");
+        let name = if undo { "Pair" } else { "Both" };
+        if undo {
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(3);
+        }
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [(name.to_string(), planes)], "{case}");
+        assert_eq!(h.app.session.doc.saved_sections[0].planes, before, "{case}");
+    }
+}
+
+/// A section of an older design has no id until it is saved again. Renamed in the dialog's list, it is
+/// still the one Save keeps.
+#[test]
+fn a_dialog_keeps_a_renamed_section_that_has_no_id() {
+    let mut h = harness();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Old"})).unwrap();
+    h.app.session.doc_mut().saved_sections[0].id = 0;
+    crate::dialogs::edit_saved_section(&mut h.app, "Old");
+    h.frames(3);
+    click(&mut h, "section:rename:Old");
+    type_into(&mut h, "Name", "New");
+    click(&mut h, "dialog:action:save_section");
+    ok(&mut h);
+    assert_eq!(saved_names(&h), [("New".to_string(), 1)]);
+}
+
+/// Undo brings a section deleted in the browser back, under the dialog opened on it: Save is that
+/// section's again, not a second one's.
+#[test]
+fn a_dialog_on_a_section_deleted_and_brought_back_saves_that_one() {
+    for (planes, shown) in [(1, true), (2, true), (2, false)] {
+        let mut h = saved_section_open(planes, shown);
+        let before = h.app.session.doc.saved_sections[0].planes.clone();
+        crate::browser::delete_saved_section(&mut h.app, "Pair");
+        h.frames(3);
+        h.app.run("edit.undo", json!({})).unwrap();
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Pair".to_string(), planes)], "planes {planes}, shown {shown}");
+        assert_eq!(h.app.session.doc.saved_sections[0].planes, before, "planes {planes}, shown {shown}");
+    }
+}
+
+/// Its planes only taken off show, the saved section is still there with both: Save, which has no
+/// plane on show to move, leaves it as it is. Shown again, it is saved as before.
+#[test]
+fn a_dialog_on_a_section_taken_off_show_never_saves_one_plane_over_two() {
+    let mut h = saved_section_open(2, true);
+    let before = h.app.session.doc.saved_sections.clone();
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", false);
+    h.frames(3);
+    assert!(h.app.session.section.is_empty() && h.app.session.section_hidden.is_empty(), "off show");
+    h.step(&json!({"widget":"Save"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.saved_sections, before, "both planes stay");
+    assert!(h.app.dialog.is_some(), "Save says that the plane is not there");
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", true);
+    ok(&mut h);
+    assert_eq!(h.app.session.doc.saved_sections, before);
+}
+
+/// A deleted section that followed a construction plane or a face: the dialog kept that reference by
+/// the saved section, so Save refused it as lost. It follows the plane or the face itself.
+#[test]
+fn a_dialog_on_a_deleted_section_still_follows_its_support() {
+    for (face, shown) in [(false, false), (false, true), (true, false)] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":60,"width":36,"height":30,"body_name":"Block"})).unwrap();
+        h.app.run("construct.plane.offset", json!({"base":"XY","name":"Mid","offset":12})).unwrap();
+        if face {
+            let top = crate::dialogs::face_sel(&h.app.session, cad_values::Vec3::new(30.0, 18.0, 30.0)).unwrap();
+            let solidcraft_engine::Sel::Face { body, index, .. } = top else { panic!("the top face") };
+            h.app.run("inspect.section", json!({"follow":{"body":body,"face":index},"offset":"5 mm","save":"Cut"})).unwrap();
+        } else {
+            h.app.run("inspect.section", json!({"plane":"Mid","follow":true,"offset":"2 mm","save":"Cut"})).unwrap();
+        }
+        let before = h.app.session.doc.saved_sections[0].planes[0].clone();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        click(&mut h, "section:delete:Cut");
+        assert!(h.app.session.doc.saved_sections.is_empty(), "face {face}, shown {shown}");
+        ok(&mut h);
+        assert_eq!(saved_names(&h), [("Section 1".to_string(), 1)], "face {face}, shown {shown}");
+        let after = &h.app.session.doc.saved_sections[0].planes[0];
+        assert!((after.origin - before.origin).len() < 1e-9, "face {face}, shown {shown}: {after:?}");
+        let support = |p: &solidcraft_engine::doc::SavedSectionPlane| p.attachment.as_ref().map(|a| (a.support.clone(), a.offset.clone()));
+        assert!(support(after).is_some(), "face {face}, shown {shown}: it follows");
+        assert_eq!(support(after), support(&before), "face {face}, shown {shown}");
+    }
+}
+
 /// A 60 x 40 x 25 block with a radius 8 hole along Z at (30, 20), cut through the hole's axis at
 /// Y = 20: two cut faces of 22 x 25 mm.
 fn block_cut_through_its_hole() -> Harness {

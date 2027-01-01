@@ -76,6 +76,61 @@ pub(super) fn input() -> SelInput {
         .tip("section.refs_tip")
 }
 
+/// The dialog is on the saved section `name`. Its id is kept too: it stays that section when it is
+/// renamed while the dialog is open.
+pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
+    let id = s.doc.saved_sections.iter().find(|x| x.name == name).map_or(0, |x| x.id);
+    d.extra.insert("saved".into(), json!(name));
+    d.extra.insert("saved_id".into(), json!(id));
+}
+
+fn forget_saved(d: &mut Dialog) {
+    for key in ["saved", "saved_id", "saved_plane"] {
+        d.extra.remove(key);
+    }
+}
+
+/// The saved section the dialog was opened on, as the design has it now. `None` where it is gone (or,
+/// opened while it was not on show, the plane it was opened on): Save then makes a new one, and never
+/// puts one plane in place of several.
+pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft_engine::doc::saved_sections::SavedSection> {
+    use serde_json::Value;
+    let name = d.extra.get("saved").and_then(Value::as_str)?;
+    // A section of an older design has no id, and goes by its name.
+    let id = d.extra.get("saved_id").and_then(Value::as_u64).filter(|id| *id != 0);
+    let found = s.doc.saved_sections.iter().find(|x| id.map_or_else(|| x.name == name, |id| x.id == id))?;
+    let plane = d.extra.get("saved_plane").and_then(Value::as_u64);
+    let opened = plane.is_none_or(|plane| found.planes.iter().any(|p| p.id == plane));
+    (opened || !matches!(d.kind, Kind::Section { edit: None, .. })).then_some(found)
+}
+
+pub(super) fn on_show(s: &Session, id: u64) -> bool {
+    s.section.iter().chain(&s.section_hidden).any(|c| c.id == id)
+}
+
+/// The plane Save moves, of the one the dialog edits: none where that left with its saved section
+/// (#46082). Undo can bring both back, so the dialog keeps them. A plane only taken off show is still
+/// the one meant, and the command says that it isn't there.
+pub(super) fn edited(s: &Session, d: &Dialog, edit: Option<u64>) -> Option<u64> {
+    edit.filter(|id| on_show(s, *id) || !d.extra.contains_key("saved") || saved_now(s, d).is_some())
+}
+
+/// A saved section was deleted in the dialog's list, and its planes left the section with it. A dialog
+/// that was editing one of them goes on as a new plane, and no longer saves over the section it was
+/// opened on if that is gone or has other planes (#32599).
+pub(crate) fn saved_deleted(s: &Session, d: &mut Dialog) {
+    let mut lost = false;
+    if let Kind::Section { edit, .. } = &mut d.kind
+        && edit.is_some_and(|id| !on_show(s, id))
+    {
+        *edit = None;
+        lost = true;
+    }
+    if !saved_now(s, d).is_some_and(|x| !lost || x.planes.len() == 1) {
+        forget_saved(d);
+    }
+}
+
 /// One pick keeps its name in the Plane field. Only a combination needs a list.
 pub(super) fn sync_list(d: &mut Dialog) {
     if let Some(input) = d.inputs.first_mut() {

@@ -9880,6 +9880,8 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     // own command, with `save`, on the real session.
     if let Some(p) = p.as_object_mut() {
         p.remove("save");
+        // It names a plane of that saved section, and is refused without it.
+        p.remove("save_plane");
     }
     let on_show = app.session.section_state();
     // Every reader of a frame, and every frame until something it depends on changes, takes the
