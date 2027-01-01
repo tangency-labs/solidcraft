@@ -1122,15 +1122,13 @@ pub fn not_cut_yet_kind(kind: SectionKind) -> Option<&'static str> {
     }
 }
 
-/// Why section view `view` can't be drawn yet, if it can't (#13046): full, half and offset sections'
-/// lines are cut so far, and a shaded part's picture isn't. The sheet scene refuses it; its settings stay
-/// editable. Pictures leave out every section view for now.
+/// Full, half and offset sections use the same cut for lines and shaded pictures. One of its cut
+/// faces alone draws no picture of them yet.
 pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
-    let kind = view.cut.as_ref()?.line.kind();
-    if let Some(why) = not_cut_yet_kind(kind) {
-        return Some(why);
-    }
-    (view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()).then_some("not supported yet: a shaded section view")
+    let cut = view.cut.as_ref()?;
+    let shaded = view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded();
+    not_cut_yet_kind(cut.line.kind())
+        .or_else(|| (shaded && cut.faces_only.is_some()).then_some("not supported yet: a shaded section view of its cut faces alone"))
 }
 
 /// Whether one of views `a` and `b` is a section turned into the other: it is drawn over its parent

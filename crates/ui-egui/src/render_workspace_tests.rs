@@ -17284,3 +17284,34 @@ fn frame_chips_use_smaller_free_regions_and_hide_only_what_does_not_fit() {
     assert!(short.0.is_some() && short.1.is_none());
     assert_eq!(chips(10.0, 10.0), (None, None));
 }
+
+#[test]
+fn render_workspace_decal_gpu_images_include_face_decals_only() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+    let png_path = std::env::temp_dir().join(format!("solidcraft-ui-decal-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+
+    // Reference canvas on XY plane stays out of Render workspace decal quads.
+    h.app.run("canvas.insert", json!({"path": png_str, "plane": "XY", "width": 12, "name": "Ref"})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+
+    // Face decal appears in Render workspace decal quads.
+    h.app.run("canvas.decal", json!({"path": png_str, "face": [15, 15, 10], "width": 10, "name": "Logo"})).unwrap();
+    let decals = crate::ref_images::decal_gpu_images(&h.app);
+    assert_eq!(decals.len(), 1);
+    assert_eq!(decals[0].size, [4, 4]);
+
+    // Hiding the decal or its host body removes it from the Render preview quads.
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": true})).unwrap();
+    assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
+    h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+}
