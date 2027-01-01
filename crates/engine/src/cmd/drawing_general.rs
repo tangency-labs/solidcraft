@@ -3,13 +3,13 @@
 //! A sheet writes the general tolerance once, in its title block
 //! ([`crate::title_block_text`]), and never beside a dimension.
 
+use cad_geom::axis_geom::length_direction;
 use solidcraft_doc::annotations::AnnotationId;
 use solidcraft_doc::annotations::general::{Applies, Covers, Measured};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, EdgePick, ModelDimension, Reference, ReferencePart, Resolved};
-use solidcraft_doc::drawing::measure::{self, LinearDirection};
+use solidcraft_doc::drawing::measure::LinearDirection;
 use solidcraft_doc::model_ref::{ModelFace, ModelPoint};
-use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::record::{Plane, Vec2, Vec3};
 
 use super::annotation_check::face_opposite_ways;
@@ -20,11 +20,13 @@ use crate::schema::annotation_general::EffectiveTolerance;
 
 /// The way a dimension in a view through `basis` runs between two `points` of the design.
 pub(super) fn runs_along(direction: &LinearDirection, basis: &Plane, points: &[Vec3]) -> Option<Vec3> {
-    let run = match points {
-        [from, to, ..] => basis.dir_to_local(*to - *from),
-        _ => Vec2::ZERO,
+    let along = match *direction {
+        LinearDirection::Horizontal => Some(Vec2::new(1.0, 0.0)),
+        LinearDirection::Vertical => Some(Vec2::new(0.0, 1.0)),
+        LinearDirection::Along(along) => Some(along),
+        LinearDirection::Aligned => None,
     };
-    Some(basis.dir_to_world(measure::axis(*direction, run).ok()?))
+    length_direction(basis, along, points.first_chunk().copied())
 }
 
 /// Which tolerance holds for `dimension` of `d`, which reads as `r` on the model of `s`, the design its

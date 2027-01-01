@@ -33,6 +33,22 @@ pub fn direction_in_plane(plane: &Plane, direction: Vec3) -> Option<Vec2> {
     Vec2::new(direction.dot(plane.x), direction.dot(plane.y)).normalized()
 }
 
+/// The unit direction in space that a length seen square on `plane` is measured along: `along`, a
+/// direction of the plane, or without one the way between the two points of `run` as the plane shows
+/// it. `None` where that is zero or not finite: a run square to the plane shows as a point.
+#[must_use]
+pub fn length_direction(
+    plane: &Plane,
+    along: Option<Vec2>,
+    run: Option<[Vec3; 2]>,
+) -> Option<Vec3> {
+    let shown = match along {
+        Some(along) => along.normalized(),
+        None => run.and_then(|[from, to]| direction_in_plane(plane, to - from)),
+    };
+    shown.map(|shown| plane.dir_to_world(shown))
+}
+
 /// Signed turn in radians from one direction to another as viewed along the axis.
 /// Reversing the target uses its opposite ray. A direction parallel to the axis
 /// has no projection and therefore no turn.
@@ -245,6 +261,25 @@ mod tests {
     use super::*;
 
     use crate::plane_geom::PlaneGeom;
+
+    /// On a plane that faces -y, with x to the right and z up, a run of (3, 7, 4) shows as (3, 4) and
+    /// is measured along (0.6, 0, 0.8), whatever its depth. A direction given goes before the run.
+    #[test]
+    fn a_length_is_measured_along_its_run_as_the_plane_shows_it() {
+        let front = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let run = Some([Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 9.0, 7.0)]);
+        let near = |a: Vec3, b: Vec3| a.dist(b) < 1e-12;
+        assert!(near(
+            length_direction(&front, None, run).unwrap(),
+            Vec3::new(0.6, 0.0, 0.8)
+        ));
+        let up = length_direction(&front, Some(Vec2::new(0.0, 2.0)), run).unwrap();
+        assert!(near(up, Vec3::Z));
+        let depth = Some([Vec3::ZERO, Vec3::new(0.0, 5.0, 0.0)]);
+        assert_eq!(length_direction(&front, None, depth), None);
+        assert_eq!(length_direction(&front, None, None), None);
+        assert_eq!(length_direction(&front, Some(Vec2::ZERO), run), None);
+    }
 
     /// Directions within the slack of square are square; (1, 0, 0) and (1, 1e-6, 0)/|..| are not.
     #[test]
