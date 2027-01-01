@@ -37,9 +37,7 @@ use crate::blend::fill_past_rim::exact_implicit_of;
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId};
-use crate::blend::fillet_solver::p1::{
-    FilletSolver, FilletSurfaceGenerator, FilletSurfaceGeneratorType,
-};
+use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGenerator};
 use crate::blend::fillet_tangent_rollover::{
     planar_section, prismatic_profile, PlanarSection, Profile,
 };
@@ -107,6 +105,17 @@ enum Section {
 /// A blend's two faces, its signed offsets on them, and its section.
 type BlendFaces = ([FaceId; 2], [f64; 2], Section);
 
+/// The section `generator` draws: a circular one's shorter arc about the ball's centre, or a
+/// linear one's chord. `None` for an arc mirrored about its chord, for the larger part of the
+/// circle, and for every other section: [`Section`] holds none of them.
+fn section_of(generator: &FilletSurfaceGenerator) -> Option<Section> {
+    match generator {
+        FilletSurfaceGenerator::Circular(g) if !g.mirror && !g.complement => Some(Section::Arc),
+        FilletSurfaceGenerator::Linear => Some(Section::Chord),
+        _ => None,
+    }
+}
+
 /// The solver's faces, signed offsets and section, where it is a constant round of one radius or
 /// a constant chamfer of one size that rolled nowhere; `None` for any other blend.
 fn blend_faces(target: &Brep, solver: &SolverObject) -> Result<Option<BlendFaces>> {
@@ -114,14 +123,9 @@ fn blend_faces(target: &Brep, solver: &SolverObject) -> Result<Option<BlendFaces
         return Ok(None);
     };
     let fs = &cr.solver;
-    let shape = match fs
-        .fillet_surface_generator()
-        .map(FilletSurfaceGenerator::fillet_surface_generator_type)
-    {
-        Some(FilletSurfaceGeneratorType::Circular) if fs.chamfer.is_none() => Section::Arc,
-        Some(FilletSurfaceGeneratorType::Linear) if fs.chamfer_section_feet.is_none() => {
-            Section::Chord
-        }
+    let shape = match fs.fillet_surface_generator().and_then(section_of) {
+        Some(Section::Arc) if fs.chamfer.is_none() => Section::Arc,
+        Some(Section::Chord) if fs.chamfer_section_feet.is_none() => Section::Chord,
         _ => return Ok(None),
     };
     let one_radius = cr.fillet_radius(0)?.to_bits() == cr.fillet_radius(1)?.to_bits();
@@ -618,7 +622,8 @@ pub(crate) fn place_rail_end(
 
 #[cfg(test)]
 mod tests {
-    use super::{between_contacts, chord_crossing, crossing_of_t, roots, Section};
+    use super::{between_contacts, chord_crossing, crossing_of_t, roots, section_of, Section};
+    use crate::blend::fillet_solver::p1::FilletSurfaceGenerator;
     use crate::blend::fillet_tangent_rollover::PlanarSection;
     use crate::math::Vec3;
 
@@ -637,6 +642,21 @@ mod tests {
         let contacts = [Vec3::new(5.0 - r, 0.0, 4.0), Vec3::new(5.0, r, 4.0)];
         let p = Vec3::new(3.0, 0.0, 0.0);
         crossing_of_t(&section, shape, contacts, p, out, 1e-6).map(|s| s.y)
+    }
+
+    /// A mirrored arc and the larger part of the circle pass elsewhere than the shorter arc the
+    /// crossing is worked out on, so neither has a [`Section`].
+    #[test]
+    fn only_the_shorter_arc_and_the_chord_are_sections() {
+        let circular =
+            |mirror, complement| FilletSurfaceGenerator::circular(false, 1e-3, mirror, complement);
+        assert_eq!(section_of(&circular(false, false)), Some(Section::Arc));
+        assert_eq!(section_of(&circular(true, false)), None);
+        assert_eq!(section_of(&circular(false, true)), None);
+        assert_eq!(section_of(&circular(true, true)), None);
+        let linear = FilletSurfaceGenerator::Linear;
+        assert_eq!(section_of(&linear), Some(Section::Chord));
+        assert_eq!(section_of(&FilletSurfaceGenerator::Conic), None);
     }
 
     /// The smooth edge's line leaves a round of 3 at 3 - sqrt(3^2 - 1^2) and a chamfer of 3 at 1
