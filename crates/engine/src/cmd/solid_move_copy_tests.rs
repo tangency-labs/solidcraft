@@ -1544,6 +1544,31 @@ fn a_copy_turned_about_an_edge_follows_an_edit_of_it_after_its_part_has_moved() 
     run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [105, 0, 0]}}));
     assert_copy_at(&s, &copy, [[200.0, 210.0], [-6.0, 0.0], [0.0, 4.0]], "made in a first placement, the post moved far");
 
+    // Made in the second of them, of the block's first placement.
+    let (mut s, _, names) = block_twice_beside_a_post();
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, &names[0], "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [105, 0, 0]}}));
+    assert_copy_at(&s, &copy, [[200.0, 210.0], [-36.0, -30.0], [0.0, 4.0]], "made in a second placement, the post moved far");
+
+    // The same of a block of the root, and the post goes 20 mm back along Y: y -40 - (0 to 6).
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new"}));
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    run(&mut s, "solid.box", post);
+    run(&mut s, "component.create", json!({"name": "Stand", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = run(&mut s, "occurrence.copy", json!({"component": "Stand", "translate": [0, 30, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "Stand", "occurrence": at}));
+    let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+    let post = s.doc.find_feature("Post box").unwrap().id;
+    run(&mut s, "timeline.edit", json!({"feature": post, "set": {"corner": [50, -20, 0]}}));
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-76.0, -70.0], [0.0, 4.0]], "a block of the root, the post moved");
+
     // Block and post are two parts of one assembly, which moves 10 mm; the post then goes 5 mm
     // along X in it. The copy is the root's: x 110 - (0 to 10).
     let mut s = Session::default();
