@@ -76,6 +76,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
                 &mut Vec::new(),
                 &mut None,
                 false,
+                None,
             )?;
             // A new feature that makes one body is one member, as its copies are.
             Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
@@ -276,7 +277,8 @@ mod tests {
         let source = doc.feature(source).unwrap();
         let (values, _) = doc.param_values();
         let mut tools =
-            feature_tools_with_constructor(&doc, &values, source, &state, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).unwrap();
+            feature_tools_with_constructor(&doc, &values, source, &state, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false, None)
+                .unwrap();
         assert_eq!(tools.len(), 1);
         assert!(tool_keys(&state, source, &tools)[0].is_some(), "an ordinary complete circle remains selectable");
         // Two separated constructor outputs carry the same profile provenance. Without a

@@ -27946,7 +27946,7 @@ fn with_slivers(
         s.wanted.set(Slivers::TakenAlong);
         s.taken.set(false);
     });
-    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true);
+    let tools = feature_tools_with_constructor(doc, vals, f, st, constructor, ModelBody::traced, to_body, warning, true, None);
     let taken = SLIVERS.with(|s| {
         s.wanted.set(Slivers::AsPicked);
         s.taken.replace(false)
@@ -28007,21 +28007,6 @@ const NOTHING_BEFORE_TO: &str = "nothing lies between the profile and the To obj
 /// `to_body` is the bodies the To Object extents run to (an extrude: one per side), when found.
 #[allow(clippy::too_many_arguments)]
 fn feature_tools_with_constructor(
-    doc: &Document,
-    vals: &BTreeMap<String, Value>,
-    f: &Feature,
-    st: &ModelState,
-    constructor: &mut Option<ExtrudeConstructor>,
-    trim_operand: fn(&ModelBody) -> Traced,
-    to_body: &mut Vec<String>,
-    warning: &mut Option<String>,
-    pack_disjoint: bool,
-) -> Result<Vec<Traced>> {
-    feature_tools_prepared(doc, vals, f, st, constructor, trim_operand, to_body, warning, pack_disjoint, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn feature_tools_prepared(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     f: &Feature,
@@ -33220,6 +33205,7 @@ fn pattern_seed_center(
                     &mut Vec::new(),
                     &mut None,
                     true,
+                    None,
                 )?;
                 for tool in tools {
                     seed = seed.union(&tool.body.exact_bounds()?);
@@ -36269,8 +36255,8 @@ fn pattern_total_extent(
     } else {
         for src in replayed_sources(doc, features) {
             let _frames = ToolFrames::install(doc, src, st);
-            let tools =
-                feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false).map_err(|e| {
+            let tools = feature_tools_with_constructor(doc, vals, src, st, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, false, None)
+                .map_err(|e| {
                     DocError::Invalid(format!(
                         "total length cannot measure the replayed geometry of feature `{}`: {e}; use Quantity and Pitch",
                         src.name
@@ -37241,6 +37227,7 @@ fn pattern_tool_positions(
                 &mut Vec::new(),
                 &mut None,
                 false,
+                None,
             )?;
             let keys = pattern_members::tool_keys(st, src, &tools);
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
@@ -37324,7 +37311,7 @@ fn source_tools_apart(
     let _seed_frames = historical.as_ref().map(|_| ToolFrames::install(seed_doc, source, seed_state));
     let trim_operand = if historical.is_some() { ModelBody::historical_operand } else { ModelBody::traced };
     let tools = if historical.is_some() {
-        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate)?
+        feature_tools_with_constructor(seed_doc, vals, source, seed_state, &mut None, trim_operand, &mut Vec::new(), &mut None, !separate, None)?
     } else {
         match feature_tools_with_constructor(
             doc,
@@ -37336,6 +37323,7 @@ fn source_tools_apart(
             &mut Vec::new(),
             &mut None,
             !separate,
+            None,
         ) {
             Ok(tools) => tools,
             // A Scale is refused in any model. This refusal names a body that is there now; the
@@ -37361,6 +37349,7 @@ fn source_tools_apart(
                     &mut Vec::new(),
                     &mut None,
                     !separate,
+                    None,
                 )?
             }
         }
@@ -39129,7 +39118,7 @@ fn replay_planned(
                 // The model as it was before the source ran.
                 let before = inputs.before(sources, src)?;
                 let seen = with_tool_lineage(doc, vals, src, before, inputs, sources);
-                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
+                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate, None)?
             } else {
                 source_tools(doc, vals, st, inputs, src, sources, separate)?
             };
@@ -44682,13 +44671,14 @@ fn eval_feature_kind(
                 (Some(parallel::Prepared::Solid(solid)), FeatureKind::Extrude { operation: Operation::NewBody, thin: None, .. }) => Some(solid),
                 _ => None,
             };
-            let tools = match feature_tools_prepared(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true, prepared) {
-                Ok(tools) => tools,
-                Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
-                    Some(tools) => tools?,
-                    None => return Err(e),
-                },
-            };
+            let tools =
+                match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true, prepared) {
+                    Ok(tools) => tools,
+                    Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
+                        Some(tools) => tools?,
+                        None => return Err(e),
+                    },
+                };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
             // distance that stops short, the wrong direction) reported success and changed
             // nothing. Say so, as a hole does (#10701): the bodies are compared before and after,
