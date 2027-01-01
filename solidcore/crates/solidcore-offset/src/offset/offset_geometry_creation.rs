@@ -9241,7 +9241,9 @@ impl OffsetGeometryCreation {
             // second end at the first trim point again, and nowhere else: its two ends meet in
             // that one point (a wall as thick as a round lowers the ceiling to the round's
             // lower line), so the edge closes there and is squeezed out of its two faces.
-            // Where they end it elsewhere too, that is its second end, however far off.
+            // Where they end it elsewhere too, that is its second end, however far off. An end of
+            // the curve itself is no such point: the edge runs on from there along the next piece
+            // of its faces' crossing (the rim of a hole across a cone, cut at the cone's seam).
             let closes = |ix: usize| {
                 within(&corner_ends, ix) || from_corner[0] && within(&face_solutions, ix)
             };
@@ -9249,8 +9251,15 @@ impl OffsetGeometryCreation {
                 && !elsewhere_at.into_iter().any(is_cut)
                 && again_at.into_iter().any(closes)
             {
-                let point = curve_of(brep, curve_3d)?.evaluate_point(k, trim_ivl.min())?;
-                executive.note_closed_edgeuse(base_edgeuse, point);
+                let curve = curve_of(brep, curve_3d)?;
+                let point = curve.evaluate_point(k, trim_ivl.min())?;
+                let whole = curve.natural_interval();
+                let tol = 10.0 * self.this_approx_tol_3d;
+                if distance(point, curve.evaluate_point(k, whole.min())?) > tol
+                    && distance(point, curve.evaluate_point(k, whole.max())?) > tol
+                {
+                    executive.note_closed_edgeuse(base_edgeuse, point);
+                }
                 return Ok(None);
             }
 

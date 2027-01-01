@@ -815,7 +815,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
   it is not mated but squeezed out of both its faces
   (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
-  left out of this: where its ends meet, the opening closes.
+  left out of this: where its ends meet, the opening closes. So is an edge whose ends meet at an
+  end of the curve it is tried on: the faces' crossing goes on there in another curve (the rim of a
+  hole across a cone, cut at the cone's seam), and the edge runs along that one.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
