@@ -31,8 +31,10 @@ pub(super) struct Asked {
 ///
 /// - Of one edge alone at one distance, with its edges kept, it ends at the foot of a wall that stands along
 ///   the whole floor.
-/// - Otherwise it cuts on under flat walls, a cone and a lying rod, and under any wall at the floor's rim.
-/// - The wall of a round boss in the middle of the floor grows down to it.
+/// - Otherwise it cuts on under flat walls, a cone and a lying rod, and under
+///   any wall along the whole floor.
+/// - The wall of a round boss in the middle of the floor grows down to it. Solidcore refuses one that stands at
+///   the floor's rim, so that isn't chosen here either.
 pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &Blended, under: &Blended) -> Option<WallFoot> {
     let picks = picks(asks);
     if asked.keeps && !asked.two_sizes && picks.len() == 1 && feet(stopped).difference(&feet(under)).any(|(at, _)| picks.contains(at)) {
@@ -48,14 +50,16 @@ pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &B
         let alone = face.loops().len() == 1;
         for ring in face.loops() {
             let edges: Vec<EdgeId> = ring.uses().map(|u| u.edge().id()).collect();
-            if alone && !floor {
-                continue;
-            }
             let outline = alone || ring.record().is_outer(face.surface())?;
             if edges.iter().any(|e| picks.contains(e)) && !outline {
                 return None;
             }
             if outline {
+                // Of a round wall at a rim nothing is known from solidcore, but where it runs along the whole floor.
+                let along = |e: EdgeId| floor && from_side_to_side(body, e, &edges, &beside_picks);
+                if edges.iter().any(|&e| !kept(e) && !along(e) && stands_round(body, face, e)) {
+                    return None;
+                }
                 // A floor's outline always changes at the picked edge. Farther on, it does where a wall stands.
                 let far = |e: EdgeId| !body.edge(e).is_some_and(|e| e.ends().into_iter().any(|v| beside_picks.contains(&v)));
                 flat |= floor && edges.iter().any(|&e| far(e) && !kept(e));
@@ -124,6 +128,24 @@ enum Walls {
     Flat,
     /// A round rod's or a ball's: grows down to the chamfer.
     Round,
+}
+
+/// Whether a wall that is neither flat nor a cone stands on the flat face `floor` along `e`, or may.
+fn stands_round(body: &Brep, floor: Face<'_>, e: EdgeId) -> bool {
+    let mut others = body.edge(e).into_iter().flat_map(|e| e.fins()).filter(|fin| fin.face != floor.id()).filter_map(|fin| body.face(fin.face));
+    matches!(floor.surface(), Surface::Plane(_))
+        && others.any(|wall| !matches!(wall.surface(), Surface::Plane(_) | Surface::Cone(_)))
+        && !matches!(convex_mid(body, e, SMOOTH), Ok(Convexity::Convex | Convexity::Tangent))
+}
+
+/// Whether edge `e` of the floor's `outline` runs from one of its sides to the other: each of its ends is on an
+/// edge that comes from a corner of a picked edge, and not both on the same one.
+fn from_side_to_side(body: &Brep, e: EdgeId, outline: &[EdgeId], corners: &BTreeSet<VertexId>) -> bool {
+    let ends = |e: EdgeId| body.edge(e).map(|e| e.ends());
+    let side = |v: VertexId| {
+        outline.iter().copied().find(|&s| s != e && ends(s).is_some_and(|at| at.contains(&v) && at.iter().any(|c| corners.contains(c))))
+    };
+    ends(e).is_some_and(|[a, b]| matches!((side(a), side(b)), (Some(a), Some(b)) if a != b))
 }
 
 /// The corners of the faces a blend made.

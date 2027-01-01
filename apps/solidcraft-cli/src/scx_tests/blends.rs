@@ -327,13 +327,17 @@ fn by_scx_of_solidcores(blend: impl FnOnce() -> solidcraft_kernel::Result<Body>)
 /// A chamfer of 7 on a plate 20 by 20 by 10 (490 taken off it) that reaches what stands on the plate, 4 behind
 /// the edge and more. It cuts on under flat walls and a cone, while the wall of a round boss grows down to it,
 /// and a lip along the whole plate stops it where edges are kept. Both kernels do so, for two distances too.
-/// Where it reaches a block and a round boss at once, or ends right at a corner, scx can't tell, and refuses.
+/// Where it reaches a block and a round boss at once, a half round boss at the plate's rim, or ends right at a
+/// corner, it can't be told, and scx refuses.
 #[test]
 fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Vec2};
     type Part = fn() -> solidcraft_kernel::Result<Body>;
     fn on_plate(what: solidcraft_kernel::Result<Body>) -> solidcraft_kernel::Result<Body> {
         Ok(boolean(&box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0))?, &what?, BoolOp::Union)?.expect("one body"))
+    }
+    fn within(what: solidcraft_kernel::Result<Body>) -> solidcraft_kernel::Result<Body> {
+        Ok(boolean(&what?, &box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 30.0))?, BoolOp::Intersect)?.expect("a part of it"))
     }
     fn upright(outer: Loop2, lean: f64) -> solidcraft_kernel::Result<Body> {
         let at = Plane { origin: v(0.0, 0.0, 10.0), ..Plane::XY };
@@ -344,6 +348,9 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     const CONE: Part = || on_plate(upright(Loop2::circle(Vec2::new(10.0, 10.0), 6.0), -0.3));
     const LIP: Part = || on_plate(box_solid(v(4.0, 0.0, 10.0), v(6.0, 20.0, 11.0)));
     const STEP: Part = || on_plate(box_solid(v(4.0, 0.0, 10.0), v(20.0, 20.0, 20.0)));
+    // A wall 4 behind the edge at its middle, on a circle of radius 30, along the whole plate; and a half round boss.
+    const CURVED: Part = || on_plate(within(cylinder(v(34.0, 10.0, 9.0), Vec3::Z, 30.0, 11.0)));
+    const AT_THE_RIM: Part = || on_plate(within(cylinder(v(10.0, 0.0, 9.0), Vec3::Z, 6.0, 11.0)));
     const PIERCED: Part = || less(BLOCK(), cylinder(v(6.0, 3.0, -1.0), Vec3::Z, 2.0, 12.0));
     const BOTH: Part = || {
         let block = on_plate(box_solid(v(4.0, 3.0, 10.0), v(10.0, 7.0, 20.0)))?;
@@ -382,6 +389,7 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
         ("step", STEP, keep, None, 280.0),
         ("step", STEP, past, None, 490.0),
         ("step, two distances", STEP, keep, Some(8.0), 560.0),
+        ("curved wall", CURVED, past, None, 490.0),
     ];
     // The parts are solidcore's, as scx makes no cone by a draft yet.
     for (what, part, how, other, off) in off {
@@ -397,7 +405,7 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     let part = WorkKernel::solidcore().run(PIERCED).unwrap();
     let (made, own) = (by_scx_of_solidcores(|| run(&part, past, None)), WorkKernel::solidcore().run(|| run(&part, past, None)).unwrap());
     assert!((volume(&made) - volume(&own)).abs() < 1e-4, "{} {}", volume(&made), volume(&own));
-    for part in [BOTH, CORNER] {
+    for part in [BOTH, CORNER, AT_THE_RIM] {
         let part = WorkKernel::solidcore().run(part).unwrap();
         for how in [keep, past] {
             let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || run(&part, how, None)));
