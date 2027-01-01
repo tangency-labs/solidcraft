@@ -95,6 +95,8 @@ pub struct UserState {
 /// Trusted host state, never loaded from a design or supplied by guest code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppState {
+    /// Latest window camera snapshot, never saved in the design.
+    pub view_camera: Option<solidcraft_viewport::Camera>,
     /// Listener failures are application state, displayed in Preferences, never design data.
     pub listener_failures: BTreeMap<String, String>,
     /// Diagnostics by package and listener entry. A different entry's success cannot clear them.
@@ -110,6 +112,8 @@ pub struct AppState {
     pub(crate) link_reads: std::sync::Arc<BTreeSet<u64>>,
     /// Observations at the start of this evaluation, before any source reads or disk checks.
     pub(crate) link_read_source: std::sync::Arc<BTreeMap<u64, LinkChange>>,
+    /// Restrict a panel opening hook to its own panel data.
+    pub(crate) on_show_panel: Option<String>,
     /// Host-only authority marker and event payload for a listener invocation.
     pub(crate) listener_design: Option<Option<DesignToken>>,
     /// Window-owned set of plugins with an open panel or workspace.
@@ -302,6 +306,19 @@ impl AppState {
         match self.stored.as_mut() {
             Some(synced) => synced.persist(&dir, &self.grants).map_err(|e| error(format!("could not save the approvals for later sessions: {e}"))),
             None => Ok(()),
+        }
+    }
+
+    /// Forget what was kept about the package of plugin `id` once it is replaced or removed: its
+    /// last failed run, its listeners' failures and what they returned. None of it is true of what
+    /// is installed afterwards.
+    pub fn forget_package_results(&mut self, id: &str) {
+        self.run_failures.clear(id);
+        self.listener_failures.remove(id);
+        self.listener_entry_failures.remove(id);
+        let of_it = |key: &str| key.split_once('.').is_some_and(|(plugin, _)| plugin == id);
+        if self.listener_data.keys().any(|key| of_it(key)) {
+            std::sync::Arc::make_mut(&mut self.listener_data).retain(|key, _| !of_it(key));
         }
     }
 
@@ -1158,7 +1175,7 @@ fn run_package(
 pub mod check;
 mod events;
 mod export;
-pub use events::{LinkChange, design_changed, design_notifications};
+pub use events::{LinkChange, design_changed, design_notifications, panel_shown, view_notifications};
 pub(crate) use events::{record_changed_link_reads, record_link_change, record_link_reads};
 pub mod folders;
 mod form;
@@ -1438,7 +1455,7 @@ impl PluginHost for SolidCraftHost {
                 let own = solidcraft_io::vfs::PathScope::of_agent([], written).and_read_only(read).without_hidden();
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
-                    None => own,
+                    None => own.for_plugin(),
                 };
                 (scope, Some(resolved))
             }

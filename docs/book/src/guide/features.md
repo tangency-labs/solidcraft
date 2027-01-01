@@ -70,6 +70,34 @@ To move the same part again, select it again. **Done** applies the last move and
 window. **Cancel** discards the current preview and keeps moves and copies already applied. In the
 History, a step made with **Create Copy** is named Copy/Move1, one without it Move1.
 
+### Move/Copy, Align or a joint?
+
+All three can place a part. They differ in what they remember.
+
+| I want to | Use |
+|---|---|
+| move a part by a distance or an angle, or to a typed position | **Move/Copy** |
+| place a part once against a face, an axis or a point | **Align** |
+| keep two parts connected so that they still move together | a **joint** (see [Components and joints](assemblies.md)) |
+
+Move/Copy places the part once and keeps nothing: if the other part moves later, this one stays
+where it was put. Align can keep a plane or frame it was set on and follows that reference when
+the design is rebuilt, but it does not keep two parts connected. A joint is kept in the design and is solved again whenever the parts
+change. For a joint, both parts must be components.
+
+Example: a 60 × 40 × 10 mm plate with its lower corner at (0, 0, 0), its length along X, width
+along Y and thickness along Z (Z 0 to 10 mm), with a ⌀8 mm through hole at (45, 20), and a ⌀8 × 6 mm
+peg with its base at (100, 20, 0).
+
+- **Move/Copy** by X -55 mm puts the peg in the hole, from Z 0 to 6 mm.
+- **Align** from the peg's top rim to the hole's top rim centres the peg without measuring. It
+  then stands on the plate, from Z 10 to 16 mm. With **Flip** it sits in the hole, flush with the
+  top face, from Z 4 to 10 mm.
+- A **rigid joint** between the peg and the hole keeps the peg in the hole when the plate moves.
+
+Components can also be placed from the Assemble Mode tab: see **Align on the Assemble Mode tab** in
+[Components and joints](assemblies.md).
+
 **Identification Color** lets you mark machining steps. Right-click the stock body in the
 Browser and choose **Identification Color** to make it grey. On the timeline or in the Browser,
 right-click the feature that cut the pocket and give it a red colour. Setting a colour turns on
@@ -111,13 +139,20 @@ on the navigation bar, press **S** and search for **Quick Measurement**, or use
 **Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
 
 Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
-perimeter, or a point for its position. Select two items for their distance or angle. Click the
-readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+perimeter, or a point for its position. Select a whole body, in the Browser or in the view, for its
+volume. Select two items for their distance or angle; either can be a whole body. Click the readout
+to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
 
-The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+The Measure tool (**I**) does more. With one circle selected, click its ⌀ or R row to show that value
+on the circle in the view, and click the row again to hide it. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
+
+To measure an open path, pick two edges or sketch curves in **Measure**, then Shift-click
+each additional line, arc or spline. **Total length** updates as you add or remove curves.
+You can also select the curves before pressing **I**. A plain click on a third curve starts
+a new measurement. Leave the spacing and enclosed area options off for an open path.
 
 Press **Keep** next to a result in Measure to keep it with the design. **Kept** below the results
 lists what the design keeps and measures it again after every change, so you need not pick the same
@@ -369,7 +404,13 @@ is the side it bends toward (the inside of a U), and a straight line's is the le
 curve as drawn. Curves that meet end to end are one chain whose corners are mitred; walls that
 cross or meet (a ring and a cross, a honeycomb) become one piece. Every extent, operation and target of an extrude applies, and a taper
 for walls of straight lines or of whole circles. A wall thicker than the
-radius of a curve it follows on the inside is refused. Spline walls follow the exact offset
+radius of a curve it follows on the inside is refused. A closed wall is open at both ends;
+**Close Ends** (`close_ends`: `none`, `start`, `end` or `both`) closes the space inside it with a
+plate as thick as the wall, at the start, at the far end or at both, so a closed outline becomes a
+box with a floor or a hollow part. The start is the end by the sketch; with two sides it is the
+second side's end, and with Symmetric the end below the sketch. A wall that stands inside another joins that
+plate, and what it goes round itself stays open. Closed ends don't yet go with a taper, To Next,
+Symmetric Offset or an end on a slanted or curved face, and say so. Spline walls follow the exact offset
 within 0.0001 mm.
 
 **Sweep** mitres the sharp corners of its path. Where lines and arcs of one plane meet at a corner,
@@ -383,7 +424,9 @@ keeps those further on where the path curves back across that plane. For a profi
 to the path, along lines and arcs in the corner's plane: where an arc just past the corner bends
 back toward that plane before the whole profile is past it, the walls beside the corner and those
 further on can't be told apart on that plane, so the surface sweep is refused and says where. A
-wider arc there, or Sweep, makes it.
+wider arc there, or Sweep, makes it. So is a path that ends past a corner before the whole profile
+is past that plane, which would leave part of the walls out from the corner to the end: a longer
+path there, or Sweep, makes it.
 
 Editing an extrusion retains its signed distances, From/To Object inputs, taper expressions
 and explicit body targets. Revolve edits retain world, sketch, explicit-line and model-edge or face axes, both
@@ -599,6 +642,11 @@ default, runs the chamfers on until they meet in a point. **Chamfer** cuts the c
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
+**Keep edges** in the Chamfer dialog is for a chamfer larger than a face beside its edge, such as a
+10 mm chamfer on a 6 mm step. Off, the default, the chamfer cuts past that face at its full size and
+into what stands beyond it. On, it ends on the face's far edge, and what lies beyond stays as it is.
+It works for one edge with equal distances so far and is greyed out otherwise.
+
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
 **Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
 boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
@@ -775,6 +823,9 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+**Point Along Path** puts a construction point on the path the same way. In both, you can also drag
+the dot on the path: the position follows in steps of 0.01.
+
 ## Splitting a body with another body
 
 **Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
@@ -917,6 +968,12 @@ turned a quarter round where needed, so bodies whose cuts touch never look alike
   and a click there leaves the plane as it is. Click **Plane** to pick again.
   With a section on show, the toolbar button turns the section off instead (unless
   Preferences › Interface › **Show viewport section status** is off).
+- **Cut with: Box** hides everything outside a box instead. Pick the parts to put it **Around**
+  (none picked means the whole design) and the **Space** left between; the box takes the parts'
+  exact size. Then move single sides, in their X, Y and Z fields or by the arrow on each side in
+  the view: only that side changes, and it stops before the opposite one. A box uses all six
+  planes, so the section can have no others beside it. Save keeps it as one saved section, which
+  opens as a box again. The box stays where it is when a part moves.
 - **Face the View**, under Options, is off by default. With it on, picking a plane for a new cut
   hides the side towards you, so the cut face is in sight, whichever way the plane points. **Keep**
   still changes the side, and turning the view afterwards doesn't. The choice is remembered.
@@ -954,6 +1011,15 @@ plane ids, `folder: false` and `folder: true` hide and show the Analysis folder,
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
 
+`box` hides everything outside a box in one step: `{"box": {"around": ["Bearing seat"], "space": 5}}`
+puts it around the named bodies or components, by their exact size, with 5 mm between on every
+side, and `{"box": {"min": [20, 15, 10], "max": [40, 25, 20]}}` gives its corners in mm. Without
+`around` it goes around everything visible, and `space` is 5 mm unless given. A box is three
+slices, one square to each axis, so it uses all six planes: it takes the place of the section on
+show, and with `add: true` it is refused while the section has other planes. The reply's `box` has
+its corners and size, and a `note` when no visible part reaches into it. `save` keeps it as a saved
+section.
+
 `inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
 from the exact faces, without showing a section or changing the one on show. For each body it
 lists the area, the perimeter and the number of separate regions, and each region's area,
@@ -963,6 +1029,12 @@ along `x_axis` and `y_axis`. `x_axis` is the world's X as seen on the plane (its
 to X). `bodies` names the bodies to measure; without it, every visible
 body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
 are listed in `unmeasured` with the reason, and are not part of the total.
+
+`inspect.section.curves` gives the outline of the cut instead, as exact curves, without a sketch.
+It takes `bodies` and `planes` (each a `plane`, with `offset` or `at` as above). For each body and
+plane it lists the regions, with the lines, arcs and other curves of their outer loop and holes, in
+the plane's own coordinates. A cut that can't be read exactly is listed in `unmeasured` with the
+reason, and the others are still given.
 
 To keep two cuts together, pick the first plane in **Section Analysis** and press **Apply**.
 Pick the second plane and press **Apply** again. Under **Saved sections**, enter a name and
