@@ -5977,6 +5977,7 @@ impl Renderer {
         if cb.product {
             let _ = res.prepare_product_geometry(device, queue, cb);
             res.product.sort_glass(queue, cb.back);
+            res.prepare_images(device, queue, cb);
             // The product picture goes through the window's pass too: offscreen when the targets
             // differ or it is drawn smaller, else straight into the window's pass.
             res.pic.ss_ready = (isolated || res.window_differs() || cb.ssaa != 1.0) && res.supersample(device, queue, encoder, cb, false);
@@ -6025,11 +6026,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(
-                    &res.moving_uniform,
-                    0,
-                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
-                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -6077,6 +6073,15 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        // Written once the frame's size is known: a refused one is asked for again smaller.
+        let scale = screen_scale(cb.size_px, own);
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(
+                &res.moving_uniform,
+                0,
+                &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, scale),
+            );
+        }
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -6130,7 +6135,7 @@ impl Renderer {
         queue.write_buffer(
             &res.uniform,
             0,
-            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+            &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale),
         );
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -6148,21 +6153,7 @@ impl Renderer {
                 .collect();
         res.ao.prepare(device, encoder, cb.ao_radius, cb.size_px, res.target.reversed_depth(), &layers, res.timer.as_ref());
         // Images: upload new or changed textures, drop removed ones, rebuild the quads.
-        res.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
-        res.quads.clear();
-        for img in &cb.images {
-            if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let Some(bind) = res.uniform_bgl.image.bind(device, queue, img) else { continue };
-                res.textures.insert(img.id, (img.version, bind));
-            }
-            let bytes = image_vertices(img);
-            if bytes.is_empty() {
-                continue;
-            }
-            if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
-                res.quads.push((img.id, b));
-            }
-        }
+        res.prepare_images(device, queue, cb);
         res.clouds.prepare(device, queue, &res.cloud_pipes, &cb.clouds);
         res.pic.ss_ready = own.is_some();
         if let Some(size) = own {
@@ -6173,6 +6164,25 @@ impl Renderer {
         // A picture drawn with occlusion is not cached: an identical frame would reuse it before
         // the cull could draw a placement the previous pyramid hid.
         res.pic.ss_key = (res.pic.ss_ready && res.refused_upload.is_none() && !used_history).then_some(key);
+    }
+
+    /// Upload new or changed `cb.images` textures, drop removed ones, and rebuild the quads.
+    fn prepare_images(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, cb: &Frame) {
+        self.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
+        self.quads.clear();
+        for img in &cb.images {
+            if self.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
+                let Some(bind) = self.uniform_bgl.image.bind(device, queue, img) else { continue };
+                self.textures.insert(img.id, (img.version, bind));
+            }
+            let bytes = image_vertices(img);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(b) = upload(device, "sc_image_quad", &bytes, IMG_SIZE) {
+                self.quads.push((img.id, b));
+            }
+        }
     }
 
     /// Draw the frame into `pass` within `viewport` (x, y, width, height in physical pixels):
@@ -6649,7 +6659,7 @@ impl Renderer {
         if !cb.product && cb.ao_radius > 0.0 {
             tris(pass, &res.ground_ao, &m.ground_ao);
         }
-        for (id, q) in res.quads.iter().filter(|_| !cb.product) {
+        for (id, q) in &res.quads {
             if let Some((_, bind)) = res.textures.get(id) {
                 pass.set_pipeline(&res.image);
                 pass.set_bind_group(1, bind, &[]);
@@ -7351,14 +7361,24 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
     out
 }
 
+/// Viewport pixels per drawn pixel, for a viewport of `size` drawn into a frame of its own of `own`
+/// pixels ([`Renderer::own_frame`]): below 1 where that is larger, above 1 where it is smaller, and
+/// 1 where there is none and it is drawn straight into the window's pass.
+fn screen_scale(size: [f32; 2], own: Option<[u32; 2]>) -> f32 {
+    match own {
+        Some([w, _]) if w >= 1 && w != size[0].round() as u32 => size[0] / w as f32,
+        _ => 1.0,
+    }
+}
+
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY, 1.0)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4], screen_scale: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model, screen_scale)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7367,7 +7387,17 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn uniform_bytes_placing(
+    cb: &Frame,
+    w: f32,
+    h: f32,
+    linear: bool,
+    reversed: bool,
+    slope_gain: f32,
+    model: [[f32; 4]; 4],
+    screen_scale: f32,
+) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7386,7 +7416,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, screen_scale, 0.0]);
     v.extend(cb.analysis_colors);
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
@@ -7602,6 +7632,17 @@ mod tests {
         assert_eq!(renderer.pic_slot, 0);
         assert!(renderer.pic.model.key.is_none() && renderer.pic.ss_key.is_none() && renderer.parked.is_empty());
         assert_eq!(renderer.product.key, Some(90));
+    }
+
+    #[test]
+    fn screen_scale_follows_the_frame_that_was_made() {
+        use super::screen_scale;
+        assert_eq!(screen_scale([64.0, 64.0], Some([128, 128])), 0.5);
+        // A refused frame asked for again at a smaller size.
+        assert_eq!(screen_scale([64.0, 64.0], Some([96, 96])), 64.0 / 96.0);
+        // No frame of its own: drawn straight into the window's pass.
+        assert_eq!(screen_scale([64.0, 64.0], None), 1.0);
+        assert_eq!(screen_scale([64.4, 64.0], Some([64, 64])), 1.0);
     }
 
     /// The device refuses a block's index buffer (past its buffer size limit, standing in for a
@@ -9639,6 +9680,97 @@ mod glass_tests {
         let [s1, t1] = tile.uv([3.0 + tile.length_mm, 0.25]);
         assert!((s1 - s0 - 1.0).abs() < 1e-5 && t0 == t1, "{s0} {s1}");
         assert!((t0 - 0.625).abs() < 1e-6);
+    }
+
+    /// A product preview frame (`Frame::product == true`) draws `Frame::images` quads (such as
+    /// face decals and live plugin screens) over product faces, rather than filtering them out.
+    #[test]
+    fn product_frame_draws_frame_images_over_product_faces() {
+        const SIZE: u32 = 64;
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let depth = crate::depth_format(&device, true);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let render = |images: Vec<GpuImage>| {
+            let mut r = Renderer::new(&device, GpuTarget { format, depth: Some(depth), samples: 1, tess: false, oit: false, edges: false }, None);
+            let mut b = BlockBuilder::default();
+            let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+            b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
+            let scene = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[40, 80, 210, 255]])),
+                blocks: vec![SceneBlock { key: 7, bytes: b.freeze() }],
+                ..GpuScene::default()
+            };
+            let frame = Frame {
+                hover_body: None,
+                product_lights: None,
+                product: true,
+                upload_error: None,
+                key: 1,
+                slot: Arc::new(Mutex::new(Some(scene))),
+                sketch_key: 0,
+                sketch_slot: Default::default(),
+                grid_key: 0,
+                grid_slot: Default::default(),
+                hl_key: 0,
+                hl_slot: Default::default(),
+                pv_key: 0,
+                pv_slot: Default::default(),
+                pv_hide: false,
+                preview_bounds: None,
+                view_proj: [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]],
+                turned_depth: None,
+                back: [0.0, 0.0, 1.0],
+                size_px: [SIZE as f32; 2],
+                clip: [[0.0; 4]; super::MAX_SECTION_PLANES],
+                clip_hatch: [0; super::MAX_SECTION_PLANES],
+                cap: [0.0; 4],
+                images,
+                clouds: Vec::new(),
+                analysis: [0.0; 8],
+                analysis_colors: [0.0; 44],
+                access: None,
+                outline: false,
+                eye: [0.0, 0.0, 100.0, 0.0],
+                ao_radius: 0.0,
+                ao_samples: crate::view::AO_SAMPLES,
+                coarse_lod_px: None,
+                edge_px: crate::view::EDGE_PX,
+                occlusion: false,
+                sky: [0.0; 4],
+                ssaa: 1.0,
+                hover_tint: [0.0; 3],
+                selection_all: false,
+                selection_tint: [0.0; 3],
+                hatch: Default::default(),
+                moving: None,
+                motions: Default::default(),
+                ground: None,
+            };
+            let bytes = render_frame(&mut r, &device, &queue, &frame, true);
+            let i = ((SIZE / 2) * SIZE + (SIZE / 2)) as usize * 4;
+            [bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]
+        };
+        let plain = render(Vec::new());
+        assert!(plain[2] > plain[0], "plain product face should be blue, got {plain:?}");
+        let decal = GpuImage {
+            id: 42,
+            version: 1,
+            size: [2, 2],
+            rgba: Arc::new([230, 30, 30, 255].repeat(4)),
+            corners: [[-10.0, -10.0, 0.0], [10.0, -10.0, 0.0], [10.0, 10.0, 0.0], [-10.0, 10.0, 0.0]],
+            opacity: 1.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: false,
+        };
+        let with_decal = render(vec![decal]);
+        assert!(
+            u16::from(with_decal[0]) > u16::from(with_decal[2]) + 80,
+            "product frame must draw decal quad pixels: plain={plain:?}, with_decal={with_decal:?}"
+        );
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)

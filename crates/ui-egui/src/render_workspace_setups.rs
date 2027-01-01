@@ -526,6 +526,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 faces_renumbered: _,
                 pieces_named_before: _,
                 rounds_named_before: _,
+                unstitch_names_unsettled: _,
                 renamed_faces: _,
                 pieces_never_asked: _,
                 tangents_estimated: _,
@@ -543,11 +544,14 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,
+                // Which bodies a kept body holds, for when their feature comes back: draws nothing now.
+                kept_pieces: _,
                 user_parameter_groups: _,
                 // Design notes record changes; they draw nothing. Nor do kept measurements.
                 design_notes: _,
                 measurements: _,
                 weld_symbol_look: _,
+                weld_procedures: _,
                 next_id,
                 $($field),*
             } = source.as_ref();
@@ -573,11 +577,13 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         components,
         next_component_color_index,
         occurrences,
+        placed_after,
         assembly,
         cable_routes,
         sheet,
         plastic,
         parts,
+        weld_parts,
         gears,
         links,
         linked_bodies_left_out,
@@ -612,6 +618,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         notes,
         annotations,
         welds,
+        beads_rebuilt,
         weld_standard,
         weld_bodies,
         weld_execution_class,
