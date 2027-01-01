@@ -944,3 +944,17 @@ fn list_row_with_detail_wraps_narrow_and_stays_single_line_when_wide() {
         "list_row_inked must elide without string-sniffing"
     );
 }
+
+/// #9083: the Inspect cards and Break View cut "Pull direction" and "Shortening direction" off
+/// beside controls with room to spare.
+#[test]
+fn a_fitted_form_shows_its_longest_label_in_full() {
+    for (labels, cut) in [(&["Pull direction", "Shortening direction"][..], false), (&["Angle"][..], true)] {
+        let output = frame_output(&context(), vec![], |ui| {
+            ui.set_width(264.0);
+            fitted_form(ui, labels, |ui| row(ui, "Shortening direction", |_| {}));
+        });
+        let shown = text_shapes(&output).any(|text| text.galley.rows.iter().any(|row| row.glyphs.iter().any(|glyph| glyph.chr == '…')));
+        assert_eq!(shown, cut, "a column made for {labels:?}");
+    }
+}

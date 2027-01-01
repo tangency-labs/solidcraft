@@ -1,0 +1,37 @@
+{
+  "en": {
+    "diagnostic.mutual_trim_open_gap": "there is an open gap between extended `{name}` and `{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "the side of `{other}` at {point} stops {gap} mm short of extended `{name}`",
+    "diagnostic.mutual_trim_touches_point": "extended `{name}` touches `{other}` only at {point}, leaving an open gap"
+  },
+  "ar": {
+    "diagnostic.mutual_trim_open_gap": "توجد فجوة مفتوحة بين `{name}` الممتد و`{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "يتوقف جانب `{other}` عند {point} قبل `{name}` الممتد بمقدار {gap} مم",
+    "diagnostic.mutual_trim_touches_point": "يلامس `{name}` الممتد `{other}` عند {point} فقط، مما يترك فجوة مفتوحة"
+  },
+  "de": {
+    "diagnostic.mutual_trim_open_gap": "Zwischen dem verlängerten `{name}` und `{other}` bleibt eine offene Lücke",
+    "diagnostic.mutual_trim_side_stops_short": "Die Seite von `{other}` bei {point} endet {gap} mm vor dem verlängerten `{name}`",
+    "diagnostic.mutual_trim_touches_point": "Das verlängerte `{name}` berührt `{other}` nur bei {point} und lässt eine offene Lücke"
+  },
+  "he": {
+    "diagnostic.mutual_trim_open_gap": "קיים מרווח פתוח בין `{name}` המוארך לבין `{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "הדופן של `{other}` בנקודה {point} נעצרת {gap} מ\"מ לפני `{name}` המוארך",
+    "diagnostic.mutual_trim_touches_point": "`{name}` המוארך נוגע ב-`{other}` רק בנקודה {point}, ומשאיר מרווח פתוח"
+  },
+  "ja": {
+    "diagnostic.mutual_trim_open_gap": "延長した `{name}` と `{other}` の間に隙間があります",
+    "diagnostic.mutual_trim_side_stops_short": "{point} にある `{other}` の側面が延長した `{name}` より {gap} mm 手前で止まっています",
+    "diagnostic.mutual_trim_touches_point": "延長した `{name}` は {point} のみで `{other}` に接しており、隙間が残っています"
+  },
+  "vi": {
+    "diagnostic.mutual_trim_open_gap": "có khe hở giữa `{name}` đã kéo dài và `{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "cạnh của `{other}` tại {point} dừng ngắn hơn `{name}` đã kéo dài {gap} mm",
+    "diagnostic.mutual_trim_touches_point": "`{name}` đã kéo dài chỉ chạm `{other}` tại {point}, để lại một khe hở"
+  },
+  "zh": {
+    "diagnostic.mutual_trim_open_gap": "延伸后的 `{name}` 与 `{other}` 之间存在开口间隙",
+    "diagnostic.mutual_trim_side_stops_short": "`{other}` 位于 {point} 的一侧距离延伸后的 `{name}` 还差 {gap} mm",
+    "diagnostic.mutual_trim_touches_point": "延伸后的 `{name}` 仅在 {point} 处接触 `{other}`，留有开口间隙"
+  }
+}

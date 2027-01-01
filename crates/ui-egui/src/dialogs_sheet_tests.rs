@@ -759,6 +759,92 @@ fn pocket_export_button_uses_the_picker_and_preserves_depth_layers() {
     }
 }
 
+/// Export Flat Pattern as DXF in a design with two sheet metal bodies (#43406): it starts on the
+/// last one, any other can be chosen, and all of them go to a folder, a file each. A file already
+/// there is kept, and then none is written.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dxf_export_offers_each_sheet_body_and_all_of_them() {
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.app.session.doc_mut().name = "Box 1/2".into();
+        let sheet = |h: &mut crate::scenario::Harness, name: &str, x: f64| {
+            for (command, params) in [
+                ("sketch.create", json!({"plane": "XY", "name": name})),
+                ("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 50.0, 40]})),
+                ("sketch.finish", json!({})),
+                ("sheet.flange", json!({"sketch": name, "body_name": name})),
+            ] {
+                h.app.run(command, params).unwrap();
+            }
+        };
+        let choice = |h: &crate::scenario::Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) => (body.clone(), *every),
+            _ => panic!("the export window is open"),
+        };
+        let choose = |h: &mut crate::scenario::Harness, name: &str, all: bool| {
+            if let Some(Kind::Sheet(Sm::ExportDxf { body, every, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *body = name.to_string();
+                *every = all;
+            }
+            h.frames(2);
+        };
+        let folder = h.dir.clone();
+        let answer = folder.to_string_lossy().into_owned();
+        h.app.services.pick_folder = Some(Box::new(move |_| Box::pin(std::future::ready(Some(answer.clone())))));
+
+        // One sheet metal body: nothing to choose, whatever was asked.
+        sheet(&mut h, "Lid", 0.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        crate::dialogs::cancel(&mut h.app);
+
+        sheet(&mut h, "Side Wall", 100.0);
+        assert!(start_export(&mut h.app, "sheet.export_dxf"));
+        h.frames(2);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false), "it starts on the last body, as before");
+        choose(&mut h, "Lid", false);
+        assert_eq!(choice(&h), ("Lid".to_string(), false));
+        // A body that is gone gives way to the last one.
+        choose(&mut h, "Gone", false);
+        assert_eq!(choice(&h), ("Side Wall".to_string(), false));
+
+        // Every body, but one file is there already: it stays, and the other isn't written.
+        let (lid, wall) = (folder.join("Box 1_2-Lid.dxf"), folder.join("Box 1_2-Side Wall.dxf"));
+        std::fs::write(&wall, "mine").unwrap();
+        let undo = h.app.session.undo.len();
+        choose(&mut h, "Lid", true);
+        assert_eq!(choice(&h), ("Lid".to_string(), true));
+        let export = |h: &mut crate::scenario::Harness| {
+            export_every_flat(&mut h.app, DxfExportOptions { units: 1, ..DxfExportOptions::default() });
+            h.frames(2);
+        };
+        export(&mut h);
+        assert!(!lid.exists());
+        assert_eq!(std::fs::read_to_string(&wall).unwrap(), "mine");
+        let said = h.app.status.clone().unwrap();
+        assert!(said.2 && said.0.contains("Box 1_2-Side Wall.dxf"), "{}", said.0);
+
+        std::fs::remove_file(&wall).unwrap();
+        export(&mut h);
+        for (path, body) in [(&lid, "Lid"), (&wall, "Side Wall")] {
+            let one = h.app.session.execute("sheet.export_dxf", &json!({"body": body, "units": "inches"})).unwrap();
+            assert_eq!(Some(std::fs::read_to_string(path).unwrap().as_str()), one["dxf"].as_str(), "{body}");
+        }
+        let said = h.app.status.clone().unwrap();
+        assert!(!said.2 && said.0.starts_with('2'), "{}", said.0);
+        assert_eq!(h.app.session.undo.len(), undo, "export does not alter the design");
+
+        // Where no folder can be picked, only single bodies are offered.
+        h.app.services.pick_folder = None;
+        choose(&mut h, "Lid", true);
+        assert!(!choice(&h).1);
+    }
+}
+
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn bend_table_picker_writes_the_current_body() {
@@ -1389,6 +1475,24 @@ fn unnamed_flange_edge_keeps_its_draft_across_another_hit_on_its_topology() {
     assert_eq!(own[0], (next, "65 deg".into(), "18 mm".into()));
     assert_eq!(segments[0].0, next);
     assert_eq!(segments[0].1.len(), 1);
+}
+
+/// Remember command dialog values: the stretches an edge was split into belong to that edge, as its
+/// own angle and height do, so a new Flange keeps the height and splits nothing.
+#[test]
+fn a_new_flange_does_not_take_the_last_flanges_stretches() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    app.preferences.remember_dialog_values = true;
+    let mut dialog = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &mut dialog.kind else { panic!("expected a flange") };
+    *height = "25 mm".into();
+    let slot = segments_slot(segments, Vec3::new(50.0, 0.0, 0.0));
+    add_segment(&mut segments[slot].1);
+    crate::dialogs::remember(&mut app, &dialog);
+    let next = crate::dialogs::Dialog::for_command(&app, "sheet.flange").unwrap();
+    let Kind::Sheet(Sm::Flange { height, segments, .. }) = &next.kind else { panic!("expected a flange") };
+    assert_eq!(height, "25 mm");
+    assert_eq!(segments.len(), 0, "the last flange's stretches came back");
 }
 
 /// A three-sided tray with a height override and two individually authored corners.
@@ -4118,6 +4222,42 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
     );
 }
 
+/// #24409: a line on two sheets that lie on each other bends the one whose face is picked as the
+/// side that stays. With no face picked, OK is refused and says to pick it.
+#[test]
+fn fold_and_jog_dialogs_bend_the_sheet_whose_face_is_picked() {
+    for (id, row) in [("sheet.fold", "Fixed Face"), ("sheet.jog", "Stationary Side")] {
+        let mut app = SolveApp::new(Session::default(), Services::default());
+        app.home.open = false;
+        app.run("sheet.manage_rules", json!({"name": "Two", "thickness": 2, "bend_radius": 2, "active": true})).unwrap();
+        for (body, z) in [("Lower", 0), ("Upper", 2)] {
+            app.run("sketch.create", json!({"plane": "XY", "offset": z, "name": format!("{body}Sk")})).unwrap();
+            app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            app.run("sheet.flange", json!({"type": "base", "sketch": format!("{body}Sk"), "body_name": body})).unwrap();
+        }
+        app.run("sketch.create", json!({"plane": "XY", "offset": 2, "name": "LineSk"})).unwrap();
+        app.run("sketch.line", json!({"points": [[40, 0], [40, 60]], "ids": ["bend"]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+        let sketch = app.session.doc.find_feature("LineSk").unwrap().id;
+        app.start(id);
+        app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::SketchCurve { id: "bend".into(), sketch: Some(sketch) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1.get("body"), None, "{id}: {}", cmds[0].1);
+        let refused = app.session.execute(id, &cmds[0].1).unwrap_err().to_string();
+        assert!(refused.contains("Lower and Upper") && refused.contains(&format!("pick the {row}")), "{id}: {refused}");
+
+        app.dialog.as_mut().unwrap().inputs[1].items.push(Sel::Face { body: "Upper".into(), index: 0, point: Vec3::new(20.0, 30.0, 4.0) });
+        let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(cmds[0].1["body"], "Upper", "{id}: {}", cmds[0].1);
+        run_all(&mut app, cmds);
+        let st = app.session.model.state();
+        let panels = |body: &str| st.surface_sheets.iter().find(|sh| sh.body == body).unwrap().sheet.panels.len();
+        assert_eq!(panels("Lower"), 1, "{id}");
+        assert!(panels("Upper") > 1, "{id}");
+    }
+}
+
 /// A stretch's relief describes the junction at its own far end, so splitting the stretch in two
 /// leaves the relief on the last part: the new junction in the middle takes none.
 #[test]
@@ -4332,4 +4472,60 @@ fn the_last_stretch_cannot_save_a_junction_relief() {
     edge.finish(false);
     assert!(edge.list[0].relief.is_some());
     assert!(edge.list.last().unwrap().relief.is_none());
+}
+
+/// Convert to Sheet Metal and Recognize keep their face by name when the body's thickness changes.
+/// Their edit windows showed Faces empty then, and OK did nothing.
+#[test]
+fn convert_and_recognize_edit_windows_keep_a_face_an_earlier_change_moved() {
+    for (command, faces_input) in [("sheet.convert", 3), ("sheet.recognize", 1)] {
+        for thickness in ["3.125 mm", "2 mm"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("parameters.add", json!({"name":"t","expression":"2.5 mm"})).unwrap();
+            h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[80,50]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("solid.extrude", json!({"sketch":"S","distance":"t","body_name":"Plate"})).unwrap();
+            h.app.run(command, json!({"body":"Plate","face":[40,25,2.5]})).unwrap();
+            h.app.run("parameters.change", json!({"changes":{"t":thickness}})).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+            let before = volume(&mut h);
+
+            h.app.edit_feature(id);
+            h.frames(5);
+            let shown = h.app.dialog.as_ref().expect("the window opens").inputs[faces_input].items.len();
+            assert_eq!(shown, 1, "{command} at {thickness}: the saved face is shown");
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(5);
+            assert!(h.app.dialog.is_none(), "{command} at {thickness}: OK closes the window, {:?}", h.app.status);
+            assert_eq!(volume(&mut h), before, "{command} at {thickness}");
+        }
+    }
+}
+
+/// The same for a whole body converted with a face left out, which is its own feature kind.
+#[test]
+fn convert_edit_window_keeps_a_skipped_face_an_earlier_change_moved() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("parameters.add", json!({"name":"h","expression":"30 mm"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[100,60]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch":"S","distance":"h","body_name":"Block"})).unwrap();
+    let bends = json!([[50, 0, 0], [50, 60, 0], [0, 30, 0], [100, 30, 0]]);
+    h.app.run("sheet.convert", json!({"body":"Block","skip":[[50,30,30]],"bends":bends})).unwrap();
+    h.app.run("parameters.change", json!({"changes":{"h":"40 mm"}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let volume = |h: &mut crate::scenario::Harness| h.app.run("inspect.measure", json!({})).unwrap()["bodies"][0]["volume_mm3"].clone();
+    let before = volume(&mut h);
+
+    h.app.edit_feature(id);
+    h.frames(5);
+    let shown = h.app.dialog.as_ref().expect("the window opens").inputs[2].items.len();
+    assert_eq!(shown, 1, "the skipped face is shown");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(5);
+    assert!(h.app.dialog.is_none(), "OK closes the window, {:?}", h.app.status);
+    assert_eq!(volume(&mut h), before);
 }

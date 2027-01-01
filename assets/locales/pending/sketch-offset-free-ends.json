@@ -4,7 +4,7 @@
     "ui.offset_free_ends_tip": "Let both ends of an open chain of lines and arcs slide without changing the offset distance."
   },
   "ar": {
-    "ui.offset_free_ends": "تحرير نقطتي النهاية",
+    "ui.offset_free_ends": "طرفان حرّان",
     "ui.offset_free_ends_tip": "اسمح بانزلاق طرفي سلسلة مفتوحة من الخطوط والأقواس دون تغيير مسافة الإزاحة."
   },
   "de": {

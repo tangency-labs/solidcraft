@@ -91,6 +91,7 @@ fn galvanometer(frame: &solidcraft_kernel::Body, needle: &solidcraft_kernel::Bod
         hidden_in,
         mass: None,
         collision: Default::default(),
+        contact: None,
         closed: true,
     };
     let structure = Structure {
@@ -204,6 +205,7 @@ fn placements_are_written_as_deep_as_the_design_walks_them() {
             hidden_in: 0,
             mass: None,
             collision: Default::default(),
+            contact: None,
             closed: true,
         }],
         walked: walked.clone(),
@@ -302,7 +304,7 @@ fn physics_grounds_every_placement_and_makes_each_placement_a_rigid_body() {
     structure.walked.insert(vec![second_frame_at]);
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let grounded = built.ir.design.features.iter().filter(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).count();
@@ -503,6 +505,7 @@ fn component_bodies_keep_their_whole_names_through_open_usd() {
         hidden_in: 0,
         mass: None,
         collision: Default::default(),
+        contact: None,
         closed: true,
     };
     structure.parts.insert(1, second);
@@ -647,7 +650,7 @@ fn a_meshes_only_export_keeps_its_colliders_on_the_meshes() {
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
     let mut model = galvanometer(&frame, &needle, &[], 0);
     model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::Box;
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, meshes_only: true, ..options("design.usda") };
     let written = |model: &ExportModel| {
         let out = export(model, Format::Usd, &options).unwrap();
@@ -676,7 +679,7 @@ fn an_open_surface_collides_only_as_a_shape_chosen_for_it() {
     use solidcraft_doc::CollisionShape as Shape;
     let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
     let mut model = galvanometer(&frame, &needle, &[], 0);
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     for (shape, colliders) in [(Shape::Auto, 1), (Shape::Mesh, 1), (Shape::Box, 2), (Shape::Sphere, 2), (Shape::Cylinder, 2), (Shape::None, 1)] {
         let part = &mut model.structure.as_mut().unwrap().parts[1];
@@ -815,7 +818,7 @@ fn a_grounded_part_is_fixed_where_it_is_placed() {
     }
     let mass = BodyMass { mass: 1.0, centre: Vec3::ZERO, inertia: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
     structure.parts.iter_mut().for_each(|p| p.mass = Some(Ok(Some(mass))));
-    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new(), base_frame: None });
     let options = ExportOptions { physics: true, ..options("design.usda") };
     let built = export_build::design_for(&model, &options, &[], &[], "design", Writes::USD).unwrap();
     let joint = built.ir.design.features.iter().find(|j| j.name.as_deref().is_some_and(|r| r.ends_with(" grounded"))).unwrap();

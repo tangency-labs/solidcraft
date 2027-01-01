@@ -4,14 +4,57 @@ use crate::shortcut_box::{self, DesignRow, DesignTarget, MAX_RESULTS};
 use crate::ui_intent::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use unicode_normalization::UnicodeNormalization;
+
+/// `text` as it is searched: lower case, and Latin and Greek letters without their accents, so
+/// that "zmenit" finds "Změnit". Other scripts keep their marks, which make other letters.
+pub(crate) fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
+    // Whether a mark that follows sits on a Latin or Greek letter.
+    let mut accented = false;
+    // Composed first, so that a letter typed as two code points is the same letter.
+    for c in text.chars().flat_map(char::to_lowercase).nfc() {
+        match c {
+            '\u{300}'..='\u{36f}' if accented => {}
+            // Latin and Greek.
+            '\0'..='\u{24f}' | '\u{370}'..='\u{3ff}' | '\u{1e00}'..='\u{1fff}' => {
+                accented = c.is_alphabetic();
+                for d in std::iter::once(c).nfd().filter(|d| !matches!(d, '\u{300}'..='\u{36f}')) {
+                    match d {
+                        // Letters with no accent to take off, typed like this on an English keyboard.
+                        'ı' => out.push('i'),
+                        'ł' => out.push('l'),
+                        'ø' => out.push('o'),
+                        'đ' => out.push('d'),
+                        'ß' => out.push_str("ss"),
+                        'œ' => out.push_str("oe"),
+                        'æ' => out.push_str("ae"),
+                        'ς' => out.push('σ'),
+                        d => out.push(d),
+                    }
+                }
+            }
+            c => {
+                accented = false;
+                // Russian is commonly typed with е for ё.
+                out.push(if c == 'ё' { 'е' } else { c });
+            }
+        }
+    }
+    out
+}
 
 /// How well `q` matches `s` (0 = not at all): a prefix beats a word start beats a substring
-/// beats the letters in order with gaps.
+/// beats the letters in order with gaps. Case and accents don't count ([`fold`]).
 pub fn score(q: &str, s: &str) -> u32 {
     if q.is_empty() {
         return 1;
     }
-    let s = s.to_lowercase();
+    let (q, s) = (fold(q), fold(s));
+    let q = q.as_str();
     if s.starts_with(q) {
         return 1000 - s.len().min(500) as u32;
     }
@@ -62,6 +105,9 @@ fn keywords(id: &str) -> &'static str {
         "sketch.constraint.curvature" => "g2 curvature continuity smooth",
         "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
         "solid.fillet" => "g1 g2 continuity curvature blend round",
+        "timeline.group" => "group features folder history timeline",
+        "timeline.move_to_group" => "group features folder history timeline",
+        "timeline.rename_group" | "timeline.ungroup" => "group features folder history timeline",
         "view.quick_measure" => "quickmeasure measure on selection edge length automatic measurements",
         _ => "",
     }
@@ -78,6 +124,8 @@ fn keyword_score(q: &str, keywords: &str) -> u32 {
 
 /// Longer queries need a contiguous match or a close spelling, not just scattered letters.
 pub(crate) fn command_score(q: &str, label: &str) -> u32 {
+    let (q, label) = (fold(q), fold(label));
+    let (q, label) = (q.as_str(), label.as_str());
     let rank = score(q, label);
     let len = q.chars().count();
     if rank >= 500 || len <= 3 {
@@ -115,8 +163,18 @@ fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
         Some((revision, hidden)) if *revision == app.session.revision => hidden.clone(),
         _ => crate::shortcut_box::hidden_now(app),
     };
+    let drawing = crate::drawing_workspace::active(app);
+    // A drawing tool with both a ribbon entry and a command is listed once; its exact id still
+    // finds the other one.
+    let listed_beside = |id: &str| {
+        drawing
+            && (crate::drawing_workspace::ribbon_entry(id).is_some()
+                || crate::drawing_workspace::command_of_idle_entry(id).is_some_and(|command| !hidden.contains(command)))
+    };
     let include = |c: &solidcraft_engine::CommandSpec| {
-        !crate::workspace::AGENT_ONLY.contains(&c.id) && available_in_workspace(app, c.id) && (c.id == q || !hidden.contains(c.id))
+        !crate::workspace::AGENT_ONLY.contains(&c.id)
+            && available_in_workspace(app, c.id)
+            && (c.id == q || (!hidden.contains(c.id) && !listed_beside(c.id)))
     };
     // Whether a command can run is read live at every call; only the scoring and the sort are
     // reused, while everything they read is unchanged.
@@ -181,8 +239,10 @@ impl Ranking {
                     .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
                     .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
                 let recent = recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-                // Commands that can run now come before those that can't.
-                let usable = if info.enabled { 150 } else { 0 };
+                // Commands that can run now come before those that can't. A ribbon entry listed in
+                // place of its command ranks as usable, as the command would.
+                let stands_in = c.id.strip_suffix(".planned").is_some_and(|command| crate::drawing_workspace::ribbon_entry(command).is_some());
+                let usable = if info.enabled || stands_in { 150 } else { 0 };
                 let row = (c.id, label, info.icon, place);
                 (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, row, at))
             })
@@ -211,7 +271,7 @@ impl Ranking {
 /// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.
 pub(crate) fn edit_distance(q: &[char], label: &str) -> usize {
     let mut prev: Vec<_> = (0..=q.len()).collect();
-    for (j, ch) in label.to_lowercase().chars().take(128).enumerate() {
+    for (j, ch) in fold(label).chars().take(128).enumerate() {
         let mut next = vec![j + 1];
         for (i, qc) in q.iter().enumerate() {
             next.push(
@@ -417,7 +477,7 @@ fn design_key(uid: u64, row: &DesignRow) -> String {
 
 // Include the submitted text in the identity. A receipt for an earlier set of
 // parameters must never submit a subsequently edited command line.
-fn typed_key(query: &str, command: &str) -> String {
+pub(crate) fn typed_key(query: &str, command: &str) -> String {
     format!("typed:{}:{:x}", command.to_ascii_lowercase(), Sha256::digest(query.as_bytes()))
 }
 
@@ -441,8 +501,9 @@ pub(crate) fn typed_step<'a>(path: &str, mut queries: impl Iterator<Item = &'a s
             .flatten()
     });
     // An earlier queued producer might supply this exact result. Treat an unknown
-    // set of parameters as potentially opening a tab during scoped preflight.
-    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true}))}))
+    // set of parameters as potentially opening a tab during scoped preflight, and say it is unknown.
+    let unread = params.is_none();
+    Some(serde_json::json!({"command":spec.id,"params":params.unwrap_or_else(|| serde_json::json!({"new_tab":true})),"unread":unread}))
 }
 
 impl Module<SolveApp> for CommandSearch {

@@ -17,10 +17,11 @@ fn part(s: &mut Session) -> (f64, u64, u64) {
 /// at 50, with the hole in it: the notch takes 41.26452155 there (the height under the lower of cone and top,
 /// integrated over the notch's circle).
 ///
-/// The design opens like that and the note says B came out differently. After Undo the top is at 58, with a radius
-/// of 7.6, clear of the notch, which stays as a hole in the side. The cone is `(25 - r) / 0.3` high at radius `r`
-/// and the mean of `r` over the notch's circle is `c + a^2 / (8 c) + a^4 / (192 c^3) + ...`, so the notch takes
-/// `pi a^2 ((25 - mean) / 0.3 - 40)`. The later hole is in the raised top.
+/// The design opens like that, then rebuilt, the note naming the step that builds now: the top is at
+/// 58, with a radius of 7.6, clear of the notch, which stays as a hole in the side. Undo shows it as
+/// saved. The cone is `(25 - r) / 0.3` high at radius `r` and the mean of `r` over the notch's circle
+/// is `c + a^2 / (8 c) + a^4 / (192 c^3) + ...`, so the notch takes `pi a^2 ((25 - mean) / 0.3 - 40)`.
+/// The later hole is in the raised top.
 #[test]
 fn a_cone_top_0_70_0_would_not_raise_past_a_notch_is_shown_as_saved_and_raised_with_undo() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/notched-cone-raised-0.70.0.sc");
@@ -31,10 +32,10 @@ fn a_cone_top_0_70_0_would_not_raise_past_a_notch_is_shown_as_saved_and_raised_w
     let saved = part(&mut s);
     assert!(rel(saved.0, want) < 1e-9 && saved.1 == 7, "shown as saved: {saved:?} against {want}");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
     let kept = part(&mut s);
     assert!(rel(kept.0, saved.0) < 1e-12 && (kept.1, kept.2) == (saved.1, saved.2), "kept as saved: {kept:?} against {saved:?}");
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let (a, c) = (1.2_f64, 10.0_f64);
     let mean = c + a * a / (8.0 * c) + a * a * a * a / (192.0 * c * c * c);

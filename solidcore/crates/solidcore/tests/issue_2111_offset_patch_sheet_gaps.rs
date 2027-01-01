@@ -18,7 +18,9 @@
 use solidcore::geom::assert_array::AssertArray;
 use solidcore::geom::attribute::AttributeStore;
 use solidcore::mass::integrator::properties::brep_area;
+use solidcore::nurbs::math::gamma;
 use solidcore::offset::offset_executive::p2::{offset_brep_simple, OffsetOptions};
+use solidcore::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use solidcore::topology::brep::p10::TopologyEnv;
 use solidcore::topology::brep::p3::brep_copy;
 use solidcore::topology::brep::p7::read_from_file;
@@ -242,7 +244,11 @@ fn updated_tolerances_at_a_half_have_nothing_to_grow() {
 /// its tolerance 8.3e-5 (one just under 1e-4, one just over). Upstream grows the vertex
 /// past the first gap only, to twice it, and then reports the second (over half the grown
 /// tolerance) as bad. `ValidateAndUpdateTolerances(FALSE)` grows it past half its
-/// tolerance, so the vertex ends at exactly twice its largest gap and nothing is reported.
+/// tolerance, so the vertex ends at twice its largest gap, with room for the rounding the
+/// check may read that gap with off another copy of the sheet (#36333), and nothing is
+/// reported. The room is `gamma(32)` (32 unit roundoffs, `rounding_of_copies`) of the sheet's
+/// largest coordinate rounded up to a power of two: between once and twice (and a rounding)
+/// what the coordinate itself gives.
 #[test]
 fn update_grows_a_moved_vertex_to_twice_its_largest_gap() {
     let bytes = std::fs::read(SHEET).unwrap();
@@ -269,11 +275,11 @@ fn update_grows_a_moved_vertex_to_twice_its_largest_gap() {
     let g = gaps.max_vertex_edge_gap;
     assert!(g > 1e-4 && g < 1.0001e-4, "largest gap {g}");
     let tol = b.vertex(v).unwrap().tolerance;
-    assert_eq!(
-        tol.to_bits(),
-        (2.0 * g).to_bits(),
-        "tolerance {tol}, 2g {}",
-        2.0 * g
+    let sheet = calculate_bounding_box(&k, &b, BoundingBoxOptions::default()).unwrap();
+    let room = gamma(32) * sheet.max_dimension();
+    assert!(
+        tol / 2.0 >= g + room && tol / 2.0 <= g + 2.0 * room * (1.0 + 1e-3),
+        "tolerance {tol}, gap {g}, room {room}"
     );
     assert!(reports.reports().is_empty(), "{:?}", reports.reports());
 }

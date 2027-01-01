@@ -1580,6 +1580,8 @@ pub struct SolutionArray<O> {
     data: Vec<Solution<O>>,
     /// (Not upstream) what a line solve left undecided beside its solutions.
     side_record: SideRecord,
+    /// (Not upstream) [`Self::least_unproved`].
+    least_unproved: Option<f64>,
 }
 
 impl<O: SolutionObject> Default for SolutionArray<O> {
@@ -1598,6 +1600,7 @@ impl<O: SolutionObject> SolutionArray<O> {
         Self {
             data: Vec::new(),
             side_record: SideRecord::NotRun,
+            least_unproved: None,
         }
     }
 
@@ -1692,6 +1695,21 @@ impl<O: SolutionObject> SolutionArray<O> {
     pub fn reset(&mut self) {
         self.data.clear();
         self.side_record = SideRecord::NotRun;
+        self.least_unproved = None;
+    }
+
+    /// (Not upstream) The least distance some pair of points of the curves solved for a minimum
+    /// could still have, where a search stopped before it proved its answer
+    /// (`curve::curve::closest_pair`, solidcraft#42337): negative infinity where no bound is known,
+    /// `None` where every answer is proved or no such search ran.
+    #[must_use]
+    pub const fn least_unproved(&self) -> Option<f64> {
+        self.least_unproved
+    }
+
+    /// Lowers [`Self::least_unproved`] to `bound`.
+    pub(crate) fn note_unproved(&mut self, bound: f64) {
+        self.least_unproved = Some(self.least_unproved.map_or(bound, |b| b.min(bound)));
     }
 
     /// (Not upstream) What a line solve left undecided beside its solutions
@@ -1824,6 +1842,7 @@ impl<O: SolutionObject> SolutionArray<O> {
         }
         // (the same solve's: the record names no object)
         out.side_record = self.side_record.clone();
+        out.least_unproved = self.least_unproved;
         out
     }
 

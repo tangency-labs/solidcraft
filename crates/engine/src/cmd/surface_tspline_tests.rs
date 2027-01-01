@@ -551,7 +551,46 @@ fn a_side_whose_edge_is_gone_asks_for_its_edges_again() {
     let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
     let lost = solidcraft_doc::reselect_parts(&error);
     assert!(lost.is_some_and(|(feature, reference)| feature == "Sheet" && reference.starts_with("side t0's edge ")), "{error}");
+    assert!(error.contains("Tip: ") && error.contains("Detach Side"), "it says how: {error}");
     assert_eq!(sheet(&s).map(|(_, k)| k), Some(kind), "the sheet keeps its attachment and cage as saved");
+}
+
+/// Two sides, each on its own block, both edges filleted away: each is detached by itself. The
+/// first leaves the other attached, as saved, and the sheet asking for that one's edges; with the
+/// second the sheet builds again, free on all sides.
+#[test]
+fn two_sides_whose_edges_are_gone_are_detached_one_by_one() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 120, 0], "length": 120, "width": 120, "height": 20, "body_name": "Other"}));
+    block_then_sheet(&mut s, 3);
+    for (side, at) in [("t0", [60, 0, 20]), ("t1", [60, 120, 20])] {
+        run(&mut s, "surface.tspline.attach", json!({"feature": "Sheet", "side": side, "edges": [at], "order": "g0"}));
+    }
+    let sheet = |s: &Session| {
+        let x = s.doc.features.iter().find(|x| x.name == "Sheet");
+        let Some((id, solidcraft_doc::FeatureKind::SurfaceTspline { attached, .. })) = x.map(|x| (x.id, x.kind.clone())) else { panic!("no sheet") };
+        (attached, s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default())
+    };
+    let (both, error) = sheet(&s);
+    assert!(both.len() == 2 && error.is_empty(), "{error}");
+    run(&mut s, "timeline.roll_to", json!({"position": 2}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 0, 20]], "radius": 5}));
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 120, 20]], "radius": 5}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(sheet(&s).1.contains("no longer exists"), "{}", sheet(&s).1);
+
+    run(&mut s, "surface.tspline.detach", json!({"feature": "Sheet", "side": "t0"}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sheet(&s).0, both, "one Undo step");
+    run(&mut s, "edit.redo", json!({}));
+    let (left, error) = sheet(&s);
+    assert_eq!(left, both[1..], "side t1 stays attached as saved");
+    let lost = solidcraft_doc::reselect_parts(&error);
+    assert!(lost.is_some_and(|(_, reference)| reference.starts_with("side t1's edge ")), "{error}");
+
+    run(&mut s, "surface.tspline.detach", json!({"feature": "Sheet", "side": "t1"}));
+    let (left, error) = sheet(&s);
+    assert!(left.is_empty() && error.is_empty(), "{left:?}: {error}");
 }
 
 /// A body made after the sheet in the timeline is not in the model the sheet is built in: the
@@ -1441,4 +1480,56 @@ fn a_fill_lids_a_pocket_keeps_its_offsets_through_a_split_and_refuses_two_openin
     let e = s.execute("surface.tspline.fill", &json!({"edges": both}));
     assert!(e.as_ref().is_err_and(|e| e.to_string().contains("separate openings")), "{e:?}");
     assert_eq!(s.doc, design, "a refused fill adds nothing");
+}
+
+/// A body pasted together with the T-spline that stands on it: the copy stands on the pasted body,
+/// 300 mm along x, for an attached side, a fill and a replaced face alike. Each pasted body then
+/// measures as its original, and the pasted T-spline names the pasted features' edges: the box's top
+/// edge under the attached side, the filled pocket (40 · 40 · 20 = 32000 mm³), the replaced top.
+/// A sheet pasted alone stays attached to the original box.
+#[test]
+fn a_t_spline_pasted_with_its_body_stands_on_the_pasted_body() {
+    let pasted = |s: &mut Session, features: Value| {
+        run(s, "timeline.copy", json!({"features": features}));
+        let r = run(s, "timeline.paste", json!({"translate": [300, 0, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        r["pasted"].as_array().into_iter().flatten().filter_map(|x| x["name"].as_str()).map(str::to_string).collect::<Vec<String>>()
+    };
+    let volume = |s: &mut Session, body: &str| f(&run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"]);
+
+    let mut s = Session::default();
+    let body = block_then_sheet(&mut s, 3);
+    run(&mut s, "surface.tspline.attach", json!({"feature": "Sheet", "side": "t0", "edges": [[60, 0, 20]], "order": "g0"}));
+    let block = s.doc.features[0].name.clone();
+    let made = pasted(&mut s, json!([block, "Sheet"]));
+    let copy = |s: &Session, name: &str| s.doc.features.iter().find(|x| x.name == name).map(|x| x.kind.clone());
+    let Some(solidcraft_doc::FeatureKind::SurfaceTspline { attached, .. }) = copy(&s, &made[1]) else { panic!("{made:?}") };
+    assert_eq!(attached[0].body().map(|b| b.to_string()), Some("Block (2)".to_string()));
+    let sheet = format!("{body} (2)");
+    assert!(has_edge(&mut s, &sheet, [300.0, 0.0, 20.0], [420.0, 0.0, 20.0], 1e-6), "the pasted sheet runs along the pasted block's edge");
+    // Alone, the sheet stays on the block it was attached to: moved away from it, side t0 still
+    // follows that block's edge.
+    let alone = pasted(&mut s, json!(["Sheet"]));
+    let Some(solidcraft_doc::FeatureKind::SurfaceTspline { attached, .. }) = copy(&s, &alone[0]) else { panic!("{alone:?}") };
+    assert_eq!(attached[0].body().map(|b| b.to_string()), Some("Block".to_string()));
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "name": "Outer", "body_name": "Block"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [10, 10, 10], "length": 20, "width": 20, "height": 10, "operation": "cut", "targets": ["Block"], "name": "Pocket"}),
+    );
+    run(&mut s, "surface.tspline.fill", json!({"edges": [[20, 10, 20], [30, 20, 20], [20, 30, 20], [10, 20, 20]], "order": "g0", "name": "Lid"}));
+    pasted(&mut s, json!(["Outer", "Pocket", "Lid"]));
+    assert!((volume(&mut s, "Block (2)") - 32000.0).abs() < 32e-3, "the pasted pocket is filled");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "name": "Outer", "body_name": "Block"}));
+    run(&mut s, "surface.tspline.replace", json!({"face": [20, 20, 20], "name": "New top"}));
+    let made = pasted(&mut s, json!(["Outer", "New top"]));
+    assert!((volume(&mut s, "Block (2)") - 32000.0).abs() < 32e-3, "the pasted block is closed");
+    let Some(solidcraft_doc::FeatureKind::SurfaceTspline { sewn: Some(sewn), .. }) = copy(&s, &made[1]) else { panic!("{made:?}") };
+    let outer = s.doc.features.iter().find(|x| x.name == made[0]).map(|x| x.id).unwrap_or_default();
+    assert!(sewn.face.as_ref().is_some_and(|x| x.name.starts_with(&format!("F{outer}:"))), "{sewn:?}");
 }

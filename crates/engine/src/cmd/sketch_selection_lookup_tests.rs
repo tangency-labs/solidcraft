@@ -70,6 +70,13 @@ fn old_kinds_fit_in(command: &str, selection: &[Sel], sketch: &Sketch, active: O
     let c = count(Kind::Curve) + e;
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l + ec == 2,
+        // #37699: a line can match the length of a circular arc, but not a full circle.
+        "equal" if n == 2 && l == 1 && r == 1 => selection.iter().any(|s| {
+            own_curve(s, active)
+                .and_then(|id| search(sketch, id))
+                .and_then(|i| sketch.curves.get(i))
+                .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. }))
+        }),
         "equal" => n >= 2 && (l + ec == n || r + ec == n || e + ec == n),
         "tangent" => n == 2 && p == 0 && l < 2,
         "concentric" => n == 2 && (r + ec == 2 || (r + ec == 1 && p == 1)),
@@ -363,6 +370,7 @@ fn a_session_gives_every_command_the_same_parameters() {
     let lines: Vec<Sel> = (0..n).filter(|i| i % 5 < 3).take(150).map(|i| curve(&format!("k{i}"))).collect();
     let mut rng = Rng(0x0002_8124);
     let mut selections = vec![lines.clone(), lines[..3].to_vec(), lines[..2].to_vec(), lines[..1].to_vec()];
+    selections.push(vec![curve("k4"), curve("k0")]);
     for len in [2, 3, SEARCHED_MOST + 1, 40, 150, 260] {
         for _ in 0..3 {
             let mut picks = selection(&mut rng, n, len);
@@ -429,4 +437,23 @@ fn bench_menu_over_a_dense_sketch() {
         assert_eq!(new, new_box_visits(n, m), "{m} picks");
         println!("| {m} curves picked | {old} | {new} | {:.1}x |", old as f64 / new as f64);
     }
+}
+
+/// A box selection takes the lines' points and constraints too; Equal reads the lines (#42387).
+#[test]
+fn equal_takes_the_lines_of_a_box_selection() {
+    let mut s = crate::Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    for y in [0.0, 5.0, 10.0] {
+        s.execute("sketch.line", &json!({"points": [[0.0, y], [10.0 + y, y]]})).unwrap();
+    }
+    let sid = s.active_sketch.unwrap();
+    let st = s.model.state();
+    let sk = &st.sketch(sid).unwrap().sketch;
+    let mut sel: Vec<Sel> = sk.points.iter().filter(|p| p.id != "origin").map(|p| Sel::SketchPoint { id: p.id.clone() }).collect();
+    sel.extend(sk.curves.iter().map(|c| Sel::SketchCurve { id: c.id.clone(), sketch: None }));
+    let ends: std::collections::BTreeSet<usize> = sk.curves.iter().flat_map(|c| c.kind.point_ids()).collect();
+    sel.retain(|x| !matches!(x, Sel::SketchPoint { id } if sk.point_index(id).is_some_and(|i| !ends.contains(&i))));
+    let got = params_for("sketch.constraint.equal", &s, &sel).expect("Equal takes the box");
+    assert_eq!(got["curves"].as_array().map(Vec::len), Some(3), "{got}");
 }

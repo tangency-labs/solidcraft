@@ -1628,6 +1628,8 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
         let tab = std::mem::replace(&mut app.ui.tab, panel_context.tab.into());
         crate::panel_runtime::paint_pop_out_panels(app, &mut canvas);
         app.ui.tab = tab;
+    } else {
+        crate::panel_runtime::release_pop_out_keyboard(app);
     }
     if let Some(rect) = app.viewport.rect.filter(|r| r.is_positive() && r.is_finite()) {
         if crate::view_tiles::shown(app) {
@@ -1640,6 +1642,7 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     crate::view_tiles::focus_pressed(app);
     crate::sketch_view::show_notice(app, ui);
     crate::view_tiles::placement_overlay(app, ui.ctx());
+    crate::view_tiles::show_selection_preview(app, ui.ctx());
     app.resolve_fit(ui.ctx());
     documents::sync_linked_active(app);
     crate::shortcut_box::show(app, ui.ctx());
@@ -1860,6 +1863,13 @@ pub(crate) fn host_viewport_mut(app: &mut SolveApp, i: usize) -> Option<&mut cra
     app.view_windows.hosts.get_mut(i).map(|host| &mut host.viewport)
 }
 
+/// Whether a Browser of the `i`th view window's own panels has the keyboard in window `viewport`
+/// (for tests).
+#[cfg(test)]
+pub(crate) fn host_browser_focused(app: &SolveApp, i: usize, viewport: ViewportId) -> bool {
+    app.view_windows.hosts.get(i).is_some_and(|host| host.panels.browser_focused(viewport))
+}
+
 /// Called only after every child has restored its temporary root app state.
 /// Hidden hosts retain their pictures; removed ownership releases the old mapping.
 pub(crate) fn retain_picture_slots(app: &mut SolveApp) -> Vec<u64> {
@@ -2055,6 +2065,8 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             app.view_windows.painting_panels = true;
             if !options.panels || is_clean(app) {
                 crate::panel_runtime::hide_app_host(app);
+                // Before this window's keys are read below: the first arrow is its view's.
+                crate::panel_runtime::release_pop_out_keyboard(app);
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());

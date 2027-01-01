@@ -60,10 +60,23 @@ pub fn load(given: &str) -> Result<Package, String> {
     load_in(dir().as_deref(), given)
 }
 
-/// Load the package `given` names, resolving installed ids inside `base`.
+/// Load the package `given` names, resolving installed ids inside `base`. A package folder that is
+/// not an installed one follows the caller's folder limit ([`solidcraft_io::vfs::check`]).
 pub fn load_in(base: Option<&Path>, given: &str) -> Result<Package, String> {
     let folder = locate_in(base, given)?;
+    if !is_installed(base, &folder) {
+        solidcraft_io::vfs::check(&folder.to_string_lossy()).map_err(|e| e.to_string())?;
+    }
     Package::load(&folder).map_err(|e| e.to_string())
+}
+
+/// Whether `folder` is an installed package's, spelled as `generator.list` gives it.
+fn is_installed(base: Option<&Path>, folder: &Path) -> bool {
+    let roots = match base {
+        Some(base) => roots_in(Some(base), crate::recovery::data_dir().map(|d| d.join("parts-libraries")).as_deref()),
+        None => search_roots(),
+    };
+    roots.iter().any(|(path, _)| path == folder)
 }
 
 /// Indices into `packages` that `code` can mean. When several could read it, those that accept

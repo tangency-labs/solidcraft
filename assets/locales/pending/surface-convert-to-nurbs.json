@@ -1,0 +1,29 @@
+{
+  "en": {
+    "cmd.surface_convert_to_nurbs": "Convert to NURBS"
+  },
+  "ar": {
+    "cmd.surface_convert_to_nurbs": "تحويل إلى NURBS"
+  },
+  "de": {
+    "cmd.surface_convert_to_nurbs": "In NURBS umwandeln"
+  },
+  "fr": {
+    "cmd.surface_convert_to_nurbs": "Convertir en NURBS"
+  },
+  "he": {
+    "cmd.surface_convert_to_nurbs": "המרה ל-NURBS"
+  },
+  "ja": {
+    "cmd.surface_convert_to_nurbs": "NURBSに変換"
+  },
+  "ko": {
+    "cmd.surface_convert_to_nurbs": "NURBS로 변환"
+  },
+  "vi": {
+    "cmd.surface_convert_to_nurbs": "Chuyển sang NURBS"
+  },
+  "zh": {
+    "cmd.surface_convert_to_nurbs": "转换为 NURBS"
+  }
+}

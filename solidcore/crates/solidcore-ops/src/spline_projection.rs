@@ -445,7 +445,7 @@ pub fn projected_edge_within(
         let definition = convert::curve(&edge.curve).map_err(|e| Error::Record(e.to_string()))?;
         let form = edge
             .nurbs
-            .as_ref()
+            .as_deref()
             .map(convert::curve)
             .transpose()
             .map_err(|e| Error::Record(e.to_string()))?;

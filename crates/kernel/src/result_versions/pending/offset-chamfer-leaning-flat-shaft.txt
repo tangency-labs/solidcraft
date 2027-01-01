@@ -1,0 +1,1 @@
+offset: equal chamfer rebuilt by Move or Offset Faces on a leaning flat on a shaft builds the requested chamfer instead of overcutting (#44030)
