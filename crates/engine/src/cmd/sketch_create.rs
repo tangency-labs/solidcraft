@@ -13,7 +13,7 @@ use solidcraft_sketch::{
 /// The style parameters of `sketch.text` and `sketch.edit_text`.
 macro_rules! text_style_doc {
     () => {
-        "bold?, italic?: bool (an installed family's bold or italic face; without one, bold is drawn heavier and italic slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, or an expression, line_spacing?: times the font's line distance (default 1), or an expression, path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
+        "bold?, italic?: bool (an installed family's bold or italic face; without one, bold is drawn heavier and italic slanted), align?: left|center|right (the lines against `at`, or along the path), vertical_align?: baseline|top|middle|bottom (the block of lines against `at` or the path: the first line's baseline (default), its capitals' tops, halfway between those and the last line's baseline, or the bottom of the last line's descenders), letter_spacing?: extra mm between letters, or an expression, line_spacing?: times the font's line distance (default 1), or an expression, width_factor?: how wide the letters are against the font's own (default 1; 0.5 narrows them to half), or an expression, path?: a curve id of the sketch the baseline follows (\"\": none; `at` and `angle` then do not place the text; the curve becomes construction, a guide the letters stand on), reverse?: bool (the other way along the path)"
     };
 }
 
@@ -371,6 +371,14 @@ fn text_style(p: &Value, cmd: &str, old: TextStyle) -> Result<TextStyle> {
         }
         style.line_spacing = s;
     }
+    if p.get("width_factor").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        let w =
+            num(p, "width_factor").filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, "`width_factor` must be a positive factor, or an expression"))?;
+        if w <= 0.0 {
+            return Err(bad(cmd, "`width_factor` must be a positive factor"));
+        }
+        style.width_factor = w;
+    }
     match p.get("path") {
         None | Some(Value::Null) => {}
         Some(Value::String(c)) if c.trim().is_empty() => style.path = None,
@@ -562,6 +570,23 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
         }
         Some(_) => exprs.line_spacing = None,
     }
+    match p.get("width_factor") {
+        None | Some(Value::Null) => {}
+        Some(v @ Value::String(_)) => {
+            (style.width_factor, exprs.width_factor) = text_value(
+                doc,
+                v,
+                cmd,
+                "`width_factor`",
+                "`width_factor` must be a positive factor, or an expression",
+                solidcraft_doc::expr::Kind::Unitless,
+            )?;
+            if style.width_factor <= 0.0 {
+                return Err(bad(cmd, "`width_factor` must be a positive factor"));
+            }
+        }
+        Some(_) => exprs.width_factor = None,
+    }
     // An unknown font, an unreadable file or a style the font lacks is an error now, not a lost
     // link later; so is a font file outside an agent's folders (the font reader asks `vfs`).
     solidcraft_sketch::font_data_styled(font.as_deref(), style.bold, style.italic).map_err(|e| bad(cmd, e.to_string()))?;
@@ -578,10 +603,12 @@ fn text_exprs(src: &LinkSource) -> Option<TextExpressions> {
         angle: exprs.angle.clone(),
         letter_spacing: exprs.letter_spacing.clone(),
         line_spacing: exprs.line_spacing.clone(),
+        width_factor: exprs.width_factor.clone(),
         text: exprs.text.clone(),
         font: exprs.font.clone(),
     };
-    let any = [&out.x, &out.y, &out.height, &out.angle, &out.letter_spacing, &out.line_spacing, &out.text, &out.font].iter().any(|e| e.is_some());
+    let spacing = [&out.letter_spacing, &out.line_spacing, &out.width_factor];
+    let any = [&out.x, &out.y, &out.height, &out.angle, &out.text, &out.font].into_iter().chain(spacing).any(|e| e.is_some());
     any.then_some(out)
 }
 

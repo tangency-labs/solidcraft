@@ -294,6 +294,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
             vertical_align: TextVerticalAlign::Bottom,
             letter_spacing: -0.5,
             line_spacing: 1.5,
+            width_factor: 0.75,
             path: Some("l3".into()),
             reverse: true,
         },
@@ -565,4 +566,54 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert!(missing.is_empty(), "{clean:?}: {missing:?}");
         assert_eq!(missing_glyph_warning(None, &missing), None);
     }
+}
+
+/// The width factor stretches the letters along the baseline, their advances with them; heights
+/// and the letter spacing stay.
+#[test]
+fn the_width_factor_stretches_letters_along_the_baseline_only() {
+    let plain = points(&styled("HO8", &TextStyle::default(), None));
+    for factor in [0.5, 2.5] {
+        let wide = points(&styled("HO8", &TextStyle { width_factor: factor, ..TextStyle::default() }, None));
+        assert_eq!(wide.len(), plain.len());
+        for (w, p) in wide.iter().zip(&plain) {
+            assert!((w.x - p.x * factor).abs() < 1e-9 && (w.y - p.y).abs() < 1e-9, "{factor}: {w:?} against {p:?}");
+        }
+        // A line measures what it draws.
+        let font = font_data(None).unwrap();
+        let width =
+            |f: f64| TextMetrics::new(&font, &TextStyle { width_factor: f, ..TextStyle::default() }).unwrap().line_width("HO8", 10.0).unwrap();
+        assert!((width(factor) - factor * width(1.0)).abs() < 1e-9);
+    }
+    // The letter spacing is a length of its own: the second H moves by the stretched advance plus it.
+    let at = |spacing: f64| {
+        let g = styled("HH", &TextStyle { width_factor: 2.0, letter_spacing: spacing, ..TextStyle::default() }, None);
+        extent(&g).1.x
+    };
+    assert!((at(3.0) - at(0.0) - 3.0).abs() < 1e-9);
+}
+
+/// A slanted letter keeps its angle, and a letter made heavier keeps its added weight.
+#[test]
+fn the_width_factor_keeps_the_slant_and_the_added_weight() {
+    let ink = |style: &TextStyle| {
+        let (lo, hi) = extent(&styled("I", style, None));
+        hi.x - lo.x
+    };
+    let narrow = |style: TextStyle| TextStyle { width_factor: 0.5, ..style };
+    let upright = ink(&TextStyle::default());
+    let slanted = TextStyle { italic: true, ..TextStyle::default() };
+    let lean = ink(&slanted) - upright;
+    assert!(lean > 1.0 && (ink(&narrow(slanted)) - (upright / 2.0 + lean)).abs() < 1e-6);
+}
+
+#[test]
+fn a_width_factor_out_of_range_is_refused_and_the_plain_one_is_not_saved() {
+    for factor in [0.0, -1.0, 0.001, 101.0, f64::NAN, f64::INFINITY] {
+        let style = TextStyle { width_factor: factor, ..TextStyle::default() };
+        assert!(text_geometry_styled(None, "A", Vec2::ZERO, 10.0, 0.0, &style, None).is_err(), "{factor}");
+    }
+    assert_eq!(serde_json::to_value(TextStyle::default()).unwrap(), serde_json::json!({}));
+    let saved: TextStyle = serde_json::from_str("{}").unwrap();
+    assert_eq!(saved.width_factor, 1.0);
 }

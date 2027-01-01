@@ -19,17 +19,18 @@ use crate::dialogs::{Dialog, Kind};
 use crate::selection::SelInput;
 use crate::tool_form::{Accessory, Control, Field};
 
-/// Field rows after the text: position, height (lengths), angle, letter spacing (a length) and
-/// line spacing (a factor).
-const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "Line Spacing"];
+/// Field rows after the text: position, height (lengths), angle, letter spacing (a length),
+/// line spacing and width factor (factors).
+const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "Line Spacing", "Width Factor"];
 const KINDS: [ValueKind; FIELDS] =
-    [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless];
-const FIELDS: usize = 6;
+    [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless, ValueKind::Unitless];
+const FIELDS: usize = 7;
 /// The first field after the position: these carry over to the next text.
 const HEIGHT: usize = 2;
-/// The field shown in degrees, and the one without a unit.
+/// The field shown in degrees, and the ones without a unit.
 const ANGLE: usize = 3;
 const LINE_SPACING: usize = 5;
+const WIDTH_FACTOR: usize = 6;
 
 /// Starts the words' expression in the Text field (`='W' + number(Width)`, #9281).
 const FORMULA: char = '=';
@@ -346,11 +347,18 @@ fn source(app: &SolveApp, sketch: u64, link: &str) -> Option<Source> {
     let sk = app.session.doc.sketch(sketch).ok()?;
     let source = sk.link(link).filter(|source| source.kind == LinkKind::Text)?;
     let LinkSource::Text { text, at, height, angle, font, color, style, exprs } = &source.source else { return None };
-    let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing];
+    let values = [at.x, at.y, *height, *angle, style.letter_spacing, style.line_spacing, style.width_factor];
     let text = exprs.text.as_ref().map_or_else(|| text.clone(), |e| format!("{FORMULA}{e}"));
     let font = exprs.font.as_ref().map_or_else(|| font.clone().unwrap_or_default(), |name| format!("{FORMULA}{name}"));
-    let exprs =
-        [exprs.x.clone(), exprs.y.clone(), exprs.height.clone(), exprs.angle.clone(), exprs.letter_spacing.clone(), exprs.line_spacing.clone()];
+    let exprs = [
+        exprs.x.clone(),
+        exprs.y.clone(),
+        exprs.height.clone(),
+        exprs.angle.clone(),
+        exprs.letter_spacing.clone(),
+        exprs.line_spacing.clone(),
+        exprs.width_factor.clone(),
+    ];
     Some((text, font, *color, values, style.clone(), exprs))
 }
 
@@ -369,7 +377,7 @@ fn fields(original: &[f64; FIELDS], exprs: &[Option<String>; FIELDS], unit: &'st
         let value = original.get(i).copied().unwrap_or_default();
         match i {
             ANGLE => shown(value.to_degrees(), "deg"),
-            LINE_SPACING => shown(value, ""),
+            LINE_SPACING | WIDTH_FACTOR => shown(value, ""),
             _ => shown(value * scale, unit),
         }
     })
@@ -899,7 +907,8 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, doc: &Document, inputs:
         let field = Field::control("position", Control::Pair { label: "Position", values: [x, y], axes: ["X", "Y"], names: None });
         fields.push(if on_path { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
     }
-    for (index, ((id, label), value)) in ["height", "angle", "letter_spacing", "line_spacing"].into_iter().zip(&LABELS[2..]).zip(rest).enumerate() {
+    let ids = ["height", "angle", "letter_spacing", "line_spacing", "width_factor"];
+    for (index, ((id, label), value)) in ids.into_iter().zip(&LABELS[2..]).zip(rest).enumerate() {
         let field = Field::expr(id, label, value, "");
         fields.push(if on_path && index + 2 == ANGLE { field.enabled(false).with_help(tr!("sketch_text.on_path")) } else { field });
     }
@@ -1049,7 +1058,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
             None => json!(if i == ANGLE { number.to_degrees() } else { number }),
         };
     }
-    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing] = sent;
+    let [sent_x, sent_y, sent_height, sent_angle, letter_spacing, line_spacing, width_factor] = sent;
     let align = match k.style.align {
         TextAlign::Left => "left",
         TextAlign::Center => "center",
@@ -1065,7 +1074,7 @@ fn edit_params(app: &SolveApp, k: &Tx) -> Result<Value, String> {
         "link": k.link, "at": [sent_x, sent_y], "height": sent_height,
         "bold": k.style.bold, "italic": k.style.italic, "align": align,
         "vertical_align": vertical_align,
-        "letter_spacing": letter_spacing, "line_spacing": line_spacing,
+        "letter_spacing": letter_spacing, "line_spacing": line_spacing, "width_factor": width_factor,
         "path": k.style.path.clone().unwrap_or_default(), "reverse": k.style.reverse,
     });
     match words_expression(k) {
@@ -1617,6 +1626,28 @@ mod tests {
         h.frames(2);
         ok(&mut h);
         assert!(editing(&h.app), "the dialog stays open on a field that cannot be used");
+    }
+
+    /// Width Factor takes a number or a parameter, and reopened shows what it follows.
+    #[test]
+    fn the_width_factor_field_stretches_the_text_and_keeps_its_parameter() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name":"wide","expression":"1.5","unit":""})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Width Factor", "wide");
+        ok(&mut h);
+        assert!(!editing(&h.app), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(exprs_of(&h, &link).width_factor.as_deref(), Some("wide"));
+        assert_eq!(style_of(&h, &link).width_factor, 1.5);
+        select_text(&mut h, &link);
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        assert_eq!(tx(&h.app).values[WIDTH_FACTOR], "wide");
+        replace(&mut h, "dialog:Width Factor", "0.8");
+        ok(&mut h);
+        assert_eq!(exprs_of(&h, &link).width_factor, None);
+        assert_eq!(style_of(&h, &link).width_factor, 0.8);
     }
 
     /// #21814: Letter Spacing and Line Spacing take parameters like Height: OK keeps the

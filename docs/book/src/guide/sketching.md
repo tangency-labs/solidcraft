@@ -382,13 +382,15 @@ becomes a dimension of that side, and the other sides stay equal to it.
 of a `.ttf` / `.otf` file, and the **Edit Text** dialog has a **Font** field for it. An unknown font is an
 error, and the font is kept with the text in the design, so the text stays editable in it. **Bold** and
 **Italic** (`bold`, `italic`) take the font's own bold or italic. In a font that has none, the letters are drawn
-heavier, as high as before, or slanted. `SOLIDCRAFT_FONT_DIRS`
+heavier, as high as before, or slanted. **Width Factor** (`width_factor`, 1 by default) makes the letters
+narrower or wider along the baseline, from 0.01 to 100: 0.5 halves their width, 2 doubles it. Their height
+and the letter spacing stay. `SOLIDCRAFT_FONT_DIRS`
 adds folders to the ones searched for installed fonts. On Linux, SolidCraft also finds fonts
 registered with Fontconfig when its `fc-list` tool is available. On Windows, SolidCraft reads installed
 font files from the current user's and machine's `Software\Microsoft\Windows NT\CurrentVersion\Fonts`
 registry keys, including absolute file paths outside the standard Windows and per-user Fonts
 folders. Restart SolidCraft after installing fonts to refresh the cached list. A text's `height`, its
-`angle`, each coordinate of its `at`, its `letter_spacing` and its `line_spacing` (a factor) can be
+`angle`, each coordinate of its `at`, its `letter_spacing`, its `line_spacing` and its `width_factor` (factors) can be
 expressions of the design's parameters, given as strings (`"height": "plate_height / 10"`,
 `"at": ["plate_width / 2", 5]`, `"line_spacing": "leading"`), in the commands and in the **Edit Text**
 dialog's fields: the text keeps the expression and follows the parameters when they change, and

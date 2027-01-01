@@ -703,6 +703,9 @@ fn measure(
     if style.path.is_some() {
         return Err(SketchError::Invalid("text on paper follows no path".into()));
     }
+    if style.width_factor != 1.0 {
+        return Err(SketchError::Invalid("text on paper keeps the font's own letter widths".into()));
+    }
     if wrap.is_some_and(|(Wrap::Words(w) | Wrap::Characters(w))| !w.is_finite()) {
         return Err(SketchError::Invalid("a width to wrap text to must be finite".into()));
     }

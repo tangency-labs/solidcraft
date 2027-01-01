@@ -178,7 +178,7 @@ impl Document {
                         if let Some(e) = exprs.angle.as_mut() {
                             found.take(e, Reads::Typed(Kind::Angle));
                         }
-                        if let Some(e) = exprs.line_spacing.as_mut() {
+                        for e in [&mut exprs.line_spacing, &mut exprs.width_factor].into_iter().flatten() {
                             found.take(e, Reads::Typed(Kind::Unitless));
                         }
                     }

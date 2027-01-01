@@ -13171,6 +13171,12 @@ impl Document {
             if exprs.line_spacing.is_some() && !(style.line_spacing.is_finite() && style.line_spacing > 0.0) {
                 return Err(DocError::Invalid("a text's line spacing must be a positive factor".into()));
             }
+            if let Some(v) = number(&exprs.width_factor, Kind::Unitless, "text width factor")? {
+                style.width_factor = v;
+            }
+            if exprs.width_factor.is_some() && !(style.width_factor.is_finite() && style.width_factor > 0.0) {
+                return Err(DocError::Invalid("a text's width factor must be a positive factor".into()));
+            }
             if let Some(e) = &exprs.text {
                 let words = self.eval_words(e, vals).map_err(|error| DocError::Expr(format!("text: {error}")))?;
                 let words = solidcraft_sketch::clean_text(&words);

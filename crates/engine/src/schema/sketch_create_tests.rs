@@ -285,6 +285,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width_factor",
         ],
     );
     assert_keys(
@@ -310,6 +311,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width_factor",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -816,7 +818,7 @@ fn creation_replies_match_the_output_schema() {
     let link = first["link"].as_str().unwrap_or_default().to_string();
     text(
         &mut s,
-        json!({"text": "Styled", "at": {"x": 50, "y": 200}, "height": 8, "angle": 10, "font": "", "bold": false, "italic": true, "reverse": false, "align": "Center", "letter_spacing": 0.5, "line_spacing": 1.2, "path": ""}),
+        json!({"text": "Styled", "at": {"x": 50, "y": 200}, "height": 8, "angle": 10, "font": "", "bold": false, "italic": true, "reverse": false, "align": "Center", "letter_spacing": 0.5, "line_spacing": 1.2, "width_factor": 0.8, "path": ""}),
     );
     text(&mut s, json!({"text": null, "text_expression": "'A' + 'B'", "at": [0, 220], "bold": null, "align": null, "path": null}));
     let expr = text(&mut s, json!({"text": "Param", "at": ["1 + 1", 230], "height": "tall", "angle": "30 deg"}));

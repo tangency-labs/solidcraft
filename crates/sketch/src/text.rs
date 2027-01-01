@@ -274,6 +274,10 @@ pub struct TextStyle {
     /// The distance between lines as a multiple of the font's own.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub line_spacing: f64,
+    /// How wide the letters are against the font's own: 0.5 narrows them to half, 2 doubles them.
+    /// Their height, a made-up slant's angle and the letter spacing stay as they are.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub width_factor: f64,
     /// The id of a curve of the same sketch the baseline follows (`at` and the angle then do not
     /// place the text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -292,6 +296,7 @@ impl Default for TextStyle {
             vertical_align: TextVerticalAlign::Baseline,
             letter_spacing: 0.0,
             line_spacing: 1.0,
+            width_factor: 1.0,
             path: None,
             reverse: false,
         }
@@ -329,14 +334,16 @@ pub(crate) const SLANT_DEG: f64 = 12.0;
 /// Largest letter spacing (mm either way) and line spacing factor accepted.
 const MAX_LETTER_SPACING: f64 = 1e5;
 const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
+/// The width factors accepted.
+const WIDTH_FACTOR_RANGE: (f64, f64) = (0.01, 100.0);
 
 /// A capital height (mm) text can be set at: finite, above a micrometre and below a kilometre.
 pub(crate) fn check_height(height: f64) -> Result<()> {
     if height.is_finite() && height > 1e-6 && height < 1e6 { Ok(()) } else { Err(SketchError::Invalid("text height must be positive".into())) }
 }
 
-/// A style's spacing: a finite letter spacing of at most [`MAX_LETTER_SPACING`] either way, and a line spacing in
-/// [`LINE_SPACING_RANGE`].
+/// A style's numbers: a finite letter spacing of at most [`MAX_LETTER_SPACING`] either way, a line spacing in
+/// [`LINE_SPACING_RANGE`] and a width factor in [`WIDTH_FACTOR_RANGE`].
 pub(crate) fn check_spacing(style: &TextStyle) -> Result<()> {
     if !(style.letter_spacing.is_finite() && style.letter_spacing.abs() <= MAX_LETTER_SPACING) {
         return Err(SketchError::Invalid("the letter spacing must be a finite length".into()));
@@ -346,6 +353,9 @@ pub(crate) fn check_spacing(style: &TextStyle) -> Result<()> {
             "the line spacing must be between {} and {} times the font's",
             LINE_SPACING_RANGE.0, LINE_SPACING_RANGE.1
         )));
+    }
+    if !(WIDTH_FACTOR_RANGE.0..=WIDTH_FACTOR_RANGE.1).contains(&style.width_factor) {
+        return Err(SketchError::Invalid(format!("the width factor must be between {} and {}", WIDTH_FACTOR_RANGE.0, WIDTH_FACTOR_RANGE.1)));
     }
     Ok(())
 }
@@ -363,6 +373,7 @@ pub struct TextMetrics<'a> {
     fallback: Option<ttf_parser::GlyphId>,
     letter_spacing: f64,
     line_spacing: f64,
+    width_factor: f64,
     /// How far each side of a glyph moves outwards, in font units, where bold is made up; else 0.
     heavier: f64,
     /// The font's bytes, face index, and optional variable weight (`wght`), for shaping.
@@ -438,6 +449,7 @@ impl<'a> TextMetrics<'a> {
             fallback: face.glyph_index('?'),
             letter_spacing: style.letter_spacing,
             line_spacing: style.line_spacing,
+            width_factor: style.width_factor,
             bytes: font.bytes(),
             index: font.index,
             weight: font.weight,
@@ -447,10 +459,10 @@ impl<'a> TextMetrics<'a> {
         })
     }
 
-    /// The advance (mm) of a glyph the font moves on by `advance` font units, at `k` mm per unit: a letter made
-    /// heavier needs as much more room as it gets wider, a mark needs none.
+    /// The advance (mm) of a glyph the font moves on by `advance` font units, at `k` mm per unit: the width factor
+    /// stretches it, a letter made heavier needs as much more room as it gets wider, a mark needs none.
     fn room(&self, advance: f64, k: f64) -> f64 {
-        if advance == 0.0 { 0.0 } else { (advance + 2.0 * self.heavier) * k }
+        if advance == 0.0 { 0.0 } else { (advance * self.width_factor + 2.0 * self.heavier) * k }
     }
 
     /// Whether `text` has a diameter sign the font lacks, which is drawn from the bundled symbols.
@@ -626,7 +638,7 @@ impl<'a> TextMetrics<'a> {
             let advance = self.room(f64::from(place.x_advance), k);
             laying.glyphs.push(Glyph {
                 id: ttf_parser::GlyphId(u16::try_from(glyph.glyph_id).ok()?),
-                x: laying.pen + f64::from(place.x_offset) * k,
+                x: laying.pen + f64::from(place.x_offset) * self.width_factor * k,
                 advance,
                 rise: f64::from(place.y_offset) * k,
                 // The buffer numbers its clusters by their bytes in the run.
@@ -1275,6 +1287,7 @@ pub(crate) fn lay_text_with_missing_in(
     let shears: Vec<f64> =
         std::iter::once(shear).chain(other_metrics.iter().map(|f| if style.italic && !f.is_italic() { lean } else { 0.0 })).collect();
 
+    let stretch = style.width_factor;
     let mut out = Vec::new();
     // The heavier glyphs worked out so far, by face, glyph and whether they stand on a letter: the same letters come again.
     let mut heavy: HashMap<(usize, u16, bool), Vec<Vec<Seg2>>> = HashMap::new();
@@ -1343,7 +1356,7 @@ pub(crate) fn lay_text_with_missing_in(
                 let noise = height * GLYPH_NOISE_FRACTION;
                 let outline = |origin: Vec2, dir: Vec2, up: Vec2, rise: f64| {
                     let map = Box::new(move |gx: f32, gy: f32| {
-                        let (gx, gy) = (f64::from(gx) * face_scale, f64::from(gy) * face_scale);
+                        let (gx, gy) = (f64::from(gx) * face_scale * stretch, f64::from(gy) * face_scale);
                         origin + dir * (gx + gy * face_shear) + up * (gy + rise)
                     });
                     let mut ob = Outline { replacements: Vec::new(), loops: Vec::new(), start: origin, cur: origin, noise, map };

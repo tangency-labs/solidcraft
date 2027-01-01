@@ -1770,6 +1770,23 @@ fn text_line_spacing_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, expression_string()]})
 }
 
+/// A text's `width_factor`: a factor above 0, or an expression.
+fn text_width_factor<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    nullable(d, |v| {
+        if !text_number_form(&v) {
+            return refuse("`width_factor` must be a positive factor, or an expression");
+        }
+        match v.as_f64() {
+            Some(w) if w <= 0.0 => refuse("`width_factor` must be a positive factor"),
+            _ => Ok(v),
+        }
+    })
+}
+
+fn text_width_factor_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, expression_string()]})
+}
+
 fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     nullable(d, |v| match v {
         Value::String(c) => Ok(c),
@@ -1857,6 +1874,12 @@ pub struct TextKeys {
     #[serde(default, deserialize_with = "text_line_spacing", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_line_spacing_schema")]
     pub line_spacing: Option<Value>,
+    /// How wide the letters are as a multiple of the font's own (above 0; 0.5 narrows them to
+    /// half), or an expression. Their height and the letter spacing stay. Default: 1. When
+    /// editing, kept when left out.
+    #[serde(default, deserialize_with = "text_width_factor", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "text_width_factor_schema")]
+    pub width_factor: Option<Value>,
     /// A curve id of the sketch the baseline follows; empty: none. `at` and `angle` then do not
     /// place the text, and the curve becomes construction, a guide the letters stand on. When
     /// editing, kept when left out.
@@ -2053,6 +2076,9 @@ pub struct TextExpressions {
     /// The line spacing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line_spacing: Option<String>,
+    /// The width factor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_factor: Option<String>,
     /// The words (`text_expression`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
