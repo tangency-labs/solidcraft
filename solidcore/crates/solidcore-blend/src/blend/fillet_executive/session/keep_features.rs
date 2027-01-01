@@ -1263,25 +1263,30 @@ fn feature_faces(b: &Brep, support: FaceId, walls: &[FaceId]) -> Result<Vec<Face
     Ok(found)
 }
 
-/// Not the fork's: every face of the pocket in `support` whose faces at its rim are `walls`, its floor
-/// among them; `walls` alone where it has more than [`MOST_FEATURE_FACES`], or is no blind one: it
-/// runs on into a face of `rolled_on`, as a hole through the body does round its far rim.
+/// Not the fork's: every face of the pocket in `support` of rim `rim` and the faces `walls` at it, its
+/// floor among them; `walls` alone where it has more than [`MOST_FEATURE_FACES`], or is no blind one:
+/// its faces run on into the rest of the body, as a through hole's do round its far rim, and so come
+/// back to `support` at another edge, or to a face of `rolled_on`.
 fn blind_pocket(
+    k: &Kernel,
     b: &Brep,
     support: FaceId,
+    rim: &[EdgeId],
     walls: &[FaceId],
     rolled_on: &BTreeSet<FaceId>,
 ) -> Result<Vec<FaceId>> {
     let mut found = walls.to_vec();
     let mut next = 0;
     while let Some(&f) = found.get(next) {
+        k.check_cancelled(OP)?;
         next += 1;
         for e in face::p4::edges(b, f, None, false, None)? {
             for other in edge::faces(b, e, None)? {
-                if other == support || found.contains(&other) {
+                if found.contains(&other) || other == support && rim.contains(&e) {
                     continue;
                 }
-                if rolled_on.contains(&other) || found.len() >= MOST_FEATURE_FACES {
+                let on = other == support || rolled_on.contains(&other);
+                if on || found.len() >= MOST_FEATURE_FACES {
                     return Ok(walls.to_vec());
                 }
                 found.push(other);
@@ -2188,7 +2193,8 @@ impl FilletSession<'_> {
             }
             if !continued {
                 if !boss {
-                    walls = blind_pocket(self.objects.target, support, &walls, &rolled_on)?;
+                    walls =
+                        blind_pocket(k, self.objects.target, support, &rim, &walls, &rolled_on)?;
                 }
                 features.push(Feature {
                     support,
