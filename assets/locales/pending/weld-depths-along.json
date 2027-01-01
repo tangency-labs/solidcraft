@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ui.weld.depths": "Depth changes along the joint",
+    "ui.weld.depths.at": "Place {number}, {unit} from the weld's start",
+    "ui.weld.depths.depth": "Depth there, {unit}",
+    "ui.weld.depths.more": "Add a place between the last two",
+    "ui.weld.depths.fewer": "Remove a place",
+    "ui.weld.depths.hint": "The depth runs straight from one place to the next, over at least four times the change (AWS D1.1:2025 4.9.2). It stays the same before the first place and after the last."
+  },
+  "de": {
+    "ui.weld.depths": "Tiefe ändert sich entlang der Naht",
+    "ui.weld.depths.at": "Stelle {number}, {unit} ab Nahtanfang",
+    "ui.weld.depths.depth": "Tiefe dort, {unit}",
+    "ui.weld.depths.more": "Stelle zwischen den letzten beiden einfügen",
+    "ui.weld.depths.fewer": "Stelle entfernen",
+    "ui.weld.depths.hint": "Die Tiefe verläuft gerade von einer Stelle zur nächsten, über mindestens das Vierfache der Änderung (AWS D1.1:2025 4.9.2). Vor der ersten und nach der letzten Stelle bleibt sie gleich."
+  }
+}

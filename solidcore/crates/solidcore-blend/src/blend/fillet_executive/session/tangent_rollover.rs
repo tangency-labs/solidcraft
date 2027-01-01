@@ -1477,7 +1477,8 @@ pub(super) fn contact_at(
 /// tolerance ([`face_within`]). At an end of its edge the round ends on the
 /// end face, which trims the rolled rail there; a face beyond turned from the face the round
 /// rolls off by up to that angle puts the end contact that far past its own end (a leg's
-/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). The rail as
+/// strip and the loft beside it, a quarter of a degree apart, meeting the floor). So does an end
+/// face that does not stand across a curved edge (#17221). The rail as
 /// trimmed is proved on the face after the trace ([`rail_within_face`]).
 ///
 /// # Errors
@@ -3005,7 +3006,23 @@ fn sides_wholly_off(
                         candidates.get(rail).map_or(&[][..], Vec::as_slice),
                         uv,
                     )?;
-                let mut is_off = off(cl) || on_far_edge;
+                // (#41919) at an end, a contact on another sharp edge of the face that every section
+                // between the ends has off the face: a rib as high as the slot beside it ends level
+                // with the slot, where the contact lies on the slot's end edge. The ball rests on
+                // the rim there as it does all along
+                let on_sharp_edge = at_end
+                    && onto.get(rail) == Some(&true)
+                    && matches!(cl, PointClassType::Edge | PointClassType::Vertex)
+                    && end_on_sharp_edge(
+                        k,
+                        on,
+                        solver,
+                        inputs,
+                        rail,
+                        candidates.get(rail).map_or(&[][..], Vec::as_slice),
+                        section.uv_pos(side_of(rail)),
+                    )?;
+                let mut is_off = off(cl) || on_far_edge || on_sharp_edge;
                 // A contact that lands back on the same face on the far side of a slot still
                 // crosses the slot's sharp convex rim strictly before the contact (#41569).
                 if !is_off && onto.get(rail) == Some(&true) {
@@ -3228,6 +3245,40 @@ fn end_on_far_edge(
     }
     for r in candidates.iter().filter(|r| !r.onto_edge) {
         if face_within(k, target, r.face, contact, want)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the contact `uv` of the ball on rail `rail`, on its face's boundary at an end of the
+/// round's edge, lies on one of the sharp far edges of `candidates` that does not start at the
+/// round's own edge: on the face beyond it too, within the body's tolerance. A slot's end edge is
+/// one. A boss's own seam is none, and nor is the side edge the round itself ends at, so a plain
+/// foot asks for no further section (#41919).
+///
+/// # Errors
+/// Those of the topology queries, the evaluation and the distance bound.
+fn end_on_sharp_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &SolverObject,
+    inputs: &Inputs,
+    rail: usize,
+    candidates: &[Rollover],
+    uv: Point2,
+) -> Result<bool> {
+    let Some(slot) = solver.base().surface(rail)? else {
+        return Ok(false);
+    };
+    let contact = slot.surface.surface.base_point_extending_for_call(k, uv)?;
+    let own = edge::vertices(target, inputs.edge, None)?;
+    for r in candidates.iter().filter(|r| r.onto_edge) {
+        let at_own_end = edge::vertices(target, r.edge, None)?
+            .iter()
+            .flatten()
+            .any(|v| own.iter().flatten().any(|o| o == v));
+        if !at_own_end && face_within(k, target, r.face, contact, target.tolerance())? {
             return Ok(true);
         }
     }
@@ -3776,6 +3827,10 @@ fn carried_rolled(
         inputs.tangency
     };
     let last = rolled.len().saturating_sub(1);
+    // an end's contact may stand just past the face beyond where the round's edge bends (#17221):
+    // the section stands across the edge there, and the end face that trims the rail need not (a
+    // slot cut through a round post beside its middle)
+    let beside_at_ends = inputs.seam_split || edge_is_curved(k, target, inputs.edge)?;
     let mut jumps_sharp_all = [true; 2];
     let mut checked_jump = [false; 2];
     for (index, section) in rolled.iter().enumerate() {
@@ -3918,7 +3973,7 @@ fn carried_rolled(
                 continue;
             }
             if off(classify(k, target, rollover.face, uv, tolerance)?)
-                && !(inputs.seam_split && (index == 0 || index == last))
+                && !(beside_at_ends && (index == 0 || index == last))
                     .then(|| end_contact_beside(k, target, solver, inputs, rail, rollover.face, uv))
                     .transpose()?
                     .unwrap_or(false)

@@ -22,6 +22,7 @@ fn schemas_and_the_key_check_agree() {
             "extend",
             "keep_name_at",
             "line",
+            "more_bodies",
             "name",
             "participants",
             "plane",
@@ -176,6 +177,8 @@ fn the_check_takes_what_the_schema_allows() {
     for (id, schema, p, takes) in [
         ("solid.split_body", &body, json!({"body": "B", "plane": "XY"}), true),
         ("solid.split_body", &body, json!({"body": "B", "plane": 3}), true),
+        ("solid.split_body", &body, json!({"body": "B", "more_bodies": ["C", "D"], "plane": "XY"}), true),
+        ("solid.split_body", &body, json!({"body": "B", "more_bodies": [1], "plane": "XY"}), false),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": ["Mid", {"saved_plane": 0}]}), true),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": -1}]}), false),
         ("solid.split_body", &body, json!({"body": "B", "trim_planes": [{"saved_plane": "0"}]}), false),
