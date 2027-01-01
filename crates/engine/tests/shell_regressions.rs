@@ -1869,3 +1869,256 @@ fn a_shell_whose_rounds_are_no_larger_than_the_wall_says_nothing() {
         assert_eq!(said(&s), None, "wall {wall}");
     }
 }
+
+/// A pin about Z of radius `r` and height `h` with its top edge rounded `round`. The seam of its
+/// side and of the round is at 0 degrees where it is `drawn` (an extruded circle), and at about 35
+/// where it is a cylinder.
+fn rounded_pin(drawn: bool, r: f64, h: f64, round: f64) -> Session {
+    let mut s = crate::session();
+    if drawn {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": h, "operation": "new", "body_name": "P"}));
+    } else {
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": "Z", "radius": r, "height": h, "operation": "new", "body_name": "P"}));
+    }
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, r, h]], "radius": round}));
+    s
+}
+
+/// The middle of [`rounded_pin`]'s round at `angle` degrees.
+fn on_its_round(r: f64, h: f64, round: f64, angle: f64) -> [f64; 3] {
+    use cad_geom::det::DetMath;
+    let up = round / 2f64.sqrt();
+    let (sin, cos) = angle.to_radians().det_sin_cos();
+    [(r - round + up) * cos, (r - round + up) * sin, h - round + up]
+}
+
+/// Cuts `size` from `corner` out of the body P.
+fn slotted(s: &mut Session, corner: [f64; 3], size: [f64; 3]) {
+    let [length, width, height] = size;
+    run(s, "solid.box", json!({"corner": corner, "length": length, "width": width, "height": height, "operation": "new", "body_name": "T"}));
+    run(s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+}
+
+/// `s` with the round of its pin split upright through the axis at `first` degrees, and with two
+/// `cuts` at a right angle to that as well.
+fn with_its_round_split(mut s: Session, [r, h, round]: [f64; 3], first: f64, cuts: u32) -> Session {
+    for cut in 0..cuts {
+        // The plane's normal, and the middle of the halves the first cut made: the second crosses both.
+        let [x, y, _] = on_its_round(r, h, round, first + 90.0 * f64::from(cut) + 90.0);
+        let halves: Vec<_> = [90.0, 270.0].iter().map(|turn| on_its_round(r, h, round, first + turn)).collect();
+        // The first cut splits the whole round, which is one face or, from its seam on, two halves.
+        let faces = if cut == 0 { &halves[..1] } else { &halves[..] };
+        run(&mut s, "solid.split_face", json!({"body": "P", "faces": faces, "plane": {"origin": [0, 0, 0], "normal": [x, y, 0]}}));
+    }
+    s
+}
+
+/// The volumes of [`rounded_pin`] shelled `wall` inward: open at its whole round, and closed. The
+/// round is wider than the wall, and the insides of the side wall and the lid meet inside it, so
+/// both end square where the round begins: the hollow is the cylinder below the round, the core
+/// below the lid and the whole ring of the round.
+fn shelled_pin(r: f64, h: f64, round: f64, wall: f64) -> (f64, f64) {
+    use std::f64::consts::PI;
+    // What a round of radius `q` takes off the edge of a cylinder of radius `r`.
+    let corner = |r: f64, q: f64| 2.0 * PI * (r * q * q * (1.0 - PI / 4.0) - q * q * q * (5.0 / 6.0 - PI / 4.0));
+    let pin = PI * r * r * h - corner(r, round);
+    let (inside, core) = (r - wall, r - round);
+    let ring = 2.0 * PI * (core * PI * round * round / 4.0 + round * round * round / 3.0);
+    let open = pin - PI * inside * inside * (h - round - wall) - PI * core * core * (round - wall) - ring;
+    let closed = pin - (PI * inside * inside * (h - 2.0 * wall) - corner(inside, round - wall));
+    (open, closed)
+}
+
+/// Every feature built, and the bodies hold `want` together.
+#[track_caller]
+fn hold_together(s: &Session, want: f64, case: &str) {
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{case}: {errors:?}");
+    let got = volume(s);
+    assert!((got - want).abs() < 1e-5 * want, "{case}: {got}, want {want}");
+}
+
+/// #46083: a slot across the round on a pin's top edge leaves the round in two pieces, as it is
+/// parted at its seam too. Shown as one face, it opened only on the side that was picked:
+/// 1290.908 and 2108.335.
+///
+/// By hand, summed over columns: the pin less its hollow, which keeps a wall beside and below the
+/// slot and takes the ring of the round clear of it.
+#[test]
+fn a_shell_open_at_a_round_that_a_slot_crosses_opens_all_of_it() {
+    for ([r, h, round, wall], corner, size, want) in [
+        ([10.0, 14.0, 2.0, 1.0], [-12.0, -1.0, 10.0], [8.0, 2.0, 6.0], 1229.112),
+        ([12.0, 16.0, 3.0, 1.2], [-16.0, -1.5, 11.0], [11.0, 3.0, 8.0], 1970.612),
+    ] {
+        for picked in [&[90.0][..], &[270.0], &[90.0, 270.0]] {
+            let mut s = rounded_pin(true, r, h, round);
+            slotted(&mut s, corner, size);
+            let faces: Vec<_> = picked.iter().map(|&a| on_its_round(r, h, round, a)).collect();
+            run(&mut s, "solid.shell", json!({"body": "P", "faces": faces, "thickness": wall}));
+            sound(&s);
+            hold_together(&s, want, &format!("radius {r}, picked at {picked:?}"));
+        }
+    }
+}
+
+/// #46083: a round split upright has one more piece where its seam crosses a half. With a pick on
+/// each half (or quarter) that piece stayed closed, and held the lid on: the first pin, split at
+/// 20.3 degrees, kept 953.627 of 940.065.
+#[test]
+fn a_shell_open_at_every_piece_of_a_split_round_is_the_shell_of_the_whole_round() {
+    for (drawn, [r, h, round, wall], first, cuts) in [
+        (false, [8.0, 10.0, 3.65, 2.11], 20.3, 0),
+        (false, [8.0, 10.0, 3.65, 2.11], 20.3, 1),
+        (false, [8.0, 10.0, 3.65, 2.11], 90.0, 1),
+        (false, [8.0, 10.0, 3.65, 2.11], 20.3, 2),
+        (true, [8.0, 10.0, 3.65, 2.11], 20.3, 1),
+        (false, [4.0, 10.0, 2.5, 1.0], 0.0, 1),
+        (false, [4.0, 10.0, 2.5, 1.0], 45.0, 1),
+        (false, [20.0, 8.0, 3.0, 2.5], 70.0, 1),
+    ] {
+        let mut s = with_its_round_split(rounded_pin(drawn, r, h, round), [r, h, round], first, cuts);
+        let pieces = 2 * cuts.max(1);
+        let width = 360.0 / f64::from(pieces);
+        let faces: Vec<_> = (0..pieces).map(|k| on_its_round(r, h, round, first + width * (f64::from(k) + 0.5))).collect();
+        run(&mut s, "solid.shell", json!({"body": "P", "faces": faces, "thickness": wall}));
+        let case = format!("radius {r}, round {round}, {cuts} cuts from {first}");
+        hold_together(&s, shelled_pin(r, h, round, wall).0, &case);
+        assert_eq!(s.model.state().bodies.len(), 2, "{case}: the cup, and the lid it no longer holds");
+    }
+}
+
+/// One half or quarter of a split round opens alone, and whole: the shell is then so much of the
+/// way from the closed one to the open one. So it does where a split runs along the seam, at 0
+/// degrees, which cuts no edge of its own there (#45901).
+#[test]
+fn a_shell_open_at_one_piece_of_a_split_round_leaves_the_others_closed() {
+    let [r, h, round, wall] = [10.0, 14.0, 2.0, 1.0];
+    let (open, closed) = shelled_pin(r, h, round, wall);
+    for (first, cuts) in [(0.0, 1), (20.0, 1), (60.0, 1), (135.0, 1), (0.0, 2), (20.0, 2)] {
+        let pieces = 2 * cuts;
+        let width = 360.0 / f64::from(pieces);
+        for k in 0..pieces {
+            let mut s = with_its_round_split(rounded_pin(true, r, h, round), [r, h, round], first, cuts);
+            let at = first + width * (f64::from(k) + 0.5);
+            run(&mut s, "solid.shell", json!({"body": "P", "faces": [on_its_round(r, h, round, at)], "thickness": wall}));
+            let case = format!("{cuts} cuts from {first}, open at {at}");
+            sound(&s);
+            hold_together(&s, closed - (closed - open) / f64::from(pieces), &case);
+        }
+    }
+}
+
+/// Two equal rounds that do not touch: each opens alone, and both take away twice what one does.
+/// A plate with two pins, both rounds split 1 mm beside their axes.
+#[test]
+fn a_shell_open_at_one_of_two_equal_rounds_leaves_the_other_closed() {
+    let shelled = |pins: &[f64]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-15, -10, 0], "length": 50, "width": 20, "height": 4, "operation": "new", "body_name": "P"}));
+        for (name, x) in [("A", 0.0), ("B", 20.0)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": 6}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": name, "distance": 12, "operation": "join", "targets": ["P"]}));
+        }
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 6, 12], [20, 6, 12]], "radius": 2}));
+        let on = |x: f64, side: f64| {
+            let [_, y, z] = on_its_round(6.0, 12.0, 2.0, 90.0);
+            [x, side * y, z]
+        };
+        let plane = json!({"origin": [0, 1, 0], "normal": [0, 1, 0]});
+        run(&mut s, "solid.split_face", json!({"body": "P", "faces": [on(0.0, 1.0), on(20.0, 1.0)], "plane": plane}));
+        let faces: Vec<_> = pins.iter().flat_map(|&x| [on(x, 1.0), on(x, -1.0)]).collect();
+        run(&mut s, "solid.shell", json!({"body": "P", "faces": faces, "thickness": 1}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "{pins:?}: {errors:?}");
+        // The plate, and the lid of each open pin.
+        assert_eq!(s.model.state().bodies.len(), 1 + pins.len(), "{pins:?}");
+        volume(&s)
+    };
+    let (closed, one, other, both) = (shelled(&[]), shelled(&[0.0]), shelled(&[20.0]), shelled(&[0.0, 20.0]));
+    assert!((one - other).abs() < 1e-5 * one, "{one} and {other}");
+    assert!(one < closed - 70.0, "{one} of {closed}");
+    assert!((closed - one - (one - both)).abs() < 1e-5 * one, "closed {closed}, one open {one}, both {both}");
+}
+
+/// The side of an extruded ellipse is a spline, and a slot through its whole height leaves it in
+/// two pieces as well: an ellipse 20 x 14, 10 high, with a slot 2 wide up to x = -6, walls 1, kept
+/// 702.253 with one side picked.
+///
+/// By hand: the two end plates, and 8 mm high the walls round the slot, 1 thick, 4 across its end
+/// and out to the ellipse beside it.
+#[test]
+fn a_shell_open_at_an_ellipse_s_side_that_a_slot_cuts_through_opens_all_of_it() {
+    use cad_geom::det::DetMath;
+    // The area between the Y axis and the ellipse, from the X axis up to `y`.
+    let beside = |y: f64| 5.0 * (y * (1.0 - y * y / 49.0).sqrt() + 7.0 * (y / 7.0).det_asin());
+    let plate = std::f64::consts::PI * 70.0 - 2.0 * (beside(1.0) - 6.0);
+    let want = 2.0 * plate + 8.0 * (4.0 + 2.0 * (beside(2.0) - beside(1.0) - 6.0));
+    for picked in [&[7.0][..], &[-7.0], &[7.0, -7.0]] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor": [0, 7]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "P"}));
+        slotted(&mut s, [-12.0, -1.0, -1.0], [6.0, 2.0, 12.0]);
+        let faces: Vec<_> = picked.iter().map(|&y| [0.0, y, 5.0]).collect();
+        run(&mut s, "solid.shell", json!({"body": "P", "faces": faces, "thickness": 1}));
+        sound(&s);
+        hold_together(&s, want, &format!("picked at {picked:?}"));
+    }
+}
+
+/// #46083: one pick takes the whole of a round that a slot crosses in Offset Face too, which was
+/// refused. Delete Face and a pattern of faces took the other side along by themselves, and still
+/// make the same.
+#[test]
+fn one_pick_moves_deletes_and_patterns_the_whole_of_a_round_that_a_slot_crosses() {
+    use cad_geom::det::DetMath;
+    let pin = || {
+        let mut s = rounded_pin(true, 10.0, 14.0, 2.0);
+        slotted(&mut s, [-12.0, -1.0, 10.0], [8.0, 2.0, 6.0]);
+        s
+    };
+    // Moved 0.3 out it is a round of 1.7, which takes 13.560 less off the edge beside the slot
+    // (summed over columns) than the round of 2 does.
+    let before = volume(&pin());
+    for picked in [&[90.0][..], &[270.0], &[90.0, 270.0]] {
+        let faces: Vec<_> = picked.iter().map(|&a| on_its_round(10.0, 14.0, 2.0, a)).collect();
+        let case = format!("picked at {picked:?}");
+        let mut s = pin();
+        run(&mut s, "solid.offset_face", json!({"body": "P", "faces": faces, "distance": 0.3}));
+        sound(&s);
+        hold_together(&s, before + 13.560, &format!("offset, {case}"));
+        // The sharp pin less the slot, 4 deep and from x = -4 out to the circle.
+        let mut s = pin();
+        run(&mut s, "face.delete", json!({"faces": faces}));
+        sound(&s);
+        let slot = (99f64.sqrt() + 100.0 * 0.1f64.det_asin()) - 8.0;
+        hold_together(&s, std::f64::consts::PI * 1400.0 - 4.0 * slot, &format!("deleted, {case}"));
+    }
+    // A boss with a slot across its round, on a plate, all its faces copied beside it.
+    let patterned = |sides: &[f64]| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [-15, -10, 0], "length": 60, "width": 20, "height": 4, "operation": "new", "body_name": "P"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 6}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 12, "operation": "join", "targets": ["P"]}));
+        run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 6, 12]], "radius": 2}));
+        slotted(&mut s, [-7.0, -1.0, 9.0], [4.0, 2.0, 5.0]);
+        let plain = volume(&s);
+        let mut faces = vec![[0.0, 6.0, 7.0], [1.0, 2.0, 12.0], [-4.0, 0.0, 9.0], [-4.0, 1.0, 10.0], [-4.0, -1.0, 10.0], [-3.0, 0.0, 11.0]];
+        faces.extend(sides.iter().map(|&a| on_its_round(6.0, 12.0, 2.0, a)));
+        run(&mut s, "solid.pattern.rectangular", json!({"faces": faces, "body": "P", "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+        sound(&s);
+        (volume(&s) - plain, plain - 60.0 * 20.0 * 4.0)
+    };
+    for sides in [&[90.0][..], &[270.0], &[90.0, 270.0]] {
+        let (copied, boss) = patterned(sides);
+        assert!((copied - boss).abs() < 1e-5 * boss, "patterned, picked at {sides:?}: {copied}, the boss is {boss}");
+    }
+}
