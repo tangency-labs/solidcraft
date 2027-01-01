@@ -23,13 +23,33 @@ pub struct ReviewAndApply<'a> {
 
 impl ReviewAndApply<'_> {
     pub fn show(&self, ctx: &egui::Context, valid: bool, acknowledged: &mut bool, content: impl FnOnce(&mut egui::Ui)) -> (bool, Action) {
+        let mut content = Some(content);
+        self.show_dyn(ctx, valid, acknowledged, &mut |ui| {
+            if let Some(f) = content.take() {
+                f(ui);
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn show_dyn(&self, ctx: &egui::Context, valid: bool, acknowledged: &mut bool, content: &mut dyn FnMut(&mut egui::Ui)) -> (bool, Action) {
         Confirm::new(egui::Id::unique("render_review_apply"), "inspect", self.title)
             .actions(self.apply, tr_by_id("ui.cancel"), self.secondary)
             .secondary_left()
-            .show(ctx, valid && *acknowledged, |ui| self.content(ui, acknowledged, content))
+            .show(ctx, valid && *acknowledged, |ui| self.content_dyn(ui, acknowledged, content))
     }
 
     pub fn content(&self, ui: &mut egui::Ui, acknowledged: &mut bool, content: impl FnOnce(&mut egui::Ui)) {
+        let mut content = Some(content);
+        self.content_dyn(ui, acknowledged, &mut |ui| {
+            if let Some(f) = content.take() {
+                f(ui);
+            }
+        });
+    }
+
+    #[inline(never)]
+    fn content_dyn(&self, ui: &mut egui::Ui, acknowledged: &mut bool, content: &mut dyn FnMut(&mut egui::Ui)) {
         list_frame(ui, "review:card", |ui| {
             ui.horizontal(|ui| {
                 sphere_thumbnail(

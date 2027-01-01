@@ -103,10 +103,12 @@ pub(crate) fn kinds(app: &SolveApp) -> selection::Accept {
         (sketch && !off("sketch_curves"), selection::CURVES),
         (sketch && !off("sketch_points"), selection::SKETCH_POINTS),
         (sketch, selection::PROFILES),
-        (faces_and_edges && !off("vertices"), selection::VERTICES | selection::CLOUD_POINTS),
-        (faces_and_edges && !off("edges"), selection::EDGES),
+        (faces_and_edges && !off("vertices"), selection::VERTICES | selection::CLOUD_POINTS | selection::CUT_VERTICES),
+        (faces_and_edges && !off("edges"), selection::EDGES | selection::CUT_EDGES),
         // "Faces" in the filter is about faces themselves: a whole-object mode picks through them.
         (mode.whole() || (faces_and_edges && !off("faces")), selection::FACES),
+        // A cut face stands for no body, part or feature: only the faces mode picks it.
+        (faces_and_edges && !off("faces"), selection::CUT_FACES),
         // Sketch geometry is a sketch's curves, points and profiles only.
         (mode != PickMode::Sketch, selection::PLANES | selection::AXES | selection::CONSTRUCTION_POINTS),
     ]

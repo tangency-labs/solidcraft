@@ -808,6 +808,7 @@ impl FloatOp {
 /// below the smallest normal double) (`N_FloatOpIsBad`). Upstream's comparison
 /// sequence is kept, so NaN inputs give upstream's answers.
 #[must_use]
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // keeps the answer for a NaN
 pub fn float_op_is_bad(x: f64, y: f64, op: FloatOp) -> bool {
     let (mut x, mut y) = (x, y);
     match op {
@@ -872,10 +873,7 @@ pub fn float_op_is_bad(x: f64, y: f64, op: FloatOp) -> bool {
                 y = -y;
             }
             // Overflow check.
-            if y < BIGD - x {
-                return false;
-            }
-            true
+            !(y < BIGD - x)
         }
         FloatOp::Subtraction => {
             if sign(x) * sign(y) > 0.0 {
@@ -887,10 +885,7 @@ pub fn float_op_is_bad(x: f64, y: f64, op: FloatOp) -> bool {
             if y > 0.0 {
                 y = -y;
             }
-            if y > x - BIGD {
-                return false;
-            }
-            true
+            !(y > x - BIGD)
         }
     }
 }

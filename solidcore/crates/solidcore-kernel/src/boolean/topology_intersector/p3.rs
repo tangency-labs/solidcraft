@@ -76,7 +76,7 @@
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
-use crate::curve::curve::p2::{Curve, CurveKind};
+use crate::curve::curve::p2::Curve;
 use crate::error::boolean::{BooleanFailure, BooleanStage, ClassificationStep};
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -684,12 +684,13 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
 
         // Not upstream (#28719): when merging multiple intervals will split the edge that
-        // owns this live B-spline classification curve, snapshot the curve right before
+        // owns this live classification curve, snapshot the curve right before
         // `MergeClassifications` (after fixup, homogenisation, cleanup and mate checks have
         // all finished with the live edge-curve handle). Splitting `owner_edge` inside
         // `MergeClassifications` calls `MakeVertexSplitEdge`, which trims `owner_edge`'s
-        // live B-spline curve in place to one half and drops the other half's knots, so
-        // subsequent evaluations on the other half would clamp to the split vertex.
+        // live curve in place to one half and drops the other half's knots, so subsequent
+        // evaluations on the other half would clamp to the split vertex. An arc or a line is
+        // trimmed the same way as a B-spline: each is evaluated on its NURBS.
         if crv_class1.size() > 1 {
             if let Some(curve_h) = crv_class1.curve() {
                 if crv_class2.curve() == Some(curve_h) {
@@ -712,18 +713,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         },
                     )?;
                     if splits_owner {
-                        let curve_ref_live = curve_of(&*brep, Some(curve_h))?;
-                        if matches!(curve_ref_live.kind(), CurveKind::BSpline(_)) {
-                            let curve_copy = curve_ref_live.clone();
-                            let snapshot =
-                                brep.insert_curve(curve_copy)
-                                    .ok_or(SolidError::invalid_input(
-                                        OP_CLASSES,
-                                        "curve store is full",
-                                    ))?;
-                            crv_class1.replace_curve_snapshot(snapshot);
-                            crv_class2.replace_curve_snapshot(snapshot);
-                        }
+                        let curve_copy = curve_of(&*brep, Some(curve_h))?.clone();
+                        let snapshot = brep
+                            .insert_curve(curve_copy)
+                            .ok_or(SolidError::invalid_input(OP_CLASSES, "curve store is full"))?;
+                        crv_class1.replace_curve_snapshot(snapshot);
+                        crv_class2.replace_curve_snapshot(snapshot);
                     }
                 }
             }

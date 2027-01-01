@@ -17,14 +17,15 @@ use crate::{Which, which};
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
 /// The frames of a cross-section given by its points in order (the polyline through them), at
-/// `stations` stations of even arc length, leaving along `leave` with no bend.
+/// `stations` stations of even arc length on the part `between` two shares of its length (0 to 1
+/// for all of it), leaving along `leave` with no bend.
 ///
 /// # Errors
 /// The kernel's refusal, in its words.
-pub fn point_frames(points: &[[f64; 3]], leave: [f64; 3], stations: usize) -> Result<Vec<BlendFrame>, FramesRefused> {
+pub fn point_frames(points: &[[f64; 3]], leave: [f64; 3], stations: usize, between: [f64; 2]) -> Result<Vec<BlendFrame>, FramesRefused> {
     match which(OpKind::Sections) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.point_frames(points, leave, stations),
+        Which::Solidcore => Solidcore.point_frames(points, leave, stations, between),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(FramesRefused(NO_KERNEL.into())),
     }

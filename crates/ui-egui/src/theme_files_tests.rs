@@ -691,6 +691,109 @@ fn built_in_themes_read_and_differ_from_their_base() {
     }
 }
 
+/// #30991: the text of an error message reads on its tinted box, and without a box on the dialog
+/// body and in the larger cell editor, in Dark, Light and every built-in theme file, for every
+/// colour vision setting. A red that already reads stays as authored.
+#[test]
+fn error_text_reads_on_its_box_in_every_theme() {
+    crate::test_support::host_data();
+    let own = [false, true].into_iter().flat_map(|dark| {
+        solidcraft_theme::ColorVision::ALL.into_iter().map(move |vision| (format!("dark={dark} {vision:?}"), Tokens::themed(dark, vision)))
+    });
+    let files = builtin().iter().map(|t| (t.id.clone(), resolve(t)));
+    let mut lifted = Vec::new();
+    for (name, t) in own.chain(files) {
+        let body = t.dialog_body.to_opaque();
+        let popup = t.control_fill.to_opaque();
+        for (place, ground, ink) in
+            [("dialog body", body, t.error_report_ink()), ("larger cell editor", popup, t.error_report_ink_over(t.control_fill))]
+        {
+            let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+            assert!(ratio(ink) >= 4.5, "{name}: error report on the {place} is {:.2}", ratio(ink));
+            if ratio(t.form_error) >= 4.5 {
+                assert_eq!(ink, t.form_error, "{name}: a readable report on the {place} keeps its red");
+            }
+        }
+        let ground = solidcraft_theme::composite(t.form_error_fill, body);
+        let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
+        assert!(ratio(t.error_ink()) >= 4.5, "{name}: {:?} on {ground:?} is {:.2}", t.error_ink(), ratio(t.error_ink()));
+        if ratio(t.form_error) >= 4.5 {
+            assert_eq!(t.error_ink(), t.form_error, "{name}: a readable red is kept");
+        } else {
+            lifted.push(name);
+        }
+    }
+    for low in ["dark=true Off", "nord", "solarized-dark"] {
+        assert!(lifted.iter().any(|name| name == low), "{low} was hard to read before: {lifted:?}");
+    }
+}
+
+/// #30991: an imported theme's `control_fill` may be translucent. The larger cell editor is painted
+/// as that fill looks on the dialog body, and its error text is chosen for that colour.
+///
+/// #44444466 (68 at alpha 102 of 255, so 0.4) over Light's white body is 0.4 * 68 + 0.6 * 255 = 180
+/// in each channel, of luminance 0.4564. The red #600000, of luminance 0.2126 * 0.1170 = 0.0249,
+/// reads there at 0.5064 / 0.0749 = 6.76:1, so the note keeps it. The text lies on the error fill:
+/// - Light's own is opaque (252, 239, 237), of luminance 0.8854: 0.9354 / 0.0749 = 12.49:1;
+/// - red at alpha 51, a fifth, gives (0.2 * 255 + 0.8 * 180, 0.8 * 180, 0.8 * 180), which is
+///   (195, 144, 144), of luminance 0.2126 * 0.5457 + 0.7874 * 0.2789 = 0.3356:
+///   0.3856 / 0.0749 = 5.15:1.
+///
+/// Taken as opaque, #444444 has luminance 0.0578, where the red is only at 0.1078 / 0.0749 = 1.44:1.
+#[test]
+fn a_translucent_control_fill_keeps_the_larger_cell_editors_error_text_readable() {
+    use crate::ui_kit;
+    use solidcraft_theme::{composite, contrast_ratio};
+    fn fills(shape: &egui::Shape, out: &mut Vec<Color32>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| fills(shape, out)),
+            egui::Shape::Rect(rect) => out.push(rect.fill),
+            _ => {}
+        }
+    }
+    crate::test_support::host_data();
+    let (red, ground) = (Color32::from_rgb(0x60, 0, 0), Color32::from_gray(180));
+    for (error_fill, contrast) in [("#fcefed", 12.49), ("#ff000033", 5.15)] {
+        let colors = json!({"control_fill":"#44444466","form_error":"#600000","form_error_fill":error_fill});
+        let t = resolve(&from_value(&json!({"format":FORMAT,"name":"Clear fields","base":"light","colors":colors})).unwrap());
+        assert_eq!(composite(t.control_fill, t.dialog_body), ground);
+        let _tokens = solidcraft_theme::scoped_panel_tokens(t);
+        let ctx = egui::Context::default();
+        solidcraft_look::install(&ctx);
+        // The popup is measured fully shown, not while it fades in.
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let id = egui::Id::unique("clear_cell_editor");
+        let mut value = "a long expression that wraps over the neighbouring cells".to_owned();
+        ctx.memory_mut(|m| m.request_focus(id));
+        let mut shapes = Vec::new();
+        for _ in 0..4 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui_kit::scope(ui, |ui| {
+                    ui.set_width(100.0);
+                    ui_kit::wide_cell_editor(ui, id, &mut value, "", true, 460.0, ("Error note", true));
+                });
+            });
+            out.textures_delta.clear();
+            shapes = std::mem::take(&mut out.shapes);
+        }
+        let mut painted = Vec::new();
+        shapes.iter().for_each(|s| fills(&s.shape, &mut painted));
+        assert!(painted.contains(&ground), "{error_fill}: the editor is painted on {ground:?}: {painted:?}");
+        for (text, ground, contrast) in [(value.as_str(), composite(t.form_error_fill, ground), contrast), ("Error note", ground, 6.76)] {
+            let inks: Vec<_> = shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(shown) if shown.galley.job.text == text => Some(shown.galley.job.sections[0].format.color),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inks, [red], "{error_fill}: {text}");
+            let ratio = contrast_ratio(red, ground);
+            assert!((ratio - contrast).abs() < 0.01, "{error_fill}: {text} is at {ratio:.2}");
+        }
+    }
+}
+
 /// CGA uses only the 16 colours of the IBM Color Graphics Adapter (alpha only on translucent
 /// tokens) and sets every colour, so nothing falls back to Dark's palette.
 #[test]

@@ -1,0 +1,62 @@
+{
+  "en": {
+    "ui.rotate_member.line_1": "Line 1",
+    "ui.rotate_member.line_2": "Line 2",
+    "ui.rotate_member.move_across": "Move Across",
+    "ui.rotate_member.move_up": "Move Up"
+  },
+  "ar": {
+    "ui.rotate_member.line_1": "الخط 1",
+    "ui.rotate_member.line_2": "الخط 2",
+    "ui.rotate_member.move_across": "النقل بالعرض",
+    "ui.rotate_member.move_up": "النقل لأعلى"
+  },
+  "de": {
+    "ui.rotate_member.line_1": "Linie 1",
+    "ui.rotate_member.line_2": "Linie 2",
+    "ui.rotate_member.move_across": "Seitlich verschieben",
+    "ui.rotate_member.move_up": "Nach oben verschieben"
+  },
+  "es": {
+    "ui.rotate_member.line_1": "Línea 1",
+    "ui.rotate_member.line_2": "Línea 2",
+    "ui.rotate_member.move_across": "Mover a lo ancho",
+    "ui.rotate_member.move_up": "Mover hacia arriba"
+  },
+  "fr": {
+    "ui.rotate_member.line_1": "Ligne 1",
+    "ui.rotate_member.line_2": "Ligne 2",
+    "ui.rotate_member.move_across": "Déplacer en largeur",
+    "ui.rotate_member.move_up": "Déplacer vers le haut"
+  },
+  "he": {
+    "ui.rotate_member.line_1": "קו 1",
+    "ui.rotate_member.line_2": "קו 2",
+    "ui.rotate_member.move_across": "הזזה לרוחב",
+    "ui.rotate_member.move_up": "הזזה למעלה"
+  },
+  "ja": {
+    "ui.rotate_member.line_1": "線 1",
+    "ui.rotate_member.line_2": "線 2",
+    "ui.rotate_member.move_across": "横に移動",
+    "ui.rotate_member.move_up": "上に移動"
+  },
+  "ko": {
+    "ui.rotate_member.line_1": "선 1",
+    "ui.rotate_member.line_2": "선 2",
+    "ui.rotate_member.move_across": "가로로 이동",
+    "ui.rotate_member.move_up": "위로 이동"
+  },
+  "vi": {
+    "ui.rotate_member.line_1": "Đường 1",
+    "ui.rotate_member.line_2": "Đường 2",
+    "ui.rotate_member.move_across": "Dịch ngang",
+    "ui.rotate_member.move_up": "Dịch lên"
+  },
+  "zh": {
+    "ui.rotate_member.line_1": "线 1",
+    "ui.rotate_member.line_2": "线 2",
+    "ui.rotate_member.move_across": "横向移动",
+    "ui.rotate_member.move_up": "向上移动"
+  }
+}

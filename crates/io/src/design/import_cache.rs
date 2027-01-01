@@ -156,6 +156,12 @@ impl ImportCache {
     /// incompatible or damaged entry is a miss; a write of it still pending is waited for first.
     /// Its document is read once, as an open reads a design's own model and document.
     pub fn read_design(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool)> {
+        self.read_design_with_model(key).map(|(saved, current, _)| (saved, current))
+    }
+
+    /// Like [`Self::read_design`], also giving the caller the model used to check the entry.
+    /// An older design can use its states to resolve picks before matching the saved fingerprints.
+    pub fn read_design_with_model(&self, key: &str) -> Option<(solidcraft_doc::SavedModel, bool, solidcraft_doc::Model)> {
         let path = self.path(key)?;
         self.join_pending(Some(&path));
         if !std::fs::symlink_metadata(&path).ok()?.file_type().is_file() {
@@ -177,8 +183,8 @@ impl ImportCache {
         let (model, standing) = reader.cache_before_document()?;
         let doc = reader.read_document().ok()?;
         // No partial acceptance: feature fingerprints and every saved state must match too.
-        solidcraft_doc::Model::adopt(&doc, &model).ok()?;
-        Some((model, standing == native_cache::CacheStanding::Current))
+        let checked = solidcraft_doc::Model::adopt(&doc, &model).ok()?;
+        Some((model, standing == native_cache::CacheStanding::Current, checked))
     }
 
     fn path(&self, key: &str) -> Option<PathBuf> {
@@ -349,7 +355,7 @@ impl ImportCache {
 
     /// [`Self::write`], once `finish` has completed the model (SMLib's check of an import's parts,
     /// which runs on after the import shows): on a thread of its own, so the caller does not
-    /// wait. Nothing is written when `finish` says the model no longer stands. A later [`Self::read`] of the entry or [`Self::clear`] waits for it.
+    /// wait. The entry names the kernel of the caller's work. Nothing is written when `finish` says the model no longer stands. A later [`Self::read`] of the entry or [`Self::clear`] waits for it.
     pub fn write_after(
         &self,
         key: String,
@@ -388,7 +394,7 @@ impl ImportCache {
                 pending.retain(|(_, d)| !d.is_done());
                 pending.push((path, done));
             }
-            if let Err(e) = std::thread::Builder::new().name("import-cache".into()).spawn(write) {
+            if let Err(e) = std::thread::Builder::new().name("import-cache".into()).spawn(solidcraft_kernel::held_kernel::carrying(write)) {
                 log::info!("import was not cached: {e}");
             }
         }

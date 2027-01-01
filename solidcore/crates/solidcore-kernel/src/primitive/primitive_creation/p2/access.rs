@@ -40,6 +40,18 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
         faces: &[FaceId],
         destination: BrepId,
     ) -> Result<()>;
+    /// [`Self::copy_faces_into`] of faces whose edges meet within the tolerance itself (not
+    /// upstream, #32256): each edge longer than it keeps its two vertices in the copy
+    /// (`topology::brep::p7::copy_exact_faces_from`). An implementation without that copy
+    /// makes the ordinary one.
+    fn copy_exact_faces_into(
+        &mut self,
+        source: BrepId,
+        faces: &[FaceId],
+        destination: BrepId,
+    ) -> Result<()> {
+        self.copy_faces_into(source, faces, destination)
+    }
     /// Attach an offset map to the surface of `face` (`SmAObject::AddAttribute` of an
     /// `SM_AI_OFFSETMAP` attribute), in the caller's attribute store.
     fn attach_offset_map(&mut self, face: FaceRef, map: OffsetMapAttribute) -> Result<()>;
@@ -111,7 +123,10 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
     /// with their UV curves (`SmBrep::MakeFaceWithCurves(NULL, loops, &3d, &uv,
     /// orientations, no points, surface, domain, orientation, ...)`), returning the new
     /// face. Implementations call `topology::brep::p7::make_face_with_curves` on the
-    /// B-rep with its face identities and notification records.
+    /// B-rep with its face identities and notification records, or with `exact` (curves that
+    /// run end to end by construction) `make_face_with_curves_strict`: an edge longer than the
+    /// tolerance then keeps its two vertices (not upstream, #32256: matched within twice the
+    /// tolerance, a wall's far edge 0.00002 long had one vertex at both ends).
     fn face_with_curves(
         &mut self,
         brep: BrepId,
@@ -119,6 +134,7 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
         surface: Surface,
         domain: Extent2d,
         orientation: OrientType,
+        exact: bool,
     ) -> Result<Option<FaceId>>
     where
         Self: Sized,
@@ -127,7 +143,12 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
             // Not the fork (WR-722): the walls' exact pcurves are their edge uses' trims
             // (`pbOptCrvOnSurf`), not projected again later
             let keep = curves.uv_curves.is_some().then_some(true);
-            crate::topology::brep::p7::make_face_with_curves(
+            let make = if exact {
+                crate::topology::brep::p7::make_face_with_curves_strict
+            } else {
+                crate::topology::brep::p7::make_face_with_curves
+            };
+            make(
                 k,
                 b,
                 None,
@@ -151,6 +172,32 @@ pub trait PrimitiveCreationAccess: PrimitiveAccess {
         // header defaults: pOptFaces = NULL, bAllowSpineEdges = FALSE
         self.with_primitive_brep(brep, |k, b| {
             crate::topology::brep::p4::stitch_faces(k, b, tolerance, None, false).map(drop)
+        })
+    }
+    /// [`Self::stitch_faces`] for faces whose shared edges coincide by construction (not
+    /// upstream, #32256: the walls of an exact drafted extrusion): vertices and edges are
+    /// matched within `tolerance` itself, not within their own tolerances added, and no short
+    /// edge is squeezed out ([`crate::topology::brep::p4::stitch_faces_exact_sweep_with`]).
+    fn stitch_exact_faces(&mut self, brep: BrepId, tolerance: f64) -> Result<()>
+    where
+        Self: Sized,
+    {
+        self.with_primitive_brep(brep, |k, b| {
+            crate::topology::brep::p4::stitch_faces_exact_sweep_with(
+                k, b, tolerance, None, false, false,
+            )
+            .map(drop)
+        })
+    }
+    /// [`PrimitiveAccess::stitch_and_orient`] of a closed solid whose faces' shared edges
+    /// coincide by construction (not upstream, #32256;
+    /// [`crate::topology::brep::p5::stitch_and_orient_exact_first`]).
+    fn stitch_and_orient_exact(&mut self, brep: BrepId) -> Result<()>
+    where
+        Self: Sized,
+    {
+        self.with_primitive_brep(brep, |k, b| {
+            crate::topology::brep::p5::stitch_and_orient_exact_first(k, b)
         })
     }
     /// [`Self::stitch_faces`] for faces built on shared curves (not upstream: a skin's walls and

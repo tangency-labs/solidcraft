@@ -14,6 +14,16 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
     chip
 }
 
+/// Whether a pick field's clear button was clicked. It goes with the picks, so when Enter or Space
+/// clicked it the keyboard moves to the field itself: with no field holding it, the same Enter would
+/// also press the window's OK.
+pub(super) fn cleared(clear: &egui::Response, chip: &egui::Response) -> bool {
+    if clear.clicked() && clear.has_focus() {
+        chip.request_focus();
+    }
+    clear.clicked()
+}
+
 /// The theme's colour for a box's picks in the view, and for the strip beside the box.
 pub(crate) fn pick_colour(colour: PickColour) -> egui::Color32 {
     let t = solidcraft_theme::Tokens::get();
@@ -34,29 +44,31 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
             ui.painter().rect_filled(at, 0.0, pick_colour(colour));
         }
     };
+    // (the row lays the box out itself: a `horizontal` in it starts as high as a dense form's small
+    // controls, and hung the box too low, its bottom edge cut off by the row)
     kit::row(ui, pick.label, |ui| {
-        ui.horizontal(|ui| {
-            let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
-                .backing_on_hover_text(pick.help);
-            let chip_rect = chip.rect;
-            strip(ui, chip_rect);
-            out.activate = chip.clicked();
-            out.chip_hovered = chip.hovered();
-            if pick.clearable {
-                let square = egui::Vec2::splat(t.space_24);
-                let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
-                let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
-                crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
-                out.clear = clear.clicked();
-                if let Some(open) = pick.expanded {
-                    let at = rect.translate(egui::vec2(-square.x, 0.0));
-                    let tip = solidcraft_ui_text::tr_label(if open { "Hide the picked items" } else { "Show the picked items" });
-                    let toggle = kit::disclosure_button_at(ui, at, open, tip);
-                    crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
-                    out.toggle = toggle.clicked();
-                }
+        let chip = selection_chip(ui, pick.label, pick.prompt, kit::Selection { active: pick.active, filled: pick.filled }, pick.available)
+            .backing_on_hover_text(pick.help);
+        let chip_rect = chip.rect;
+        strip(ui, chip_rect);
+        out.activate = chip.clicked();
+        out.chip_hovered = chip.hovered();
+        if pick.clearable {
+            let square = egui::Vec2::splat(t.space_24);
+            let rect = egui::Rect::from_center_size(egui::pos2(chip_rect.right() - square.x / 2.0, chip_rect.center().y), square);
+            let clear = kit::icon_button_at(ui, rect, "close", "Clear the selection");
+            crate::scenario::publish_handle(&format!("dialog:clear:{}", pick.label), clear.rect.center());
+            out.clear = cleared(&clear, &chip);
+            if let Some(open) = pick.expanded {
+                let at = rect.translate(egui::vec2(-square.x, 0.0));
+                let tip = if open { tr!("ui.picked_items_hide") } else { tr!("ui.picked_items_show") };
+                let toggle = kit::disclosure_button_at(ui, at, open, tip);
+                crate::scenario::publish_handle(&format!("dialog:list_toggle:{}", pick.label), toggle.rect.center());
+                out.toggle = toggle.clicked();
             }
-        })
+            // A pointer click leaves neither button nor field the keyboard.
+            out.by_keyboard = (out.activate || out.clear) && chip.has_focus();
+        }
     });
     if let Some(before) = pick.chain {
         let mut ticked = before;
@@ -73,7 +85,14 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
         let step = row_height + spacing;
         // Ten rows (or the list's own number) before it scrolls, and half the next to show that it does.
         let most = f32::from(list.rows.unwrap_or(10)) + 0.5;
-        egui::ScrollArea::vertical().id_salt(id).max_height(step * most).show_rows(ui, row_height, list.count, |ui, visible| {
+        // Low in a long form no room is left under it: it shows four rows there too, and the form scrolls.
+        let least = most.min(4.5);
+        // The rows stand clear of their colour strip.
+        let clear = if pick.colour.is_some() { t.space_8 } else { 0.0 };
+        let mut margin = ui.spacing().scroll.content_margin;
+        margin.left = margin.left.saturating_add(clear as i8);
+        let area = egui::ScrollArea::vertical().id_salt(id).content_margin(margin).min_scrolled_height(step * least).max_height(step * most);
+        area.show_rows(ui, row_height, list.count, |ui, visible| {
             solidcraft_ui_registry::publish_rect(&format!("dialog:list_view:{}", pick.label), ui.clip_rect());
             // The row lit from the view is scrolled into sight (a row in sight stays put).
             if let Some(lit) = list.lit {
@@ -93,10 +112,10 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                     PickTone::Error => t.form_error,
                 };
                 let background = ui.painter().add(egui::Shape::Noop);
-                // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
+                // A row with a turn of its own (a Frame Member's path line, an Endplate Connector's end) shows it, and how to turn it.
                 let row = match list.turn.and_then(|turn| turn(index)) {
                     Some(degrees) => {
-                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees, list.flip);
                         if let Some(degrees) = turned {
                             out.turned = Some((index, degrees));
                         }
@@ -107,7 +126,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                         None => kit::list_row_inked(ui, &key, &(list.label)(index), ink),
                     },
                 };
-                strip(ui, row.rect);
+                strip(ui, row.rect.translate(egui::vec2(-clear, 0.0)));
                 if list.lit == Some(index) {
                     ui.painter().set(background, egui::Shape::rect_filled(row.rect, t.radius_sm, t.hover));
                     solidcraft_ui_registry::publish_rect(&format!("dialog:lit:{key}"), row.rect);

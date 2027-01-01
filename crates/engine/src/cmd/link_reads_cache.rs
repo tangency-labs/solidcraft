@@ -35,7 +35,7 @@ fn make_private(_dir: &Path) -> std::io::Result<()> {
 
 #[cfg(not(test))]
 const CACHE_SUBDIR: &str = "link-reads";
-const DISK_FORMAT_VERSION: u32 = 3;
+const DISK_FORMAT_VERSION: u32 = 4;
 const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const PRUNE_CHECK_EVERY: usize = 32;
@@ -88,14 +88,10 @@ struct BuildIdentity {
 }
 
 fn no_model_cache() -> bool {
-    if solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some() {
-        return true;
-    }
+    let off = solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_some();
     #[cfg(test)]
-    if TEST_NO_MODEL_CACHE.load(Ordering::Relaxed) {
-        return true;
-    }
-    false
+    let off = off || TEST_NO_MODEL_CACHE.load(Ordering::Relaxed);
+    off
 }
 
 impl BuildIdentity {

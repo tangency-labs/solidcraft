@@ -71,7 +71,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::foot_on_surface;
-use super::proved_trim::{held_in_domain, proved_trim_gap};
+use super::proved_trim::{held_in_domain, lifted_trim, proved_trim_gap};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletEdgeType, FilletGeomId, FilletVertexType};
 use crate::blend::fillet_geom::p4::set_edge_curve;
@@ -500,6 +500,7 @@ pub fn section_mitre_curve(
     // X and S on each round: on its sides across, one each
     let mut at_x = [Point2::default(); 2];
     let mut at_s = [Point2::default(); 2];
+    let mut end_gap = [0.0_f64; 2];
     for (ii, surface) in surfaces.into_iter().enumerate() {
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         let (lo, hi) = (domain.min().y, domain.max().y);
@@ -514,6 +515,7 @@ pub fn section_mitre_curve(
             }
         };
         let mut found = [Point2::default(); 2];
+        let mut worst = 0.0_f64;
         for (p, slot) in [x_pnt, s_pnt].into_iter().zip(&mut found) {
             let dropped =
                 surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
@@ -526,15 +528,20 @@ pub fn section_mitre_curve(
             let Some(v) = side(uv.y) else {
                 return Err(refused(NO_ENDS));
             };
-            *slot = Point2::new(uv.x, v);
+            let snapped = Point2::new(uv.x, v);
+            worst = worst.max(surface.evaluate_point(k, snapped)?.distance(p));
+            *slot = snapped;
         }
         let [x_uv, s_uv] = found;
         if x_uv.y == s_uv.y {
             return Err(refused(NO_ENDS));
         }
-        if let (Some(x_slot), Some(s_slot)) = (at_x.get_mut(ii), at_s.get_mut(ii)) {
+        if let (Some(x_slot), Some(s_slot), Some(g_slot)) =
+            (at_x.get_mut(ii), at_s.get_mut(ii), end_gap.get_mut(ii))
+        {
             *x_slot = x_uv;
             *s_slot = s_uv;
+            *g_slot = worst;
         }
     }
     let [x0, x1] = at_x;
@@ -551,103 +558,121 @@ pub fn section_mitre_curve(
             a.uv[1].x + w * (b.uv[1].x - a.uv[1].x),
         ]
     };
-    let (Some(first), Some(last)) = (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?)
-    else {
-        return Err(refused(NO_STATION));
-    };
-    if first.point.distance(x_pnt) > tol || last.point.distance(s_pnt) > tol {
-        return Err(refused(NO_ENDS));
-    }
+    let (curve, uvs, x_end, s_end) =
+        match (station(0.0, [x0.x, x1.x])?, station(1.0, [s0.x, s1.x])?) {
+            (Some(first), Some(last))
+                if first.point.distance(x_pnt) <= tol && last.point.distance(s_pnt) <= tol =>
+            {
+                // how the mitre leaves its two ends, as the edge runs (from S, against t)
+                let dv = [s0.y - x0.y, s1.y - x1.y];
+                let (Some(at_first), Some(at_last)) = (
+                    leaving(k, surfaces, &first, dv)?,
+                    leaving(k, surfaces, &last, dv)?,
+                ) else {
+                    return Err(refused(NO_STATION));
+                };
+                let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
+                    if from_s {
+                        [pick(&at_last) * -1.0, pick(&at_first) * -1.0]
+                    } else {
+                        [pick(&at_first), pick(&at_last)]
+                    }
+                };
 
-    // how the mitre leaves its two ends, as the edge runs (from S, against t)
-    let dv = [s0.y - x0.y, s1.y - x1.y];
-    let (Some(at_first), Some(at_last)) = (
-        leaving(k, surfaces, &first, dv)?,
-        leaving(k, surfaces, &last, dv)?,
-    ) else {
-        return Err(refused(NO_STATION));
-    };
-    let ends = |pick: &dyn Fn(&Leaving) -> Vec3| {
-        if from_s {
-            [pick(&at_last) * -1.0, pick(&at_first) * -1.0]
-        } else {
-            [pick(&at_first), pick(&at_last)]
-        }
-    };
-
-    // the stations, doubled until the curves through them are proved on both rounds
-    let mut count = 8;
-    let (curve, uvs) = loop {
-        let mut stations = vec![first];
-        for ii in 1..count {
-            let t = ii as f64 / count as f64;
-            let prev = stations.last().copied().unwrap_or(first);
-            let guess = between(t, &prev, &last, (ii - 1) as f64 / count as f64, 1.0);
-            let Some(found) = station(t, guess)? else {
-                return Err(refused(NO_STATION));
-            };
-            stations.push(found);
-        }
-        stations.push(last);
-        // along the edge: from its start
-        let ordered: Vec<(f64, Station)> = stations
-            .iter()
-            .enumerate()
-            .map(|(ii, st)| (ii as f64 / count as f64, *st))
-            .collect();
-        let ordered: Vec<(f64, Station)> = if from_s {
-            ordered
-                .into_iter()
-                .rev()
-                .map(|(t, st)| (1.0 - t, st))
-                .collect()
-        } else {
-            ordered
-        };
-        let through = |pick: &dyn Fn(&Station) -> Point3,
-                       ends: [Vec3; 2],
-                       dim: u64|
-         -> Result<BSplineCurve> {
-            let (params, points): (Vec<f64>, Vec<Point3>) =
-                ordered.iter().map(|(t, st)| (*t, pick(st))).unzip();
-            BSplineCurve::create_interpolating_curve_with_params(
-                ParamMethod::ChordLength,
-                dim,
-                3,
-                &points,
-                &ends,
-                None,
-                false,
-                Some(&params),
-            )
-        };
-        let curve = Curve::from(through(&|st| st.point, ends(&|at| at.point), 3)?);
-        let mut trims = Vec::with_capacity(2);
-        for (ii, surface) in surfaces.into_iter().enumerate() {
-            let mut trim = through(
-                &|st| {
-                    let uv = st.uv.get(ii).copied().unwrap_or_default();
-                    Point3::new(uv.x, uv.y, 0.0)
-                },
-                ends(&|at| at.uv.get(ii).copied().unwrap_or_default()),
-                2,
-            )?;
-            held_in_domain(&mut trim, &surface.natural_uv_domain_with_nurb(k)?)?;
-            let trim = Curve::from(trim);
-            let ivl = curve.natural_interval();
-            if proved_trim_gap(k, surface, &trim, &curve, ivl, tol)?.is_none() {
-                break;
+                // the stations, doubled until the curves through them are proved on both rounds
+                let mut count = 8;
+                let (curve, uvs) = loop {
+                    let mut stations = vec![first];
+                    for ii in 1..count {
+                        let t = ii as f64 / count as f64;
+                        let prev = stations.last().copied().unwrap_or(first);
+                        let guess = between(t, &prev, &last, (ii - 1) as f64 / count as f64, 1.0);
+                        let Some(found) = station(t, guess)? else {
+                            return Err(refused(NO_STATION));
+                        };
+                        stations.push(found);
+                    }
+                    stations.push(last);
+                    // along the edge: from its start
+                    let ordered: Vec<(f64, Station)> = stations
+                        .iter()
+                        .enumerate()
+                        .map(|(ii, st)| (ii as f64 / count as f64, *st))
+                        .collect();
+                    let ordered: Vec<(f64, Station)> = if from_s {
+                        ordered
+                            .into_iter()
+                            .rev()
+                            .map(|(t, st)| (1.0 - t, st))
+                            .collect()
+                    } else {
+                        ordered
+                    };
+                    let through = |pick: &dyn Fn(&Station) -> Point3,
+                                   ends: [Vec3; 2],
+                                   dim: u64|
+                     -> Result<BSplineCurve> {
+                        let (params, points): (Vec<f64>, Vec<Point3>) =
+                            ordered.iter().map(|(t, st)| (*t, pick(st))).unzip();
+                        BSplineCurve::create_interpolating_curve_with_params(
+                            ParamMethod::ChordLength,
+                            dim,
+                            3,
+                            &points,
+                            &ends,
+                            None,
+                            false,
+                            Some(&params),
+                        )
+                    };
+                    let curve = Curve::from(through(&|st| st.point, ends(&|at| at.point), 3)?);
+                    let mut trims = Vec::with_capacity(2);
+                    for (ii, surface) in surfaces.into_iter().enumerate() {
+                        let mut trim = through(
+                            &|st| {
+                                let uv = st.uv.get(ii).copied().unwrap_or_default();
+                                Point3::new(uv.x, uv.y, 0.0)
+                            },
+                            ends(&|at| at.uv.get(ii).copied().unwrap_or_default()),
+                            2,
+                        )?;
+                        held_in_domain(&mut trim, &surface.natural_uv_domain_with_nurb(k)?)?;
+                        let trim = Curve::from(trim);
+                        let ivl = curve.natural_interval();
+                        if proved_trim_gap(k, surface, &trim, &curve, ivl, tol)?.is_none() {
+                            break;
+                        }
+                        trims.push(trim);
+                    }
+                    if let Ok(both) = <[Curve; 2]>::try_from(trims) {
+                        break (curve, both);
+                    }
+                    if count >= MOST {
+                        return Err(refused(NOT_PROVED));
+                    }
+                    count *= 2;
+                };
+                (curve, uvs, first.point, last.point)
             }
-            trims.push(trim);
-        }
-        if let Ok(both) = <[Curve; 2]>::try_from(trims) {
-            break (curve, both);
-        }
-        if count >= MOST {
-            return Err(refused(NOT_PROVED));
-        }
-        count *= 2;
-    };
+            end_stations => {
+                // At a tiny dihedral turn (solidcraft#43355), the side edge between two nearly
+                // coplanar faces can sit within B-rep tolerance of both faces yet O(gap / sin a) > tol
+                // off their analytic crossing along the rails. X and S already lie on opposite sides
+                // of both rounds within `tol`; lift the straight parameter line joining them on one
+                // round and keep it only if certified on both rounds within `tol` (`proved_trim_gap`
+                // / `lifted_trim`).
+                let Some(direct) =
+                    mitre_across_ends(k, surfaces, at_x, at_s, end_gap, x_pnt, s_pnt, from_s, tol)?
+                else {
+                    return Err(refused(if matches!(end_stations, (Some(_), Some(_))) {
+                        NO_ENDS
+                    } else {
+                        NO_STATION
+                    }));
+                };
+                (direct.curve, direct.uvs, direct.x_end, direct.s_end)
+            }
+        };
 
     // S's place on the side edge, as the exact mitre notes it
     if let Some(EntityRef::Edgeuse(side_eu)) =
@@ -659,7 +684,7 @@ pub fn section_mitre_curve(
                 let dropped = side_curve.drop_point(
                     k,
                     &ivl,
-                    last.point,
+                    s_end,
                     None,
                     tol,
                     None,
@@ -674,8 +699,8 @@ pub fn section_mitre_curve(
         }
     }
     set_edge_curve(pseudo.brep_mut(), mitre, Some(curve))?;
-    pseudo.set_vertex_point(x, first.point)?;
-    pseudo.set_vertex_point(s, last.point)?;
+    pseudo.set_vertex_point(x, x_end)?;
+    pseudo.set_vertex_point(s, s_end)?;
     let [uv0, uv1] = uvs;
     for ((eu, g), uv) in eus.into_iter().zip(geoms).zip([uv0, uv1]) {
         pseudo.set_edgeuse_uv_curve(eu, Some(uv), true, true)?;
@@ -685,4 +710,106 @@ pub fn section_mitre_curve(
         .fillet_edge_mut(mitre)?
         .set_fillet_edge_type(FilletEdgeType::Precomputed);
     Ok(())
+}
+
+/// Certified mitre curve lifted directly across the corner vertices ([`mitre_across_ends`]).
+struct DirectMitre {
+    curve: Curve,
+    uvs: [Curve; 2],
+    x_end: Point3,
+    s_end: Point3,
+}
+
+/// Mitre curve lifted from the parameter segment between `at_x` and `at_s` on one round and
+/// certified on both rounds within `tol` ([`proved_trim_gap`] and [`lifted_trim`]).
+///
+/// Used when two rounds meet at a tiny turn whose B-rep side edge lies within `tol` of both
+/// rounds while sitting further than `tol` from the analytic intersection of the two extended
+/// rounds (`solidcraft#43355`). Returns `None` if neither round produces a curve whose ends match
+/// `x_pnt` and `s_pnt` within `tol` and whose trims are certified on both rounds within `tol`.
+#[allow(clippy::too_many_arguments)]
+fn mitre_across_ends(
+    k: &Kernel,
+    surfaces: [&Surface; 2],
+    at_x: [Point2; 2],
+    at_s: [Point2; 2],
+    end_gap: [f64; 2],
+    x_pnt: Point3,
+    s_pnt: Point3,
+    from_s: bool,
+    tol: f64,
+) -> Result<Option<DirectMitre>> {
+    let [s0, s1] = surfaces;
+    let [x0, x1] = at_x;
+    let [sv0, sv1] = at_s;
+    let [g0, g1] = end_gap;
+    let candidates = if g0 <= g1 {
+        [(false, s0, s1, x0, sv0), (true, s1, s0, x1, sv1)]
+    } else {
+        [(true, s1, s0, x1, sv1), (false, s0, s1, x0, sv0)]
+    };
+    let (start_pnt, end_pnt) = if from_s {
+        (s_pnt, x_pnt)
+    } else {
+        (x_pnt, s_pnt)
+    };
+    for (swapped, on, across, ux, us) in candidates {
+        let (start_uv, end_uv) = if from_s { (us, ux) } else { (ux, us) };
+        let domain = on.natural_uv_domain_with_nurb(k)?;
+        let mut uv_bspline = BSplineCurve::create_line_segment(
+            2,
+            Point3::new(start_uv.x, start_uv.y, 0.0),
+            Point3::new(end_uv.x, end_uv.y, 0.0),
+        )?;
+        held_in_domain(&mut uv_bspline, &domain)?;
+        let uv_line = Curve::from(uv_bspline);
+        let lifted = match on.lift_curve(
+            k,
+            &domain,
+            &uv_line,
+            &uv_line.natural_interval(),
+            tol / 10.0,
+            false,
+        ) {
+            Ok(lifted) => lifted.curve,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        let ivl = lifted.natural_interval();
+        let p_start = lifted.evaluate_point(k, ivl.min())?;
+        let p_end = lifted.evaluate_point(k, ivl.max())?;
+        if p_start.distance(start_pnt) > tol || p_end.distance(end_pnt) > tol {
+            continue;
+        }
+        let uv_on = if uv_line.natural_interval() == ivl
+            && proved_trim_gap(k, on, &uv_line, &lifted, ivl, tol)?.is_some()
+        {
+            uv_line
+        } else {
+            let Some(trim) = lifted_trim(k, on, &lifted, tol)? else {
+                continue;
+            };
+            trim
+        };
+        let Some(uv_across) = lifted_trim(k, across, &lifted, tol)? else {
+            continue;
+        };
+        let uvs = if swapped {
+            [uv_across, uv_on]
+        } else {
+            [uv_on, uv_across]
+        };
+        let (x_end, s_end) = if from_s {
+            (p_end, p_start)
+        } else {
+            (p_start, p_end)
+        };
+        return Ok(Some(DirectMitre {
+            curve: lifted,
+            uvs,
+            x_end,
+            s_end,
+        }));
+    }
+    Ok(None)
 }

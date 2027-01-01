@@ -481,9 +481,49 @@ pub fn arc_reach_along(
     reach_along(&points, direction)
 }
 
+/// The least width of `points` seen along `axis`, and their length across it: the closest two parallel
+/// lines that hold them all, one of which runs through two of them (rotating calipers, Shamos 1978), so
+/// every pair gives a direction to try. `None` where no two lie apart seen so, or for values that are not
+/// finite.
+#[must_use]
+pub fn narrowest_span(points: &[[f64; 3]], axis: [f64; 3]) -> Option<[f64; 2]> {
+    let axis = unit(axis)?;
+    let mut best: Option<[f64; 2]> = None;
+    for (i, &a) in points.iter().enumerate() {
+        for &b in points.iter().skip(i + 1) {
+            let Some(across) = unit(cross(axis, sub(b, a))) else {
+                continue;
+            };
+            let width = reach_along(points, across)?;
+            let length = reach_along(points, cross(across, axis))?;
+            let span = [width.far - width.near, length.far - length.near];
+            if best.is_none_or(|b| span[0] < b[0]) {
+                best = Some(span);
+            }
+        }
+    }
+    best
+}
+
+/// The mean of `points`; the origin where there are none.
+pub fn mean_point(points: impl IntoIterator<Item = [f64; 3]>) -> [f64; 3] {
+    let (mut sum, mut count) = ([0.0; 3], 0.0);
+    for p in points {
+        for (total, x) in sum.iter_mut().zip(p) {
+            *total += x;
+        }
+        count += 1.0;
+    }
+    if count > 0.0 {
+        sum.map(|total| total / count)
+    } else {
+        sum
+    }
+}
+
 #[cfg(test)]
 mod select_tests {
-    use super::{Reach, arc_reach_along, direction_between, reach_along};
+    use super::{Reach, arc_reach_along, direction_between, narrowest_span, reach_along};
 
     const X: [f64; 3] = [1.0, 0.0, 0.0];
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
@@ -505,6 +545,22 @@ mod select_tests {
             direction_between([0.0, 0.0, 0.0], [f64::NAN, 0.0, 1.0]),
             None
         );
+    }
+
+    /// A 14 x 40 rectangle turned so that its sides run along (3, 4) and (-4, 3), its corners at
+    /// different heights: 14 and 40 from above.
+    #[test]
+    fn narrowest_span_is_the_width_and_length_however_the_outline_lies() {
+        let corner = |l: f64, w: f64, z: f64| [0.6 * l - 0.8 * w, 0.8 * l + 0.6 * w, z];
+        let pts = [
+            corner(0.0, 0.0, 0.0),
+            corner(40.0, 0.0, 1.0),
+            corner(40.0, 14.0, 2.0),
+            corner(0.0, 14.0, 5.0),
+        ];
+        let [width, length] = narrowest_span(&pts, [0.0, 0.0, 2.0]).unwrap();
+        assert!((width - 14.0).abs() < 1e-9 && (length - 40.0).abs() < 1e-9);
+        assert_eq!(narrowest_span(&[pts[0], pts[0]], Z), None);
     }
 
     #[test]

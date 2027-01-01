@@ -14,13 +14,19 @@
 //! - [`field`]: the neighbour's cross-boundary field along one curve, as homogeneous splines,
 //!   exact where the neighbour allows it, and the neighbour's quantities a caller decides the
 //!   field with (a plane's normal, the way into a face, a cone's apex, a sampled station).
+//! - `lean`: how the rows beside a side's free end lean along the edge with the free row, so the
+//!   sheet's own side runs on the way its cage does.
 //! - [`loops`]: what a filled sheet adds: a closed run's targets round
 //!   its loop, its anchor's constant `K` and the wrap pair's scaled column, and the bisector at a
 //!   kink of the loop.
+//! - [`spacing`]: where the cage beside the side takes its points along an edge, so its rows follow
+//!   the edge without turning back.
 //! - [`targets`]: the cross-derivative targets `T_0..T_k` of one side, one strip piece per curve
 //!   of the chain, with one value at every vertex where two pieces meet and whether a real fade
 //!   happened inside the side: planned up to the vertex values, and built once the corners are
 //!   solved.
+//! - `slopes`: the slopes a side's functions take at a joint of the edge, so that the targets have
+//!   one slope along the side there and the strip no crease.
 //! - [`strip`]: the strip faces along a side raised, refined and given rows `0..=k` from the
 //!   targets, so the side holds them exactly and the far side of each strip is unchanged.
 //!
@@ -37,7 +43,10 @@ use crate::nurbs::crv_basic::Curve;
 pub mod chain;
 pub mod corner;
 pub mod field;
+mod lean;
 pub mod loops;
+mod slopes;
+pub mod spacing;
 pub mod strip;
 pub mod targets;
 
@@ -86,6 +95,11 @@ pub struct CrossField {
     pub n_uu: Option<Curve>,
     /// `N^h_us(s, 0)`, for G2.
     pub n_us: Option<Curve>,
+    /// Whether the neighbour is one analytic surface, whose bend jumps nowhere along the curve. A curve
+    /// traced on it lies on it to a tolerance only, so its own second derivative may still jump. False where
+    /// the field cannot tell (an iso line, a revolution, a sampled field): the caller, who knows the
+    /// surface, may say so.
+    pub analytic: bool,
 }
 
 /// The targets of one strip piece: the part of a side one curve of the chain covers.

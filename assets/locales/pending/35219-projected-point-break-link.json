@@ -1,0 +1,10 @@
+{
+  "en": { "sketch.error.point_is_projected_follows_source": "point `{id}` is projected and follows its source: change the source, or use Break Link on it first" },
+  "ar": { "sketch.error.point_is_projected_follows_source": "النقطة `{id}` مُسقطة وتتبع مصدرها: غيّر المصدر، أو استخدم فك الارتباط عليها أولًا" },
+  "de": { "sketch.error.point_is_projected_follows_source": "Der Punkt `{id}` ist projiziert und folgt seiner Quelle: Ändern Sie die Quelle oder wenden Sie zuerst Verknüpfung trennen auf ihn an" },
+  "he": { "sketch.error.point_is_projected_follows_source": "הנקודה `{id}` מוטלת ועוקבת אחר המקור שלה: שנו את המקור, או השתמשו קודם בניתוק קישור עליה" },
+  "ja": { "sketch.error.point_is_projected_follows_source": "点 `{id}` は投影されているため、投影元に追従します。投影元を変更するか、先にこの点に「リンクを解除」を使用してください" },
+  "ko": { "sketch.error.point_is_projected_follows_source": "점 `{id}`은(는) 투영되어 원본을 따릅니다. 원본을 변경하거나 먼저 이 점에 링크 끊기를 사용하세요" },
+  "vi": { "sketch.error.point_is_projected_follows_source": "điểm `{id}` được chiếu và đi theo nguồn của nó: hãy thay đổi nguồn, hoặc dùng Ngắt liên kết trên điểm này trước" },
+  "zh": { "sketch.error.point_is_projected_follows_source": "点 `{id}` 是投影的，跟随其来源：请修改来源，或先对其使用“断开链接”" }
+}

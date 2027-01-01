@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.equation_copied_units": "This curve was copied from another design: its numbers without a unit are still in {unit}."
+  },
+  "de": {
+    "ui.equation_copied_units": "Diese Kurve wurde aus einer anderen Konstruktion kopiert: Ihre Zahlen ohne Einheit gelten weiterhin in {unit}."
+  },
+  "ar": {
+    "ui.equation_copied_units": "نُسخ هذا المنحنى من تصميم آخر: أرقامه التي بلا وحدة ما زالت بوحدة {unit}."
+  },
+  "he": {
+    "ui.equation_copied_units": "עקומה זו הועתקה מתכן אחר: המספרים ללא יחידה בה עדיין ביחידה {unit}."
+  },
+  "ja": {
+    "ui.equation_copied_units": "この曲線は別のデザインからコピーされたものです。単位のない数値は引き続き {unit} として扱われます。"
+  },
+  "ko": {
+    "ui.equation_copied_units": "이 곡선은 다른 설계에서 복사되었습니다. 단위가 없는 숫자는 계속 {unit} 단위입니다."
+  },
+  "vi": {
+    "ui.equation_copied_units": "Đường cong này được sao chép từ một thiết kế khác: các số không có đơn vị của nó vẫn tính bằng {unit}."
+  },
+  "zh": {
+    "ui.equation_copied_units": "此曲线复制自另一个设计：其中不带单位的数值仍以 {unit} 为单位。"
+  }
+}

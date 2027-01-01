@@ -1,0 +1,29 @@
+{
+  "es": {
+    "cmd.form.prototype.cage_check": "Comprobar jaula de forma",
+    "diagnostic.tspline_lost_face": "{message}. Consejo: elimina esta operación y vuelve a sustituir la cara",
+    "diagnostic.tspline_lost_fill": "{message}. Consejo: elimina este relleno y vuelve a rellenar la abertura",
+    "diagnostic.tspline_lost_side": "{message}. Consejo: edita la T-spline, haz clic derecho en el lado, elige Desvincular lado, luego Vincular lado y vuelve a seleccionar",
+    "forms.cage_check.free_edges": "Aristas libres: {count}, bordes abiertos: {rims}",
+    "forms.cage_check.help": "Marca dónde es irregular la jaula, que es donde la superficie tiende a ondularse: puntos en estrella, donde confluyen más o menos de cuatro aristas (más de tres en un borde abierto); caras con otro número de lados que cuatro; en un Form refinado, puntos en T, donde una arista termina en el lado de una cara; y aristas libres, los bordes abiertos. Las marcas siguen tus ediciones. Seleccionar elige todas las de un tipo.",
+    "forms.cage_check.hide": "Ocultar comprobación de jaula",
+    "forms.cage_check.n_gons": "Caras con otro número de lados que cuatro: {count}",
+    "forms.cage_check.select": "Seleccionar",
+    "forms.cage_check.star_points": "Puntos en estrella: {count}",
+    "forms.cage_check.t_points": "Puntos en T: {count}",
+    "move.angular_step": "Paso de ángulo",
+    "move.drag_steps": "Pasos de arrastre",
+    "move.linear_step": "Paso de distancia",
+    "move.steps_auto": "Automático",
+    "move.steps_fixed": "Fijo",
+    "move.steps_free": "Continuo",
+    "move.steps_help": "Automático sigue el zoom y gira en pasos de 5°. Fijo mantiene los pasos que introduces para este movimiento.",
+    "move.steps_invalid": "Introduce una distancia positiva y un ángulo de 0,0001° a 360°. Hasta entonces se aplican los pasos automáticos.",
+    "prefs.sketch.tool_hints": "Mostrar sugerencias de herramienta",
+    "prefs.sketch.tool_hints_note": "Mientras se usa una herramienta de boceto o dibujo, muestra su guía (por ejemplo «Cota: elige una o dos entidades e introduce el valor») en la parte inferior de la vista. Desactivado la oculta; los errores, avisos y otros mensajes siguen apareciendo.",
+    "sheet.recognize.keep_radii": "Mantener radios modelados",
+    "sheet.recognize.keep_radii_hint": "Cada pliegue conserva el radio interior con el que se modeló. Si no, cada pliegue toma el radio de la regla.",
+    "sketch.error.point_is_projected_follows_source": "el punto `{id}` está proyectado y sigue a su origen: cambia el origen o usa antes Romper vínculo en él",
+    "ui.named_selection_skipped": "{name}: elementos guardados no seleccionados, porque ya no se encuentran en el diseño: {count}."
+  }
+}

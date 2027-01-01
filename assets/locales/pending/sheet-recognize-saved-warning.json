@@ -1,5 +1,9 @@
 {
   "en": {
+    "diagnostic.sheet_recognize_saved_face": "Material is missing from the recognized sheet at face `{face}` at {point}. The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
+    "diagnostic.sheet_recognize_saved_fold": "Material is missing from the recognized sheet at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result."
+  },
+  "en-GB": {
     "diagnostic.sheet_recognize_saved_face": "Material is missing from the recognised sheet at face `{face}` at {point}. The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
     "diagnostic.sheet_recognize_saved_fold": "Material is missing from the recognised sheet at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result."
   },

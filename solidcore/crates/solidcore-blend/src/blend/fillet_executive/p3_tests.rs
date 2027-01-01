@@ -196,6 +196,7 @@ impl ExecutiveAccess<Handle> for Access {
             continued_cliffs: Vec::new(),
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
+            end_rim_passed: false,
             across_cliff_join: false,
             rides_edge: false,
             could_ride_edge: false,
@@ -815,6 +816,7 @@ fn state() -> FilletExecutive<Handle> {
         mark_corner_patches: false,
         cliff_overflow: false,
         end_runs: Vec::new(),
+        merged_ends_overflow: Vec::new(),
         continued_cliffs: BTreeMap::new(),
         open_ends: Vec::new(),
         overflow_first: false,
@@ -822,7 +824,10 @@ fn state() -> FilletExecutive<Handle> {
         roll_over_pass: false,
         seam_split: false,
         concave_overflow_trim: true,
+        end_rim_trim: false,
+        passed_end_rim: false,
         keep_edges: true,
+        rolled_past_a_rim: false,
         split_ends_at_notches: false,
         tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
@@ -832,6 +837,7 @@ fn state() -> FilletExecutive<Handle> {
         crossed_gap: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
+        tangent_join_edges: Vec::new(),
         overflow_end_pairs: Vec::new(),
         fan_split_points: Vec::new(),
         earlier_pass_faces: Vec::new(),
@@ -1869,4 +1875,453 @@ fn a_geometric_limit_does_not_require_a_working_radius() {
     executive.fit_open_limit = 0.5;
     assert_eq!(executive.fit_size().map(|fit| fit.size), Some(0.0));
     assert_eq!(executive.fit_open_limit(), Some(0.5));
+}
+
+/// Scripted `BrepCreationAccess` for `choose_cliff_overflow` corner-leaves-face checks.
+struct CliffCornerAccess {
+    /// Solver -> `(edge, radius, fit_margin, overflows)`.
+    solvers: BTreeMap<Handle, (Handle, f64, f64, bool)>,
+    /// Corner -> blended edges meeting at the corner.
+    corner_edges: BTreeMap<Handle, Vec<Handle>>,
+    /// Corner -> common-ball `creation_corner_leaves_face` bound.
+    corner_fit: BTreeMap<Handle, f64>,
+}
+
+impl SolverGeometryAccess<Handle> for CliffCornerAccess {
+    fn geometry_calculate(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn geometry_edge(&self, solver: Handle) -> Result<Handle> {
+        Ok(self.solvers.get(&solver).map_or(solver, |s| s.0))
+    }
+    fn geometry_overflow_edge(&self, solver: Handle) -> Result<Option<Handle>> {
+        Ok(self.solvers.get(&solver).map(|s| s.0))
+    }
+    fn geometry_rails_fit_judged(
+        &mut self,
+        _: &mut Kernel,
+        solver: Handle,
+        _: &FilletExecutive<Handle>,
+    ) -> Result<RailsFit> {
+        let overflows = self.solvers.get(&solver).is_some_and(|s| s.3);
+        Ok(RailsFit {
+            fit: !overflows,
+            rolls_over: false,
+            into_material: false,
+            boundaries_into_material: false,
+            left_across: Vec::new(),
+            return_across: Vec::new(),
+            continued_cliffs: Vec::new(),
+            wraps_past_both_ends: false,
+            concave_overflow_trim: false,
+            end_rim_passed: false,
+            across_cliff_join: false,
+            rides_edge: false,
+            could_ride_edge: false,
+            crosses_gap: false,
+        })
+    }
+    fn geometry_end_sections_fit(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &FilletExecutive<Handle>,
+    ) -> Result<(bool, Option<Handle>)> {
+        Ok((true, None))
+    }
+    fn geometry_blend_adds_material(&mut self, _: &mut Kernel, _: Handle) -> Result<bool> {
+        Ok(false)
+    }
+    fn geometry_generator_is_linear(&self, _: Handle) -> Result<bool> {
+        Ok(false)
+    }
+    fn geometry_corner_blended_edges(&self, corner: Handle) -> Result<Vec<Handle>> {
+        Ok(self.corner_edges.get(&corner).cloned().unwrap_or_default())
+    }
+}
+
+impl CornerVertexAccess<Handle> for CliffCornerAccess {
+    fn vertices_make_topology(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+    fn vertices_error_info(
+        &self,
+        _: Handle,
+        _: &FilletExecutive<Handle>,
+    ) -> Result<CornerView<Handle>> {
+        absent()
+    }
+    fn vertices_is_blending(&self, _: Handle) -> Result<bool> {
+        absent()
+    }
+    fn vertices_is_tangent(&self, _: Handle) -> Result<bool> {
+        absent()
+    }
+    fn vertices_solvers(&self, _: Handle, _: &FilletExecutive<Handle>) -> Result<Vec<Handle>> {
+        absent()
+    }
+    fn vertices_solver_edge(&self, _: Handle) -> Result<Handle> {
+        absent()
+    }
+    fn vertices_curve_ends(&self, _: &Kernel, _: Handle) -> Result<(Point3, Point3)> {
+        absent()
+    }
+    fn vertices_corner_vertex(&self, _: Handle) -> Result<Option<Handle>> {
+        absent()
+    }
+    fn vertices_point(&self, _: Handle) -> Result<Point3> {
+        absent()
+    }
+    fn vertices_approx_tolerance(&self, _: Handle) -> Result<f64> {
+        absent()
+    }
+    fn vertices_set_constant(&mut self, _: Handle, _: bool) -> Result<()> {
+        absent()
+    }
+    fn vertices_calculate(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl CornerAdjustmentAccess<Handle> for CliffCornerAccess {
+    fn adjustment_check_degeneracy(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<bool> {
+        absent()
+    }
+    fn adjustment_topology(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl CornerEdgeAccess<Handle> for CliffCornerAccess {
+    fn edges_adjust_tangent(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+    fn edges_calculate(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl RailTrimAccess<Handle> for CliffCornerAccess {
+    fn rails_trim(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl RailClassificationAccess<Handle> for CliffCornerAccess {
+    fn rails_classify(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut Vec<Handle>,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+    fn rails_reinitialize_corner(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl FaceConstructionAccess<Handle> for CliffCornerAccess {
+    fn faces_new_brep(&mut self, _: &mut Kernel) -> Result<Handle> {
+        absent()
+    }
+    fn faces_tolerance(&self, _: &Kernel, _: Handle) -> Result<f64> {
+        absent()
+    }
+    fn faces_set_tolerance(&mut self, _: &mut Kernel, _: Handle, _: f64) -> Result<()> {
+        absent()
+    }
+    fn faces_enable_editing(&mut self, _: Handle) -> Result<()> {
+        absent()
+    }
+    fn faces_corner_geometry(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+    fn faces_solver_tolerance(&self, _: Handle) -> Result<f64> {
+        absent()
+    }
+    fn faces_solver_geom(&self, _: Handle, _: usize) -> Result<Option<Handle>> {
+        absent()
+    }
+    fn faces_make_face(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: Handle,
+        _: &mut FilletExecutive<Handle>,
+    ) -> Result<()> {
+        absent()
+    }
+}
+
+impl FaceStitchAccess<Handle> for CliffCornerAccess {
+    fn stitch_edges(&self, _: Handle) -> Result<Vec<Handle>> {
+        absent()
+    }
+    fn stitch_attribute(&mut self, _: Handle, _: Option<Handle>) -> Result<()> {
+        absent()
+    }
+    fn stitch_body(&mut self, _: &mut Kernel, _: Handle, _: f64) -> Result<StitchAttempt> {
+        absent()
+    }
+}
+
+impl BrepCreationAccess<Handle> for CliffCornerAccess {
+    fn creation_smooth(&mut self, _: &mut Kernel, _: &mut FilletExecutive<Handle>) -> Result<()> {
+        absent()
+    }
+    fn creation_extend_trace_to_its_rails(&mut self, _: &mut Kernel, _: Handle) -> Result<()> {
+        absent()
+    }
+    fn creation_ball_is_regular(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+    ) -> Result<(BallStation, bool)> {
+        absent()
+    }
+    fn creation_solver_fit(&self, solver: Handle) -> Result<Option<SolverFit<Handle>>> {
+        Ok(self
+            .solvers
+            .get(&solver)
+            .map(|&(edge, radius, margin, _)| SolverFit {
+                edge,
+                fit_margin: margin,
+                tolerance: margin / 1000.0,
+                offsets: Some([radius, radius]),
+            }))
+    }
+    fn creation_corner_leaves_face(
+        &mut self,
+        _: &mut Kernel,
+        corner: Handle,
+        _: Handle,
+        _: Handle,
+    ) -> Result<Option<f64>> {
+        Ok(self.corner_fit.get(&corner).copied())
+    }
+    fn creation_band_cuts_the_part(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+    ) -> Result<Option<SolverCut<Handle>>> {
+        Ok(None)
+    }
+    fn creation_band_breaks_through(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+    ) -> Result<Option<SolverCut<Handle>>> {
+        Ok(None)
+    }
+    fn creation_largest_size_on_its_faces(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: Option<Handle>,
+    ) -> Result<Option<FaceFit<Handle>>> {
+        Ok(None)
+    }
+    fn creation_polygons_taken_whole(
+        &mut self,
+        _: &mut Kernel,
+        _: &[Handle],
+    ) -> Result<Vec<(f64, Handle, f64)>> {
+        Ok(Vec::new())
+    }
+    fn creation_circle_tops(&mut self, _: &mut Kernel, _: Handle) -> Result<Vec<(f64, Handle)>> {
+        Ok(Vec::new())
+    }
+    fn creation_ball_zone_open(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: Option<f64>,
+        _: bool,
+    ) -> Result<Option<crate::blend::fillet_exact::CollapsedOffset>> {
+        Ok(None)
+    }
+    fn creation_ball_past_an_end(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+        _: Option<f64>,
+    ) -> Result<Option<crate::blend::fillet_exact::PastAnEnd>> {
+        Ok(None)
+    }
+    fn creation_rail_below_resolution(
+        &mut self,
+        _: &mut Kernel,
+        _: Handle,
+    ) -> Result<Option<crate::blend::fillet_exact::RailBelowResolution>> {
+        Ok(None)
+    }
+    fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+    fn creation_bands_meet(
+        &mut self,
+        _: &mut Kernel,
+        _: &[Handle],
+    ) -> Result<Vec<BandFit<Handle>>> {
+        Ok(Vec::new())
+    }
+}
+
+/// `choose_cliff_overflow` (#20314):
+/// 1. Unequal radii (`1.0` and `2.0`) at a 3-edge corner with common-ball bound `1.5` refuse
+///    identically regardless of solver order (and accept when the bound `2.5` clears both).
+/// 2. Across corners with different `fit_margin`s (`1.51 - 0.02 = 1.49` vs
+///    `1.50 - 0.001 = 1.499`), the tighter open bound after subtracting `fit_margin` wins in
+///    either corner order.
+#[test]
+fn cliff_overflow_corner_refusal_is_order_independent_and_picks_least_open_fit() {
+    let (s_small, e_small) = (Handle(1), Handle(10));
+    let (s_large, e_large) = (Handle(2), Handle(11));
+    let (s_vert, e_vert) = (Handle(3), Handle(12));
+    let corner = Handle(20);
+
+    // Part 1: unequal radii (1.0 vs 2.0) against bound 1.5 -> refuses in both solver orders
+    // and names the exceeding edge with open fit 1.5 - 0.01 = 1.49.
+    for order in [
+        vec![s_small, s_large, s_vert],
+        vec![s_large, s_small, s_vert],
+    ] {
+        let mut executive = state();
+        executive.solvers = order;
+        executive.corners = vec![corner];
+        let mut access = CliffCornerAccess {
+            solvers: BTreeMap::from([
+                (s_small, (e_small, 1.0, 0.01, true)),
+                (s_large, (e_large, 2.0, 0.01, true)),
+                (s_vert, (e_vert, 1.5, 0.01, false)),
+            ]),
+            corner_edges: BTreeMap::from([(corner, vec![e_small, e_large, e_vert])]),
+            corner_fit: BTreeMap::from([(corner, 1.5)]),
+        };
+        assert!(executive
+            .choose_cliff_overflow(&mut Kernel::default(), &mut access)
+            .is_err());
+        assert_eq!(
+            executive.error.no_room_reason(),
+            Some(NoRoomReason::RailLeavesFace)
+        );
+        assert!((executive.fit_radius - 1.49).abs() < 1e-12);
+        assert_eq!(executive.fit_edge, Some(e_large));
+    }
+
+    // Distant bound 2.5 clears both 1.0 and 2.0 -> accepted in both solver orders.
+    for order in [
+        vec![s_small, s_large, s_vert],
+        vec![s_large, s_small, s_vert],
+    ] {
+        let mut executive = state();
+        executive.solvers = order;
+        executive.corners = vec![corner];
+        let mut access = CliffCornerAccess {
+            solvers: BTreeMap::from([
+                (s_small, (e_small, 1.0, 0.01, true)),
+                (s_large, (e_large, 2.0, 0.01, true)),
+                (s_vert, (e_vert, 1.5, 0.01, false)),
+            ]),
+            corner_edges: BTreeMap::from([(corner, vec![e_small, e_large, e_vert])]),
+            corner_fit: BTreeMap::from([(corner, 2.5)]),
+        };
+        executive
+            .choose_cliff_overflow(&mut Kernel::default(), &mut access)
+            .unwrap();
+        assert!(executive.cliff_overflow);
+    }
+
+    // Part 2: corner 1 has raw fit 1.51 with margin 0.02 (open_fit = 1.49); corner 2 has raw
+    // fit 1.50 with margin 0.001 (open_fit = 1.499). Corner 1's 1.49 must win in both orders.
+    let (s1a, e1a) = (Handle(31), Handle(41));
+    let (s1b, e1b) = (Handle(32), Handle(42));
+    let (s1v, e1v) = (Handle(33), Handle(43));
+    let (s2a, e2a) = (Handle(34), Handle(44));
+    let (s2b, e2b) = (Handle(35), Handle(45));
+    let (s2v, e2v) = (Handle(36), Handle(46));
+    let (c1, c2) = (Handle(51), Handle(52));
+    for corners in [vec![c1, c2], vec![c2, c1]] {
+        let mut executive = state();
+        executive.solvers = vec![s1a, s1b, s1v, s2a, s2b, s2v];
+        executive.corners = corners;
+        let mut access = CliffCornerAccess {
+            solvers: BTreeMap::from([
+                (s1a, (e1a, 2.0, 0.02, true)),
+                (s1b, (e1b, 2.0, 0.02, true)),
+                (s1v, (e1v, 2.0, 0.02, false)),
+                (s2a, (e2a, 2.0, 0.001, true)),
+                (s2b, (e2b, 2.0, 0.001, true)),
+                (s2v, (e2v, 2.0, 0.001, false)),
+            ]),
+            corner_edges: BTreeMap::from([(c1, vec![e1a, e1b, e1v]), (c2, vec![e2a, e2b, e2v])]),
+            corner_fit: BTreeMap::from([(c1, 1.51), (c2, 1.50)]),
+        };
+        assert!(executive
+            .choose_cliff_overflow(&mut Kernel::default(), &mut access)
+            .is_err());
+        assert_eq!(
+            executive.error.no_room_reason(),
+            Some(NoRoomReason::RailLeavesFace)
+        );
+        assert!(
+            (executive.fit_radius - 1.49).abs() < 1e-12,
+            "got fit_radius={}",
+            executive.fit_radius
+        );
+        assert!((executive.fit_open_limit - 1.51).abs() < 1e-12);
+        assert_eq!(executive.fit_edge, Some(e1a));
+    }
 }

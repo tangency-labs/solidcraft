@@ -6,6 +6,24 @@ use solidcraft_kernel_api::tessellate::{PlanarFill, TessRefused, Tessellate};
 use super::Solidcore;
 
 impl Tessellate for Solidcore {
+    fn thin_mesh_to_fit(
+        &self,
+        mesh: &solidcraft_kernel_api::Mesh,
+        max_triangles: usize,
+        fractions: &[f64],
+        planar: &dyn Fn(u32) -> Option<bool>,
+        accept: &dyn Fn(&solidcraft_kernel_api::Mesh) -> bool,
+    ) -> Option<solidcraft_kernel_api::Mesh> {
+        solidcore_ops::feature_simplify::thin_mesh_to_fit(
+            mesh,
+            max_triangles,
+            fractions,
+            planar,
+            &|loops| solidcore_tess::triangulate_planar(loops).ok(),
+            accept,
+        )
+    }
+
     fn triangulate_planar(&self, loops: &[Vec<[f64; 2]>]) -> Result<PlanarFill, TessRefused> {
         solidcore_tess::triangulate_planar(loops).map_err(|e| TessRefused(e.to_string()))
     }

@@ -12,7 +12,9 @@
 //!
 //! **How it is decided.** A point of S at depth `h` under E, with outward normal `n`, moves to the
 //! depth `h + d n·e` (`e` the outward normal of E, `d` the wall), and lies beyond E' where
-//! `h < d (1 - n·e)`. For a radius that runs straight between its corners, S is rolled out by balls
+//! `h < d (1 - n·e)`. That inequality is the wall only where the point is under E: a point on
+//! the outward side has `h < 0`, which satisfies it without the wall holding the piece. For a
+//! radius that runs straight between its corners, S is rolled out by balls
 //! whose contacts keep one angle to the round's direction: `n·e` is one number all over S and `h`
 //! is greatest on its edge with the zone or with R. On the zone, a ball of centre depth `c` and
 //! radius `r`, `h = c - r n·e`, and the rule reads `c < d + (r - d) n·e`, which is linear in `n·e`
@@ -272,7 +274,10 @@ fn passed(k: &Kernel, b: &mut Brep, last: &LastPiece, end: Plane, wall: f64) -> 
                     return Ok(false);
                 }
                 let depth = (end.origin - at.point).dot(end.normal);
-                if depth + wall * n.dot(end.normal) > wall - margin {
+                // The wall holds the piece only where the piece lies under E. A point on
+                // the outward side has a negative depth, and the offset rule below then
+                // holds for every wall, so the piece would be left out and its offset refused.
+                if depth < -margin || depth + wall * n.dot(end.normal) > wall - margin {
                     return Ok(false);
                 }
             }

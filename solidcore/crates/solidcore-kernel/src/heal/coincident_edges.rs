@@ -896,6 +896,23 @@ fn fold_face_hairpin_once(
     Ok(None)
 }
 
+/// Folds one hairpin of `face` (two edges of one loop that run up and back along each other, as
+/// far as the shorter goes), as the heal does: proved within the edges' own tolerances, and taken
+/// back where the faces beside it fail a check they passed. Returns whether one was folded; run
+/// inside an edit.
+///
+/// # Errors
+///
+/// Those of the topology walks and edits, a cancelled operation among them.
+pub fn fold_face_hairpin(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    face: FaceId,
+) -> Result<bool> {
+    Ok(fold_face_hairpin_once(k, b, env, face)?.is_some())
+}
+
 /// Folds consecutive coincident / partially coincident face edge hairpins across `b` until none
 /// remain. Returns `true` if any hairpin was folded.
 pub(crate) fn heal_coincident_hairpins(

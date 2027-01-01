@@ -11,7 +11,7 @@ use solidcore::topology::{Brep, EdgeId};
 use solidcore::Vec3;
 
 use super::{blend_expect, done, first_faces, Along};
-use crate::body::{Body, Contract, Expect};
+use crate::body::{Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::{read_body, with_body};
 use crate::sweep::{revolve, Curve};
@@ -51,6 +51,7 @@ pub(super) fn chamfer_to_apex(
     edges: &[usize],
     sizes: Sizes<'_>,
     contract: Contract,
+    judge: Option<FinishJudge>,
 ) -> Result<Option<Vec<usize>>> {
     // a cheap read first: the picks are a planar face's one loop, so a chamfer of any other
     // edges costs no copy
@@ -121,7 +122,7 @@ pub(super) fn chamfer_to_apex(
             return Ok(Ok(None));
         };
         // a valid input is held to a valid result, as every other chamfer is
-        let expect = blend_expect(k, b, contract)?;
+        let expect = blend_expect(k, b, contract)?.judged_by(judge);
         Ok(Ok::<_, Error>(Some((cone, expect))))
     })??;
     let Some((cone, expect)) = planned else {

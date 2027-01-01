@@ -24,11 +24,24 @@ pub trait ToolBody {
         false
     }
 
+    /// Present a scrub of an evaluated value and write back the formatted expression.
+    fn scrub_source(&mut self, _key: &str, source: &mut String, draw: impl FnOnce(&mut Self) -> Option<String>) {
+        if let Some(replacement) = draw(self) {
+            *source = replacement;
+        }
+    }
+
     /// Present a note that appears after the user acted, under the row it is about (#34433). A host
     /// whose form scrolls brings it into view on the frame it appears, as a refusal does (#8454,
     /// #10428): under the fold in a short window it would be cut off by the footer.
     fn note<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) {
         self.show(fields);
+    }
+
+    /// Present the fields a dialog was opened for. A host whose form scrolls brings them into view
+    /// when it opens, as it does a new note; after that they stay where the user scrolls them.
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>, _first_frame: &mut Option<u64>) -> bool {
+        self.show(fields)
     }
 
     /// Present a disclosure before generating its potentially expensive contents.
@@ -92,6 +105,11 @@ pub trait ToolBody {
 
     fn fillet_setback_limit(&self, _session: &Session, _items: &[Sel], _corners: &[super::Vec3], _radius: f64) -> Option<f64> {
         None
+    }
+
+    /// The pointer is on the row that published `target`. A host without a pointer: never.
+    fn pointer_on_row(&self, _target: &str) -> bool {
+        false
     }
 
     fn separator(&mut self) {}
@@ -223,6 +241,14 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let can_export = !app.preferences.personal_sheet_rules.is_empty();
     crate::sheet_rule_library::rows(host, d, &app.session.doc, can_export);
     crate::personal_sheet_rules::rows(host, d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
+    if let Some(parts) = crate::dialogs_weld::weld_on_instead(app, d) {
+        app.set_localized_status(tr!("ui.weld.size.stud_tool").to_string(), false);
+        *d = parts;
+    } else if let Some(weld) = crate::dialogs_weld::weld_instead(app, d) {
+        app.set_localized_status(tr!("ui.weld.size.stud_there").to_string(), false);
+        *d = weld;
+    }
+    crate::dialogs_weld::presets::rows(app, d, host);
     if matches!(d.kind, Kind::Weld(_)) {
         with_picks(app, d, host, |app, d, host| crate::dialogs_weld::rows(app, d, host));
         return false;
