@@ -32,7 +32,7 @@ use std::ops::Range;
 
 use cad_values::{Plane, Vec3};
 
-use crate::bezier::{SpaceBezier, split};
+use crate::bezier::{ByLength, SpaceBezier, split};
 use crate::det::DetMath;
 use crate::path::{PathSpan, rotate_about};
 use crate::vec_geom::Vec3Geom;
@@ -197,6 +197,8 @@ pub enum StationsError<E> {
 /// The length-measured path.
 struct Along<'a> {
     path: &'a [PathSpan],
+    /// Free-form segments by length, in path order. Lines and arcs use their closed forms.
+    curves: Vec<Option<ByLength>>,
     /// Where each segment starts by length, and at the end the whole length.
     marks: Vec<f64>,
     /// The path's bends in order, one after the other over the whole length.
@@ -286,14 +288,28 @@ impl<'a> Along<'a> {
     fn new(path: &'a [PathSpan]) -> Option<Self> {
         let mut marks = vec![0.0];
         let mut bends = Vec::new();
+        let mut curves = Vec::new();
         let mut total = 0.0;
         for s in path {
-            let length = s.length()?;
+            let curve = match s.space_bezier() {
+                Some(span) => Some(span.by_length()?),
+                None => None,
+            };
+            let length = match &curve {
+                Some(c) => c.length()?,
+                None => s.length()?,
+            };
+            curves.push(curve);
             bends.extend(span_bends(s, total, length)?);
             total += length;
             marks.push(total);
         }
-        (total > 1e-9 && total.is_finite()).then_some(Along { path, marks, bends })
+        (total > 1e-9 && total.is_finite()).then_some(Along {
+            path,
+            curves,
+            marks,
+            bends,
+        })
     }
 
     /// The most the direction of travel turns between two points of the path from `from` to `to`
@@ -329,17 +345,19 @@ impl<'a> Along<'a> {
 
     /// The point and the direction of travel `s` along the path, on a segment of `run`.
     fn at(&self, run: &Range<usize>, s: f64) -> Option<(Vec3, Vec3)> {
-        let mut k = run.start;
-        while k + 1 < run.end && self.mark(k + 1) < s {
-            k += 1;
-        }
+        // The first segment whose end reaches s, keeping the incoming tangent at a joint.
+        let ends = self.marks.get(run.start + 1..run.end)?;
+        let k = run.start + ends.partition_point(|end| *end < s);
         let (from, to) = (self.mark(k), self.mark(k + 1));
         let f = if to > from {
             (s - from) / (to - from)
         } else {
             0.0
         };
-        self.path.get(k)?.along(f)
+        match self.curves.get(k)? {
+            Some(curve) => curve.along(f),
+            None => self.path.get(k)?.along(f),
+        }
     }
 }
 

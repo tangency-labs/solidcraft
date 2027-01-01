@@ -97,6 +97,7 @@ use crate::topology::{
     edge, edgeuse::p1 as eu, face::p2 as face, Brep, BrepId, EdgeId, EdgeuseId, FaceId, FaceuseId,
     VertexId,
 };
+use std::rc::Rc;
 
 const OP: &str = "query::api_queries";
 
@@ -1741,13 +1742,42 @@ pub fn closest_on_faces(
     id: BrepId,
     pairs: &[(FaceId, Point3)],
 ) -> Result<Vec<Result<MembersClosest>>> {
+    let shapes = point_face_shapes(k, brep, id, pairs)?;
+    solve_each(
+        k,
+        brep,
+        shapes.iter().map(|(shape, point)| (shape.as_ref(), *point)),
+    )
+}
+
+/// A sweep can ask about thousands of points on the same face. Its trimmed shape (including
+/// edge and vertex trees) depends only on the face until the solves start. Share it within this
+/// batch, keeping the order of the pairs and every point's own solve. Counted calls must still
+/// spend the polls inside each construction, including those charged to a fuel limit.
+fn point_face_shapes(
+    k: &mut Kernel,
+    brep: &Brep,
+    id: BrepId,
+    pairs: &[(FaceId, Point3)],
+) -> Result<Vec<(Rc<Shape>, Point3)>> {
+    let counted = k
+        .cancel_token()
+        .is_some_and(crate::kernel::CancelToken::counts_polls);
+    let mut prepared = std::collections::BTreeMap::new();
     let mut shapes = Vec::new();
     for &(face, point) in pairs {
         k.check_cancelled(OP)?;
-        let shape = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[])?;
+        if let Some(shape) = prepared.get(&face) {
+            shapes.push((Rc::clone(shape), point));
+            continue;
+        }
+        let shape = Rc::new(Shape::new(k, &(id, brep), &[], &[(id, face)], &[], &[])?);
+        if !counted {
+            prepared.insert(face, Rc::clone(&shape));
+        }
         shapes.push((shape, point));
     }
-    solve_each(k, brep, shapes.iter().map(|(shape, point)| (shape, *point)))
+    Ok(shapes)
 }
 
 /// The closest points of each shape of `brep` and its point, over one set of search objects.
@@ -4606,6 +4636,88 @@ mod tests {
                 closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
             assert_eq!(found, alone);
         }
+    }
+
+    /// Two turns on a drum of radius 10, rising 12 per turn. Interleave a cap so a repeated
+    /// wall must share its trees even across another face, without sharing the point or solve.
+    #[test]
+    fn closest_on_faces_prepares_the_drum_wall_once() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 10.0, 40.0)
+                .unwrap();
+        let id = BrepId::from_index(0);
+        let mut at = |p| {
+            get_faces(&b)
+                .unwrap()
+                .into_iter()
+                .find(|f| {
+                    closest_to_members(&mut k, &mut b, id, &[*f], &[], Probe::Point(p))
+                        .unwrap()
+                        .distance
+                        < 1e-8
+                })
+                .unwrap()
+        };
+        let wall = at(Point3::new(0.0, 10.0, 20.0));
+        let cap = at(Point3::new(0.0, 0.0, 40.0));
+        let pairs = [
+            (wall, Point3::new(10.0, 0.0, 8.0)),
+            (wall, Point3::new(0.0, 10.0, 11.0)),
+            (cap, Point3::new(0.0, 0.0, 11.0)),
+            (wall, Point3::new(-10.0, 0.0, 26.0)),
+            (wall, Point3::new(10.0, 0.0, 32.0)),
+            (wall, Point3::new(10.0, 0.0, 41.0)),
+        ];
+        let shapes = point_face_shapes(&mut k, &b, id, &pairs).unwrap();
+        assert_eq!(shapes.len(), pairs.len());
+        for ((shape, _), (face, _)) in shapes.iter().zip(pairs) {
+            assert_eq!(Rc::ptr_eq(shape, &shapes[0].0), face == wall);
+        }
+        let found = closest_on_faces(&mut k, &mut b, id, &pairs).unwrap();
+        assert_eq!(found.len(), pairs.len());
+        // The cap is 40 - 11 above its point. Beyond the wall the nearest point is on its rim.
+        for ((result, (face, point)), distance) in
+            found.into_iter().zip(pairs).zip([0., 0., 29., 0., 0., 1.])
+        {
+            let result = result.unwrap();
+            assert!((result.distance - distance).abs() < 1e-8, "{result:?}");
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &[face], &[], Probe::Point(point)).unwrap();
+            assert_eq!(result, alone);
+        }
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(u64::MAX));
+        let counted = point_face_shapes(&mut k, &b, id, &pairs).unwrap();
+        assert!(!Rc::ptr_eq(&counted[0].0, &counted[1].0));
+    }
+
+    /// Counted preparation still charges every pair. A budget spent on the
+    /// second occurrence of a face must stop the batch before any solve.
+    #[test]
+    fn repeated_faces_charge_the_original_preparation_budget() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 10.0, 40.0)
+                .unwrap();
+        let id = BrepId::from_index(0);
+        let face = get_faces(&b).unwrap()[0];
+        let pairs = [(face, Point3::new(10.0, 0.0, 8.0)); 3];
+        let full = CancelToken::with_fuel(u64::MAX);
+        k.set_cancel_token(full.clone());
+        for &(f, _) in &pairs {
+            k.check_cancelled(OP).unwrap();
+            Shape::new(&mut k, &(id, &b), &[], &[(id, f)], &[], &[]).unwrap();
+        }
+        let cost = full.polls().unwrap();
+        full.reset();
+        point_face_shapes(&mut k, &b, id, &pairs).unwrap();
+        assert_eq!(full.polls(), Some(cost));
+        let limit = cost / 3;
+        let fuel = CancelToken::with_fuel(limit);
+        k.set_cancel_token(fuel.clone());
+        assert!(closest_on_faces(&mut k, &mut b, id, &pairs).is_err_and(|e| e.is_out_of_fuel()));
+        assert_eq!(fuel.out_of_fuel(), Some((limit + 1, limit)));
     }
 
     /// Each point is measured against its own face alone, all in one call; a stop is the call's

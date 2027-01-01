@@ -137,6 +137,41 @@ fn a_leaning_strip_keeps_its_angle_to_the_face_along_an_ellipse() {
     assert!(off < 1e-5, "{off}");
 }
 
+/// At z = 2 a cone of radius 8 + z and the upper parallel of a torus
+/// (major radius 8, minor radius sqrt(8)) both have radius 10. Their outward
+/// normals lean down and up by 45 degrees respectively.
+#[test]
+fn a_cone_and_a_torus_keep_opposite_leans_on_the_same_parallel() {
+    let cone = crate::revolve_about_axis(Vec3::ZERO, -Vec3::Z, &[[0., 0.], [8., 0.], [12., 4.], [0., 4.]]).remove(0);
+    let ring = crate::torus(Vec3::ZERO, 8.0, 8f64.sqrt()).unwrap();
+    let path = [PathSeg::Arc { a: v(10., 0., 2.), center: v(0., 0., 2.), axis: Vec3::Z, angle: FRAC_PI_2 }];
+    for (body, sign) in [(&cone, -1.0), (&ring, 1.0)] {
+        let faces = at(body, v(6., 8., 2.));
+        let SweepOrientation::Stations(runs) = sweep_over_faces(body, &faces, &path, 0.0).unwrap() else { panic!("rotating normal") };
+        assert!(runs[0].len() > 2);
+        for s in &runs[0] {
+            let expected = v(s.at.x / 10.0, s.at.y / 10.0, sign) * std::f64::consts::FRAC_1_SQRT_2;
+            assert!((s.normal - expected).len() < 1e-6, "{s:?}");
+        }
+    }
+}
+
+/// A stopped sweep must not present a partial set of stations. A counted
+/// run with enough work left must give the same frames as an uncounted run.
+#[test]
+fn the_drum_can_be_stopped_and_measured_again() {
+    let drum = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+    let faces = at(&drum, v(-10., 0., 20.));
+    let path = [PathSeg::Arc { a: v(10., 0., 8.), center: v(0., 0., 8.), axis: Vec3::Z, angle: FRAC_PI_2 }];
+    let follow = || sweep_over_faces(&drum, &faces, &path, 0.0);
+    let normal = follow().unwrap();
+    let (stopped, spent) = crate::within_polls(32, follow);
+    assert!(spent && matches!(stopped, Err(crate::KernelError::Stopped(_))), "{stopped:?}");
+    let (again, spent) = crate::within_polls(u64::MAX, follow);
+    assert!(!spent);
+    assert_eq!(again.unwrap(), normal);
+}
+
 /// A quarter of a great circle over the ball's pole on either side: a flat ring sector between
 /// radius 10 and 11, of area (π/2) (11² - 10²) / 2, though the ball's surface is singular there.
 #[test]

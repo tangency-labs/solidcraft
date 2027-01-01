@@ -159,7 +159,31 @@ fn side_in_chords(k: &mut Kernel, count: usize) -> FaceBall {
             off: 0.0,
         })
         .collect();
+    face.bounds = face.borders.chunks(16).map(ChordBounds::of).collect();
     face
+}
+
+/// Compare the bounded search with the full scan, including a short last
+/// group, the vertex of a curved border and points past its ends.
+#[test]
+fn distant_chords_are_excluded_without_moving_the_nearest_border() {
+    let mut k = Kernel::default();
+    let mut face = side_in_chords(&mut k, 1025);
+    face.borders
+        .extend(ridge(&mut k, [0.0, 1.0, 8.0, 1.0, 0.0]).borders);
+    face.bounds = face.borders.chunks(16).map(ChordBounds::of).collect();
+    for x in [-12.0, -9.93, 0.0, 5.0, 10.0, 11.0] {
+        let p = Point3::new(x, 6.0, 0.03);
+        let scan = face
+            .borders
+            .iter()
+            .map(|c| distance_to_segment(p, c.a, c.b) - c.off)
+            .fold(f64::INFINITY, f64::min)
+            .max(0.0);
+        assert_eq!(face.room(&k, p).unwrap(), scan);
+        let possible = face.bounds.iter().filter(|b| !b.beyond(p, scan)).count();
+        assert!(possible > 0 && possible < face.bounds.len());
+    }
 }
 
 /// A line 0.03 inside a side is 0.03 off it, in however many chords the side is drawn. 2,000 chords

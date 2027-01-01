@@ -101,7 +101,30 @@ impl AddAssign for HPoint {
 
 /// A Bézier curve's point at `x ∈ [0, 1]` (de Casteljau, NURBS Book §1.4).
 pub fn bezier_point(ctrl: &[HPoint], x: f64) -> HPoint {
-    split(ctrl, x).0.last().copied().unwrap_or(HPoint::ZERO)
+    // A point needs just the tip of the de Casteljau triangle. Reduce one row in
+    // place, with the very same operations as split. A path span fits on the stack.
+    let mut local = [HPoint::ZERO; MAX_BEZIER_CTRL];
+    let mut wide;
+    let mut row = if let Some(buf) = local.get_mut(..ctrl.len()) {
+        buf.copy_from_slice(ctrl);
+        buf
+    } else {
+        wide = ctrl.to_vec();
+        &mut wide[..]
+    };
+    while let [first, rest @ ..] = row {
+        if rest.is_empty() {
+            return *first;
+        }
+        let mut a = *first;
+        for b in &mut *rest {
+            let next = *b;
+            *b = a * (1.0 - x) + next * x;
+            a = next;
+        }
+        row = rest;
+    }
+    HPoint::ZERO
 }
 
 /// Points along a rational Bézier curve, its ends included, for chords between them; and a distance
@@ -455,9 +478,12 @@ impl SpaceBezier {
 
     /// The derivative at `x`: the quotient rule on the homogeneous curve and its hodograph.
     pub fn derivative(&self, x: f64) -> Option<Vec3> {
-        let c = self.ctrl();
+        self.derivative_with(x, &self.hodograph())
+    }
+
+    fn hodograph(&self) -> Vec<HPoint> {
         let n = self.degree() as f64;
-        let hodograph: Vec<HPoint> = c
+        self.ctrl()
             .windows(2)
             .map(|w| {
                 if let [a, b] = w {
@@ -466,8 +492,11 @@ impl SpaceBezier {
                     HPoint::ZERO
                 }
             })
-            .collect();
-        let (h, d) = (bezier_point(c, x), bezier_point(&hodograph, x));
+            .collect()
+    }
+
+    fn derivative_with(&self, x: f64, hodograph: &[HPoint]) -> Option<Vec3> {
+        let (h, d) = (bezier_point(self.ctrl(), x), bezier_point(hodograph, x));
         (h.w.abs() > f64::MIN_POSITIVE)
             .then(|| (d.xyz() * h.w - h.xyz() * d.w) * (1.0 / (h.w * h.w)))
             .filter(|v| v.is_finite())
@@ -525,56 +554,32 @@ impl SpaceBezier {
             .collect()
     }
 
-    fn speed(&self, x: f64) -> Option<f64> {
-        self.derivative(x).map(len)
+    /// Its length (`None` for a span that does not evaluate).
+    pub fn length(&self) -> Option<f64> {
+        self.by_length()?.length()
     }
 
-    /// The length from `a` to `b` (8-point Gauss–Legendre).
-    fn length_between(&self, a: f64, b: f64) -> Option<f64> {
-        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
-        GAUSS_8.iter().try_fold(0.0, |sum, (x, w)| {
-            Some(sum + w * half * self.speed(mid + half * x)?)
-        })
+    /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
+    pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
+        self.by_length()?.along(f)
     }
 
-    /// The length before each of the [`LENGTH_PIECES`] pieces, and the whole length last.
-    fn lengths(&self) -> Option<Vec<f64>> {
-        let mut out = vec![0.0];
+    /// Prepare one table for all the stations and intervening checks of this span.
+    pub(crate) fn by_length(&self) -> Option<ByLength> {
+        let mut measured = ByLength {
+            curve: *self,
+            hodograph: self.hodograph(),
+            table: vec![0.0],
+        };
         for i in 0..LENGTH_PIECES {
             let (a, b) = (
                 i as f64 / LENGTH_PIECES as f64,
                 (i + 1) as f64 / LENGTH_PIECES as f64,
             );
-            out.push(out.last().copied().unwrap_or(0.0) + self.length_between(a, b)?);
+            let next = measured.length()? + measured.length_between(a, b)?;
+            measured.table.push(next);
         }
-        out.last().is_some_and(|t| t.is_finite()).then_some(out)
-    }
-
-    /// Its length (`None` for a span that does not evaluate).
-    pub fn length(&self) -> Option<f64> {
-        self.lengths()?.last().copied()
-    }
-
-    /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
-    pub fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
-        let table = self.lengths()?;
-        let want = table.last()? * f.clamp(0.0, 1.0);
-        let k = table
-            .partition_point(|l| *l <= want)
-            .saturating_sub(1)
-            .min(LENGTH_PIECES - 1);
-        let (a, before) = (k as f64 / LENGTH_PIECES as f64, *table.get(k)?);
-        let (mut lo, mut hi) = (a, (k + 1) as f64 / LENGTH_PIECES as f64);
-        for _ in 0..60 {
-            let x = 0.5 * (lo + hi);
-            if before + self.length_between(a, x)? < want {
-                lo = x;
-            } else {
-                hi = x;
-            }
-        }
-        let x = 0.5 * (lo + hi);
-        Some((self.point(x)?, normalized(self.derivative(x)?)?))
+        measured.length()?.is_finite().then_some(measured)
     }
 
     /// Number of uniform chord steps along the span that keep every chord within `tol` of it.
@@ -610,6 +615,63 @@ impl SpaceBezier {
         (1..=k)
             .filter_map(|i| self.point(i as f64 / k as f64))
             .collect()
+    }
+}
+
+/// The same arc-length integral for many fractions of one immutable span.
+pub(crate) struct ByLength {
+    curve: SpaceBezier,
+    hodograph: Vec<HPoint>,
+    /// Length before each piece, then the whole length.
+    table: Vec<f64>,
+}
+
+impl ByLength {
+    pub(crate) fn length(&self) -> Option<f64> {
+        self.table.last().copied()
+    }
+
+    /// The length from `a` to `b` (8-point Gauss–Legendre).
+    fn length_between(&self, a: f64, b: f64) -> Option<f64> {
+        let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+        GAUSS_8.iter().try_fold(0.0, |sum, (x, w)| {
+            Some(
+                sum + w
+                    * half
+                    * len(self
+                        .curve
+                        .derivative_with(mid + half * x, &self.hodograph)?),
+            )
+        })
+    }
+
+    /// The point `f` (0…1) of the way along the span by length, and the unit direction there.
+    pub(crate) fn along(&self, f: f64) -> Option<(Vec3, Vec3)> {
+        let table = &self.table;
+        let want = table.last()? * f.clamp(0.0, 1.0);
+        let k = table
+            .partition_point(|l| *l <= want)
+            .saturating_sub(1)
+            .min(LENGTH_PIECES - 1);
+        let (a, before) = (k as f64 / LENGTH_PIECES as f64, *table.get(k)?);
+        let (mut lo, mut hi) = (a, (k + 1) as f64 / LENGTH_PIECES as f64);
+        for _ in 0..60 {
+            let x = 0.5 * (lo + hi);
+            // A rounded midpoint equal to an end cannot move again.
+            if x == lo || x == hi {
+                break;
+            }
+            if before + self.length_between(a, x)? < want {
+                lo = x;
+            } else {
+                hi = x;
+            }
+        }
+        let x = 0.5 * (lo + hi);
+        Some((
+            self.curve.point(x)?,
+            normalized(self.curve.derivative_with(x, &self.hodograph)?)?,
+        ))
     }
 }
 
@@ -787,6 +849,27 @@ mod tests {
             ])
             .unwrap(),
         ]
+    }
+
+    /// Compare every degree a path accepts and a wider control net with the two
+    /// halves of the original triangle, including at the ends and at a non-dyadic point.
+    #[test]
+    fn point_only_matches_subdivision() {
+        let mut ctrl = vec![];
+        for i in 0..=MAX_BEZIER_CTRL + 1 {
+            let t = i as f64;
+            ctrl.push(HPoint::weighted(
+                Vec3::new(t, -t * t, 3.0 - t),
+                1.0 + 0.1 * t,
+            ));
+            for x in [0.0, 0.125, 0.37, 1.0] {
+                let found = bezier_point(&ctrl, x);
+                let (left, right) = split(&ctrl, x);
+                assert_eq!(left.last(), Some(&found));
+                assert_eq!(right.first(), Some(&found));
+            }
+        }
+        assert_eq!(bezier_point(&[], 0.5), HPoint::ZERO);
     }
 
     fn bits(v: Vec3) -> [u64; 3] {

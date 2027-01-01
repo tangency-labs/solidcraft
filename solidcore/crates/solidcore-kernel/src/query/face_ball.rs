@@ -53,11 +53,56 @@ struct Chord {
     off: f64,
 }
 
+/// Bounds for a consecutive run of chords. Keep the start and the possible
+/// offsets from it separate so subtraction rounds exactly as in `distance_to_segment`.
+struct ChordBounds {
+    start_low: Vec3,
+    start_high: Vec3,
+    delta_low: Vec3,
+    delta_high: Vec3,
+    off: f64,
+}
+
+impl ChordBounds {
+    fn of(chords: &[Chord]) -> Self {
+        let low = |a: Vec3, b: Vec3| Vec3::new(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z));
+        let high = |a: Vec3, b: Vec3| Vec3::new(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z));
+        let start = chords.first().map_or(Point3::ZERO, |c| c.a);
+        let mut bounds = Self {
+            start_low: start,
+            start_high: start,
+            delta_low: Vec3::ZERO,
+            delta_high: Vec3::ZERO,
+            off: 0.0,
+        };
+        for c in chords {
+            bounds.start_low = low(bounds.start_low, c.a);
+            bounds.start_high = high(bounds.start_high, c.a);
+            bounds.delta_low = low(bounds.delta_low, c.b - c.a);
+            bounds.delta_high = high(bounds.delta_high, c.b - c.a);
+            bounds.off = bounds.off.max(c.off);
+        }
+        bounds
+    }
+
+    /// The residual (p - a) - (b - a) * t is between lo and hi componentwise:
+    /// t is clamped to [0,1] and both subtractions are monotone, including
+    /// rounding. The norm of the closest point of this box is a lower bound.
+    fn beyond(&self, p: Point3, reach: f64) -> bool {
+        let lo = (p - self.start_high) - self.delta_high;
+        let hi = (p - self.start_low) - self.delta_low;
+        let gap = |a: f64, b: f64| a.max(-b).max(0.0);
+        let d = Vec3::new(gap(lo.x, hi.x), gap(lo.y, hi.y), gap(lo.z, hi.z)).length();
+        d.is_finite() && d - self.off > reach
+    }
+}
+
 /// A face prepared for many balls.
 pub struct FaceBall {
     surface: Surface,
     net: Option<NetSurface<'static>>,
     borders: Vec<Chord>,
+    bounds: Vec<ChordBounds>,
     /// A border has no pieces with a bound: how far the borders are is not known anywhere.
     open: bool,
 }
@@ -90,6 +135,7 @@ impl FaceBall {
         Ok(Self {
             surface,
             net,
+            bounds: borders.chunks(16).map(ChordBounds::of).collect(),
             borders,
             open,
         })
@@ -106,12 +152,20 @@ impl FaceBall {
             return Ok(0.0);
         }
         let mut near = f64::INFINITY;
+        // POLL is a multiple of the group size. Keep the same cancellation
+        // checks, even when whole groups have been ruled out.
+        let mut bounds = self.bounds.iter();
         for some in self.borders.chunks(POLL) {
             k.check_cancelled(OP)?;
-            near = some
-                .iter()
-                .map(|c| distance_to_segment(p, c.a, c.b) - c.off)
-                .fold(near, f64::min);
+            for group in some.chunks(16) {
+                if bounds.next().is_some_and(|b| b.beyond(p, near)) {
+                    continue;
+                }
+                near = group
+                    .iter()
+                    .map(|c| distance_to_segment(p, c.a, c.b) - c.off)
+                    .fold(near, f64::min);
+            }
         }
         Ok(near.max(0.0))
     }
@@ -131,7 +185,10 @@ impl FaceBall {
         let along = way / half;
         let near: Vec<&Chord> = self
             .borders
-            .iter()
+            .chunks(16)
+            .zip(&self.bounds)
+            .filter(|(_, b)| !b.beyond(centre, half + reach))
+            .flat_map(|(group, _)| group)
             .filter(|c| distance_to_segment(centre, c.a, c.b) <= half + reach)
             .collect();
         let mut cuts = vec![-half, half];
