@@ -1038,6 +1038,32 @@ fn a_variable_face_is_set_at_its_default_instance() {
     assert_eq!(paper_font_note(&repo_fonts(), "IBM Plex Sans"), None);
 }
 
+/// #42134: a variable face whose default instance is its thinnest (as Windows ships Noto Sans JP)
+/// is set on paper at Regular on its weight axis, not at that default.
+#[test]
+fn a_variable_face_with_a_thin_default_is_set_regular() {
+    let mut bytes = std::fs::read(repo_font("ibm-plex-sans/IBMPlexSans-Variable.ttf")).unwrap();
+    let fvar = table(&bytes, b"fvar");
+    let be = |b: &[u8], at: usize| usize::from(u16::from_be_bytes([b[at], b[at + 1]]));
+    let (axes, count, size) = (fvar + be(&bytes, fvar + 4), be(&bytes, fvar + 8), be(&bytes, fvar + 10));
+    let weight = (0..count).map(|i| axes + i * size).find(|&a| &bytes[a..a + 4] == b"wght").unwrap();
+    // The axis record is its tag, then minimum, default and maximum: the default becomes the minimum.
+    bytes.copy_within(weight + 4..weight + 8, weight + 8);
+    let dir = std::env::temp_dir().join(format!("solidcraft-thin-default-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ThinDefault.ttf"), &bytes).unwrap();
+    let set = paper_text_in(std::slice::from_ref(&dir), "l", Some("IBM Plex Sans"), "", AT, 5.0, 0.0, &TextStyle::default());
+    // The file read with no weight set: its default instance.
+    let default = font_data(Some(&dir.join("ThinDefault.ttf").to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (_, font) = one(set.unwrap().unwrap());
+    let default = default.unwrap();
+    let face = ttf_parser::Face::parse(default.bytes(), 0).unwrap();
+    let thin = super::stem(&face, &TextMetrics::new(&default, &TextStyle::default()).unwrap()).unwrap();
+    // Setting the axis above its patched default adds to the strokes.
+    assert!(font.metrics.stem_v > thin, "{} {thin}", font.metrics.stem_v);
+}
+
 /// A face whose tables lack what a PDF's font descriptor asks for is admitted with it made up for:
 /// a cap height as sketch text scales by, no italic angle and a fixed pitch from the advances, and a
 /// PostScript name from its family and style or its id.

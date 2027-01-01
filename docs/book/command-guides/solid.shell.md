@@ -12,7 +12,7 @@ Hollow out a solid to an even wall thickness, leaving the faces you pick open: a
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
 | Faces/Body | The faces to remove, or the body for a closed hollow part. | The top face of a block for an open box. |
-| Thickness | The wall thickness. | 0.125 in for a small enclosure. |
+| Thickness | The wall thickness. Type it, or pull the arrow in the model, which stands across the wall at the rim of the opening. | 0.125 in for a small enclosure. |
 | Direction | Inside keeps the outside size and builds the wall inward. Outside keeps the inside size and builds the wall outward. Both splits the wall across the original faces. | Inside when the outside size is on the print. Outside when the inside size matters, such as a pocket a part must fit in. |
 | Tangent chain (under Options) | Also removes faces that run smoothly into the ones you picked, such as a fillet around the top edge. | On by default. Turn it off to remove only the faces you clicked. |
 

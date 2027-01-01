@@ -1,0 +1,26 @@
+{
+  "es": {
+    "cmd.assembly_clash_review_list": "Listar decisiones de colisión",
+    "cmd.assembly_clash_review_save_check": "Guardar comprobación de colisión",
+    "cmd.assembly_clash_review_set": "Decidir sobre colisión",
+    "cmd.surface_convert_to_nurbs": "Convertir a NURBS",
+    "diagnostic.mutual_trim_open_gap": "hay un hueco abierto entre `{name}` extendido y `{other}`",
+    "diagnostic.mutual_trim_side_stops_short": "el lado de `{other}` en {point} se queda {gap} mm corto respecto a `{name}` extendido",
+    "diagnostic.mutual_trim_touches_point": "`{name}` extendido toca a `{other}` solo en {point}, dejando un hueco abierto",
+    "file_menu.iges_options": "Opciones de IGES…",
+    "iges_export.button": "Exportar IGES…",
+    "iges_export.title": "Exportar IGES",
+    "mirror.use_components": "Simetría de componentes",
+    "mirror.whole_component": "Estos cuerpos forman un componente completo. Al hacer la simetría del componente, este también se coloca al otro lado, en lugar de copiar solo sus cuerpos.",
+    "mirror.whole_components": "Estos cuerpos forman {count} componentes completos. Al hacer la simetría de los componentes, estos también se colocan al otro lado, en lugar de copiar solo sus cuerpos.",
+    "parts.family.hex_nut_flange": "Tuerca hexagonal con brida",
+    "step_export.sketch_curves_help": "Escribe también las curvas de cada boceto visible, un grupo con nombre por boceto, con el escritor de SolidCraft. Las curvas de construcción se omiten, y las curvas que no son exactas aparecen en Mensajes.",
+    "ui.drawing_section.removed": "Quitada",
+    "ui.drawing_section.revolved": "Girada",
+    "ui.drawing_section.step_removed": "Haz clic donde va el centro de la cara de corte.",
+    "ui.drawing_section.step_revolved": "Haz clic en el lado de la línea desde el que mirar. La cara de corte se gira hacia la vista.",
+    "ui.exportSketchCurves": "Exportar STEP o IGES…",
+    "ui.loft_no_handles": "Sin puntos de conexión ni flechas de extremo: {reason}",
+    "ui.look_at_section": "Mirar la sección"
+  }
+}

@@ -158,7 +158,7 @@ use crate::curve::curve::p1::{ApproximateCurveOptions, GlobalPointSolveOptions};
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::blend::BlendFailure;
-use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::error::{ignore_status, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -194,10 +194,16 @@ const OP_INT_FILLET: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int
 const OP_CROSS: &str = "blend::fillet_geom::p5::FilletBrep::calc_cross_section";
 const OP_SIDE: &str = "blend::fillet_geom::p5::FilletBrep::calc_fillet_int_side_face";
 
-/// The parameters inside a cross section's interval at which its UV line on the other round of
-/// a pair is evaluated against the section ([`FilletBrep::section_trim_on_other_round`]): its
-/// interval in this many equal steps.
-const SLIP_SAMPLES: u32 = 16;
+/// The bounds, in the round's tolerance, a cross section's trim on the other round of a pair is
+/// proved within, the narrowest first ([`FilletBrep::section_trim_on_other_round`]): doubled up
+/// to the tolerance its ends are dropped with. The first [`SECTION_STATED`] are within the
+/// tolerance the edge's record states; a trim proved only within a later one may stand farther
+/// from its edge than the edge states, up to 50 times the round's tolerance.
+const SECTION_BOUNDS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 50.0];
+
+/// How many of [`SECTION_BOUNDS`] are within what the record of an edge states, twice its
+/// tolerance (`record_check` in solidcore-ops, which this crate cannot name).
+const SECTION_STATED: usize = 2;
 
 /// `SER(SM_ERR)` at a step that fails through the kernel's fault: a
 /// [`BlendFailure::Defect`] whose reason `why` (one of the named `const`s at the end of the
@@ -712,14 +718,6 @@ fn all_places_near(
     )
 }
 
-/// Ignores a status upstream does not check, but never an [`SolidError::Unported`].
-fn ignore_non_unported<T>(r: Result<T>) -> Result<()> {
-    match r {
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        _ => Ok(()),
-    }
-}
-
 /// The solver of a fillet geometry in the caller's table (index `id.0`).
 fn solver_of<'s>(
     solvers: &'s [FilletSolver],
@@ -1032,11 +1030,15 @@ fn corner_record_fillet_error(
             Some(ExecutiveErrorObject::FilletVertex(fv1)),
             Some(ExecutiveErrorObject::FilletVertex(fv2)),
         ],
-        Some(
-            "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face",
-        ),
+        Some(SIDE_FACE_INTERSECTION_FAILED),
     );
 }
+
+/// The comment `corner_record_fillet_error` notes: a corner edge where a round meets a side
+/// face could not be computed. The executive sizes such a corner as it sizes a corner vertex
+/// that failed at its edges (#10843).
+pub const SIDE_FACE_INTERSECTION_FAILED: &str =
+    "SmFilletEdge::CalcFilletIntSideFace(): failure to calculate intersection of fillet surface with side face";
 
 /// `SmFilletEdge::UpdateSplitFace(pOrigFace, pNewFace)` (unit `blend.fillet_geom_p2`,
 /// [`FilletBrep::update_edge_split_face`]); `SmFilletGeom::UpdateSplitFace` ignores
@@ -2048,21 +2050,36 @@ impl FilletBrep {
     /// only where their sections are built alike: beside a round kept as its definition (its
     /// section an arc in one rational span), a round built exactly (an arc in two) puts the
     /// line's points up to 0.15 mm from the edge's at the same parameter, though both lie on the
-    /// same arc, and the face is cut where the trim runs (its mesh left the face out). So the
-    /// line is evaluated on the round at [`SLIP_SAMPLES`] parameters inside the edge's interval:
-    /// one farther than the drop's own tolerance (`50 tol`, as [`super::p4::create_uv_curve`]
-    /// drops the ends) from the edge's point shows the line slipping along the section, and the
-    /// trim is then the edge lifted onto the round at its own parameters ([`lifted_trim`], as for
-    /// a section running across a round, #23151), proved within `tol`, else within `50 tol`. A
-    /// line that does not slip at any of them is kept, as before, and so is one no lifted trim
-    /// is proved for (a point of the section with no foot on the round: never refused here).
-    /// Bounded: the samples and [`lifted_trim`]'s own bound.
+    /// same arc, and the face is cut where the trim runs (its mesh left the face out).
+    ///
+    /// So a trim is proved against the edge at the edge's own parameters, over the whole
+    /// interval: a record whose trim stands farther from its edge than the edge states is
+    /// refused when it is read. It states the intersection tolerance, `2 tol` (two rounds within
+    /// `tol` each of the one ball the corner turns stand up to that apart, so a section lifted
+    /// from the first can have no trim on the second within `tol`). Within that, the narrower
+    /// bound first, the trim is
+    /// - the line, where it is proved ([`proved_trim_gap`]), else
+    /// - the line run at the edge's pace ([`paced_trim`]): the face is still cut where the line
+    ///   runs, along a side of the round's domain when it does. An edge lifted freely onto the
+    ///   round wanders off that side by its distance from the round, and leaves a sliver.
+    ///
+    /// Elsewhere the trim may stand farther from the edge than the edge states. It is the edge
+    /// lifted onto the round ([`lifted_trim`], as for a section running across a round, #23151),
+    /// or one of those two again, at the first of [`SECTION_BOUNDS`] one is proved within: up to
+    /// 50 `tol`. As a last resort, where none is proved at any (a point of the section with no
+    /// foot on the round), it is the line with nothing proved about its distance: the rounds of
+    /// a roll-over that replaces the section later pass through here, so it is not refused. No
+    /// tolerance is raised for either, so whether the finished edge agrees with its trim is for
+    /// the check of the body's record to say.
+    /// Bounded: the bounds, each with the two trims' own.
     ///
     /// # Errors
     ///
-    /// Those of the evaluations, the drops, the fit and the enclosure.
+    /// Those of the evaluations, the drops, the fits and the enclosures.
     ///
     /// [`lifted_trim`]: crate::blend::blend_corner::proved_trim::lifted_trim
+    /// [`paced_trim`]: crate::blend::blend_corner::proved_trim::paced_trim
+    /// [`proved_trim_gap`]: crate::blend::blend_corner::proved_trim::proved_trim_gap
     fn section_trim_on_other_round(
         &self,
         k: &Kernel,
@@ -2071,36 +2088,35 @@ impl FilletBrep {
         line: Curve,
         tol: f64,
     ) -> Result<Curve> {
-        use crate::blend::blend_corner::proved_trim::lifted_trim;
+        use crate::blend::blend_corner::proved_trim::{lifted_trim, paced_trim, proved_trim_gap};
         let section = self
             .brep()
             .edge(e)?
             .curve
             .clone()
             .ok_or_else(|| broken_link(OP_CROSS, SECTION_NO_CURVE))?;
-        let reach = 50.0 * tol;
         let ivl = section.natural_interval();
-        let mut slips = false;
-        for i in 1..SLIP_SAMPLES {
-            let t = ivl.min() + (ivl.max() - ivl.min()) * (f64::from(i) / f64::from(SLIP_SAMPLES));
-            let uv = line.evaluate_point(k, t)?;
-            let on_round = surface2.evaluate_point(k, Point2::new(uv.x, uv.y))?;
-            // (NaN compares false: a point that does not evaluate is not a slip shown)
-            if on_round.distance(section.evaluate_point(k, t)?) > reach {
-                slips = true;
-                break;
+        let on_line = |within: f64| -> Result<Option<Curve>> {
+            if proved_trim_gap(k, surface2, &line, &section, ivl, within)?.is_some() {
+                return Ok(Some(line.clone()));
+            }
+            paced_trim(k, surface2, &line, &section, within)
+        };
+        for times in SECTION_BOUNDS.into_iter().take(SECTION_STATED) {
+            if let Some(trim) = on_line(times * tol)? {
+                return Ok(trim);
             }
         }
-        if !slips {
-            return Ok(line);
-        }
-        for within in [tol, reach] {
-            if let Some(lifted) = lifted_trim(k, surface2, &section, within)? {
+        for (nth, times) in SECTION_BOUNDS.into_iter().enumerate() {
+            if let Some(lifted) = lifted_trim(k, surface2, &section, times * tol)? {
                 return Ok(lifted);
             }
+            if nth >= SECTION_STATED {
+                if let Some(trim) = on_line(times * tol)? {
+                    return Ok(trim);
+                }
+            }
         }
-        // a section whose points have no foot on the round (along a side of its domain) keeps
-        // the line, as before
         Ok(line)
     }
 
@@ -2254,6 +2270,7 @@ impl FilletBrep {
 
         // get tolerance
         let approx_tol = fs1.approx_tol_3d;
+        let chamfer = matches!(fs1.fsg, Some(FilletSurfaceGenerator::Linear));
         let mut new_curves: Option<SrfSrfCurves> = None;
         // (not upstream) the knee of the end rib built here, if it has one
         let mut rib_knee: Option<EndRibKnee> = None;
@@ -2567,6 +2584,7 @@ impl FilletBrep {
                     surface2_id,
                     target,
                     [approx_tol, ang_tol],
+                    chamfer,
                 )
             };
             // Not upstream (#14073): where the split Turn's rib from a tangent seam is
@@ -2587,6 +2605,7 @@ impl FilletBrep {
                         surface2_id,
                         target,
                         [approx_tol, ang_tol],
+                        chamfer,
                     )
                 })
             } else {
@@ -2700,6 +2719,18 @@ impl FilletBrep {
     /// The side cut of fillet edge `ends` as the fillet surface's intersection with the
     /// side face's surface `surface` (`sm_SrfSrfIntersection`), leaving the start along
     /// `dir`; an original face's own surface with its trimmed surface cache.
+    ///
+    /// Not upstream: a chamfer round a rim of radius `r` ends on an older chamfer of all but its
+    /// own size. The cone and the plane touch along a line of the cone, or cross at the angle
+    /// `sqrt(2 e / r)` beside it, `e` the difference of the sizes. A point of the rail at the
+    /// distance `x` from that line is `x^2 / (2 r)` off the side edge, so a rail end placed to `tol`
+    /// lies anywhere within `sqrt(2 r tol)` of the line, far more than `tol`, and the curve the
+    /// intersector finds need not pass through it. Between two such ends the edge is the line on
+    /// one of the surfaces, taken only where all of it is proved to lie on the other within `tol`
+    /// ([`Self::line_on_both_fillets`]); an end further off, or a strip that runs past the side
+    /// face, has no such line and stays refused. Only a chamfer's (`chamfer`): straight from rail
+    /// to rail is its cross-section, never a round's. A round without a curve here is one too large
+    /// for the faces beside it, and is refused as that.
     #[allow(clippy::too_many_arguments)]
     fn side_face_intersection(
         &mut self,
@@ -2711,6 +2742,7 @@ impl FilletBrep {
         surface2_id: Option<ExecutiveErrorObject>,
         target: &mut Brep,
         [approx_tol, ang_tol]: [f64; 2],
+        chamfer: bool,
     ) -> Result<SrfSrfCurves> {
         match surface {
             Some(surface) => {
@@ -2730,7 +2762,7 @@ impl FilletBrep {
                     }
                     _ => None,
                 };
-                srf_srf_intersection_with_context(
+                let traced = srf_srf_intersection_with_context(
                     k,
                     self,
                     Some(start_fv),
@@ -2744,7 +2776,26 @@ impl FilletBrep {
                     false,
                     None,
                     face_context,
-                )
+                );
+                match traced {
+                    Err(err)
+                        if chamfer
+                            && matches!(
+                                err.blend_failure(),
+                                Some(BlendFailure::SrfSrfNoCurveThroughEnds { .. })
+                            ) =>
+                    {
+                        let surfaces = [fillet_surface, surface];
+                        let line =
+                            self.line_on_both_fillets(k, [start_fv, end_fv], surfaces, approx_tol);
+                        Self::line_or(line, err).map(|line| SrfSrfCurves {
+                            curve_3d: line.curve_3d,
+                            uv_curve1: line.uv_curve1,
+                            uv_curve2: line.uv_curve2,
+                        })
+                    }
+                    traced => traced,
+                }
             }
             // NER(pSurf2)
             None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
@@ -3232,9 +3283,9 @@ impl FilletBrep {
         // Create Rails: `m_pExecutive->GetPseudoBrep()` is the executive's pseudo B-rep,
         // the `FilletBrep` the geometries live in (`self`).
         for i in 0..2 {
-            ignore_non_unported(self.make_rail_edge(k, g, i))?;
+            ignore_status(self.make_rail_edge(k, g, i))?;
         }
-        ignore_non_unported(self.copy_geom(k, g, src, solvers))?;
+        ignore_status(self.copy_geom(k, g, src, solvers))?;
         let gtype = self.geom(src)?.fillet_geom_type();
         self.geom_mut(g)?.set_fillet_geom_type(gtype);
         Ok(g)
@@ -4046,7 +4097,7 @@ impl FilletBrep {
                         .ok_or_else(|| broken_link(OP_TRIM, SELF_INTERSECTION_GONE))?;
                     param1 = sol.start.parameters[0];
                     param2 = sol.start.parameters[1];
-                    ignore_non_unported(trim_ivl.set_min_max(param1, param1))?;
+                    ignore_status(trim_ivl.set_min_max(param1, param1))?;
                     trim_ivl.add_value(param2);
 
                     // trim curve and UVTrimCurves to interval
@@ -4735,9 +4786,12 @@ fn rail_ends_on_one_pass(
 /// `app_tol`, as [`crate::blend::fillet_exact::rail_below_resolution`] reads it), its ends are
 /// one place to the part, and the knot is taken.
 ///
+/// An end that takes no such knot goes to one the rail turns a corner at within `app_tol`
+/// ([`snap_rail_end_to_corner`], #18859), where the section's other end moves no farther.
+///
 /// # Errors
 ///
-/// Those of the evaluations and of [`snap_rail_end_to_knot`].
+/// Those of the evaluations, of [`snap_rail_end_to_knot`] and of [`snap_rail_end_to_corner`].
 #[allow(clippy::too_many_arguments)]
 fn snap_rail_end(
     k: &Kernel,
@@ -4763,6 +4817,12 @@ fn snap_rail_end(
         return Ok(own_end);
     }
     let knot = snap_rail_end_to_knot(k, rail, rail_tol, trim_ivl, zone_tol, start, param)?;
+    if knot == param {
+        let corner = snap_rail_end_to_corner(k, rail, trim_ivl, app_tol, start, param)?;
+        if corner != param && far_move(corner)? <= app_tol {
+            return Ok(corner);
+        }
+    }
     // (written to refuse only a move past the tolerance: a NaN keeps the knot)
     if knot != param && far_move(knot)? > zone_tol {
         let width = far_move(whole.min())?.max(far_move(whole.max())?);
@@ -4851,6 +4911,59 @@ fn snap_rail_end_to_knot(
             break;
         }
         snapped = kn;
+    }
+    Ok(snapped)
+}
+
+/// Not upstream (#18859): where a rail is trimmed at an end vertex found at `param`, the
+/// farthest of the rail's knots past it (as [`snap_rail_end_to_knot`] looks for them) that
+/// lies within `app_tol` and turns the rail there by more than the validity check admits
+/// ([`crate::nurbs::b_spline_curve::p3::COSINE_TOL`]); else `param`.
+///
+/// Two rounds that meet at an edge of a wall end there where their rails cross. Where the wall
+/// is not quite the same on both sides (points given to four decimals), a rail runs a hair past
+/// the wall's edge first, onto the wall's extension, and turns at the edge. Trimmed at the
+/// crossing it keeps that hair as its end span, and a body with such an edge is refused. The
+/// crossing itself is placed to `app_tol` only, so the rail may as well end at the wall's edge.
+///
+/// # Errors
+///
+/// Those of the rail's knots and evaluations, and a cancellation.
+fn snap_rail_end_to_corner(
+    k: &Kernel,
+    rail: &Curve,
+    trim_ivl: &Extent1d,
+    app_tol: f64,
+    start: bool,
+    param: f64,
+) -> Result<f64> {
+    use crate::nurbs::b_spline_curve::p3::COSINE_TOL;
+    let (knots, _) = rail.knots(k, None)?;
+    let end = rail.evaluate_point(k, param)?;
+    let past = |kn: f64| {
+        if start {
+            kn > param && kn < trim_ivl.max()
+        } else {
+            kn < param && kn > trim_ivl.min()
+        }
+    };
+    let mut snapped = param;
+    for kn in knots.into_iter().filter(|&kn| past(kn)) {
+        k.check_cancelled(OP_TRIM)?;
+        // (written to refuse: a NaN takes no knot)
+        let within = end.distance(rail.evaluate_point(k, kn)?) <= app_tol;
+        if !within || (kn - param).abs() <= (snapped - param).abs() {
+            continue;
+        }
+        let side = |from_left: bool| -> Result<Option<Vec3>> {
+            let at = rail.evaluate(k, kn, 1, from_left, true)?;
+            Ok(at.get(1).and_then(|d| d.unitize().ok()))
+        };
+        if let (Some(before), Some(after)) = (side(true)?, side(false)?) {
+            if before.dot(after) < COSINE_TOL {
+                snapped = kn;
+            }
+        }
     }
     Ok(snapped)
 }
@@ -5296,6 +5409,7 @@ mod tests {
                 None,
                 &mut Brep::new(),
                 [tol; 2],
+                false,
             )
         })
         .unwrap();

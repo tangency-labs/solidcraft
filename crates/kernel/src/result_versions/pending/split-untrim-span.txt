@@ -1,1 +1,0 @@
-split: Untrim keeps rounded outer trim bounds inside the surface's parameter domain (#41740)

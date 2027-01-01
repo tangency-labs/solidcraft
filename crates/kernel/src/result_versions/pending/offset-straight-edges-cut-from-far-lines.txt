@@ -1,1 +1,0 @@
-offset: the side walls of a thickened sheet start on its straight edges exactly, so a turned sheet with sharp bends has one face on each side, not one split across the corners (#41741)

@@ -129,6 +129,35 @@ fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
     }
 }
 
+/// #38905: a second face sets the top of the view. While the view moves from straight above to
+/// straight below and back, that top stays up in every picture on the way.
+#[test]
+fn look_at_with_a_second_face_keeps_its_top_up_while_the_view_turns_over() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.navigation.look_at_anim = false;
+    h.app.run("solid.box", json!({"body_name":"Block","length":40,"width":30,"height":10})).unwrap();
+    h.settle();
+    let face = |point: [i32; 3]| json!({"type":"face","body":"Block","point":point});
+    h.app.run("select.set", json!({"items":[face([20,15,10]), face([40,15,5])]})).unwrap();
+    h.app.start("view.normal_to");
+    h.frames(2);
+    assert!(h.app.cam.back().dist(Vec3::Z) < 1e-6 && h.app.cam.basis().1.dist(Vec3::X) < 1e-6, "{:?}", h.app.cam);
+    h.app.preferences.navigation.look_at_anim = true;
+    for side in [-Vec3::Z, Vec3::Z] {
+        h.app.start("view.normal_to");
+        let mut on_the_way = 0;
+        while h.app.cam_anim.is_some() {
+            h.frames(1);
+            assert!(h.app.cam.basis().1.dist(Vec3::X) < 1e-6, "after {on_the_way} pictures: {:?}", h.app.cam);
+            on_the_way += 1;
+            assert!(on_the_way < 1000, "the view never arrives");
+        }
+        assert!(on_the_way > 3, "the turn is shown, not jumped");
+        assert!(h.app.cam.back().dist(side) < 1e-6, "{:?}", h.app.cam);
+    }
+}
+
 #[test]
 fn look_at_mixed_face_and_edge_menu_accepts_the_rim_of_a_curved_wall() {
     let mut h = Harness::new();

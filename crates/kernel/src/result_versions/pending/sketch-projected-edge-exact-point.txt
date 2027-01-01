@@ -1,1 +1,0 @@
-sketch: a projected edge's saved point and an included edge's 3D curve points are on the exact edge, where they came from the display mesh: an arc whose face became whole again is found, where it was lost (#41339)

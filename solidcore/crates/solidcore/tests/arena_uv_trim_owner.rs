@@ -18,14 +18,23 @@
     clippy::indexing_slicing
 )] // test helpers
 
-use solidcore::curve::curve::Curve;
+use solidcore::curve::curve::{Curve, CurveKind};
 use solidcore::geom::attribute::AttributeStore;
+use solidcore::geom::tol::USE_DEFAULT;
+use solidcore::math::{Point3, Vec3};
+use solidcore::surface::cone::Cone;
+use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p10::TopologyEnv;
+use solidcore::topology::brep::p2::ArenaNotifyState;
+use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p7::read_from_file;
+use solidcore::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
 use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+use solidcore::topology::brep_cache::{arena_identity, CacheObject};
 use solidcore::topology::database_io::FileType;
 use solidcore::topology::edgeuse::p1::{set_uv_trim_curve, uv_trim_curve, UvTrimCurveArg};
 use solidcore::topology::topology::NotifyRecords;
+use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::NamingScheme;
 use solidcore::{Brep, Kernel};
 
@@ -105,5 +114,76 @@ fn arena_set_uv_trim_curve_owns_the_curve_by_its_holder() {
         replaced += 1;
     }
     assert!(replaced > 0, "box has no UV trim curves");
+    assert_eq!(test6_lines(&mut k, &mut b), Vec::<String>::new());
+}
+
+/// A face made on a cylinder's whole parameter rectangle has a UV trim on every edge use from
+/// the start (#18923): the rectangle's own four sides, the seam once on each side of the period,
+/// each a straight spline from corner to corner of the domain and owned by its edge use. They
+/// used to be dropped, and fitted anew by projection when something asked for them.
+#[test]
+fn a_face_on_a_whole_cylinder_is_made_with_the_sides_of_its_domain_as_trims() {
+    let mut k = Kernel::default();
+    let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    let surface = Surface::from(Cone::new_cylinder_bounded(
+        Point3::new(3.0, -2.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        2.0,
+        0.0,
+        360.0,
+        3.0,
+        false,
+        false,
+        false,
+    ));
+    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+    {
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let this_face = |face| arena_identity(CacheObject::Face(face));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &this_face,
+        };
+        create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+    }
+
+    let (lo, hi) = (domain.min(), domain.max());
+    // (each side as its two ends: on the high side in u, in v)
+    let mut sides = Vec::new();
+    for (eu, data) in b.edgeuses().iter() {
+        let Some(trim) = data.uv_trim_curve.as_ref() else {
+            continue;
+        };
+        assert!(trim.owner().is_some(), "trim of {eu:?} without owner");
+        assert!(
+            matches!(trim.kind(), CurveKind::BSpline(_)),
+            "{:?}",
+            trim.kind()
+        );
+        let t = trim.natural_interval();
+        let mut ends = [t.min(), t.max()].map(|t| {
+            let p = trim.evaluate_point(&k, t).unwrap();
+            assert!(p.x == lo.x || p.x == hi.x, "{eu:?}: u {:e}", p.x);
+            assert!(p.y == lo.y || p.y == hi.y, "{eu:?}: v {:e}", p.y);
+            (p.x == hi.x, p.y == hi.y)
+        });
+        ends.sort_unstable();
+        sides.push(ends);
+    }
+    sides.sort_unstable();
+    let (l, h) = (false, true);
+    assert_eq!(
+        sides,
+        [
+            [(l, l), (l, h)],
+            [(l, l), (h, l)],
+            [(l, h), (h, h)],
+            [(h, l), (h, h)],
+        ]
+    );
     assert_eq!(test6_lines(&mut k, &mut b), Vec::<String>::new());
 }

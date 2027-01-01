@@ -121,7 +121,8 @@ along an edge or at a vertex, and the boolean returns `None` for an empty result
 `finish` runs level 0, so the tolerance tests of level 2 are not part of the result contract.
 A blend is the one exception: where the body it is given is a solid that passes the check at
 level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
-(`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
+and, where the check names an edge and its middle can be worked out (not on an edge of no length), that
+point (`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
 returns a sheet and is not held to it.
 
 The tests that decide each property, by the test numbers the check reports:
@@ -457,6 +458,10 @@ another vertex or the whole of another edge. All of a body's sides are left, whe
 tubes and balls there are not proved clear of what they do not bound. As in its other uses,
 the proof for a tube passes over the faces and edges that meet the tube's edge at one of its ends
 (`solidcore-kernel/src/heal/narrow_sides.rs`).
+An edge the check refuses as shorter than its tolerance, between faces that keep their shape without it,
+is made a vertex where the heal can prove that. Where an edge beside it holds too little for its own gap and the move of its end, that
+edge is first given what the two need and a hundredth more, by the same rule, limits and proof
+(`solidcore-kernel/src/heal/short_edges.rs`).
 In a construction the topology intersector bounds each tolerance update by the entity's current
 (or inherited) tolerance plus the other entity's, `max(current, this_tol) + neighbour_tol` (a current
 tolerance of 1 and a neighbour of 2 give a bound of 3), and refuses a measured gap past it

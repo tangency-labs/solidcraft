@@ -108,7 +108,7 @@ use crate::surface::implicit::Implicit;
 use crate::surface::recognise::{analytic_of, Recognised};
 use crate::surface::surf_of_extrusion::SurfOfExtrusion;
 use crate::surface::surface::fold_certificate::{
-    scaled_direction, witness_in_box, NetNormals, NetPast, PAST_TRIES,
+    scaled_direction, witness_in_box, NetNormals, NetPast, Turns, PAST_TRIES,
 };
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
@@ -1773,7 +1773,7 @@ fn net_sense(
     let normals = match surface.kind() {
         SurfaceKind::BSpline(net) => match net.gw_nurb() {
             Some(nurb) if net.form() != BSplineSurfaceForm::Polynomial => {
-                NetNormals::of(nurb, 0.0, true)?
+                NetNormals::of(nurb, 0.0, Turns::InBoth)?
             }
             _ => None,
         },
@@ -1792,7 +1792,7 @@ fn net_sense(
                 return Ok(None);
             }
             match surface.analytic_base_with_nurb(k)?.gw_nurb() {
-                Some(nurb) => NetNormals::of(nurb, 0.0, rev.swap_uv())?,
+                Some(nurb) => NetNormals::of(nurb, 0.0, Turns::across_lines(rev.swap_uv()))?,
                 None => None,
             }
         }
@@ -1800,7 +1800,7 @@ fn net_sense(
             let base = surface.analytic_base_with_nurb(k)?;
             match base.gw_nurb() {
                 Some(nurb) if base.form() != BSplineSurfaceForm::Polynomial => {
-                    NetNormals::of(nurb, 0.0, true)?
+                    NetNormals::of(nurb, 0.0, Turns::InBoth)?
                 }
                 _ => None,
             }
@@ -1992,7 +1992,7 @@ fn past_by_interval(
 /// `gamma_16` of the largest such size bounds how far a coefficient is from the exact
 /// `C(u) + v E` ([`NetNormals::of`]'s `extra`). `|v|` is the larger of the extrusion range's
 /// and the net's knots in that direction (a net reparameterised since it was made keeps its
-/// control points). Its normal does not depend on the extrusion parameter: unswapped, the
+/// control points). Its normal does not depend on the extrusion parameter: the
 /// pieces are halved across the generator only.
 fn extrusion_normals(k: &Kernel, e: &SurfOfExtrusion) -> Result<Option<NetNormals>> {
     if !matches!(e.gen_curve().map(Curve::kind), Some(CurveKind::BSpline(_))) {
@@ -2005,7 +2005,7 @@ fn extrusion_normals(k: &Kernel, e: &SurfOfExtrusion) -> Result<Option<NetNormal
     let Some(extra) = translation_error(nurb, e) else {
         return Ok(None);
     };
-    NetNormals::of(nurb, extra, e.swap_uv())
+    NetNormals::of(nurb, extra, Turns::across_lines(e.swap_uv()))
 }
 
 /// The `extra` of [`extrusion_normals`]; `None` where a size is not finite.

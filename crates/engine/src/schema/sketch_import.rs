@@ -91,6 +91,18 @@ pub struct InsertDrawingKeys {
     /// drawings; a DXF has no pixels.
     #[serde(default)]
     pub dpi: Option<f64>,
+    /// SVG only. `true` mirrors the drawing left to right about the anchor (the file's origin
+    /// with `align` "origin", or the drawing's or sheet's middle with `align` "center"), before
+    /// `angle` turns it. Text keeps readable letters at its mirrored position, with a warning.
+    /// Default: false.
+    #[serde(default)]
+    pub flip_x: Option<bool>,
+    /// SVG only. `true` mirrors the drawing top to bottom about the anchor (the file's origin
+    /// with `align` "origin", or the drawing's or sheet's middle with `align` "center"), before
+    /// `angle` turns it. Text keeps readable letters at its mirrored position, with a warning.
+    /// With `flip_x` too, the drawing turns 180 degrees (including its text). Default: false.
+    #[serde(default)]
+    pub flip_y: Option<bool>,
     /// The distance in mm within which ends join into one point, 1e-9 to 10 (a value outside is
     /// brought inside; one that is not above 0 reads as the default). Default: 0.0001.
     #[serde(default)]
@@ -142,6 +154,13 @@ pub struct InsertDrawingKeys {
     /// nothing is moved.
     #[serde(default)]
     pub flatten: Option<f64>,
+    /// DXF only. `true` puts the drawing's text in a sketch of its own named "Text", on the same
+    /// plane, when no sketch is being edited (an edited sketch keeps its text as before). With
+    /// `three_d` this is also the only way text comes in: flat, at each label's X and Y, placed
+    /// like the rest, from the `layers` read and not from inside blocks. That sketch lies at the
+    /// mean height of the file's points, else the middle of the placed heights. Both sketches are finished. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sketch: Option<bool>,
     /// Read only when no sketch is being edited: the plane of the new sketch, as `sketch.create`
     /// takes it. Default: XY. Ignored (and not checked) while a sketch is being edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +193,7 @@ fn leave_unread(value: &mut Value) {
 fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Error> {
     let mut value = Value::deserialize(d)?;
     leave_unread(&mut value);
-    serde_path_to_error::deserialize(&value).map_err(|e| D::Error::custom(located(&e)))
+    super::path_de::deserialize_value(&value).map_err(|e| D::Error::custom(located(&e)))
 }
 
 /// Insert a DXF drawing into a sketch as curves: the active sketch, or a new one when none is
@@ -184,9 +203,16 @@ fn read_keys<'de, D: Deserializer<'de>>(d: D) -> Result<InsertDrawingKeys, D::Er
 #[derive(Debug)]
 pub struct InsertDxfParams(pub InsertDrawingKeys);
 
+/// The keys only an SVG insert reads.
+const SVG_ONLY_KEYS: [&str; 2] = ["flip_x", "flip_y"];
+
 impl<'de> Deserialize<'de> for InsertDxfParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        read_keys(d).map(InsertDxfParams)
+        let value = Value::deserialize(d)?;
+        if let Some(key) = SVG_ONLY_KEYS.iter().find(|k| value.get(**k).is_some_and(|v| !v.is_null())) {
+            return Err(D::Error::custom(whole(format!("`{key}` is for SVG drawings; a DXF is not mirrored on insert"))));
+        }
+        read_keys(value).map(InsertDxfParams).map_err(D::Error::custom)
     }
 }
 
@@ -210,7 +236,7 @@ const INSERT_DXF: &str = "Insert a DXF drawing into a sketch as curves: the acti
 pub struct InsertSvgParams(pub InsertDrawingKeys);
 
 /// The keys only a DXF insert reads.
-const DXF_ONLY_KEYS: [&str; 5] = ["three_d", "layers", "by_layer", "flatten", "at_z"];
+const DXF_ONLY_KEYS: [&str; 6] = ["three_d", "layers", "by_layer", "flatten", "at_z", "text_sketch"];
 
 impl<'de> Deserialize<'de> for InsertSvgParams {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -499,7 +525,7 @@ impl<'de> Deserialize<'de> for InsertAirfoilParams {
         {
             keys.remove("path");
         }
-        serde_path_to_error::deserialize(&value).map(InsertAirfoilParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertAirfoilParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -669,6 +695,9 @@ pub struct DrawingInserted {
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<Created>,
+    /// With `text_sketch`: the sketch the drawing's text went into. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sketch: Option<u64>,
     /// With a 3D DXF import into one sketch per layer: each layer, its sketch and how many curves
     /// and points it holds. Left out otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

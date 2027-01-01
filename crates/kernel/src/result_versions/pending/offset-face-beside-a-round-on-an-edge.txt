@@ -1,1 +1,0 @@
-offset: a face is no longer moved beside a round that rests on an edge and depends on it: the round was left as it was, cut or carried, and the move is refused now (#42589)

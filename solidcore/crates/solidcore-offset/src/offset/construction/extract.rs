@@ -98,7 +98,7 @@ pub struct ConstructionOptions {
 
 /// Runs `fn` inside a `NotificationStores` scope that preserves and updates `brep`'s own
 /// internal attributes under [`attributes::result_key`].
-fn with_simple_notification_stores<R>(
+pub(crate) fn with_simple_notification_stores<R>(
     brep: &mut Brep,
     f: impl FnOnce(&mut Brep, &mut NotificationStores<'_>) -> Result<R>,
 ) -> Result<R> {

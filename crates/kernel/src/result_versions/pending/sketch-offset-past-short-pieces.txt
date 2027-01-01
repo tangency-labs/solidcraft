@@ -1,1 +1,0 @@
-sketch: an offset of an outline with very short curve pieces, which was refused, is made
