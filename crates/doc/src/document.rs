@@ -596,14 +596,19 @@ pub struct MeshGroupEdit {
     pub wanted: MeshGroupAs,
 }
 
+/// Which mesh triangle numbers are of, wherever it stands ([`MeshIdentity::is_of`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MeshIdentity {
+    /// Digest of the mesh's triangles by their corners' numbers.
+    pub digest: String,
+    /// The mesh's shape in numbers a move or a turn of it keeps (`cad_geom::mesh_shape::shape`).
+    pub shape: [f64; 6],
+}
+
 /// The face groups of a mesh changed by hand, and the mesh their triangle numbers are of.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshGroups {
-    /// Digest of the mesh's triangles and their corners' numbers ([`crate::mesh_reconstruct::triangles_digest`]),
-    /// which a move of the mesh keeps.
-    pub mesh: String,
-    /// The mesh's area (mm²), which a move keeps too and a change of its shape does not.
-    pub area: f64,
+    pub mesh: MeshIdentity,
     /// In the order they were made: a later one takes triangles from an earlier one.
     pub edits: Vec<MeshGroupEdit>,
 }

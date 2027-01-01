@@ -17,9 +17,8 @@ use egui::{Color32, Event, PointerButton, Pos2, Rect, Stroke};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::expr::Kind as Quantity;
 use solidcraft_engine::doc::mesh_reconstruct::groups::{FaceGroup, Grow, State, Surface};
-use solidcraft_engine::doc::mesh_reconstruct::{MESH_CHANGED, MeshReading, mesh_area, read_mesh, runs, triangles_digest};
-use solidcraft_engine::doc::{IDENTITY, Mat, MeshGroupAs, MeshGroupEdit, MeshGroups, apply_point, mat_inverse};
-use solidcraft_engine::geom::prelude::*;
+use solidcraft_engine::doc::mesh_reconstruct::{MESH_CHANGED, MeshReading, read_mesh, runs};
+use solidcraft_engine::doc::{IDENTITY, Mat, MeshGroupAs, MeshGroupEdit, MeshGroups, MeshIdentity, apply_point, mat_inverse};
 use solidcraft_engine::geom::{Aabb3, Mesh, MeshIndex};
 use solidcraft_engine::{Sel, kernel::FaceKind};
 use solidcraft_theme::Tokens;
@@ -62,10 +61,12 @@ const MAKES: [MeshGroupAs; 7] =
 #[derive(Clone, Debug)]
 pub(crate) struct Draft {
     edits: Vec<MeshGroupEdit>,
-    /// The mesh the edits are of, its digest and area.
-    of: Option<(String, f64)>,
+    /// The mesh the edits are of.
+    of: Option<MeshIdentity>,
     /// An edit asked for: kept once the mesh is fitted with it, dropped when that is refused.
     trial: Option<MeshGroupEdit>,
+    /// OK, or Apply (true), pressed while an edit was still being fitted ([`hold_ok`]).
+    ok_waiting: Option<bool>,
     /// The section is open: the groups are fitted and shown.
     pub(crate) open: bool,
     pub(crate) by: usize,
@@ -73,7 +74,7 @@ pub(crate) struct Draft {
     /// Picks are taken from the selection instead of added to it.
     pub(crate) remove: usize,
     pub(crate) through: bool,
-    angle: String,
+    pub(crate) angle: String,
     distance: String,
     pub(crate) makes: usize,
     pub(crate) selected: BTreeSet<u32>,
@@ -81,6 +82,8 @@ pub(crate) struct Draft {
     pub(crate) hidden: Option<(u64, usize)>,
     /// The points a brush went over, or a window's first corner and its last.
     trail: Vec<Pos2>,
+    /// The tile the trail began in: it is that view's alone, as others look at the mesh from elsewhere.
+    trail_in: Option<u64>,
     shown: Option<Arc<Shown>>,
     /// Why the last fit or edit was refused, with the fit's key.
     pub(crate) refused: Option<(u64, String)>,
@@ -97,6 +100,7 @@ impl Default for Draft {
             edits: Vec::new(),
             of: None,
             trial: None,
+            ok_waiting: None,
             open: false,
             by: CLICK,
             grow: 0,
@@ -108,6 +112,7 @@ impl Default for Draft {
             selected: BTreeSet::new(),
             hidden: None,
             trail: Vec::new(),
+            trail_in: None,
             shown: None,
             refused: None,
             changed: None,
@@ -132,7 +137,7 @@ struct Shown {
     numbers: Vec<Vec<(u32, Vec3)>>,
     /// The edges between groups.
     borders: Vec<[Vec3; 2]>,
-    digest: (String, f64),
+    of: MeshIdentity,
     /// The edits are of another mesh than this one, which is shown without them.
     stale: bool,
 }
@@ -175,7 +180,7 @@ struct Wanted {
     tolerance: f64,
     repair: bool,
     edits: Vec<MeshGroupEdit>,
-    of: Option<(String, f64)>,
+    of: Option<MeshIdentity>,
     key: u64,
 }
 
@@ -183,7 +188,7 @@ impl Draft {
     /// The draft of a saved conversion's groups.
     pub(crate) fn of_feature(groups: Option<&MeshGroups>) -> Self {
         let Some(groups) = groups else { return Self::default() };
-        Self { edits: groups.edits.clone(), of: Some((groups.mesh.clone(), groups.area)), open: true, ..Self::default() }
+        Self { edits: groups.edits.clone(), of: Some(groups.mesh.clone()), open: true, ..Self::default() }
     }
 
     /// The command's `groups`, or none without edits.
@@ -192,9 +197,8 @@ impl Draft {
             return None;
         }
         let mut groups = json!({"edits": self.edits});
-        if let Some((mesh, area)) = &self.of {
+        if let Some(mesh) = &self.of {
             groups["mesh"] = json!(mesh);
-            groups["area"] = json!(area);
         }
         Some(groups)
     }
@@ -207,6 +211,24 @@ impl Draft {
         self.changed = None;
         self.selected.clear();
         self.drawn += 1;
+    }
+
+    /// Ask for a group of the selected triangles.
+    pub(crate) fn make(&mut self) {
+        let triangles: Vec<u32> = self.selected.iter().copied().collect();
+        self.trial = Some(MeshGroupEdit { runs: runs(&triangles), wanted: MAKES.get(self.makes).copied().unwrap_or(MeshGroupAs::Fit) });
+        self.refused = None;
+        self.changed = None;
+    }
+
+    /// Why the edit asked for, if any, is not made. The groups stay as they were.
+    fn refuse_trial(&mut self, why: String) -> Result<(), String> {
+        if self.trial.take().is_none() {
+            return Err(why);
+        }
+        self.ok_waiting = None;
+        self.refused = Some((0, why));
+        Ok(())
     }
 
     /// Put `triangles` into the selection, or take them out of it.
@@ -247,6 +269,11 @@ impl Draft {
         shown.flat_map(|s| s.reading.groups().groups.iter().zip(&s.colours).map(|(g, c)| (g.members.clone(), *c))).collect()
     }
 
+    /// Whether the groups changed by hand are of another mesh than the one shown.
+    pub(crate) fn is_stale(&self) -> bool {
+        self.shown.as_ref().is_some_and(|s| s.stale)
+    }
+
     pub(crate) fn triangles(&self) -> usize {
         self.shown.as_ref().map_or(0, |s| s.group_of.len())
     }
@@ -258,6 +285,31 @@ fn body_of(d: &Dialog) -> Option<&str> {
         Some(Sel::Body { name }) => Some(name),
         _ => None,
     }
+}
+
+/// Whether an edit the dialog's command would take is still being fitted.
+fn pending(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::MeshConvert { method: RECONSTRUCT, .. }) && d.mesh_groups.trial.is_some()
+}
+
+/// OK while an edit is still being fitted: it applies once the edit is in, and the dialog stays open with the
+/// refusal when no surface holds it. Returns whether OK applies now (`again`: Apply, which keeps the dialog open).
+pub(crate) fn hold_ok(d: &mut Dialog, ok: bool, again: &mut bool, cancel: bool) -> bool {
+    if cancel {
+        d.mesh_groups.ok_waiting = None;
+        return ok;
+    }
+    if pending(d) {
+        if ok {
+            d.mesh_groups.ok_waiting = Some(*again);
+        }
+        return false;
+    }
+    if let Some(waiting) = d.mesh_groups.ok_waiting.take() {
+        *again = waiting;
+        return true;
+    }
+    ok
 }
 
 /// Whether the dialog shows its groups.
@@ -310,25 +362,14 @@ fn wanted(app: &SolveApp, d: &Dialog) -> Result<Wanted, String> {
 /// The mesh fitted as `wanted` says, ready to be shown.
 fn fit(wanted: &Wanted) -> Result<Shown, String> {
     let (positions, triangles) = wanted.body.triangle_mesh().ok_or_else(|| tr!("mesh_groups.pick_mesh").to_owned())?;
-    let read = |edits: &[MeshGroupEdit]| read_mesh(positions, triangles, wanted.tolerance, wanted.repair, edits).map_err(|e| e.to_string());
-    let digest = |reading: &MeshReading| {
-        let (positions, triangles) = reading.mesh();
-        (triangles_digest(triangles), mesh_area(positions, triangles))
-    };
-    if let Some((mesh, area)) = wanted.of.clone().filter(|_| !wanted.edits.is_empty()) {
-        let plain = read(&[])?;
-        let now = digest(&plain);
-        let groups = |(mesh, area): (String, f64)| MeshGroups { mesh, area, edits: Vec::new() };
-        if !groups((mesh, area)).is_of(&groups(now.clone())) {
-            return Ok(shown(wanted.key, plain, now, true));
-        }
-    }
-    let reading = read(&wanted.edits)?;
-    let digest = digest(&reading);
-    Ok(shown(wanted.key, reading, digest, false))
+    let now = MeshIdentity::converted(positions, triangles, wanted.repair).map_err(|e| e.to_string())?;
+    let stale = !wanted.edits.is_empty() && wanted.of.as_ref().is_some_and(|of| !of.is_of(&now));
+    let edits = if stale { &[][..] } else { &wanted.edits };
+    let reading = read_mesh(positions, triangles, wanted.tolerance, wanted.repair, edits).map_err(|e| e.to_string())?;
+    Ok(shown(wanted.key, reading, now, stale))
 }
 
-fn shown(key: u64, reading: Arc<MeshReading>, digest: (String, f64), stale: bool) -> Shown {
+fn shown(key: u64, reading: Arc<MeshReading>, of: MeshIdentity, stale: bool) -> Shown {
     let (positions, triangles) = reading.mesh();
     // Each triangle its own face, so that what a ray meets first is told by its number.
     let tri_face = (0u32..).take(triangles.len()).collect();
@@ -346,7 +387,7 @@ fn shown(key: u64, reading: Arc<MeshReading>, digest: (String, f64), stale: bool
     let colours = coloured(groups, None);
     let numbers = groups.iter().take(LISTED).map(|g| triangle_groups::places(positions, triangles, &g.members, PLACES)).collect();
     let borders = triangle_groups::borders(positions, triangles, &group_of);
-    Shown { key, mesh, index, group_of, colours, numbers, borders, digest, stale, reading }
+    Shown { key, mesh, index, group_of, colours, numbers, borders, of, stale, reading }
 }
 
 /// A colour for each group none of its neighbours has. A group keeps the one its first triangle had
@@ -400,10 +441,13 @@ fn colour(t: &Tokens, at: usize) -> Color32 {
 pub(crate) fn preview(app: &mut SolveApp, ctx: &egui::Context) -> bool {
     let Some(mut d) = app.dialog.take() else { return false };
     let on = shows(&d);
-    if on {
+    // An edit asked for is fitted to its end also with the section closed: OK waits for it.
+    if on || pending(&d) {
         follow(app, &mut d, ctx);
     } else {
         d.mesh_groups.fitting = None;
+    }
+    if !on {
         d.mesh_groups.trail.clear();
     }
     let drawn = on && draw(app, &d);
@@ -416,7 +460,9 @@ fn follow(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
         Ok(wanted) => wanted,
         Err(why) => {
             d.mesh_groups.fitting = None;
-            d.mesh_groups.refused = Some((0, why));
+            if let Err(why) = d.mesh_groups.refuse_trial(why) {
+                d.mesh_groups.refused = Some((0, why));
+            }
             return;
         }
     };
@@ -436,7 +482,9 @@ fn follow(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
         };
         #[cfg(not(target_arch = "wasm32"))]
         if let Err(e) = crate::worker::spawn_with_main_stack("mesh face groups", work) {
-            draft.refused = Some((key, e.to_string()));
+            if let Err(why) = draft.refuse_trial(e.to_string()) {
+                draft.refused = Some((key, why));
+            }
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -452,7 +500,7 @@ fn follow(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
     draft.drawn += 1;
     match made {
         Ok(mut shown) => {
-            let same = draft.shown.as_ref().is_some_and(|s| s.digest == shown.digest);
+            let same = draft.shown.as_ref().is_some_and(|s| s.of == shown.of);
             if let Some(edit) = draft.trial.take() {
                 draft.changed = Some(change(draft.shown.as_deref(), &shown, &edit));
                 draft.edits.push(edit);
@@ -461,7 +509,7 @@ fn follow(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
                 draft.selected.clear();
             }
             if !shown.stale {
-                draft.of = Some(shown.digest.clone());
+                draft.of = Some(shown.of.clone());
             }
             draft.refused = None;
             // The groups an edit leaves alone keep their colours.
@@ -469,10 +517,11 @@ fn follow(app: &SolveApp, d: &mut Dialog, ctx: &egui::Context) {
             draft.shown = Some(Arc::new(shown));
         }
         // An edit that is refused is not kept, and the groups stay as they were.
-        Err(why) if draft.trial.take().is_some() => draft.refused = Some((0, why)),
         Err(why) => {
-            draft.shown = None;
-            draft.refused = Some((key, why));
+            if let Err(why) = draft.refuse_trial(why) {
+                draft.shown = None;
+                draft.refused = Some((key, why));
+            }
         }
     }
 }
@@ -737,13 +786,7 @@ fn list(host: &mut impl ToolBody, app: &mut SolveApp, d: &mut Dialog, shown: &Sh
 fn go_to(app: &mut SolveApp, d: &Dialog, shown: &Shown, t: u32, at: [f64; 3]) {
     let Some((_, frame)) = source(app, d) else { return };
     let at = Vec3::new(at[0], at[1], at[2]);
-    let whole = shown.mesh.positions.iter().fold(Aabb3::EMPTY, |mut b, p| {
-        b.add(*p);
-        b
-    });
-    let reach = corners(&shown.mesh, t).into_iter().flatten().map(|p| (p - at).len()).fold(0.0, f64::max);
-    // Its triangle with some of the part around it.
-    let reach = reach.min(whole.size().len() / 8.0).max(whole.size().len() / 100.0) * 1.5;
+    let reach = triangle_groups::surroundings(&shown.mesh.positions, shown.mesh.triangle_indices(), t, at);
     let centre = apply_point(&frame, at);
     let mut near = Aabb3::EMPTY;
     let corner = Vec3::new(reach, reach, reach);
@@ -810,10 +853,7 @@ fn select(host: &mut impl ToolBody, d: &mut Dialog) {
         draft.selected.clear();
         draft.drawn += 1;
     } else if make {
-        let triangles: Vec<u32> = draft.selected.iter().copied().collect();
-        draft.trial = Some(MeshGroupEdit { runs: runs(&triangles), wanted: MAKES.get(draft.makes).copied().unwrap_or(MeshGroupAs::Fit) });
-        draft.refused = None;
-        draft.changed = None;
+        draft.make();
     }
 }
 
@@ -825,13 +865,20 @@ fn met(shown: &Shown, inverse: &Mat, proj: &Proj, at: Pos2) -> Option<u32> {
     shown.index.face_hit(&shown.mesh, origin, direction)?.1
 }
 
+/// Where the middle of triangle `t` is on the screen.
+fn middle_at(shown: &Shown, frame: &Mat, proj: &Proj, t: u32) -> Option<Pos2> {
+    proj.to_screen(apply_point(frame, triangle_groups::middle(corners(&shown.mesh, t)?)))
+}
+
+/// Whether the middle of triangle `t` shows, with nothing of the mesh before it.
+fn in_sight(shown: &Shown, frame: &Mat, inverse: &Mat, proj: &Proj, t: u32) -> bool {
+    middle_at(shown, frame, proj, t).is_some_and(|p| met(shown, inverse, proj, p) == Some(t))
+}
+
 /// The triangles whose middle `over` takes on the screen, those that show unless `through`.
 fn under(shown: &Shown, frame: &Mat, inverse: &Mat, proj: &Proj, through: bool, over: impl Fn(Pos2) -> bool) -> Vec<u32> {
     let count = u32::try_from(shown.group_of.len()).unwrap_or(u32::MAX);
-    let on = (0..count).filter_map(|t| {
-        let [a, b, c] = corners(&shown.mesh, t)?;
-        Some((t, proj.to_screen(apply_point(frame, triangle_groups::middle([a, b, c])))?))
-    });
+    let on = (0..count).filter_map(|t| Some((t, middle_at(shown, frame, proj, t)?)));
     on.filter(|(t, p)| over(*p) && (through || met(shown, inverse, proj, *p) == Some(*t))).map(|(t, _)| t).collect()
 }
 
@@ -843,11 +890,16 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
         && let Some(inverse) = mat_inverse(&frame)
     {
         let doc = &app.session.doc;
-        let angle = crate::length_input::eval(doc, &d.mesh_groups.angle, Quantity::Angle).unwrap_or(0.0);
+        // Angles are evaluated in radians, and a selection grows by degrees.
+        let angle = crate::length_input::eval(doc, &d.mesh_groups.angle, Quantity::Angle).unwrap_or(0.0).to_degrees();
         let distance = crate::length_input::eval(doc, &d.mesh_groups.distance, Quantity::Length).unwrap_or_else(|_| shown.reading.tolerance());
+        let (view, card) = (app.viewport.tile, app.viewport.card);
         let draft = &mut d.mesh_groups;
+        // Every view hears every event: a stroke is the view's it began in, whichever is drawn first.
         if navigating {
-            draft.trail.clear();
+            if draft.trail_in == view {
+                draft.trail.clear();
+            }
         } else {
             for event in ui.input(|i| i.events.clone()) {
                 match event {
@@ -855,8 +907,9 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                         if inside && proj.rect.contains(pos) && !crate::shell::covered(app, pos) =>
                     {
                         draft.trail = vec![pos];
+                        draft.trail_in = view;
                     }
-                    Event::PointerMoved(pos) if !draft.trail.is_empty() => {
+                    Event::PointerMoved(pos) if !draft.trail.is_empty() && draft.trail_in == view => {
                         if draft.by == PAINT {
                             stroke_to(&mut draft.trail, pos);
                         } else {
@@ -864,7 +917,9 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                             draft.trail.push(pos);
                         }
                     }
-                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. } if !draft.trail.is_empty() => {
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, .. }
+                        if !draft.trail.is_empty() && draft.trail_in == view =>
+                    {
                         let trail = std::mem::take(&mut draft.trail);
                         let first = trail.first().copied().unwrap_or(pos);
                         let taken = if draft.by == CLICK {
@@ -885,7 +940,9 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                         };
                         draft.take(taken.iter().copied());
                         if draft.by != CLICK {
-                            shown.reading.without_strays(&mut draft.selected, &taken);
+                            // Hidden triangles stay as they were where the stroke leaves them.
+                            let reached = |t| draft.through || in_sight(&shown, &frame, &inverse, proj, t);
+                            shown.reading.without_strays(&mut draft.selected, &taken, reached);
                         }
                     }
                     Event::PointerGone | Event::WindowFocused(false) => draft.trail.clear(),
@@ -893,7 +950,8 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                 }
             }
         }
-        if draft.trail.is_empty() {
+        // Of several views the focused one says what is hidden.
+        if draft.trail.is_empty() && !card {
             count_hidden(draft, &shown, &frame, &inverse, proj);
         }
     }
@@ -920,11 +978,7 @@ fn count_hidden(draft: &mut Draft, shown: &Shown, frame: &Mat, inverse: &Mat, pr
     if draft.hidden.is_some_and(|(k, _)| k == key) {
         return;
     }
-    let shows = |&&t: &&u32| {
-        let middle = corners(&shown.mesh, t).map(|[a, b, c]| apply_point(frame, triangle_groups::middle([a, b, c])));
-        middle.and_then(|p| proj.to_screen(p)).is_some_and(|p| met(shown, inverse, proj, p) == Some(t))
-    };
-    let seen = draft.selected.iter().filter(shows).count();
+    let seen = draft.selected.iter().filter(|&&t| in_sight(shown, frame, inverse, proj, t)).count();
     draft.hidden = Some((key, draft.selected.len() - seen));
 }
 
@@ -959,7 +1013,8 @@ pub(crate) fn overlay(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, pr
         text(p + egui::vec2(0.0, 18.0), deviation(app, off.max));
     }
     let ink = Stroke::new(1.5, t.accent);
-    match (d.mesh_groups.by, d.mesh_groups.trail.as_slice()) {
+    let trail = if d.mesh_groups.trail_in == app.viewport.tile { d.mesh_groups.trail.as_slice() } else { &[] };
+    match (d.mesh_groups.by, trail) {
         (PAINT, trail) => {
             for p in trail {
                 painter.circle_filled(*p, BRUSH, t.accent.gamma_multiply(0.15));

@@ -65,7 +65,7 @@ fn read((points, tris): &Soup, edits: &[Edit]) -> Result<Regrouped, String> {
 }
 
 fn edit(triangles: Vec<u32>, wanted: Wanted) -> Edit {
-    Edit { members: triangles, wanted }
+    Edit { runs: triangles.into_iter().map(|t| [t, t]).collect(), wanted }
 }
 
 /// The groups on cylinders, as (their axis' x, their triangles).
@@ -157,18 +157,25 @@ fn a_stroke_leaves_no_triangle_alone() {
     let strip: Vec<u32> = (0..20).collect();
     let missed: Vec<u32> = strip.iter().copied().filter(|t| *t != 9).collect();
     let mut chosen = missed.iter().copied().collect();
-    found.without_strays(&mut chosen, &missed);
+    found.without_strays(&mut chosen, &missed, |_| true);
     assert_eq!(chosen.iter().copied().collect::<Vec<_>>(), strip, "the hole is filled");
+    // One that does not show is left out, and so is its like in what is taken away.
+    let mut chosen = missed.iter().copied().collect();
+    found.without_strays(&mut chosen, &missed, |t| t != 9);
+    assert_eq!(chosen.iter().copied().collect::<Vec<_>>(), missed, "a hidden triangle stays as it was");
+    let mut chosen = &all - &missed.iter().copied().collect();
+    found.without_strays(&mut chosen, &missed, |t| t != 9);
+    assert!(chosen.contains(&9));
     // Taken away from the whole bore, the one left behind goes too.
     let mut chosen = &all - &missed.iter().copied().collect();
-    found.without_strays(&mut chosen, &missed);
+    found.without_strays(&mut chosen, &missed, |_| true);
     assert!(!chosen.contains(&9) && chosen.len() == all.len() - strip.len(), "{}", chosen.len());
     let caught: Vec<u32> = (0..10).chain([11]).collect();
     let mut chosen = caught.iter().copied().collect();
-    found.without_strays(&mut chosen, &caught);
+    found.without_strays(&mut chosen, &caught, |_| true);
     assert_eq!(chosen.into_iter().collect::<Vec<_>>(), (0..=10).collect::<Vec<_>>(), "one piece up to the border");
     let mut alone = [9].into();
-    found.without_strays(&mut alone, &[9]);
+    found.without_strays(&mut alone, &[9], |_| true);
     assert_eq!(alone, [9].into());
 }
 
@@ -287,8 +294,12 @@ fn an_edit_of_triangles_the_mesh_does_not_have_is_refused() {
     let n = soup.1.len() as u32;
     let why = |t: Vec<u32>, w| read(&soup, &[edit(t, w)]).err().unwrap();
     assert!(why(vec![], Wanted::Facets).contains("at least one"));
-    assert!(why(vec![n], Wanted::Fit).contains(&format!("no triangle {n}")));
-    assert!(why(vec![u32::MAX], Wanted::Facets).contains("no triangle"));
+    assert!(why(vec![n], Wanted::Fit).contains(&format!("triangles {n} to {n}, and the mesh has {n}")));
+    assert!(why(vec![u32::MAX], Wanted::Facets).contains("the mesh has"));
+    let backwards = Edit { runs: vec![[5, 4]], wanted: Wanted::Facets };
+    assert!(read(&soup, &[backwards]).err().unwrap().contains("5 to 4"));
+    let overlapping = Edit { runs: vec![[2, 5], [0, 3]], wanted: Wanted::Facets };
+    assert!(read(&soup, &[overlapping]).err().unwrap().contains("triangle 2 twice"));
     assert!(why(vec![3, 3], Wanted::Fit).contains("twice"));
     assert!(why(vec![0, 1], Wanted::On(Kind::Torus)).contains("torus"));
 }
@@ -329,7 +340,7 @@ fn a_face_the_builder_left_as_facets_is_unresolved() {
     let mesh = source(&soup.0, &soup.1, TOL).unwrap();
     let painted = paint::auto_paint_watched(&mesh, &Watch::none()).unwrap();
     let whole = brep::build(&mesh, &painted).unwrap();
-    assert_eq!(kept_surfaces(&mesh, &painted, &whole), vec![true; 8]);
+    assert_eq!(kept_surfaces(&mesh, &painted, &whole), (vec![true; 8], 0));
     assert_eq!(whole.faces.len(), 8);
     for (gone, face) in whole.faces.iter().enumerate() {
         let mut brep = brep::build(&mesh, &painted).unwrap();
@@ -339,6 +350,51 @@ fn a_face_the_builder_left_as_facets_is_unresolved() {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].surface, face.fit);
     }
+}
+
+/// Of the two halves of the bore, on one cylinder and next to each other among the faces, the one the builder left as
+/// facets is the one named.
+#[test]
+fn the_piece_left_as_facets_is_told_from_another_on_its_surface() {
+    let soup = plate(10.0);
+    let mesh = source(&soup.0, &soup.1, TOL).unwrap();
+    let halves = [(0..BORE as u32).collect::<Vec<_>>(), (BORE as u32..2 * BORE as u32).collect()];
+    let split = || {
+        let mut painted = paint::auto_paint_watched(&mesh, &Watch::none()).unwrap();
+        // Each in turn, so that the one follows the other among the groups and their faces.
+        for half in &halves {
+            apply(&mesh, &mut painted, &edit(half.clone(), Wanted::Fit)).unwrap();
+        }
+        painted
+    };
+    for gone in &halves {
+        // What the builder makes when it drops this half: the same groups, this one without its surface.
+        let mut dropped = split();
+        let half = dropped.groups.iter_mut().find(|g| numbers(g.tris.iter().copied()) == *gone).unwrap();
+        (half.fit, half.kind) = (None, None);
+        let brep = brep::build(&mesh, &dropped).unwrap();
+        let groups = report(&mesh, &split(), &brep);
+        let left: Vec<&FaceGroup> = groups.groups.iter().filter(|g| g.state == State::Unresolved).collect();
+        assert_eq!(left.iter().map(|g| &g.members).collect::<Vec<_>>(), [gone]);
+        assert_eq!(groups.facets_unasked, BORE);
+    }
+}
+
+/// A thousand edits of a whole mesh take the memory of their runs, and a run that is stopped while they
+/// are made ends at the next one.
+#[test]
+fn edits_of_a_whole_mesh_are_made_one_at_a_time_and_can_be_stopped() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let soup = plate(10.0);
+    let whole = Edit { runs: vec![[0, soup.1.len() as u32 - 1]], wanted: Wanted::Facets };
+    let mesh = Arc::new(source(&soup.0, &soup.1, TOL).unwrap());
+    let painted = paint::auto_paint_watched(&mesh, &Watch::none()).unwrap();
+    let asked = AtomicUsize::new(0);
+    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= 20;
+    let quiet = |_: Stage, _: usize, _: usize| {};
+    let made = joined(mesh, painted, vec![whole; 1000], &Watch::new(&stop, &quiet));
+    assert!(matches!(made, Err(Error::Cancelled)));
+    assert!(asked.load(Ordering::Relaxed) <= 21);
 }
 
 #[test]

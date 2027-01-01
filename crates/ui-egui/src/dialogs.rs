@@ -10225,6 +10225,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let ok = ok && (cancel || !crate::preview::decide_mirror_operation(app, &mut d));
     // A window still choosing its operation applies once its check is in (#6901).
     let ok = crate::op_auto::hold_ok(&mut d, ok, &mut apply_again, cancel);
+    // So does Convert Mesh once the face group asked for is made.
+    let ok = crate::dialogs_mesh_groups::hold_ok(&mut d, ok, &mut apply_again, cancel);
     if ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
         // Only components picked, not moved, and Capture All Positions unticked: nothing to do.

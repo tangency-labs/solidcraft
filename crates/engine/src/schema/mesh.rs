@@ -58,13 +58,20 @@ pub struct MeshGroupsParam {
     /// In the order they are made: a later one takes triangles from an earlier one.
     #[schemars(length(max = 1000))]
     pub edits: Vec<MeshGroupEditParam>,
-    /// The digest `mesh.groups` gave for the mesh. When given, edits of a mesh that has changed
-    /// since are refused. Default: the mesh as it is now.
+    /// The mesh the triangle numbers are of, as `mesh.groups` gave it. When given, edits of a mesh
+    /// that has changed since are refused; a moved one is the same mesh. Default: the mesh as it is now.
     #[serde(default)]
-    pub mesh: Option<String>,
-    /// That mesh's area in mm², checked with `mesh`: a moved mesh keeps both.
-    #[serde(default)]
-    pub area: Option<f64>,
+    pub mesh: Option<MeshIdentityItem>,
+}
+
+/// Which mesh triangle numbers are of, wherever it stands: to be given back as it is.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeshIdentityItem {
+    /// Digest of its triangles by their corners' numbers.
+    pub digest: String,
+    /// Its shape in numbers a move or a turn of it keeps.
+    pub shape: [f64; 6],
 }
 
 /// How a selection of triangles grows from those given.
@@ -208,8 +215,9 @@ pub struct MeshGroupsResult {
     pub body: String,
     /// The triangles of the mesh fitted: the repaired one with `repair`.
     pub triangles: usize,
-    /// That mesh's digest and area (mm²), for `groups.mesh` and `groups.area` of `mesh.convert`.
-    pub mesh: String,
+    /// Which mesh that is, for `groups.mesh` of `mesh.convert`.
+    pub mesh: MeshIdentityItem,
+    /// Its area, in mm².
     pub area: f64,
     /// The tolerance used (mm): the one asked for, kept within the fitter's limits.
     pub tolerance: f64,

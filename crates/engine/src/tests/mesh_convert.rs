@@ -3850,7 +3850,9 @@ fn mesh_groups_are_listed_split_and_joined() {
     assert_eq!((bore.len(), corner.len()), (1, 1));
     for g in [bore[0], corner[0]] {
         assert!((g["surface"]["radius"].as_f64().unwrap() - 3.0).abs() < 1e-3, "{g}");
-        assert!(g["deviation"]["max"].as_f64().unwrap() <= 0.05 && g["borders"][0]["sharpest_deg"].as_f64().unwrap() > 45.0 || g == corner[0]);
+        assert!(g["deviation"]["max"].as_f64().unwrap() <= 0.05, "{g}");
+        // The corner runs on into the sides beside it, and the bore meets the top at a right angle.
+        assert!(g == corner[0] || g["borders"][0]["sharpest_deg"].as_f64().unwrap() > 45.0, "{g}");
     }
     let whole = bore[0]["triangles"].clone();
     // One flat side of the bore, grown no farther than its facets lie in one plane, is a part of it.
@@ -3864,7 +3866,7 @@ fn mesh_groups_are_listed_split_and_joined() {
     let split = json!([{"triangles":part,"as":"fit"}]);
     let shown = run(&mut s, "mesh.groups", json!({"body":"Mesh","groups":{"edits":split}}));
     assert_eq!(rounds(&shown, 0.0).len(), 2);
-    let args = json!({"body":"Mesh","method":"reconstruct","groups":{"edits":split,"mesh":listed["mesh"],"area":listed["area"]}});
+    let args = json!({"body":"Mesh","method":"reconstruct","groups":{"edits":split,"mesh":listed["mesh"]}});
     run(&mut s, "mesh.convert", args);
     let whole_volume = std::f64::consts::PI.mul_add(-90.0, 9600.0) - 90.0 * (1.0 - std::f64::consts::FRAC_PI_4);
     let check = |s: &mut Session, want| {
@@ -3921,7 +3923,7 @@ fn mesh_groups_of_another_mesh_are_refused() {
     run(&mut s, "solid.scale", json!({"bodies":["Mesh"],"factor":"size"}));
     let select = json!({"triangles":[[first,first]],"grow":"angle","angle":0.5});
     let part = run(&mut s, "mesh.groups", json!({"body":"Mesh","select":select}))["selected"]["triangles"].clone();
-    let groups = json!({"edits":[{"triangles":part,"as":"cylinder"}],"mesh":listed["mesh"],"area":listed["area"]});
+    let groups = json!({"edits":[{"triangles":part,"as":"cylinder"}],"mesh":listed["mesh"]});
     run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":groups}));
     assert_no_errors(&s);
     run(&mut s, "parameters.change", json!({"name":"size","expression":"2"}));
@@ -3940,6 +3942,131 @@ fn mesh_groups_of_another_mesh_are_refused() {
     run(&mut moved, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":groups}));
     assert_no_errors(&moved);
     assert_eq!(planes_and_cylinders(&moved), (6, 2, 9));
+}
+
+/// A cube of 1 mm replaced by a bar of the same area and the same triangle list, as a linked mesh is when its file
+/// changes, is another mesh to the rebuild and to both commands, whatever of its identity stays. Turned and moved the
+/// cube is the same mesh.
+#[test]
+fn mesh_groups_are_not_taken_for_another_shape_of_the_same_area() {
+    let (cube, bar) = (box_facets([0.; 3], [1.; 3]), box_facets([0.; 3], [0.5, 0.5, 2.75]));
+    let mut s = mesh_of_facets(&cube);
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    assert_eq!(listed["area"], 6.0, "mm²");
+    let other = run(&mut mesh_of_facets(&bar), "mesh.groups", json!({"body":"Mesh"}));
+    assert_eq!((&other["area"], &other["mesh"]["digest"]), (&listed["area"], &listed["mesh"]["digest"]));
+    let groups = json!({"edits":[{"triangles":[[0,0]],"as":"facets"}],"mesh":listed["mesh"]});
+    let args = json!({"body":"Mesh","method":"reconstruct","groups":groups});
+    run(&mut s, "mesh.convert", args.clone());
+    assert_no_errors(&s);
+
+    let mut doc = (*s.doc).clone();
+    let id = doc.features.last().unwrap().id;
+    let mesh_id = doc.features[0].id;
+    let bar_doc = mesh_of_facets(&bar).doc;
+    doc.feature_mut(mesh_id).unwrap().kind = bar_doc.features[0].kind.clone();
+    let mut replaced = Session::new(doc);
+    let errors: Vec<String> = replaced.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.len() == 1 && errors[0].contains("the mesh changed"), "{errors:?}");
+    assert!(replaced.execute("mesh.groups", &json!({"feature":id})).unwrap_err().to_string().contains("the mesh changed"));
+
+    let mut scaled = mesh_of_facets(&cube);
+    run(&mut scaled, "solid.scale", json!({"bodies":["Mesh"],"factor":1.001}));
+    for (case, s) in [("bar", &mut mesh_of_facets(&bar)), ("scaled", &mut scaled)] {
+        for (command, params) in [("mesh.convert", args.clone()), ("mesh.groups", json!({"body":"Mesh","groups":groups}))] {
+            let refused = s.execute(command, &params).unwrap_err().to_string();
+            assert!(refused.contains("the mesh changed"), "{case} {command}: {refused}");
+        }
+    }
+
+    let mut moved = mesh_of_facets(&cube);
+    run(&mut moved, "solid.move", json!({"bodies":["Mesh"],"translate":[3000.1,-7.3,12.7]}));
+    run(&mut moved, "solid.move", json!({"bodies":["Mesh"],"axis":[1,2,3],"angle":"33 deg"}));
+    run(&mut moved, "mesh.convert", args);
+    assert_no_errors(&moved);
+}
+
+/// In a design in centimetres a bare number is one in centimetres to `mesh.groups` as it is to the conversion, which
+/// saves it with its unit; what it saved is not read in centimetres once more.
+#[test]
+fn mesh_groups_reads_lengths_in_the_designs_unit() {
+    let mut s = stl_plate("units");
+    std::sync::Arc::make_mut(&mut s.doc).units = "cm".into();
+    let of = |s: &mut Session, params: serde_json::Value| run(s, "mesh.groups", params);
+    for given in [json!(0.002), json!("0.002"), json!("0.02 mm")] {
+        let listed = of(&mut s, json!({"body":"Mesh","tolerance":given}));
+        assert!((listed["tolerance"].as_f64().unwrap() - 0.02).abs() < 1e-12, "{given}: {}", listed["tolerance"]);
+    }
+    // How far a selection grows off a side into the corner beside it is read alike.
+    let listed = of(&mut s, json!({"body":"Mesh"}));
+    let first = listed["groups"][0]["triangles"][0][0].clone();
+    let select = |distance: serde_json::Value| json!({"body":"Mesh","select":{"triangles":[[first,first]],"grow":"tolerance","distance":distance}});
+    let (bare, written) = (of(&mut s, select(json!(0.1))), of(&mut s, select(json!("1 mm"))));
+    assert_eq!(bare["selected"], written["selected"]);
+    assert_ne!(bare["selected"], of(&mut s, select(json!("0.1 mm")))["selected"]);
+
+    // The edits are tried and saved at that tolerance.
+    let corner = rounds(&listed, 17.0)[0]["triangles"].clone();
+    let groups = json!({"edits":[{"triangles":corner,"as":"cylinder"}],"mesh":listed["mesh"]});
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","tolerance":0.002,"groups":groups}));
+    assert_no_errors(&s);
+    let id = s.doc.features.last().unwrap().id;
+    let saved = of(&mut s, json!({"feature":id}));
+    assert!((saved["tolerance"].as_f64().unwrap() - 0.02).abs() < 1e-12, "{}", saved["tolerance"]);
+}
+
+/// A selection grown by a distance from several triangles is all that each of them grows to: one that an earlier one
+/// reached over its own surface still grows over the surface of its own group.
+#[test]
+fn a_selection_by_distance_grows_over_every_given_groups_surface() {
+    let mut s = stl_plate("seeds");
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    let mut grown = |triangles: serde_json::Value| -> std::collections::BTreeSet<u64> {
+        // Far enough for every group to reach into its neighbours.
+        let select = json!({"triangles":triangles,"grow":"tolerance","distance":"3.5 mm"});
+        let reply = run(&mut s, "mesh.groups", json!({"body":"Mesh","select":select}));
+        let runs = reply["selected"]["triangles"].as_array().unwrap().clone();
+        runs.iter().flat_map(|r| r[0].as_u64().unwrap()..=r[1].as_u64().unwrap()).collect()
+    };
+    let mut across = 0;
+    let groups = listed["groups"].as_array().unwrap();
+    for a in groups {
+        let own = a["triangles"][0][0].as_u64().unwrap();
+        let alone = grown(json!([[own, own]]));
+        for b in groups.iter().filter(|b| *b != a) {
+            let firsts = b["triangles"].as_array().unwrap().iter().flat_map(|r| r[0].as_u64().unwrap()..=r[1].as_u64().unwrap());
+            let Some(reached) = firsts.into_iter().find(|t| alone.contains(t)) else { continue };
+            let other = grown(json!([[reached, reached]]));
+            across += usize::from(!other.is_subset(&alone));
+            assert_eq!(grown(json!([[own, own], [reached, reached]])), &alone | &other, "{own} and {reached}");
+        }
+    }
+    assert!(across > 0, "some group reaches into another that grows farther");
+}
+
+/// A side left as facets by hand, beside a corner that lies on one of its edges: the filler triangle there has no area
+/// and the facet across it becomes two faces of the solid, which are no news either.
+#[test]
+fn facets_left_by_hand_and_split_at_a_corner_are_not_warned_of() {
+    let split_edge = || {
+        cube_mesh(|positions, triangles| {
+            positions.extend([5., 0., 10.]);
+            replace_top(triangles, &[4, 8, 6, 8, 5, 6, 4, 5, 8]);
+        })
+    };
+    let mut s = split_edge();
+    let listed = run(&mut s, "mesh.groups", json!({"body":"Mesh"}));
+    assert_eq!(listed["excluded"].as_array().unwrap().len(), 1, "{listed}");
+    let front = listed["groups"].as_array().unwrap().iter().find(|g| {
+        let (normal, point) = (&g["surface"]["normal"], &g["surface"]["point"]);
+        normal[1].as_f64().unwrap().abs() > 0.99 && point[1].as_f64().unwrap().abs() < 1e-9
+    });
+    let front = front.unwrap()["triangles"].clone();
+    let groups = json!({"edits":[{"triangles":front,"as":"facets"}]});
+    run(&mut s, "mesh.convert", json!({"body":"Mesh","method":"reconstruct","groups":groups}));
+    assert_no_errors(&s);
+    assert_eq!(s.model.state().body("Mesh").unwrap().body.faces(0.01).unwrap().len(), 5 + 3);
+    assert!(s.model.results.iter().all(|r| r.warning.is_none()), "{:?}", s.model.results);
 }
 
 #[test]

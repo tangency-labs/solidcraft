@@ -47058,7 +47058,7 @@ fn eval_feature_kind(
                         crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance, edits).map_err(DocError::from).map_err(open_hint)?;
                     let made = reading.made()?;
                     // Those left as facets on purpose are no news.
-                    let facet_faces = made.facet_faces.saturating_sub(reading.facets_by_hand());
+                    let facet_faces = reading.facets_unasked(made.facet_faces);
                     if facet_faces > 0 {
                         *warning = Some(format!(
                             "{} faces on planes, cylinders, cones, spheres or tori; {} faces left as the mesh's facets, which no primitive holds within {} mm",

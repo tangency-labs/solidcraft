@@ -507,10 +507,15 @@ body; a mesh of several separate bodies is refused. The painting and fitting com
 [untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
 
 With **Reconstruct**, open **Face groups** to see the triangles behind each face before you convert.
-Every group has its own colour in the view, its number, and a row with its surface and its largest
-deviation from the mesh. `#` before a number marks a group left as facets, `?` one that becomes
-facets because its surface does not meet its neighbours. **Go to Largest Deviation** zooms to the
-worst place. Select triangles with a click, a brush or a window, then choose what they become:
+Every group has a colour, a number, and a row with its surface and its largest deviation from the
+mesh. There are seven colours, and neighbours get different ones as far as these go, so groups can
+share a colour: the number tells them apart. The view and the list number the first 200 groups, and
+a note under the list says how many more there are; those are coloured and can be selected in the
+view too. `#` before a number marks a group left as facets. `?` marks one that becomes facets
+although nobody asked for it: no plane, cylinder, cone, sphere or torus holds its triangles within
+the tolerance, or its surface does not meet those of its neighbours near the mesh. **Go to Largest
+Deviation** zooms to the worst place. Select triangles with a click, a brush or a window, then
+choose what they become:
 
 - Part of a group splits it off as a face of its own.
 - Whole groups together join into one face. Triangles that no single surface holds within the
@@ -519,8 +524,8 @@ worst place. Select triangles with a click, a brush or a window, then choose wha
 - **Facets** keeps the triangles as they are; the other faces stay the same.
 
 The groups are saved with the conversion, so editing it shows them again. When the triangles of the
-source mesh have changed, the conversion asks for the groups to be selected again. Moving the mesh
-keeps them.
+source mesh or its shape have changed, the conversion asks for the groups to be selected again. Moving
+or turning the mesh keeps them.
 
 Scripts read the same groups with `mesh.groups` and `{"body":"Scan"}` (or `feature`, a saved
 conversion): each group's triangles, surface, largest deviation and shared edges. Its `groups.edits`,

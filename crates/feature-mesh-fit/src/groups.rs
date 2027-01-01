@@ -9,6 +9,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use cad_geom::Aabb3;
+use cad_geom::near_points::NearPoints;
+use cad_geom::triangle_groups::middle;
+use cad_values::Vec3;
+
 use crate::untessellator::brep::{self, Brep};
 use crate::untessellator::deviation::{self, MAX_TOL, Verdict};
 use crate::untessellator::fit::{Fit, classify, fit_region_as};
@@ -35,8 +40,9 @@ pub enum Wanted {
 /// Triangles put in a group of their own, taken from the groups that held them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
-    /// Triangle numbers of the mesh given, in any order.
-    pub members: Vec<u32>,
+    /// Triangle numbers of the mesh given, as runs of [first, last] in any order. They are read one edit
+    /// at a time, so many edits of a large mesh take no more memory than one.
+    pub runs: Vec<[u32; 2]>,
     pub wanted: Wanted,
 }
 
@@ -102,6 +108,9 @@ pub struct Groups {
     pub excluded: Vec<u32>,
     /// Triangles with an area that no group took: each is a facet of the solid.
     pub unassigned: Vec<u32>,
+    /// Triangles with an area that became facets though no edit asked for it: the unassigned ones, and
+    /// those of each unresolved face.
+    pub facets_unasked: usize,
 }
 
 impl Groups {
@@ -138,6 +147,9 @@ impl Regrouped {
     /// not have, or one twice; or asks for one face of triangles that no surface holds, with how far
     /// off the nearest is.
     pub fn first(positions: &[[f64; 3]], triangles: &[[u32; 3]], tolerance: f64, edits: &[Edit], watch: &Watch) -> Result<Self, Error> {
+        for edit in edits {
+            named(edit, triangles.len())?;
+        }
         let mesh = Arc::new(source(positions, triangles, tolerance)?);
         let painted = paint::auto_paint_watched(&mesh, watch)?;
         joined(mesh, painted, edits.to_vec(), watch)
@@ -165,8 +177,9 @@ impl Regrouped {
     /// Puts the triangles a stroke over the mesh left alone with those around them: the `chosen` ones
     /// with no chosen neighbour, and those with no other of their group left out beside them. A stroke
     /// takes triangles by their middles, so it can miss or catch a long one at its border, and that one
-    /// would be a piece of its own. A triangle the stroke took by itself stays as it is.
-    pub fn without_strays(&self, chosen: &mut BTreeSet<u32>, stroke: &[u32]) {
+    /// would be a piece of its own. A triangle the stroke took by itself stays as it is, and so does one the
+    /// stroke did not take and could not have taken, such as one that does not show (`reached` is false).
+    pub fn without_strays(&self, chosen: &mut BTreeSet<u32>, stroke: &[u32], reached: impl Fn(u32) -> bool) {
         let drawn: BTreeSet<usize> = stroke.iter().filter_map(|t| usize::try_from(*t).ok()).filter(|t| *t < self.mesh.count).collect();
         let beside = |t: usize| self.mesh.adjacency.get(t).into_iter().flatten().map(|e| e.neighbor);
         let group: HashMap<u32, usize> = self.groups.groups.iter().enumerate().flat_map(|(at, g)| g.members.iter().map(move |t| (*t, at))).collect();
@@ -181,6 +194,7 @@ impl Regrouped {
                 others.peek().is_some()
                     && others.all(|n| chosen.contains(&n) != taken)
                     && beside(t).any(|n| drawn.contains(&n) || beside(n).any(|m| m != t && drawn.contains(&m)))
+                    && (drawn.contains(&t) || reached(own))
             })
             .filter_map(|t| u32::try_from(t).ok())
             .collect();
@@ -265,22 +279,40 @@ fn joined(mesh: Arc<Mesh>, mut painted: Painted, edits: Vec<Edit>, watch: &Watch
 const BY_HAND: &str = "by hand";
 const FACETS_BY_HAND: &str = "by hand: facets";
 
+/// Refuses an edit of triangles a mesh of `count` does not have, or of one twice. It reads the runs alone.
+fn named(edit: &Edit, count: usize) -> Result<(), Error> {
+    let mut runs = edit.runs.clone();
+    runs.sort_unstable();
+    let mut before = None;
+    for [first, last] in runs {
+        if first > last || usize::try_from(last).map_or(true, |last| last >= count) {
+            return Err(format!("a group names triangles {first} to {last}, and the mesh has {count}").into());
+        }
+        if before.is_some_and(|before| first <= before) {
+            return Err(format!("a group names triangle {first} twice").into());
+        }
+        before = Some(last);
+    }
+    Ok(())
+}
+
 /// Puts the triangles of `edit` in a group of their own.
 fn apply(mesh: &Mesh, painted: &mut Painted, edit: &Edit) -> Result<(), Error> {
-    let mut chosen = BTreeSet::new();
-    for &t in &edit.members {
-        let at = usize::try_from(t).ok().filter(|t| *t < mesh.count).ok_or_else(|| format!("the mesh has no triangle {t}: it has {}", mesh.count))?;
-        if !chosen.insert(at) {
-            return Err(format!("triangle {t} is given twice").into());
+    let mut chosen = vec![false; mesh.count];
+    for [first, last] in &edit.runs {
+        if let (Ok(first), Ok(last)) = (usize::try_from(*first), usize::try_from(*last))
+            && let Some(run) = chosen.get_mut(first..=last)
+        {
+            run.fill(true);
         }
     }
+    let chosen = |t: usize| chosen.get(t) == Some(&true);
     // A triangle with no area is in no face.
-    let tris: Vec<usize> = chosen.iter().copied().filter(|&t| mesh.degenerate.get(t) == Some(&false)).collect();
+    let tris: Vec<usize> = (0..mesh.count).filter(|&t| chosen(t) && mesh.degenerate.get(t) == Some(&false)).collect();
     if tris.is_empty() {
         return Err(String::from("a group needs at least one triangle with an area").into());
     }
-    let from: Vec<usize> =
-        (0..painted.groups.len()).filter(|&g| painted.groups.get(g).is_some_and(|g| g.tris.iter().any(|t| chosen.contains(t)))).collect();
+    let from: Vec<usize> = (0..painted.groups.len()).filter(|&g| painted.groups.get(g).is_some_and(|g| g.tris.iter().any(|&t| chosen(t)))).collect();
     let mut made = Group {
         id: 0,
         tris,
@@ -306,7 +338,7 @@ fn apply(mesh: &Mesh, painted: &mut Painted, edit: &Edit) -> Result<(), Error> {
             continue;
         }
         // What is left keeps its surface, each piece a group.
-        g.tris.retain(|t| !chosen.contains(t));
+        g.tris.retain(|&t| !chosen(t));
         for part in mesh.parts(&g.tris) {
             let mut left = g.clone();
             left.max_deviation = left.fit.map_or(f64::NAN, |f| fit_on(&part, mesh, &f.surface).1);
@@ -418,7 +450,7 @@ fn numbers(tris: impl IntoIterator<Item = usize>) -> Vec<u32> {
 
 /// What `brep` made of the groups of `painted`.
 fn report(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Groups {
-    let kept = kept_surfaces(mesh, painted, brep);
+    let (kept, mut facets_unasked) = kept_surfaces(mesh, painted, brep);
     let off = deviation::measure(mesh, painted);
     let mut order: Vec<usize> = (0..painted.groups.len()).filter(|&g| painted.groups.get(g).is_some_and(|g| !g.tris.is_empty())).collect();
     order.sort_by_key(|&g| painted.groups.get(g).and_then(|g| g.tris.iter().min().copied()));
@@ -467,47 +499,59 @@ fn report(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Groups {
         .collect();
     let (excluded, unassigned): (Vec<usize>, Vec<usize>) =
         (0..mesh.count).filter(|&t| owner(t).is_none()).partition(|&t| mesh.degenerate.get(t) == Some(&true));
-    Groups { groups, excluded: numbers(excluded), unassigned: numbers(unassigned) }
+    facets_unasked += unassigned.len();
+    Groups { groups, excluded: numbers(excluded), unassigned: numbers(unassigned), facets_unasked }
 }
 
-/// Which groups of `painted` the solid has as faces on their surfaces, every piece of them. The builder
-/// tries a face for each piece of each group in turn and leaves out those that do not meet their
-/// neighbours, so its faces are the pieces in order with some missing: the ones missing are those that
-/// leave the most faces on the very surface they were fitted (a face may be fitted once more alone).
-fn kept_surfaces(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Vec<bool> {
-    let mut tried: Vec<(usize, Surface)> = Vec::new();
-    for (at, g) in painted.groups.iter().enumerate() {
-        let Some(fit) = g.fit.filter(|_| g.kind.is_some()) else { continue };
-        if Verdict::of(g.max_deviation / mesh.diagonal, mesh.on_rel) == Verdict::Off {
-            continue;
-        }
-        let pieces = mesh.parts(&g.tris).into_iter().filter(|p| p.iter().any(|&t| mesh.degenerate.get(t) == Some(&false)));
-        tried.extend(pieces.map(|_| (at, fit.surface)));
-    }
-    let faces: Vec<Surface> = brep.faces.iter().filter_map(|f| f.fit).collect();
+/// Which groups of `painted` the solid has as faces on their surfaces, every piece of them, and how many
+/// triangles it has as facets that no edit asked for. The builder tries a face for each piece of each group
+/// in turn and leaves out those that do not meet their neighbours, so its faces are the pieces in order with
+/// some missing: the ones missing are those that leave the most faces on the very surface they were fitted
+/// (a face may be fitted once more alone). Of several pieces of one surface, those whose triangles are
+/// facets of the solid are missing.
+fn kept_surfaces(mesh: &Mesh, painted: &Painted, brep: &Brep) -> (Vec<bool>, usize) {
+    let solid = |t: &usize| mesh.degenerate.get(*t) == Some(&false);
     let mut kept = vec![false; painted.groups.len()];
-    for (at, _) in &tried {
-        if let Some(k) = kept.get_mut(*at) {
+    let mut unasked = 0;
+    let mut tried: Vec<(usize, Surface, Vec<usize>)> = Vec::new();
+    for (at, g) in painted.groups.iter().enumerate() {
+        let on = g.fit.filter(|_| g.kind.is_some() && Verdict::of(g.max_deviation / mesh.diagonal, mesh.on_rel) != Verdict::Off);
+        let Some(fit) = on else {
+            if g.typed_by != FACETS_BY_HAND {
+                unasked += g.tris.iter().filter(|t| solid(t)).count();
+            }
+            continue;
+        };
+        if let Some(k) = kept.get_mut(at) {
             *k = true;
         }
+        let pieces = mesh.parts(&g.tris).into_iter().map(|p| p.into_iter().filter(|t| solid(t)).collect::<Vec<_>>());
+        tried.extend(pieces.filter(|p| !p.is_empty()).map(|p| (at, fit.surface, p)));
     }
+    let faces: Vec<Surface> = brep.faces.iter().filter_map(|f| f.fit).collect();
     let missing = tried.len().saturating_sub(faces.len());
-    // best[m]: the most faces on their own surface over the pieces so far with m of them missing, and
-    // for each piece whether it was the one missing there.
-    let mut best: Vec<Option<usize>> = vec![None; missing + 1];
+    if missing == 0 {
+        return (kept, unasked);
+    }
+    let facets = Facets::of(brep);
+    let several = |s: &Surface| tried.iter().filter(|(_, other, _)| other == s).count() > 1;
+    // best[m]: the most faces on their own surface over the pieces so far with m of them missing, then the
+    // most triangles of those found among the facets, and for each piece whether it was the one missing there.
+    let mut best: Vec<Option<(usize, usize)>> = vec![None; missing + 1];
     if let Some(start) = best.first_mut() {
-        *start = Some(0);
+        *start = Some((0, 0));
     }
     let mut left_out: Vec<Vec<bool>> = Vec::with_capacity(tried.len());
-    for (i, (_, surface)) in tried.iter().enumerate() {
+    for (i, (_, surface, piece)) in tried.iter().enumerate() {
+        let found = if several(surface) { facets.hold(mesh, piece, brep.tolerance) } else { 0 };
         let mut next = vec![None; missing + 1];
         let mut out = vec![false; missing + 1];
         for m in 0..=missing {
-            let stays = best.get(m).copied().flatten().and_then(|n| {
+            let stays = best.get(m).copied().flatten().and_then(|(n, seen)| {
                 let face = faces.get(i.checked_sub(m)?)?;
-                (face.kind() == surface.kind()).then(|| n + usize::from(face == surface))
+                (face.kind() == surface.kind()).then(|| (n + usize::from(face == surface), seen))
             });
-            let goes = m.checked_sub(1).and_then(|m| best.get(m).copied().flatten());
+            let goes = m.checked_sub(1).and_then(|m| best.get(m).copied().flatten()).map(|(n, seen)| (n, seen + found));
             if let (Some(n), Some(o)) = (next.get_mut(m), out.get_mut(m)) {
                 *o = goes > stays;
                 *n = stays.max(goes);
@@ -517,15 +561,43 @@ fn kept_surfaces(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Vec<bool> {
         left_out.push(out);
     }
     let mut m = missing;
-    for ((at, _), out) in tried.iter().zip(&left_out).rev() {
+    for ((at, _, piece), out) in tried.iter().zip(&left_out).rev() {
         if out.get(m) == Some(&true) {
             m = m.saturating_sub(1);
+            unasked += piece.len();
             if let Some(k) = kept.get_mut(*at) {
                 *k = false;
             }
         }
     }
-    kept
+    (kept, unasked)
+}
+
+/// The middles of a solid's facets.
+struct Facets(NearPoints);
+
+impl Facets {
+    /// Most triangles of a piece looked for among the facets.
+    const ASKED: usize = 64;
+
+    fn of(brep: &Brep) -> Self {
+        let corner = |&(edge, forward): &(usize, bool)| {
+            let edge = brep.edges.get(edge)?;
+            brep.vertices.get(if forward { edge.start } else { edge.end }).map(|&p| Vec3::from(p))
+        };
+        let facets = brep.faces.iter().filter(|f| f.fit.is_none());
+        let corners = facets.filter_map(|f| f.loops.first()?.iter().map(corner).collect::<Option<Vec<_>>>());
+        let middles = corners.filter_map(|c| <[Vec3; 3]>::try_from(c).ok()).map(middle);
+        Self(NearPoints::new(&middles.collect::<Vec<_>>()))
+    }
+
+    /// How many of `piece`'s triangles, or of some spread over it, are facets here, their corners moved by
+    /// no more than `reach`.
+    fn hold(&self, mesh: &Mesh, piece: &[usize], reach: f64) -> usize {
+        let step = piece.len().div_ceil(Self::ASKED).max(1);
+        let asked = piece.iter().step_by(step).map(|&t| middle([0, 1, 2].map(|k| Vec3::from(mesh.corner(t, k)))));
+        asked.filter(|&p| !self.0.near(&Aabb3 { min: p, max: p }, reach).is_empty()).count()
+    }
 }
 
 /// [`Regrouped::grown`].

@@ -104,6 +104,7 @@ pub mod mass;
 pub mod mesh_facet;
 pub mod mesh_qualification;
 pub mod mesh_radius;
+pub mod mesh_shape;
 pub mod mitre_box;
 pub mod moved_end;
 pub mod moved_profile;

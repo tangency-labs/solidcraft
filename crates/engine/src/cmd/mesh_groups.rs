@@ -6,15 +6,15 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::mesh_reconstruct::groups::{FaceGroup, Grow, State, Surface};
-use solidcraft_doc::mesh_reconstruct::{MeshReading, mesh_area, read_mesh, runs, triangles_digest};
-use solidcraft_doc::{DocError, FeatureKind, MeshConvertMethod, MeshGroupAs, MeshGroupEdit, MeshGroups, ModelBody};
+use solidcraft_doc::mesh_reconstruct::{MeshReading, mesh_area, read_mesh, runs};
+use solidcraft_doc::{DocError, FeatureKind, MeshConvertMethod, MeshGroupAs, MeshGroupEdit, MeshGroups, MeshIdentity, ModelBody};
 
-use super::features::typed_value;
+use super::features::built_length;
 use super::mesh::{kind_of, target};
 use crate::params::bad;
 use crate::schema::mesh::{
     MeshGroupAsParam, MeshGroupBorder, MeshGroupDeviation, MeshGroupItem, MeshGroupState, MeshGroupSurface, MeshGroupsParam, MeshGroupsParams,
-    MeshGroupsResult, MeshGrow, MeshSelectParam, MeshSelected,
+    MeshGroupsResult, MeshGrow, MeshIdentityItem, MeshSelectParam, MeshSelected,
 };
 use crate::{EngineError, Result, Session};
 
@@ -57,21 +57,27 @@ fn read(body: &ModelBody, tolerance: f64, repair: bool, param: &MeshGroupsParam,
         let cancelled = solidcraft_kernel::watch::cancelled() || solidcraft_doc::progress::cancelled();
         if cancelled { EngineError::Cancelled(cmd.into()) } else { bad(cmd, e.to_string()) }
     };
-    let groups_of = |reading: &MeshReading, edits| {
-        let (positions, triangles) = reading.mesh();
-        MeshGroups { mesh: triangles_digest(triangles), area: mesh_area(positions, triangles), edits }
-    };
-    if let Some(mesh) = &param.mesh {
+    let mesh = MeshIdentity::converted(positions, triangles, repair).map_err(refused)?;
+    if let Some(given) = &param.mesh {
         // Another mesh is told before its triangles are taken for those meant.
-        let now = groups_of(&*read_mesh(positions, triangles, tolerance, repair, &[]).map_err(refused)?, Vec::new());
-        let given = MeshGroups { mesh: mesh.clone(), area: param.area.unwrap_or(now.area), edits: Vec::new() };
-        if !given.is_of(&now) {
+        let given = MeshIdentity { digest: given.digest.clone(), shape: given.shape };
+        if !given.is_of(&mesh) {
             return Err(bad(cmd, solidcraft_doc::mesh_reconstruct::MESH_CHANGED));
         }
     }
     let reading = read_mesh(positions, triangles, tolerance, repair, &edits).map_err(refused)?;
-    let groups = groups_of(&reading, edits);
-    Ok((reading, groups))
+    Ok((reading, MeshGroups { mesh, edits }))
+}
+
+/// A length given to a command (mm), as the feature made with it builds it: a bare number is in the design's
+/// unit.
+fn given_length(s: &Session, e: &str, cmd: &str, what: &str) -> Result<f64> {
+    saved_length(s, &s.doc.with_design_unit(e, Kind::Length), cmd, what)
+}
+
+/// A length a feature saves (mm), as it builds it.
+fn saved_length(s: &Session, e: &str, cmd: &str, what: &str) -> Result<f64> {
+    built_length(s, e).map_err(|why| bad(cmd, format!("{what}: {why}")))
 }
 
 /// The groups `mesh.convert` saves for `param`, or none without edits. They are fitted here, so that a
@@ -92,7 +98,7 @@ pub(super) fn to_save(
     if method != MeshConvertMethod::Reconstruct {
         return Err(bad(cmd, "`groups` needs `method: reconstruct`: the standard method has no face groups"));
     }
-    let tolerance = typed_value(&s.doc, tolerance, Kind::Length).map_err(|e| bad(cmd, format!("tolerance: {e}")))?;
+    let tolerance = given_length(s, tolerance, cmd, "tolerance")?;
     let (reading, groups) = read(body, tolerance, repair, &param, cmd)?;
     match reading.refusal() {
         Some(why) => Err(bad(cmd, why)),
@@ -104,7 +110,6 @@ pub(super) fn to_save(
 pub(super) fn groups(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "mesh.groups";
     let given: MeshGroupsParams = crate::schema::read(cmd, p)?;
-    let length = |e: &str, what: &str| typed_value(&s.doc, e, Kind::Length).map_err(|why| bad(cmd, format!("{what}: {why}")));
     let mut tolerance = None;
     let mut repair = false;
     let mut saved = MeshGroupsParam::default();
@@ -121,7 +126,7 @@ pub(super) fn groups(s: &mut Session, p: &Value) -> Result<Value> {
             else {
                 return Err(bad(cmd, format!("feature {id} is not a Convert Mesh by the Reconstruct method")));
             };
-            tolerance = Some(length(of, "tolerance")?);
+            tolerance = Some(saved_length(s, of, cmd, "tolerance")?);
             repair = *repaired;
             if let Some(groups) = groups {
                 saved = serde_json::from_value(serde_json::to_value(groups).map_err(|e| EngineError::Other(e.to_string()))?)
@@ -132,20 +137,21 @@ pub(super) fn groups(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let body = state.body(&name).ok_or_else(|| bad(cmd, format!("no body `{name}`")))?;
     if let Some(e) = &given.tolerance {
-        tolerance = Some(length(&e.0, "tolerance")?);
+        tolerance = Some(given_length(s, &e.0, cmd, "tolerance")?);
     }
     let changed = given.groups.unwrap_or(saved);
     let (reading, groups) = read(body, tolerance.unwrap_or(TOLERANCE), given.repair.unwrap_or(repair), &changed, cmd)?;
     let selected = given.select.map(|select| {
-        let distance = select.distance.as_ref().map(|e| length(&e.0, "distance")).transpose()?;
+        let distance = select.distance.as_ref().map(|e| given_length(s, &e.0, cmd, "distance")).transpose()?;
         selected(&reading, &select, distance, cmd)
     });
     let found = reading.groups();
+    let (positions, triangles) = reading.mesh();
     let reply = MeshGroupsResult {
         body: name,
-        triangles: reading.mesh().1.len(),
-        mesh: groups.mesh,
-        area: groups.area,
+        triangles: triangles.len(),
+        mesh: MeshIdentityItem { digest: groups.mesh.digest, shape: groups.mesh.shape },
+        area: mesh_area(positions, triangles),
         tolerance: reading.tolerance(),
         groups: found.groups.iter().map(item).collect(),
         worst: found.worst(),
@@ -168,20 +174,45 @@ fn selected(reading: &MeshReading, select: &MeshSelectParam, distance: Option<f6
         Some(MeshGrow::Tolerance) => Some(Grow::Tolerance(distance.unwrap_or_else(|| reading.tolerance()))),
         Some(MeshGrow::Group) => Some(Grow::Group),
     };
-    let mut taken = vec![false; count];
+    if let Some([first, last]) = select.runs.iter().find(|[first, last]| first > last || *last as usize >= count) {
+        return Err(bad(cmd, format!("`select` names triangles {first} to {last}, and the mesh has {count}")));
+    }
+    // By a distance a selection grows over the surface of the seed's own group, so the seeds are taken group
+    // by group, and what one covered is remembered with its group.
+    let mut given = vec![false; count];
     for &[first, last] in &select.runs {
-        if first > last || last as usize >= count {
-            return Err(bad(cmd, format!("`select` names triangles {first} to {last}, and the mesh has {count}")));
+        if let Some(run) = given.get_mut(first as usize..=last as usize) {
+            run.fill(true);
         }
-        for seed in first..=last {
-            // One already grown over grows into the same.
-            if taken.get(seed as usize) == Some(&true) {
-                continue;
-            }
-            for t in by.map_or_else(|| vec![seed], |by| reading.grown(seed, by)) {
-                if let Some(taken) = taken.get_mut(t as usize) {
-                    *taken = true;
+    }
+    let mut seeds: Vec<(usize, u32)> = (0u32..).zip(&given).filter(|(_, given)| **given).map(|(seed, _)| (0, seed)).collect();
+    if matches!(by, Some(Grow::Tolerance(_))) {
+        let mut group_of = vec![usize::MAX; count];
+        for (g, group) in reading.groups().groups.iter().enumerate() {
+            for &t in &group.members {
+                if let Some(of) = group_of.get_mut(t as usize) {
+                    *of = g;
                 }
+            }
+        }
+        for (of, seed) in &mut seeds {
+            *of = group_of.get(*seed as usize).copied().unwrap_or(usize::MAX);
+        }
+        seeds.sort_unstable();
+    }
+    let mut taken = vec![false; count];
+    let mut grown_from = vec![None; count];
+    for (of, seed) in seeds {
+        // One already grown over from its own group grows into the same.
+        if grown_from.get(seed as usize) == Some(&Some(of)) {
+            continue;
+        }
+        if solidcraft_kernel::watch::cancelled() {
+            return Err(EngineError::Cancelled(cmd.into()));
+        }
+        for t in by.map_or_else(|| vec![seed], |by| reading.grown(seed, by)) {
+            if let (Some(taken), Some(from)) = (taken.get_mut(t as usize), grown_from.get_mut(t as usize)) {
+                (*taken, *from) = (true, Some(of));
             }
         }
     }

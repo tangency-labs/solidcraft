@@ -14,7 +14,7 @@ use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
 
-use crate::{MeshGroupAs, MeshGroupEdit, MeshGroups};
+use crate::{MeshGroupAs, MeshGroupEdit, MeshGroups, MeshIdentity};
 
 /// What Reconstruct made of a mesh.
 pub(crate) struct Reconstructed {
@@ -63,10 +63,12 @@ impl MeshReading {
         self.fitted.tolerance
     }
 
-    /// How many triangles were left as facets by hand, each a face of its own.
-    pub(crate) fn facets_by_hand(&self) -> usize {
+    /// How many of the solid's facets no edit asked for. Beside ones left by hand they are counted by the
+    /// mesh's triangles: one triangle is two facets of the solid where a corner lies on its side.
+    pub(crate) fn facets_unasked(&self, in_the_solid: usize) -> usize {
         use solidcraft_feature_mesh_fit::groups::State;
-        self.groups().groups.iter().filter(|g| g.state == State::Faceted).map(|g| g.members.len()).sum()
+        let by_hand = self.groups().groups.iter().any(|g| g.state == State::Faceted);
+        if by_hand { self.groups().facets_unasked } else { in_the_solid }
     }
 
     /// Why no solid can be made of these groups.
@@ -82,9 +84,9 @@ impl MeshReading {
     }
 
     /// Puts single triangles a `stroke` over the mesh left alone in `chosen`, or out of it, with those
-    /// around them.
-    pub fn without_strays(&self, chosen: &mut std::collections::BTreeSet<u32>, stroke: &[u32]) {
-        self.fitted.without_strays(chosen, stroke);
+    /// around them, where the stroke could have taken them (`reached`).
+    pub fn without_strays(&self, chosen: &mut std::collections::BTreeSet<u32>, stroke: &[u32], reached: impl Fn(u32) -> bool) {
+        self.fitted.without_strays(chosen, stroke, reached);
     }
 }
 
@@ -166,7 +168,7 @@ pub(crate) fn read(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, e
 
 /// One run, watched by this thread's watch.
 fn fit(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, edits: &[MeshGroupEdit]) -> Result<MeshReading, KernelError> {
-    let edits = edits.iter().map(|e| edit(e, triangles.len())).collect::<Result<Vec<Edit>, KernelError>>()?;
+    let edits: Vec<Edit> = edits.iter().map(edit).collect();
     let points: Vec<[f64; 3]> = positions.iter().map(|p| [p.x, p.y, p.z]).collect();
     // The kernel's watch is this thread's; the fitter asks it from the pool's threads too.
     let watching = solidcraft_kernel::watch::current();
@@ -212,18 +214,8 @@ fn fit(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, edits: &[Mesh
     }
 }
 
-/// `edit`, its runs of triangles read one by one, of a mesh of `count` triangles.
-fn edit(edit: &MeshGroupEdit, count: usize) -> Result<Edit, KernelError> {
-    let mut triangles = Vec::new();
-    for &[first, last] in &edit.runs {
-        if first > last || usize::try_from(last).map_or(true, |l| l >= count) {
-            return Err(KernelError::Invalid(format!("a group names triangles {first} to {last}, and the mesh has {count}")));
-        }
-        triangles.extend(first..=last);
-        if triangles.len() > count {
-            return Err(KernelError::Invalid("a group names a triangle twice".into()));
-        }
-    }
+/// `edit` as the fitter takes it.
+fn edit(edit: &MeshGroupEdit) -> Edit {
     let wanted = match edit.wanted {
         MeshGroupAs::Fit => Wanted::Fit,
         MeshGroupAs::Plane => Wanted::On(Kind::Plane),
@@ -233,7 +225,7 @@ fn edit(edit: &MeshGroupEdit, count: usize) -> Result<Edit, KernelError> {
         MeshGroupAs::Torus => Wanted::On(Kind::Torus),
         MeshGroupAs::Facets => Wanted::Facets,
     };
-    Ok(Edit { members: triangles, wanted })
+    Edit { runs: edit.runs.clone(), wanted }
 }
 
 /// Digest of all a run is made from.
@@ -269,39 +261,45 @@ pub fn runs(triangles: &[u32]) -> Vec<[u32; 2]> {
     runs
 }
 
-/// Digest of a mesh's triangles by their corners' numbers: what a move of the mesh keeps.
-#[must_use]
-pub fn triangles_digest(triangles: &[[u32; 3]]) -> String {
-    crate::lineage::mesh_digest(&[], triangles)
-}
-
 /// The area of a mesh (mm²).
 #[must_use]
 pub fn mesh_area(positions: &[Vec3], triangles: &[[u32; 3]]) -> f64 {
-    let corner = |i: u32| usize::try_from(i).ok().and_then(|i| positions.get(i)).copied();
-    let corners = triangles.iter().filter_map(|&[a, b, c]| Some([corner(a)?, corner(b)?, corner(c)?]));
-    corners.map(|t| cad_geom::retained_triangle::area_and_signed_volume6(t, Vec3::new(0.0, 0.0, 0.0)).0).sum()
+    cad_geom::triangle_groups::area(positions, triangles)
 }
 
-/// How far the area of a mesh that only moved may be off, over the area: the rounding of the move.
-const SAME_AREA: f64 = 1e-6;
+impl MeshIdentity {
+    /// The mesh `triangles` over `positions`.
+    #[must_use]
+    pub fn of(positions: &[Vec3], triangles: &[[u32; 3]]) -> Self {
+        Self { digest: crate::lineage::mesh_digest(&[], triangles), shape: cad_geom::mesh_shape::shape(positions, triangles) }
+    }
 
-/// The edits of `groups`, if the mesh is the one they were made on: the same triangles over the same
-/// corners, wherever it stands now.
+    /// The mesh a conversion groups: as [`MeshIdentity::of`], or the repaired one when `repair` says so.
+    ///
+    /// # Errors
+    /// A mesh the repair refuses.
+    pub fn converted(positions: &[Vec3], triangles: &[[u32; 3]], repair: bool) -> crate::Result<Self> {
+        if repair {
+            let (positions, triangles) = crate::eval::repaired_mesh(positions, triangles)?;
+            return Ok(Self::of(&positions, &triangles));
+        }
+        Ok(Self::of(positions, triangles))
+    }
+
+    /// Whether both are one mesh, wherever it stands: the same triangle list in the same shape.
+    #[must_use]
+    pub fn is_of(&self, other: &Self) -> bool {
+        self.digest == other.digest && cad_geom::mesh_shape::same_shape(&self.shape, &other.shape)
+    }
+}
+
+/// The edits of `groups`, if the mesh is the one they were made on, wherever it stands now.
 ///
 /// # Errors
 /// The mesh is another one.
 pub fn edits_of<'g>(groups: &'g MeshGroups, positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<&'g [MeshGroupEdit], KernelError> {
-    let now = MeshGroups { mesh: triangles_digest(triangles), area: mesh_area(positions, triangles), edits: Vec::new() };
-    if groups.is_of(&now) { Ok(&groups.edits) } else { Err(KernelError::Invalid(MESH_CHANGED.into())) }
-}
-
-impl MeshGroups {
-    /// Whether both are of one mesh, wherever it stands.
-    #[must_use]
-    pub fn is_of(&self, other: &Self) -> bool {
-        self.mesh == other.mesh && (self.area - other.area).abs() <= SAME_AREA * other.area
-    }
+    let same = groups.mesh.is_of(&MeshIdentity::of(positions, triangles));
+    if same { Ok(&groups.edits) } else { Err(KernelError::Invalid(MESH_CHANGED.into())) }
 }
 
 /// Why a conversion with face groups made by hand is refused after its mesh became another one.
