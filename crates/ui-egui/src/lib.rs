@@ -7204,6 +7204,7 @@ impl SolveApp {
         agent_cursor::step(self, ctx);
         if fresh_input {
             browser::eye_drag_frame(self, ctx);
+            timeline::marker_drag_frame(self, ctx);
         } else {
             semantic_content::ensure_session(self, ctx);
         }

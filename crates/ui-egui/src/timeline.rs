@@ -14,6 +14,7 @@ use solidcraft_engine::schema::edit::PlaybackAction;
 use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
+use crate::undo_merge::GestureStart;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
@@ -52,6 +53,37 @@ pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryT
     };
     let params = if position < n { json!({"position":position}) } else { json!({}) };
     let _ = app.run_heavy("timeline.roll_to", params);
+}
+
+/// A drag of the history marker rolls the model as it goes (#24323), and is one undo step: called
+/// before each of its rolls, this notes where the undo history was before the first.
+pub(crate) fn note_marker_drag(app: &SolveApp, ctx: &egui::Context) {
+    let uid = app.session.uid;
+    ctx.data_mut(|d| {
+        if d.get_temp::<(u64, GestureStart)>(marker_drag_id()).is_none_or(|(session, _)| session != uid) {
+            d.insert_temp(marker_drag_id(), (uid, GestureStart::of(&app.session.undo)));
+        }
+    });
+}
+
+/// Once the button is up and every roll has landed, the steps a marker drag made become one.
+/// Runs every frame, so a release is never missed.
+pub(crate) fn marker_drag_frame(app: &mut SolveApp, ctx: &egui::Context) {
+    if ctx.input(|i| i.pointer.primary_down()) || app.deferred.is_some() || !app.deferred_queue.is_empty() {
+        return;
+    }
+    let Some((session, start)) = ctx.data(|d| d.get_temp::<(u64, GestureStart)>(marker_drag_id())) else { return };
+    ctx.data_mut(|d| d.remove::<(u64, GestureStart)>(marker_drag_id()));
+    // Anything else done before the last roll landed keeps its own step.
+    let rolls = |step: &solidcraft_engine::Snapshot| step.label == "Roll History Marker";
+    let only_rolls = start.first_step(&app.session.undo).is_some_and(|first| app.session.undo.iter().skip_while(|s| s.id != first.id).all(rolls));
+    if session == app.session.uid && only_rolls {
+        start.fold(&mut app.session.undo);
+    }
+}
+
+fn marker_drag_id() -> egui::Id {
+    egui::Id::unique("sc_marker_drag")
 }
 
 /// Where a step control (not Play) takes the marker from `marker`, or `None` when it keeps it.
@@ -2146,6 +2178,7 @@ fn timeline_strip(app: &mut SolveApp, ui: &mut egui::Ui, floating: bool, x: f32)
             }
             history_bar::Action::Seek { slot, before } => {
                 let slot = position(slot, before);
+                note_marker_drag(app, ui.ctx());
                 let _ = app.run_heavy("timeline.roll_to", if slot >= n { json!({}) } else { json!({ "position": slot }) });
             }
             // Crossing the marker rolls the feature back or forward, in the same step.
@@ -5344,6 +5377,44 @@ mod tests {
             h.step(&json!({"click":{"handle":"history:last"}})).unwrap();
             h.settle();
             assert_eq!(h.app.session.doc.marker, None);
+        }
+    }
+    /// One drag of the history marker is one undo step, however many slots it rolls across, in
+    /// both strips that roll as it goes.
+    #[test]
+    fn one_drag_of_the_history_marker_is_one_undo_step() {
+        for two_d in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.timeline_2d = two_d;
+            for _ in 0..3 {
+                h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})).unwrap();
+            }
+            h.settle();
+            h.frames(4);
+            let (from, to) = if two_d {
+                let head = crate::scenario::handle_at("timeline_2d:marker_head").unwrap();
+                let first = crate::scenario::handle_at("timeline_2d:Box1").unwrap();
+                (head, egui::pos2(first.x - 20.0, head.y))
+            } else {
+                let marker = crate::scenario::rect_of("history:marker").unwrap().center();
+                let first = crate::scenario::handle_at("timeline:Box1").unwrap();
+                (marker, egui::pos2(first.x - 12.0, first.y))
+            };
+            let undo = h.app.session.undo.len();
+            // Crossing one slot at a time, as a hand does.
+            let mut steps = vec![json!([from.x, from.y])];
+            steps.extend((1..=20).map(|i| {
+                let at = from.lerp(to, i as f32 / 20.0);
+                json!([at.x, at.y])
+            }));
+            h.step(&json!({"drag": steps})).unwrap();
+            h.settle();
+            h.frames(4);
+            assert_eq!(h.app.session.doc.marker, Some(0), "2d={two_d}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "2d={two_d}: the drag is one step");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.doc.marker, None, "2d={two_d}: one Undo puts the marker back");
         }
     }
     /// A feature dropped just past the history marker is rolled back, and dropped just before it
