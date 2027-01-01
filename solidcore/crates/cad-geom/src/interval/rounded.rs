@@ -88,7 +88,7 @@ const PRODUCT_NORMAL_FLOOR: f64 = 1.5e-154;
 /// most of a G^n certificate's time. There it is computed on numbers scaled into the
 /// normal range, as the floating operations round it ([`widening_tiny`]). Every other `x`
 /// (0, a normal product, infinities, NaN) takes the expression itself.
-#[inline(always)]
+#[inline]
 fn widening(x: f64) -> f64 {
     let a = x.abs();
     if a >= WIDEN_TINY {
@@ -151,7 +151,7 @@ fn two_product(x: f64, y: f64) -> (f64, f64) {
 /// 2e-8): there it is the product of the factors scaled into the normal range, rounded once
 /// to the subnormal grid `2^-1074` scaled alike (ties to even; [`product_subnormal`]). Every
 /// other product is the floating one.
-#[inline(always)]
+#[inline]
 fn product(a: f64, b: f64) -> f64 {
     // Pure FP fast path avoids XMM->GPR `to_bits()` stalls for normal non-subnormal products
     // and exact zeros (NaN fails `>=` and `==` and falls through to `product_slow`).

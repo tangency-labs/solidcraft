@@ -170,7 +170,7 @@ pub struct GnDefFace<'a> {
     /// Small LRU/ring cache of proved `s`-only feet enclosures for [`partials_on`]: avoids
     /// re-running inner Krawczyk + series enclosures across outer Krawczyk iterations that
     /// keep the same midpoint `s` or identical `s` span.
-    enclosures: Vec<CachedEnclosure>,
+    enclosures: std::collections::VecDeque<CachedEnclosure>,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -203,15 +203,15 @@ impl GnDefs<'_> {
             {
                 if dp.state == 0 && sp.state != 0 {
                     *dp = *sp;
-                    *df = sf.clone();
+                    df.clone_from(sf);
                 }
             }
             for entry in &s.enclosures {
                 if !d.enclosures.iter().any(|e| e.key == entry.key) {
                     if d.enclosures.len() >= ENCLOSURE_CACHE_CAP {
-                        d.enclosures.remove(0);
+                        d.enclosures.pop_front();
                     }
-                    d.enclosures.push(entry.clone());
+                    d.enclosures.push_back(entry.clone());
                 }
             }
         }
@@ -451,7 +451,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             cells
         }),
         ends_cut: false,
-        enclosures: Vec::new(),
+        enclosures: std::collections::VecDeque::new(),
     })
 }
 
@@ -1078,9 +1078,9 @@ fn partials_on(
         let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
         let e_arc = Arc::new(e);
         if d.enclosures.len() >= ENCLOSURE_CACHE_CAP {
-            d.enclosures.remove(0);
+            d.enclosures.pop_front();
         }
-        d.enclosures.push(CachedEnclosure {
+        d.enclosures.push_back(CachedEnclosure {
             key: cache_key,
             enclosure: Arc::clone(&e_arc),
             crossed,
@@ -1091,9 +1091,9 @@ fn partials_on(
     let e = &*e_arc;
 
     let sum = match (&d.form, &mut d.area) {
-        (Some(form), _) => form_over(&e, form, d.n, t, lk)?,
-        (None, Some(cells)) => equal_area_over(k, cells, &e, d.n, d.r, t, lk)?,
-        (None, None) => arc_over(&e, t, lk, d.def.order() == 0, d.law.is_some())?,
+        (Some(form), _) => form_over(e, form, d.n, t, lk)?,
+        (None, Some(cells)) => equal_area_over(k, cells, e, d.n, d.r, t, lk)?,
+        (None, None) => arc_over(e, t, lk, d.def.order() == 0, d.law.is_some())?,
     };
 
     // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other

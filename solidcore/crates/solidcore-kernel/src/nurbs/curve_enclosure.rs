@@ -260,24 +260,34 @@ fn ders_basis_ivl_deg3(u: &[f64], k: usize, p: usize, x: Ivl, d: usize, out: &mu
     ndu[0] = Ivl::from(1.0);
     for j in 1..=p {
         let ji = j as isize;
-        left[j] = x - Ivl::from(knot(u, ki + 1 - ji));
-        right[j] = Ivl::from(knot(u, ki + ji)) - x;
+        if let Some(lj) = left.get_mut(j) {
+            *lj = x - Ivl::from(knot(u, ki + 1 - ji));
+        }
+        if let Some(rj) = right.get_mut(j) {
+            *rj = Ivl::from(knot(u, ki + ji)) - x;
+        }
         let mut saved = IZ;
         for r in 0..j {
             let ri = r as isize;
             let denom = Ivl::from(knot(u, ki + ri + 1)) - Ivl::from(knot(u, ki + 1 - ji + ri));
             let temp = if denom.lo > 0.0 || denom.hi < 0.0 {
                 let by = Ivl::checked(1.0 / denom.hi, 1.0 / denom.lo);
-                inv[j * stride + r] = by;
-                ndu[r * stride + (j - 1)] * by
+                if let Some(slot) = inv.get_mut(j * stride + r) {
+                    *slot = by;
+                }
+                at1(&ndu, r * stride + (j - 1), IZ) * by
             } else {
                 all_valid = false;
                 Ivl::whole()
             };
-            ndu[r * stride + j] = saved + right[r + 1] * temp;
-            saved = left[j - r] * temp;
+            if let Some(slot) = ndu.get_mut(r * stride + j) {
+                *slot = saved + at1(&right, r + 1, IZ) * temp;
+            }
+            saved = at1(&left, j - r, IZ) * temp;
         }
-        ndu[j * stride + j] = saved;
+        if let Some(slot) = ndu.get_mut(j * stride + j) {
+            *slot = saved;
+        }
     }
     if !all_valid {
         // Rare degenerate knot span: fall back to exact generic path with `Option<Ivl>`.
@@ -286,7 +296,7 @@ fn ders_basis_ivl_deg3(u: &[f64], k: usize, p: usize, x: Ivl, d: usize, out: &mu
     }
     for j in 0..=p {
         if let Some(slot) = out.get_mut(j) {
-            *slot = ndu[j * stride + p];
+            *slot = at1(&ndu, j * stride + p, IZ);
         }
     }
     let du = d.min(p);
@@ -304,9 +314,11 @@ fn ders_basis_ivl_deg3(u: &[f64], k: usize, p: usize, x: Ivl, d: usize, out: &mu
             let inv_row = (pk + 1) * stride;
             if r >= kk {
                 let rku = rk as usize;
-                let v = a[s1 * stride] * inv[inv_row + rku];
-                a[s2 * stride] = v;
-                dd = v * ndu[rku * stride + pk];
+                let v = at1(&a, s1 * stride, IZ) * at1(&inv, inv_row + rku, IZ);
+                if let Some(slot) = a.get_mut(s2 * stride) {
+                    *slot = v;
+                }
+                dd = v * at1(&ndu, rku * stride + pk, IZ);
             }
             let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
             let j2 = if (r as isize) - 1 <= pk as isize {
@@ -316,14 +328,19 @@ fn ders_basis_ivl_deg3(u: &[f64], k: usize, p: usize, x: Ivl, d: usize, out: &mu
             };
             for j in j1..=j2 {
                 let rkj = (rk + j as isize) as usize;
-                let v = (a[s1 * stride + j] - a[s1 * stride + (j - 1)]) * inv[inv_row + rkj];
-                a[s2 * stride + j] = v;
-                dd = dd + v * ndu[rkj * stride + pk];
+                let v = (at1(&a, s1 * stride + j, IZ) - at1(&a, s1 * stride + (j - 1), IZ))
+                    * at1(&inv, inv_row + rkj, IZ);
+                if let Some(slot) = a.get_mut(s2 * stride + j) {
+                    *slot = v;
+                }
+                dd = dd + v * at1(&ndu, rkj * stride + pk, IZ);
             }
             if r <= pk {
-                let v = (IZ - a[s1 * stride + (kk - 1)]) * inv[inv_row + r];
-                a[s2 * stride + kk] = v;
-                dd = dd + v * ndu[r * stride + pk];
+                let v = (IZ - at1(&a, s1 * stride + (kk - 1), IZ)) * at1(&inv, inv_row + r, IZ);
+                if let Some(slot) = a.get_mut(s2 * stride + kk) {
+                    *slot = v;
+                }
+                dd = dd + v * at1(&ndu, r * stride + pk, IZ);
             }
             if let Some(slot) = out.get_mut(kk * stride + r) {
                 *slot = dd;
@@ -737,22 +754,46 @@ enum CurveShift {
     Middle,
 }
 
-/// Cached `1 / s!` intervals matching `Ivl::from(1.0) / Ivl::from(f)` bit for bit.
-#[inline]
-fn inv_fact_table() -> &'static [Ivl; 17] {
-    static INV_FACT: std::sync::OnceLock<[Ivl; 17]> = std::sync::OnceLock::new();
-    INV_FACT.get_or_init(|| {
-        let mut tbl = [Ivl::from(1.0); 17];
-        let mut f = 1.0_f64;
-        for (s, slot) in tbl.iter_mut().enumerate() {
-            if s > 0 {
-                f *= s as f64;
-            }
-            *slot = Ivl::from(1.0) / Ivl::from(f);
-        }
-        tbl
-    })
+/// `Ivl::from(1.0) / Ivl::from(s! as f64)` for `0 <= s <= 16` (`1/16! ~= 4.78e-14 >> WIDEN_TINY`),
+/// bit-for-bit identical to runtime [`Ivl`] division.
+const fn inv_fact_at(s: usize) -> Ivl {
+    const WIDEN_REL: f64 = 2.3e-16;
+    const WIDEN_ABS: f64 = 1.0e-300;
+    let mut f = 1.0_f64;
+    let mut i = 1usize;
+    while i <= s {
+        f *= i as f64;
+        i += 1;
+    }
+    let q = 1.0 / f;
+    let w1 = q * WIDEN_REL + WIDEN_ABS;
+    let r_lo = q - w1;
+    let r_hi = q + w1;
+    let w_lo = r_lo * WIDEN_REL + WIDEN_ABS;
+    let w_hi = r_hi * WIDEN_REL + WIDEN_ABS;
+    Ivl::new(r_lo - w_lo, r_hi + w_hi)
 }
+
+/// Constant table of `Ivl::from(1.0) / Ivl::from(s! as f64)` for `s = 0..17`.
+const INV_FACT: [Ivl; 17] = [
+    inv_fact_at(0),
+    inv_fact_at(1),
+    inv_fact_at(2),
+    inv_fact_at(3),
+    inv_fact_at(4),
+    inv_fact_at(5),
+    inv_fact_at(6),
+    inv_fact_at(7),
+    inv_fact_at(8),
+    inv_fact_at(9),
+    inv_fact_at(10),
+    inv_fact_at(11),
+    inv_fact_at(12),
+    inv_fact_at(13),
+    inv_fact_at(14),
+    inv_fact_at(15),
+    inv_fact_at(16),
+];
 
 /// Evaluates one span `[a, b]` of [`derivs_over`] using a precomputed basis table `nb` at
 /// `m = 0.5 * (a + b)` and precomputed Taylor `steps` (when `compute_steps` is false).
@@ -837,7 +878,6 @@ fn derivs_over_span_with_basis(
     }
     if compute_steps {
         let dt = Ivl::new(a, b) - Ivl::from(m);
-        let inv_fact = inv_fact_table();
         // the Taylor steps `dt^s / s!`, shared by the derivatives
         let (mut pwr, mut f) = (Ivl::from(1.0), 1.0_f64);
         for (s, step) in steps.iter_mut().take(stride).enumerate() {
@@ -845,7 +885,7 @@ fn derivs_over_span_with_basis(
                 pwr = pwr * dt;
                 f *= s as f64;
             }
-            let inv = inv_fact
+            let inv = INV_FACT
                 .get(s)
                 .copied()
                 .unwrap_or_else(|| Ivl::from(1.0) / Ivl::from(f));
@@ -946,6 +986,10 @@ pub(crate) fn curve_derivs_over_into(
     derivs_over_into(cn, s, ld, piece, CurveShift::None, rd)
 }
 
+/// Return type of [`curve_plain_and_about_single_span`]: plain derivative enclosures, plus the
+/// midpoint and centred derivative enclosures when the midpoint is finite.
+pub(crate) type SingleSpanPlainAndAbout = (Vec<V3<Ivl>>, Option<([f64; 3], Vec<V3<Ivl>>)>);
+
 /// Evaluates `plain = curve_derivs_over(wn, s, ld, None)`, `middle = curve_derivs_over(wn, Ivl::from(s.mid()), 0, None)`,
 /// and `about = curve_derivs_over_about(wn, s, ld, None, c)` sharing the B-spline basis matrix
 /// `nb` and Taylor `steps` when `s` lies on a single span (`k0 == k1`). Returns `None` when
@@ -955,19 +999,19 @@ pub(crate) fn curve_plain_and_about_single_span(
     wn: &NurbsCurve,
     s: Ivl,
     ld: usize,
-) -> Result<Option<(Vec<V3<Ivl>>, Option<([f64; 3], Vec<V3<Ivl>>)>)>> {
+) -> Option<SingleSpanPlainAndAbout> {
     if s.lo >= s.hi {
-        return Ok(None);
+        return None;
     }
     let p = wn.p;
     let k0 = span(&wn.u, p, wn.n, s.lo);
     let k1 = span(&wn.u, p, wn.n, s.hi);
     if k0 != k1 || p > MAX_STACK_DEG || ld > MAX_STACK_DEG {
-        return Ok(None);
+        return None;
     }
     let ki = k0 as isize;
-    if !(knot(&wn.u, ki) < knot(&wn.u, ki + 1)) {
-        return Ok(None);
+    if knot(&wn.u, ki).partial_cmp(&knot(&wn.u, ki + 1)) != Some(core::cmp::Ordering::Less) {
+        return None;
     }
     let a = if k0 == p {
         s.lo
@@ -979,8 +1023,8 @@ pub(crate) fn curve_plain_and_about_single_span(
     } else {
         cmin(s.hi, knot(&wn.u, ki + 1))
     };
-    if a > b || a == b {
-        return Ok(None);
+    if a >= b {
+        return None;
     }
     let m = 0.5 * (a + b);
     // `s.mid()` is `0.5 * (s.lo + s.hi)`. Only reuse `nb` for `middle` when `m == s.mid()`
@@ -989,7 +1033,7 @@ pub(crate) fn curve_plain_and_about_single_span(
         || b.to_bits() != s.hi.to_bits()
         || span(&wn.u, p, wn.n, m) != k0
     {
-        return Ok(None);
+        return None;
     }
     let stride = p + 1;
     let mut nb = [IZ; MAX_STACK_DIM * MAX_STACK_DIM];
@@ -999,7 +1043,13 @@ pub(crate) fn curve_plain_and_about_single_span(
     let mut wv = [IZ; MAX_STACK_DIM];
     let mut cv = [VZ; MAX_STACK_DIM];
     let mut steps = [IZ; MAX_STACK_DIM];
-    let nb_slice = &mut nb[..stride * stride];
+    let nb_slice = nb.get_mut(..stride * stride)?;
+    let am_s = am.get_mut(..stride)?;
+    let wm_s = wm.get_mut(..stride)?;
+    let av_s = av.get_mut(..=ld)?;
+    let wv_s = wv.get_mut(..=ld)?;
+    let cv_s = cv.get_mut(..=ld)?;
+    let steps_s = steps.get_mut(..stride)?;
     ders_basis_ivl_into_slice(&wn.u, k0, p, Ivl::from(m), p, nb_slice);
 
     let mut plain = vec![VZ; ld + 1];
@@ -1013,37 +1063,40 @@ pub(crate) fn curve_plain_and_about_single_span(
         ld,
         CurveShift::None,
         nb_slice,
-        &mut am[..stride],
-        &mut wm[..stride],
-        &mut av[..ld + 1],
-        &mut wv[..ld + 1],
-        &mut cv[..ld + 1],
-        &mut steps[..stride],
+        am_s,
+        wm_s,
+        av_s,
+        wv_s,
+        cv_s,
+        steps_s,
         true,
         &mut plain,
         &mut first,
     );
 
-    // `middle` at `Ivl::from(m)` uses the exact same `nb_slice`, `am[..stride]`, `wm[..stride]`
+    // `middle` at `Ivl::from(m)` uses the exact same `nb_slice`, `am_s`, `wm_s`
     // just computed above! Only its `dt = Ivl::new(m, m) - Ivl::from(m)` Taylor step differs.
     let mut mid_steps = [IZ; MAX_STACK_DIM];
     let dt_mid = Ivl::new(m, m) - Ivl::from(m);
-    let inv_fact = inv_fact_table();
     let mut pwr = Ivl::from(1.0);
     for (idx, step) in mid_steps.iter_mut().take(stride).enumerate() {
         if idx > 0 {
             pwr = pwr * dt_mid;
         }
-        *step = pwr * inv_fact[idx];
+        let inv = INV_FACT.get(idx).copied().unwrap_or(IZ);
+        *step = pwr * inv;
     }
     let (mut mx, mut my, mut mz, mut mw) = (IZ, IZ, IZ, IZ);
-    for j in 0..=p {
-        let c = mid_steps[j];
-        let aj = am[j];
+    for ((&c, &aj), &wj) in mid_steps
+        .iter()
+        .take(stride)
+        .zip(am_s.iter())
+        .zip(wm_s.iter())
+    {
         mx = mx + aj.x * c;
         my = my + aj.y * c;
         mz = mz + aj.z * c;
-        mw = mw + wm[j] * c;
+        mw = mw + wj * c;
     }
     let by_mw = ivl_reciprocal(mw);
     let mid_pt = V3 {
@@ -1053,9 +1106,9 @@ pub(crate) fn curve_plain_and_about_single_span(
     };
     let c = [mid_pt.x.mid(), mid_pt.y.mid(), mid_pt.z.mid()];
     if !c.iter().all(|x| x.is_finite()) {
-        return Ok(Some((plain, None)));
+        return Some((plain, None));
     }
-    // `about` reuses BOTH `nb_slice` AND `steps[..stride]` (zero basis or Taylor recomputation!).
+    // `about` reuses BOTH `nb_slice` AND `steps_s` (zero basis or Taylor recomputation!).
     let mut about = vec![VZ; ld + 1];
     let mut first_about = true;
     derivs_over_span_with_basis(
@@ -1067,17 +1120,17 @@ pub(crate) fn curve_plain_and_about_single_span(
         ld,
         CurveShift::About(c),
         nb_slice,
-        &mut am[..stride],
-        &mut wm[..stride],
-        &mut av[..ld + 1],
-        &mut wv[..ld + 1],
-        &mut cv[..ld + 1],
-        &mut steps[..stride],
+        am_s,
+        wm_s,
+        av_s,
+        wv_s,
+        cv_s,
+        steps_s,
         false,
         &mut about,
         &mut first_about,
     );
-    Ok(Some((plain, Some((c, about)))))
+    Some((plain, Some((c, about))))
 }
 
 /// [`curve_derivs_over`], the quotient taken about the point `shift` names.
@@ -1162,7 +1215,10 @@ fn derivs_over_into(
         ));
     };
     let mut first = true;
-    let rd = &mut rd[..ld_len];
+    let rd = match rd.split_at_mut_checked(ld_len) {
+        Some((head, _)) => head,
+        None => rd,
+    };
     rd.fill(VZ);
 
     let mut run_spans = |nb: &mut [Ivl],
@@ -1642,6 +1698,161 @@ mod tests {
             let centred = curve_derivs_over_centred(&cn, Ivl::new(0.1, 0.4), d, None).unwrap();
             assert_eq!(centred.len(), d + 1);
             assert!(centred[0].x.is_finite() && centred[1].x.lo > 0.0);
+        }
+    }
+
+    #[test]
+    fn inv_fact_const_matches_interval_division_bit_for_bit() {
+        let mut f = 1.0_f64;
+        for (s, &got) in INV_FACT.iter().enumerate() {
+            if s > 0 {
+                f *= s as f64;
+            }
+            let want = Ivl::from(1.0) / Ivl::from(f);
+            assert_eq!(got.lo.to_bits(), want.lo.to_bits(), "lo mismatch at s={s}");
+            assert_eq!(got.hi.to_bits(), want.hi.to_bits(), "hi mismatch at s={s}");
+        }
+    }
+
+    #[test]
+    fn curve_plain_and_about_single_span_matches_three_calls_bit_for_bit() {
+        let eq_v3 = |a: &[V3<Ivl>], b: &[V3<Ivl>], label: &str| {
+            assert_eq!(a.len(), b.len(), "{label}: len");
+            for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+                assert_eq!(x.x.lo.to_bits(), y.x.lo.to_bits(), "{label}[{i}].x.lo");
+                assert_eq!(x.x.hi.to_bits(), y.x.hi.to_bits(), "{label}[{i}].x.hi");
+                assert_eq!(x.y.lo.to_bits(), y.y.lo.to_bits(), "{label}[{i}].y.lo");
+                assert_eq!(x.y.hi.to_bits(), y.y.hi.to_bits(), "{label}[{i}].y.hi");
+                assert_eq!(x.z.lo.to_bits(), y.z.lo.to_bits(), "{label}[{i}].z.lo");
+                assert_eq!(x.z.hi.to_bits(), y.z.hi.to_bits(), "{label}[{i}].z.hi");
+            }
+        };
+
+        // Single-span polynomial cubic on [0, 1].
+        let poly_single = NurbsCurve {
+            p: 3,
+            n: 4,
+            u: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, 1.2, 2.5, -0.3, 1.0, 3.1, 1.8, 0.9, 1.0, 4.7, -0.6, 1.4, 1.0,
+            ],
+        };
+        // Single-span rational quadratic quarter-circle-like arc on [0, 1].
+        let w1 = core::f64::consts::FRAC_1_SQRT_2;
+        let rat_single = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: vec![
+                10.0,
+                0.0,
+                1.0,
+                1.0,
+                10.0 * w1,
+                10.0 * w1,
+                1.5 * w1,
+                w1,
+                0.0,
+                10.0,
+                2.0,
+                1.0,
+            ],
+        };
+        // Two-span polynomial cubic ([0, 0.5] and [0.5, 1.0]).
+        let poly_two = NurbsCurve {
+            p: 3,
+            n: 5,
+            u: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, 1.2, 2.5, -0.3, 1.0, 3.1, 1.8, 0.9, 1.0, 4.7, -0.6, 1.4, 1.0,
+                6.0, 0.5, 2.2, 1.0,
+            ],
+        };
+        // Two-span rational quadratic with non-unit weights.
+        let w3 = 0.85_f64;
+        let rat_two = NurbsCurve {
+            p: 2,
+            n: 5,
+            u: vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+            pw: vec![
+                10.0,
+                0.0,
+                1.0,
+                1.0,
+                10.0 * w1,
+                10.0 * w1,
+                1.5 * w1,
+                w1,
+                0.0,
+                10.0,
+                2.0,
+                1.0,
+                -8.0 * w3,
+                10.0 * w3,
+                2.5 * w3,
+                w3,
+                -10.0,
+                0.0,
+                3.0,
+                1.0,
+            ],
+        };
+
+        let check_single = |name: &str, cn: &NurbsCurve, spans: &[(&str, Ivl)]| {
+            for &(span_name, s) in spans {
+                for ld in [0usize, 1, 2, 3] {
+                    let label = format!("{name}/{span_name}/ld={ld}");
+                    let (got_plain, got_maybe_about) = curve_plain_and_about_single_span(cn, s, ld)
+                        .unwrap_or_else(|| panic!("{label}: expected Some on single span"));
+                    let want_plain = curve_derivs_over(cn, s, ld, None).unwrap();
+                    eq_v3(&got_plain, &want_plain, &format!("{label}: plain"));
+
+                    let want_mid = curve_derivs_over(cn, Ivl::from(s.mid()), 0, None).unwrap();
+                    let want_c = [
+                        want_mid[0].x.mid(),
+                        want_mid[0].y.mid(),
+                        want_mid[0].z.mid(),
+                    ];
+                    let (got_c, got_about) = got_maybe_about
+                        .unwrap_or_else(|| panic!("{label}: expected finite midpoint"));
+                    for axis in 0..3 {
+                        assert_eq!(
+                            got_c[axis].to_bits(),
+                            want_c[axis].to_bits(),
+                            "{label}: mid[{axis}]"
+                        );
+                    }
+                    let want_about = curve_derivs_over_about(cn, s, ld, None, want_c).unwrap();
+                    eq_v3(&got_about, &want_about, &format!("{label}: about"));
+                }
+            }
+        };
+
+        check_single(
+            "poly_single",
+            &poly_single,
+            &[("whole", Ivl::new(0.0, 1.0)), ("sub", Ivl::new(0.18, 0.73))],
+        );
+        check_single(
+            "rat_single",
+            &rat_single,
+            &[("whole", Ivl::new(0.0, 1.0)), ("sub", Ivl::new(0.18, 0.73))],
+        );
+        for (name, cn) in [("poly_two", &poly_two), ("rat_two", &rat_two)] {
+            check_single(
+                name,
+                cn,
+                &[
+                    ("sub_first", Ivl::new(0.12, 0.37)),
+                    ("whole_second", Ivl::new(0.5, 1.0)),
+                    ("sub_second", Ivl::new(0.6, 0.85)),
+                ],
+            );
+            // Multi-span returns None so the caller falls back to the general path.
+            assert!(
+                curve_plain_and_about_single_span(cn, Ivl::new(0.25, 0.75), 2).is_none(),
+                "{name}: multi-span should return None"
+            );
         }
     }
 }

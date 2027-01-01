@@ -185,6 +185,7 @@ impl Bernstein2 {
     ///
     /// `InvalidInput` when a degree of the product exceeds [`MAX_DEGREE`].
     pub fn mul(&self, other: &Self, b: &Binomials) -> Result<Self> {
+        const STACK_SCALED: usize = 1024;
         let (du, dv) = (self.du + other.du, self.dv + other.dv);
         if du > MAX_DEGREE || dv > MAX_DEGREE {
             return Err(invalid("Bernstein product degree too large"));
@@ -195,19 +196,18 @@ impl Bernstein2 {
 
         // Pre-scale both factors' coefficients (`c * C(du, i) * C(dv, j)`, in that exact
         // multiplication order) using direct row slices. Small/medium factors stay on the stack.
-        const STACK_SCALED: usize = 1024;
         let mut a_stack = [0.0_f64; STACK_SCALED];
         let mut b_stack = [0.0_f64; STACK_SCALED];
         let mut a_heap = Vec::new();
         let mut b_heap = Vec::new();
-        let a_scaled: &mut [f64] = if self.c.len() <= STACK_SCALED {
-            &mut a_stack[..self.c.len()]
+        let a_scaled: &mut [f64] = if let Some(s) = a_stack.get_mut(..self.c.len()) {
+            s
         } else {
             a_heap.resize(self.c.len(), 0.0);
             &mut a_heap
         };
-        let b_scaled: &mut [f64] = if other.c.len() <= STACK_SCALED {
-            &mut b_stack[..other.c.len()]
+        let b_scaled: &mut [f64] = if let Some(s) = b_stack.get_mut(..other.c.len()) {
+            s
         } else {
             b_heap.resize(other.c.len(), 0.0);
             &mut b_heap
@@ -215,32 +215,34 @@ impl Bernstein2 {
 
         let row_au = b.row(self.du);
         let row_av = b.row(self.dv);
-        for (ia, (ra, dst_row)) in self
-            .c
-            .chunks_exact(width_a)
-            .zip(a_scaled.chunks_exact_mut(width_a))
-            .enumerate()
-        {
+        for ia in 0..=self.du {
             let bu = row_au.get(ia).copied().unwrap_or(0.0);
-            for ((dst, &x), &bv) in dst_row.iter_mut().zip(ra).zip(row_av) {
-                *dst = x * bu * bv;
+            let start = ia * width_a;
+            if let (Some(ra), Some(dst_row)) = (
+                self.c.get(start..start + width_a),
+                a_scaled.get_mut(start..start + width_a),
+            ) {
+                for ((dst, &x), &bv) in dst_row.iter_mut().zip(ra).zip(row_av) {
+                    *dst = x * bu * bv;
+                }
             }
         }
 
         let row_bu = b.row(other.du);
         let row_bv = b.row(other.dv);
         let mut other_all_finite = true;
-        for (ib, (rb, dst_row)) in other
-            .c
-            .chunks_exact(width_b)
-            .zip(b_scaled.chunks_exact_mut(width_b))
-            .enumerate()
-        {
+        for ib in 0..=other.du {
             let bu = row_bu.get(ib).copied().unwrap_or(0.0);
-            for ((dst, &y), &bv) in dst_row.iter_mut().zip(rb).zip(row_bv) {
-                let s = y * bu * bv;
-                other_all_finite &= s.is_finite();
-                *dst = s;
+            let start = ib * width_b;
+            if let (Some(rb), Some(dst_row)) = (
+                other.c.get(start..start + width_b),
+                b_scaled.get_mut(start..start + width_b),
+            ) {
+                for ((dst, &y), &bv) in dst_row.iter_mut().zip(rb).zip(row_bv) {
+                    let s = y * bu * bv;
+                    other_all_finite &= s.is_finite();
+                    *dst = s;
+                }
             }
         }
 
@@ -252,57 +254,85 @@ impl Bernstein2 {
         // Compute one output row `i` at a time in a stack-resident L1D buffer, walking `ia`
         // (and `ja` within each `(ia, ib)` pair) in strictly increasing order so every cell's
         // floating-point addition order is bit-for-bit identical to the reference loop.
-        for (i, out_row) in out.chunks_exact_mut(out_width).enumerate() {
-            let acc = &mut row_acc[..out_width];
+        for i in 0..=du {
+            let Some(acc) = row_acc.get_mut(..out_width) else {
+                continue;
+            };
             acc.fill(0.0);
             let ia_lo = i.saturating_sub(other.du);
             let ia_hi = i.min(self.du);
             for ia in ia_lo..=ia_hi {
                 let ib = i - ia;
-                let ra = &a_scaled[ia * width_a..(ia + 1) * width_a];
-                let rb = &b_scaled[ib * width_b..(ib + 1) * width_b];
+                let (Some(ra), Some(rb)) = (
+                    a_scaled.get(ia * width_a..(ia + 1) * width_a),
+                    b_scaled.get(ib * width_b..(ib + 1) * width_b),
+                ) else {
+                    continue;
+                };
                 let mut ja = 0;
                 if width_b >= 4 {
-                    while ja + 4 <= width_a {
-                        let (x0, x1, x2, x3) = (ra[ja], ra[ja + 1], ra[ja + 2], ra[ja + 3]);
-                        if other_all_finite && x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 {
-                            ja += 4;
-                            continue;
-                        }
-                        acc[ja] += x0 * rb[0];
-                        acc[ja + 1] = (acc[ja + 1] + x0 * rb[1]) + x1 * rb[0];
-                        acc[ja + 2] = ((acc[ja + 2] + x0 * rb[2]) + x1 * rb[1]) + x2 * rb[0];
-                        let dst = &mut acc[ja + 3..ja + width_b];
-                        let r0 = &rb[3..width_b];
-                        let r1 = &rb[2..width_b - 1];
-                        let r2 = &rb[1..width_b - 2];
-                        let r3 = &rb[0..width_b - 3];
-                        for ((((slot, &y0), &y1), &y2), &y3) in
-                            dst.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3)
+                    if let (
+                        Some(&[rb0, rb1, rb2]),
+                        Some(&[rb_m3, rb_m2, rb_m1]),
+                        Some(r0),
+                        Some(r1),
+                        Some(r2),
+                        Some(r3),
+                    ) = (
+                        rb.first_chunk::<3>(),
+                        rb.last_chunk::<3>(),
+                        rb.get(3..width_b),
+                        rb.get(2..width_b - 1),
+                        rb.get(1..width_b - 2),
+                        rb.get(0..width_b - 3),
+                    ) {
+                        while let Some(&[x0, x1, x2, x3]) =
+                            ra.get(ja..ja + 4).and_then(|s| s.first_chunk::<4>())
                         {
-                            *slot = (((*slot + x0 * y0) + x1 * y1) + x2 * y2) + x3 * y3;
+                            if other_all_finite && x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0
+                            {
+                                ja += 4;
+                                continue;
+                            }
+                            if let Some(a_win) = acc.get_mut(ja..ja + width_b + 3) {
+                                if let Some([a0, a1, a2]) = a_win.first_chunk_mut::<3>() {
+                                    *a0 += x0 * rb0;
+                                    *a1 = (*a1 + x0 * rb1) + x1 * rb0;
+                                    *a2 = ((*a2 + x0 * rb2) + x1 * rb1) + x2 * rb0;
+                                }
+                                if let Some(dst) = a_win.get_mut(3..width_b) {
+                                    for ((((slot, &y0), &y1), &y2), &y3) in
+                                        dst.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3)
+                                    {
+                                        *slot = (((*slot + x0 * y0) + x1 * y1) + x2 * y2) + x3 * y3;
+                                    }
+                                }
+                                if let Some([ae0, ae1, ae2]) = a_win.last_chunk_mut::<3>() {
+                                    *ae0 = ((*ae0 + x1 * rb_m1) + x2 * rb_m2) + x3 * rb_m3;
+                                    *ae1 = (*ae1 + x2 * rb_m1) + x3 * rb_m2;
+                                    *ae2 += x3 * rb_m1;
+                                }
+                            }
+                            ja += 4;
                         }
-                        let end = ja + width_b;
-                        acc[end] = ((acc[end] + x1 * rb[width_b - 1]) + x2 * rb[width_b - 2])
-                            + x3 * rb[width_b - 3];
-                        acc[end + 1] = (acc[end + 1] + x2 * rb[width_b - 1]) + x3 * rb[width_b - 2];
-                        acc[end + 2] += x3 * rb[width_b - 1];
-                        ja += 4;
                     }
                 }
-                while ja < width_a {
-                    let x = ra[ja];
+                while let Some(&x) = ra.get(ja) {
                     if !(other_all_finite && x == 0.0) {
-                        for (slot, &y) in acc[ja..ja + width_b].iter_mut().zip(rb) {
-                            *slot += x * y;
+                        if let Some(dst) = acc.get_mut(ja..ja + width_b) {
+                            for (slot, &y) in dst.iter_mut().zip(rb) {
+                                *slot += x * y;
+                            }
                         }
                     }
                     ja += 1;
                 }
             }
             let b_du_i = row_du.get(i).copied().unwrap_or(0.0);
-            for ((dst, &val), &b_dv_j) in out_row.iter_mut().zip(acc.iter()).zip(row_dv) {
-                *dst = val / (b_du_i * b_dv_j);
+            if let Some(out_row) = out.get_mut(i * out_width..(i + 1) * out_width) {
+                for ((dst, &val), &b_dv_j) in out_row.iter_mut().zip(acc.iter()).zip(row_dv) {
+                    *dst = val / (b_du_i * b_dv_j);
+                }
             }
         }
         Self::new(du, dv, out)
@@ -372,12 +402,16 @@ impl Bernstein2 {
         }
         let k = self.du as f64;
         let width = self.dv + 1;
-        let mut c = Vec::with_capacity(self.du * width);
+        let mut c = vec![0.0; self.du * width];
         for i in 0..self.du {
-            let a = &self.c[i * width..(i + 1) * width];
-            let b = &self.c[(i + 1) * width..(i + 2) * width];
-            for (&x, &y) in a.iter().zip(b) {
-                c.push(k * (y - x));
+            if let (Some(a), Some(b), Some(dst)) = (
+                self.c.get(i * width..(i + 1) * width),
+                self.c.get((i + 1) * width..(i + 2) * width),
+                c.get_mut(i * width..(i + 1) * width),
+            ) {
+                for ((out, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                    *out = k * (y - x);
+                }
             }
         }
         Self {
@@ -398,11 +432,12 @@ impl Bernstein2 {
             };
         }
         let k = self.dv as f64;
-        let mut c = Vec::with_capacity((self.du + 1) * self.dv);
+        let mut c = vec![0.0; (self.du + 1) * self.dv];
+        let mut dst = c.iter_mut();
         for r in self.rows() {
             for w in r.windows(2) {
-                if let [x, y] = *w {
-                    c.push(k * (y - x));
+                if let (&[x, y], Some(slot)) = (w, dst.next()) {
+                    *slot = k * (y - x);
                 }
             }
         }
@@ -491,12 +526,16 @@ impl Bernstein2 {
         let mut left = vec![0.0; self.c.len()];
         let mut right = vec![0.0; self.c.len()];
         let mut cur = [0.0_f64; MAX_DEGREE + 1];
-        for ((row, l_row), r_row) in self
-            .rows()
-            .zip(left.chunks_exact_mut(width))
-            .zip(right.chunks_exact_mut(width))
-        {
-            split_1d_into(row, t, &mut cur[..width], l_row, r_row);
+        if let Some(cur_slice) = cur.get_mut(..width) {
+            for (i, row) in self.rows().enumerate() {
+                let start = i * width;
+                if let (Some(l_row), Some(r_row)) = (
+                    left.get_mut(start..start + width),
+                    right.get_mut(start..start + width),
+                ) {
+                    split_1d_into(row, t, cur_slice, l_row, r_row);
+                }
+            }
         }
         (
             Self {
@@ -523,20 +562,27 @@ impl Bernstein2 {
         let mut cur = [0.0_f64; MAX_DEGREE + 1];
         let mut l_col = [0.0_f64; MAX_DEGREE + 1];
         let mut r_col = [0.0_f64; MAX_DEGREE + 1];
-        for j in 0..cols {
-            for i in 0..rows {
-                col[i] = self.c[i * cols + j];
-            }
-            split_1d_into(
-                &col[..rows],
-                t,
-                &mut cur[..rows],
-                &mut l_col[..rows],
-                &mut r_col[..rows],
-            );
-            for i in 0..rows {
-                left[i * cols + j] = l_col[i];
-                right[i * cols + j] = r_col[i];
+        if let (Some(col_s), Some(cur_s), Some(l_s), Some(r_s)) = (
+            col.get_mut(..rows),
+            cur.get_mut(..rows),
+            l_col.get_mut(..rows),
+            r_col.get_mut(..rows),
+        ) {
+            for j in 0..cols {
+                for (i, slot) in col_s.iter_mut().enumerate() {
+                    if let Some(&v) = self.c.get(i * cols + j) {
+                        *slot = v;
+                    }
+                }
+                split_1d_into(col_s, t, cur_s, l_s, r_s);
+                for (i, (&lv, &rv)) in l_s.iter().zip(r_s.iter()).enumerate() {
+                    if let Some(slot) = left.get_mut(i * cols + j) {
+                        *slot = lv;
+                    }
+                    if let Some(slot) = right.get_mut(i * cols + j) {
+                        *slot = rv;
+                    }
+                }
             }
         }
         (
@@ -646,17 +692,30 @@ impl Bernstein2 {
 /// without heap allocation (`left`, `right`, and `cur` all have length `c.len()`).
 fn split_1d_into(c: &[f64], t: f64, cur: &mut [f64], left: &mut [f64], right: &mut [f64]) {
     let n = c.len();
-    if n == 0 {
+    if n == 0 || cur.len() < n || left.len() < n || right.len() < n {
         return;
     }
-    cur.copy_from_slice(c);
+    for (dst, &src) in cur.iter_mut().zip(c) {
+        *dst = src;
+    }
     let one_minus_t = 1.0 - t;
-    for step in 0..n {
+    for (step, l_slot) in left.iter_mut().take(n).enumerate() {
         let len = n - step;
-        left[step] = cur[0];
-        right[len - 1] = cur[len - 1];
-        for i in 0..len - 1 {
-            cur[i] = one_minus_t * cur[i] + t * cur[i + 1];
+        if let Some(active) = cur.get_mut(..len) {
+            if let Some(&first) = active.first() {
+                *l_slot = first;
+            }
+            if let (Some(&last), Some(r_slot)) = (active.last(), right.get_mut(len - 1)) {
+                *r_slot = last;
+            }
+            for i in 0..len.saturating_sub(1) {
+                if let Some([a, b]) = active
+                    .get_mut(i..=i + 1)
+                    .and_then(|s| s.first_chunk_mut::<2>())
+                {
+                    *a = one_minus_t * *a + t * *b;
+                }
+            }
         }
     }
 }

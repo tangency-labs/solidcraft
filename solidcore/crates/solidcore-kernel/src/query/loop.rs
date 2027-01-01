@@ -343,28 +343,27 @@ pub(crate) fn contains_uv_point_with_topology(
                         ));
                     }
                     steps += 1;
-                    if heap_eus.is_empty() && stack_len < stack_eus.len() {
-                        stack_eus[stack_len] = cur;
-                        stack_len += 1;
-                    } else {
-                        if heap_eus.is_empty() {
-                            heap_eus.extend_from_slice(&stack_eus[..stack_len]);
+                    if heap_eus.is_empty() {
+                        if let Some(slot) = stack_eus.get_mut(stack_len) {
+                            *slot = cur;
+                            stack_len += 1;
+                        } else {
+                            heap_eus.extend_from_slice(&stack_eus);
+                            heap_eus.push(cur);
                         }
+                    } else {
                         heap_eus.push(cur);
                     }
-                    let next = b.edgeuse(cur)?.ccw.ok_or_else(|| {
-                        SolidError::invalid_input(
-                            "topology::loopuse",
-                            "loop use CCW chain does not close",
-                        )
-                    })?;
+                    let Some(next) = b.edgeuse(cur)?.ccw else {
+                        break;
+                    };
                     if next == start {
                         break;
                     }
                     cur = next;
                 }
                 if heap_eus.is_empty() {
-                    &stack_eus[..stack_len]
+                    stack_eus.get(..stack_len).unwrap_or(&[])
                 } else {
                     &heap_eus
                 }
@@ -3499,5 +3498,59 @@ mod tests {
         assert_eq!(calc_quad_num(o, Point3::new(-1.0, -1.0, 0.0)), 2);
         assert_eq!(calc_quad_num(o, Point3::new(1.0, -1.0, 0.0)), 3);
         assert_eq!(calc_quad_num(o, o), 0);
+    }
+
+    #[test]
+    fn null_terminated_ccw_square_still_classifies_loop_and_face() {
+        use crate::intersect::point_class::{PointClassType, PointClassification};
+        use crate::query::face::p2::{point_classify, PointClassifyOptions};
+
+        let k = Kernel::default();
+        let mut b = square(plane(), true, &[]);
+        // Clear the final edgeuse's `ccw` link so the loop ends in `None` instead of cycling back.
+        b.edgeuse_mut(EdgeuseId::from_index(3)).unwrap().ccw = None;
+
+        // Loop classifier: point on first edge still classifies as OnBoundary (not InvalidInput).
+        let on_edge = contains_uv_point_with_topology(
+            &k,
+            &mut QueryTopology::Prepared(&b),
+            LoopId::from_index(0),
+            None,
+            Point2::new(0.0, -5.0),
+            1e-6,
+            None,
+        )
+        .unwrap();
+        assert_eq!(on_edge.containment, PointContainment::OnBoundary);
+
+        // Face classifier without memoization on a complete [0, 1]^2 square whose final
+        // edgeuse has `ccw = None`: center classifies Face and corner classifies Vertex.
+        let mut fb = Brep::new();
+        let f = crate::query::face::p2::tests::square(&mut fb);
+        fb.edgeuse_mut(EdgeuseId::from_index(3)).unwrap().ccw = None;
+
+        let mut pc_center = PointClassification::new(1e-6);
+        point_classify(
+            &k,
+            &mut fb,
+            f,
+            Point2::new(0.5, 0.5),
+            &mut pc_center,
+            PointClassifyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pc_center.point_class(), PointClassType::Face);
+
+        let mut pc_corner = PointClassification::new(1e-6);
+        point_classify(
+            &k,
+            &mut fb,
+            f,
+            Point2::new(0.0, 0.0),
+            &mut pc_corner,
+            PointClassifyOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(pc_corner.point_class(), PointClassType::Vertex);
     }
 }

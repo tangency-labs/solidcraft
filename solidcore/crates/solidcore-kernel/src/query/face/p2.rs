@@ -2021,12 +2021,9 @@ fn point_classify_with_topology(
                                 if check_vertex(v)? {
                                     return Ok(());
                                 }
-                                let next = rec.ccw.ok_or_else(|| {
-                                    SolidError::invalid_input(
-                                        "topology::loopuse",
-                                        "loop use CCW chain does not close",
-                                    )
-                                })?;
+                                let Some(next) = rec.ccw else {
+                                    break;
+                                };
                                 if next == start {
                                     break;
                                 }

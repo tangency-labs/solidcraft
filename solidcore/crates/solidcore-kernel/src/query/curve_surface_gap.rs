@@ -1842,7 +1842,7 @@ fn psi_over(psi: &NurbsCurve, t: Ivl, ld: usize, [lo, hi]: [f64; 2]) -> Result<O
 /// overshoot past a side the curve is tangent to is of the order of `h^2` (#22037).
 fn uv_derivs_over(wn: &NurbsCurve, s: Ivl, ld: usize) -> Result<Vec<V3<Ivl>>> {
     let (plain, c, about) =
-        if let Some((plain, maybe_about)) = curve_plain_and_about_single_span(wn, s, ld)? {
+        if let Some((plain, maybe_about)) = curve_plain_and_about_single_span(wn, s, ld) {
             match maybe_about {
                 Some((c, about)) => (plain, c, about),
                 None => return Ok(plain),

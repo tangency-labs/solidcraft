@@ -2439,6 +2439,10 @@ type AheadMade<'d> = (
     crate::kernel::Counted,
 );
 
+/// Callback that computes one piece's enclosures on a worker's kernel.
+type AheadPieceWork<'a, 'd> =
+    &'a (dyn Fn(&Kernel, usize) -> Result<(AheadPiece, Option<GnDefs<'d>>)> + Sync + 'a);
+
 /// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
 /// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
 /// to [`pieces_ahead_batch`] from the piece the level needs next. A piece's enclosures read
@@ -2449,7 +2453,7 @@ type AheadMade<'d> = (
 struct PiecesAhead<'a, 'd> {
     k: &'a Kernel,
     /// A piece's enclosures on a worker's kernel.
-    work: &'a (dyn Fn(&Kernel, usize) -> Result<(AheadPiece, Option<GnDefs<'d>>)> + Sync + 'a),
+    work: AheadPieceWork<'a, 'd>,
     /// The level's pieces.
     pieces: usize,
     /// Whether pieces are worked out ahead (off once a batch is not).
@@ -2464,12 +2468,7 @@ impl<'a, 'd> PiecesAhead<'a, 'd> {
     /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
     /// ([`crate::beside::declines_within`]: a span worked out ahead beside others shares its
     /// pieces over the same workers, [`crate::beside::work_beside_within`]).
-    fn new(
-        k: &'a Kernel,
-        pieces: usize,
-        allowed: bool,
-        work: &'a (dyn Fn(&Kernel, usize) -> Result<(AheadPiece, Option<GnDefs<'d>>)> + Sync + 'a),
-    ) -> Self {
+    fn new(k: &'a Kernel, pieces: usize, allowed: bool, work: AheadPieceWork<'a, 'd>) -> Self {
         let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
             k,
