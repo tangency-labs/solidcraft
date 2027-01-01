@@ -363,7 +363,8 @@ impl Sketch {
 
     /// Frees the offset the constraints `new`, just added, are for the solver to position: its
     /// curves are no longer held where they were, and `report`, the solve before them, says of
-    /// each what it says of its source.
+    /// each what it says of its source. A corner follows the direction of its source curves too, so
+    /// it is determined only when they are.
     pub fn free_offsets_for(&mut self, new: &[String], report: &mut crate::SolveReport) -> Result<(), SketchError> {
         let solved = |sk: &Sketch| -> Vec<bool> { (0..sk.offsets.len()).map(|i| sk.offset_is_solved(i)).collect() };
         let now = solved(self);
@@ -378,15 +379,19 @@ impl Sketch {
         }
         self.refresh_offsets()?;
         for offset in freed.into_iter().filter_map(|i| self.offset_as_solved(i)) {
+            let mut corners = std::collections::BTreeMap::new();
             for piece in offset.pieces.iter() {
+                let curve = report.curve_determined.get(piece.source).copied().unwrap_or(false);
                 for (from, to) in [(piece.from, piece.start), (piece.to, piece.end)] {
-                    let determined = report.point_determined.get(from).copied().unwrap_or(false);
-                    if let Some(slot) = report.point_determined.get_mut(to) {
-                        *slot = determined;
-                    }
+                    let point = report.point_determined.get(from).copied().unwrap_or(false);
+                    *corners.entry(to).or_insert(true) &= curve && point;
                 }
-                let determined = report.curve_determined.get(piece.source).copied().unwrap_or(false);
                 if let Some(slot) = report.curve_determined.get_mut(piece.output) {
+                    *slot = curve;
+                }
+            }
+            for (corner, determined) in corners {
+                if let Some(slot) = report.point_determined.get_mut(corner) {
                     *slot = determined;
                 }
             }

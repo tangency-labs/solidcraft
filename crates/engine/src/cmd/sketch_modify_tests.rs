@@ -7899,6 +7899,20 @@ fn an_offset_side_takes_a_constraint_only_it_can_meet() {
     let id = sk.points.iter().find(|q| q.pos.dist(corner) < 1e-9).unwrap().id.clone();
     run(&mut s, "sketch.constraint.coincident", json!({"a": id, "b": p}));
     assert_eq!(["l1", "l2", "l3"].map(|id| ends(&s, id)), drawn);
+    // A fixed corner of the triangle doesn't fix the offset's corner beside it: it goes round the
+    // fixed one as the triangle turns, here onto the X axis.
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 2], [40, 9], [35, 37]], "closed": true, "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1.start"]}));
+    run(&mut s, "sketch.offset", json!({"curves": ["l1"], "distance": 3, "side": [-50, -50]}));
+    let sk = sketch(&s);
+    let fixed = Vec2::new(0.0, 2.0);
+    let corner = sk.points.iter().filter(|q| q.pos.dist(fixed) > 1e-6).min_by(|a, b| a.pos.dist(fixed).total_cmp(&b.pos.dist(fixed))).unwrap().id.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": corner, "b": "x"}));
+    let sk = sketch(&s);
+    assert!(sk.point(sk.point_index(&corner).unwrap()).unwrap().y.abs() < 1e-6, "the offset's corner is on the axis");
+    assert!(ends(&s, "l1").0.dist(fixed) < 1e-9, "the fixed corner stays");
 }
 
 #[test]
