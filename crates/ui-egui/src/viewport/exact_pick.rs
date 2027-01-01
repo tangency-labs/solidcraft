@@ -45,14 +45,7 @@ fn on_edge(body: &Body, index: usize, o: Vec3, d: Vec3, proj: &Proj, pos: Pos2) 
             if screen_box(proj, &bounds, REACH).is_some_and(|r| !r.contains(pos)) {
                 return None;
             }
-            // The projected box spans every possible foot on the view line. Keep
-            // only its forward part when the perspective eye is near the circle.
-            let [start, _, end] = cad_geom::affine::line_covering_box(o.into(), d.into(), bounds.min.into(), bounds.max.into())?;
-            if cad_geom::affine::distance_along(o.into(), d.into(), end) <= 0.0 {
-                return None;
-            }
-            let start = if cad_geom::affine::distance_along(o.into(), d.into(), start) < 0.0 { o } else { start.into() };
-            kernel::segment_closest(start, end.into(), body, kernel::Members::Edges(&[index])).ok()?.map(|hit| hit.to)
+            kernel::edge_closest_to_ray(body, index, o, d).ok().flatten()
         }
         _ => None,
     }

@@ -1,0 +1,1 @@
+blend: a seam edge put in where a blend merges two pieces of a round face is its exact curve, not a fit (tangency-labs/solidcore#3780)

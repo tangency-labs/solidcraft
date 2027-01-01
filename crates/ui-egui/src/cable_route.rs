@@ -131,6 +131,8 @@ pub(crate) struct CableDraft {
     pub flexible: bool,
     pub cut_length: f64,
     pub min_bend_radius: Option<f64>,
+    // Span and pick indices include the split. Only the parent can edit that first anchor.
+    pub inherited_start: bool,
     pub anchors: Vec<Anchor>,
     pub pick: Pick,
     pub virtual_radius: Option<f64>,
@@ -191,6 +193,7 @@ impl Default for CableDraft {
             flexible: true,
             cut_length: 100.0,
             min_bend_radius: None,
+            inherited_start: false,
             anchors: Vec::new(),
             pick: Pick::Point,
             virtual_radius: None,
@@ -268,7 +271,14 @@ pub(crate) fn open(app: &mut SolveApp, route: Option<u64>) {
         }
         draft.name.clone_from(&saved.name);
         draft.od = saved.od;
-        draft.anchors = r["anchors"].as_array().into_iter().flatten().zip(&saved.anchors).map(|(a, saved)| Anchor::listed(a, saved)).collect();
+        let Some(anchors) = app.session.doc.route_effective_anchors(saved) else {
+            return app.set_status(crate::tr!(app, "ui.cable.branch_start").to_owned(), true);
+        };
+        let Some(listed) = r["anchors"].as_array().filter(|rows| rows.len() == anchors.len()) else {
+            return app.set_status(crate::tr!(app, "cable.changed").to_owned(), true);
+        };
+        draft.inherited_start = saved.from.is_some();
+        draft.anchors = listed.iter().zip(&anchors).map(|(a, saved)| Anchor::listed(a, saved)).collect();
         draft.flexible = saved.lengths.is_some();
         if let Some(lengths) = &saved.lengths {
             draft.cut_length = lengths.iter().sum();
@@ -377,6 +387,7 @@ impl CableDraft {
             return;
         }
         match self.pick {
+            Pick::Replace(0) if self.inherited_start => return,
             Pick::Replace(i) => {
                 if let Some(a) = self.anchors.get_mut(i) {
                     a.point = Some(point);
@@ -413,6 +424,9 @@ impl CableDraft {
     }
 
     pub(crate) fn remove(&mut self, i: usize) {
+        if i == 0 && self.inherited_start {
+            return;
+        }
         if i < self.anchors.len() && !self.applying {
             if self.anchors.len() <= 2 {
                 self.split = None;
@@ -461,6 +475,9 @@ impl CableDraft {
     }
 
     pub(crate) fn drag_anchor(&mut self, index: usize, at: Vec3) {
+        if index == 0 && self.inherited_start {
+            return;
+        }
         if !self.applying && at.is_finite() && self.anchors.get(index).is_some_and(|a| a.point.is_some()) {
             self.before_drag.get_or_insert_with(|| self.anchors.clone());
             self.dragging = true;
@@ -597,7 +614,9 @@ impl CableDraft {
         }
         let switched = self.flexible != self.original.flexible;
         if self.route.is_none() || switched || self.anchors != self.original.anchors {
-            params["anchors"] = Value::Array(self.anchors.iter().enumerate().map(|(i, a)| a.params(self.flexible, i > 0 && i + 1 < n)).collect());
+            // route.edit keeps `from` when omitted and takes only the branch's own anchors.
+            let own = self.anchors.iter().enumerate().skip(usize::from(self.inherited_start));
+            params["anchors"] = Value::Array(own.map(|(i, a)| a.params(self.flexible, i > 0 && i + 1 < n)).collect());
         }
         if self.flexible {
             if let Some(lengths) = &self.split {
@@ -884,7 +903,9 @@ impl CableDraft {
             self.spans.clear();
             self.solved_lengths.clear();
             self.clear_report();
-            if self.anchors.iter().any(|a| a.point.is_none()) {
+            if self.inherited_start && self.anchors.first().is_some_and(|a| a.point.is_none()) {
+                self.error = Some(crate::tr!(app, "ui.cable.branch_start").to_owned());
+            } else if self.anchors.iter().any(|a| a.point.is_none()) {
                 self.error = Some(crate::tr!(app, "ui.cable.missing").to_owned());
             } else if self.anchors.len() >= 2 {
                 self.error = Some(crate::tr!(app, "ui.cable.short_section").to_owned());
@@ -999,6 +1020,8 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 match answer {
                     Ok(Answer::Show(preview)) => d.show(*preview),
+                    // This batch cannot overtake an earlier move held for a weld bead.
+                    Ok(Answer::Apply(_)) if crate::weld_wait::refuses(app) => {}
                     Ok(Answer::Apply(batch)) => match app.session.accept_commands(*batch) {
                         Ok(replies) => {
                             for (id, reply) in replies {

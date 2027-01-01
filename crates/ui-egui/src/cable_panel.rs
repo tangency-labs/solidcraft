@@ -256,8 +256,13 @@ pub(crate) fn anchors(host: &mut impl ToolBody, d: &mut CableDraft, units: &str,
         if let Some(p) = a.point {
             position = [p.x, p.y, p.z].map(|v| format_length(v, units, decimals)).join(", ");
             rows.push(Field::value("position", tr!("Position"), &position));
-        } else {
+        } else if i != 0 || !d.inherited_start {
             rows.push(Field::warning("missing", tr!("ui.cable.missing")));
+        }
+        if i == 0 && d.inherited_start {
+            rows.push(Field::hint("branch_start", tr!("ui.cable.branch_start")));
+            host.show([Field::reference_card(&id, &title, "component", a.point.is_none(), rows)]);
+            continue;
         }
         rows.push(Field::action("replace", if replacing { tr!("ui.cancel") } else { tr!("Replace") }, true, &mut replace).target(&target));
         if d.flexible {

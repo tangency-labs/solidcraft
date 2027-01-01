@@ -181,6 +181,8 @@ pub trait FacePicks: Backend {
     fn comb_edge_near(&self, body: &Self::Form, at: Vec3) -> Result<Option<(f64, usize)>, Self::Error>;
     /// The point of edge `edge` closest to `at`, exactly.
     fn edge_closest_point(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<Vec3>, Self::Error>;
+    /// The point on the trimmed edge nearest the ray from `origin` along `direction`.
+    fn edge_closest_to_ray(&self, body: &Self::Form, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<Vec3>, Self::Error>;
     /// The exact distance from `at` to edge `edge`'s own curve over its interval. `None` for a
     /// periodic face's own seam, a pole, or an edge that is not there.
     fn edge_distance(&self, body: &Self::Form, edge: usize, at: Vec3) -> Result<Option<f64>, Self::Error>;

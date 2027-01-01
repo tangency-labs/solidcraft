@@ -46,6 +46,9 @@ impl CableDrag {
             Some(((Grip::Anchor(i), point), screen(proj, point)?))
         });
         let (grip, at) = if let Some((anchor, _)) = crate::selection::nearest_glyph(handles, press, REACH) {
+            if draft.inherited_start && matches!(anchor.0, Grip::Anchor(0)) {
+                return None;
+            }
             anchor
         } else {
             if draft.busy || !draft.flexible || draft.spans.len() != draft.anchors.len().saturating_sub(1) {

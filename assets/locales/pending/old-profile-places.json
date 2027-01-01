@@ -1,0 +1,47 @@
+{
+  "en": {
+    "diagnostic.check_picked_area": "{steps}: check which area it uses: it may not be the same one as before. This design was saved by an old version that numbered areas of equal size differently.",
+    "diagnostic.check_picked_areas": "{steps}: check which areas these steps use: they may not be the same ones as before. This design was saved by an old version that numbered areas of equal size differently.",
+    "diagnostic.check_picked_areas_more": "{steps} and {count} more: check which areas these steps use: they may not be the same ones as before. This design was saved by an old version that numbered areas of equal size differently."
+  },
+  "ar": {
+    "diagnostic.check_picked_area": "{steps}: تحقّق من المساحة التي يستخدمها، فقد تكون غير المساحة السابقة. حُفظ هذا التصميم بإصدار قديم كان يرقّم المساحات المتساوية الحجم بطريقة مختلفة.",
+    "diagnostic.check_picked_areas": "{steps}: تحقّق من المساحات التي تستخدمها هذه الخطوات، فقد تكون غير المساحات السابقة. حُفظ هذا التصميم بإصدار قديم كان يرقّم المساحات المتساوية الحجم بطريقة مختلفة.",
+    "diagnostic.check_picked_areas_more": "{steps} و{count} أخرى: تحقّق من المساحات التي تستخدمها هذه الخطوات، فقد تكون غير المساحات السابقة. حُفظ هذا التصميم بإصدار قديم كان يرقّم المساحات المتساوية الحجم بطريقة مختلفة."
+  },
+  "de": {
+    "diagnostic.check_picked_area": "{steps}: Prüfen Sie, welche Fläche verwendet wird: Es kann eine andere sein als vorher. Diese Konstruktion wurde mit einer alten Version gespeichert, die gleich große Flächen anders nummerierte.",
+    "diagnostic.check_picked_areas": "{steps}: Prüfen Sie, welche Flächen diese Schritte verwenden: Es können andere sein als vorher. Diese Konstruktion wurde mit einer alten Version gespeichert, die gleich große Flächen anders nummerierte.",
+    "diagnostic.check_picked_areas_more": "{steps} und {count} weitere: Prüfen Sie, welche Flächen diese Schritte verwenden: Es können andere sein als vorher. Diese Konstruktion wurde mit einer alten Version gespeichert, die gleich große Flächen anders nummerierte."
+  },
+  "eu": {
+    "diagnostic.check_picked_area": "{steps}: egiaztatu zein eremu erabiltzen duen: baliteke lehengoa ez izatea. Diseinu hau bertsio zahar batek gorde zuen, tamaina bereko eremuak beste modu batera zenbatzen zituena.",
+    "diagnostic.check_picked_areas": "{steps}: egiaztatu zein eremu erabiltzen dituzten urrats hauek: baliteke lehengoak ez izatea. Diseinu hau bertsio zahar batek gorde zuen, tamaina bereko eremuak beste modu batera zenbatzen zituena.",
+    "diagnostic.check_picked_areas_more": "{steps} eta beste {count}: egiaztatu zein eremu erabiltzen dituzten urrats hauek: baliteke lehengoak ez izatea. Diseinu hau bertsio zahar batek gorde zuen, tamaina bereko eremuak beste modu batera zenbatzen zituena."
+  },
+  "he": {
+    "diagnostic.check_picked_area": "{steps}: יש לבדוק באיזה שטח נעשה שימוש: ייתכן שזה שטח אחר מאשר קודם. התכנון נשמר בגרסה ישנה שמספרה שטחים שווים בגודלם באופן שונה.",
+    "diagnostic.check_picked_areas": "{steps}: יש לבדוק באילו שטחים משתמשים השלבים האלה: ייתכן שאלה שטחים אחרים מאשר קודם. התכנון נשמר בגרסה ישנה שמספרה שטחים שווים בגודלם באופן שונה.",
+    "diagnostic.check_picked_areas_more": "{steps} ועוד {count}: יש לבדוק באילו שטחים משתמשים השלבים האלה: ייתכן שאלה שטחים אחרים מאשר קודם. התכנון נשמר בגרסה ישנה שמספרה שטחים שווים בגודלם באופן שונה."
+  },
+  "ja": {
+    "diagnostic.check_picked_area": "{steps}: 使用している領域を確認してください。以前とは別の領域になっている可能性があります。このデザインは、同じ大きさの領域に異なる番号を付けていた古いバージョンで保存されました。",
+    "diagnostic.check_picked_areas": "{steps}: これらのステップが使用している領域を確認してください。以前とは別の領域になっている可能性があります。このデザインは、同じ大きさの領域に異なる番号を付けていた古いバージョンで保存されました。",
+    "diagnostic.check_picked_areas_more": "{steps} 他 {count} 件: これらのステップが使用している領域を確認してください。以前とは別の領域になっている可能性があります。このデザインは、同じ大きさの領域に異なる番号を付けていた古いバージョンで保存されました。"
+  },
+  "ko": {
+    "diagnostic.check_picked_area": "{steps}: 어떤 영역을 사용하는지 확인하세요. 이전과 다른 영역일 수 있습니다. 이 디자인은 크기가 같은 영역에 번호를 다르게 매기던 이전 버전에서 저장되었습니다.",
+    "diagnostic.check_picked_areas": "{steps}: 이 단계들이 어떤 영역을 사용하는지 확인하세요. 이전과 다른 영역일 수 있습니다. 이 디자인은 크기가 같은 영역에 번호를 다르게 매기던 이전 버전에서 저장되었습니다.",
+    "diagnostic.check_picked_areas_more": "{steps} 외 {count}개: 이 단계들이 어떤 영역을 사용하는지 확인하세요. 이전과 다른 영역일 수 있습니다. 이 디자인은 크기가 같은 영역에 번호를 다르게 매기던 이전 버전에서 저장되었습니다."
+  },
+  "vi": {
+    "diagnostic.check_picked_area": "{steps}: hãy kiểm tra vùng đang được dùng: đó có thể là một vùng khác so với trước đây. Thiết kế này được lưu bằng một phiên bản cũ đánh số các vùng có cùng kích thước theo cách khác.",
+    "diagnostic.check_picked_areas": "{steps}: hãy kiểm tra các vùng mà những bước này đang dùng: đó có thể là những vùng khác so với trước đây. Thiết kế này được lưu bằng một phiên bản cũ đánh số các vùng có cùng kích thước theo cách khác.",
+    "diagnostic.check_picked_areas_more": "{steps} và {count} bước khác: hãy kiểm tra các vùng mà những bước này đang dùng: đó có thể là những vùng khác so với trước đây. Thiết kế này được lưu bằng một phiên bản cũ đánh số các vùng có cùng kích thước theo cách khác."
+  },
+  "zh": {
+    "diagnostic.check_picked_area": "{steps}：请检查它使用的是哪个区域，它可能与之前的区域不同。此设计由旧版本保存，该版本对大小相同的区域采用了不同的编号方式。",
+    "diagnostic.check_picked_areas": "{steps}：请检查这些步骤使用的是哪些区域，它们可能与之前的区域不同。此设计由旧版本保存，该版本对大小相同的区域采用了不同的编号方式。",
+    "diagnostic.check_picked_areas_more": "{steps} 等另外 {count} 个步骤：请检查这些步骤使用的是哪些区域，它们可能与之前的区域不同。此设计由旧版本保存，该版本对大小相同的区域采用了不同的编号方式。"
+  }
+}

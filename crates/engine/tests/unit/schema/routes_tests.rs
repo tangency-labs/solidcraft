@@ -9,10 +9,13 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn route_params_list_their_keys() {
-    assert_keys(input_schema_for::<RouteCreateParams>(), &["anchors", "cut_length", "guide", "lengths", "min_bend_radius", "name", "od", "section"]);
+    assert_keys(
+        input_schema_for::<RouteCreateParams>(),
+        &["anchors", "cut_length", "from", "guide", "lengths", "min_bend_radius", "name", "od", "section"],
+    );
     assert_keys(
         input_schema_for::<RouteEditParams>(),
-        &["anchors", "cut_length", "guide", "lengths", "min_bend_radius", "name", "od", "route", "section"],
+        &["anchors", "cut_length", "from", "guide", "lengths", "min_bend_radius", "name", "od", "route", "section"],
     );
     let list = input_schema_for::<RouteListParams>();
     assert_eq!(list.as_value()["type"], "object");
@@ -148,6 +151,31 @@ fn a_posed_anchor_or_guide_refuses_preview_and_pull_only_on_its_copy() {
     // A saved pose identical to the component's own transform is not a mismatch.
     s.doc_mut().assembly.poses[0].transform = solidcraft_doc::IDENTITY;
     assert_eq!(s.execute("route.preview", &json!({"route": "Path"})).unwrap()["length_mm"], 100.0);
+}
+
+#[test]
+fn route_branch_schema_accepts_parent_route_and_anchor_and_edit_null() {
+    let create = input_schema_for::<RouteCreateParams>();
+    let root = create.as_value();
+    let valid = json!({"from": {"route": "Trunk", "anchor": 1}, "anchors": [{"occurrence": "root", "point": [200, 0, 0]}]});
+    assert!(conforms(root, root, &valid), "{valid}");
+    let missing_anchor = json!({"from": {"route": "Trunk"}, "anchors": [{"occurrence": "root", "point": [200, 0, 0]}]});
+    assert!(!conforms(root, root, &missing_anchor));
+    let null_anchor = json!({"from": {"route": "Trunk", "anchor": null}, "anchors": [{"occurrence": "root", "point": [200, 0, 0]}]});
+    assert!(!conforms(root, root, &null_anchor));
+
+    let edit = input_schema_for::<RouteEditParams>();
+    let edit_root = edit.as_value();
+    for (example, expected_present, expected_some) in [
+        (json!({"route": 3}), false, false),
+        (json!({"route": 3, "from": null}), true, false),
+        (json!({"route": 3, "from": {"route": 1, "anchor": 2}}), true, true),
+    ] {
+        assert!(conforms(edit_root, edit_root, &example), "{example}");
+        let parsed = serde_json::from_value::<RouteEditParams>(example).unwrap();
+        assert_eq!(parsed.from.is_some(), expected_present);
+        assert_eq!(parsed.from.and_then(|v| v).is_some(), expected_some);
+    }
 }
 
 #[test]

@@ -7,7 +7,8 @@
 
 pub use solidcore_ops::bead::{
     AngleRange, BeadFace, BeadStop, BeadStretch, Between, Chain, CornerRead, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorner,
-    OutsideCorners, Placed, PlacedStop, Run, Size, StopCause, chain, chain_place, chain_point, chain_stretches, legs_and_throat, stretches,
+    OutsideCorners, Placed, PlacedStop, Run, Size, StopCause, ToeUnproved, chain, chain_place, chain_point, chain_stretches, legs_and_throat,
+    stretches,
 };
 use solidcore_record::Vec3;
 
@@ -15,6 +16,10 @@ use crate::body::Body;
 use crate::{KernelError, Result, guard};
 
 const WHAT: &str = "a weld bead";
+
+/// What [`weld_among`] gives: the weld's body, where its beads stop, its outside corners read back and
+/// its toes not proved on their faces.
+pub type BuiltAmong = (Body, Vec<PlacedStop>, Vec<CornerRead>, Vec<ToeUnproved>);
 
 fn kernel_error(e: solidcore_ops::Error) -> KernelError {
     match e {
@@ -115,7 +120,8 @@ pub fn run_stretches(body: &Body, run: &Run, face: BeadFace, max_angle: f64) -> 
 /// length; none: the whole edge) with `ends` at each span's ends, each run's bead only within its stretches in `within`
 /// (one per run, or none; `None`: the whole edge; [`run_stretches`]), two beads round an outside
 /// corner meeting as `corner` asks (wrapped round it or mitred, single corners as picked), with
-/// the outside corners of two beads where `corner` asks to read them. `body` is left as it was.
+/// the outside corners of two beads where `corner` asks to read them, and the runs with a toe built
+/// but not proved to lie on its face ([`ToeUnproved`]). `body` is left as it was.
 ///
 /// # Errors
 /// [`KernelError::Invalid`] for runs, sizes, spans or stretches the bead cannot take;
@@ -129,13 +135,13 @@ pub fn weld(
     within: &[Option<Vec<[f64; 2]>>],
     ends: [End; 2],
     corner: &OutsideCorners,
-) -> Result<(Body, Vec<CornerRead>)> {
+) -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
     let form = ops_of(body)?;
     let (ops, order) = &*form;
-    let (bead, reads, _) =
+    let (bead, reads, toes) =
         guard(WHAT, || solidcore_ops::bead::weld_body_within(ops, order, runs, face, spans, within, ends, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
-    Ok((Body::from_record(record)?, reads))
+    Ok((Body::from_record(record)?, reads, toes))
 }
 
 /// The kernel forms of `parts`, in their order.
@@ -149,8 +155,9 @@ fn forms_of(parts: &[&Body]) -> Result<Vec<crate::body::OpsForm>> {
 /// and `corner` as [`weld`]'s. Each joint with a limit in `stops` (one per joint, or none) stops where
 /// the angle between its faces passes it (radians) or a leg runs off its face, and where it
 /// stops comes back with the body (#24180 W20). Each joint with stretches in `along` (one per
-/// joint, or none) is built only within them ([`chain_stretches`], #24180 W10). Every part is
-/// left as it was.
+/// joint, or none) is built only within them ([`chain_stretches`], #24180 W10). The joints along a
+/// part's own edge with a toe not proved to lie on its face come back too ([`ToeUnproved`]). Every
+/// part is left as it was.
 ///
 /// # Errors
 /// As [`weld`]'s, for each joint; a mesh part; `stops` or `along` neither empty nor one per joint.
@@ -163,13 +170,13 @@ pub fn weld_among(
     stops: &[Option<f64>],
     along: &[Option<Vec<[f64; 2]>>],
     corner: &OutsideCorners,
-) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+) -> Result<BuiltAmong> {
     let forms = forms_of(parts)?;
     let pairs: Vec<(&solidcore_ops::Body, &solidcore_ops::Order)> = forms.iter().map(|f| (&f.0, &f.1)).collect();
-    let (bead, stopped, reads, _) =
+    let (bead, stopped, reads, toes) =
         guard(WHAT, || solidcore_ops::bead::weld_among_along(&pairs, joints, face, spans, ends, stops, along, corner.clone()).map_err(kernel_error))?;
     let (record, _) = bead.to_record().map_err(kernel_error)?;
-    Ok((Body::from_record(record)?, stopped, reads))
+    Ok((Body::from_record(record)?, stopped, reads, toes))
 }
 
 /// The piece round an outside corner between two beads laid apart by [`weld_among`], each a joint

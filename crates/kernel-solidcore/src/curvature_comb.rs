@@ -91,6 +91,18 @@ pub fn edge_closest_point(body: &Body, edge: usize, at: Vec3) -> Result<Option<V
     }
 }
 
+/// Ask for the edge, not its supporting curve: only the edge carries the trim and tolerance.
+pub(crate) fn edge_closest_to_ray(body: &Body, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<Vec3>> {
+    body.require_brep("an edge pick")?;
+    if edge >= body.record().edges.len() {
+        return Ok(None);
+    }
+    let form = body.ops_body_result("an edge pick", || KernelError::Invalid("an edge pick needs a solid body".into()))?;
+    let (ops, order) = &*form;
+    let found = ops.edge_closest_to_ray(order, edge, origin.into(), direction.into()).map_err(|e| crate::body::ops_failure("edge pick", e))?;
+    Ok(found.map(|c| Vec3::from(c.point)).filter(|p| p.is_finite()))
+}
+
 /// The exact distance from `at` to edge `edge` of `body` (its index in the body's edge order):
 /// to the edge's own curve over its interval, ends included, not to a tessellation, as
 /// [`comb_edge_near`] measures it. `None` for an edge that is a periodic face's own seam or a
@@ -581,6 +593,22 @@ pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> 
 mod tests {
     use super::*;
     use solidcore_record::brep as b;
+
+    #[test]
+    fn an_edge_pick_uses_the_forward_ray_not_the_whole_line() {
+        let block = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 3.0)).unwrap();
+        let edge = (0..block.record().edges.len())
+            .find(|&i| edge_middle(&block, i).unwrap().is_some_and(|p| p.dist(Vec3::new(5.0, 0.0, 0.0)) < 1e-8))
+            .unwrap();
+        let origin = Vec3::new(2.0, 0.0, 5.0);
+        let direction = Vec3::new(1.0, 0.0, -1.0);
+        // The line crosses the x axis at 7. Facing away, the ray starts over 2 and climbs.
+        for (d, x) in [(direction, 7.0), (-direction, 2.0)] {
+            let p = edge_closest_to_ray(&block, edge, origin, d).unwrap().unwrap();
+            assert!(p.dist(Vec3::new(x, 0.0, 0.0)) < 1e-6, "{p:?}");
+        }
+        assert!(edge_closest_to_ray(&block, usize::MAX, origin, direction).unwrap().is_none());
+    }
 
     /// Knots of a clamped cubic with the breaks `breaks`.
     fn cubic(breaks: &[f64]) -> Vec<f64> {

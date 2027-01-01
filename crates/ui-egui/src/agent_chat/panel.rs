@@ -800,6 +800,9 @@ fn context_chips(ui: &mut egui::Ui, context: &Context, gone: &[bool], handle: &s
                                 events.hovered = Some(*place);
                             }
                             let tip = match (is_gone, item.detail.is_empty()) {
+                                (true, _) if matches!(item.sels.first(), Some(solidcraft_engine::Sel::Vertex { .. })) => {
+                                    format!("{}\n{}", tr!("ui.agent_chat_vertex_history"), item.detail)
+                                }
                                 (true, true) => tr!("ui.agent_chat_ctx_gone").to_string(),
                                 (true, false) => format!("{}\n{}", tr!("ui.agent_chat_ctx_gone"), item.detail),
                                 (false, _) => item.detail.clone(),
@@ -3915,6 +3918,7 @@ fn conversation_in_viewport(
     let mut start_edit: Option<(usize, String)> = None;
     let mut edit_buf = editing.as_ref().map(|(_, b)| b.clone());
     for (n, p) in chat.pending.iter().enumerate() {
+        let gone = chat.gone.pending.get(n).map_or(&[][..], Vec::as_slice);
         ui.add_space(6.0);
         let frame = Container::new(ui.ctx(), Surface::Panel)
             .edge_frame(t.panel)
@@ -3957,7 +3961,7 @@ fn conversation_in_viewport(
                 }
                 _ => {
                     if !p.text.is_empty()
-                        && let Some(group) = user_text(ui, &p.text, &p.context, &p.quotes, &[], &format!("agent_chat:queued:{n}"), false, false)
+                        && let Some(group) = user_text(ui, &p.text, &p.context, &p.quotes, gone, &format!("agent_chat:queued:{n}"), false, false)
                     {
                         hovered = Some(Hovered::Group { sent: false, at: n, group });
                     }
@@ -3966,7 +3970,7 @@ fn conversation_in_viewport(
                             RichText::new(tr!("ui.agent_chat_view_attached")).color(t.text_dim).size(solidcraft_theme::Tokens::get().font_small),
                         );
                     }
-                    let (rest, rest_flags, places) = unplaced(&p.context, &[]);
+                    let (rest, rest_flags, places) = unplaced(&p.context, gone);
                     if let Some(place) = context_chips(ui, &rest, &rest_flags, &format!("agent_chat:queued:{n}")).hovered
                         && let Some(item) = places.get(place)
                     {
@@ -4015,7 +4019,10 @@ fn conversation_in_viewport(
             p.text = text;
             // The words were edited: they are what is asked now.
             p.request = None;
+            p.from_control = false;
+            p.control_tab = None;
             p.regroup();
+            chat.chips_version += 1;
         }
         chat.pending_edit = None;
     }
@@ -4175,7 +4182,11 @@ fn user_text(
         let _ = response.backing_on_hover_text(&quote.full_text);
         return None;
     }
-    pills::spans(text).into_iter().find(|s| s.start <= at && at < s.end).map(|s| s.id)
+    let group = pills::spans(text).into_iter().find(|s| s.start <= at && at < s.end)?.id;
+    if context::historical_vertex(context, gone, Some(group)) {
+        let _ = response.backing_on_hover_text(tr!("ui.agent_chat_vertex_history"));
+    }
+    Some(group)
 }
 
 /// The id of the message box.
@@ -4293,8 +4304,11 @@ fn pill_input(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, focused
     {
         let at = out.galley.cursor_from_pos(pos - out.galley_pos).index.0;
         let over_pick = pills::spans(&chat.input).into_iter().find(|s| s.start <= at && at < s.end);
-        if let Some(pill) = over_pick.and_then(|s| chat.pills.iter().find(|p| p.id == s.id)) {
+        if let Some((index, pill)) = over_pick.and_then(|s| chat.pills.iter().enumerate().find(|(_, p)| p.id == s.id)) {
             chat.hovered = Some(Hovered::Pill(pill.id));
+            if chat.gone.historical.get(index) == Some(&true) {
+                return out.response.response.backing_on_hover_text(tr!("ui.agent_chat_vertex_history"));
+            }
             let tip = pill.context.items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>().join("\n");
             return out.response.response.backing_on_hover_text(tip);
         }

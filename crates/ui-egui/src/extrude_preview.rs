@@ -175,6 +175,9 @@ impl StraightPreview {
             routes: None,
             evaluated: None,
             report: None,
+            joint_plate_checks: None,
+            joint_plate_groups: Vec::new(),
+            joint_plate_tubes: Vec::new(),
             tapered: Vec::new(),
             grown: None,
             flange_corners: Vec::new(),
@@ -194,6 +197,7 @@ impl StraightPreview {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: None,
         }))
     }

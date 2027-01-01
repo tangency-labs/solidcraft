@@ -180,6 +180,20 @@ pub fn edge_closest_point(b: &Body, edge: usize, at: Vec3) -> Result<Option<Vec3
     }
 }
 
+/// The point on `edge` of `b` nearest the ray from `origin` along `direction`, including the
+/// edge's ends but not its extension. `None` for a missing edge or no solution.
+///
+/// # Errors
+/// The kernel's refusal to read the body or measure the edge, or an invalid ray.
+pub fn edge_closest_to_ray(b: &Body, edge: usize, origin: Vec3, direction: Vec3) -> Result<Option<Vec3>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edge_closest_to_ray(b, edge, origin, direction),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("edge_closest_to_ray: {NO_KERNEL}"))),
+    }
+}
+
 /// The exact distance from `at` to edge `edge` of `b`: to the edge's own curve over its interval,
 /// ends included. `None` for a periodic face's own seam, a pole, or an edge that is not there.
 ///

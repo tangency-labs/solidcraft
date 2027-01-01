@@ -1,1 +1,0 @@
-exchange: an imported part that its file places by a mirror keeps its edges' curves on each face and the numbers of its round faces, instead of making both again (#41017)

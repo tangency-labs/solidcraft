@@ -8,6 +8,7 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_geom::det::DetMath;
@@ -29,10 +30,11 @@ use solidcraft_kernel::Stop;
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, MOTION_KEYS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteDisplacement, RouteJointValues,
-    RouteLength, RouteOverlap, RoutePathBendRisk, RoutePose, RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded,
-    RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteTurnBelowRadius, RouteUnresolved, RouteUnrounded, RouteWallSample,
+    MAX_ANCHORS, MOTION_KEYS, RouteAnchorParam, RouteBend, RouteBranchCheck, RouteCheckParams, RouteChecked, RouteClearance, RouteDisplacement,
+    RouteHarnessSegment, RouteHarnessSummary, RouteJointValues, RouteLength, RouteOverlap, RoutePathBendRisk, RoutePose, RouteRibbon,
+    RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample,
+    RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteTurnBelowRadius, RouteUnresolved, RouteUnrounded,
+    RouteWallSample,
 };
 use crate::{EngineError, Result, Session, Vec3};
 
@@ -104,7 +106,12 @@ pub(crate) const DOC: &str = "Check one saved flexible cable in a wiring harness
      radius_mm, edgewise_deg: how far the face leans from a flat bend (0 over its face, 90 in its own plane), edgewise: over 1°, \
      folds: radius under half the thickness, at_sample}], twists: [{from_anchor, to_anchor, twist_deg, length_mm, deg_per_mm, \
      at_sample}] (between neighbouring anchors that hold the face; each at its fastest pose), edgewise, max_deg_per_mm, unlaid: \
-     [{sample, reason}]} (the design is not changed)";
+     [{sample, reason}]}, branch? (a saved route that branches from another, or that others branch from) {from? {route, name, \
+     anchor}, branches?: [{route, name, anchor}], trunk_prefix_mm? and conductor_mm? (a branch: the cable from the harness's start to \
+     the split, and to this route's end, at each sample), conductor_length?, harness? (where others branch from it) \
+     {total_segment_mm: this route and every one after it, each length counted once, total_segment_length?, segments: [{route, \
+     name, from?, leaf, segment_mm, conductor_mm}]}} (a length is null at a pose where a cable it counts cannot be laid) \
+     (the design is not changed)";
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
@@ -157,8 +164,12 @@ impl Bends {
     }
 
     pub(super) fn saved(anchors: &[RouteAnchor], default_radius: Option<f64>, name: &str, cmd: &str) -> Result<Self> {
-        anchor_count(anchors.len(), Some(name), cmd)?;
-        Self::resolve(anchors.iter().map(|a| (a.radius, a.round)), default_radius, Some(name), cmd)
+        Self::saved_effective(anchors, default_radius, Some(name), cmd)
+    }
+
+    pub(super) fn saved_effective(anchors: &[RouteAnchor], default_radius: Option<f64>, name: Option<&str>, cmd: &str) -> Result<Self> {
+        anchor_count(anchors.len(), name, cmd)?;
+        Self::resolve(anchors.iter().map(|a| (a.radius, a.round)), default_radius, name, cmd)
     }
 
     fn resolve(
@@ -222,6 +233,18 @@ fn check_stop(stop: &Stop) -> Result<()> {
     Ok(())
 }
 
+/// A partial record can yield a seed that the solver silently ignores. The installation
+/// includes the inherited split anchor even though the branch stores only the anchors after it.
+fn check_installation(s: &Session, route: &CableRoute, cmd: &str) -> Result<()> {
+    let count = s.doc.route_effective_anchor_count(route);
+    if let Some(a) = &route.accepted
+        && (a.anchors.len() != count || a.spans.len() != count.saturating_sub(1))
+    {
+        return Err(bad(cmd, format!("route `{}` has an invalid installation", route.name)));
+    }
+    super::routes::check_preview_pose(s, route, cmd)
+}
+
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
     let params: RouteCheckParams = crate::schema::read(cmd, p)?;
@@ -234,18 +257,19 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // The route to check: its anchors given here, or a saved route by id or name — not both,
     // and not neither. A saved route's anchors are already resolved to the parts they sit
     // on; ad-hoc ones are resolved below.
-    let (saved, anchors, Bends { radii, corners }) = match (params.anchors, params.route) {
+    let (saved, saved_effective, anchors, Bends { radii, corners }) = match (params.anchors, params.route) {
         (Some(anchors), None) => {
             if anchors.iter().any(|anchor| anchor.normal.is_some()) {
                 return Err(bad(cmd, "an anchor's `normal` holds a flat cable's face: check a saved route with a ribbon `section`"));
             }
             let bends = Bends::given(&anchors, default_radius, cmd)?;
-            (None, anchors, bends)
+            (None, Cow::default(), anchors, bends)
         }
         (None, Some(key)) => {
             let saved = super::routes::saved_route(s, &key, cmd)?;
-            let bends = Bends::saved(&saved.anchors, default_radius, &saved.name, cmd)?;
-            (Some(saved), Vec::new(), bends)
+            let effective = super::routes::effective_anchors(s, saved, cmd)?;
+            let bends = Bends::saved(&effective, default_radius, &saved.name, cmd)?;
+            (Some(saved), effective, Vec::new(), bends)
         }
         (None, None) => return Err(bad(cmd, "give `anchors`, or a saved `route` by id or name")),
         (Some(_), Some(_)) => return Err(bad(cmd, "give `anchors`, or a saved `route`, not both")),
@@ -260,13 +284,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 "`installed` uses the route's own diameter and support: omit `od`, `wall`, `guide` and `against`; check overlap with `solved_against`",
             ));
         }
-        // A partial record can yield a seed that the solver silently ignores.
-        if let Some(a) = &route.accepted
-            && (a.anchors.len() != route.anchors.len() || a.spans.len() != route.anchors.len().saturating_sub(1))
-        {
-            return Err(bad(cmd, format!("route `{}` has an invalid installation", route.name)));
-        }
-        super::routes::check_preview_pose(s, route, cmd)?;
+        check_installation(s, route, cmd)?;
     }
     // A saved minimum is a comparison only. It must never supply a missing corner radius,
     // even for an unrounded turn's hypothetical arc in `turns`.
@@ -288,7 +306,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("route `{}` carries its own rounded guide: leave `guide` and `wall` out to check it", route.name)));
     }
     let flags: Vec<(bool, bool)> = match saved {
-        Some(route) => route.anchors.iter().map(|a| (a.round, a.slides)).collect(),
+        Some(_) => saved_effective.iter().map(|a| (a.round, a.slides)).collect(),
         None => anchors.iter().map(|a| (a.round, a.slides)).collect(),
     };
     super::routes::shape_inputs(&flags, lengths.as_deref(), cmd)?;
@@ -309,13 +327,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut t = s.scratch();
     // Moves only shown (an exploded view or an uncaptured move) are not where the joints solve.
     t.clear_pending_moves();
-    let saved_points = |t: &Session, route: &CableRoute| {
-        route.anchors.iter().enumerate().map(|(i, anchor)| super::routes::saved_anchor_at(t, route, i, anchor, cmd)).collect::<Result<Vec<_>>>()
+    let saved_points = |t: &Session, route: &CableRoute, effective: &[RouteAnchor]| {
+        effective.iter().enumerate().map(|(i, anchor)| super::routes::saved_anchor_at(t, route, i, anchor, cmd)).collect::<Result<Vec<_>>>()
     };
     if let Some(route) = saved {
         // Verify path and identity before sampling as well as on keyed poses; the first key
         // must not hide a broken anchor in the design the caller selected.
-        for (i, anchor) in route.anchors.iter().enumerate() {
+        for (i, anchor) in saved_effective.iter().enumerate() {
             super::routes::saved_anchor_at(&t, route, i, anchor, cmd)?;
         }
     }
@@ -508,7 +526,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // Each anchor's path and its direction in the part's own frame, where the shape reads them.
     let directed: Vec<(Vec<u64>, Option<Vec3>)> = match (saved, lengths.is_some() && !params.installed) {
         (_, false) => Vec::new(),
-        (Some(route), true) => route.anchors.iter().map(|a| (a.occurrence.clone(), a.direction)).collect(),
+        (Some(_), true) => saved_effective.iter().map(|a| (a.occurrence.clone(), a.direction)).collect(),
         (None, true) => {
             let mut placed = s.scratch();
             placed.clear_pending_moves();
@@ -533,7 +551,10 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
     // The frame each pose solves its cable in: the first anchor's part, as the Cable body is.
     let mut sampled_frames: Vec<Option<Rigid3>> = Vec::new();
-    let count = saved.map_or(anchored.len(), |route| route.anchors.len());
+    let count = saved.map_or(anchored.len(), |_| saved_effective.len());
+    // The rest of a branched route's harness, sampled in the same walk, so the trunk before it and
+    // the branches after it are read at the poses it is.
+    let mut harness: Vec<HarnessRoute> = saved.map(|route| HarnessRoute::around(s, route, cmd)).unwrap_or_default();
     let (n, mut motion) = if params.current_pose {
         (1, None)
     } else {
@@ -643,22 +664,20 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let at = match saved {
             Some(route) if params.installed => {
-                // A flexible link can first move an anchor or guide off the design pose during the drive.
-                super::routes::check_preview_pose(&t, route, cmd)?;
-                // Use the body's placement, including the clamp axes and the guide's offset.
-                // Only the joints follow the motion's history, not the cable.
-                let placed = route.placed_anchors(&t.doc)?;
-                sampled_frames.push(route.first_part_frame(&t.doc, &placed));
-                sampled_directions.push(placed.iter().map(|&(_, d)| d).collect());
-                if let Some(profile) = route.support_placed(&t.doc)? {
-                    supports.push(Support::Guide(profile));
-                }
-                placed.into_iter().map(|(point, _)| point).collect()
+                let pose = HarnessPose::installed(&t, route, cmd)?;
+                sampled_frames.push(pose.frame);
+                sampled_directions.push(pose.directions);
+                supports.extend(pose.guide);
+                pose.points
             }
-            Some(route) if model_keys => saved_points(&t, route)?,
-            Some(route) => route.anchors.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
+            Some(route) if model_keys => saved_points(&t, route, &saved_effective)?,
+            Some(_) => saved_effective.iter().map(|a| world_point(&t, &a.occurrence, a.point, cmd)).collect::<Result<Vec<_>>>()?,
             None => anchored.iter().map(|(path, local)| world_point(&t, path, *local, cmd)).collect::<Result<Vec<_>>>()?,
         };
+        for other in &mut harness {
+            check_stop(&s.stop)?;
+            other.poses.push(other.pose_at(&t, model_keys, params.installed, cmd));
+        }
         if let Some((path, local)) = &support {
             supports.push(placed_support(*local, &super::path_world(&t, path, cmd)?));
         }
@@ -701,9 +720,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             };
             sampled_frames.push(frame);
         }
-        if let Some((route, _)) = ribbon {
-            let normals = route
-                .anchors
+        if ribbon.is_some() {
+            let normals = saved_effective
                 .iter()
                 .map(|a| a.normal.map(|n| super::path_world(&t, &a.occurrence, cmd).map(|m| super::routes::turned(&m, n))).transpose())
                 .collect::<Result<Vec<_>>>()?;
@@ -714,6 +732,9 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             stop = (Some(k), r["stopped_by_loop"].clone(), r["stopped_by_contact"].clone());
             break;
         }
+    }
+    for other in &mut harness {
+        other.drop_unlaid(params.installed, &s.stop, cmd)?;
     }
     let stopped_at = stop.0;
     let stopped_by_loop: Option<LoopStop> = serde_json::from_value(stop.1).map_err(|e| bad(cmd, e.to_string()))?;
@@ -803,6 +824,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => None,
     };
+    let branch = saved.and_then(|route| branch_check_reply(s, route, &saved_effective, &sampled, &corners, &routed_mm, &harness));
 
     check_stop(&s.stop)?;
     super::typed_reply(
@@ -835,6 +857,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             shape,
             solved_interference,
             ribbon: ribbon.map(|(_, section)| ribbon_reply(section, &sampled, &sampled_normals, &corners)),
+            branch,
             param_warnings: Vec::new(),
         },
     )
@@ -858,6 +881,222 @@ fn path_bend_risk(sampled: &[Vec<Vec3>], corners: &[(usize, f64)], minimum: f64)
         }
     }
     worst
+}
+
+/// Another route of the harness a checked route is in, read at the same poses.
+struct HarnessRoute<'a> {
+    route: &'a CableRoute,
+    effective: Cow<'a, [RouteAnchor]>,
+    /// Its rounded corners; `None`: its anchors or bends cannot be read, so it has no length.
+    corners: Option<Vec<(usize, f64)>>,
+    /// It at each pose, or `None` where an anchor is broken or its cable cannot be laid.
+    poses: Vec<Option<HarnessPose>>,
+}
+
+/// Where the parts of one pose place a [`HarnessRoute`].
+struct HarnessPose {
+    points: Vec<Vec3>,
+    /// What a route of set lengths is solved from besides, empty for one without: each anchor's
+    /// direction, the part frame it is solved in and its own rounded guide.
+    directions: Vec<Option<Vec3>>,
+    frame: Option<Rigid3>,
+    guide: Option<Support>,
+}
+
+impl HarnessPose {
+    /// Use the Cable body's placements for the checked route and its relatives alike.
+    /// A flexible link can first move a clamp or guide off the design pose during the drive.
+    fn installed(t: &Session, route: &CableRoute, cmd: &str) -> Result<Self> {
+        check_installation(t, route, cmd)?;
+        let placed = route.placed_anchors(&t.doc)?;
+        let frame = route.first_part_frame(&t.doc, &placed);
+        let (points, directions) = placed.into_iter().unzip();
+        let guide = route.support_placed(&t.doc)?.map(Support::Guide);
+        Ok(Self { points, directions, frame, guide })
+    }
+}
+
+impl<'a> HarnessRoute<'a> {
+    /// The routes `route` branches from and those that branch from it, at any depth.
+    fn around(s: &'a Session, route: &CableRoute, cmd: &str) -> Vec<Self> {
+        let mut ids: Vec<u64> = s.doc.route_ancestors(route).into_iter().map(|(id, _)| id).collect();
+        ids.extend(s.doc.route_descendants(route.id));
+        let read = |route: &'a CableRoute| {
+            let effective = super::routes::effective_anchors(s, route, cmd).unwrap_or_default();
+            let corners = super::routes::checked_shape(route, &effective, cmd).ok().map(|bends| bends.corners);
+            HarnessRoute { route, effective, corners, poses: Vec::new() }
+        };
+        ids.into_iter().filter_map(|id| s.doc.cable_route(id)).map(read).collect()
+    }
+
+    /// It where the parts of `t` are placed; `None` where it cannot be read there: an anchor or
+    /// its guide is broken, or a study with `model_keys` rebuilds the part its guide is on.
+    fn pose_at(&self, t: &Session, model_keys: bool, installed: bool, cmd: &str) -> Option<HarnessPose> {
+        self.corners.as_ref()?;
+        if model_keys && self.route.support.is_some() {
+            return None;
+        }
+        if installed && self.route.lengths.is_some() {
+            return HarnessPose::installed(t, self.route, cmd).ok();
+        }
+        let point = |(i, a): (usize, &RouteAnchor)| super::routes::saved_anchor_at(t, self.route, i, a, cmd).ok();
+        let points: Vec<Vec3> = self.effective.iter().enumerate().map(point).collect::<Option<_>>()?;
+        if self.route.lengths.is_none() {
+            return Some(HarnessPose { points, directions: Vec::new(), frame: None, guide: None });
+        }
+        let world = |a: &RouteAnchor| super::path_world(t, &a.occurrence, cmd).ok();
+        let direction = |a: &RouteAnchor| match a.direction {
+            Some(d) => world(a).map(|m| Some(super::routes::turned(&m, d))),
+            None => Some(None),
+        };
+        let directions = self.effective.iter().map(direction).collect::<Option<_>>()?;
+        let frame = solidcraft_doc::part_frame(&world(self.effective.first()?)?, *points.first()?);
+        let guide = match &self.route.support {
+            Some(support) => {
+                let (point, along, normal) = super::routes::saved_support_at(t, self.route, support, cmd).ok()?;
+                Some(Support::Guide(GuideProfile::over_edge(point, along, normal, support.radius, self.route.od? / 2.0)?))
+            }
+            None => None,
+        };
+        Some(HarnessPose { points, directions, frame, guide })
+    }
+
+    /// Take out the poses where the cable of a route with set lengths has no shape, laid through the
+    /// poses it was read at as the check of the route itself does.
+    fn drop_unlaid(&mut self, installed: bool, stop: &Stop, cmd: &str) -> Result<()> {
+        let Some(lengths) = &self.route.lengths else { return Ok(()) };
+        let read: Vec<&HarnessPose> = self.poses.iter().flatten().collect();
+        if read.is_empty() {
+            return Ok(());
+        }
+        let points: Vec<_> = read.iter().map(|p| p.points.clone()).collect();
+        let directions: Vec<_> = read.iter().map(|p| p.directions.clone()).collect();
+        let frames: Vec<_> = read.iter().map(|p| p.frame).collect();
+        let guides: Vec<_> = read.iter().filter_map(|p| p.guide).collect();
+        let flags: Vec<_> = self.effective.iter().map(|a| (a.round, a.slides)).collect();
+        let solved = match shapes(
+            &points,
+            &directions,
+            &frames,
+            &flags,
+            lengths,
+            None,
+            None,
+            self.route.accepted.as_ref(),
+            installed,
+            &guides,
+            ShapeOptions::default(),
+            stop,
+            cmd,
+        ) {
+            Ok((_, poses)) => poses,
+            // A broken relative has no length. Stopping the check cancels the entire report.
+            Err(EngineError::BadParams { .. }) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        let mut stands = solved.into_iter().map(|pose| matches!(pose, PoseSolved::Leaned { .. }));
+        for pose in self.poses.iter_mut().filter(|pose| pose.is_some()) {
+            if !stands.next().unwrap_or(false) {
+                *pose = None;
+            }
+        }
+        Ok(())
+    }
+
+    /// How much of its cable runs up to its anchor `up_to` at sample `k`, in mm; `None` where it
+    /// cannot be laid there.
+    fn prefix_mm(&self, k: usize, up_to: usize) -> Option<f64> {
+        let (corners, pose) = (self.corners.as_ref()?, self.poses.get(k)?.as_ref()?);
+        super::routes::laid_prefix(self.route, &self.effective, &pose.points, corners, up_to)
+    }
+}
+
+/// The range of `values`; `None` where there are none, or one could not be read.
+fn length_envelope(values: &[Option<f64>]) -> Option<RouteLength> {
+    let read: Vec<f64> = values.iter().copied().collect::<Option<_>>()?;
+    let (min, max) = read.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+    (!read.is_empty()).then_some(RouteLength { min_mm: min, max_mm: max, swing_mm: max - min })
+}
+
+/// The `branch` block of a check of `route` (its `effective` anchors at each of `sampled`, its
+/// cable `routed_mm` long there), where it is part of a harness: `None` when it branches from
+/// nothing and nothing branches from it. `others`: the rest of the harness.
+fn branch_check_reply(
+    s: &Session,
+    route: &CableRoute,
+    effective: &[RouteAnchor],
+    sampled: &[Vec<Vec3>],
+    corners: &[(usize, f64)],
+    routed_mm: &[Option<f64>],
+    others: &[HarnessRoute],
+) -> Option<RouteBranchCheck> {
+    let from = super::routes::branch_parent(s, route);
+    let branches = super::routes::branch_children(s, route);
+    if from.is_none() && branches.is_empty() {
+        return None;
+    }
+    let samples = routed_mm.len();
+    let other = |id: u64| others.iter().find(|o| o.route.id == id);
+    // A route's cable up to its anchor `split` at sample `k`: the checked route's as it was laid.
+    let prefix = |id: u64, split: usize, k: usize| -> Option<f64> {
+        if split == 0 {
+            return Some(0.0);
+        }
+        if id != route.id {
+            return other(id)?.prefix_mm(k, split);
+        }
+        let whole = routed_mm.get(k).copied().flatten()?;
+        if split.checked_add(1) == Some(effective.len()) {
+            return Some(whole);
+        }
+        super::routes::laid_prefix(route, effective, sampled.get(k)?, corners, split)
+    };
+    // The cable from the harness's root to where `of` starts, at each sample.
+    let trunk = |of: &CableRoute| -> Vec<Option<f64>> {
+        let ancestors = s.doc.route_ancestors(of);
+        (0..samples).map(|k| ancestors.iter().map(|&(id, split)| prefix(id, split, k)).sum()).collect()
+    };
+    let conductor =
+        |trunk: &[Option<f64>], own: &[Option<f64>]| -> Vec<Option<f64>> { trunk.iter().zip(own).map(|(&t, &o)| Some(t? + o?)).collect() };
+    let trunk_prefix = trunk(route);
+    let own_conductor = conductor(&trunk_prefix, routed_mm);
+    let harness = (!branches.is_empty()).then(|| {
+        let mut segments = vec![RouteHarnessSegment {
+            route: route.id,
+            name: route.name.clone(),
+            from: from.clone(),
+            leaf: false,
+            segment_mm: routed_mm.to_vec(),
+            conductor_mm: own_conductor.clone(),
+        }];
+        for after in s.doc.route_descendants(route.id).into_iter().filter_map(|id| s.doc.cable_route(id)) {
+            // One that cannot be read stays listed, with no length, and leaves the total without
+            // one: a harness is never reported shorter than it is.
+            let whole = |k: usize| other(after.id).and_then(|o| o.prefix_mm(k, o.effective.len().checked_sub(1)?));
+            let segment_mm: Vec<Option<f64>> = (0..samples).map(whole).collect();
+            segments.push(RouteHarnessSegment {
+                route: after.id,
+                name: after.name.clone(),
+                from: super::routes::branch_parent(s, after),
+                leaf: s.doc.route_branch_children(after.id).is_empty(),
+                conductor_mm: conductor(&trunk(after), &segment_mm),
+                segment_mm,
+            });
+        }
+        let total_segment_mm: Vec<Option<f64>> =
+            (0..samples).map(|k| segments.iter().map(|seg| seg.segment_mm.get(k).copied().flatten()).sum()).collect();
+        let total_segment_length = length_envelope(&total_segment_mm);
+        RouteHarnessSummary { total_segment_mm, total_segment_length, segments }
+    });
+    let branched = from.is_some();
+    Some(RouteBranchCheck {
+        from,
+        branches,
+        conductor_length: if branched { length_envelope(&own_conductor) } else { None },
+        trunk_prefix_mm: branched.then_some(trunk_prefix),
+        conductor_mm: branched.then_some(own_conductor),
+        harness,
+    })
 }
 
 /// One pose's solve: the shape (free, or leaning on the wall), why it failed, or why the wall
@@ -1053,6 +1292,38 @@ fn shapes(
         },
         solved_at,
     ))
+}
+
+#[test]
+fn route_check_installed_does_not_count_a_partial_installation_in_a_harness() {
+    let mut s = Session::default();
+    let at = |x: i32| json!({"occurrence": "root", "point": [x, 0, 0]});
+    s.execute("route.create", &json!({"name": "Trunk", "anchors": [at(0), at(20)], "lengths": [20]})).unwrap();
+    let from = json!({"route": "Trunk", "anchor": 1});
+    s.execute("route.create", &json!({"name": "Leaf", "from": from, "anchors": [at(50)], "lengths": [30]})).unwrap();
+    for name in ["Trunk", "Leaf"] {
+        s.execute("route.accept", &json!({"route": name})).unwrap();
+    }
+    let installed = |name: &str| json!({"route": name, "current_pose": true, "installed": true});
+    let trunk = installed("Trunk");
+    let leaf = installed("Leaf");
+    // The split at 20 mm belongs to the leaf's installation, not its own anchor list.
+    let mut broken = s.scratch();
+    broken.doc_mut().cable_routes[1].accepted.as_mut().unwrap().anchors.remove(0);
+    assert!(broken.execute("route.check", &leaf).unwrap_err().to_string().contains("installation"));
+    let report = broken.execute("route.check", &trunk).unwrap();
+    let harness = &report["branch"]["harness"];
+    assert_eq!(harness["segments"][0]["segment_mm"], json!([20.0]));
+    assert_eq!(harness["segments"][1]["segment_mm"], json!([null]));
+    assert_eq!(harness["total_segment_mm"], json!([null]));
+
+    // A broken trunk likewise leaves the leaf's own length but no end-to-end length.
+    s.doc_mut().cable_routes[0].accepted.as_mut().unwrap().spans.clear();
+    assert!(s.execute("route.check", &trunk).unwrap_err().to_string().contains("installation"));
+    let report = s.execute("route.check", &leaf).unwrap();
+    assert_eq!(report["routed_mm"], json!([30.0]));
+    assert_eq!(report["branch"]["trunk_prefix_mm"], json!([null]));
+    assert_eq!(report["branch"]["conductor_mm"], json!([null]));
 }
 
 #[test]
