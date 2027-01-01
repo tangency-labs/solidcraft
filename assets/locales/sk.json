@@ -3189,7 +3189,7 @@
   "help.sketch.constraint.collinear": "Umiestni dve úsečky na jednu priamku. Zarovnáte tak prerušené hrany, napríklad na oboch stranách výrezu.",
   "help.sketch.constraint.concentric": "Nastaví spoločný stred dvoch kružníc alebo oblúkov, prípadne umiestni stred kružnice či oblúka do bodu náčrtu vrátane počiatku. Dvojicu vyberte v ľubovoľnom poradí.",
   "help.sketch.constraint.curvature": "Nastaví rovnakú krivosť (G2) dvoch kriviek v spoločnom koncovom bode. Použite tam, kde dotyčnicové napojenie nie je dostatočne hladké, napríklad na viditeľných plochách.",
-  "help.sketch.constraint.equal": "Nastaví rovnakú dĺžku úsečiek, rovnaký polomer kružníc a oblúkov alebo rovnakú veľkosť elíps. Jednou kótou tak môžete riadiť viacero zhodných prvkov.",
+  "help.sketch.constraint.equal": "Nastaví rovnakú dĺžku úsečiek, rovnaký polomer kružníc a oblúkov alebo rovnakú veľkosť elíps. Ak chcete v 2D náčrte nastaviť dĺžku úsečky podľa dĺžky oblúka, vyberte úsečku a oblúk.",
   "help.sketch.constraint.fix": "Upevní body alebo krivky v aktuálnej polohe alebo ich znova uvoľní. Použite na geometriu, ktorá sa pri ťahaní alebo riešení náčrtu nesmie posunúť.",
   "help.sketch.constraint.horizontal": "Nastaví úsečku alebo spojnicu dvoch bodov do vodorovnej polohy.",
   "help.sketch.constraint.horizontal_vertical": "Nastaví úsečku alebo spojnicu dvoch bodov do vodorovnej alebo zvislej polohy podľa toho, ktorá je bližšie. Zarovnáte tak obrys s osami náčrtu.",
