@@ -16610,11 +16610,18 @@ impl Document {
     /// directly or through other parts, from the start of the timeline: a joint held from a later
     /// marker ([`late_joints`]) and a weld, which its bodies make, are not among them.
     pub(crate) fn jointed_from_start(&self) -> std::collections::HashSet<u64> {
+        self.jointed_without(&Default::default())
+    }
+
+    /// [`Self::jointed_from_start`], without the joints `failed` names.
+    pub(crate) fn jointed_without(&self, failed: &std::collections::BTreeSet<u64>) -> std::collections::HashSet<u64> {
         let late: std::collections::HashSet<u64> = late_joints(self).into_iter().flat_map(|(_, _, joints)| joints).collect();
         let active = self.active_assembly();
         let rigid_groups = active.rigid_group_joints();
         let mut joined: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-        for j in active.assembly.joints.iter().filter(|j| !j.suppressed && !late.contains(&j.id)).chain(&rigid_groups) {
+        for j in
+            active.assembly.joints.iter().filter(|j| !j.suppressed && !late.contains(&j.id)).chain(&rigid_groups).filter(|j| !failed.contains(&j.id))
+        {
             joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
             joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
         }
@@ -16625,6 +16632,13 @@ impl Document {
             walk.extend(joined.get(&part).into_iter().flatten().copied().filter(|next| !fixed.contains(next) && jointed.insert(*next)));
         }
         jointed
+    }
+
+    /// The root, the grounded occurrences and those [`tied_to_fixed`] to them.
+    pub(crate) fn fixed_in_place(&self) -> std::collections::HashSet<u64> {
+        let mut fixed = tied_to_fixed(self);
+        fixed.extend(self.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]));
+        fixed
     }
 }
 
@@ -16737,11 +16751,18 @@ impl CaptureStepper {
             let mut d = doc.clone();
             // A joint that holds from the start of the timeline places its part, whatever captured move
             // the part has. Its own start does not follow what the joint does later, which the parts
-            // welded to it went along with: a weld holds them as the design has them.
-            let jointed = if doc.welds.is_empty() { Default::default() } else { doc.jointed_from_start() };
+            // welded to it went along with: a weld holds them as the design has them. Where the
+            // joints turn out not to place it, its start is the recorded one after all.
+            let has_active_joints = d.assembly.joints.iter().any(|j| !j.suppressed);
+            let jointed = if doc.welds.is_empty() || !has_active_joints { Default::default() } else { doc.jointed_from_start() };
+            let mut starts = BTreeMap::new();
             for o in &mut d.occurrences {
-                if let Some(base) = o.base_transform.filter(|_| !jointed.contains(&o.id)) {
-                    o.transform = base;
+                let Some(base) = o.base_transform else { continue };
+                match crate::mat_inverse(&o.transform).filter(|_| jointed.contains(&o.id)) {
+                    Some(inverse) => {
+                        starts.insert(o.id, crate::mat_mul(&inverse, &base));
+                    }
+                    None => o.transform = base,
                 }
             }
             for j in &mut d.assembly.joints {
@@ -16768,7 +16789,6 @@ impl CaptureStepper {
                     j.values = q;
                 }
             }
-            let has_active_joints = d.assembly.joints.iter().any(|j| !j.suppressed);
             let has_base_joints = has_active_joints && d.assembly.joints.iter().any(|j| !j.suppressed && j.base_values.is_some());
             let has_joint_loops = has_active_joints && has_joint_loops(&d);
             let moved_occs = if has_active_joints && !has_base_joints {
@@ -16888,7 +16908,7 @@ impl CaptureStepper {
                     j.suppressed = true;
                 }
             }
-            let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::Replayed::of(&d));
+            let stood = (has_active_joints && !d.welds.is_empty()).then(|| crate::joints::Replayed::of(&d, starts));
             CaptureStepper {
                 doc: d,
                 stood,

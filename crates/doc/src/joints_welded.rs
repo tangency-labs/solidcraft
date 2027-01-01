@@ -268,12 +268,18 @@ pub struct Replayed {
     /// How far the joints have taken each occurrence since the start, as a motion in the world.
     /// The parts of a weld go together, so one that differs was not welded in an earlier solve.
     taken: BTreeMap<u64, Mat>,
+    /// Until the first solve: the occurrences that start where the design has them because joints
+    /// connect them, with the motion, in their own frame, to the start recorded for them.
+    starts: BTreeMap<u64, Mat>,
+    /// The occurrences put at that recorded start since no joint could place them, each with the
+    /// one of `starts` it went with. Until a joint does, they take nothing along.
+    unplaced: BTreeMap<u64, u64>,
 }
 
 impl Replayed {
-    /// `doc` at the start of its timeline.
-    pub fn of(doc: &Document) -> Self {
-        Self { stood: worlds_by_id(doc), taken: BTreeMap::new() }
+    /// `doc` at the start of its timeline. `starts`: see [`Self::starts`].
+    pub fn of(doc: &Document, starts: BTreeMap<u64, Mat>) -> Self {
+        Self { stood: worlds_by_id(doc), taken: BTreeMap::new(), starts, unplaced: BTreeMap::new() }
     }
 
     /// Every move made in `doc` so far is kept: there is no joint to put a part back.
@@ -282,8 +288,45 @@ impl Replayed {
     }
 
     /// [`solve_after_moves`] for `doc`, with the parts of each weld held as they started and as their
-    /// own moves have moved them since.
-    pub fn place(&mut self, doc: &Document, st: &ModelState) -> Solution {
+    /// own moves have moved them since. A part whose joints cannot be solved, such as one on a
+    /// suppressed sketch, is put at its recorded start in `doc` first.
+    pub fn place(&mut self, doc: &mut Document, st: &ModelState) -> Solution {
+        let before = (!self.starts.is_empty() || !self.unplaced.is_empty()).then(|| self.clone());
+        let sol = self.place_from_here(doc, st);
+        let Some(mut before) = before else { return sol };
+        let placed = doc.jointed_without(&sol.errors.iter().map(|(joint, ..)| *joint).collect());
+        let waiting = before.unplaced.len();
+        before.unplaced.retain(|_, with| !placed.contains(with));
+        let starts: Vec<(u64, Mat)> = std::mem::take(&mut before.starts).into_iter().filter(|(part, _)| !placed.contains(part)).collect();
+        if starts.is_empty() && before.unplaced.len() == waiting {
+            self.starts.clear();
+            return sol;
+        }
+        for (part, by) in starts {
+            before.put_at_start(doc, part, &by);
+        }
+        *self = before;
+        self.place_from_here(doc, st)
+    }
+
+    /// Puts `part` at its recorded start, `by` from where it started, with what is inside it.
+    fn put_at_start(&mut self, doc: &mut Document, part: u64, by: &Mat) {
+        let was = worlds_by_id(doc);
+        for o in doc.occurrences.iter_mut().filter(|o| o.id == part) {
+            o.transform = mat_mul(&o.transform, by);
+        }
+        for (id, to) in worlds_by_id(doc) {
+            let Some(from) = was.get(&id).filter(|from| **from != to) else { continue };
+            let Some(inverse) = mat_inverse(from) else { continue };
+            let by = mat_mul(&to, &inverse);
+            for at in [self.stood.get_mut(&id), Some(self.taken.entry(id).or_insert(IDENTITY))].into_iter().flatten() {
+                *at = mat_mul(&by, at);
+            }
+            self.unplaced.insert(id, part);
+        }
+    }
+
+    fn place_from_here(&mut self, doc: &Document, st: &ModelState) -> Solution {
         let at = worlds_by_id(doc);
         let along = self.taken_along(doc, st, &at);
         let moved = (!along.is_empty()).then(|| doc.with_joint_solution(&Solution { world: along.clone(), ..Solution::default() })).flatten();
@@ -316,15 +359,24 @@ impl Replayed {
     }
 
     /// The parts of welds that the joints have not taken as far as another part of the same weldment,
-    /// with where they are once taken along with it. `at`: where every occurrence is.
+    /// with where they are once taken along with it. A part fixed in place leads its weldment: the
+    /// others come back to it, and it never goes along. `at`: where every occurrence is.
     fn taken_along(&self, doc: &Document, st: &ModelState, at: &BTreeMap<u64, Mat>) -> BTreeMap<u64, Mat> {
         let mut along = BTreeMap::new();
         if self.taken.is_empty() {
             return along;
         }
+        let fixed = doc.fixed_in_place();
         for weldment in doc.weldments(st) {
-            let Some(leads) = weldment.iter().find_map(|part| self.taken.get(part).filter(|by| placement_moved(&IDENTITY, by))) else { continue };
-            for part in weldment {
+            let leads = match weldment.iter().find(|part| fixed.contains(part)) {
+                Some(part) => self.taken.get(part).unwrap_or(&IDENTITY),
+                None => {
+                    let placed = weldment.iter().filter(|part| !self.unplaced.contains_key(part));
+                    let Some(leads) = placed.filter_map(|part| self.taken.get(part)).find(|by| placement_moved(&IDENTITY, by)) else { continue };
+                    leads
+                }
+            };
+            for part in weldment.into_iter().filter(|part| !fixed.contains(part) && !self.unplaced.contains_key(part)) {
                 let own = self.taken.get(&part).unwrap_or(&IDENTITY);
                 let (Some(own), Some(stands)) = (mat_inverse(own), at.get(&part)) else { continue };
                 let to = mat_mul(leads, &mat_mul(&own, stands));
