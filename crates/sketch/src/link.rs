@@ -286,6 +286,9 @@ pub struct TextExprs {
     pub letter_spacing: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_spacing: Option<String>,
+    /// The width of the box the text is laid out in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
     /// The words: text parameters and quoted texts joined by `+` (`Label + '-L'`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
@@ -302,7 +305,10 @@ impl TextExprs {
     /// Whether only the font family follows a parameter (position, size, angle, spacing and words
     /// are all stored literally).
     pub fn has_only_font(&self) -> bool {
-        matches!(self, Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, text: None, font: Some(_) })
+        matches!(
+            self,
+            Self { x: None, y: None, height: None, angle: None, letter_spacing: None, line_spacing: None, width: None, text: None, font: Some(_) }
+        )
     }
 
     /// The numeric expressions and the values they control.
@@ -314,6 +320,7 @@ impl TextExprs {
             ("Text angle", &self.angle),
             ("Text letter spacing", &self.letter_spacing),
             ("Text line spacing", &self.line_spacing),
+            ("Text width", &self.width),
         ]
         .into_iter()
         .filter_map(|(what, e)| e.as_ref().map(|e| (what, e)))
@@ -321,7 +328,7 @@ impl TextExprs {
     }
 
     pub fn list_mut(&mut self) -> Vec<&mut String> {
-        [&mut self.x, &mut self.y, &mut self.height, &mut self.angle, &mut self.letter_spacing, &mut self.line_spacing]
+        [&mut self.x, &mut self.y, &mut self.height, &mut self.angle, &mut self.letter_spacing, &mut self.line_spacing, &mut self.width]
             .into_iter()
             .filter_map(Option::as_mut)
             .collect()

@@ -38,6 +38,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("inspect.section.show", "shows a saved section view"),
     ("inspect.surface_types", "turns surface type colours on or off in the view"),
     ("inspect.thickness", "turns the thickness analysis on in the view, measured by the app's own worker"),
+    ("inspect.weld_check", "turns the weld check colours on or off in the view"),
     ("inspect.zebra", "turns a surface analysis on in the view"),
     // What a copy has not.
     ("component.links", "resolves linked files against the design's file path, which a copy has not"),
@@ -88,6 +89,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("engine.describe", "describes one command and its schemas"),
     ("explode.list", "lists records"),
     ("file.apps", "asks the system, not the design"),
+    ("file.list", "lists a folder on disk, not the design"),
     ("file.slicers", "asks the system, not the design"),
     ("frame.profile.list", "lists a catalog"),
     ("generator.list", "lists records"),
@@ -110,6 +112,8 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("tab.view.list", "lists the window's views"),
     ("tab.window.list", "lists the window's windows"),
     ("view.list", "lists records"),
+    ("weld.library.list", "lists the weld library"),
+    ("weld.procedure.list", "lists records"),
     // The open drawing's records: nothing drawn.
     ("drawing.auto_center_mark.inspect", "one drawing record"),
     ("drawing.balloon.inspect", "one drawing record"),

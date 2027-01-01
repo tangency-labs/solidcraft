@@ -4296,7 +4296,7 @@
   "ui.browser_search_kinds": "Filtrar por tipo",
   "ui.browser_search_none": "Sen coincidencias",
   "ui.browser_search_nothing_named": "Nada se chama «{text}»",
-  "ui.browser_search_tip": "Busca compoñentes, corpos, bosquexos, unións e planos, eixes e puntos de construción polo nome. * representa calquera texto e ? un só carácter calquera. Ctrl+F",
+  "ui.browser_search_tip": "Busca compoñentes, corpos, bosquexos, unións e planos, eixes e puntos de construción polo nome, e soldaduras polo número, a etiqueta ou o tipo. * representa calquera texto e ? un só carácter calquera. Ctrl+F",
   "ui.browser_search_wildcards": "Usa * ou ? para coincidir con parte dun nome, por exemplo *:1",
   "ui.browser_select_all": "Seleccionar todo ({count})",
   "ui.browser_select_all_tip": "Selecciona todo o que atopou a busca",
