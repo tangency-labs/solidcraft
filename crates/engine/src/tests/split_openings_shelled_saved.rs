@@ -214,3 +214,33 @@ fn a_shell_off_tangent_refused_by_0_69_0_builds_when_its_design_is_opened() {
     run(&mut s, "edit.undo", json!({}));
     holds(&mut s, "Undo: as saved", &saved);
 }
+
+/// #46083: `shell-half-of-a-split-round-0.79.0.sc`, saved by SolidCraft 0.79.0, is a pin of radius
+/// 10, 14 high, its top edge rounded 2 and the round split upright at 90 degrees, shelled 1 inward
+/// and open at the half at +X. The round's seam parts that half at 0 degrees, and 0.79.0 opened
+/// only the quarter that was picked.
+///
+/// By hand: closed, the shell is the pin less a pin 1 smaller all round; open at the whole round,
+/// it is the pin less the cylinder below the round, the core below the lid and the ring of the
+/// round. Saved it is a quarter of the way from the one to the other, and rebuilt half of it.
+///
+/// The design opens as saved, the note names the part, and Undo shows it with its half open.
+#[test]
+fn a_shell_open_at_half_a_round_saved_by_0_79_0_opens_the_whole_half() {
+    // What a round of radius `q` takes off the edge of a cylinder of radius `r`.
+    let corner = |r: f64, q: f64| 2.0 * PI * (r * q * q * (1.0 - PI / 4.0) - q * q * q * (5.0 / 6.0 - PI / 4.0));
+    let pin = PI * 1400.0 - corner(10.0, 2.0);
+    let closed = pin - (PI * 81.0 * 12.0 - corner(9.0, 1.0));
+    let open = pin - PI * 81.0 * 11.0 - PI * 64.0 - 2.0 * PI * (8.0 * PI + 8.0 / 3.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-of-a-split-round-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("P", closed - (closed - open) / 4.0, 13)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", closed - (closed - open) / 2.0, 12)]);
+}
