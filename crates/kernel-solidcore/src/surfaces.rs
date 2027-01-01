@@ -495,7 +495,7 @@ fn record_history(r: &Brep, operands: usize, faces: Vec<FaceProv>, edge: impl Fn
 
 /// The parameter box of a face's loops: the box of its pcurves' control points (each pcurve lies
 /// within its control polygon).
-fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
+pub(crate) fn uv_box(loops: &[b::Loop]) -> Option<[[f64; 2]; 2]> {
     let mut bx = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
     for l in loops {
         let b::Loop::Edges { edges } = l else { continue };
@@ -3710,6 +3710,12 @@ fn numbered(chains: &[Vec<Seg2>]) -> Vec<Vec<Numbered>> {
         .collect()
 }
 
+/// How near a point is to the edge `e` of the sweep `r` to be taken as on it: four times the
+/// edge's tolerance (or the record's, if larger).
+fn edge_nearness(r: &Brep, e: &b::Edge) -> f64 {
+    4.0 * e.tolerance.max(r.tolerance)
+}
+
 /// The faces of the sheet `r` swept from `pieces` that start on `start`: each face comes from the
 /// pieces its edges lying in `start` run along (the edges' middles on the pieces' curves), none
 /// where no edge does.
@@ -3719,7 +3725,7 @@ fn swept_from(r: &Brep, start: &Plane, pieces: &[Numbered], runs: &[BTreeSet<usi
     let mut from: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); r.faces.len()];
     for e in &r.edges {
         let Some(mid) = ExactCurve::read(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1]))) else { continue };
-        let near = 4.0 * e.tolerance.max(r.tolerance);
+        let near = edge_nearness(r, e);
         if start.height(mid).abs() > near {
             continue;
         }
@@ -4284,14 +4290,16 @@ fn swept_sheet(
 ) -> Result<Body> {
     crate::checks::sweep_sheet(plane, chains, path, ctl)?;
     let runs = smooth_runs(path)?;
-    let controlled = ctl.varies() || matches!(ctl.orientation, crate::SweepOrientation::Direction(_));
+    let controlled = ctl.varies() || ctl.is_placed();
     if controlled && runs.len() > 1 {
-        return Err(imp::refuse("sweep with a twist, an end scale, guide rails or an orientation direction along a path with corners"));
+        return Err(imp::refuse(
+            "sweep with a twist, an end scale, guide rails or an orientation by a direction or by faces along a path with corners",
+        ));
     }
     let translate = ctl.orientation == crate::SweepOrientation::Parallel;
     // Chains drawn away from the path's start are carried there first, as the solid sweep's
     // profile is: the walls follow the whole path and pass through the chains where they lie.
-    let plane = &crate::smlib_sweeps::at_path_start(plane, chains.iter().flatten(), path, translate)?;
+    let plane = &crate::smlib_sweeps::placed_at_path_start(plane, chains.iter().flatten(), path, ctl)?;
     let mut pieces = Vec::with_capacity(chains.len());
     for chain in numbered(chains) {
         if runs.len() > 1 {
@@ -4327,6 +4335,13 @@ fn smooth_runs(path: &[crate::PathSeg]) -> Result<Vec<std::ops::Range<usize>>> {
     }
     runs.push(from..path.len());
     Ok(runs)
+}
+
+/// How `path` closes: `None` where it ends away from its start, else whether it turns a corner
+/// there (its last direction off its first by more than a run carries on through,
+/// [`smooth_runs`]), as [`crate::PathSeg::closes`] finds it.
+fn closes(path: &[crate::PathSeg]) -> Option<bool> {
+    crate::PathSeg::closes(path, 1e-6, (1e-3f64).det_cos())
 }
 
 /// A surface swept from chains of sketch segments on `plane` along a 3D polyline path: along the
@@ -6847,14 +6862,17 @@ mod imp {
     /// path along `side` turns back toward that plane before the whole profile is past it
     /// ([`PathCorner::turns_back`]). Part of the walls never comes past the plane then, and the
     /// walls behind it beside the corner run on behind it to those further on: a cut on the plane
-    /// would take them all (#42844). The profile's reach in and out is its farthest point's, never
+    /// would take them all (#42844). Where `ends_path`, the side's far end is an end of the path:
+    /// refused too where the side ends with part of the profile still behind the plane
+    /// ([`PathCorner::ends_behind`]), which would leave that part of the walls out from the corner
+    /// to the end (#43185). The profile's reach in and out is its farthest point's, never
     /// less ([`cad_geom::space_section::farthest_along`]): samples of a free-form piece could miss
     /// its farthest point and let a profile pass that never comes past the plane. A profile not
     /// square to the path, or a side not of lines and arcs in the corner's plane, is not looked at.
     fn mitre_parts_the_walls(
         before: &[crate::PathSeg],
         after: &[crate::PathSeg],
-        side: CornerSide,
+        (side, ends_path): (CornerSide, bool),
         section: &Plane,
         chain: &[Numbered],
     ) -> Result<()> {
@@ -6863,15 +6881,20 @@ mod imp {
         let reach = |d: Vec3| cad_geom::space_section::farthest_along(&spans, corner.at(), d);
         let (inward, axis) = (corner.inward(side), corner.axis());
         let (Some(inner), Some(outer), Some(up), Some(down)) = (reach(inward), reach(-inward), reach(axis), reach(-axis)) else { return Ok(()) };
-        match corner.turns_back(side, &SectionReach { inner, outer, up, down }) {
+        let reach = SectionReach { inner, outer, up, down };
+        let c = corner.at();
+        if let Some(p) = corner.turns_back(side, &reach) {
+            return Err(invalid(format!(
+                "past the sharp corner at ({:.3}, {:.3}, {:.3}) the path turns back at ({:.3}, {:.3}, {:.3}) before the whole profile is past the plane halving the corner, so its walls can't be mitred on that plane: widen that bend, or use Sweep, which mitres the corner where its walls meet",
+                c.x, c.y, c.z, p.x, p.y, p.z
+            )));
+        }
+        match corner.ends_behind(side, &reach).filter(|_| ends_path) {
             None => Ok(()),
-            Some(p) => {
-                let c = corner.at();
-                Err(invalid(format!(
-                    "past the sharp corner at ({:.3}, {:.3}, {:.3}) the path turns back at ({:.3}, {:.3}, {:.3}) before the whole profile is past the plane halving the corner, so its walls can't be mitred on that plane: widen that bend, or use Sweep, which mitres the corner where its walls meet",
-                    c.x, c.y, c.z, p.x, p.y, p.z
-                )))
-            }
+            Some(p) => Err(invalid(format!(
+                "past the sharp corner at ({:.3}, {:.3}, {:.3}) the path ends at ({:.3}, {:.3}, {:.3}) before the whole profile is past the plane halving the corner, so part of its walls would be left out from the corner to the end: lengthen the path past the corner, or use Sweep, which mitres the corner where its walls meet",
+                c.x, c.y, c.z, p.x, p.y, p.z
+            ))),
         }
     }
 
@@ -6892,14 +6915,27 @@ mod imp {
         SmBrep::from_record(&parts.canonical()?.brep, true).map_err(sm("sweep mitre"))
     }
 
+    /// Whether the edge `e` of `r` lies on the plane of `cut`, as an edge the imprint made there
+    /// does: its curve at both ends and in the middle as near the plane as [`swept_from`] takes an
+    /// edge to lie in a section ([`edge_nearness`]).
+    fn on_cut_plane(r: &Brep, e: &b::Edge, cut: &Cut) -> bool {
+        let near = super::edge_nearness(r, e);
+        let Ok(curve) = ExactCurve::read(e.parameters()) else { return false };
+        let [t0, t1] = e.interval;
+        [t0, 0.5 * (t0 + t1), t1]
+            .into_iter()
+            .all(|t| curve.point(t).is_some_and(|q| cad_geom::vector::distance_along(q.into(), cut.at.into(), cut.normal.into()).abs() <= near))
+    }
+
     /// The faces of `sheet` (a run's walls swept as `swept` says, each from what `prov` says, in
     /// its record's order) imprinted with `cuts`, less what each cut takes: the faces beyond its
     /// plane and near its corner ([`Cut::removes`]) that are joined to the run's end there, the
-    /// section carried on past the corner and wholly beyond the plane, through others such. Past
-    /// where the walls come wholly past the plane, the run may curve back across it, and keeps
-    /// those walls. What is left is the piece between a run's mitres, each face from what its
-    /// uncut face came from. With no `cuts` (a profile kept parallel turns no corner, so its runs
-    /// meet as they are) it is the whole run.
+    /// section carried on past the corner and wholly beyond the plane, through others such, but
+    /// not across an edge on the plane ([`on_cut_plane`]) beside a face the plane only notched.
+    /// Past where the walls come wholly past the plane, the run may curve back across it, and
+    /// keeps those walls. What is left is the piece between a run's mitres, each face from what
+    /// its uncut face came from. With no `cuts` (a profile kept parallel turns no corner, so its
+    /// runs meet as they are) it is the whole run.
     fn cut_back(sheet: &SmBrep, prov: &[FaceProv], cuts: &[Cut], size: f64, swept: &super::SweptChain) -> Result<(Brep, Vec<FaceProv>)> {
         if cuts.is_empty() {
             return Ok((checked(sheet, "sweep mitre")?, prov.to_vec()));
@@ -6920,18 +6956,33 @@ mod imp {
                 *slot = v3(*p);
             }
         }
-        // The faces each face shares an edge with.
-        let mut beside: Vec<Vec<usize>> = vec![Vec::new(); record.faces.len()];
-        for e in &record.edges {
-            for u in &e.uses {
-                if let Some(next) = beside.get_mut(u.face as usize) {
-                    next.extend(e.uses.iter().map(|w| w.face as usize).filter(|w| *w != u.face as usize));
-                }
-            }
-        }
         let mut gone = vec![false; record.faces.len()];
         for c in cuts {
             let cut_away = |f: usize| inside.get(f).is_some_and(|p| c.removes(*p));
+            // The faces each face shares an edge with, but for an edge on the cut's plane beside a
+            // face the plane only notched: one with an edge on the plane on both its sides, where
+            // the imprint stopped inside it. Such a face holds walls on both sides of the plane,
+            // and the edge on the plane is where they cross it, parting those behind it from
+            // those past it.
+            let on_plane: Vec<bool> = record.edges.iter().map(|e| on_cut_plane(&record, e, c)).collect();
+            let mut notched = vec![false; record.faces.len()];
+            for (e, _) in record.edges.iter().zip(&on_plane).filter(|(_, on)| **on) {
+                if let [u, w] = e.uses.as_slice()
+                    && u.face == w.face
+                    && let Some(n) = notched.get_mut(u.face as usize)
+                {
+                    *n = true;
+                }
+            }
+            let parts = |e: &b::Edge, on: bool| on && e.uses.iter().any(|u| notched.get(u.face as usize) == Some(&true));
+            let mut beside: Vec<Vec<usize>> = vec![Vec::new(); record.faces.len()];
+            for (e, _) in record.edges.iter().zip(&on_plane).filter(|(e, on)| !parts(e, **on)) {
+                for u in &e.uses {
+                    if let Some(next) = beside.get_mut(u.face as usize) {
+                        next.extend(e.uses.iter().map(|w| w.face as usize).filter(|w| *w != u.face as usize));
+                    }
+                }
+            }
             let at_end = swept_from(&record, &c.end, &swept.numbered, &swept.runs);
             let mut reached: Vec<bool> = at_end.iter().enumerate().map(|(f, from)| !from.origins.is_empty() && cut_away(f)).collect();
             let mut todo: Vec<usize> = reached.iter().enumerate().filter(|(_, r)| **r).map(|(f, _)| f).collect();
@@ -6991,7 +7042,7 @@ mod imp {
             let mut past = vec![true; r.faces.len()];
             for e in &r.edges {
                 let mid = ExactCurve::read(e.parameters()).ok().and_then(|c| c.point(0.5 * (e.interval[0] + e.interval[1])));
-                let near = 4.0 * e.tolerance.max(r.tolerance);
+                let near = super::edge_nearness(r, e);
                 if mid.is_none_or(|q| cad_geom::vector::distance_along(q.into(), s.at.into(), s.beyond.into()) < -near) {
                     for u in &e.uses {
                         if let Some(p) = past.get_mut(u.face as usize) {
@@ -7039,7 +7090,6 @@ mod imp {
     ) -> Result<Vec<(Brep, Vec<FaceProv>)>> {
         let bad = || invalid("a path segment has no direction");
         let start = path.first().map(crate::PathSeg::start).ok_or_else(|| invalid("empty path"))?;
-        let end = path.last().map(crate::PathSeg::end).ok_or_else(|| invalid("empty path"))?;
         let reach = chain
             .iter()
             .flat_map(|(s, _)| (0..=8).map(move |i| s.point_at(f64::from(i) / 8.0)))
@@ -7049,8 +7099,10 @@ mod imp {
         let (first_t, _) = path.first().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
         let (_, last_t) = path.last().and_then(crate::PathSeg::tangents).ok_or_else(bad)?;
         // A closed path ends where it starts; at a corner there the last run meets the first in a
-        // mitre too.
-        let closing = (end.dist(start) <= 1e-6 && last_t.dot(first_t) < (1e-3f64).det_cos()).then_some(first_t);
+        // mitre too. Only an open path has ends, where its walls stop.
+        let closed = super::closes(path);
+        let closing = closed.filter(|corner| *corner).map(|_| first_t);
+        let open = closed.is_none();
         let over = |turn: f64| if translate { 0.0 } else { reach * (turn * 0.5).det_tan() * 1.1 + reach * 1e-3 + 1e-6 };
         let mut pose = *plane;
         // The mitre the next run starts from: its point, its normal (along the run) and the turn.
@@ -7087,7 +7139,7 @@ mod imp {
             let from = Plane { origin: pose.origin - t0 * pre, ..pose };
             let begins = Plane { origin: from.origin + t0 * pre, ..from };
             if let (Some(_), Some(before)) = (entry, before) {
-                mitre_parts_the_walls(before, segs, CornerSide::After, &begins, chain)?;
+                mitre_parts_the_walls(before, segs, (CornerSide::After, open && exit.is_none()), &begins, chain)?;
             }
             // Kept: after the entry mitre, before the exit one.
             let back = segs.iter().rev().map(crate::PathSeg::reversed);
@@ -7124,7 +7176,13 @@ mod imp {
                 let at_end = placed(&from, &at_last);
                 let last = k + 1 == parts.len();
                 if let (true, Some(_), Some(after)) = (last, exit, after) {
-                    mitre_parts_the_walls(segs, after, CornerSide::Before, &Plane { origin: at_end.origin - t1 * post, ..at_end }, chain)?;
+                    mitre_parts_the_walls(
+                        segs,
+                        after,
+                        (CornerSide::Before, open && entry.is_none()),
+                        &Plane { origin: at_end.origin - t1 * post, ..at_end },
+                        chain,
+                    )?;
                 }
                 // Each cut takes the walls joined to the end of the part it starts or ends.
                 let cuts: Vec<Cut> = entry_cut
@@ -7176,7 +7234,10 @@ mod imp {
         let turn: f64 = path.iter().map(turn_of).sum::<f64>() + ctl.twist.abs();
         let rail_points = ctl.rails.iter().map(Vec::len).max().unwrap_or(0);
         let n = ((turn / 1f64.to_radians()).ceil() as usize).max(rail_points.saturating_sub(1)).clamp(MIN_STATIONS, MAX_STATIONS);
-        let (pts, tangents) = samples(path, n)?;
+        let (pts, tangents) = match &ctl.orientation {
+            crate::SweepOrientation::Stations(runs) => runs.iter().flatten().map(|s| (s.at, s.tangent)).unzip(),
+            _ => samples(path, n)?,
+        };
         let st = crate::sweep_path::controlled_stations(plane, &pts, &tangents, &[], ctl)?;
         let s0 = st.first().map(|s| s.at).ok_or_else(|| invalid("sweep path"))?;
         let maps: Vec<Affine> = st
@@ -8527,6 +8588,97 @@ mod tests {
         let over = PathSeg::Line { a: at(0.0, 20.0), b: at(10.0, 20.0) };
         let (got, want) = (area(1.0, &[up, over]), TAU * 30.0);
         assert!(rel(got, want) < 2e-3, "{got} vs {want}");
+    }
+
+    /// The path of #43185, a closed D: a line up y from (0, 0) to (0, L), L = 3.810085582209034,
+    /// and a half circle of radius R = L/2 about (0, R) back down through (R, R), two right-angle
+    /// corners turning right, both planes halving them through the half circle's middle. The
+    /// profile is a line from (-a, 0) to (a, h) on XZ, a = 0.5545930341504695, h =
+    /// 3.2124335885456263: a point of it d = u in from the path (toward +x) runs along the line
+    /// L - 2d tan 45° between the two planes, and on a circle of radius R - d round the half
+    /// circle, carried on -2d tan 45° past the two corners where d < 0, and past each plane from
+    /// asin(R sin 45° / (R - d)) - π/4 on where d > 0 (the half circle comes R (1 - sin 45°) =
+    /// 0.558 past each plane, past the profile's 0.5546). Behind each plane again round the middle
+    /// of the half circle, far from the corner, the walls stay. The area is that summed along the
+    /// profile, 33.058; it lost the half circle's walls behind the two planes, 14.30.
+    #[test]
+    fn a_closed_d_keeps_the_walls_beyond_the_planes_of_its_corners_round_the_half_circle() {
+        use crate::PathSeg;
+        use cad_geom::det::DetMath;
+        use std::f64::consts::{FRAC_PI_4, PI};
+        let (l, a, h) = (3.810_085_582_209_034, 0.554_593_034_150_469_5, 3.212_433_588_545_626_3);
+        let r = 0.5 * l;
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let profile = vec![vec![Seg2::Line { a: Vec2::new(-a, 0.0), b: Vec2::new(a, h) }]];
+        let up = PathSeg::Line { a: at(0.0, 0.0), b: at(0.0, l) };
+        let round = PathSeg::Arc { a: at(0.0, l), center: at(0.0, r), axis: -Vec3::Z, angle: PI };
+        let n = 100_000;
+        let length = (4.0 * a * a + h * h).sqrt();
+        let want: f64 = (0..n)
+            .map(|i| {
+                let d = a * (2.0 * (f64::from(i) + 0.5) / f64::from(n) - 1.0);
+                let arc = if d > 0.0 {
+                    (r - d) * (PI - 2.0 * ((r * FRAC_PI_4.det_sin() / (r - d)).det_asin() - FRAC_PI_4))
+                } else {
+                    -2.0 * d + (r - d) * PI
+                };
+                (l - 2.0 * d + arc) * length / f64::from(n)
+            })
+            .sum();
+        let got = measure(&sweep_sheet(&Plane::XZ, &profile, &[up, round]).unwrap()).unwrap().area;
+        assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+        // The same D turned half a turn about the middle of its half circle, which is moved to the
+        // origin: the path starts there, half way round the arc (heading up y, the D on its
+        // right as before), and has no end there.
+        let half = |a: Vec3| PathSeg::Arc { a, center: at(r, 0.0), axis: -Vec3::Z, angle: 0.5 * PI };
+        let side = PathSeg::Line { a: at(r, r), b: at(r, -r) };
+        let got = measure(&sweep_sheet(&Plane::XZ, &profile, &[half(at(0.0, 0.0)), side, half(at(r, -r))]).unwrap()).unwrap().area;
+        assert!(rel(got, want) < 1e-6, "started mid-arc: {got} vs {want}");
+    }
+
+    /// A closed square of side 20 drawn to start half way along a side, swept by a circle of
+    /// radius 1 about the path. The path has no end where it starts, so no corner's cut takes it
+    /// for one. A point of the circle d in from the path runs 20 - 2d tan 45° along each side,
+    /// carried on past both corners where d < 0, and the circle's d sums to nothing: 2π × 1 × 80,
+    /// as from a corner. Drawn to start 0.5 before a corner (#43185) it is not refused either.
+    #[test]
+    fn a_closed_square_drawn_to_start_on_a_side_has_no_end_there() {
+        use crate::PathSeg;
+        use std::f64::consts::TAU;
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let line = |a: Vec3, b: Vec3| PathSeg::Line { a, b };
+        let circle = vec![vec![Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: TAU }]];
+        let square = |before: f64| {
+            let (top, bottom) = (before, before - 20.0);
+            [
+                line(at(0.0, 0.0), at(0.0, top)),
+                line(at(0.0, top), at(20.0, top)),
+                line(at(20.0, top), at(20.0, bottom)),
+                line(at(20.0, bottom), at(0.0, bottom)),
+                line(at(0.0, bottom), at(0.0, 0.0)),
+            ]
+        };
+        let got = measure(&sweep_sheet(&Plane::XZ, &circle, &square(10.0)).unwrap()).unwrap().area;
+        let want = TAU * 80.0;
+        assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+        assert!(sweep_sheet(&Plane::XZ, &circle, &square(0.5)).is_ok());
+    }
+
+    /// 20 up y, a right-angle corner and an arc of radius 3 through a twelfth of a turn bending on
+    /// to the left, with a circle of radius 1 about the path: the arc ends 3 sin 75° - 3 sin 45° =
+    /// 0.7765 past the plane halving the corner, the circle's inside, 2 sin 75° - 3 sin 45° =
+    /// -0.189, still behind it, and its walls would be left out from the corner to the end. The
+    /// sweep is refused and says where the path ends: (0, 17) + 3 (cos 120°, sin 120°).
+    #[test]
+    fn a_sweep_ending_before_its_profile_is_past_a_corners_plane_is_refused() {
+        use crate::PathSeg;
+        use std::f64::consts::{PI, TAU};
+        let at = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let circle = vec![vec![Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: TAU }]];
+        let up = PathSeg::Line { a: at(0.0, 0.0), b: at(0.0, 20.0) };
+        let round = PathSeg::Arc { a: at(0.0, 20.0), center: at(0.0, 17.0), axis: Vec3::Z, angle: PI / 6.0 };
+        let err = sweep_sheet(&Plane::XZ, &circle, &[up, round]).unwrap_err().to_string();
+        assert!(err.contains("the path ends at (-1.500, 19.598, 0.000)"), "{err}");
     }
 
     /// A line along x swept up z: straight (length × height), then on round a quarter turn

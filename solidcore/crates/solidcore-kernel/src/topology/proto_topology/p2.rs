@@ -187,7 +187,7 @@ use crate::query::face::p2::FaceClassifyIndex;
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p2::SurfaceKind;
 use crate::topology::brep::p5::{make_edge_in_face_in, EdgeInFace};
-use crate::topology::VertexId;
+use crate::topology::{LoopId, VertexId};
 
 mod imprint_ends;
 
@@ -326,6 +326,31 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         _index: Option<&FaceClassifyIndex>,
     ) -> Result<PointClassType> {
         self.face_point_classify_uv(k, face, uv, source_tolerance)
+    }
+    /// Not upstream: the few loops of `face` along the face `child` that was split off it, when
+    /// a point can be told faster by them than by the face's every loop; else none.
+    ///
+    /// # Errors
+    ///
+    /// Those of the implementation's topology walk.
+    fn face_loops_beside(&self, _face: O, _child: O) -> Result<Vec<LoopId>> {
+        Ok(Vec::new())
+    }
+    /// Not upstream: whether `loops` of `face` alone show that
+    /// [`ProtoBrep::face_point_classify_uv`] does not find `uv` inside the face.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`ProtoBrep::face_point_classify_uv`].
+    fn face_is_missed_by_loops(
+        &mut self,
+        _k: &Kernel,
+        _face: O,
+        _uv: Point2,
+        _source_tolerance: f64,
+        _loops: &[LoopId],
+    ) -> Result<bool> {
+        Ok(false)
     }
     /// Optional read-only batch for ambiguous points on the two split faces, by the faces'
     /// indices ([`ProtoBrep::face_classify_index`]) where they have one.
@@ -1053,6 +1078,49 @@ impl Default for ChildIndex {
     }
 }
 
+/// Not upstream: what the classifications of [`ProtoTopologyManager::update_faces`] keep of one
+/// child of a split face.
+#[derive(Default)]
+struct SplitChild {
+    /// Its loops along the other child, once asked for ([`ProtoBrep::face_loops_beside`]).
+    beside: Option<Vec<LoopId>>,
+    index: ChildIndex,
+}
+
+impl SplitChild {
+    /// The loops of `face`, this child, along the `other` one.
+    fn loops_beside<O: ClassObject>(
+        &mut self,
+        brep: &impl ProtoBrep<O>,
+        (face, other): (O, O),
+    ) -> Result<&[LoopId]> {
+        Ok(match &mut self.beside {
+            Some(beside) => beside,
+            none => none.insert(brep.face_loops_beside(face, other)?),
+        })
+    }
+
+    /// Whether `uv` is inside `face`, this child. A point beside the small face split off a face
+    /// with many holes (a corner of the pocket that made it) is on an edge the two share, so the
+    /// large face's one loop there tells that it is not inside it, and the other holes are not
+    /// gone over for it.
+    fn holds<O: ClassObject>(
+        &mut self,
+        k: &Kernel,
+        brep: &mut impl ProtoBrep<O>,
+        (face, other): (O, O),
+        uv: Point2,
+        tolerance: f64,
+    ) -> Result<bool> {
+        let beside = self.loops_beside(&*brep, (face, other))?;
+        if !beside.is_empty() && brep.face_is_missed_by_loops(k, face, uv, tolerance, beside)? {
+            return Ok(false);
+        }
+        k.work_counters.add_split_child_classification();
+        Ok(self.index.classify(k, brep, face, uv, tolerance)? == PointClassType::Face)
+    }
+}
+
 impl ChildIndex {
     fn classify<O: ClassObject>(
         &mut self,
@@ -1104,8 +1172,8 @@ impl ChildIndex {
     }
 }
 
-/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `indices` are the two
-/// faces' (not upstream): the B-rep stays as it is between the calls that share them.
+/// `sm_ClassifyParamOnFaces`: first matching face interior, or zero. `children` keep what is
+/// known of the two faces (not upstream): the B-rep stays as it is between the calls that share them.
 fn classify_param_on_faces<O: ClassObject>(
     k: &Kernel,
     brep: &mut impl ProtoBrep<O>,
@@ -1115,7 +1183,7 @@ fn classify_param_on_faces<O: ClassObject>(
     domain1: &Extent2d,
     face2: O,
     domain2: &Extent2d,
-    indices: &mut [ChildIndex; 2],
+    children: &mut [SplitChild; 2],
 ) -> Result<i32> {
     let in_face1 = domain1.contains_point(uv, EFF_ZERO);
     let in_face2 = domain2.contains_point(uv, EFF_ZERO);
@@ -1131,11 +1199,11 @@ fn classify_param_on_faces<O: ClassObject>(
         zone_tol_for_xsect_result(k, brep, face1, face2)?
     };
     k.work_counters.add_split_face_classification();
-    let [index1, index2] = indices;
-    if index1.classify(k, brep, face1, uv, tolerance)? == PointClassType::Face {
+    let [child1, child2] = children;
+    if child1.holds(k, brep, (face1, face2), uv, tolerance)? {
         return Ok(1);
     }
-    if index2.classify(k, brep, face2, uv, tolerance)? == PointClassType::Face {
+    if child2.holds(k, brep, (face2, face1), uv, tolerance)? {
         return Ok(2);
     }
     Ok(0)
@@ -3134,7 +3202,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     /// ([`ProtoTopologyManager::create_vertex_definition`], which may compute the
     /// classifications' parameters) listed at `pv`, whose position becomes the average
     /// of its definitions' and whose tolerance grows to the objects' zone tolerances.
-    /// Returns the definition and whether it was created.
+    /// Not upstream (#38419): by [`crate::kernel::ContactReading::Between`] a new one that lies
+    /// between two crossings of an edge and a face, and could share the definition of each, takes
+    /// the place of both. Returns the definition and whether it was created.
     ///
     /// # Errors
     ///
@@ -3176,6 +3246,8 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // cannot be evaluated there) measures no distance to tell two crossings apart by: the
         // first matching definition stands for it, as before #33617.
         let matching = self.matching_vertex_definitions(pv, Some(topo1), Some(topo2))?;
+        // the definitions of the two crossings that the point takes the place of
+        let mut split = Vec::new();
         if !matching.is_empty() {
             let is_vertex = |t: O| t.class_kind() == ClassObjectKind::Vertex;
             let placed = if is_vertex(topo1) || is_vertex(topo2) {
@@ -3200,14 +3272,20 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let limit = self.result_wide_vertex_limit();
                 let ceiling = crate::topology::brep::validation::GROWTH_PAST_RATIO * limit;
                 let mut closest: Option<(f64, VertexDefId)> = None;
+                let mut known = false;
                 for &vd in &matching {
                     let v = self.vd_ref(vd)?;
                     let dist = new_pos.distance(v.position());
                     let within_combine = dist <= factor * (v.tolerance(k) + new_tol);
                     let covers =
                         |gap: f64| crate::geom::tol::vertex_tol_covering_gap(gap, v.position());
+                    let near = covers(dist) < limit;
+                    known |= within_combine;
+                    if near {
+                        split.push(vd);
+                    }
                     let within_limit = within_combine
-                        || covers(dist) < limit
+                        || near
                         || (covers(dist) < ceiling
                             && self
                                 .grazing_crossings_apart(k, brep, vd, &pc1_probe, &pc2_probe)?
@@ -3217,7 +3295,47 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         closest = Some((dist, vd));
                     }
                 }
-                if closest.is_none() && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)? {
+                // Not upstream (#38419): the point lies between two crossings of the edge and the
+                // face, too far apart to share a definition, and could share each one's. Met
+                // first, it would have taken in both. Met last, it joins the one rounding makes
+                // the nearer and moves it there. A piece of the edge can then begin and end on
+                // one vertex and split the face where nothing divides it. So this is noted, and
+                // an operation that fails is done again with the point in the place of both, as
+                // if met first (`ContactReading::Between`). That is not where the vertex ends up:
+                // `resolve_proto_edge` moves this definition to one crossing and makes another at
+                // the other, and the body keeps one vertex, at one of the two, whose tolerance
+                // covers the other. A definition that took two crossings' place is not replaced
+                // in turn, so none moves on step by step.
+                let between = match (split.as_slice(), pc1.point_class(), pc2.point_class()) {
+                    (
+                        &[a, b],
+                        PointClassType::Edge | PointClassType::Face,
+                        PointClassType::Edge | PointClassType::Face,
+                    ) if !known && pc1.point_class() != pc2.point_class() => {
+                        let (a, b) = (self.vd_ref(a)?, self.vd_ref(b)?);
+                        !a.joins_crossings()
+                            && !b.joins_crossings()
+                            && within_tolerance_of_segment(
+                                new_pos,
+                                a.position(),
+                                b.position(),
+                                new_tol,
+                            )
+                            && !self.seam_straddles().iter().any(|s| split.contains(&s.vd))
+                    }
+                    _ => false,
+                };
+                if between {
+                    k.contact_readings().note_between();
+                }
+                if !(between && k.contact_readings().takes_between()) {
+                    split.clear();
+                }
+                if !split.is_empty() {
+                    None
+                } else if closest.is_none()
+                    && self.is_same_edge_face_crossing(k, brep, pv, pc1, pc2)?
+                {
                     matching.first().copied()
                 } else {
                     closest.map(|(_, vd)| vd)
@@ -3237,6 +3355,18 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
         // add VertexDef to ProtoVertex list
         self.pv_attach_vertex_def(pv, vd)?;
+        if !split.is_empty() {
+            self.vertex_def_mut(vd)
+                .ok_or(dangling("vertex definition is deleted"))?
+                .set_joins_crossings();
+        }
+        for old in split {
+            let def = self.vd_ref(old)?;
+            let [mut old1, mut old2] = [1, 2].map(|which| *def.brep_point_classif(which));
+            self.pv_remove_vertex_def(pv, old)?;
+            self.delete_vertex_definition(old);
+            self.note_if_across_seam(k, brep, pv, vd, &mut old1, &mut old2)?;
+        }
 
         // ProtoVertex position = Avg(VertexDef positions)
         let vds = self
@@ -5114,7 +5244,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // definition left on a face cut to a detailed outline is classified at each split of
         // it, so going over the face's loops for each made the cost of one split the number
         // of definitions times that of the face's edges. Nothing below edits the B-rep.
-        let mut indices = [ChildIndex::default(), ChildIndex::default()];
+        let mut children = [SplitChild::default(), SplitChild::default()];
 
         // move VertexDefinitions between split Child1 (pOldFace) and Child2 (pNewFace)
         let mut moved_any_vd = false;
@@ -5140,7 +5270,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
-                &mut indices,
+                &mut children,
             )?;
             // Not upstream (tangency-labs/solidcore#3700): on no child's interior, the child
             // its imprinted vertex is on (`final_vertices_child`).
@@ -5201,7 +5331,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 &old_domain,
                 new_face,
                 &new_domain,
-                &mut indices,
+                &mut children,
             )?;
             moved_any_ed |=
                 self.assign_split_edge(k, brep, which, ed, old_face, new_face, which_face)?;
@@ -5210,15 +5340,34 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if !ambiguous.is_empty() {
             let tolerance = zone_tol_for_xsect_result(k, brep, old_face, new_face)?;
             let uvs: Vec<_> = ambiguous.iter().map(|&(_, uv)| uv).collect();
+            let [old_child, new_child] = &mut children;
+            // A few points that the loops between the two children tell apart are faster told
+            // one after another by those than beside each other by every loop.
+            let told_by_loops = uvs.len() <= ASKED_WITHOUT_INDEX as usize
+                && !(old_child
+                    .loops_beside(&*brep, (old_face, new_face))?
+                    .is_empty()
+                    && new_child
+                        .loops_beside(&*brep, (new_face, old_face))?
+                        .is_empty());
+            if !told_by_loops {
+                // By every loop, too, where the points are not worked out beside each other: a
+                // kernel that works alone does and counts the same.
+                old_child.beside = Some(Vec::new());
+                new_child.beside = Some(Vec::new());
+            }
             // (a single point has nothing beside it: it is classified as in the walk above)
-            let sides = if uvs.len() < 2 {
+            let sides = if uvs.len() < 2 || told_by_loops {
                 None
             } else {
-                let [old_index, new_index] = &indices;
                 let (mut made_old, mut made_new) = (None, None);
                 let by = [
-                    old_index.for_batch(&mut made_old, k, &*brep, old_face, uvs.len()),
-                    new_index.for_batch(&mut made_new, k, &*brep, new_face, uvs.len()),
+                    old_child
+                        .index
+                        .for_batch(&mut made_old, k, &*brep, old_face, uvs.len()),
+                    new_child
+                        .index
+                        .for_batch(&mut made_new, k, &*brep, new_face, uvs.len()),
                 ];
                 brep.prepared_split_points(k, [old_face, new_face], &uvs, tolerance, by)?
             };
@@ -5234,7 +5383,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         &old_domain,
                         new_face,
                         &new_domain,
-                        &mut indices,
+                        &mut children,
                     )?,
                 };
                 moved_any_ed |=
@@ -5800,6 +5949,7 @@ mod tests {
     use super::*;
     use crate::curve::line::Line;
     use crate::intersect::point_class::{ClassGeometry, ClassObjectKind};
+    use crate::kernel::{ContactReading, ContactReadings};
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
     use crate::topology::Brep;
@@ -10240,6 +10390,104 @@ mod tests {
         .unwrap();
         assert_eq!(m.vertex_def(d1).unwrap().position(), d1_before);
         assert!((m.vertex_def(d2).unwrap().position().x - 0.0152).abs() < 1e-12);
+    }
+
+    /// #38419: a point between two crossings of an edge and a face that are too far apart to share
+    /// a definition (0.007 off, which takes a tolerance past the limit of 0.01) joins one of them,
+    /// noted. By [`ContactReading::Between`] it takes the place of both, as it takes in both when
+    /// it is met first, and is not replaced in turn.
+    #[test]
+    fn a_point_between_two_crossings_takes_the_place_of_both() {
+        let mut k = Kernel::default();
+        let mut block = || {
+            let corner = Point3::new(-1.0, 0.0, 0.0);
+            crate::primitive::api_primitives::create_box(&mut k, corner, 2.0, 2.0, 2.0).unwrap()
+        };
+        let (block, other) = (block(), block());
+        // the edge on the x axis, and a face it borders
+        let (edge, x0, x1, ivl) = block
+            .edge_list()
+            .iter()
+            .find_map(|&e| {
+                let curve = block.edge(e).unwrap().curve.as_ref().unwrap();
+                let ivl = curve.natural_interval();
+                let [a, b] = [ivl.min(), ivl.max()].map(|t| curve.evaluate_point(&k, t).unwrap());
+                let on_axis = a.y.abs() + a.z.abs() + b.y.abs() + b.z.abs() < 1e-9;
+                on_axis.then_some((e, a.x, b.x, ivl))
+            })
+            .unwrap();
+        let face = crate::topology::edge::faces(&block, edge, None).unwrap()[0];
+        // the face is flat: where a point of the edge is in its parameters
+        let surface = crate::topology::face::p2::surface(&block, face)
+            .unwrap()
+            .unwrap();
+        let [o, u, v] = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]
+            .map(|(u, v)| surface.evaluate_point(&k, Point2::new(u, v)).unwrap());
+        let (u, v) = (u - o, v - o);
+        let uv = |x: f64| {
+            let p = Point3::new(x, 0.0, 0.0) - o;
+            Point2::new(p.dot(u) / u.dot(u), p.dot(v) / v.dot(v))
+        };
+        let e0 = H(30, ClassObjectKind::Edge);
+        let f0 = H(face.index() as usize, ClassObjectKind::Face);
+        let geo = Geo {
+            curves: vec![line([-1.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+            edge_ivl: vec![(e0.0, ivl, 1e-5, 0)],
+            brep_edge: Some((block, edge)),
+            entity_brep: Some(other),
+            ..Geo::default()
+        };
+        // the edge's point at `x`, classified on the edge and on the face
+        let at = |x: f64| {
+            let mut on_edge = PointClassification::new(1e-5);
+            on_edge.set_class_object(PointClassType::Edge, Some(e0));
+            on_edge.set_t_param(ivl.min() + (x - x0) / (x1 - x0) * ivl.length(), false);
+            let mut on_face = PointClassification::new(1e-5);
+            on_face.set_class_object(PointClassType::Face, Some(f0));
+            on_face.set_uv_param(uv(x));
+            (on_edge, on_face)
+        };
+        let order = |k: &Kernel, xs: &[f64]| {
+            let mut m = manager();
+            let (mut pc1, mut pc2) = at(xs[0]);
+            let pv = m.create_proto_vertex(k, &geo, &mut pc1, &mut pc2);
+            let pv = pv.unwrap().unwrap();
+            for &x in &xs[1..] {
+                let (mut pc1, mut pc2) = at(x);
+                m.add_vertex_definition_from_pcs(k, &geo, pv, &mut pc1, &mut pc2)
+                    .unwrap();
+            }
+            let listed = m.proto_vertex(pv).unwrap();
+            let defs = listed.vertex_definitions().iter();
+            defs.map(|&d| (m.vertex_def(d).unwrap().position().x * 1e6).round())
+                .collect::<Vec<_>>()
+        };
+        let measured = Kernel::default();
+        let others = |k: &Kernel| k.contact_readings().others().collect::<Vec<_>>();
+        assert_eq!(order(&measured, &[0.0, 0.007]), [0.0, 7000.0]);
+        assert_eq!(others(&measured), []);
+        assert_eq!(order(&measured, &[0.0, 0.007, 0.0035]).len(), 2);
+        assert_eq!(others(&measured), [ContactReading::Between]);
+
+        let mut between = Kernel::default();
+        between.set_contact_readings(ContactReadings::by(ContactReading::Between));
+        let order = |xs: &[f64]| order(&between, xs);
+        for xs in [
+            [0.0, 0.007, 0.0035],
+            [0.007, 0.0, 0.0034],
+            [0.0035, 0.0, 0.007],
+        ] {
+            let middle = xs.into_iter().find(|x| (0.001..0.006).contains(x)).unwrap();
+            assert_eq!(order(&xs), [(middle * 1e6).round()], "{xs:?}");
+        }
+        // The next crossing is out of the joined one's reach. A point between those two joins
+        // the nearer: replacing both would leave the first crossing out of reach.
+        assert_eq!(
+            order(&[0.0, 0.007, 0.0035, 0.009, 0.0064]),
+            [3500.0, 9000.0]
+        );
+        // a point known already is that crossing's, not a new one between two
+        assert_eq!(order(&[0.0, 0.007, 0.007]), [0.0, 7000.0]);
     }
 
     /// solidcraft#35333: a proto vertex and a proto edge made with their definitions before the
