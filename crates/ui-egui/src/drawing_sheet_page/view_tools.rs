@@ -694,6 +694,7 @@ impl Canvas<'_> {
         if let Some(live) = state.grip.take() {
             state.grip = grips::follow(app, ui, self.response, self.at, live);
         }
+        crate::dim_view::forget_deleted(app);
         let mut refused = None;
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
