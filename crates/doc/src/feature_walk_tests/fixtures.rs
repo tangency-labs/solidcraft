@@ -14,7 +14,7 @@ fn geo_plane(chain: &str) -> Value {
 }
 
 fn along(chain: &str) -> Value {
-    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t")})
+    json!({"type": "along_path", "path": {"type": "edge", "at": [0, 0, 0]}, "t": format!("{chain}.t"), "distance": format!("{chain}.further")})
 }
 
 pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
@@ -117,7 +117,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         (
             "frame_joint_plate",
-            json!({"type":"frame_joint_plate","joints":[{"plane":plane("jp1"),"members":[{"member":{"feature":7,"line":"l1"},"reach":"jp.member_reach"},{"member":{"feature":7,"line":"l2"}}]}],"reach":"jp.reach","fit_holes":3,"edges":"straight","thickness":"jp.thickness","sides":"one","cutback":"jp.cutback","setback":"jp.setback","lines":"two","pattern":"staggered","hole_diameter":"jp.hole_diameter","edge_distance":"jp.edge_distance","pitch":"jp.pitch","gauge":"jp.gauge","end_clearance":"jp.end_clearance"}),
+            json!({"type":"frame_joint_plate","joints":[{"plane":plane("jp1"),"members":[{"member":{"feature":7,"line":"l1"},"reach":"jp.member_reach"},{"member":{"feature":7,"line":"l2"}}]}],"reach":"jp.reach","fit_holes":3,"edges":"straight","thickness":"jp.thickness","sides":"one","cutback":"jp.cutback","setback":"jp.setback","lines":"two","pattern":"staggered","hole_diameter":"jp.hole_diameter","edge_distance":"jp.edge_distance","pitch":"jp.pitch","gauge":"jp.gauge","end_clearance":"jp.end_clearance","weld":{"prep":"bevel_top","leg":"jp.leg","angle":"jp.bevel_angle","land":"jp.land","top_chamfer":"jp.top_chamfer"},"hole_chamfer":"jp.hole_chamfer","fixing":"wood_screw","pilot_depth":"jp.pilot_depth","pilot_diameter":"jp.pilot_diameter"}),
         ),
         (
             "body_transfer",
@@ -261,7 +261,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "construction_plane_square_to_line",
             json!({"type": "construction_plane", "plane": {"type": "square_to_line",
-                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}}}),
+                "line": {"type": "edge", "at": [1.0, 2.0, 3.0]}, "point": {"type": "point", "p": [4.0, 5.0, 6.0]}, "distance": "square.distance"}}),
         ),
         ("split", json!({"type": "split", "body": "B", "plane": plane("split")})),
         ("split_line", json!({"type": "split", "body": "B", "plane": plane("split_line")})),

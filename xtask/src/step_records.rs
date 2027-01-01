@@ -55,10 +55,16 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
     ),
     ("crates/kernel-solidcore/src/step_in/mod.rs:step_validate", &[], "checks the files SolidCraft writes"),
     (
-        "crates/kernel-solidcore/src/step_in/pmi.rs:read_ids",
-        &["centre_of_symmetry", "shape_aspect_deriving_relationship"],
-        "what sits on a centre is listed as not brought in",
+        "crates/kernel-solidcore/src/step_in/pmi.rs:Aspects::new",
+        &["shape_aspect_deriving_relationship"],
+        "finds what a centre is derived from; what sits on a centre is listed as not brought in",
     ),
+    (
+        "crates/kernel-solidcore/src/step_in/pmi.rs:Aspects::follow",
+        &["all_around_shape_aspect", "between_shape_aspect", "centre_of_symmetry"],
+        "what sits on a centre, all around or between two ends is listed as not brought in",
+    ),
+    ("crates/kernel-solidcore/src/step_in/pmi.rs:Aspects::one_item", &["all_around_shape_aspect"], "words the message about an all around condition"),
     ("crates/kernel-solidcore/src/step_in/pmi.rs:read_ids", &["datum_target"], "reads the target number for the message"),
     (
         "crates/kernel-solidcore/src/step_in/pmi.rs:is_datum_target",
@@ -67,8 +73,8 @@ const MENTIONS: &[(&str, &[&str], &str)] = &[
     ),
     (
         "crates/kernel-solidcore/src/step_in/pmi.rs:is_group",
-        &["all_around_shape_aspect", "between_shape_aspect", "composite_group_shape_aspect", "composite_shape_aspect", "continuous_shape_aspect"],
-        "rejects a feature made of other features rather than reading only part of it",
+        &["all_around_shape_aspect", "between_shape_aspect"],
+        "tells a feature made of other features, for its members and for the message",
     ),
     (
         "crates/kernel-solidcore/src/step_in/pmi.rs:is_dimension",

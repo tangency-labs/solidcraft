@@ -65,6 +65,7 @@ pub mod spline;
 pub mod fill;
 #[rustfmt::skip]
 pub mod fill_general;
+pub mod fill_mirror;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
