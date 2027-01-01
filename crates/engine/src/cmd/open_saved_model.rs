@@ -1493,6 +1493,31 @@ fn new_throughout<'a>(saved: &ModelState, rebuilt: &'a ModelState, body: &'a Mod
     false
 }
 
+/// Placement and sheet hardware can change without a change to the local shape. Warn
+/// without restoring the saved geometry, which would undo a corrected placement (#46273).
+fn rebuild_notices(saved: &ModelState, rebuilt: &ModelState, doc: &Document, skip: &[&str]) -> Vec<String> {
+    let mut said = hardware_differing(saved, rebuilt, doc, skip);
+    let current: BTreeMap<_, _> =
+        rebuilt.bodies.iter().zip(doc.model_body_components(rebuilt)).map(|(body, owner)| (body.name.as_str(), (body, owner))).collect();
+    let skipped: BTreeSet<_> = skip.iter().copied().collect();
+    let offset = |body: &ModelBody| doc.model_body_offset(body).copied().unwrap_or(solidcraft_doc::IDENTITY);
+    for (body, owner) in saved.bodies.iter().zip(doc.model_body_components(saved)) {
+        if skipped.contains(body.name.as_str()) {
+            continue;
+        }
+        let Some(&(now, component)) = current.get(body.name.as_str()) else { continue };
+        let reason = if owner != component {
+            "in another component"
+        } else if offset(body).iter().flatten().zip(offset(now).iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-12) {
+            "at another position or orientation"
+        } else {
+            continue;
+        };
+        said.push(format!("{} came out differently when this version of SolidCraft rebuilt the design: it is shown {reason}", body.name));
+    }
+    said
+}
+
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
 /// (`saved`), against the rebuild (`rebuilt`): a stud's or standoff's length (#30852). Its body is
 /// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt. The sheets of
@@ -1652,7 +1677,7 @@ impl Session {
         let built = saved.built_features();
         let Ok(saved) = saved.final_state() else { return Vec::new() };
         let rebuilt = self.model.state();
-        let Otherwise { changed, hardware, new } = rebuilt_otherwise(self, &saved, &built);
+        let Otherwise { changed, notices, new } = rebuilt_otherwise(self, &saved, &built);
         let line = |(name, why, still_built): &(String, String, bool)| {
             let used = if *still_built { "the rebuilt body is used" } else { "the design is used without it" };
             format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {used}")
@@ -1664,7 +1689,7 @@ impl Session {
             let size = said_size(&name, &rebuilt);
             format!("{name}{size} was not in the design when it was saved: this version of SolidCraft builds it from the same steps. It is used")
         });
-        changed.iter().map(line).chain(new).chain(hardware).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
+        changed.iter().map(line).chain(new).chain(notices).chain(sketches_differing(&saved, &rebuilt, &self.doc)).collect()
     }
 }
 
@@ -1674,8 +1699,8 @@ struct Otherwise {
     /// Each saved body that came out differently ([`differing`]): its name, how it differs with its
     /// volumes (also where they are the same), and whether it is still built.
     changed: Vec<(String, String, bool)>,
-    /// What came out differently in the press-in hardware of the other bodies ([`hardware_differing`]).
-    hardware: Vec<String>,
+    /// What came out differently in the placement or hardware of the other bodies ([`rebuild_notices`]).
+    notices: Vec<String>,
     /// The bodies the saved model does not have ([`new_bodies`]).
     new: Vec<String>,
 }
@@ -1688,7 +1713,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
     let spent = all_used_up(&s.doc, refused.iter().copied(), saved, &rebuilt);
     let (changes, _) = differing(saved, (&s.model, &rebuilt), &s.doc, &spent);
     let bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
-    let hardware = hardware_differing(saved, &rebuilt, &s.doc, &bodies);
+    let notices = rebuild_notices(saved, &rebuilt, &s.doc, &bodies);
     let changed = changes
         .iter()
         .map(|(body, why, _)| {
@@ -1704,7 +1729,7 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
             (body.name.clone(), format!("{why}{volumes}"), now.is_some())
         })
         .collect();
-    Otherwise { changed, hardware, new: new_bodies(&s.doc, &refused, saved, &rebuilt) }
+    Otherwise { changed, notices, new: new_bodies(&s.doc, &refused, saved, &rebuilt) }
 }
 
 /// What the open of the design `s` says where `saved` is the model of a build that reads the design
@@ -1715,14 +1740,14 @@ fn rebuilt_otherwise(s: &Session, saved: &ModelState, built: &BTreeSet<u64>) -> 
 fn said_as_rebuilt(s: &Session, saved: &SavedModel) -> Vec<String> {
     let Ok(state) = saved.final_state() else { return Vec::new() };
     let built = saved.built_features();
-    let Otherwise { changed, hardware, new } = rebuilt_otherwise(s, &state, &built);
+    let Otherwise { changed, notices, new } = rebuilt_otherwise(s, &state, &built);
     let changed = changed.iter().map(|(name, why, still_built)| {
         let shown = if *still_built { "it is shown as rebuilt" } else { "the design is used without it" };
         format!("{name} came out differently when this version of SolidCraft rebuilt the design ({why}): {shown}")
     });
     let refused = refused_steps(&s.model.results, &built);
     let new = shown_new(&new, &state, &s.model.state(), s, str::to_string);
-    refused.iter().map(no_longer_builds).chain(changed).chain(hardware).chain(new).collect()
+    refused.iter().map(no_longer_builds).chain(changed).chain(notices).chain(new).collect()
 }
 
 /// Whether `kept` leaves out the state of an Import feature of `doc`, which adopting it would
@@ -2804,7 +2829,7 @@ fn keep_bodies(
     }
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
-    let mut warnings = hardware_differing(saved_state, &rebuilt, &s.doc, &differing_bodies);
+    let mut warnings = rebuild_notices(saved_state, &rebuilt, &s.doc, &differing_bodies);
     // A body the design was saved without a step of, which builds now, is shown as rebuilt, and so is
     // what only such a step makes.
     let (left, mut changes): (Vec<_>, Vec<_>) = changes.into_iter().partition(|(body, _, _)| now_built.bodies.contains(&body.name));
@@ -3507,9 +3532,9 @@ struct Rebuilt {
     refused: BTreeSet<u64>,
     /// The bodies of it the saved model does not have ([`new_bodies`]).
     new: Vec<String>,
-    /// What came out differently in the sheets' press-in hardware, when no body is kept as saved
-    /// ([`hardware_differing`]; [`keep_saved_model`] says it otherwise).
-    hardware: Vec<String>,
+    /// What came out differently in placement or press-in hardware, when no body is kept as saved
+    /// ([`rebuild_notices`]; [`keep_saved_model`] says it otherwise).
+    notices: Vec<String>,
     /// The sketches that came out differently ([`sketches_differing`]).
     sketches: Vec<String>,
     /// The later steps to check of a join whose pieces the saved model doesn't say the names of
@@ -3759,11 +3784,11 @@ impl Recheck {
                     });
                     KeptDesign { doc: settled_doc, before, steps: settled, model: on.model, said, first, now_built, as_saved }
                 });
-                let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
+                let notices = if kept.is_some() { Vec::new() } else { rebuild_notices(&shown, &model.state(), &design, &[]) };
                 let sketches = sketches_differing(&shown, &model.state(), &design);
                 let (taken, of) = kept.as_ref().map_or_else(|| (design.clone(), &model), |kept| (Arc::new(kept.doc.clone()), &kept.model));
                 let ahead = solidcraft_doc::progress::watch(watched.clone(), || taken_ahead(taken, of));
-                Rebuilt { model, realigned, differs, refused, new, hardware, sketches, to_check, kept, ahead }
+                Rebuilt { model, realigned, differs, refused, new, notices, sketches, to_check, kept, ahead }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());
             let state = rebuilt.as_ref().map(|r| r.kept.as_ref().map_or(&r.model, |kept| &kept.model).state());
@@ -4084,7 +4109,7 @@ impl Session {
         if wait {
             recheck.begin();
         }
-        let Rebuilt { model: rebuilt, realigned, differs, refused, new, hardware, sketches, to_check, kept, ahead } = match recheck.rebuilt(wait) {
+        let Rebuilt { model: rebuilt, realigned, differs, refused, new, notices, sketches, to_check, kept, ahead } = match recheck.rebuilt(wait) {
             None => {
                 self.recheck = Some(recheck);
                 return Vec::new();
@@ -4232,7 +4257,7 @@ impl Session {
                 format!("{body} ({feature}) came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt")
             })
             .chain(told)
-            .chain(hardware)
+            .chain(notices)
             .chain(sketches)
             .chain(to_check)
             .collect()
@@ -4390,6 +4415,25 @@ mod tests {
     use super::{PROBES, RIM_POINTS, SOLVES, TAKING, difference};
     use crate::Session;
     use std::sync::Arc;
+
+    #[test]
+    fn a_rebuilt_body_reports_its_new_component_or_offset_without_restoring_its_shape() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Pin"})).unwrap();
+        let saved = s.model.state();
+        let mut rebuilt = (*saved).clone();
+        let mut doc = (*s.doc).clone();
+        let notices = |doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState| super::rebuild_notices(&saved, state, doc, &[]);
+        rebuilt.bodies[0].transferred = true;
+        rebuilt.bodies[0].component = 42;
+        assert!(notices(&doc, &rebuilt)[0].contains("another component"));
+        rebuilt.bodies[0].component = 0;
+        doc.body_offsets.insert("Pin".into(), solidcraft_doc::IDENTITY);
+        assert!(notices(&doc, &rebuilt).is_empty());
+        doc.body_offsets.get_mut("Pin").unwrap()[0][3] = 12.0;
+        assert!(notices(&doc, &rebuilt)[0].contains("another position"));
+        assert!(super::rebuild_notices(&saved, &rebuilt, &doc, &["Pin"]).is_empty());
+    }
 
     /// The rebuild beside the window of a design with an imported STEP file brings the import's
     /// stored body names in line with this version's reader first (#13382), as an open that
