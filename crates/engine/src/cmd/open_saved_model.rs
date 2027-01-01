@@ -3548,6 +3548,8 @@ pub struct Recheck {
     /// Lowest feature id the rebuild's thread may allocate for synthetic settlement features
     /// (such as `Remove`), matching [`Session::issued_ids`] when the rebuild started (#28014).
     id_floor: u64,
+    /// The folders it reads files within, as captured where it was made.
+    within: Option<solidcraft_io::vfs::PathScope>,
     /// The rebuild until it starts ([`Session::begin_recheck`]): the window starts it once it
     /// is idle, so it never competes with what the user does first.
     waiting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -3881,9 +3883,11 @@ impl Recheck {
                 wake();
             }
         };
+        // Captured here, not where the rebuild starts: the window starts it later, from its own frame.
+        let rebuild = solidcraft_doc::worker_scope::carrying(move || runs_on.run(rebuild));
         let failed = (done.clone(), display.clone());
         let spawn = move || {
-            if let Err(e) = solidcraft_kernel::kernel_thread("open-rebuild").spawn(move || runs_on.run(rebuild)) {
+            if let Err(e) = solidcraft_kernel::kernel_thread("open-rebuild").spawn(rebuild) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
                 if let Ok(mut done) = failed.0.0.lock() {
@@ -3905,6 +3909,7 @@ impl Recheck {
             on_end,
             told: Vec::new(),
             id_floor,
+            within: solidcraft_io::vfs::current_scope(),
             waiting: Mutex::new(Some(waiting)),
         }))
     }
@@ -4139,7 +4144,8 @@ impl Session {
         }
         let Some(shared) = self.recheck.clone() else { return false };
         let recheck = if edited(&shared.doc, &self.doc) {
-            let Some(again) = Recheck::start_named(self.doc.clone(), shared.names(), self.model.state(), self.validation()) else {
+            let again = self.rebuilding_within(|| Recheck::start_named(self.doc.clone(), shared.names(), self.model.state(), self.validation()));
+            let Some(again) = again else {
                 return false;
             };
             again
@@ -4180,7 +4186,8 @@ impl Session {
     /// so that none of them runs here again and the next save has none to wait for (#45861). Each
     /// is taken as [`Session::settle_recheck`] takes it, and only for the design it is of: one
     /// edited since is rebuilt as it is now, as always. What they say, the save has said. Nothing
-    /// during a live edit or an open sketch, as there, and nothing where neither had one.
+    /// during a live edit or an open sketch, as there, and nothing where neither had one. It is this
+    /// session's design, so its own folders count here, not those of whoever saved.
     pub fn take_rebuilds_of(&mut self, done: &Session) {
         if self.recheck.is_none() || done.rebuilds_taken.is_empty() {
             return;
@@ -4188,7 +4195,7 @@ impl Session {
         let mut took = false;
         self.rebuilds_taken.clone_from(&done.rebuilds_taken);
         while let Some(recheck) = self.recheck.clone().filter(|recheck| self.took_in_a_copy(recheck)) {
-            self.settle_recheck(false);
+            solidcraft_io::vfs::scoped(self.changed_within.clone(), || self.settle_recheck(false));
             if self.recheck.as_ref().is_some_and(|left| Arc::ptr_eq(left, &recheck)) {
                 break;
             }
@@ -4208,9 +4215,11 @@ impl Session {
     }
 
     /// Have `next`, a rebuild of the design as it is now, which has not started, run beside the
-    /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`]).
+    /// window; or, in its place, the one a copy took of the same design ([`Session::take_rebuilds_of`])
+    /// within the same folders.
     fn rebuild_again(&mut self, next: Option<Arc<Recheck>>) {
-        let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && !edited(&taken.doc, &self.doc)).cloned();
+        let same = |taken: &Recheck| !edited(&taken.doc, &self.doc) && next.as_ref().is_none_or(|next| next.within == taken.within);
+        let taken = self.rebuilds_taken.iter().rev().find(|taken| !self.is_copy && same(taken)).cloned();
         self.recheck = taken.or(next);
     }
 
@@ -4274,7 +4283,9 @@ impl Session {
             if early.is_some() {
                 let steps = self.unsettled_steps();
                 let id_floor = self.issued_ids.max(self.doc.next_id);
-                let next = Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation());
+                let next = self.rebuilding_within(|| {
+                    Recheck::start_after(self.doc.clone(), None, None, early, steps, id_floor, self.model.state(), self.validation())
+                });
                 self.rebuild_again(next);
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return said_before(to_check, sketches, later);
@@ -4286,8 +4297,8 @@ impl Session {
                     told.push((body, why));
                 }
             }
-            let next = Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()).map(|again| again.telling(told));
-            self.rebuild_again(next);
+            let next = self.rebuilding_within(|| Recheck::start(self.doc.clone(), None, self.model.state(), self.validation()));
+            self.rebuild_again(next.map(|again| again.telling(told)));
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return said_before(to_check, sketches, later);
         }
@@ -4298,16 +4309,18 @@ impl Session {
         if !ids_fresh && kept.as_ref().is_some_and(new_ids) {
             let steps = self.unsettled_steps();
             let id_floor = self.issued_ids.max(self.doc.next_id);
-            self.recheck = Recheck::start_after(
-                self.doc.clone(),
-                recheck.saved.clone(),
-                recheck.names.clone(),
-                recheck.early.clone(),
-                steps,
-                id_floor,
-                self.model.state(),
-                self.validation(),
-            );
+            self.recheck = self.rebuilding_within(|| {
+                Recheck::start_after(
+                    self.doc.clone(),
+                    recheck.saved.clone(),
+                    recheck.names.clone(),
+                    recheck.early.clone(),
+                    steps,
+                    id_floor,
+                    self.model.state(),
+                    self.validation(),
+                )
+            });
             let later = if wait { self.settle_recheck(true) } else { Vec::new() };
             return to_check.into_iter().chain(later).collect();
         }

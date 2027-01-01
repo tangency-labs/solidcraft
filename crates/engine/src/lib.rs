@@ -2190,6 +2190,11 @@ pub struct Session {
     /// The rebuilds a copy took, in order, for the session it is a copy of to take as well
     /// ([`Session::take_rebuilds_of`]).
     pub(crate) rebuilds_taken: Vec<Arc<cmd::open_saved_model::Recheck>>,
+    /// The folders whoever opened or last changed the design may read ([`solidcraft_io::vfs::current_scope`]);
+    /// `None` for a person. A rebuild started again later reads within them too ([`Session::rebuilding_within`]).
+    pub(crate) changed_within: Option<solidcraft_io::vfs::PathScope>,
+    /// The folders of a change made inside the command that runs now: a plugin's, which a person runs.
+    limited_inside: Option<solidcraft_io::vfs::PathScope>,
     /// What the features before each body kept as saved build, to tell an edit it ignores.
     kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
@@ -3808,6 +3813,8 @@ impl Session {
             open_stale: None,
             recheck: None,
             rebuilds_taken: Vec::new(),
+            changed_within: solidcraft_io::vfs::current_scope(),
+            limited_inside: None,
             kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
@@ -5234,7 +5241,8 @@ impl Session {
         let rechecking = self.recheck.take().map(|recheck| recheck.names());
         self.rebuild_from_nothing(None);
         if let Some(names) = rechecking {
-            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation());
+            self.recheck = self
+                .rebuilding_within(|| cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation()));
         }
     }
 
@@ -7717,7 +7725,28 @@ impl Session {
     /// It runs on the design's own kernel ([`solidcraft_doc::kernel_stamp::RunsOn`]).
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let runs_on = self.doc.runs_on.clone();
-        runs_on.run(|| self.execute_on_its_kernel(id, params))
+        let (generation, revision) = (self.doc_generation, self.design_revision.clone());
+        let (within, around) = (self.changed_within.clone(), self.limited_inside.take());
+        let out = runs_on.run(|| self.execute_on_its_kernel(id, params));
+        let inside = self.limited_inside.take();
+        let changed = self.doc_generation != generation && (self.design_revision != revision || !self.design_token_is_current());
+        if out.is_ok() && changed {
+            // What a plugin put in stays within its folders, whoever runs it.
+            self.changed_within = solidcraft_io::vfs::current_scope().or(inside);
+            self.limited_inside = self.changed_within.clone().or(around);
+        } else {
+            // A refused command changed nothing, nor did what it ran.
+            (self.changed_within, self.limited_inside) = (within, around);
+        }
+        out
+    }
+
+    /// `f`, which makes the rebuild beside the window ([`Session::settle_recheck`]) again, within the
+    /// folders the command that runs now may read, or else within those of the design's last change:
+    /// the window does this from its own frame, after that command has ended.
+    pub(crate) fn rebuilding_within<T>(&self, f: impl FnOnce() -> T) -> T {
+        let within = solidcraft_io::vfs::current_scope().or_else(|| self.changed_within.clone());
+        solidcraft_io::vfs::scoped(within, f)
     }
 
     fn execute_on_its_kernel(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -9156,6 +9185,8 @@ impl Session {
             open_stale: None,
             recheck: self.recheck.clone(),
             rebuilds_taken: Vec::new(),
+            changed_within: self.changed_within.clone(),
+            limited_inside: None,
             kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
@@ -9486,6 +9517,8 @@ impl Session {
             open_stale: None,
             recheck: None,
             rebuilds_taken: Vec::new(),
+            changed_within: solidcraft_io::vfs::current_scope(),
+            limited_inside: None,
             kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
@@ -10448,6 +10481,8 @@ impl Session {
         let owner = self.checked_sketch_owner(computed.active_sketch, computed.sketching_view)?;
         self.checked_sheet_sketch_owner(&self.view_context, computed.active_sheet_sketch.as_deref(), &computed.doc)?;
         computed.sketching_view = owner;
+        self.changed_within = computed.changed_within.take();
+        self.limited_inside = self.changed_within.clone();
         self.plugin_state.user.pending_user_settings = std::mem::take(&mut computed.plugin_state.user.pending_user_settings);
         // The files a caller named while the worker ran (Insert Design, opening a KiCad board) stay
         // its own choice for Update Links in the window's session.
@@ -10606,7 +10641,9 @@ impl Session {
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
         if let Some(recheck) = computed.recheck.as_ref().filter(|_| self.recheck.is_none()) {
-            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation());
+            self.recheck = self.rebuilding_within(|| {
+                cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation())
+            });
         }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).
