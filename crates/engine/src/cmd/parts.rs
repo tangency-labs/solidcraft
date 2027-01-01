@@ -6558,8 +6558,8 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(off, ["M2", "M2.5"]);
         // A family that gained sizes before its old first one still opens where it did: the button
-        // head, countersunk and set screws on M3, and the socket head cap screw, hex bolt, hex nut
-        // and washer on M2, now that M1.6 comes first. Every other metric family opens on its first size.
+        // head, countersunk and set screws on M3, and the socket head cap screw, hex bolt, hex nut,
+        // washer and the DIN 933 and DIN 934 families on M2, though M1.6 comes first. Every other metric family opens on its first size.
         let all = run(&mut Session::default(), "parts.library", json!({}));
         let opening: Vec<(String, String)> = all["families"]
             .as_array()
@@ -6577,6 +6577,8 @@ mod tests {
             ("countersunk_socket_screw", "\"M3\""),
             ("hex_bolt", "\"M2\""),
             ("hex_nut", "\"M2\""),
+            ("hex_bolt_din", "\"M2\""),
+            ("hex_nut_din", "\"M2\""),
             ("washer", "\"M2\""),
             ("set_screw", "\"M3\""),
         ];
