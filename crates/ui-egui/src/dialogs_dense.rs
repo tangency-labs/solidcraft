@@ -4315,6 +4315,64 @@ mod tests {
         assert_ne!(redefined(&h)["tangent_chain"], json!(false));
     }
 
+    /// #35655: Edit Fillet and Edit Chamfer show Tangent Chain as it was saved, and list the saved
+    /// edge alone. A 40 x 30 x 20 box with its uprights rounded, then one of its top edges with the
+    /// seven others that run on from it: OK changes nothing, the edge picked again goes, and with
+    /// Tangent Chain unticked that edge is rounded alone.
+    #[test]
+    fn an_edited_fillet_or_chamfer_shows_tangent_chain_as_saved() {
+        use solidcraft_engine::doc::FeatureKind;
+        use solidcraft_engine::geom::MeshGeom;
+        let volume = |h: &Harness| crate::open_meshing::session_world(&h.app.session).body("Body1").unwrap().mesh().measure().volume;
+        let shown = |h: &Harness| matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Fillet { chain: true, .. });
+        let listed = |h: &Harness| h.app.dialog.as_ref().unwrap().items().len();
+        for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            for saved in [true, false] {
+                let mut h = Harness::new();
+                h.call("ui.resize", json!({"width":1400,"height":1000}));
+                h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+                h.app.run("solid.fillet", json!({"edges": [[0, 0, 10], [40, 0, 10], [40, 30, 10], [0, 30, 10]], "radius": "6"})).unwrap();
+                let mut p = json!({"edges": [[20, 0, 20]], "tangent_chain": saved});
+                p[size] = json!("2");
+                h.app.run(command, p).unwrap();
+                let (made, id) = (volume(&h), h.app.session.doc.features.last().unwrap().id);
+                let edit = |h: &mut Harness| {
+                    h.app.edit_feature(id);
+                    h.frames(2);
+                    assert_eq!((shown(h), listed(h)), (saved, 1), "{command}");
+                };
+                edit(&mut h);
+                h.step(&json!({"key": "Enter"})).unwrap();
+                h.frames(3);
+                assert!(h.app.dialog.is_none(), "{command}: closed");
+                assert!((volume(&h) - made).abs() < 1e-6, "{command}, {saved}");
+                let (FeatureKind::Fillet { edges, tangent_chain, .. } | FeatureKind::Chamfer { edges, tangent_chain, .. }) =
+                    &h.app.session.doc.features.last().unwrap().kind
+                else {
+                    panic!("{command}");
+                };
+                assert_eq!((edges.len(), *tangent_chain), (1, saved), "{command}");
+                edit(&mut h);
+                let session = &h.app.session;
+                let d = h.app.dialog.as_mut().unwrap();
+                let edge = d.items()[0].clone();
+                d.pick(session, edge.clone());
+                assert!(d.items().is_empty(), "{command}, {saved}");
+                d.pick(session, edge);
+                assert_eq!(d.items().len(), if saved { 8 } else { 1 }, "{command}");
+                h.step(&json!({"widget":"Cancel"})).unwrap();
+                if saved {
+                    edit(&mut h);
+                    h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+                    h.frames(2);
+                    assert_eq!((shown(&h), listed(&h)), (false, 1), "{command}");
+                    let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+                    assert_eq!(sent[0].1["params"]["tangent_chain"], json!(false), "{command}");
+                }
+            }
+        }
+    }
+
     /// #26245: an upstream edit removed two of a round's edges (a lug's rectangle deleted from its
     /// sketch). Edit Feature lists the two apart, first, with their points; it keeps them out of
     /// what OK sends, so the lug's join, 5 mm from the block's bottom edge, does not round that
