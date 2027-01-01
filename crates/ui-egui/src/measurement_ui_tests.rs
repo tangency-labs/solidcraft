@@ -1497,6 +1497,60 @@ fn bore_table_reads_a_selected_body_and_returns_the_selection() {
     assert_eq!(h.app.session.doc.to_json(), before);
 }
 
+/// Two 10 mm plates, drilled 8 and 10 mm on one axis. The window reads and takes lengths in the
+/// design's unit, puts one heading over the stack, and lights it from the heading and from each layer.
+#[cfg(feature = "solidcore")]
+#[test]
+fn bore_table_reads_and_takes_lengths_in_the_design_unit() {
+    let shown = |h: &Harness| -> Vec<String> {
+        let text = |s: &egui::epaint::ClippedShape| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_string()) } else { None };
+        h.shapes.iter().filter_map(text).collect()
+    };
+    let cases = [
+        ("mm", ["0.10", "0.05"], ["Grip 20.00 mm", "⌀8.00 mm", "⌀10.00 mm", "Depth 10.00 mm"], ["9", "12"]),
+        ("in", ["0.0039", "0.0020"], ["Grip 0.7874 in", "⌀0.315 in", "⌀0.3937 in", "Depth 0.3937 in"], ["0.35", "0.5"]),
+    ];
+    for (unit, hints, [grip, base, lid, depth], limits) in cases {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        for (id, params) in [
+            ("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Base"})),
+            ("solid.hole", json!({"position":[20,15,10],"direction":[0,0,-1],"diameter":8,"depth":"","targets":["Base"]})),
+            ("solid.box", json!({"corner":[0,0,10],"length":40,"width":30,"height":10,"operation":"new_body","body_name":"Lid"})),
+            ("solid.hole", json!({"position":[20,15,20],"direction":[0,0,-1],"diameter":"10 mm","depth":"","targets":["Lid"]})),
+            ("document.units", json!({"units":unit})),
+        ] {
+            h.app.run(id, params).unwrap();
+        }
+        h.app.session.selection.clear();
+        open_bores(&mut h);
+        let text = shown(&h);
+        for hint in hints {
+            assert!(text.iter().any(|s| s == hint), "{unit}, an empty field hints {hint}: {text:?}");
+        }
+        for want in [grip, base, lid, depth] {
+            assert!(text.iter().any(|s| s == want), "{unit}, {want}: {text:?}");
+        }
+        assert_eq!(text.iter().filter(|s| *s == "Stack 1").count(), 1, "{unit}, one heading: {text:?}");
+        for row in ["stack_0", "bore_0_0", "bore_0_1"] {
+            let row = format!("dialog:list:{row}");
+            press(&mut h, &row);
+            assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 2, "{unit}, {row} lights the stack");
+            press(&mut h, &row);
+            assert_eq!(bore_draft(&h).lit_layers(&h.app.session), 0, "{unit}, {row} again");
+        }
+        for (field, limit) in ["bores:lo", "bores:hi"].into_iter().zip(limits) {
+            press(&mut h, field);
+            h.call("ui.text", json!({"text":limit}));
+            h.frames(2);
+        }
+        check_bores(&mut h);
+        let text = shown(&h);
+        assert!(text.iter().any(|s| s == lid) && !text.iter().any(|s| s == base), "{unit}, only the larger hole is in {limits:?}: {text:?}");
+        assert!(text.iter().any(|s| s == "Single hole") && !text.iter().any(|s| s == "Stack 1"), "{unit}: {text:?}");
+    }
+}
+
 /// A pending placement is already visible. The old two-layer highlight must
 /// disappear before the next check, even though no history entry has changed.
 #[cfg(feature = "solidcore")]

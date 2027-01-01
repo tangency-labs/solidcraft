@@ -164,7 +164,7 @@ mod tests {
             "lone":[], "unchecked":[]}))
         .unwrap();
         for (unit, grip, top, base, depth) in
-            [("mm", "20.00 mm", "⌀10.00 mm", "⌀8.00 mm", "10.00 mm"), ("in", "0.7874 in", "⌀0.3937 in", "⌀0.3150 in", "0.3937 in")]
+            [("mm", "20.00 mm", "⌀10.00 mm", "⌀8.00 mm", "10.00 mm"), ("in", "0.7874 in", "⌀0.3937 in", "⌀0.315 in", "0.3937 in")]
         {
             let (rows, groups) = super::super::page_rows(&r, 0, Some(0), unit, 2, &mut |s| s.to_owned());
             assert_eq!(groups, [0, 0, 0]);
