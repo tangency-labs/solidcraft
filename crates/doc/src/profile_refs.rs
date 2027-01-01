@@ -196,6 +196,27 @@ fn whole_profile_indices_lenient(
             gone.get_or_insert_with(|| DocError::Unknown(format!("complete source profile in {}", ss.name)));
             continue;
         }
+        // More or fewer copies in a sketch pattern, around the profile or as its holes: the same
+        // region. Only new copies are nothing to say; saved curves that are gone are.
+        let same = match solidcraft_sketch::profile_by_curves(&ss.profiles, &identity.outer) {
+            Ok(index) => (!ss.sketch.patterns.is_empty()).then(|| (index, Vec::new())),
+            Err(solidcraft_sketch::CurvePick::Missing) => same_but_pattern_count(ss, &identity.outer, None),
+            Err(solidcraft_sketch::CurvePick::Ambiguous(_)) => None,
+        };
+        let same = same.and_then(|(index, mut gone)| {
+            gone.extend(same_holes_but_pattern_count(ss, &identity.holes, index, gone.is_empty())?);
+            Some((index, gone))
+        });
+        if let Some((index, gone)) = same {
+            if !gone.is_empty() {
+                let saved: Vec<String> = std::iter::once(&identity.outer).chain(&identity.holes).flatten().cloned().collect();
+                notes.push(fewer_curves_note(ss, &saved, &gone));
+            }
+            if !indices.contains(&index) {
+                indices.push(index);
+            }
+            continue;
+        }
         // If the outer loop itself still uniquely matches a profile, only the holes changed
         // (e.g. a new hole drawn inside the boundary); keep hole-set identity strict.
         if solidcraft_sketch::profile_by_curves(&ss.profiles, &identity.outer).is_ok() {
@@ -878,14 +899,97 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String], out: &StaysOut) -> Option
     if !new.is_empty() {
         changes.push(format!("{} new", quoted(&new)));
     }
-    let note = format!(
-        "no profile of {} is bounded by exactly {} any more ({}); using the profile that shares {best} of its {} curves",
+    Some((vec![index], shared_curves_note(ss, curves, &changes.join(", "), best)))
+}
+
+/// The note for a profile that shares `shared` of the saved `curves`, with what changed.
+/// The interface reads this wording back to translate it ([`crate::profile_fallback_parts`]).
+fn shared_curves_note(ss: &SolvedSketch, curves: &[String], changes: &str, shared: usize) -> String {
+    format!(
+        "no profile of {} is bounded by exactly {} any more ({changes}); using the profile that shares {shared} of its {} curves",
         ss.name,
         quoted(curves),
-        changes.join(", "),
         curves.len()
-    );
-    Some((vec![index], note))
+    )
+}
+
+/// The note for a profile found by [`same_but_pattern_count`] without the saved curves `gone`.
+fn fewer_curves_note(ss: &SolvedSketch, curves: &[String], gone: &[String]) -> String {
+    let curves = solidcraft_sketch::distinct_curves(curves);
+    shared_curves_note(ss, &curves, &format!("{} no longer on it", quoted(gone)), curves.len().saturating_sub(gone.len()))
+}
+
+/// The profile a saved loop `curves` names when only the number of copies in a sketch pattern
+/// changed (#29098): a gear picked with 10 teeth is the same region with 13 or 3. Exactly one
+/// profile must have around it every saved curve the sketch still has, and nothing else but copies
+/// of curves the loop already repeats. With `sides`, it lies on the saved side of each saved curve.
+/// Only while a feature is evaluated: a command's pick is checked by the exact rule.
+///
+/// Returned with it are the saved curves that are gone from the sketch, for a warning: a copy that
+/// went away with a lower count and a deleted curve look the same, since the pick does not say which
+/// of its curves were copies. `None` when curves are gone and new ones come in too: that is also
+/// what a deleted line between two halves of a patterned outline does, and the whole is not the
+/// half that was picked. So a count that went down and up again is not found either: the copies made
+/// again are new curves.
+///
+/// It is asked before [`fallback_loop`], which takes the region the saved curves bound on their own:
+/// a disc notched by a pattern would keep the notches it was picked with and fill the new ones.
+fn same_but_pattern_count(ss: &SolvedSketch, curves: &[String], sides: Option<&[SidedCurve]>) -> Option<(usize, Vec<String>)> {
+    let sketch = &ss.sketch;
+    if sketch.patterns.is_empty() || ss.profiles.len() > 10_000 || curves.iter().any(|id| is_offset_output(sketch, id)) {
+        return None;
+    }
+    let saved: BTreeSet<&str> = curves.iter().map(String::as_str).collect();
+    let left: BTreeSet<&str> = sketch.curves.iter().map(|c| c.id.as_str()).filter(|id| saved.contains(id)).collect();
+    if left.is_empty() {
+        return None;
+    }
+    let sources = sketch.pattern_copy_sources();
+    // The drawn curves the patterns repeat (one with a count of 1 has no copies yet) that the saved
+    // loop runs along, or along a copy of.
+    let seeds: BTreeSet<&str> = sketch.patterns.iter().flat_map(|pattern| &pattern.entities).map(String::as_str).collect();
+    let repeated: BTreeSet<&str> =
+        left.iter().filter(|id| seeds.contains(*id) || sources.contains_key(*id)).map(|id| sources.get(id).copied().unwrap_or(id)).collect();
+    if repeated.is_empty() {
+        return None;
+    }
+    let mut found = ss.profiles.iter().enumerate().filter(|(_, profile)| {
+        let now: BTreeSet<&str> = profile.outer_curves.iter().map(String::as_str).collect();
+        left.is_subset(&now)
+            && (left.len() == saved.len() || now.is_subset(&saved))
+            && now.difference(&saved).all(|id| sources.get(id).is_some_and(|source| repeated.contains(source)))
+    });
+    let (index, profile) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    if let Some(sides) = sides {
+        let now = curve_sides(sketch, profile)?;
+        if sides.iter().any(|saved| now.get(&saved.curve).is_some_and(|side| *side != saved.side)) {
+            return None;
+        }
+    }
+    let gone = solidcraft_sketch::distinct_curves(curves).into_iter().filter(|id| !left.contains(id.as_str())).collect();
+    Some((index, gone))
+}
+
+/// The curves of the saved `holes` that are gone, when profile `index` has these holes but for the
+/// number of copies in a sketch pattern (see [`same_but_pattern_count`]): a new hole repeats a saved
+/// one, and a saved hole that is not there went with all its curves. `None` when it has other holes,
+/// or new ones without `may_add`.
+fn same_holes_but_pattern_count(ss: &SolvedSketch, holes: &[Vec<String>], index: usize, may_add: bool) -> Option<Vec<String>> {
+    let now = ss.profiles.get(index).and_then(solidcraft_sketch::Profile::whole_hole_boundaries)?;
+    let sources = ss.sketch.pattern_copy_sources();
+    let drawn = |hole: &[String]| -> BTreeSet<String> {
+        hole.iter().map(|id| sources.get(id.as_str()).map_or_else(|| id.clone(), |source| (*source).to_string())).collect()
+    };
+    let kept: BTreeSet<&Vec<String>> = holes.iter().filter(|hole| now.contains(hole)).collect();
+    let repeated: BTreeSet<BTreeSet<String>> = kept.iter().map(|hole| drawn(hole)).collect();
+    let curves: BTreeSet<&str> = ss.sketch.curves.iter().map(|c| c.id.as_str()).collect();
+    let copied = |hole: &[String]| may_add && hole.iter().all(|id| sources.contains_key(id.as_str())) && repeated.contains(&drawn(hole));
+    let gone: Vec<String> = holes.iter().filter(|hole| !kept.contains(hole)).flatten().cloned().collect();
+    (now.iter().all(|hole| kept.contains(hole) || copied(hole)) && !gone.iter().any(|id| curves.contains(id.as_str())))
+        .then(|| solidcraft_sketch::distinct_curves(&gone))
 }
 
 /// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
@@ -911,8 +1015,10 @@ fn curve_runs(ids: &[String]) -> Vec<&str> {
 /// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
 /// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
 /// Only while a feature is evaluated: a command's pick is checked by the exact rule.
+/// A loop may have any number of pieces: the offset of one spline alone can be more than 500
+/// (#4126), and reading each loop once is all this takes.
 fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
-    if curves.len() > 512 || ss.profiles.len() > 10_000 {
+    if ss.profiles.len() > 10_000 {
         return None;
     }
     let saved = curve_runs(curves);
@@ -1074,6 +1180,20 @@ fn selection_indices_in(
                             solidcraft_sketch::DrawnTwicePick::Crumb => {
                                 gone.get_or_insert_with(|| crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, curves, &ss.name));
                             }
+                        }
+                        continue;
+                    }
+                    // More or fewer copies in a sketch pattern: the same region. Only new copies are
+                    // nothing to say; saved curves that are gone are.
+                    if let Some(notes) = notes.as_deref_mut()
+                        && matches!(solidcraft_sketch::profile_by_curves(&ss.profiles, curves), Err(solidcraft_sketch::CurvePick::Missing))
+                        && let Some((index, gone)) = same_but_pattern_count(ss, curves, saved_sides(loops, sides, k))
+                    {
+                        if !gone.is_empty() {
+                            notes.push(fewer_curves_note(ss, curves, &gone));
+                        }
+                        if !indices.contains(&index) {
+                            indices.push(index);
                         }
                         continue;
                     }
@@ -1918,6 +2038,26 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
             [] => {
                 let lost = || DocError::Unknown(format!("profile {} in {}", sided_names(&want), ss.name));
                 let Some(notes) = notes.as_deref_mut() else { return Err(lost()) };
+                let shared_note = |shared: usize| {
+                    format!(
+                        "no profile of {} lies {} any more; using the profile that lies the same way on {shared} of those {} curves",
+                        ss.name,
+                        sided_names(&want),
+                        want.len()
+                    )
+                };
+                // More or fewer copies in a sketch pattern: the same region. Only new copies are
+                // nothing to say; saved curves that are gone are.
+                let curves: Vec<String> = stored.iter().map(|sided| sided.curve.clone()).collect();
+                if let Some((index, gone)) = same_but_pattern_count(ss, &curves, Some(stored)) {
+                    if !gone.is_empty() {
+                        notes.push(shared_note(want.len().saturating_sub(gone.len())));
+                    }
+                    if !indices.contains(&index) {
+                        indices.push(index);
+                    }
+                    continue;
+                }
                 // A curve now cuts the region: its pieces, together.
                 if let Some((pieces, note)) = sided_pieces(ss, &want, &StaysOut::default()) {
                     notes.push(note);
@@ -1929,12 +2069,7 @@ fn sided_indices(ss: &SolvedSketch, loops: &[Vec<SidedCurve>], mut notes: Option
                     continue;
                 }
                 let (index, shared) = sided_fallback(&sides, &want).ok_or_else(lost)?;
-                notes.push(format!(
-                    "no profile of {} lies {} any more; using the profile that lies the same way on {shared} of those {} curves",
-                    ss.name,
-                    sided_names(&want),
-                    want.len()
-                ));
+                notes.push(shared_note(shared));
                 index
             }
             more => {
@@ -2244,6 +2379,7 @@ mod tests {
                         to_snapped_face: false,
                         to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],
@@ -2918,6 +3054,119 @@ mod tests {
         assert!(crate::select_profiles(&whole, &few).is_err());
     }
 
+    /// A star of `count` teeth between radius 6 and 10, its two lines `up` and `down` repeated by a
+    /// pattern, solved. `count` teeth of a star have the area count * 6 * 10 * sin(π / count).
+    fn solved_star(sketch: &mut Sketch, count: usize) -> SolvedSketch {
+        let kind = |sketch: &Sketch| solidcraft_sketch::SketchPatternKind::Circular {
+            center: sketch.points[0].id.clone(),
+            count,
+            angle: 360.,
+            alignment: Default::default(),
+            reversed: false,
+        };
+        // A new sketch has its origin, the star's center.
+        if sketch.patterns.is_empty() {
+            let ends: Vec<_> = (1..4).map(|x| sketch.add_point(Vec2::new(f64::from(x), 0.), None).unwrap()).collect();
+            sketch.add_line_pts(ends[0], ends[1], Some("up")).unwrap();
+            sketch.add_line_pts(ends[1], ends[2], Some("down")).unwrap();
+            sketch.patterns.push(solidcraft_sketch::SketchPattern {
+                id: "teeth".into(),
+                entities: vec!["up".into(), "down".into()],
+                kind: kind(sketch),
+                count_expression: None,
+                instances: Vec::new(),
+                expressions: Default::default(),
+                groups: Vec::new(),
+            });
+        }
+        for (index, (radius, half)) in [(6., 0.), (10., 1.), (6., 2.)].into_iter().enumerate() {
+            let angle = half * std::f64::consts::PI / count as f64;
+            sketch.points[index + 1].pos = Vec2::new(radius * angle.det_cos(), radius * angle.det_sin());
+        }
+        let kind = kind(sketch);
+        sketch.update_pattern(0, kind).unwrap();
+        resolved(sketch)
+    }
+
+    fn resolved(sketch: &Sketch) -> SolvedSketch {
+        SolvedSketch {
+            feature: 1,
+            name: "S".into(),
+            plane: Plane::XY,
+            sketch: sketch.clone(),
+            report: solve(&mut sketch.clone()),
+            profiles: find_profiles(sketch),
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+            guessed_side_names: false,
+        }
+    }
+
+    /// The same star, picked at 10 teeth, at any other count (#29098), whether the pick is saved by
+    /// its curves or by their sides too. Only while a feature is evaluated.
+    #[test]
+    fn a_loop_follows_the_number_of_copies_in_a_sketch_pattern_only_when_evaluating() {
+        let mut sketch = Sketch::new();
+        let ten = solved_star(&mut sketch, 10);
+        assert_eq!(ten.profiles.len(), 1);
+        let picked = capture_profile_selection(&ten, &[0]).unwrap();
+        let ProfileSel::Curves { loops, .. } = &picked else { panic!("{picked:?}") };
+        let plain = ProfileSel::Curves { loops: loops.clone(), sides: Vec::new(), holes: Vec::new(), beside: Vec::new() };
+        let sided = sided_capture(&ten, &[0]).unwrap();
+        assert!(matches!(sided, ProfileSel::SidedCurves { .. }), "{sided:?}");
+        // Copies that went away are said: they could be curves somebody deleted.
+        for (count, said) in [(13, 0), (24, 0), (10, 0), (7, 1), (4, 1), (3, 1)] {
+            let star = solved_star(&mut sketch, count);
+            for pick in [&picked, &plain, &sided] {
+                let (found, notes) = profile_selection_indices_lenient(&star, pick).unwrap();
+                assert_eq!((found.as_slice(), notes.len()), ([0].as_slice(), said), "{count} teeth: {notes:?}");
+                assert!(notes.iter().all(|note| crate::profile_fallback_parts(note).is_some()), "{count} teeth: {notes:?}");
+                let area = built_area(&star, pick);
+                let want = 60. * count as f64 * (std::f64::consts::PI / count as f64).det_sin();
+                assert!((area - want).abs() < 1e-9 * want, "{count} teeth: {area} mm², {want} by hand");
+                if count != 10 {
+                    assert!(profile_selection_indices(&star, pick).is_err(), "{count} teeth: a command's pick stays exact");
+                }
+            }
+        }
+    }
+
+    /// Another change of the outline than the number of copies still says so: a curve drawn by hand
+    /// in place of a copy is no copy, and two regions that could be the saved one are not told apart.
+    #[test]
+    fn a_change_of_a_patterned_loop_that_is_not_its_count_keeps_its_warning() {
+        let mut sketch = Sketch::new();
+        let picked = capture_profile_selection(&solved_star(&mut sketch, 10), &[0]).unwrap();
+        // The pattern is broken up, as deleting a copy does: its lines are lines like others.
+        let copy = sketch.patterns[0].instances[4].curves[0].clone();
+        let at = sketch.curves.iter().position(|curve| curve.id == copy).unwrap();
+        let Some(solidcraft_sketch::Shape::Line { a, b }) = sketch.shape(at) else { panic!("{copy}") };
+        let mut broken = sketch.clone();
+        broken.remove_curves(&[at]);
+        broken.prune_patterns();
+        assert!(broken.patterns.is_empty());
+        let ends = [a, b].map(|end| broken.add_point(end, None).unwrap());
+        broken.add_line_pts(ends[0], ends[1], Some("by-hand")).unwrap();
+        let (found, notes) = profile_selection_indices_lenient(&resolved(&broken), &picked).unwrap();
+        assert_eq!((found, notes.len()), (vec![0], 1), "{notes:?}");
+        assert!(notes[0].contains("`by-hand` new"), "{notes:?}");
+        // A line drawn across the star beside a new count: neither half is the region picked.
+        solved_star(&mut sketch, 12);
+        let ends = [sketch.patterns[0].instances[2].points[0].1.clone(), sketch.patterns[0].instances[8].points[0].1.clone()];
+        let ends = ends.map(|id| sketch.resolve_point(&id).unwrap());
+        sketch.add_line_pts(ends[0], ends[1], Some("across")).unwrap();
+        let halves = resolved(&sketch);
+        assert_eq!(halves.profiles.len(), 2);
+        assert_eq!(same_but_pattern_count(&halves, &loops_of(&picked)[0], None), None);
+    }
+
+    fn loops_of(selection: &ProfileSel) -> &[Vec<String>] {
+        match selection {
+            ProfileSel::Curves { loops, .. } => loops,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[test]
     fn a_loop_whose_curves_are_all_deleted_is_left_out_only_when_evaluating() {
         let square = || vec!["a".to_string(), "b".into(), "c".into(), "d".into()];
@@ -3035,6 +3284,7 @@ mod tests {
                         to_snapped_face: false,
                         to_guessed_end: false,
                         to_next: false,
+                        profile_offset: None,
                     },
                     operation: crate::Operation::NewBody,
                     targets: vec![],
