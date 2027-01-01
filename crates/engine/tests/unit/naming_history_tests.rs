@@ -1041,6 +1041,171 @@ fn a_cut_through_one_of_two_bosses_names_only_its_own_walls() {
     assert_eq!(wall(&s), boss);
 }
 
+/// A block 40 x 30 x 10 named `body`, from x = `dx`, with its upright edges rounded (radius 3), and
+/// a rim joined to it: a 1 x 2 square swept along its top edges, inside them and half above them
+/// (#44164). The path's points are the middles of the four straight edges and of the four arcs,
+/// each 3 - 3/√2 from the block's sides. The sweep names the rim's faces along two of the straight
+/// edges by their sketch lines; the others have no role and are named from geometry.
+fn rimmed_block(s: &mut Session, body: &str, dx: f64) {
+    let named = |what: &str| format!("{body} {what}");
+    let a = 3.0 - 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let at = |x: f64, y: f64, z: f64| json!([dx + x, y, z]);
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": at(0.0, 0.0, 0.0), "body_name": body, "name": named("block")}));
+    let corners = [at(0.0, 0.0, 5.0), at(40.0, 0.0, 5.0), at(40.0, 30.0, 5.0), at(0.0, 30.0, 5.0)];
+    run(s, "solid.fillet", json!({"body": body, "edges": corners, "radius": 3, "name": named("corners")}));
+    run(s, "sketch.create", json!({"plane": {"origin": at(20.0, 0.0, 10.0), "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": named("profile")}));
+    run(s, "sketch.line", json!({"points": [[0, -1], [1, -1], [1, 1], [0, 1]], "closed": true}));
+    run(s, "sketch.finish", json!({}));
+    let path = [(20.0, 0.0), (40.0 - a, a), (40.0, 15.0), (40.0 - a, 30.0 - a), (20.0, 30.0), (a, 30.0 - a), (0.0, 15.0), (a, a)];
+    let path: Vec<Value> = path.iter().map(|&(x, y)| at(x, y, 10.0)).collect();
+    let sweep =
+        json!({"sketch": named("profile"), "path_body": body, "path_edges": path, "operation": "join", "targets": [body], "name": named("rim")});
+    run(s, "solid.sweep", sweep);
+}
+
+/// The features a face name is made of: the numbers after each `F` (`F8:side:l3#[F5:-y]`: 8, 5).
+fn made_by(name: &str) -> Vec<u64> {
+    name.split('F').skip(1).filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
+}
+
+/// `name` with the number of each feature it is made of moved on by `by`.
+fn renumbered(name: &str, by: u64) -> String {
+    let mut parts = name.split('F');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for rest in parts {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        let number = rest[..digits].parse::<u64>().map(|n| (n + by).to_string()).unwrap_or_default();
+        out.push('F');
+        out.push_str(&number);
+        out.push_str(&rest[digits..]);
+    }
+    out
+}
+
+/// #44164: `Twin` and `Part` are one rimmed block ([`rimmed_block`]) built twice in the same place,
+/// `Twin` first, and `Part` never uses `Twin`. The faces of `Part`'s rim that no role names lie on
+/// faces of `Twin`'s rim too, but are named after `Part`'s own features, as where `Part` stands
+/// alone (its features numbered after `Twin`'s four). Builds before named them after `Twin`'s
+/// sweep, and a chamfer on `Part`'s rim failed once `Twin` was deleted. The same with `Twin` moved
+/// 0.5 mm along x, where some of their faces still share a plane.
+#[test]
+fn a_body_built_where_another_stands_names_its_faces_after_its_own_features() {
+    let mut alone = crate::session();
+    rimmed_block(&mut alone, "Part", 0.0);
+    let own = names(&alone, "Part");
+    assert!(own.iter().any(|(_, exact)| !exact), "some faces are named from geometry: {own:?}");
+    for dx in [0.0, 0.5] {
+        let mut s = crate::session();
+        rimmed_block(&mut s, "Twin", dx);
+        rimmed_block(&mut s, "Part", 0.0);
+        let by = id(&s, "Part block") - id(&alone, "Part block");
+        let want: Vec<(String, bool)> = own.iter().map(|(n, exact)| (renumbered(n, by), *exact)).collect();
+        assert_eq!(names(&s, "Part"), want, "Twin {dx} mm along x");
+        let twin = id(&s, "Twin rim");
+        assert!(names(&s, "Part").iter().all(|(n, _)| made_by(n).iter().all(|f| *f > twin)), "Twin {dx} mm along x");
+        let edges = json!([[20, 0, 11], [40, 15, 11], [20, 30, 11], [0, 15, 11]]);
+        run(&mut s, "solid.chamfer", json!({"body": "Part", "edges": edges, "distance": 0.3, "name": "Part chamfer"}));
+        run(&mut s, "timeline.delete", json!({"features": ["Twin rim", "Twin profile", "Twin corners", "Twin block"]}));
+        assert_eq!(error(&s, "Part chamfer"), None, "Twin {dx} mm along x");
+    }
+}
+
+/// #44164: `twin-rim-chamfer-0.76.0.sc`, saved by SolidCraft 0.76.0, is `Twin` and `Part` of the test
+/// above in the same place, with a 0.3 chamfer on the outer top edge of `Part`'s rim, picked on its
+/// four straight pieces (the points of the issue's steps), and a 0.2 one on its inner top edge, picked
+/// on its straight piece along -x; each runs on round the arcs. `Copy` is that inner chamfer's face
+/// along -x, copied (Offset Surface at 0). 0.76.0 named fourteen faces of `Part`'s rim after `Twin`'s
+/// sweep (`F4`), and the steps hold such names: the outer chamfer two by their numbers
+/// (`F4:face:23`), the inner one a role `Twin`'s sweep gave (`F4:end#1`), the copy its chamfer's face
+/// by that edge (`F10:blend(F4:end#1|F4:face:27)`). Built again, those faces are named after
+/// `Part`'s own sweep (`F8`), and they, and the chamfer's faces made of them, answer to the names
+/// they had while `Twin` is there: every step finds what it was saved with.
+#[test]
+fn steps_saved_on_faces_named_after_another_body_keep_their_faces() {
+    // `Part`: the block's plan A0 = 40 x 30 - (4 - π) 3² (corners of radius 3), 10 high, and the
+    // rim's band 1 mm above it, A0 - A1 with A1 = 38 x 28 - (4 - π) 2² (the outline drawn 1 mm in),
+    // less each chamfer's triangle along the straight 2 (34 + 24) mm and, by Pappus, round the four
+    // quarter arcs at its centre's distance from theirs: 0.3 x 0.3 / 2 at 3 - 0.1 for the outer top
+    // edge, 0.2 x 0.2 / 2 at 2 + 0.2 / 3 for the inner one.
+    // 10 A0 + (A0 - A1) - 0.045 (116 + 2π 2.9) - 0.02 (116 + 2π (2 + 0.2 / 3)) = 12045.8316414 mm³.
+    const PART_MM3: f64 = 12045.831641415747;
+    // `Copy`: the inner chamfer's face along the straight -x side, 0.2 √2 wide and 30 - 2 x 3 long.
+    const COPY_MM2: f64 = 6.788225099390857;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/twin-rim-chamfer-0.76.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = |s: &Session, step: &str| s.doc.features.iter().find(|f| f.name == step).unwrap().clone();
+    let outer = saved(&s, "Part chamfer").edge_names;
+    assert_eq!(outer.iter().filter(|n| n.starts_with("F4:")).count(), 2, "{outer:?}");
+    assert_eq!(saved(&s, "Inner chamfer").edge_names, ["F4:end#1|F4:face:27"]);
+    assert_eq!(saved(&s, "Copied").face_names, ["F10:blend(F4:end#1|F4:face:27)"]);
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Part", "Copy"]}));
+        (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), m["bodies"][1]["area_mm2"].as_f64().unwrap())
+    };
+    let as_saved = measured(&mut s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let twin = id(&s, "Twin rim");
+    let rebuilt = names(&s, "Part");
+    assert!(rebuilt.iter().all(|(n, _)| made_by(n).iter().all(|f| *f > twin)), "{rebuilt:?}");
+    for (when, (part, copy)) in [("as saved", as_saved), ("built again", measured(&mut s))] {
+        assert!((part - PART_MM3).abs() < 1e-9 * PART_MM3, "{when}: Part is {part} mm³");
+        assert!((copy - COPY_MM2).abs() < 1e-9 * COPY_MM2, "{when}: Copy is {copy} mm²");
+    }
+}
+
+/// #44164: `twin-rim-joined-0.79.0.sc`, saved by SolidCraft 0.79.0, is `Twin` and `Part` of the test
+/// above with `Part` moved 60 mm along x, a 40 x 10 x `h` box between them, and the three joined into
+/// `Twin`. The joined body then has a 0.3 chamfer on the outer top edge of the rim that was `Part`'s
+/// and a 0.2 one on the inner top edge of `Twin`'s own rim. 0.79.0 named faces of both rims after
+/// `Twin`'s sweep, so in the joined body it told them apart by the faces around them
+/// (`F4:face:23#[F5:+x]`), and the chamfer holds such names. The faces that were `Part`'s answer to
+/// those names, not to the bare ones `Twin`'s faces have: with `h` changed, both chamfers find the
+/// edges they were picked on.
+#[test]
+fn steps_saved_on_two_joined_bodies_with_one_name_keep_their_faces() {
+    // Two rimmed blocks of the test above before their chamfers, 10 A0 + (A0 - A1) each, the box's
+    // 20 x 10 x `h` between them, less the outer chamfer once and the inner one once:
+    // 2 (11 A0 - A1) + 200 h - 0.045 (116 + 2π 2.9) - 0.02 (116 + 2π (2 + 0.2 / 3)).
+    const LESS_BOX_MM3: f64 = 24100.28294350678;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/twin-rim-joined-0.79.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = |s: &Session, step: &str| s.doc.features.iter().find(|f| f.name == step).unwrap().edge_names.clone();
+    let outer = saved(&s, "Part chamfer");
+    assert!(outer.iter().any(|n| n.contains("F4:face:") && n.contains("#[F5:")), "{outer:?}");
+    for h in [5.0, 4.0] {
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": format!("{h} mm")}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        for step in ["Part chamfer", "Twin chamfer"] {
+            assert_eq!(error(&s, step), None, "h = {h}");
+        }
+        let m = run(&mut s, "inspect.measure", json!({"bodies": ["Twin"]}));
+        let (got, want) = (m["bodies"][0]["volume_mm3"].as_f64().unwrap(), LESS_BOX_MM3 + 200.0 * h);
+        assert!((got - want).abs() < 1e-9 * want, "h = {h}: {got} mm³, not {want}");
+    }
+}
+
+/// #44164: a Coil, `Body1`, patterned twice along x as new bodies. Its wire is a face no role names
+/// (`F1:face:0`), so each copy's is named from geometry: after the face of the Coil it is a copy of,
+/// moved back, with the copy's place in the pattern (`F1:face:0@F2.1`), as every face of a copy is.
+/// The Coil is what the copies were made from, though they were not cut from it nor joined to it.
+#[test]
+fn copies_of_a_coil_are_named_after_its_faces() {
+    let mut s = crate::session();
+    run(&mut s, "solid.coil", json!({"diameter": 10, "revolutions": 2, "height": 10, "section_size": 1, "name": "Coil"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Coil"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
+    let coil = names(&s, "Body1");
+    assert!(coil.iter().any(|(_, exact)| !exact), "a face of the Coil is named from geometry: {coil:?}");
+    let row = id(&s, "Row");
+    for (k, copy) in ["Body2", "Body3"].into_iter().enumerate() {
+        let want: Vec<String> = coil.iter().map(|(n, _)| format!("{n}@F{row}.{}", k + 1)).collect();
+        let got: Vec<String> = names(&s, copy).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(got, want, "{copy}");
+    }
+}
+
 /// A disc whose top a round groove along x splits into two pieces of one name, numbered by
 /// place: `F1:top#1` on the -y side, `F1:top#2` on the +y side.
 fn grooved_disc() -> Value {
@@ -4796,6 +4961,94 @@ fn a_design_saved_by_0_75_0_keeps_a_round_picked_before_or_after_its_projected_r
     let mut s = open("round-over-moved-projected-rim-0.75.0.sc");
     assert_eq!(s.doc.feature(id(&s, "Top")).unwrap().edge_names, ["F5:side:s3|F5:top"], "premise: a piece the saved sketch does not hold");
     assert_as_built(&mut s, &mut rounded_boss(8.5), "picked again, opened");
+}
+
+/// #6870, #7200: 0.23.1 and 0.24 turned each line of a full revolve into three walls (`F2:side:l2#1`
+/// to `#3`), which are one face now. A sketch that projected such a wall finds the whole one, on a
+/// rebuild and on a design opened with its saved model. A point off the wall finds none, and
+/// neither does a body that a later feature changed.
+#[test]
+fn a_sketch_projected_from_a_third_of_a_revolved_wall_finds_the_whole_wall() {
+    // XZ runs along -Z: a cone from radius 20 at z = 0 to 10 at z = -20.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [10, 20], [0, 20]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis": "y", "angle": "360 deg", "name": "Cone"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rims"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"body": "Body1", "face": [15, 0, -10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (cone, rims) = (id(&s, "Cone"), id(&s, "Rims"));
+    let state = s.model.state();
+    let expected = &state.sketch(rims).unwrap().sketch;
+    assert_eq!(expected.link_curves("j1").len(), 2, "the two rims");
+    let wall = expected.links[0].face_name.clone().unwrap();
+    assert!(wall.starts_with(&format!("F{cone}:side:l")) && !wall.contains('#'), "{wall}");
+    let saved = |at: Vec3, rounded: bool| {
+        let mut source = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        if rounded {
+            run(&mut source, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 1, "name": "Round"}));
+        }
+        let mut doc: Value = serde_json::from_str(&source.doc.to_json()).unwrap();
+        let features = doc["features"].as_array_mut().unwrap();
+        // The rounded cone's sketch comes after the round.
+        let at_end = features.iter().position(|f| f["name"] == "Rims").unwrap();
+        let mut sketch = features.remove(at_end);
+        let link = &mut sketch["sketch"]["links"][0];
+        link["face_name"] = json!(format!("{wall}#3"));
+        link["source"]["at"] = json!([at.x, at.y, at.z]);
+        features.push(sketch);
+        solidcraft_doc::Document::from_json(&doc.to_string()).unwrap()
+    };
+    // As old designs hold it: a point of the wall's display mesh, 0.02 mm inside it.
+    let on_the_wall = Vec3::new(-7.49, 12.96, -10.0);
+    let mut cold = crate::session_new(saved(on_the_wall, false));
+    assert_eq!(error(&cold, "Rims"), None);
+    let same = |s: &Session| {
+        let state = s.model.state();
+        let now = &state.sketch(rims).unwrap().sketch;
+        assert!(!now.links[0].lost);
+        assert_eq!((&now.curves, &now.points), (&expected.curves, &expected.points));
+    };
+    same(&cold);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cone.solidcraft");
+    run(&mut cold, "file.save", json!({"path": path.to_string_lossy()}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    for suppressed in [true, false] {
+        run(&mut opened, "timeline.suppress", json!({"feature": "Rims", "suppressed": suppressed}));
+    }
+    assert_eq!(error(&opened, "Rims"), None);
+    same(&opened);
+    for (at, rounded) in [(Vec3::new(-7.49, 12.96, 25.0), false), (on_the_wall, true)] {
+        let lost = crate::session_new(saved(at, rounded));
+        assert!(error(&lost, "Rims").is_some_and(|e| e.contains("is lost")), "{at:?}, rounded: {rounded}");
+    }
+}
+
+/// #6870: `revolved-wall-lost-0.77.0.sc`, saved by the SolidCraft 0.77.0 release: a drum of radius 20
+/// and 15 high whose rims a sketch projected as 0.24 saved them (`F2:side:l2#3`, three arcs a rim),
+/// and a 3 mm deep cut through the outline. 0.77.0 lost the wall, so its saved model holds the drum
+/// uncut. Opened, the sketch has its two rims and the cut is there; saved again, it is as opened.
+#[test]
+fn a_design_saved_while_its_revolved_wall_was_lost_opens_with_its_cut() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/revolved-wall-lost-0.77.0.sc");
+    let folder = tempfile::tempdir().unwrap();
+    let again = folder.path().join("again.sc");
+    let volume = |height: f64| std::f64::consts::PI * 400.0 * height;
+    for path in [&path, &again] {
+        let mut s = crate::session();
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert_eq!((error(&s, "Rims"), error(&s, "Cut")), (None, None), "{}", path.display());
+        let state = s.model.state();
+        let link = &state.sketch(id(&s, "Rims")).unwrap().sketch;
+        assert!(!link.links[0].lost);
+        assert_eq!(link.link_curves("j1").len(), 2, "the two rims");
+        let cut = solidcraft_kernel::measure(&state.body("Body1").unwrap().body).unwrap().volume;
+        assert!((cut - volume(12.0)).abs() < 1e-3, "{cut}, not {}: {}", volume(12.0), path.display());
+        run(&mut s, "file.save", json!({"path": again.to_string_lossy()}));
+    }
 }
 
 /// #11196: two rings on a plate, each continuing a hole of the plate, saved when a ring's hole had a

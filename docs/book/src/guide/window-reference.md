@@ -303,7 +303,8 @@ the picture rotation to the nearest quarter turn; releasing Shift resumes the un
 Under it, **Turn around the vertical axis** makes sideways mouse drags spin the model around the
 world's vertical axis instead of the screen's, while up and down drags still tilt over the top
 without a limit. Both default to off for every mouse
-preset.
+preset. To give the 3D mouse a style of its own, choose **Free** or **Turntable** under
+**Preferences → 3D mouse → Orbit style**.
 
 **Right drag orbits** (Preferences › Navigation, on by default) is shown where the mouse
 preset orbits on a right drag. Turning it off skips that orbit gesture. Right-click can still

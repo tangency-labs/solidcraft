@@ -602,8 +602,9 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
 /// where it was put. Returns how many points moved.
 fn move_held(sk: &mut solidcraft_sketch::Sketch, wire: &str, index: usize, to: Vec3, cmd: &str) -> Result<usize> {
     let point = WirePoint { wire: wire.to_string(), index };
+    off_equations(sk, std::iter::once(wire), cmd)?;
     if sk.wire_point_fixed(&point) {
-        return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
+        return Err(fixed_point_refusal(cmd, wire, index));
     }
     // The 3D constraints follow the move, the moved point held where it was put. Refused when
     // it breaks a constraint that held before it (a failure elsewhere does not stop it), or
@@ -947,14 +948,15 @@ pub(super) fn fix_3d(s: &mut Session, p: &Value, cmd: &str, refs: &[String], wan
     let fixed = |sk: &solidcraft_sketch::Sketch, q: &WirePoint| {
         sk.wire_constraints.iter().any(|c| matches!(&c.kind, WireConstraintKind::Fix { p, .. } if p == q))
     };
-    let fix = want.unwrap_or(!points.iter().all(|q| fixed(sk, q)));
+    // A 3D equation curve's points are fixed by its formulas, with no Fix of their own.
+    let fix = want.unwrap_or(!points.iter().all(|q| fixed(sk, q) || sk.is_equation_wire(&q.wire)));
     let (n, info) = edit(s, p, cmd, true, |sk, doc| {
         off_traces(doc, id, points.iter().map(|q| q.wire.as_str()), cmd)?;
         join_all(sk, doc, id)?;
         let (mut n, mut dropped) = (0, 0);
         for q in &points {
             let has = fixed(sk, q);
-            if fix && !has {
+            if fix && !has && !sk.is_equation_wire(&q.wire) {
                 let at = sk.wire_point_at(q).ok_or_else(|| bad(cmd, format!("`{}` has no point {}", q.wire, q.index)))?;
                 sk.add_wire_constraint(WireConstraintKind::Fix { p: q.clone(), at, exprs: None })?;
                 n += 1;
@@ -965,6 +967,13 @@ pub(super) fn fix_3d(s: &mut Session, p: &Value, cmd: &str, refs: &[String], wan
                 sk.wire_constraints.retain(|c| !matches!(&c.kind, WireConstraintKind::Fix { p, .. } if p == q));
                 n += 1;
             }
+        }
+        // A Fix saved on such a point before is taken off; with none, nothing can release it.
+        if !fix
+            && n == 0
+            && let Some(q) = points.iter().find(|q| sk.is_equation_wire(&q.wire))
+        {
+            return Err(bad(cmd, format!("`{}` is placed by its equation, so it cannot be released; edit or delete the equation curve", q.wire)));
         }
         Ok((n, dropped))
     })?;
@@ -1037,6 +1046,26 @@ pub(super) fn off_traces<'a>(doc: &solidcraft_doc::Document, id: u64, mut wires:
     }
 }
 
+/// Refused when any of `wires`, whose points are to move, is a 3D equation curve: its formulas
+/// place them again at every solve, as a plane equation curve's.
+fn off_equations<'a>(sk: &solidcraft_sketch::Sketch, mut wires: impl Iterator<Item = &'a str>, cmd: &str) -> Result<()> {
+    match wires.find(|w| sk.is_equation_wire(w)) {
+        Some(w) => Err(bad(cmd, format!("`{w}` is placed by its equation, so it cannot be moved; edit or delete the equation curve"))),
+        None => Ok(()),
+    }
+}
+
+/// Why a drawn point that [`solidcraft_sketch::Sketch::wire_point_fixed`] holds cannot move, and
+/// both ways to free it.
+fn fixed_point_refusal(cmd: &str, wire: &str, index: usize) -> crate::EngineError {
+    bad(
+        cmd,
+        format!(
+            "`{wire}` point {index} is fixed, or joined to a fixed point or an equation curve (unfix it, or delete its coincident constraint, to move it)"
+        ),
+    )
+}
+
 /// [`solidcraft_sketch::Sketch::join_drawn_ends`] for curves `ids`, leaving out the joins to a
 /// motion trace's curve (a solve would move it, and the motion would put it back).
 pub(super) fn join_in(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::Document, id: u64, ids: &[String]) -> Result<Vec<String>> {
@@ -1062,8 +1091,8 @@ pub(super) fn join_in(sk: &mut solidcraft_sketch::Sketch, doc: &solidcraft_doc::
 /// the plane of the two lines ([`solidcraft_sketch::Sketch::fillet_drawn_lines`]). The first
 /// arc carries the radius dimension, with a parameter of its own, and the others are equal to
 /// it. `None` when no corner names two drawn 3D lines, for the planar command (which refuses
-/// every other 3D curve).
-pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value]) -> Result<Option<FilletResult>> {
+/// every other 3D curve). A curvature-continuous round (`lead_in`) is not made in 3D yet.
+pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, corners: &[Value], lead_in: bool) -> Result<Option<FilletResult>> {
     if s.sheet_sketching() {
         return Ok(None);
     }
@@ -1081,6 +1110,9 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
     }
     if pairs.iter().all(Option::is_none) {
         return Ok(None);
+    }
+    if lead_in {
+        return Err(bad(cmd, "not supported yet: a curvature-continuous round of 3D lines; use `type` constant"));
     }
     if let Some((other, _)) = corners.iter().zip(&pairs).find(|(_, pair)| pair.is_none()) {
         let spatial = ["a", "b"].iter().any(|k| text(other, k).is_some_and(|id| sk.is_spatial_corner_curve(id)));
@@ -1982,10 +2014,11 @@ pub(super) fn carry_exact(w: &mut solidcraft_sketch::Wire, cmd: &str, point: imp
 /// A translation of a selection with a fixed point is refused by name, since no part of a
 /// translation can leave that point where it is.
 pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+    off_equations(sk, moves.iter().map(|(w, _, _)| w.as_str()), cmd)?;
     if sk.drawn_move_is_translation(moves)
         && let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i }))
     {
-        return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
+        return Err(fixed_point_refusal(cmd, wire, *index));
     }
     sk.move_drawn_points_towards(moves)?;
     Ok(moves.len())

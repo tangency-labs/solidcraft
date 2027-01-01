@@ -316,7 +316,7 @@ fn start_with_gate(
     let wake = ctx.clone();
     let (tx, done) = std::sync::mpsc::channel();
     let runs_on = app.session.doc.runs_on.clone();
-    match std::thread::Builder::new().name("form-cad-check".into()).spawn(move || {
+    match solidcraft_engine::kernel::kernel_thread("form-cad-check").spawn(move || {
         // The worker owns the permit even if closing/replacing the editor drops
         // its receiver. Unwinding or a failed send releases it through Drop.
         let _permit = permit;
