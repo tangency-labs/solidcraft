@@ -5486,3 +5486,60 @@ fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// #40576: a shaft of radius 27.08 standing on a 70° slant, its rim chamfered 4.79403, 0.4 % more
+/// than the largest that fits all round. The chamfer held at that size all round only cut the
+/// shaft apart, with the chip left beside it and nothing taken off. The one with a single offset is
+/// built instead, and says how narrow it gets.
+///
+/// Worked out without the kernel as for the shaft in solidcore-ops'
+/// `a_chamfer_too_large_for_a_slanted_end_leaves_one_piece`, the ball's radius being
+/// `4.79403 tan 10° = 0.8453`: 253.54864 mm³ come off.
+#[test]
+fn a_chamfer_a_little_too_large_for_a_slanted_end_takes_its_chip_off() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 27.08, "height": 216.64, "operation": "new", "body_name": "P"}),
+    );
+    let below = [0.000_492_021_883_200_403_8, -0.939_692_491_974_877_6, -0.342_020_143_325_668_8];
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 108.32], "axis": below, "radius": 677, "height": 677, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    let rim = [-8.754_681_470_663_67, 25.625_806_374_575_18, 37.901_091_009_247_864];
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [rim], "body": "P", "distance": 4.79403}));
+    let off = before - volume(&mut s);
+    assert!((off - 253.548_64).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("at its narrowest")), "{made}");
+}
+
+/// #40576: a chamfer that really cuts a part in two stays one, however small its chip is beside
+/// the part. Two blocks of 2000 mm joined by a bar of 3 x 3 x 10, which a neck of 0.5 x 0.5 x 4 at
+/// its one edge holds together. That edge chamfered 1 mm takes the whole neck away.
+///
+/// By hand: the neck 0.5 x 0.5 x 4, and 1 x 1 / 2 along the bar's other 6 mm: 4 mm³, a
+/// 4,000,000,000th of the part.
+#[test]
+fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
+    let mut s = Session::default();
+    for (operation, corner, [length, width, height]) in [
+        ("new", [-2000, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("join", [0, 0, 0], [10.0, 3.0, 3.0]),
+        ("join", [10, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("cut", [3, -1, -1], [4.0, 3.5, 5.0]),
+        ("cut", [3, -1, -1], [4.0, 5.0, 3.5]),
+    ] {
+        let mut made = json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation});
+        if operation == "new" {
+            made["body_name"] = json!("P");
+        } else {
+            made["targets"] = json!(["P"]);
+        }
+        run(&mut s, "solid.box", made);
+    }
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 3, 3]], "body": "P", "distance": 1}));
+    let off = before - volume(&mut s);
+    assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
+}

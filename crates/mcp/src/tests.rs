@@ -4428,6 +4428,51 @@ fn a_bridged_server_sends_the_folders_the_agent_saved_designs_in() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// #35583: an agent without a folder limit is told as well when it saved a design in the system's
+/// temporary folder, headless and bridged, by any tool. It is a note: the design is saved. Opening one
+/// there, or a save elsewhere, says nothing.
+#[test]
+fn a_save_in_the_temporary_folder_is_noted_without_a_limit() {
+    solidcraft_engine_app::install();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-mcp-temp-note-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let at = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().to_string();
+    // The scripted app writes nothing; `slow.sc` is a save it has not finished.
+    let (addr, _) = scripted_app(|req| {
+        let slow = req["params"].to_string().contains("slow.sc");
+        json!({"ok": true, "result": if slow { json!({"note": crate::backend::STILL_RUNNING}) } else { json!({}) }})
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    for (mut s, bridged) in [(server(), false), (Server::new(Box::new(remote)), true)] {
+        let mut noted = |name: &str, args: Value| {
+            let r = raw_tool(&mut s, name, args);
+            assert_ne!(r["result"]["isError"], json!(true), "{name}: {r}");
+            let notes = r["result"]["content"].as_array().unwrap().iter().filter(|c| c.to_string().contains("system's temporary folder")).count();
+            assert!(notes <= 1, "said once: {r}");
+            notes == 1
+        };
+        let save = |path: String| json!({"command": "file.save", "params": {"path": path}});
+        assert!(noted("save", json!({"path": at(&dir, "a.sc")})));
+        assert!(noted("execute", save(at(&dir, "b.sc"))));
+        assert!(noted("batch", json!({"commands": [save(at(&dir, "c.sc")), save(at(&dir, "d.sc"))]})));
+        assert!(bridged || dir.join("d.sc").is_file(), "a note, not a refusal");
+        // A relative path is the app's to resolve, against a folder this side doesn't know.
+        #[cfg(unix)]
+        {
+            let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+            let relative = format!("{up}{}", at(&dir, "f.sc").trim_start_matches('/'));
+            assert_eq!(noted("save", json!({"path": relative})), !bridged);
+        }
+        if bridged {
+            assert!(!noted("save", json!({"path": at(&dir, "slow.sc")})), "not known to be saved");
+            assert!(!noted("save", json!({"path": at(std::path::Path::new(env!("CARGO_MANIFEST_DIR")), "e.sc")})));
+        } else {
+            assert!(!noted("open", json!({"path": at(&dir, "a.sc")})));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #528: an agent saves the angle of a product photo as a named view once, then renders the
 /// model from that view after each change. The render must use the saved camera, not a
 /// standard view.
