@@ -2655,6 +2655,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         rotation: 0.0,
         branches: Vec::new(),
         hardware: None,
+        joint: None,
         format: false,
     })]);
     drawing.validate().unwrap();
