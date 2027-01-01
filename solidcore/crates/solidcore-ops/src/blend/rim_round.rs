@@ -122,12 +122,20 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
     Ok(Some(taken))
 }
 
-/// Mark the tool's faces made by the chamfer.
+/// Mark the tool's faces made by the chamfer. The clips of a reserved arc are planar end faces.
 fn mark_tool(taken: &Body, rim: &RimRound) -> Result<bool> {
     with_body("rim_round", taken, |k, b| {
         let mut marked = false;
         for f in b.face_list().to_vec() {
-            if rim.on(k, b, f)?.is_none() {
+            let made = if rim.has_unpicked() {
+                b.face(f)?
+                    .surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.procedural_blend().is_some())
+            } else {
+                rim.on(k, b, f)?.is_none()
+            };
+            if made {
                 b.add_attribute(
                     EntityRef::Face(f),
                     Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
