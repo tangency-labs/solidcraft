@@ -1412,6 +1412,15 @@ fn shifted_inertia_about_a_box_corner_matches_the_closed_form() {
 fn principal_axes_of_equal_zero_or_broken_tensors() {
     let sphere = [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]];
     assert_eq!(inertia::principal(&sphere, 0.0), Some(([5.0; 3], [Vec3::X, Vec3::Y, Vec3::Z])));
+    for (moments, equal) in [
+        ([1.0, 2.0, 3.0], [false, false]),
+        ([1.0, 1.0004, 3.0], [true, false]),
+        ([1.0, 2.999, 3.0], [false, true]),
+        ([3.0; 3], [true, true]),
+        ([0.0; 3], [true, true]),
+    ] {
+        assert_eq!(inertia::equal_moments(&moments, inertia::EQUAL_MEASURED), equal, "{moments:?}");
+    }
     assert_eq!(inertia::principal(&[[0.0; 3]; 3], 0.0), Some(([0.0; 3], [Vec3::X, Vec3::Y, Vec3::Z])));
     assert!(inertia::principal(&[[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0).is_none());
     assert!(inertia::principal(&[[f64::INFINITY, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0).is_none());

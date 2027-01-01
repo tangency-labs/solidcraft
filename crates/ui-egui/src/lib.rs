@@ -7947,6 +7947,7 @@ impl SolveApp {
             viewport::show(self, ui);
         }
         view_window_drag::paint_hover_outline(self, ui);
+        design_properties::views_drawn(self, ui.ctx());
     }
 
     fn control_waits(&self) -> bool {

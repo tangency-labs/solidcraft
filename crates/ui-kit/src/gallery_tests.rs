@@ -1729,6 +1729,13 @@ pub const ELEMENTS: &[Element] = &[
     element!("copy_cell", |ui, _| {
         copy_cell(ui, "12.500 g", "Mass: 12.500 g", false, "Click to copy");
     }),
+    element!("copy_cell_response", |ui, _| {
+        copy_cell_response(ui, "94.1 g·mm²", "Moment 1: 94.1 g·mm²", true, "Click to copy");
+    }),
+    element!("number_mark", "dialog:mark:Axis 2", Some("dialog:mark:Axis 2"), |ui, _| {
+        let mark = NumberMark { number: 2, colour: Tokens::get().accent, lit: true, kept: false };
+        number_mark(ui, &mark, "Axis 2", "Click to keep it highlighted");
+    }),
     element!("search_field", |ui, s| {
         search_field(ui, ui.scope_id().with("search"), &mut s.value, "Search");
     }),

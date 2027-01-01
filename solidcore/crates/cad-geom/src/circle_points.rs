@@ -14,6 +14,7 @@
 //! holes' one depth ([`common_depth`]), and a hole's centre onto the centre's plane
 //! ([`onto_plane`]).
 
+use crate::det::DetMath;
 use crate::prelude::*;
 use crate::profile::Seg2Geom;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
@@ -544,6 +545,19 @@ impl SpaceCircle {
     }
 }
 
+/// The corners of a closed line of `sides` equal chords round `centre`: the first at `centre + u`,
+/// then towards `centre + v`. It lies on a circle when `u` and `v` are square to each other and of
+/// one length. The first corner is not given again at the end.
+#[must_use]
+pub fn chorded_circle(centre: Vec3, u: Vec3, v: Vec3, sides: usize) -> Vec<Vec3> {
+    (0..sides)
+        .map(|k| {
+            let (sin, cos) = (TAU * k as f64 / sides as f64).det_sin_cos();
+            centre + u * cos + v * sin
+        })
+        .collect()
+}
+
 /// The most points [`hole_grid`] reads; past it no grid is looked for. Its work and memory grow
 /// with the count, and a caller reads the points' centre lines one by one.
 pub const MAX_GRID_POINTS: usize = 1024;
@@ -683,6 +697,27 @@ pub fn hole_grid(points: &[Vec2], tol: f64) -> Option<HoleGrid> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every corner a radius from the centre and in the plane, every chord as long as the next, the
+    /// closing one too, and the first two quarters at `u` and `v`.
+    #[test]
+    fn a_chorded_circle_has_equal_chords_in_its_plane() {
+        let centre = Vec3::new(10.0, -4.0, 2.5);
+        let (u, v) = (Vec3::new(0.0, 3.0, 4.0), Vec3::new(5.0, 0.0, 0.0));
+        let corners = chorded_circle(centre, u, v, 64);
+        assert_eq!(corners.len(), 64);
+        assert!(corners[0].dist(centre + u) < 1e-12 && corners[16].dist(centre + v) < 1e-12);
+        let chord = 2.0 * 5.0 * (std::f64::consts::PI / 64.0).det_sin();
+        for (k, p) in corners.iter().enumerate() {
+            assert!((p.dist(centre) - 5.0).abs() < 1e-12, "{k}: {p:?}");
+            assert!((*p - centre).dot(u.cross(v)).abs() < 1e-10, "{k}: {p:?}");
+            assert!(
+                (p.dist(corners[(k + 1) % 64]) - chord).abs() < 1e-12,
+                "{k}: {p:?}"
+            );
+        }
+        assert!(chorded_circle(centre, u, v, 0).is_empty());
+    }
 
     /// A circle's sides along x, along y and along a slant, each a radius from the centre; no sides
     /// for a way of no length, a rim on the centre, or a value that isn't finite.

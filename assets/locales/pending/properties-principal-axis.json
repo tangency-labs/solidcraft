@@ -1,0 +1,58 @@
+{
+  "en": {
+    "ui.properties.axis_any": "Any direction (equal moments)",
+    "ui.properties.axis_any_across": "Any direction across axis {number}",
+    "ui.properties.axis_mark_tip": "Shows this axis in the view. Click to keep it highlighted, Esc to let it go.",
+    "ui.properties.principal_axes": "Principal axes",
+    "ui.properties.principal_axes_shared": "Principal axes {first} and {second}: any direction in this plane"
+  },
+  "de": {
+    "ui.properties.axis_any": "Jede Richtung (gleiche Momente)",
+    "ui.properties.axis_any_across": "Jede Richtung quer zu Achse {number}",
+    "ui.properties.axis_mark_tip": "Zeigt diese Achse in der Ansicht. Klicken hält die Hervorhebung, Esc löst sie.",
+    "ui.properties.principal_axes": "Hauptachsen",
+    "ui.properties.principal_axes_shared": "Hauptachsen {first} und {second}: jede Richtung in dieser Ebene"
+  },
+  "ar": {
+    "ui.properties.axis_any": "أي اتجاه (عزوم متساوية)",
+    "ui.properties.axis_any_across": "أي اتجاه عمودي على المحور {number}",
+    "ui.properties.axis_mark_tip": "يُظهر هذا المحور في العرض. انقر لإبقائه مميزًا، واضغط Esc لإلغاء التمييز.",
+    "ui.properties.principal_axes": "المحاور الرئيسية",
+    "ui.properties.principal_axes_shared": "المحوران الرئيسيان {first} و{second}: أي اتجاه في هذا المستوى"
+  },
+  "he": {
+    "ui.properties.axis_any": "כל כיוון (מומנטים שווים)",
+    "ui.properties.axis_any_across": "כל כיוון הניצב לציר {number}",
+    "ui.properties.axis_mark_tip": "מציג את הציר הזה בתצוגה. לחצו כדי להשאיר אותו מודגש, Esc כדי לבטל.",
+    "ui.properties.principal_axes": "צירים ראשיים",
+    "ui.properties.principal_axes_shared": "צירים ראשיים {first} ו-{second}: כל כיוון במישור זה"
+  },
+  "ja": {
+    "ui.properties.axis_any": "任意の方向 (モーメントが等しい)",
+    "ui.properties.axis_any_across": "軸 {number} に直角な任意の方向",
+    "ui.properties.axis_mark_tip": "この軸をビューに表示します。クリックすると強調表示を保ち、Esc で解除します。",
+    "ui.properties.principal_axes": "主軸",
+    "ui.properties.principal_axes_shared": "主軸 {first} と {second}: この平面内の任意の方向"
+  },
+  "vi": {
+    "ui.properties.axis_any": "Hướng bất kỳ (mômen bằng nhau)",
+    "ui.properties.axis_any_across": "Hướng bất kỳ vuông góc trục {number}",
+    "ui.properties.axis_mark_tip": "Hiện trục này trong khung nhìn. Nhấp để giữ nổi bật, nhấn Esc để bỏ.",
+    "ui.properties.principal_axes": "Trục chính",
+    "ui.properties.principal_axes_shared": "Trục chính {first} và {second}: hướng bất kỳ trong mặt phẳng này"
+  },
+  "zh": {
+    "ui.properties.axis_any": "任意方向（惯性矩相等）",
+    "ui.properties.axis_any_across": "与轴 {number} 垂直的任意方向",
+    "ui.properties.axis_mark_tip": "在视图中显示此轴。单击可保持突出显示，按 Esc 取消。",
+    "ui.properties.principal_axes": "主轴",
+    "ui.properties.principal_axes_shared": "主轴 {first} 和 {second}：此平面内的任意方向"
+  },
+  "ko": {
+    "ui.properties.axis_any": "모든 방향 (모멘트가 같음)",
+    "ui.properties.axis_any_across": "축 {number}에 직각인 모든 방향",
+    "ui.properties.axis_mark_tip": "이 축을 뷰에 표시합니다. 클릭하면 강조 표시를 유지하고 Esc로 해제합니다.",
+    "ui.properties.principal_axes": "주축",
+    "ui.properties.principal_axes_shared": "주축 {first} 및 {second}: 이 평면의 모든 방향"
+  }
+}
