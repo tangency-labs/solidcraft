@@ -68,14 +68,17 @@
 //! (tangency-labs/solidcraft#41015) A post's seam that ends a hair beside where its foot will
 //! leave the face for the blend cuts an edge of a few hundredths of a millimetre or less there,
 //! and the boolean that gives the post back fails on it. So where the seam of a wall standing on
-//! a face beside the picked edges ends within the blend's band on that face, nearer the band's
-//! edge (where the foot leaves the face) than the picked edge, the steps are taken on the part
+//! a face beside the picked edges ends within the blend's band on that face, at the band's edge
+//! (where the foot leaves the face: the seam's end, turned about the wall's axis by the kernel's
+//! angular tolerance, is out of the band), the steps are taken on the part
 //! with that seam turned away ([`seams_out_of_the_band`]), and the seam is put back on what they
 //! built, which must still be a valid solid. Where no seam ends there, or a wall is too narrow
-//! for its seam to leave the band, the part is taken as it is. So is it where the seam ends nearer
-//! the picked edge: at a touch its end is the vertex the foot shares with the picked edge, which
-//! the plan reads the touch from, and short of one it lies in the middle of the span the band
-//! covers, far from both places where the foot is left.
+//! for its seam to leave the band, the part is taken as it is. So is it where the seam ends
+//! anywhere else in the band: at a touch its end is the vertex the foot shares with the picked
+//! edge, which the plan reads the touch from, and between the touch and the band's edge it ends
+//! on the round the blend puts under the foot, a piece of the foot on either side of it. Which
+//! of the two it is is told from the part before anything is built: the turned copy is no try
+//! with the part as it is behind it.
 
 use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::chain_seams::{
@@ -514,7 +517,8 @@ struct SeamsAway {
 
 /// (tangency-labs/solidcraft#41015) A copy of `body` with the seam of each cylinder standing on
 /// a face of the picked `edges` (through `order`) turned away, where it ends on that face within
-/// `size` of one of them and farther than half of it ([`seam_turns_out_of_band`]): at the edge of
+/// `size` of one of them and, turned about the cylinder's axis by the kernel's angular tolerance,
+/// farther ([`seam_turns_out_of_band`]): at the edge of
 /// the band the blend takes, where the wall's foot will leave the face. `None` where there is no
 /// such seam, or the seams cannot be read or turned.
 ///
@@ -651,13 +655,6 @@ fn with_seams_back(away: &SeamsAway, made: &[usize], options: BlendOptions) -> R
 /// blend's band turned away, where there are any ([`seams_out_of_the_band`]); `None`, `body` untouched, too
 /// where the result is no valid solid with them put back.
 ///
-/// The copy with the seams turned is tried first, and the part as it is next, wherever the copy
-/// gives anything but a result (nothing, too large, a step that failed, an error that stops
-/// nothing): a seam turned changes which pieces a wall's foot is in, and a post whose foot
-/// touches the picked edge, built with its seam where it was, is refused at the touch with the
-/// seam turned. Turning must not take away a part that builds without it. The session's note and
-/// failure are put back between the two, so the second try answers as if it were the only one.
-///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
@@ -689,7 +686,6 @@ pub(super) fn blend_into_walls(
         judge: None,
         ..options
     };
-    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let made = match on_the_part(
         &away.body,
         None,
@@ -701,18 +697,9 @@ pub(super) fn blend_into_walls(
         split,
         last,
         pieces,
-    ) {
-        Ok(Some(IntoWalls::Made(made))) => made,
-        Err(e) if stops(&e) => return Err(e),
-        // the turn is a try, not a condition: a post that touches the picked edge is refused
-        // with its seam turned, at the touch, and built with it where it was
-        Ok(_) | Err(_) => {
-            crate::session::note_back(note);
-            crate::session::failure_back(failed);
-            return on_the_part(
-                body, order, kind, edges, size, options, no_room, split, last, pieces,
-            );
-        }
+    )? {
+        Some(IntoWalls::Made(made)) => made,
+        nothing => return Ok(nothing),
     };
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     match with_seams_back(&away, &made, options) {

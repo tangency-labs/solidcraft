@@ -1023,11 +1023,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   along a picked edge, nothing is built: the round is refused as too large at that edge.
   Not so for the end of an edge that runs into a wall over an earlier round's foot: the round
   stops on that wall's plane, and the piece of the edge behind it keeps its corner.
-  Where the seam of a post ends in the round's band on the flat face, nearer the band's edge
-  than the picked edge, the steps are taken with that seam turned to the middle of the widest gap
-  between the post's vertices, and it is put back on the result: left there, it can cut off a
-  sliver of the foot that the boolean fails on. A seam that ends nearer the picked edge (at a
-  touch, on it) is left where it is.
+  Where the seam of a post ends in the round's band on the flat face at the band's edge (turned
+  about the post's axis by the angular tolerance, its end is out of the band), the steps are
+  taken with that seam turned to the middle of the widest gap
+  between the post's vertices, and it is put back on the result: left there, it cuts off a
+  sliver of the foot that the boolean fails on. A seam that ends anywhere else in the band (at a
+  touch, on the picked edge, or between the two, on the round under the foot) is left where it
+  is: the part builds with it there.
   One such vertex is built in the
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges

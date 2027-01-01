@@ -46,7 +46,7 @@
 //! | [`seam_turns_off_contacts`] | a face beyond the chain's own whose seam the ball's contacts cross, turned about its axis so the seam leaves them (solidcraft#41240) |
 //! | [`seam_turns_off_rolled_joins`] | a face of the chain whose seam splits it where the ball has rolled off the chain's faces, turned so that the pieces meet where it has not (solidcraft#41240) |
 //! | [`seam_turns_off_chain_ends`] | a cylinder the chain lies or ends on, turned so its seam is as far from the chain's ends as it goes (solidcraft#41231) |
-//! | [`seam_turns_out_of_band`] | a cylinder standing on a face beside a blend whose seam ends at the edge of the blend's band there, turned so its seam is as far from its vertices as it goes (solidcraft#41015) |
+//! | [`seam_turns_out_of_band`] | a cylinder standing on a face beside a blend whose seam ends at the edge of the blend's band there (within the angular tolerance), turned so its seam is as far from its vertices as it goes (solidcraft#41015) |
 //! | [`turn_seams`]            | those turns made ([`turn_seam`])                           |
 //! | [`seams_back`]            | the turned seams put back once the blend has built         |
 //! | [`analytic_seam_in_gap`]  | a cylinder, cone, sphere, torus or other surface of revolution turned so its seam lies in the middle of the widest gap the chain's edges leave ([`seam_into_widest_gap`]) |
@@ -77,10 +77,12 @@
 //!
 //! The turns of [`seam_turns_out_of_band`] wait for no failure: the blend beside a wall built from
 //! the part without it leaves the wall's foot where the band's edge crosses it, so a seam that ends
-//! nearer that edge than the picked one is turned before the first step. A seam that ends nearer
-//! the picked edge stays: at a touch its end is the vertex the foot shares with the picked edge,
-//! which the plan of that blend reads the touch from, and short of one it ends in the middle of the
-//! span the band covers, as far from where the foot is left as it goes.
+//! there, within the kernel's angular tolerance about the wall's axis, is turned before the first
+//! step: the piece of the foot between the two is a sliver. A seam that ends anywhere else in the
+//! band stays: at a touch its end is the vertex the foot shares with the picked edge, which the
+//! plan of that blend reads the touch from, and between the touch and the band's edge it ends on
+//! the round the blend puts under the foot, a piece of the foot on either side of it, where the
+//! part builds as it is and the seam put back after a turn gave no valid solid.
 //!
 //! The gap's window reads an ellipse's (a circle's) arc from its vertices, and any other chain
 //! edge by its own interval on its curve: an edge across the start of a closed curve that is
@@ -879,7 +881,8 @@ fn chain_seam_turns(
 
 /// (solidcraft#41015) The turns of the cylinders standing on a face beside the convex edges
 /// `picked` (their foot there concave: a hole's wall is not turned) whose seam ends on that face
-/// at the edge of the band a blend of `size` takes, where the foot leaves the face for the blend
+/// at the edge of the band a blend of `size` takes, where the foot leaves the face for the blend,
+/// within the kernel's angular tolerance about the cylinder's axis
 /// ([`SeamNear::at_band_edge`]): each seam to the middle of the widest gap between its cylinder's
 /// vertices ([`cone_seam_in_vertex_gap`]). For the blend
 /// beside a wall that solidcore-ops builds from the part without the wall, which puts the seams
@@ -968,18 +971,53 @@ struct SeamNear {
     foot: EdgeId,
     /// The edge with both its sides on `wall`.
     seam: EdgeId,
-    /// How far from the nearest picked edge it ends.
-    off: f64,
+    /// How far from the nearest picked edge its end lies once turned about the cylinder's axis
+    /// by the kernel's angular tolerance, the farther of the two ways.
+    turned_off: f64,
 }
 
 impl SeamNear {
-    /// Whether the seam ends nearer the edge of the band of a blend of `size`, where the wall's
-    /// foot leaves the face for the blend, than the picked edge: there it parts a short piece off
-    /// the foot (solidcraft#41015). Not so at a touch, where it ends on the picked edge, nor in
-    /// the middle of the span of a foot that stands short of the picked edge.
+    /// Whether the seam ends at the edge of the band of a blend of `size`, where the wall's foot
+    /// leaves the face for the blend: its end is in the band, and, turned about the wall's axis
+    /// by the kernel's angular tolerance, it is out of it. The band's edge then crosses the foot
+    /// less than that angle from the seam, which to the kernel is the seam's own ruling, and the
+    /// piece of the foot between the two is the sliver the boolean fails on (solidcraft#41015).
+    ///
+    /// Not so anywhere else in the band, at a touch or short of one: there the seam ends on the
+    /// round that the blend puts under the foot, a piece of the foot on either side of it, and the
+    /// part is built with the seam where it is. Turned and put back there, the seam is put across
+    /// the foot's edge on the round, and a post touching the picked edge, its seam 35 degrees
+    /// from the touch and 0.79 of the band from the edge, came back no valid solid.
     fn at_band_edge(&self, size: f64) -> bool {
-        2.0 * self.off > size
+        self.turned_off >= size
     }
+}
+
+/// How far from the nearest of `picked` the point `at` lies once turned about the axis of
+/// `position` by the kernel's angular tolerance, the farther of the two ways
+/// ([`SeamNear::turned_off`]).
+///
+/// # Errors
+/// Those of the closest points.
+fn turned_off(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    position: &Axis2Placement,
+    at: Point3,
+) -> Result<f64> {
+    let axis = position.z_axis();
+    let from_axis = at - position.origin();
+    let along = axis * from_axis.dot(axis);
+    let out = from_axis - along;
+    let across = axis.cross(out);
+    let (sin, cos) = det::sin_cos(k.tolerances.ang_tol_deg.to_radians());
+    let mut farthest = 0.0_f64;
+    for side in [sin, -sin] {
+        let turned = position.origin() + along + out * cos + across * side;
+        farthest = farthest.max(distance(k, b, picked, turned)?);
+    }
+    Ok(farthest)
 }
 
 /// The edges with both their sides on a cylinder that meets a face beside `picked`, ending on that
@@ -1002,22 +1040,22 @@ fn seams_near(k: &Kernel, b: &Brep, picked: &[EdgeId], size: f64) -> Result<Vec<
         for foot in face4::edges(b, f, None, false, None)? {
             for wall in edge::faces(b, foot, None)? {
                 let cylinder = b.face(wall)?.surface.as_ref().and_then(cylinder_placed);
-                if beside.contains(&wall) || cylinder.is_none() {
+                let Some((position, _)) = cylinder.filter(|_| !beside.contains(&wall)) else {
                     continue;
-                }
+                };
                 let (start, end) = edge::start_end_vertices(b, foot)?;
                 for v in [start, end].into_iter().flatten() {
                     for seam in vertex::edges(b, v, None)? {
                         if edge::faces(b, seam, None)?.as_slice() != [wall] {
                             continue;
                         }
-                        let off = distance(k, b, picked, vertex::point(b, v)?)?;
-                        if off <= near {
+                        let at = vertex::point(b, v)?;
+                        if distance(k, b, picked, at)? <= near {
                             out.push(SeamNear {
                                 wall,
                                 foot,
                                 seam,
-                                off,
+                                turned_off: turned_off(k, b, picked, &position, at)?,
                             });
                         }
                     }

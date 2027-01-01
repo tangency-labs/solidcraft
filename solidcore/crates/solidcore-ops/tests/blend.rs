@@ -45504,9 +45504,11 @@ mod rim_touching_a_foot {
 
     /// (tangency-labs/solidcraft#41015) A post touching the side of a box, the rim along that side
     /// rounded, with the seam of the post's wall where the Cylinder tool puts it: it ends on the
-    /// top face inside the round's band, past its middle, where it is turned away. With the seam
-    /// turned the round is refused at the touch (the face narrows to a point there), so the part is
-    /// built with the seam where it was, as it was before seams were turned.
+    /// top face inside the round's band, past its middle and degrees short of the band's edge (4.7
+    /// and 13.1 round the post). A seam is turned away only at the band's edge, within the
+    /// kernel's angular tolerance round the post, so these parts are built with the seam where it
+    /// is, as before seams were turned. Turned and put back, the seam made the first no valid
+    /// solid, and the round was refused.
     ///
     /// The first, both long rims rounded 1: the seam 35.1 degrees from the touch, its end 0.786
     /// from the rim. The second, the touched rim alone rounded 2: its end 1.092 from the rim.
@@ -45540,7 +45542,7 @@ mod rim_touching_a_foot {
         for (low, high_y, high, post, tall, r, both, want) in parts {
             let label = format!("post {post}, round {r}");
             let b = box_with_post(low, high_y, high, post, tall);
-            // the seam ends where it was measured: in the band's outer half
+            // the seam ends where it was measured: in the band's outer half, short of its edge
             let seams = seams_about(&b, post, [0.0, 0.0]);
             assert!(
                 !seams.is_empty() && seams.iter().all(|a| (a - TOOL_SEAM).abs() < 1e-6),
