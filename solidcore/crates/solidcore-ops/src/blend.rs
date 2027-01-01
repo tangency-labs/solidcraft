@@ -76,7 +76,7 @@ use solidcore::blend::contact_crossings::{
     may_cross_seams, rolled_faces, split_at_contact_crossings, split_at_junction_crossings,
     SeamSplit as Split,
 };
-use solidcore::blend::cut_apart::only_cut_apart;
+use solidcore::blend::cut_apart::{only_cut_apart, takes_too_much};
 use solidcore::blend::definition_check::{BlendFaceKind, BlendFaceLog, MadeBlendFace};
 use solidcore::blend::fillet_exact::{BlendQuadric, QuadricKind};
 use solidcore::blend::fillet_executive::api::fillet_edges;
@@ -19267,6 +19267,10 @@ fn chamfer_sides_session(
                     Some((kept, faces)) => (kept.into_iter().map(|(_, e)| e).collect(), faces),
                     None => (picked, faces),
                 };
+            // (a body that can't be copied is chamfered without that check)
+            let asked = matches!(second, ChamferSecond::Angle(_))
+                .then(|| b.clone_standing_for_self().ok())
+                .flatten();
             let p = Pass {
                 edges: &picked,
                 section: Section::Chamfer {
@@ -19318,6 +19322,19 @@ fn chamfer_sides_session(
                 return Ok(Err(e));
             }
             let made = done(k, b, expect, contract)?;
+            // (not upstream) held at every station by the angle, a cone's flat can come out as the
+            // piece beside the chamfer: refused, it is built with one offset ([`held_or_one_offset`])
+            if let (Some(asked), Ok(())) = (&asked, &made) {
+                if open_chains_held_stationwise() != held_before
+                    && takes_too_much(k, asked, b, &picked, &vec![distance; picked.len()])?
+                {
+                    return Ok(Err(Error::BlendFailed {
+                        class: solidcore::error::ErrorKind::Failed,
+                        status: solidcore::error::SM_ERR,
+                        phrase: "the chamfer would take off far more than its edge".into(),
+                    }));
+                }
+            }
             if let (Some(trial), Ok(())) = (trial, &made) {
                 if open_chains_held_stationwise() != held_before {
                     trial.built.set(true);

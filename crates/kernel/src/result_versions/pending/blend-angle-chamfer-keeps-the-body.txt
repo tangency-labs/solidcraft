@@ -1,0 +1,1 @@
+blend: a chamfer by a distance and an angle on a flat cut into a cone keeps the cone at every turn about its axis; at some the strip cut off was kept instead

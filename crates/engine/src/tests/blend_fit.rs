@@ -5543,3 +5543,46 @@ fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
     assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
     assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
 }
+
+/// A cone 40 high, 11.085 wide at its foot and 8.617 at its top, with a leaning flat cut into it, turned
+/// about its axis: one long edge of the flat chamfered 2.0995 at 30 degrees. At the turns of 155 and 240
+/// degrees the strip cut off was kept and the cone thrown away: 60.8 mm³ were left of 9,586.
+///
+/// Worked out without the kernel, from sections square to the edge, 160 along it: 61.2 mm³ belong to the
+/// strip with the distance on the cone, 63.3 with it on the flat. Made with one setting for the whole
+/// edge, as in 0.79.0, 241.7 come off. This holds the cone itself: under 500 mm³ may go.
+#[test]
+fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
+    for (turn, base, axis, edge) in [
+        (
+            0,
+            [5.088_881_207_330_929, 0.0, 22.186_962_007_187_482],
+            [0.990_824_255_700_645_5, 0.0, -0.135_156_554_836_462_97],
+            [5.088_881_207_330_929, 8.276_786_595_090_929, 22.186_962_007_187_482],
+        ),
+        (
+            155,
+            [-4.612_092_665_508_49, 2.150_654_130_047_109_4, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.110_013_829_124_54, -5.350_662_012_724_359, 22.186_962_007_187_482],
+        ),
+        (
+            240,
+            [-2.544_440_603_665_466_8, -4.407_100_402_389_808, 22.186_962_007_187_482],
+            [-0.495_412_127_850_323_2, -0.858_078_976_122_567_1, -0.135_156_554_836_462_97],
+            [4.623_466_849_385_782, -8.545_493_699_935_276, 22.186_962_007_187_482],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": 11.085, "top_radius": 8.617, "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 332.55, "height": 332.55, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = run(&mut s, "solid.chamfer", json!({"edges": [edge], "body": "P", "distance": 2.0995, "angle": 30}));
+        let off = before - volume(&mut s);
+        assert!(off > 50.0 && off < 500.0, "turned {turn}: {off} off of {before}: {made}");
+    }
+}
