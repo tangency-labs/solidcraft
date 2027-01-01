@@ -24660,7 +24660,7 @@ fn joint_value_change_recomputes_only_the_reader() {
     let b = doc.add_component(Some("B"), 0).unwrap();
     let occ = |c: u64| doc.occurrences.iter().find(|o| o.component == c).unwrap().id;
     let (occ_a, occ_b) = (occ(a), occ(b));
-    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None });
+    let origin = crate::joints::JointOrigin::new(0, crate::joints::Snap::Point { point: Vec3::ZERO, z: None, x: None, slot_faces: None });
     doc.assembly.joints.push(crate::joints::Joint {
         id: 77,
         name: "Slide".into(),
