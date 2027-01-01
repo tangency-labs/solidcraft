@@ -1195,19 +1195,20 @@ mod tests {
     fn a_round_face_near_the_point_is_still_asked() {
         let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
         let b = crate::ModelBody::new("Rod".into(), body, 1);
-        let out = Vec3::new(0.7_f64.det_cos(), 0.7_f64.det_sin(), 0.0);
-        for (what, r, z, tolerance, held) in [
+        let points = [
             ("on the wall", 10.0, 7.0, 1e-6, true),
             ("on the rim", 10.0, 20.0, 1e-6, true),
             ("just off the wall", 10.009, 7.0, 1e-2, true),
             ("just off the top", 3.0, 20.009, 1e-2, true),
             ("past the reach", 10.011, 7.0, 1e-2, false),
-        ] {
-            let p = out * r + Vec3::Z * z;
+        ];
+        // At +X the wall ends against its box, so there only the reach takes in a point off it.
+        for (turn, (what, r, z, tolerance, held)) in [0.0_f64, 0.7].into_iter().flat_map(|turn| points.map(|point| (turn, point))) {
+            let p = Vec3::new(r * turn.det_cos(), r * turn.det_sin(), z);
             let found = faces_within(&b, p, tolerance);
             let all: Vec<usize> = (0..b.body.face_count()).filter(|&face| holds(&b, face, p, tolerance)).collect();
-            assert_eq!(found, all, "{what}");
-            assert_eq!(!found.is_empty(), held, "{what}: {found:?}");
+            assert_eq!(found, all, "{what} at {turn}");
+            assert_eq!(!found.is_empty(), held, "{what} at {turn}: {found:?}");
         }
     }
 
