@@ -4057,6 +4057,13 @@ impl SolveApp {
         if forms_prototype::start_from_header(self, id) {
             return;
         }
+        // Undo and Redo from a menu, as from their keys: an open dialog's last pick or drag, or a
+        // spline's last point, goes back before the design does.
+        if matches!(id, "edit.undo" | "edit.redo")
+            && (dialog_drag_undo::button(self, id == "edit.undo") || (id == "edit.undo" && tools::undo_spline_point(self)))
+        {
+            return;
+        }
         self.viewport.edit_dimensions = None;
         self.viewport.edit_feature = None;
         // A held drag of a feature value is given up, so its release changes nothing (#6642).

@@ -1418,6 +1418,7 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
+        body_origins: _,
         body_name_log: _,
         param_name_log: _,
         remade_log: _,
@@ -1652,6 +1653,7 @@ pub(super) fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        material: _,         // No geometry reads it.
         scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
