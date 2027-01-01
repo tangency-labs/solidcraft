@@ -224,6 +224,7 @@ mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;
 mod sketch_point_users;
+mod split_since;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface::LIES_OVER_ITSELF;
@@ -250,6 +251,7 @@ pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use sheet_surface_through::RUNS_THROUGH;
+pub use split_since::blend_edge_split_since;
 pub use surface_sheets::SurfaceSheets;
 mod step_material;
 pub mod stitch_text;
