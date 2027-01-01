@@ -4613,6 +4613,26 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
 
+/// SolidCraft 0.72.0 saved `two-large-rounds-0.72.0.sc` from a 13.358 × 13.528 × 6.681 block with
+/// two meeting rounds of radii 8.144 and 8.309 mm (`tangent_chain: false`), where 0.72.0 built a
+/// wrong 1018.034 mm³ solid instead of 971.924 mm³. Opened here, the saved 1018.034 mm³ body is
+/// shown with the rebuilt-differently note, and Undo reveals the rebuilt 971.924 mm³ solid.
+#[test]
+fn two_large_rounds_saved_by_0_72_0_says_it_came_out_differently() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-large-rounds-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 1_018.033_95) < 1e-5, "shown as 0.72.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved rounds must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut opened), saved) < 1e-9, "kept as 0.72.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!(rel(rebuilt, 971.924) < 1e-4, "rebuilt volume: {rebuilt}");
+}
+
 #[test]
 fn a_ball_on_a_plate_distance_angle_chamfer_refusal_names_a_distance_that_builds() {
     let mut s = Session::default();
@@ -5235,6 +5255,43 @@ fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
 
+/// Reducing two large rounds on a block's top face keeps the same largest radius as before
+/// (50 mm on 100 x 60 x 25 across both 60 mm edges, 59.9 mm on meeting 60 mm and 100 mm edges,
+/// 39.9 mm on meeting 60 mm and 40 mm edges of 40 x 60 x 30).
+#[test]
+fn large_overlapping_rounds_reduced_to_fit_keep_their_previous_radii() {
+    for (name, [l, w, h], edges, want_radius) in [
+        ("100x60x25 opposite 60 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [100.0, 30.0, 25.0]], 50.0),
+        ("100x60x25 meeting 60 & 100 mm", [100.0, 60.0, 25.0], [[0.0, 30.0, 25.0], [50.0, 0.0, 25.0]], 59.9),
+        ("40x60x30 meeting 60 & 40 mm", [40.0, 60.0, 30.0], [[0.0, 30.0, 30.0], [20.0, 0.0, 30.0]], 39.9),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "B"}));
+        let out = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 200, "tangent_chain": false, "body": "B", "fit": "reduce"}));
+        let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{name}: {out}"));
+        assert!((applied - want_radius).abs() < 1e-9, "{name}: expected {want_radius}, got {applied} ({out})");
+    }
+}
+
+/// Narrowing (`fit: taper`) two rounds on a 100 x 60 x 25 block's top 60 mm edges at radii that
+/// cut the block away (200 mm and 1000 mm) tapers to ~136,962.96 mm³ instead of failing.
+#[test]
+fn large_overlapping_rounds_tapered_to_fit_build_instead_of_refusing() {
+    for radius in [200.0, 1000.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 25, "body_name": "B"}));
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 30, 25], [100, 30, 25]], "radius": radius, "tangent_chain": false, "body": "B", "fit": "taper"}),
+        );
+        let warning = out["warning"].as_str().unwrap_or("");
+        assert!(warning.contains("tapers"), "r={radius}: expected taper warning, got {out}");
+        let got = volume(&mut s);
+        assert!(rel(got, 136_962.96) < 1e-4, "r={radius}: got {got}");
+    }
+}
+
 /// #42565: the radius-8 round runs over both the 2 mm floor and the 2 mm leaning wall.
 /// In x,z their outer edges are E=(2,0), W=(-1.2,1.6). The circle's air-side centre is
 /// C=(0.4,0.8)+sqrt((64-3.2)/5)*(1,2), and theta=2*asin(sqrt(12.8)/16).
@@ -5428,4 +5485,61 @@ fn rounds_as_deep_as_the_edge_at_their_corner_build_and_keep_their_names() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// #40576: a shaft of radius 27.08 standing on a 70° slant, its rim chamfered 4.79403, 0.4 % more
+/// than the largest that fits all round. The chamfer held at that size all round only cut the
+/// shaft apart, with the chip left beside it and nothing taken off. The one with a single offset is
+/// built instead, and says how narrow it gets.
+///
+/// Worked out without the kernel as for the shaft in solidcore-ops'
+/// `a_chamfer_too_large_for_a_slanted_end_leaves_one_piece`, the ball's radius being
+/// `4.79403 tan 10° = 0.8453`: 253.54864 mm³ come off.
+#[test]
+fn a_chamfer_a_little_too_large_for_a_slanted_end_takes_its_chip_off() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 27.08, "height": 216.64, "operation": "new", "body_name": "P"}),
+    );
+    let below = [0.000_492_021_883_200_403_8, -0.939_692_491_974_877_6, -0.342_020_143_325_668_8];
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 108.32], "axis": below, "radius": 677, "height": 677, "operation": "cut", "targets": ["P"]}));
+    let before = volume(&mut s);
+    let rim = [-8.754_681_470_663_67, 25.625_806_374_575_18, 37.901_091_009_247_864];
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [rim], "body": "P", "distance": 4.79403}));
+    let off = before - volume(&mut s);
+    assert!((off - 253.548_64).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("at its narrowest")), "{made}");
+}
+
+/// #40576: a chamfer that really cuts a part in two stays one, however small its chip is beside
+/// the part. Two blocks of 2000 mm joined by a bar of 3 x 3 x 10, which a neck of 0.5 x 0.5 x 4 at
+/// its one edge holds together. That edge chamfered 1 mm takes the whole neck away.
+///
+/// By hand: the neck 0.5 x 0.5 x 4, and 1 x 1 / 2 along the bar's other 6 mm: 4 mm³, a
+/// 4,000,000,000th of the part.
+#[test]
+fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
+    let mut s = Session::default();
+    for (operation, corner, [length, width, height]) in [
+        ("new", [-2000, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("join", [0, 0, 0], [10.0, 3.0, 3.0]),
+        ("join", [10, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("cut", [3, -1, -1], [4.0, 3.5, 5.0]),
+        ("cut", [3, -1, -1], [4.0, 5.0, 3.5]),
+    ] {
+        let mut made = json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation});
+        if operation == "new" {
+            made["body_name"] = json!("P");
+        } else {
+            made["targets"] = json!(["P"]);
+        }
+        run(&mut s, "solid.box", made);
+    }
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 3, 3]], "body": "P", "distance": 1}));
+    let off = before - volume(&mut s);
+    assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
 }

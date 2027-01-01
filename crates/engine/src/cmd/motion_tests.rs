@@ -7680,7 +7680,49 @@ fn positions_same_as_old(doc: solidcraft_doc::Document) {
     let old: Vec<(String, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.name.clone(), old_world(o.id))).collect();
     assert!(got.len() >= old.len());
     for ((name, world), (was_name, was)) in got.iter().zip(&old) {
-        assert_eq!((name, bits(world)), (was_name, bits(was)));
+        assert_eq!((name, bits(world)), (was_name.as_str(), bits(was)));
+    }
+}
+
+/// `moved` against the lists of (name, world) it used to read, for lists alike and not: names that two placements
+/// share, one more or one less, others in their place, and names that read alike only when put together.
+#[test]
+fn moved_names_what_it_did_with_a_text_for_each_name() {
+    type List = Vec<(String, solidcraft_doc::Mat)>;
+    let old = |before: &List, after: &List| -> List {
+        let differs =
+            |a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat| a.iter().flatten().zip(b.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
+        let aligned = before.len() == after.len() && before.iter().zip(after).all(|((a, _), (b, _))| a == b);
+        let stands = |(i, (name, a)): (usize, &(String, solidcraft_doc::Mat))| {
+            if aligned { !differs(a, &before[i].1) } else { before.iter().any(|(n, b)| n == name && !differs(a, b)) }
+        };
+        after.iter().enumerate().filter(|at| !stands(*at)).map(|(_, a)| a.clone()).collect()
+    };
+    let list = |names: &[(&str, f64)]| -> List {
+        names.iter().map(|(n, x)| (n.to_string(), solidcraft_doc::rigid(Vec3::new(*x, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0))).collect()
+    };
+    let new = |list: &List| {
+        let mut all = super::Positions::default();
+        list.iter().for_each(|(name, world)| all.push(name, *world));
+        all
+    };
+    let lists = [
+        list(&[]),
+        list(&[("A", 0.0), ("BC", 1.0), ("A", 2.0)]),
+        list(&[("A", 0.0), ("BC", 1.0), ("A", 2.5)]),
+        list(&[("A", 1e-10), ("BC", 3.0), ("A", 0.0)]),
+        list(&[("AB", 0.0), ("C", 1.0), ("A", 2.0)]),
+        list(&[("A", 0.0), ("BC", 1.0)]),
+        list(&[("A", 2.0), ("BC", 1.0), ("A", 0.0), ("", 4.0)]),
+        list(&[("BC", 1.0), ("A", 0.0), ("A", 2.0), ("é", 4.0)]),
+    ];
+    for (i, before) in lists.iter().enumerate() {
+        for (k, after) in lists.iter().enumerate() {
+            let (was, is) = (new(before), new(after));
+            let got: List = super::moved(&was, &is).map(|(name, m)| (name.to_string(), *m)).collect();
+            assert_eq!(got, old(before, after), "{i} to {k}");
+        }
+        assert!(new(before).iter().map(|(n, m)| (n.to_string(), *m)).eq(before.iter().cloned()));
     }
 }
 

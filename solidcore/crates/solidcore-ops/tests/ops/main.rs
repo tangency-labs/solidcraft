@@ -103,6 +103,10 @@ mod fast_tangency;
 mod fillet_sheets_long_run;
 #[path = "../heal.rs"]
 mod heal;
+#[path = "../hlr_cusp_of_a_round.rs"]
+mod hlr_cusp_of_a_round;
+#[path = "../hlr_edge_past_its_outline.rs"]
+mod hlr_edge_past_its_outline;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]

@@ -912,6 +912,14 @@ impl Body {
         refused("classifying points with their normals")
     }
 
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
+    }
+
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
     /// another kernel holds.
     #[must_use]
@@ -2271,6 +2279,14 @@ pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) 
     refused("a face chain")
 }
 
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
+    refused("a face chain")
+}
+
 /// Whether two prisms are proved the same shape: undecided (`None`), as for a body the comparison
 /// can't take.
 ///
@@ -2363,12 +2379,22 @@ pub fn body_distance(_a: &DistanceShape, _b: &DistanceShape, _limit: f64) -> Res
     refused("the distance between bodies")
 }
 
+/// Stub of a solid whose gaps are measured at many placements.
+pub struct GapSolid;
+
+impl GapSolid {
+    pub fn new(_body: &Body) -> Self {
+        Self
+    }
+}
+
 /// Stub of the bounded gap query between placed B-rep bodies.
 pub fn solid_gap_at(
-    _a: (&Body, &[[f64; 4]; 4]),
-    _b: (&Body, &[[f64; 4]; 4]),
+    _a: (&GapSolid, &[[f64; 4]; 4]),
+    _b: (&GapSolid, &[[f64; 4]; 4]),
     _precision: f64,
     _cutoff: f64,
+    _settle: (f64, usize),
     _remaining: &mut usize,
 ) -> Result<solidcraft_kernel_api::body_values::BodyGap> {
     refused("the gap between solids")

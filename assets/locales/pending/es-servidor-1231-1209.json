@@ -1,0 +1,25 @@
+{
+  "es": {
+    "cmd.browser_see_through": "Alternar transparencia",
+    "cmd.inspect.section.curves": "Curvas de sección",
+    "prefs.step_arrows": "Mostrar botones de flecha en los campos de valor",
+    "prefs.step_arrows_tip": "Pasa el cursor o el foco sobre un número simple para mostrar botones a la derecha cuando haya espacio. Arriba/Abajo también cambia el número. En los campos que se pueden arrastrar, Arriba/Abajo sigue funcionando con esta opción desactivada.",
+    "prefs.step_wheel": "Cambiar valores con la rueda del ratón",
+    "prefs.step_wheel_tip": "Gira la rueda sobre un número para cambiarlo de 1 en 1. Mantén Mayús para 10 o Alt para 0,1. Desactiva esto para desplazarte sin cambiar valores.",
+    "section.apply_help": "Aplicar guarda este corte y vacía el campo Plano. Haz clic con Mayús en otro plano o cara plana de la vista para guardar este corte y previsualizar el siguiente. Cancelar descarta solo la vista previa.",
+    "section.apply_hint": "Aplicar guarda este corte. Haz clic con Mayús en otro plano para guardar este corte y empezar el siguiente.",
+    "section.apply_refused": "No se pueden añadir ambos cortes. Revisa las distancias, elige otro plano o quita antes un corte.",
+    "sketch.make_driving": "Hacer conductora en lugar de {name}",
+    "sketch.make_driving_tip": "La nueva cota controla el croquis. La anterior pasa a ser de referencia.",
+    "timeline.kept_separate_along_edge": "Estos cuerpos solo se tocan a lo largo de una arista, así que se mantuvieron como cuerpos separados. Para unirlos, haz que las formas se solapen un poco.",
+    "timeline.kept_separate_along_line": "Estos cuerpos solo se tocan a lo largo de una línea, así que se mantuvieron como cuerpos separados. Para unirlos, haz que las formas se solapen un poco.",
+    "timeline.kept_separate_at_point": "Estos cuerpos solo se tocan en un punto, así que se mantuvieron como cuerpos separados. Para unirlos, haz que las formas se solapen un poco.",
+    "timeline.kept_separate_touching": "Estos cuerpos solo se tocan a lo largo de una línea o en un punto, así que se mantuvieron como cuerpos separados. Para unirlos, haz que las formas se solapen un poco.",
+    "ui.palette_dof_without_construction": "Ignorar construcción suelta",
+    "ui.palette_dof_without_construction_tip": "Los grados de libertad que aparecen aquí, en la barra de estado y en el Informe del croquis cuentan solo lo que aún puede mover el dibujo. El extremo suelto de una línea de construcción ya no cuenta.",
+    "ui.palette_driven_auto_names": "Nombrar automáticamente las cotas de referencia",
+    "ui.palette_driven_auto_names_tip": "Una cota de referencia colocada con esta herramienta recibe un nombre legible, como sketch1_length, como parámetro de solo lectura. Al hacer clic en una sin nombre mientras escribes un valor, se le pone nombre y se inserta. Desactivado: una cota de referencia no tiene nombre hasta que le des uno.",
+    "ui.palette_driven_name_prefix": "Empezar los nombres con sketch_",
+    "ui.palette_driven_name_prefix_tip": "Un nombre creado en un croquis que has renombrado, como base_plate_length, pasa a ser sketch_base_plate_length. Un nombre que ya empieza por «sketch» se queda como está."
+  }
+}
