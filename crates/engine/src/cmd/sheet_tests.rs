@@ -5213,6 +5213,33 @@ fn a_mirrored_flange_says_that_its_copy_doubles_the_flat() {
     assert_eq!(both.matches(solidcraft_doc::LIES_OVER_ITSELF).count(), 1, "said once: {both}");
 }
 
+/// A pattern says once what all its copies double. A 100 x 100 plate of 2 mm sheet (R 4, K 0.5) with
+/// a flange on one edge, set back 2.5 at both ends, copied round the middle onto the other three. A
+/// bend reaches R + T = 6 in from its edge, so the two at a corner share (6 - 2.5)^2 = 12.25 mm² of
+/// the flat there, its middle 4.25 in from both edges: 49 mm² at the four corners.
+#[test]
+fn a_pattern_of_a_flange_says_once_what_all_its_copies_double() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "4 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Tray"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20, "start_setback": 2.5, "end_setback": 2.5, "name": "Side"}));
+    assert!(no_errors_or_warnings(&s), "one flange alone: {:?}", s.model.results);
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Side"], "axis": {"origin": [50, 50, 0], "dir": [0, 0, 1]}, "count": 4}));
+    let said = lies_over(&s).unwrap_or_else(|| panic!("{:?}", s.model.results));
+    for corner in ["(4.250, 4.250, ", "(95.750, 4.250, ", "(95.750, 95.750, ", "(4.250, 95.750, "] {
+        assert!(said.contains(corner), "{corner}: {said}");
+    }
+    assert!(said.contains(" 49.000 mm²"), "{said}");
+    assert_eq!(said.matches(solidcraft_doc::LIES_OVER_ITSELF).count(), 1, "said once: {said}");
+}
+
 /// Unfolded with one of its walls held in place, the flat lies in the wall's plane, so the doubled
 /// metal is somewhere else: still the same metal, which only the feature that doubled it speaks of.
 /// A plate 100 x 80 with a wall along one edge, drawn as one contour; on its far edge a flange set
