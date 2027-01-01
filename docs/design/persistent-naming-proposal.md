@@ -1,7 +1,7 @@
 # Persistent naming: what a second implementation suggests
 
-Status: proposal, not adopted. Nothing here is built in SolidCraft. Related: #4341, #5198, #5308,
-#5857, #5858, #5860, #5861, #23.
+Status: the plan of record for persistent naming (#7990). Related: #4341, #5198, #5308, #5857,
+#5858, #5860, #5861, #23, #43476.
 
 This note comes from building persistent naming for Form Studio, a T-spline modeling tool with its
 own feature timeline, rollback marker, suppression, and editing of earlier features. Its kernel is
@@ -10,8 +10,8 @@ feature's picks still have to survive the same upstream edits SolidCraft's do.
 
 Form Studio is LGPL-2.1. Rule 2 of CONTRIBUTING.md says not to read it, so this note links none of
 its code and contains none of it. What follows is method and measured results, written by the
-code's author and offered under MIT OR Apache-2.0. No commercial CAD was driven or read for any of
-it.
+code's author and offered under MIT OR Apache-2.0. No commercial CAD was driven or read for that part.
+The rule below came later, and changes 1 and 3 to 6 were revised to match it (see the end).
 
 ## What SolidCraft already gets right
 
@@ -22,7 +22,35 @@ a feature says when a reference was split or found only by geometry. Form Studio
 rules.
 
 The failures still open sit in three places: what happens when a name is gone, how a name is
-written down, and where an ordinal comes from. Six changes follow, the most harmful failure first.
+written down, and where an ordinal comes from. One rule sits under all of it. Six changes follow,
+the most harmful failure first.
+
+## The rule: what was picked is the identity
+
+A tool that makes one thing per pick names everything it makes by that pick (#43476). The pick's
+number in the list is never part of a name.
+
+- **The pick goes into the name.** The picked point, line, outline, edge or face stands in front of
+  the role: `F3:point:b:bore:side:0`. Hole does this since #21485 with `with_part_prefix`
+  (`crates/doc/src/lineage.rs`), and any tool that loops over picks can call it.
+- **It's needed where a step can't see its source.** The side of an extrude already carries its
+  sketch curve, and a fillet its edge. A step that builds a tool body of its own carries nothing
+  unless it's told: the body of a hole, a tab, an emboss.
+- **With nothing picked, the name comes from the definition.** A grid copy is its column and row,
+  so a new row leaves every other copy's name alone, and the design saves no history of the grid.
+- **A clicked spot isn't a name.** Its coordinates say where the cursor was, not what was picked. How
+  a tool places something by a click is a question of its own (#43548) and isn't settled here.
+- **A choice is saved once.** A side or a direction is stored with the feature and never worked out
+  again from the result.
+- **If a name finds nothing, or several where one is needed, the app says so and asks.**
+
+Tried in 0.76.0: something is built on the middle one of three, then one edit is made.
+
+| Tool | Name | After the edit |
+|---|---|---|
+| Hole, first point deleted | `F3:point:b:bore` | the chamfer stays on b |
+| Tab, first outline deleted | `F4:face:8` | the flange moves to the last tab, no message |
+| Rectangular Pattern, a row added | `F1:+z@F2.5` | the round moves from row 3 to row 2, no message (#39109) |
 
 ## 1. When a name is gone, fall back by lineage, never by geometry alone
 
@@ -39,31 +67,30 @@ Either path can put a fillet on an edge of an unrelated body. That is #4341: sup
 move Sketch1 500 mm, and Chamfer1 lands on Body2. The warning is honest, but the geometry is
 wrong, and every later feature builds on it.
 
-Form Studio resolves a stored reference with the first of these four steps that finds something:
+A stored reference resolves with the first of these four steps that finds something:
 
 1. **Exact.** The entity with that name.
 2. **Pieces.** The name is gone because an earlier feature split the entity. The result is every
    live piece its history leads to, including pieces that were split again (see change 5).
-3. **Lineage guess.** Nothing was split from it, but its maker rebuilt it differently, for example
+3. **Lineage.** Nothing was split from it, but its maker rebuilt it differently, for example
    a subdivision changed from 2 × 2 to 3 × 3. A candidate must come from the same feature and
-   share either the role or at least one origin with the stored reference. Scoring starts at 4 for
-   the same feature, then adds 2 for the same role, 2 for each shared origin and 1 for the same
-   ordinal. Distance to the stored point only breaks ties. The result is one entity, never every
-   candidate that matches.
+   have the same role and share an origin with the stored reference. Exactly one candidate is taken,
+   and the feature says so. Several are a question for the user. (Form Studio scores the candidates
+   and breaks ties by distance. SolidCraft should do neither.)
 4. **Lost.** No candidate. The pick resolves to nothing, the feature says so, and its other picks
    still apply. A feature with every pick lost is in error, and the document passes through it
    unchanged.
 
 What step 3 leaves out matters most: no entity made by another feature can stand in, however close
 it is. In SolidCraft terms, a stored reference keeps one level of what its name was made from
-(feature, role, the names of its origins, ordinal). After the name is lost, the lookup searches the
+(feature, the pick, role, the names of its origins). After the name is lost, the lookup searches the
 rebuilt faces that feature made. It doesn't search space. Change 3 describes where that recipe is
 kept.
 
-The stored point stays useful in three ways: it breaks ties, it raises the existing "found by
-geometry, not exact history; check it" note, and it is the only key for references saved without a
-name. It should never choose a body or an edge on its own. Freezing a lost reference at its last
-geometry, as sketches already do, is fine, because nothing new gets picked.
+The stored point is for the click itself, and for showing the user where a lost pick was. It never
+finds an entity, also not as a tie-break. The one exception is a reference saved without a name: its
+point finds it once, when the design is opened (see "Designs that are already saved"). Freezing a lost
+reference at its last geometry, as sketches already do, is fine, because nothing new gets picked.
 
 **Measured in Form Studio,** before names existed, when picks were raw indices (2026-10-05, 3
 scripted histories, 18 features):
@@ -123,35 +150,38 @@ Form Studio never parses a name. This would take two steps here, each useful on 
    `model.faces`, MCP and messages. A command given that text looks it up in the live model, and
    nothing parses text back into an identity.
 2. **Make every name one level deep.** In Form Studio, each entity's name is a fixed-length token
-   derived from a one-level recipe: feature, kind, role, origins (the tokens of its parents) and
-   ordinal. The recipe stays in the body's name table while the entity lives. A stored reference
-   keeps the token, the recipe and the picked point. Depth lives in the table: a piece of a piece
-   of a blend is a chain of one-level records. A stored reference is then the same size however
-   many splits came before it (#5860; the `MAX_NAME_LEN` comment notes that a face engraved with
-   text passes 4 KiB today). The recipe is also the data change 1's lineage guess needs.
+   derived from a one-level recipe: feature, kind, role, origins (the tokens of its parents) and an
+   ordinal. In SolidCraft the pick takes the ordinal's place. The recipe stays in the body's name
+   table while the entity lives. A stored reference keeps the token, the recipe and the picked
+   point. Depth lives in the table: a piece of a piece of a blend is a chain of one-level records.
+   A stored reference is then the same size however many splits came before it (#5860; the
+   `MAX_NAME_LEN` comment notes that a face engraved with text passes 4 KiB today). The recipe is
+   also the data change 1's lineage step needs.
 
 Form Studio uses a 53-bit hash and redraws on a collision within a mesh. A Rust version needs a
 hash whose output is fixed across platforms and releases (not `std`'s `DefaultHasher`), and 64
 bits or more.
 
-## 4. Ordinals come from the feature, never from the kernel's face order
+## 4. No ordinals
 
 In #5198 the same design names a face `F3:bottom#1` on one kernel and `F3:bottom#2` on the other,
 so the reference picks the other cap. The `#k` that breaks a remaining tie follows the kernel's
-face order (`naming.md`: "else in kernel order and then unverified"). We suggest two rules:
+face order (`naming.md`: "else in kernel order and then unverified"). Counting in the feature's own
+order isn't enough either: when an earlier one goes away, the number moves to the next. Three rules
+replace it:
 
-- **No two faces of one feature share a role and origins.** When two do, the role table is too
-  coarse. An extrude's two caps are `start` and `end`, whichever way it points.
-- **A real tie gets its ordinal from the feature's own definition.** For example, a closed
-  curve's wall split by a seam is ordered by the curve parameter where each piece starts, and
-  caps along a direction by their distance along it. The order a kernel returns faces in is
-  never used.
+- **No two faces of one feature share a pick, a role and origins.** When two do, the role table is
+  too coarse. An extrude's two caps are `start` and `end`, whichever way it points.
+- **Pieces are told apart by what bounds them.** The two halves of a wall cut by a slot are the one
+  beside this neighbor and the one beside that neighbor.
+- **A seam isn't a boundary.** Where the kernel splits a closed curve's wall at a seam, the user sees
+  one face, so its pieces share one name and a pick takes them all.
 
-In Form Studio the ordinal counts what one edit made with the same feature, role and origins, in
-the tool's own construction order. Form Studio has only one kernel, so we set this rule in advance
-and never saw it fail. A gate for it: build each design in the naming tests on both kernels and
-compare every name. The kernel switch (#3992, #4012) needs that gate, and it lives in the
-document and engine tests, not in `crates/kernel/`.
+Two pieces that still can't be told apart are a question for the user, never a number.
+
+A gate: build each design in the naming tests on both kernels and compare every name. The kernel
+switch (#3992, #4012) needs that gate, and it lives in the document and engine tests, not in
+`crates/kernel/`.
 
 ## 5. A split pick resolves to all its pieces
 
@@ -162,43 +192,85 @@ piece. The user picked the whole entity, and after a split the whole entity is i
 - A fillet on an edge that an upstream slot now interrupts should round both remaining runs.
 - A shell that opened a face should open both halves.
 
-A consumer that needs exactly one entity, such as a sketch plane or a joint, takes the piece
-nearest the stored point from that list and says so, as it does today.
+A consumer that needs exactly one entity, such as a sketch plane or a joint, asks which piece, and
+saves that piece's name.
 
 This changes what some saved designs rebuild to, so it raises the `Changes a default` question
 (see Questions below).
 
-## 6. A body's identity is not its name
+## 6. A body's identity is what made it, not its name or its place
 
-In #5308, references to a body use its display name. Features already keep the two apart: a
-minted id (`F12`) and a name the user edits. Bodies can do the same, and bluecmd's plan on #5308
-does it: an id minted from `next_id` and stored with the feature slot by slot, with the name
-becoming a label. That is better than deriving the identity from the creating feature and the
-lump's place, as an earlier version of this note proposed, because a stored id survives later
-changes to how lumps and faces are named. Form Studio does the same for features: the id is
-minted once and kept through renames, and a rename never rewrites a reference.
+In #5308, references to a body use its display name. The name should be a label, and the identity
+should follow the rule above:
 
-A stored id is only as stable as the step that decides which lump fills which slot. Today the
-pieces of a split body are assigned in the order of their least face name
-(`crates/doc/src/lineage.rs:554` at 33281cf), and text order says nothing about which piece is the
-original. Suppose an upstream edit makes a cut slice a small piece off a body, and that piece's
-names sort first. The piece then takes the body's id, and with it the material and appearance.
-Assigning slots by lineage keeps the id on the main piece:
+- **A body is its feature and what it was made from:** the outline of an extrude, the source body and
+  the place in the pattern of a copy, the solid's own name in an imported file. It's never the body's
+  place in the feature's list.
+- **A body changed in place keeps its identity,** as after a cut, a join or a fillet.
+- **Every piece of a split body is the original, and has an identity of its own.** A step made on the
+  whole takes every piece (change 5). A step made on one piece keeps that piece.
+- **If that doesn't settle it, the app asks.**
 
-- Each face contributes its own name and the names of the faces it was split from.
-- When a slot is pinned, the feature stores a MinHash signature of that set beside `body_names`.
-- On evaluation, each slot takes the lump whose signature overlaps its own the most.
+A piece's identity is saved with the step that split the body:
 
-The details are in the
-[#5308 discussion](https://github.com/tangency-labs/solidcraft/issues/5308#issuecomment-6470264793).
+- **What it holds:** the whole body it came from, the split, and the original's faces that only this
+  piece still has. Another piece coming or going doesn't change that.
+- **Where faces can't tell two pieces apart,** as with the halves of a ball, it's the side of the
+  cutting face. That side is saved with the piece, and turning the cut round carries it along.
+- **Name, color and material** start as the whole's. Changed on a piece, they belong to that piece. The
+  whole keeps its own, so undoing or suppressing the split brings it back as it was.
+- **When the split no longer divides the body,** a step made on a piece takes the whole, and says so.
+- **A place that takes only one body,** such as a part in another design, asks once when its body has
+  been split, and saves the piece chosen.
+
+A short number can stand for the identity in files and messages. It's saved beside what it stands for
+and never given out again, also not after an undo.
+
+Tried in 0.76.0: one Extrude of three outlines makes three bodies, and the middle one is painted.
+After the first outline is deleted, the paint is on the last body, with no message, because `Body2`
+means the second in the list.
+
+Splits in 0.76.0 go wrong in both ways, also with no message:
+
+| Edit | What happens |
+|---|---|
+| A block is moved, then a split is added before the move | one half moves, the other stays behind |
+| The small half is called Finger, then the cutting plane is turned round | the big half is called Finger |
+| Three legs are cut off a comb, `Body1 (2)` is moved, then the leg that is `Body1 (1)` is deleted | the leg that was `Body1 (3)` moves |
+
+The legs are numbered by their line ids, so where the outline was started decides which leg is `(1)`. The
+last row holds in all six orders.
+
+A cut or a split gives the name to the largest piece the first time (#29302, #39553). That's a fair
+label for the browser. It can't be the identity: later steps then follow the label to one piece.
 
 ## Measuring it
 
-Classify every reference resolution the engine performs: exact, merged, pieces, lineage guess,
+Classify every reference resolution the engine performs: exact, merged, pieces, lineage,
 geometry only, or lost. "Geometry only" is the class that can be silently wrong. Count it in the
 naming tests (`crates/engine/tests/unit/naming_history_tests.rs`, from #23) and in the action-matrix
 corpus, and ratchet it down to zero for references that have a name. The count changes no
 behavior, so it can land first and show what each later change buys.
+
+Two more tests hold the rule. No tool gives a face only a number (`face:<k>`). And in every tool that
+takes several picks, build on the second, remove the first, and check that nothing moved.
+
+## Designs that are already saved
+
+New names are for new steps. A saved design opens with the result it was saved with, and keeps it until
+something in it is edited. When it's opened, each old reference is looked up once in the old way, on
+the unchanged design, and what it finds is saved under its new name. After that the old way isn't used
+again.
+
+- **A pick saved without a name (step 3).** Its point finds it that once, as today, and it takes the
+  name of what was found. If that name is lost later, the app asks.
+- **Names such as `F4:face:8` and `F1:+z@F2.5` (step 5).** They're read as written that once, then
+  saved as the pick they came from. No tool writes them any more.
+- **Bodies saved by their display name, such as `Body2` (step 6).** The body with that name in the
+  opened design is the one meant, and its identity is saved. A step that acts on the largest piece of
+  a split body stays on that piece. Only a step made or picked again on the whole takes every piece.
+- **A step that is suppressed or rolled back** can't be looked up yet. It keeps its old reference until
+  it's built again, and is looked up then.
 
 ## Order of work
 
@@ -208,17 +280,18 @@ Each step is a small PR on one topic:
 2. Suppressed versus missing (change 2; #4341, first repro).
 3. Lineage fallback for blend edges, then for face references (change 1; #4341, second repro).
 4. Structured names, together with #5861's step 2 (change 3).
-5. Cap roles and ordinals from the feature (change 4; #5198).
-6. Body identity (change 6), which bluecmd plans on #5308, then slots assigned by lineage.
+5. The pick in every tool's names, and no ordinals (the rule and change 4; #43476, #39109, #5198).
+6. Body identity, and a pick on something that was split taking every piece (changes 5 and 6; #5308;
+   question 3). It can start before the others, with the face names there are.
 
-Steps 3, 4 and 6 save something new in a design, so each adds a file under
-`crates/doc/src/format/pending/`. Steps 3 and 5 change what some saved designs rebuild to.
+Steps 3 to 6 save something new in a design, or read a saved name in a new way, so each adds a file
+under `crates/doc/src/format/pending/`. Steps 3, 5 and 6 change what a saved design rebuilds to after
+an edit, not what it opens with.
 
 ## Questions for maintainers
 
 1. Where today's point fallback lands on some edge, a lost reference would apply nowhere and the
-   feature would report it. Is that acceptable for saved designs, or should it sit behind a
-   preference?
+   feature would report it. In a saved design that can only happen after an edit. Is that acceptable?
 2. Should names be saved as structured values before #5861's step 2, or instead of it?
 3. Should a split pick resolve to all its pieces by default?
 
@@ -236,3 +309,6 @@ Steps 3, 4 and 6 save something new in a design, so each adds a file under
 SolidCraft was read at 49c0faa (2026-10-28 UTC). It was not built or run, so the mechanisms given for
 #4341 and for reordering come from reading the source. Form Studio's six rebuild tests were run on
 2026-10-27 and all pass. The insert measurement is from 2026-10-05, before names existed.
+
+The rule was added and changes 1 and 3 to 6 revised to match on 2026-12-28 (#43476). What is marked
+"Tried in 0.76.0" was run in that release, and the comb also on `main` at aff350f.

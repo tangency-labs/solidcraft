@@ -184,6 +184,7 @@ use crate::surface::surface::p3::{out_of_bounds_enabled, set_out_of_bounds_enabl
 use crate::surface::surface::p5::{SS_UMAX, SS_UMIN};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as edgeuse;
+use crate::topology::edgeuse::p2 as edgeuse_p2;
 use crate::topology::edgeuse::p3 as edgeuse_p3;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeuseId};
@@ -278,8 +279,8 @@ fn singularity_status(
 /// How a fillet surface is trimmed (`SmBoundaryTrimmingType`): the enum co-ported by
 /// `blend.fillet_geom_p1` (PR #147), re-exported here.
 pub use crate::blend::fillet_geom::p1::BoundaryTrimmingType;
-use crate::blend::fillet_law::ONE_DERIVATIVE;
 pub use crate::blend::fillet_law::{FilletLaw, FilletLawKind};
+use crate::blend::fillet_law::{RunOn, ONE_DERIVATIVE};
 
 // ---- the SmFilletSolver base --------------------------------------------------------------
 
@@ -660,20 +661,10 @@ fn normal_section(
         .ok_or_else(|| SolidError::invalid_input(op, "edge use without face"))?;
     let surface = face::surface(brep, f)?
         .ok_or_else(|| SolidError::invalid_input(op, "face without surface"))?;
-    let u_side = if uv_dir.x >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    let v_side = if uv_dir.y >= 0.0 {
-        Side::Left
-    } else {
-        Side::Right
-    };
-    Ok(
-        ignored(surface.evaluate_normal_section(k, uv, u_side, v_side, binormal))?
-            .map(|section| (section.curvature, section.normal)),
-    )
+    Ok(ignored(edgeuse_p2::evaluate_inward_normal_section(
+        k, surface, uv, uv_dir, binormal,
+    ))?
+    .map(|section| (section.curvature, section.normal)))
 }
 
 /// The face surface at an edge use as the base of an offset surface.
@@ -1956,6 +1947,8 @@ pub struct CurveBasedFs {
     pub original: Option<Curve>,
     /// `m_pExtended`: the extended edge curve, when one was made.
     pub extended: Option<BSplineCurve>,
+    /// Not upstream (#29650): the law's run-on of the round this solver is part of.
+    pub run_on: RunOn,
 }
 
 /// The `SmBSplineCurve` part of a curve that is one (`IsKindOf(SmBSplineCurve_TYPE)`:
@@ -1986,6 +1979,7 @@ impl CurveBasedFs {
             solver: FilletSolver::new(approx_tol_3d, ang_tol_rad, tangency_tolerance),
             original: None,
             extended: None,
+            run_on: RunOn::Held,
         }
     }
 
@@ -2015,6 +2009,7 @@ impl CurveBasedFs {
             )?,
             original: None,
             extended: None,
+            run_on: RunOn::Held,
         })
     }
 
@@ -2078,7 +2073,9 @@ impl CurveBasedFs {
     /// original (a B-spline based curve) as its end span's polynomial (C-infinity, not
     /// upstream's G1: the parameter runs on past the end at the speed it has there, as the
     /// radius law read by it does, #2706) to twice the overshoot, at least a tenth of the
-    /// interval length past the end, and keeps the extension.
+    /// interval length past the end, and keeps the extension. Not upstream (#29650): an extension
+    /// that would run past where the two ends of an open edge meet, when `parameter` doesn't,
+    /// stops half of the way there ([`curve_room_to_run_on`](super::p2::curve_room_to_run_on)).
     ///
     /// # Errors
     ///
@@ -2152,6 +2149,32 @@ impl CurveBasedFs {
                 } else if extend_param < ivl.max() + len / 10.0 {
                     extend_param = ivl.max() + len / 10.0;
                 }
+                // Not upstream (#29650): slack that would run past where the edge's two ends meet
+                // stops half of the way there. A rim with a small notch leaves less than a tenth
+                // of its length open, and run on over its other end a foot on it is either end's.
+                let own = original.natural_interval();
+                let (past, slack) = if parameter < ivl.min() {
+                    (own.min() - parameter, own.min() - extend_param)
+                } else {
+                    (parameter - own.max(), extend_param - own.max())
+                };
+                let tol = self.solver.approx_tol_3d;
+                let room = if self.run_on.stops_short() {
+                    super::p2::curve_room_to_run_on(k, original, tol)?
+                } else {
+                    None
+                };
+                if let Some(room) = room {
+                    let most = room * own.length();
+                    if past <= 2.0 * most && slack > 2.0 * most {
+                        let run = if past > most { past } else { most };
+                        extend_param = if parameter < ivl.min() {
+                            own.min() - run
+                        } else {
+                            own.max() + run
+                        };
+                    }
+                }
                 // (not upstream's G1, which keeps the tangent but not the speed: the radius law
                 // read by this parameter would turn at the joint, a corner of the balls; the
                 // module's Deviations)
@@ -2195,9 +2218,44 @@ pub struct VariableRadiusFs {
     pub law_orientation: bool,
     /// `m_vLawInterval`: the edge interval the law maps.
     pub law_interval: Extent1d,
+    /// Not upstream (#41158): one rail's offset as a multiple of the law's, itself a law over
+    /// the same interval and way round, where a chamfer's two offsets each follow their own
+    /// ([`OffsetRatio`]). `None`: the law is both rails' offset.
+    pub ratio: Option<OffsetRatio>,
+}
+
+/// One rail's offset as a multiple of the radius law's ([`VariableRadiusFs::ratio`]); the other
+/// rail's offset is the law's. The law is positive all along; the multiple may be 0 or negative,
+/// as a chamfer's offset is where its centre lies on a face or behind it.
+#[derive(Debug, Clone)]
+pub struct OffsetRatio {
+    /// Whether the multiple is rail 1's (else rail 0's).
+    pub second: bool,
+    /// The multiple along the edge.
+    pub law: FilletLaw,
 }
 
 impl VariableRadiusFs {
+    /// Each rail's multiple of the law's radius at the edge parameter `t`, and its slope there:
+    /// 1 and 0 but for the rail of [`Self::ratio`].
+    ///
+    /// # Errors
+    ///
+    /// Those of the law evaluation ([`FilletLaw::evaluate`]).
+    pub fn offset_weights(&mut self, t: f64) -> Result<([f64; 2], [f64; 2])> {
+        let Some(ratio) = &mut self.ratio else {
+            return Ok(([1.0; 2], [0.0; 2]));
+        };
+        let [w, slope, _] = ratio
+            .law
+            .evaluate(t, &self.law_interval, self.law_orientation)?;
+        Ok(if ratio.second {
+            ([1.0, w], [0.0, slope])
+        } else {
+            ([w, 1.0], [slope, 0.0])
+        })
+    }
+
     /// `SmVariableRadiusFS::GetType`.
     pub const TYPE: i64 = VARIABLE_RADIUS_FS_TYPE;
 
@@ -2242,12 +2300,11 @@ impl VariableRadiusFs {
     /// `false` where those fail.
     #[must_use]
     pub fn is_at_radius_corner(&self, point: &TsectPnt) -> bool {
-        let Ok(corners) = self.radius_corner_parameters() else {
-            return false;
-        };
         let tol = 1.0e-9 * (1.0 + self.law_interval.min().abs() + self.law_interval.max().abs());
         let t = point.user_doubles.first().copied().unwrap_or(f64::NAN);
-        corners.iter().any(|&corner| (t - corner).abs() <= tol)
+        self.law
+            .has_corner_within(&self.law_interval, self.law_orientation, t, tol)
+            .unwrap_or(false)
     }
 
     /// `GetRadiusParameter` (the fork's 6eecf04): the point's edge parameter (its law
@@ -2397,6 +2454,7 @@ impl VariableRadiusFs {
             .law
             .evaluate(t, &self.law_interval, self.law_orientation)?;
         let [radius, _, _] = values;
+        self.curve_based.solver.station_weights = self.offset_weights(t)?.0;
 
         // save fillet radius and set OffsetSurface offset distances
         self.curve_based.solver.set_offsets(radius)?;
@@ -4792,6 +4850,55 @@ mod tests {
         assert_eq!(fs.type_string(), "SmCurveBasedFS_TYPE");
     }
 
+    /// tangency-labs/solidcraft#29650: an edge that nearly closes (an arc of 345 degrees, the rim
+    /// left by a notch) is extended past either end no farther than a quarter of its open 15
+    /// degrees over its 345, or as far as asked where that is more; a tenth of its length, 34.5
+    /// degrees, runs over its other end. An arc of 90 degrees leaves room for the tenth.
+    #[test]
+    fn base_curve_runs_on_short_of_the_edges_own_other_end() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+        let k = &Kernel::default();
+        let frame = Axis2Placement::new(p(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        for (sweep, share) in [(345.0, 15.0 / (4.0 * 345.0)), (90.0, 0.1)] {
+            let arc = BSplineCurve::create_circle_segment(
+                3,
+                &frame,
+                20.0,
+                0.0,
+                sweep,
+                NurbCircleParam::Quadratic,
+            )
+            .expect("arc");
+            let ivl = arc.natural_interval();
+            let len = ivl.length();
+            for past in [1e-4, 0.015] {
+                for end in [true, false] {
+                    let mut fs = CurveBasedFs::new(1e-6, 0.5, 0.03);
+                    fs.run_on = RunOn::NearerEnd;
+                    fs.set_original_curve(Some(Curve::from(arc.clone())));
+                    let t = if end {
+                        ivl.max() + past * len
+                    } else {
+                        ivl.min() - past * len
+                    };
+                    fs.evaluate_base_curve(k, t, 0).expect("extend");
+                    let made = fs.extended.as_ref().expect("extended").natural_interval();
+                    let ran = if end {
+                        made.max() - ivl.max()
+                    } else {
+                        ivl.min() - made.min()
+                    } / len;
+                    let want = if past > share { past } else { share };
+                    assert!(
+                        (ran - want).abs() < 1e-9,
+                        "{sweep} degrees, {past} past: ran on {ran}, not {want}"
+                    );
+                }
+            }
+        }
+    }
+
     /// tangency-labs/solidcraft#20705: past an arc's end the edge curve runs on as its end
     /// span's polynomial, so it stays on the arc's circle and its parameter keeps the speed it
     /// has at the end. A variable round reads its radius law by that parameter: with upstream's
@@ -4875,6 +4982,7 @@ mod tests {
             law: FilletLaw::new(FilletLawKind::Base),
             law_orientation: false,
             law_interval: Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         };
         let distances = |fs: &VariableRadiusFs| {
             fs.curve_based
@@ -4907,6 +5015,7 @@ mod tests {
             }),
             law_orientation: false,
             law_interval: Extent1d::from_min_max(0.0, 1.0),
+            ratio: None,
         };
         assert!(!fs.offset_radii_can_change().expect("can change"));
         fs.law.kind = FilletLawKind::Linear {

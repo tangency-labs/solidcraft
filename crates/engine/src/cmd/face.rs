@@ -16,6 +16,24 @@ pub(super) fn face_normal(s: &Session, p: Vec3) -> Option<Vec3> {
     face_normal_in(s, p, None)
 }
 
+/// Whether no face of `body` (any body when `None`) holds the point `p`, as a pick does: a point
+/// off every face, not a curved one.
+pub(super) fn no_face_at(s: &Session, p: Vec3, body: Option<&str>) -> bool {
+    match face_at_in(s, p, body) {
+        Ok(Some(hit)) => !hit.near(),
+        Ok(None) => true,
+        // Faces of several bodies equally near: a point that no tied body has a face at is on
+        // none. Bodies touching flush hold the point on a face each, so that tie stays a face.
+        Err(names) => {
+            let st = s.model.state();
+            names.iter().all(|n| match face_at_state(&st, p, Some(n.as_str())) {
+                Ok(hit) => hit.is_none_or(|h| !h.near()),
+                Err(_) => false,
+            })
+        }
+    }
+}
+
 /// The outward normal of the planar face at `p` of `body` (any body when `None`); `None` for a
 /// curved face.
 pub(super) fn face_normal_in(s: &Session, p: Vec3, body: Option<&str>) -> Option<Vec3> {
@@ -35,6 +53,26 @@ fn face_normal_of(st: &solidcraft_doc::ModelState, hit: &FaceHit) -> Option<Vec3
         return super::mesh::facet_normals(b, hit.face).first().copied();
     }
     exact_plane_normal(st, &hit.body, hit.face).flatten()
+}
+
+/// The outward normal of the planar face at `p`, for a command that takes only the face's plane. Where
+/// faces of several bodies meet at `p` (bodies touching, a hidden one too), those in one plane give
+/// it, `first`'s face before the others', and a curved one is passed over; planar faces in
+/// different planes are refused with the bodies' names.
+pub(super) fn target_face_normal(s: &Session, p: Vec3, first: Option<&str>) -> std::result::Result<Vec3, String> {
+    let not_planar = || "the target face must be planar".to_string();
+    let Err(mut bodies) = face_at_in(s, p, None) else { return face_normal(s, p).ok_or_else(not_planar) };
+    // Stable: the others stay in model order.
+    bodies.sort_by_key(|b| Some(b.as_str()) != first);
+    let mut planar = bodies.iter().filter_map(|b| Some((b, face_normal_in(s, p, Some(b))?)));
+    let (body, normal) = planar.next().ok_or_else(not_planar)?;
+    match planar.find(|(_, n)| n.dist(normal) > 1e-9 && n.dist(-normal) > 1e-9) {
+        None => Ok(normal),
+        Some((other, _)) => {
+            let at = [p.x, p.y, p.z].map(short_number).join(", ");
+            Err(format!("the target point [{at}] is on faces of {body} and {other} in different planes: pick a point on one face only"))
+        }
+    }
 }
 
 /// The outward normal of face `f` of body `name` in `st` from the face's exact plane, as the
@@ -137,7 +175,7 @@ pub(crate) fn transform_face_owner<'a>(
         let b = st.body(name).ok_or_else(|| bad(cmd, super::no_body(name, st.bodies.iter().map(|b| b.name.as_str()))))?;
         // A mesh body has no faces: name it and the way out, not the picked point (#33734).
         if b.body.is_mesh() {
-            return Err(bad(cmd, format!("`{name}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first")));
+            return Err(bad(cmd, mesh_has_no_faces(name)));
         }
         return holds(b)?.then_some(b).ok_or_else(|| bad(cmd, format!("the picked point is not on a face of `{name}`")));
     }
@@ -154,6 +192,16 @@ pub(crate) fn transform_face_owner<'a>(
         let why = solidcraft_doc::construct::mesh_pick_refusal(st, point);
         bad(cmd, why.as_deref().unwrap_or("the picked point is not on a body face"))
     })
+}
+
+/// The refusal of a command that needs a face, for the mesh body `name`, with the way out.
+fn mesh_has_no_faces(name: &str) -> String {
+    format!("`{name}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first")
+}
+
+/// Why a picked face of `b` has no plane to work on.
+fn not_planar_faces(b: &solidcraft_doc::ModelBody) -> String {
+    if b.body.is_mesh() { mesh_has_no_faces(&b.name) } else { "faces must be planar".into() }
 }
 
 /// The body a command that works on one body's faces applies to: `body` when given, or else the
@@ -453,7 +501,7 @@ pub(super) fn face_groups(s: &Session, points: &[Vec3], cmd: &str, face_body: Op
             .map_err(|_| bad(cmd, "ambiguous face; specify face_body"))?
             .ok_or_else(|| bad(cmd, "no body face at a selected point"))?;
         let body = state.body(&hit.body).ok_or_else(|| bad(cmd, "selected body disappeared"))?;
-        let plane = body.body.planar_face(hit.face as usize).ok_or_else(|| bad(cmd, "faces must be planar"))?;
+        let plane = body.body.planar_face(hit.face as usize).ok_or_else(|| bad(cmd, not_planar_faces(body)))?;
         if !hit.near() {
             return Err(bad(cmd, "no body face at a selected point"));
         }
@@ -478,7 +526,8 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut picked = Vec::new();
+    // Each face: its index, a point inside it and where it was picked.
+    let mut picked: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
@@ -488,7 +537,7 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
             .map_err(|_| bad(cmd, "ambiguous face; specify face_body"))?
             .ok_or_else(|| bad(cmd, "no body face at a selected point"))?;
         let body = state.body(&hit.body).ok_or_else(|| bad(cmd, "selected body disappeared"))?;
-        let plane = body.body.planar_face(hit.face as usize).ok_or_else(|| bad(cmd, "faces must be planar"))?;
+        let plane = body.body.planar_face(hit.face as usize).ok_or_else(|| bad(cmd, not_planar_faces(body)))?;
         let tolerance = (body.body.size() * 1e-9).max(1e-8);
         if !hit.near() {
             return Err(bad(cmd, "no body face at a selected point"));
@@ -501,11 +550,11 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         } else {
             common = Some((name.clone(), plane));
         }
-        if picked.iter().any(|(face, _)| *face == index as usize) {
+        if picked.iter().any(|(face, ..)| *face == index as usize) {
             continue;
         }
         let inside = point_inside(body, index).unwrap_or(point);
-        picked.push((index as usize, inside));
+        picked.push((index as usize, inside, point));
     }
     let (id, first_inside, _) = sketch_of_face(s, first, cmd, face_body, fixed)?;
     let (body, _) = common.ok_or_else(|| bad(cmd, "no faces selected"))?;
@@ -528,12 +577,12 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
     let inverse = mat_inverse(&author).ok_or_else(|| bad(cmd, "invalid face profile author frame"))?;
     let into_author = mat_mul(&inverse, &placement);
     drop(doc);
-    let indices: Vec<_> = picked.iter().skip(1).map(|(index, _)| *index).collect();
-    super::sketch_project::project_internal_faces(s, id, &body, &indices)?;
+    let others: Vec<_> = picked.iter().skip(1).map(|(index, _, point)| (*index, *point)).collect();
+    super::sketch_project::project_internal_faces(s, id, &body, &others)?;
     s.refresh();
     let plane = s.model.state().sketch(id).map(|sketch| sketch.plane).ok_or_else(|| bad(cmd, "face profile sketch disappeared"))?;
     let mut selected = vec![first_inside];
-    selected.extend(picked.iter().skip(1).map(|(_, point)| plane.to_local(apply_point(&into_author, *point))));
+    selected.extend(picked.iter().skip(1).map(|(_, point, _)| plane.to_local(apply_point(&into_author, *point))));
     Ok((id, selected, body))
 }
 
@@ -578,22 +627,27 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
     }
     let tol = hit.tolerance();
     let (f, body) = (hit.face, hit.body);
-    let (planar, inside, edges) = {
+    let (planar, inside, edges, mesh) = {
         let st = s.model.state();
         let picked = st.body(&body).ok_or_else(none)?;
         if picked.body.is_mesh() {
             // A mesh body has no exact faces: its facet is planar when its triangles all face one way.
             let normals = super::mesh::facet_normals(picked, f);
             let n0 = *normals.first().ok_or_else(|| bad(cmd, "degenerate face"))?;
-            (normals.iter().all(|n| n.dot(n0) >= 1.0 - 1e-6), point_inside(picked, f), super::mesh::facet_edges(picked, f))
+            (normals.iter().all(|n| n.dot(n0) >= 1.0 - 1e-6), point_inside(picked, f), super::mesh::facet_edges(picked, f), true)
         } else {
             // A B-rep face is planar when the kernel finds its exact surface flat, as New Sketch's
             // picker takes it; its outline is its edges' exact curves.
             let flat = matches!(picked.body.sketch_plane_of_face(f as usize), SketchPlane::Flat(_));
-            (flat, point_inside(picked, f), picked.body.face_edge_polylines(f as usize))
+            (flat, point_inside(picked, f), picked.body.face_edge_polylines(f as usize), false)
         }
     };
     if !planar {
+        // An imported mesh is as a rule one facet as a whole, so a box of it reads as curved, and
+        // Offset Face refuses a mesh body too.
+        if mesh {
+            return Err(bad(cmd, mesh_has_no_faces(&body)));
+        }
         // Offset Face is the way to move a curved face, so an extrude says so.
         let hint = if cmd == "solid.extrude" { "; to move a curved face, use Offset Face" } else { "" };
         let what = match cmd {
@@ -647,6 +701,7 @@ pub(super) fn sketch_of_face(s: &mut Session, point: Vec3, cmd: &str, face_body:
         &json!({"plane": {"face": [world_inside.x, world_inside.y, world_inside.z], "body": world_body, "index": f, "path":path, "fixed": fixed}, "project_edges": true}),
         &body,
         f as usize,
+        point,
     );
     s.project_construction = construction;
     let r = r?;

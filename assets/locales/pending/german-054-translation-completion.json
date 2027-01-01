@@ -10,7 +10,7 @@
     "click a plane, a face or a sketch curve": "Eine Ebene, Fläche oder Skizzenkurve anklicken",
     "clipboard.already_there": "Bereits in dieser Komponente: nichts zu verschieben",
     "clipboard.components_gone": "Nichts einzufügen: Die kopierten Komponenten sind nicht mehr vorhanden",
-    "clipboard.design_copied": "Konstruktion kopiert: Zum Zusammenbau wechseln und einfügen, um eine verknüpfte Komponente einzusetzen",
+    "clipboard.design_copied": "Konstruktion kopiert: Zur Baugruppe wechseln und einfügen, um eine verknüpfte Komponente einzusetzen",
     "clipboard.design_into_itself": "Eine Konstruktion kann nicht in sich selbst eingefügt werden. Als verknüpfte Komponente in eine andere Konstruktion einfügen",
     "clipboard.linked_pasted": "Verknüpfte Komponente eingefügt: Mit Verschieben/Kopieren positionieren",
     "clipboard.nothing_features": "Nichts einzufügen: Zuerst Körper oder Verlaufsmerkmale kopieren",

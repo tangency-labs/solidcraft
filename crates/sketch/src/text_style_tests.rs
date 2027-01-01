@@ -1,4 +1,4 @@
-//! Text styles: alignment along and up or down, letter and line spacing, a made-up italic, a bold the font lacks, and
+//! Text styles: alignment along and up or down, letter and line spacing, a made-up italic and bold, and
 //! text that follows a curve of its sketch; and text measured (`TextMetrics`) by the rule that draws it.
 
 use cad_geom::det::DetMath;
@@ -104,14 +104,64 @@ fn letter_spacing_adds_between_letters_and_line_spacing_scales_the_lines() {
 }
 
 #[test]
-fn italic_without_an_italic_face_slants_and_bold_without_a_bold_face_is_an_error() {
-    // The built-in font has neither: its I leans 12 degrees, its top moved right by the height times tan 12°.
+fn italic_without_an_italic_face_slants() {
+    // The built-in font has none: its I leans 12 degrees, its top moved right by the height times tan 12°.
     let upright = extent(&styled("I", &TextStyle::default(), None));
     let slanted = extent(&styled("I", &TextStyle { italic: true, ..TextStyle::default() }, None));
     assert!((slanted.1.x - upright.1.x - 10.0 * 12_f64.to_radians().det_tan()).abs() < 1e-6, "{upright:?} {slanted:?}");
     assert!((slanted.0.x - upright.0.x).abs() < 1e-9, "the baseline stays");
-    let e = text_geometry_styled(None, "I", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
-    assert!(e.to_string().contains("no bold face"), "{e}");
+}
+
+/// #5004: bold in a font without a bold face or a weight axis draws the letters heavier.
+#[test]
+fn bold_without_a_bold_face_draws_the_letters_heavier() {
+    let (plain, bold) = (TextStyle::default(), TextStyle { bold: true, ..TextStyle::default() });
+    // An I is one upright stroke: it gets a sixteenth of the capital height wider, starts where it did and is as high.
+    let (thin, thick) = (extent(&styled("I", &plain, None)), extent(&styled("I", &bold, None)));
+    assert!((thick.1.x - thin.1.x - 10.0 / 16.0).abs() < 1e-6, "{thin:?} {thick:?}");
+    for (a, b) in [(thin.0.x, thick.0.x), (thin.0.y, thick.0.y), (thin.1.y, thick.1.y)] {
+        assert!((a - b).abs() < 1e-6, "{thin:?} {thick:?}");
+    }
+    // Each letter moves the next one on by as much more, so the gaps between them stay.
+    let (thin, thick) = (extent(&styled("IIII", &plain, None)), extent(&styled("IIII", &bold, None)));
+    assert!((thick.1.x - thin.1.x - 4.0 * 10.0 / 16.0).abs() < 1e-6, "{thin:?} {thick:?}");
+    // Slanted letters too, whose pointed corners go further out than their sides: two of them stand as far apart as in
+    // the regular style, and capitals stay as high.
+    for pair in ["AA", "VV", "WW", "vv", "XX"] {
+        let gap = |style: &TextStyle| {
+            let one = extent(&styled(&pair[..1], style, None));
+            let two = extent(&styled(pair, style, None));
+            // The second letter is the first one moved on.
+            (two.1.x - one.1.x - (one.1.x - one.0.x), one.1.y - one.0.y)
+        };
+        let (thin, thick) = (gap(&plain), gap(&bold));
+        assert!((thin.0 - thick.0).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(pair == "vv" || (thin.1 - thick.1).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(thick.0 > 0.0, "{pair}: {thick:?}");
+    }
+    // Every letter and digit stays the same letter: as many profiles and as many counters, and more of it.
+    for ch in ('0'..='9').chain('A'..='Z').chain('a'..='z') {
+        let count = |style: &TextStyle| {
+            let source = LinkSource::Text {
+                text: ch.into(),
+                at: Vec2::ZERO,
+                height: 10.0,
+                angle: 0.0,
+                font: None,
+                color: None,
+                style: style.clone(),
+                exprs: Default::default(),
+            };
+            let mut sk = Sketch::new();
+            sk.add_link(LinkKind::Text, source, &styled(&ch.to_string(), style, None)).unwrap();
+            let profiles = crate::profiles::without_text_counters(&sk, crate::profiles::find_profiles(&sk));
+            let holes: usize = profiles.iter().map(|p| p.region.holes.len()).sum();
+            (profiles.len(), holes, profiles.iter().map(|p| p.area).sum::<f64>())
+        };
+        let (thin, thick) = (count(&plain), count(&bold));
+        assert_eq!((thin.0, thin.1), (thick.0, thick.1), "{ch}");
+        assert!(thick.2 > 1.15 * thin.2, "{ch}: {} {}", thin.2, thick.2);
+    }
 }
 
 /// #8211: a variable font (one file for every weight, as most web fonts ship) has no bold face of
@@ -127,9 +177,7 @@ fn bold_in_a_variable_font_sets_its_weight_axis() {
     assert!((bold.1.y - plain.1.y).abs() < 0.05 * 10.0, "the same height: {plain:?} {bold:?}");
     let (data, slanted) = crate::font_data_styled(Some(&font), true, false).unwrap();
     assert_eq!((data.weight, slanted), (Some(700.0), false));
-    // A font without a weight axis still has no bold to give.
-    let e = text_geometry_styled(None, "l", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
-    assert!(e.to_string().contains("no bold face"), "{e}");
+    assert!(!data.heavier);
 }
 
 /// A line with a right-to-left character is shaped; in a variable font set Bold it is shaped at the weight its outlines

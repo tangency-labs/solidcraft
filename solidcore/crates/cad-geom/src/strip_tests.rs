@@ -615,3 +615,215 @@ fn a_dome_is_laid_out_from_over_its_middle() {
         );
     }
 }
+
+/// The crown of a bead built in pieces, each shorter than it is wide and cut in two along the
+/// middle: laid out as one face, from one end to the other, not each piece across itself.
+#[test]
+fn a_crown_built_in_short_pieces_is_one_run() {
+    let (pieces, step) = (20usize, 2.);
+    let mut corners = Vec::new();
+    for k in 0..=pieces {
+        for y in [0., 4., 8.] {
+            corners.push(v(step * k as f64, y, 0.));
+        }
+    }
+    let faces: Vec<[usize; 4]> = (0..pieces)
+        .flat_map(|k| [0, 1].map(|y| 3 * k + y))
+        .map(|a| [a, a + 3, a + 4, a + 1])
+        .collect();
+    let faces: Vec<&[usize]> = faces.iter().map(<[usize; 4]>::as_slice).collect();
+    let mesh = lit(quads(&corners, &faces), |_| Vec3::Z);
+    let found = strips(&mesh);
+    assert_eq!(found.widths.len(), 2 * pieces);
+    assert!(found.widths.values().all(|w| (w - 8.).abs() < 1e-6));
+    let all: Vec<_> = (0..2 * pieces as u32)
+        .flat_map(|f| places(&mesh, &found, f))
+        .collect();
+    let forward = all.iter().find(|(p, ..)| p.x == 0.).unwrap().1 < 1.;
+    let up = all.iter().find(|(p, ..)| p.y == 0.).unwrap().2 < 0.;
+    let long = step * pieces as f64;
+    for (p, s, x) in all {
+        let want = if forward { p.x } else { long - p.x };
+        assert!((s - want).abs() < 1e-3, "{p:?} at {s}");
+        let want = (p.y - 4.) / 4.;
+        let want = if up { want } else { -want };
+        assert!((x - want).abs() < 1e-5, "{p:?} at {x} across");
+    }
+}
+
+/// A fillet round a post of 40 with corners rounded at 6, a piece for each side and corner: once
+/// round without a step, and the places of the two toes beside each other on each side.
+#[test]
+fn a_crown_round_a_rounded_post_has_no_steps_and_does_not_lean() {
+    let n = 8usize;
+    // the toe `out` from the post's skin, by its pieces: a side, a corner, a side, ...
+    let toe = |out: f64, z: f64, piece: usize| -> Vec<Vec3> {
+        let quarter = std::f64::consts::FRAC_PI_2;
+        let at = |turn: f64, x: f64, y: f64| {
+            let (sin, cos) = (turn.det_sin(), turn.det_cos());
+            v(x * cos - y * sin, x * sin + y * cos, z)
+        };
+        let turn = quarter * (piece / 2) as f64;
+        if piece.is_multiple_of(2) {
+            vec![at(turn, 20. + out, -14.), at(turn, 20. + out, 14.)]
+        } else {
+            let arc = |k: usize| {
+                let a = quarter * k as f64 / n as f64;
+                let r = 6. + out;
+                at(turn, 14. + r * a.det_cos(), 14. + r * a.det_sin())
+            };
+            (0..=n).map(arc).collect()
+        }
+    };
+    let mut mesh = Mesh::default();
+    for f in 0..8usize {
+        let (low, high) = (toe(6., 0., f), toe(0., 6., f));
+        for (a, b) in low.windows(2).zip(high.windows(2)) {
+            let first = mesh.positions.len() as u32;
+            mesh.positions.extend([a[0], a[1], b[1], b[0]]);
+            mesh.push_triangle([first, first + 1, first + 2], f as u32);
+            mesh.push_triangle([first, first + 2, first + 3], f as u32);
+        }
+        mesh.edges.extend([vec![low[0], high[0]], low, high]);
+        let before = (f + 7) % 8;
+        let own = f as u32;
+        mesh.edge_faces
+            .extend([vec![before as u32, own], vec![own], vec![own]]);
+    }
+    // out from the post and up, alike on both sides of a join
+    mesh.normals = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let c = v(p.x.clamp(-14., 14.), p.y.clamp(-14., 14.), 0.);
+            let out = v(p.x - c.x, p.y - c.y, 0.).normalized().unwrap();
+            (out + Vec3::Z).normalized().unwrap()
+        })
+        .collect();
+    let found = strips(&mesh);
+    assert_eq!(found.widths.len(), 8);
+    let round = 4. * 28. + std::f64::consts::TAU * 9.;
+    let mut far = 0f64;
+    for (at, f) in found.corners.iter().zip(&mesh.tri_face) {
+        let s = at.unwrap().map(|c| f64::from(c[0]));
+        let (lo, hi) = (s[0].min(s[1]).min(s[2]), s[0].max(s[1]).max(s[2]));
+        let most = if f % 2 == 0 { 29. } else { 3. };
+        assert!(hi - lo < most, "a triangle of piece {f} spans {}", hi - lo);
+        far = far.max(hi);
+    }
+    // (a side the count starts in runs on past the whole way round)
+    assert!(
+        far > 0.95 * round && far < 1.05 * round + 29.,
+        "{far} of {round}"
+    );
+    // straight across a side both toes have one place, but for a whole way round, and but for the
+    // bend of the middle line where a corner's first straight piece begins: a toe 3 from it reads
+    // that much farther on
+    let bend = 3. * (std::f64::consts::FRAC_PI_2 / (2 * n) as f64).det_sin();
+    for f in [0, 2, 4, 6] {
+        let at = places(&mesh, &found, f);
+        for (p, s, x) in &at {
+            for (q, t, y) in &at {
+                let beside = (p.x - q.x).abs() < 6.1 && (p.y - q.y).abs() < 6.1;
+                if beside && x * y < 0. {
+                    let apart = (s - t).abs();
+                    assert!(
+                        apart < bend + 1e-3 || (apart - round).abs() < 3.,
+                        "{p:?} at {s}, {q:?} at {t}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A tack is cut into other triangles at every zoom: its texture keeps its direction, also along X
+/// and also where it is as long as wide.
+#[test]
+fn a_dome_keeps_its_direction_whatever_triangles_it_has() {
+    let dome = |long: f64, wide: f64, turn: f64, n: usize| {
+        let mut mesh = Mesh::default();
+        let at = |k: usize| {
+            // (uneven steps, as a mesher's are)
+            let k = (k % n) as f64;
+            let a = std::f64::consts::TAU * (k + 0.3 * (1.7 * k).det_sin()) / n as f64;
+            let (x, y) = (long * a.det_cos(), wide * a.det_sin());
+            let (sin, cos) = (turn.det_sin(), turn.det_cos());
+            v(x * cos - y * sin, x * sin + y * cos, 0.)
+        };
+        for k in 0..n {
+            let first = mesh.positions.len() as u32;
+            mesh.positions.extend([v(0., 0., 2.), at(k), at(k + 1)]);
+            mesh.push_triangle([first, first + 1, first + 2], 0);
+        }
+        mesh
+    };
+    // which way the places grow
+    let way = |mesh: &Mesh| {
+        let at = places(mesh, &strips(mesh), 0);
+        let end = |a: &(Vec3, f64, f64), b: &(Vec3, f64, f64)| a.1.total_cmp(&b.1);
+        let (lo, hi) = (
+            at.iter().min_by(|a, b| end(a, b)),
+            at.iter().max_by(|a, b| end(a, b)),
+        );
+        (hi.unwrap().0 - lo.unwrap().0).normalized().unwrap()
+    };
+    let quarter = std::f64::consts::FRAC_PI_2;
+    for (long, wide, turn) in [(8., 4., 0.), (8., 4., quarter), (8., 4., 0.8), (4., 4., 0.)] {
+        let first = way(&dome(long, wide, turn, 48));
+        for n in 40..72 {
+            let now = way(&dome(long, wide, turn, n));
+            assert!(
+                now.dot(first) > 0.9,
+                "{long} by {wide} turned {turn}, {n} triangles: {first:?} and {now:?}"
+            );
+        }
+    }
+}
+
+/// A slot filled round a tab that ends below its top: the walls run round it, its top face is laid
+/// out along the slot and not across it.
+#[test]
+fn a_filled_slot_s_top_runs_along_the_slot() {
+    let ring = |x: f64, y: f64, z: f64| [v(-x, -y, z), v(x, -y, z), v(x, y, z), v(-x, y, z)];
+    // the outline below and the tab's there, the outline on top, the tab's top
+    let rings = [
+        ring(20.3, 3.3, 0.),
+        ring(20., 3., 0.),
+        ring(20.3, 3.3, 6.),
+        ring(20., 3., 4.),
+    ];
+    let corners = rings.concat();
+    let mut faces: Vec<[usize; 4]> = Vec::new();
+    for (low, high) in [(0, 4), (0, 8), (4, 12)] {
+        for k in 0..4 {
+            let on = (k + 1) % 4;
+            faces.push([low + k, low + on, high + on, high + k]);
+        }
+    }
+    faces.extend([[8, 9, 10, 11], [12, 13, 14, 15]]);
+    let faces: Vec<&[usize]> = faces.iter().map(<[usize; 4]>::as_slice).collect();
+    let mut mesh = quads(&corners, &faces);
+    // the four pieces of the bottom are one face, with the tab's hole in it
+    for f in mesh
+        .tri_face
+        .iter_mut()
+        .chain(mesh.edge_faces.iter_mut().flatten())
+    {
+        if *f < 4 {
+            *f = 0;
+        }
+    }
+    let found = strips(&mesh);
+    assert!((found.widths[&12] - 6.6).abs() < 1e-6, "{:?}", found.widths);
+    let top = places(&mesh, &found, 12);
+    for (p, s, x) in &top {
+        for (q, t, y) in &top {
+            assert!(
+                ((s - t).abs() - (p.x - q.x).abs()).abs() < 1e-3,
+                "{p:?} at {s}, {q:?} at {t}"
+            );
+            assert_eq!(p.y == q.y, (x - y).abs() < 1e-6, "{p:?} {x}, {q:?} {y}");
+        }
+    }
+}

@@ -1,1 +1,0 @@
-blend: a mirrored or patterned round or chamfer takes the edge that runs as its own does, a shorter one too, where it took the nearest edge of any direction (#37045)

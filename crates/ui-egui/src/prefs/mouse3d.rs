@@ -255,6 +255,14 @@ fn axes(app: &mut SolveApp, ui: &mut egui::Ui) {
         let driven_by = tr!(app, "ui.3d_mouse_driven_by").to_owned();
         let off_tip = tr!(app, "ui.3d_mouse_view_off_tip").to_owned();
         let motions: Vec<String> = crate::space_mouse::MOTIONS.iter().map(|motion| app.tr_by_id(motion).to_owned()).collect();
+        // Rows the driver turns off say only "Off": name their motions and where to turn them on (#38987).
+        // The driver's switch belongs to the row's own motion, whichever motion the row reads here.
+        let off: Vec<&str> = std::iter::zip(&rows, &motions).filter(|((_, off), _)| *off).map(|(_, motion)| motion.as_str()).collect();
+        if !off.is_empty() && !ui_kit::settings_search::suppress_chrome(ui) {
+            let note = tr!("ui.3d_mouse_axes_off_note", motions = &off.join(", "));
+            let response = ui_kit::text(ui, &note, ui_kit::Text::Note("space_mouse_axes_off"));
+            crate::scenario::publish_rect("prefs:space_mouse_axes_off", response.rect);
+        }
         // The axes are a table of their own: each row is a live meter of the motion that drives that
         // view axis, then its Invert, Speed and the motion choice.
         let enabled = app.preferences.space_mouse_enabled;
@@ -490,7 +498,7 @@ fn advanced(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The calibrated device moving as it does, with the test model beside it, then its dead zones.
         let (device, raw) = (app.space_mouse.device.clone(), app.space_mouse.raw.into());
         let horizon_lock = app.preferences.space_mouse_horizon_lock;
-        let (boat, motion, free_orbit) = (&mut app.space_mouse.boat, app.space_mouse.motion, app.preferences.free_orbit);
+        let (boat, motion, free_orbit) = (&mut app.space_mouse.boat, app.space_mouse.motion, app.preferences.navigation.free_orbit);
         if let Some(calibration) = device.as_ref().and_then(|device| app.preferences.space_mouse_calibrations.get_mut(device)) {
             ui_kit::divider(ui, "space_mouse_picture");
             // Under each circle's axes, what the view does with them: the rows' own labels.

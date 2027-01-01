@@ -1,0 +1,29 @@
+{
+  "en": {
+    "diagnostic.loose_letters": "letters left as separate bodies: {bodies} of the text {text} (extrude the text with the operation Join, and new letters join too)"
+  },
+  "de": {
+    "diagnostic.loose_letters": "Buchstaben, die eigene Körper geblieben sind: {bodies} des Textes {text} (extrudieren Sie den Text mit der Operation „Verbinden“, dann werden auch neue Buchstaben verbunden)"
+  },
+  "es": {
+    "diagnostic.loose_letters": "letras que quedan como cuerpos separados: {bodies} del texto {text} (extruya el texto con la operación «Unir» y las letras nuevas también se unirán)"
+  },
+  "fr": {
+    "diagnostic.loose_letters": "lettres restées en corps séparés : {bodies} du texte {text} (extrudez le texte avec l'opération « Joindre » et les nouvelles lettres seront jointes aussi)"
+  },
+  "ar": {
+    "diagnostic.loose_letters": "حروف بقيت أجسامًا منفصلة: {bodies} من النص {text} (ابثق النص بالعملية «ضم»، فتنضم الحروف الجديدة أيضًا)"
+  },
+  "he": {
+    "diagnostic.loose_letters": "אותיות שנשארו גופים נפרדים: {bodies} מהטקסט {text} (שלפו את הטקסט עם הפעולה „איחוד”, וגם אותיות חדשות יאוחדו)"
+  },
+  "ja": {
+    "diagnostic.loose_letters": "別々のボディのまま残った文字: テキスト {text} の {bodies}（操作「結合」でテキストを押し出すと、新しい文字も結合されます）"
+  },
+  "vi": {
+    "diagnostic.loose_letters": "các chữ cái còn là thân khối riêng: {bodies} của văn bản {text} (đùn văn bản với phép toán “Nối liền” thì các chữ cái mới cũng được nối)"
+  },
+  "zh": {
+    "diagnostic.loose_letters": "仍为独立实体的字母：文本 {text} 的 {bodies}（使用“连接”操作拉伸文本，新字母也会一并连接）"
+  }
+}

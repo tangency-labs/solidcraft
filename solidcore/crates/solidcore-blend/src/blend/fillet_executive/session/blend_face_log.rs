@@ -20,7 +20,7 @@ use crate::blend::definition_check::{BlendFaceKind, CornerKind, MadeBlendFace};
 use crate::blend::fillet_geom::p1::{FilletGeom, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::error::{EntityRef, Result};
-use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, TagData};
+use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior, ObjectKey, TagData};
 use crate::kernel::Kernel;
 use crate::topology::brep::p1;
 use crate::topology::{Brep, FaceId};
@@ -138,21 +138,21 @@ impl FilletSession<'_> {
         Ok(())
     }
 
-    /// With the log on, the kind face `face` of the target is marked with (`None` when it
-    /// is not marked, and always with the log off).
+    /// With the log on, the kind the face of identity `key`, of the target or of the
+    /// intermediate body, is marked with (`None` when it is not marked, and always with the
+    /// log off).
     ///
     /// # Errors
     ///
     /// A mark that is not live, not a tag or names no kind.
-    pub(super) fn target_blend_face_kind(
+    pub(super) fn blend_face_kind(
         &self,
         k: &Kernel,
-        face: FaceId,
+        key: ObjectKey,
     ) -> Result<Option<BlendFaceKind>> {
         if k.blend_face_log.is_none() {
             return Ok(None);
         }
-        let key = self.target_identity(EntityRef::Face(face)).key;
         let Some(handle) = self
             .objects
             .attributes
@@ -173,9 +173,7 @@ impl FilletSession<'_> {
             .ok_or_else(|| invalid("blend face mark names no kind"))
     }
 
-    /// With the log on, marks face `face` of the target with `kind` in place of any mark it
-    /// has: a face the session makes on the target after the merge, or one that replaces a
-    /// marked face (the split's rebuilt faces at a radius law's corners).
+    /// [`Self::mark_blend_face`] of face `face` of the target.
     ///
     /// # Errors
     ///
@@ -186,10 +184,27 @@ impl FilletSession<'_> {
         face: FaceId,
         kind: BlendFaceKind,
     ) -> Result<()> {
+        let key = self.target_identity(EntityRef::Face(face)).key;
+        self.mark_blend_face(k, key, kind)
+    }
+
+    /// With the log on, marks the face of identity `key`, of the target or of the
+    /// intermediate body, with `kind` in place of any mark it has: a face the session makes
+    /// on the target after the merge, or one that replaces a marked face (the split's rebuilt
+    /// faces at a radius law's corners).
+    ///
+    /// # Errors
+    ///
+    /// Those of the attribute store.
+    pub(super) fn mark_blend_face(
+        &mut self,
+        k: &Kernel,
+        key: ObjectKey,
+        kind: BlendFaceKind,
+    ) -> Result<()> {
         if k.blend_face_log.is_none() {
             return Ok(());
         }
-        let key = self.target_identity(EntityRef::Face(face)).key;
         if let Some(old) = self
             .objects
             .attributes

@@ -19,8 +19,8 @@ fn values(border: &DrawingBorderProfile) -> [f64; 4] {
     [m.left_mm, m.right_mm, m.top_mm, m.bottom_mm]
 }
 
-fn millimetres(text: &str) -> Option<f64> {
-    text.trim().parse::<f64>().ok().filter(|n| (0.0..=MAX_SIDE_MM).contains(n))
+pub(super) fn millimetres(text: &str) -> Option<f64> {
+    ui_kit::parse_number(text).filter(|n| (0.0..=MAX_SIDE_MM).contains(n))
 }
 
 pub(super) struct Editor {
@@ -126,4 +126,10 @@ impl Editor {
         }
         false
     }
+}
+
+/// What each number field here reads `typed` as, for `typed_number_tests`: the four sides read alike.
+#[cfg(test)]
+pub(super) fn typed_numbers(typed: &str) -> Vec<(&'static str, Option<f64>)> {
+    vec![("margin", millimetres(typed))]
 }

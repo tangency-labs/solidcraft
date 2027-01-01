@@ -95,10 +95,12 @@ fn along(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<boo
 
 /// The joint's `flip` for a rule: the way the rule fixes (a mate against, a flush along), or for a
 /// rule that fixes neither, the way the parts face now, so b is not turned over; `turn` turns it.
+/// Two datums (a plane or an axis on each side) lie along each other unless flipped, where two
+/// faces lie against each other ([`solidcraft_doc::joints::flip_of`]).
 fn facing(s: &Session, rule: &Fit, a: &JointOrigin, b: &JointOrigin, turn: bool, cmd: &str) -> Result<bool> {
     let f = match rule.flip {
         Some(f) => f,
-        None => along(s, a, b, cmd)?,
+        None => along(s, a, b, cmd)? != solidcraft_doc::joints::both_datums(&a.snap, &b.snap),
     };
     Ok(f != turn)
 }
@@ -292,16 +294,25 @@ fn saved_origin(s: &Session, v: &Value) -> std::result::Result<JointOrigin, Stri
     if !o.snap.is_finite() || o.inside.len() > s.doc.occurrences.len() {
         return Err("a saved reference needs a finite snap".into());
     }
+    // A point past what a design file holds is taken, and the design then saves but does not open again.
+    if let Some(why) = serde_json::to_value(&o).ok().as_ref().and_then(crate::params::real_beyond_the_file) {
+        return Err(why);
+    }
     Ok(o)
+}
+
+/// The part before the number in the rule's saved name.
+pub(super) fn default_name_prefix(c: Constraint) -> String {
+    let mut label = c.name().replace('_', " ");
+    if let Some(first) = label.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    label
 }
 
 /// The rule's default name: `Mate1`, `Point on axis2`…, the first number no joint's name has.
 fn default_name(s: &Session, c: Constraint) -> String {
-    let word = c.name().replace('_', " ");
-    let mut label = word.clone();
-    if let Some(first) = label.get(..1) {
-        label = first.to_ascii_uppercase() + label.get(1..).unwrap_or("");
-    }
+    let label = default_name_prefix(c);
     let names: std::collections::BTreeSet<&str> = s.doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
     let n = (1..=s.doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{label}{n}").as_str())).unwrap_or(1);
     format!("{label}{n}")

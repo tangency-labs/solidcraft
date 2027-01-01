@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/pattern-of-a-splitting-combine-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate cut with a hollow post and a row of three of them, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

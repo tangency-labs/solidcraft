@@ -661,10 +661,12 @@ pub(crate) struct Reading {
     dependents: Vec<Vec<usize>>,
     /// Per curve: the ties that read its direction.
     using: Vec<Vec<usize>>,
-    /// Per point: the lines it ends.
+    /// Per point: the lines it ends; with `through`, then the lines it is held on.
     lines_of: Vec<Vec<usize>>,
     /// Per point: its position in the reference layout.
     before: Vec<Option<Vec2>>,
+    /// A line's direction may come from two placed points on it ([`Reading::dir_through`]).
+    through: bool,
 }
 
 /// The value each group of `m` items agrees on: `direct` values per item, groups joined by
@@ -845,7 +847,7 @@ fn direction(ends: Option<(usize, usize)>, pos: &dyn Fn(usize) -> Option<Vec2>) 
 /// [`read_leaving_out`] leaving nothing out.
 #[cfg(test)]
 pub(crate) fn read(sk: &Sketch, before: &dyn Fn(usize) -> Option<Vec2>, on_curve: &[(usize, usize)], radius: &[Option<f64>]) -> Reading {
-    read_leaving_out(sk, before, on_curve, radius, &[])
+    read_leaving_out(sk, before, on_curve, radius, &[], false)
 }
 
 /// Read the driving constraints of `sk`; `before(i)` is point `i`'s position in the reference
@@ -863,6 +865,7 @@ pub(crate) fn read_leaving_out(
     on_curve: &[(usize, usize)],
     radius: &[Option<f64>],
     left_out: &[bool],
+    through: bool,
 ) -> Reading {
     use ConstraintKind::*;
     let n = sk.points.len();
@@ -1195,6 +1198,17 @@ pub(crate) fn read_leaving_out(
             }
         }
     }
+    // A point on a line can give its direction too ([`Reading::dir_through`]).
+    if through {
+        for t in &ties {
+            if let Tie::OnLine { p, l } = *t
+                && let Some(list) = lines_of.get_mut(p)
+                && !list.contains(&l)
+            {
+                list.push(l);
+            }
+        }
+    }
     let mut adj = vec![Vec::new(); n];
     for &(p, q, rel) in &rels {
         for end in [p, q] {
@@ -1206,7 +1220,7 @@ pub(crate) fn read_leaving_out(
     for (i, list) in adj.iter_mut().enumerate() {
         list.sort_by_key(|e: &Edge| (e.other(i), e.rel.key()));
     }
-    Reading { rels, adj, ties, tie_points, ties_of, lines, sources, dependents, using, lines_of, before }
+    Reading { rels, adj, ties, tie_points, ties_of, lines, sources, dependents, using, lines_of, before, through }
 }
 
 /// The points as one frame has them: `at(i)` the position of point `i` (None while
@@ -1336,12 +1350,45 @@ impl Reading {
         direction(self.ends(l), &|i| self.before(i))
     }
 
-    /// Line `l`'s unit direction in `view`: from its placed ends, or derived from its sources
-    /// (at most `depth` lines deep).
+    /// Line `l`'s unit direction in `view`: from its placed ends, derived from its sources (at
+    /// most `depth` lines deep), or, when `through` is set, through two placed points on it.
     fn dir(&self, l: usize, view: &View, depth: usize) -> Option<Vec2> {
         if let Some(d) = direction(self.ends(l), view.at) {
             return Some(d);
         }
+        self.dir_from_sources(l, view, depth).or_else(|| if self.through { self.dir_through(l, view) } else { None })
+    }
+
+    /// Line `l`'s unit direction through the two placed points on it that are farthest apart (one
+    /// may be its end), pointing the way it runs past them in the reference layout. A line held by
+    /// one end and a point on it can end far away, where it is all but parallel to what it ends
+    /// on, and the iteration doesn't find that end again when it comes back (#29608).
+    fn dir_through(&self, l: usize, view: &View) -> Option<Vec2> {
+        let (a, b) = self.ends(l)?;
+        let held = self.using.get(l)?.iter().filter_map(|i| match self.ties.get(*i) {
+            Some(Tie::OnLine { p, .. }) => Some(*p),
+            _ => None,
+        });
+        let placed: Vec<(usize, Vec2)> = [a, b].into_iter().chain(held).filter_map(|p| Some((p, (view.at)(p)?))).take(MAX_LOCI).collect();
+        let mut best: Option<(f64, usize, usize)> = None;
+        for (i, (p, x)) in placed.iter().enumerate() {
+            for (q, y) in placed.iter().skip(i + 1) {
+                let apart = x.dist(*y);
+                if !within(apart, apart, mag(*x).max(mag(*y))) && best.is_none_or(|(most, ..)| apart > most) {
+                    best = Some((apart, *p, *q));
+                }
+            }
+        }
+        let (_, p, q) = best?;
+        // The two run along the line in the reference layout one way or the other: their unit
+        // directions are then the same or 2 apart.
+        let before = direction(Some((p, q)), &|i| self.before(i))?;
+        let pair = if before.dist(self.ref_dir(l)?) > 1.0 { (q, p) } else { (p, q) };
+        direction(Some(pair), view.at)
+    }
+
+    /// Line `l`'s unit direction in `view` derived from its sources (at most `depth` lines deep).
+    fn dir_from_sources(&self, l: usize, view: &View, depth: usize) -> Option<Vec2> {
         if depth == 0 {
             return None;
         }

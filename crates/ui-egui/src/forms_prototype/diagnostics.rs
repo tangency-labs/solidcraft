@@ -200,8 +200,9 @@ pub(super) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
         };
         let (tx, done) = std::sync::mpsc::channel();
         let wake = ctx.clone();
+        let runs_on = app.session.doc.runs_on.clone();
         match std::thread::Builder::new().name("form-check-source".into()).spawn(move || {
-            let _ = tx.send(Arc::new(context.with_source(definition)));
+            let _ = tx.send(runs_on.run(|| Arc::new(context.with_source(definition))));
             wake.request_repaint();
         }) {
             Ok(_) => {
@@ -314,12 +315,13 @@ fn start_with_gate(
     }
     let wake = ctx.clone();
     let (tx, done) = std::sync::mpsc::channel();
+    let runs_on = app.session.doc.runs_on.clone();
     match std::thread::Builder::new().name("form-cad-check".into()).spawn(move || {
         // The worker owns the permit even if closing/replacing the editor drops
         // its receiver. Unwinding or a failed send releases it through Drop.
         let _permit = permit;
         before_compute();
-        let outcome = solidcraft_engine::io::vfs::scoped(scope, || compute(input, &params, level));
+        let outcome = solidcraft_engine::io::vfs::scoped(scope, || runs_on.run(|| compute(input, &params, level)));
         let _ = tx.send(outcome);
         wake.request_repaint();
     }) {
@@ -463,6 +465,8 @@ fn show_check_button(app: &mut SolveApp, ui: &mut egui::Ui) {
 pub(super) fn show_check(app: &mut SolveApp, ui: &mut egui::Ui) {
     show_check_button(app, ui);
     show_details(app, ui);
+    ui.separator();
+    cage_check::show(app, ui);
 }
 fn show_details(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(tr!(app, "forms.diagnostics.sample_limit")).wrap());

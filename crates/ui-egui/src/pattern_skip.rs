@@ -26,6 +26,8 @@ struct Key {
     frame: [[f64; 4]; 4],
     command: &'static str,
     params: Value,
+    /// The change of the parameter the pattern's handle pulled, which the copies stand by.
+    change: Option<Value>,
     dialog: Arc<()>,
 }
 
@@ -38,6 +40,7 @@ impl PartialEq for Key {
             && self.frame == other.frame
             && self.command == other.command
             && self.params == other.params
+            && self.change == other.change
             && Arc::ptr_eq(&self.dialog, &other.dialog)
     }
 }
@@ -73,6 +76,7 @@ fn key_for_dialog(app: &SolveApp, dialog: &Dialog) -> Option<Key> {
         frame: crate::dialogs::feature_frame(session, component),
         command,
         params,
+        change: crate::canvas::pattern_handles::pulled_change(app, dialog),
         dialog: dialog.pattern_marker_owner.clone(),
     })
 }
@@ -82,7 +86,12 @@ fn cache_for_dialog<'a>(app: &'a SolveApp, dialog: &Dialog) -> Option<&'a Cache>
     app.viewport.pattern_skip_cache.as_ref().filter(|cache| cache.key == key)
 }
 
-fn compute(key: Key, session: solidcraft_engine::Session) -> Cache {
+fn compute(key: Key, mut session: solidcraft_engine::Session) -> Cache {
+    if let Some(change) = &key.change
+        && let Err(error) = session.execute("parameters.change", change)
+    {
+        return Cache::failed(key, error.to_string());
+    }
     match session.pattern_marker_info_for_edit(key.command, &key.params, key.editing) {
         Ok(PatternMarkerInfo { groups, markers, unavailable_members }) => {
             let labels = marker_labels(&session.doc, &key.params, &markers);

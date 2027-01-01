@@ -66,7 +66,15 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     let _span = solidcraft_profile::span("kernel", "measure_mass");
     if let Some(mb) = &b.mesh {
         let (mm, bbox) = mb.measure();
-        return Ok(MassMeasure { volume: mm.volume, area: mm.area, centroid: mm.centroid, bbox, measured_by: "mesh", notes: Vec::new() });
+        return Ok(MassMeasure {
+            volume: mm.volume,
+            area: mm.area,
+            centroid: mm.centroid,
+            bbox,
+            inertia: None,
+            measured_by: "mesh",
+            notes: Vec::new(),
+        });
     }
     // A body another kernel holds (not solidcore's own form behind the loopback): its kernel's
     // integration, when it gives one.
@@ -81,31 +89,33 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             area: m.area,
             centroid: Vec3::from(m.centroid),
             bbox: b.exact_bounds()?,
+            inertia: None,
             measured_by,
             notes: Vec::new(),
         });
     }
     let mut form = None;
-    let (volume, area, centroid) = {
+    let ((volume, area, centroid), inertia) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
         let mut slot = b.mass.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(cached) = slot.values {
+        let values = if let Some(cached) = slot.values {
             cached
         } else {
             let (kept, read) = integrate(b)?;
             form = Some(read);
             *slot = kept;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
-        }
+        };
+        (values, slot.inertia.map(Box::new))
     };
     if let Some(cell) = &b.volume
         && let Ok(mut vslot) = cell.lock()
-        && vslot.is_none()
+        && !matches!(*vslot, Some((0, _)))
     {
         *vslot = Some((0, volume));
     }
-    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, measured_by: "smlib", notes: Vec::new() })
+    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, inertia, measured_by: "smlib", notes: Vec::new() })
 }
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
@@ -355,6 +365,22 @@ mod tests {
         assert!(super::line_meets_box(&b, Vec3::new(20.00001, 10.0, 0.0), Vec3::Z), "just past a side");
         assert!(!super::line_meets_box(&b, Vec3::new(20.002, 10.0, 0.0), Vec3::Z), "clear of a side");
         assert!(!super::line_meets_box(&b, Vec3::new(10.0, 10.0, 0.0), Vec3::ZERO) && !super::line_meets_box(&Aabb3::EMPTY, Vec3::ZERO, Vec3::Z));
+    }
+
+    /// A rough volume is kept for the next rough question only: the exact one is still measured, is
+    /// what every later question gets, its copies' too.
+    #[test]
+    fn a_rough_volume_never_stands_in_for_the_exact_one() {
+        let exact = torus(Vec3::ZERO, 10.0, 3.0).unwrap().measured_volume().unwrap();
+        let ring = torus(Vec3::ZERO, 10.0, 3.0).unwrap();
+        let kept = |b: &Body| b.volume.as_ref().and_then(|c| *c.lock().unwrap());
+        let rough = ring.rough_volume().unwrap();
+        assert!((rough - exact).abs() <= 10.0 * crate::body::ROUGH * exact, "{rough} vs {exact}");
+        assert_eq!(kept(&ring), Some((crate::body::ROUGH.to_bits(), rough)));
+        let copy = ring.clone();
+        assert_eq!(copy.measured_volume().unwrap().to_bits(), exact.to_bits());
+        assert_eq!(kept(&ring), Some((0, exact)));
+        assert_eq!(ring.rough_volume(), Some(exact));
     }
 
     #[test]

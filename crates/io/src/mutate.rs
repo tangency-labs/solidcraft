@@ -27,9 +27,9 @@ fn stl_survives_mutation() {
 #[test]
 fn obj_survives_mutation() {
     let good = crate::obj(&[("Cube".into(), cube())]).into_bytes();
-    assert!(crate::read_obj(&good, "fuzz").is_ok());
+    assert!(crate::read_obj(&good, "fuzz", &mut |_| Err(String::new())).is_ok());
     survives("OBJ", &mutations(&good, true, 0x0b1), usize::MAX, |b| {
-        crate::read_obj(b, "fuzz").ok().map(|(objects, _)| objects.iter().map(|o| o.triangles.len()).sum())
+        crate::read_obj(b, "fuzz", &mut |_| Err(String::new())).ok().map(|(objects, _)| objects.iter().map(|o| o.triangles.len()).sum())
     });
 }
 

@@ -556,6 +556,28 @@ fn render_has_its_own_search() {
     assert!(handle_at("browser:search").is_none() && handle_at("browser:magnifier").is_none());
 }
 
+/// A search that lists nothing any more draws no rows, so the Browser gives the arrows back to the
+/// view instead of holding them for rows that are gone.
+#[test]
+fn a_search_with_no_rows_left_gives_the_arrows_to_the_view() {
+    let mut h = assembly();
+    h.app.preferences.navigation.look_at_anim = false;
+    search(&mut h, "washer");
+    let (_, rect, ..) = crate::browser::drawn_rows().into_iter().last().expect("the search lists rows");
+    h.step(&json!({"click": [rect.center().x, rect.center().y]})).unwrap();
+    h.frames(2);
+    assert!(crate::browser::has_keyboard(&h.app, &h.ctx), "the click gives the Browser the keyboard");
+    // The list empties under it, with no click and no typing that would take the focus.
+    h.app.tree.search.text = "no such row".into();
+    h.frames(2);
+    assert!(h.ctx.memory(|m| m.focused().is_none()));
+    assert!(!crate::browser::has_keyboard(&h.app, &h.ctx));
+    let before = h.app.cam;
+    h.step(&json!({"key": "ArrowLeft"})).unwrap();
+    h.frames(2);
+    assert_ne!(h.app.cam, before, "Left turns the view");
+}
+
 /// The vertical history's Bodies folder and Origin are the browser's rows, unfiltered.
 #[test]
 fn the_history_rows_stay_out_of_the_search() {

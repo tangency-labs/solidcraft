@@ -66,7 +66,9 @@ pub fn world_plane(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, fr
 /// the design's parameters (`vals`).
 fn world_plane_in(doc: &Document, st: Option<&ModelState>, plane: &PlaneRef, frame: u64, f: &Mat, vals: &BTreeMap<String, Value>) -> Result<Plane> {
     let pl = match (plane, st) {
-        (PlaneRef::Face { anchor: Some(anchor), plane: saved, .. }, Some(st)) => doc.resolve_face_anchor_saved(anchor, frame, st, Some(saved))?.0,
+        (PlaneRef::Face { anchor: Some(anchor), plane: saved, at, .. }, Some(st)) => {
+            doc.resolve_face_anchor_saved(anchor, frame, st, Some((saved, *at)))?.0
+        }
         _ => doc.resolve_plane_in(vals, plane, 0, frame, st)?,
     };
     Plane::new(crate::apply_point(f, pl.origin), crate::apply_vector(f, pl.x), crate::apply_vector(f, pl.y))

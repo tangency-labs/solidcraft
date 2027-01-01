@@ -30,7 +30,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&GROUP_CONTRACT)
         .output(output_schema_for::<GroupResult>)
         .params(concat!(
-            "curves: [ids] (from the selection: its curves, and a selected point as the origin; naming any curve of a text includes the whole text); scale?: fixed|free (default fixed: the group keeps its size, 3 degrees of freedom; free: its proportions, one length dimension sets its size, 4); origin?: point id the group origin goes on (default the curves' bounding-box centre); name? (at most 200 characters); show_constraints?: bool (default false: while the group is closed, the constraints and dimensions it holds are hidden). The curves keep their shape relative to each other and move as one; a construction line is added as the group's axis, from its origin along sketch +X: place the group with a coincident on the origin and turn it with parallel or an angle on the axis. Nothing moves. The constraints wholly inside the curves are held (kept, not solved) until Ungroup. Refused: curves in another group, projected curves, text on a path without its path, offset outputs, pattern geometry. Returns group, axis, origin, held, dof",
+            "curves: [ids] (from the selection: its curves, and a selected point as the origin; naming any curve of a text or sketch pattern includes the whole text or pattern); scale?: fixed|free (default fixed: the group keeps its size, 3 degrees of freedom; free: its proportions, one length dimension sets its size, 4); origin?: point id the group origin goes on (default the curves' bounding-box centre); name? (at most 200 characters); show_constraints?: bool (default false: while the group is closed, the constraints and dimensions it holds are hidden). The curves keep their shape relative to each other and move as one; a construction line is added as the group's axis, from its origin along sketch +X: place the group with a coincident on the origin and turn it with parallel or an angle on the axis. Nothing moves. The constraints wholly inside the curves are held (kept, not solved) until Ungroup. Refused: curves in another group, projected curves, text on a path without its path, offset outputs. Returns group, axis, origin, held, dof",
             sketch_target_doc!(),
         )),
     CommandSpec::new("sketch.group.ungroup", "Ungroup", crate::checked!("sketch.group.ungroup", ungroup))
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CLOSE_CONTRACT)
         .output(output_schema_for::<GroupCloseResult>)
-        .params(concat!("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; projected curves, offset outputs, pattern geometry and text on a path outside the group stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof", sketch_target_doc!())),
+        .params(concat!("group?: id (default the sketch's open group). Captures the open group's new shape into the same group, relative to its axis, which did not move: the curves drawn while it was open join it (`added`; projected curves, offset outputs, patterns spanning outside the group and text on a path outside the group stay outside: `left_out`), and the constraints wholly inside it are held again. Constraints from outside onto its axis or its points stay as they are. A group left with no curve goes with its axis (`removed`). Returns group, held, added, left_out?, removed?, dof", sketch_target_doc!())),
 ];
 
 /// Make Group's parameters from the session's selection: its sketch curves (including curves of
@@ -173,7 +173,10 @@ fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
     let group = group_id(cmd, p)?;
     let model_edit = !s.sheet_sketching();
     let ((curves, released), info) = edit(s, p, cmd, true, |sk, doc| {
-        let out = sk.ungroup(group).map_err(|_| bad(cmd, format!("unknown sketch group `{group}`")))?;
+        if !sk.groups.iter().any(|b| b.id == group) {
+            return Err(bad(cmd, format!("unknown sketch group `{group}`")));
+        }
+        let out = sk.ungroup(group).map_err(|e| bad(cmd, e.to_string()))?;
         if model_edit {
             doc.prune_model_params();
         }
@@ -289,18 +292,78 @@ fn close_group(s: &mut Session, p: &Value) -> Result<Value> {
     )
 }
 
-/// Close every group open in the design's model sketches, in place (not an undo step of its
-/// own): leaving a sketch closes its open group.
-pub(crate) fn close_open_groups(doc: &mut solidcraft_doc::Document) {
-    let open: Vec<u64> = doc
+/// Close open groups in every model sketch of `doc`, returning `false` without mutating any
+/// sketch if an open patterned seed group fails to close and propagate its copies. Used when
+/// normalizing retained history on Finish Sketch so an intermediate edit cannot
+/// be rewritten into a detached seed.
+pub(crate) fn try_close_open_groups(doc: &mut solidcraft_doc::Document) -> bool {
+    let ids: Vec<u64> = doc
         .features
         .iter()
         .filter(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.open_group_now().is_some()))
         .map(|f| f.id)
         .collect();
-    for id in open {
-        close_in(doc, id);
+    if ids.is_empty() {
+        return true;
     }
+    let mut staged = Vec::with_capacity(ids.len());
+    for id in ids {
+        let Ok(sk) = super::sketch_store::read(doc, id) else { continue };
+        let mut next = sk.clone();
+        if let Some(open) = next.open_group_now()
+            && !next.patterns_of_seed_group(&open.id).is_empty()
+        {
+            let gid = open.id.clone();
+            if next.close_group(&gid).is_err() {
+                return false;
+            }
+        }
+        next.close_open_groups();
+        staged.push((id, next));
+    }
+    for (id, sk) in staged {
+        if super::sketch_store::write(doc, id, sk).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Close the open group of the sketch being edited, as leaving the sketch does. When the open
+/// group is a seed of a sketch pattern, propagate any close/copy-sync error so Finish Sketch
+/// (and Finish with AutoConstrain) leaves the sketch open for retry instead of silently dropping
+/// the seed group.
+pub(crate) fn close_on_leaving_checked(s: &mut Session, cmd: &str) -> Result<()> {
+    if s.sheet_sketching() {
+        let entry = super::sketch_store::sheet_target(s, &Value::Null, cmd)?;
+        let Some((gid, label)) = s.drawing(cmd).ok().and_then(|d| d.sheet_sketch(entry.sketch)).and_then(|r| {
+            let open = r.sketch.open_group_now()?;
+            (!r.sketch.patterns_of_seed_group(&open.id).is_empty()).then(|| (open.id.clone(), open.label().to_string()))
+        }) else {
+            return Ok(());
+        };
+        return s.edit_drawing(cmd, |drawing| {
+            let Some(record) = drawing.sketches.iter_mut().find(|r| r.id == entry.sketch) else { return Ok(()) };
+            let mut sk = record.sketch.clone();
+            sk.close_group(&gid).map_err(|e| bad(cmd, format!("cannot close group {label}: {e}")))?;
+            std::sync::Arc::make_mut(record).sketch = sk;
+            Ok(())
+        });
+    }
+    let Some(id) = super::sketch_store::active(s) else { return Ok(()) };
+    let Ok(current) = super::sketch_store::read(&s.doc, id) else { return Ok(()) };
+    let Some(open) = current.open_group_now() else { return Ok(()) };
+    if !current.patterns_of_seed_group(&open.id).is_empty() {
+        let gid = open.id.clone();
+        let mut sk = current.clone();
+        sk.close_group(&gid).map_err(|e| bad(cmd, format!("cannot close group {}: {e}", open.label())))?;
+        let mut doc = (*s.doc).clone();
+        super::sketch_store::write(&mut doc, id, sk)?;
+        s.set_doc(doc);
+        return Ok(());
+    }
+    close_on_leaving(s);
+    Ok(())
 }
 
 /// Close the open group of the sketch being edited, as leaving the sketch does.
@@ -435,38 +498,86 @@ pub(super) fn refuse_members(sk: &solidcraft_sketch::Sketch, curves: &[String], 
 /// Refuse a change to the constraint `id` that a group holds: it does not drive while the group
 /// exists.
 pub(super) fn refuse_held(sk: &solidcraft_sketch::Sketch, id: &str, cmd: &str) -> Result<()> {
-    match sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)) {
+    match sk.holding_group(id) {
         Some(b) => Err(bad(cmd, format!("`{id}` is held by group {}: open the group with Edit Group Contents to change it", b.label()))),
         None => Ok(()),
     }
 }
 
-/// Refuse a change to the parameters `names` when one of them drives only dimensions that groups
-/// hold, directly, and nothing else names it: the change would do nothing until the groups are
-/// opened with Edit Group Contents or ungrouped.
+/// Refuse a change to the parameters `names` when one of them drives only dimensions or pattern
+/// expressions that groups hold, directly, and nothing else names it: the change would do nothing
+/// until the groups are opened with Edit Group Contents or ungrouped.
 pub(crate) fn refuse_held_parameters(doc: &solidcraft_doc::Document, names: &[&str], cmd: &str) -> Result<()> {
     for name in names {
         let mut users = doc.features.iter().filter_map(|f| match &f.kind {
             solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch),
             _ => None,
         });
+        let names_param = |e: &str| solidcraft_doc::expr::references(e).iter().any(|r| r == name);
         let (mut held, mut free) = (None, false);
         for sk in &mut users {
             for c in sk.constraints.iter().filter(|c| c.param.as_deref() == Some(*name)) {
-                match sk.groups.iter().find(|b| b.held.contains(&c.id)) {
+                match sk.holding_group(&c.id) {
                     Some(b) => held = held.or_else(|| Some((c.id.clone(), b.label().to_string()))),
                     None => free = true,
                 }
             }
+            for pat in &sk.patterns {
+                let reads = pat.count_expression.as_deref().is_some_and(names_param)
+                    || pat.expressions.values().any(|e| names_param(e))
+                    || pat.kind.row_expressions().any(|e| names_param(e));
+                if reads {
+                    match sk.group_carrying_pattern(&pat.id) {
+                        Some(b) => held = held.or_else(|| Some((pat.id.clone(), b.label().to_string()))),
+                        None => free = true,
+                    }
+                }
+            }
+            // Active, unheld sketch point expressions, live text expressions, equation curves,
+            // and 3D wire dimensions/coordinates also read parameters directly (outside
+            // `doc.all_param_exprs()`).
+            if !free {
+                let held_pts: std::collections::HashSet<&str> =
+                    sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.points.iter().map(|(pid, _)| pid.as_str())).collect();
+                let held_texts: std::collections::HashSet<&str> =
+                    sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| b.texts.iter().map(|t| t.link.as_str())).collect();
+                let free_point = sk.points.iter().any(|p| {
+                    !held_pts.contains(p.id.as_str())
+                        && p.exprs.as_deref().is_some_and(|e| e.x.as_deref().is_some_and(names_param) || e.y.as_deref().is_some_and(names_param))
+                });
+                let free_text = sk.links.iter().any(|l| {
+                    let solidcraft_sketch::LinkSource::Text { exprs, .. } = &l.source else { return false };
+                    let live_words =
+                        exprs.text.as_deref().is_some_and(|t| names_param(t) || solidcraft_doc::text_params::references(t).iter().any(|r| r == name))
+                            || exprs.line_spacing.as_deref().is_some_and(names_param);
+                    let live_pose = !held_texts.contains(l.id.as_str())
+                        && [&exprs.x, &exprs.y, &exprs.height, &exprs.angle, &exprs.letter_spacing].into_iter().flatten().any(|e| names_param(e));
+                    live_words || live_pose
+                });
+                let free_eq = sk.equations.iter().any(|eq| eq.list().into_iter().any(|(_, e)| names_param(e)));
+                let free_wire = sk.wire_constraints.iter().any(|c| c.param.as_deref() == Some(*name))
+                    || sk.wire_point_exprs().into_iter().any(|(_, e)| names_param(e));
+                if free_point || free_text || free_eq || free_wire {
+                    free = true;
+                }
+            }
         }
-        let names = |e: &str| solidcraft_doc::expr::references(e).iter().any(|r| r == name);
-        // A sheet dimension keeps its own expression, which can name the parameter.
+        // A sheet dimension or any non-sketch document user (other parameters, non-sketch
+        // features, sketch plane placements, rules, joints, canvases, mirrors, welds, BOM
+        // quantities, part numbers, occurrences, configuration expressions or motion studies) is a free reader.
         let on_a_sheet = doc
             .drawings
             .iter()
             .flat_map(|d| &d.sketches)
-            .any(|r| r.sketch.constraints.iter().any(|c| c.param.as_deref().is_some_and(names) && !r.sketch.is_held(&c.id)));
-        let named_elsewhere = on_a_sheet || doc.all_param_exprs().into_iter().any(|(other, e, _)| other != *name && names(&e));
+            .any(|r| r.sketch.constraints.iter().any(|c| c.param.as_deref().is_some_and(names_param) && !r.sketch.is_held(&c.id)));
+        let sketch_ids: std::collections::HashSet<u64> =
+            doc.features.iter().filter_map(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Sketch { .. }).then_some(f.id)).collect();
+        let used_outside_sketch = doc.param_readers(name).into_iter().any(|u| match u {
+            solidcraft_doc::ParamUser::Dimension { .. } => false,
+            solidcraft_doc::ParamUser::Feature { feature, input, .. } => !sketch_ids.contains(&feature) || input == "Position" || input == "Axis",
+            _ => true,
+        });
+        let named_elsewhere = on_a_sheet || used_outside_sketch;
         if let (Some((id, group)), false, false) = (held, free, named_elsewhere) {
             return Err(bad(
                 cmd,

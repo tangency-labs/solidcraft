@@ -27,9 +27,12 @@ impl Document {
     /// The parts weld `record` ties, by body name: those its picks name and those its beads touch.
     /// A suppressed weld builds nothing and ties nothing.
     fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
-        if record.suppressed {
-            return BTreeSet::new();
-        }
+        if record.suppressed { BTreeSet::new() } else { self.parts_at_weld(record) }
+    }
+
+    /// The parts weld `record` is on, by body name, also while it is suppressed: those its picks
+    /// name and those its beads touched when they were built.
+    pub fn parts_at_weld(&self, record: &WeldRecord) -> BTreeSet<String> {
         let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
         if let Ok(touched) = self.weld_touches.lock()
             && let Some(more) = touched.get(&record.id)

@@ -112,7 +112,7 @@
 //!   `SmShell` objects); `SetRegionIsVoidFlagsForNestedSolids` bounds its shell queue at
 //!   `4 * shells + 16` passes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
@@ -348,12 +348,31 @@ impl Brep {
             .copied()
             .filter(|&r| on(r))
             .collect();
-        for (id, r) in self.regions.iter() {
-            if r.in_brep && !order.contains(&id) {
-                order.push(id);
-            }
-        }
+        // the arena gives each id once, so only the recorded order can hold one already
+        let recorded: BTreeSet<RegionId> = order.iter().copied().collect();
+        order.extend(
+            self.regions
+                .iter()
+                .filter(|(id, r)| r.in_brep && !recorded.contains(id))
+                .map(|(id, _)| id),
+        );
         order
+    }
+
+    /// Whether `test` holds for a region on the B-rep's list, without setting the list up
+    /// ([`regions`] copies it): stops at the first one, in arena order.
+    ///
+    /// # Errors
+    ///
+    /// As [`regions`]: [`SolidError::NotFound`] when the list head is a dangling id.
+    pub(crate) fn any_region(
+        &self,
+        mut test: impl FnMut(RegionId, &crate::topology::Region) -> bool,
+    ) -> Result<bool> {
+        if let Some(head) = self.region_list_head() {
+            self.region(head)?;
+        }
+        Ok(self.regions.iter().any(|(id, r)| r.in_brep && test(id, r)))
     }
 
     /// Records the current link order (rotated to the head) as `Brep::region_order`.
@@ -2887,16 +2906,6 @@ pub fn make_vertex_split_uv_trim_curve(
     ivl2.set_min_max(edge_split_parameter_uv, ivl2.max())?;
     let ivl2_3d = Extent1d::from_min_max(edge_split_parameter, ivl2.max() + end_moved);
 
-    // Not upstream (solidcraft#36240): the UV point the trim is split at and how near a side of
-    // the surface's domain the edge's tolerance lets it lie (`uv_into_period`)
-    let split = {
-        let p = new_uv_curve.evaluate_point(k, edge_split_parameter_uv)?;
-        let uv = Point2::new(p.x, p.y);
-        let tol = edge::tolerance(b, edge_to_split)?;
-        let reach = crate::surface::surface::p1::map_to_2d(k, tol, uv, &surface)?;
-        Some((uv, reach))
-    };
-
     // trim and bind UVTrimCurves to Edgeuses (the attached curve is edited in place)
     {
         let attached = b
@@ -2918,9 +2927,9 @@ pub fn make_vertex_split_uv_trim_curve(
         // Not upstream (#21416): a UV trim curve lifted across a periodic surface's seam
         // (`CreateUVTrimCurve`'s periodic projection runs on through it) split at the seam
         // has its part past the seam a period outside the face's domain
-        uv_into_period(k, &surface, attached, split)?;
+        uv_into_period(k, &surface, attached)?;
     }
-    uv_into_period(k, &surface, &mut new_uv_curve, split)?;
+    uv_into_period(k, &surface, &mut new_uv_curve)?;
 
     ignored(eu1::set_uv_trim_curve(
         b,
@@ -2944,22 +2953,9 @@ pub fn make_vertex_split_uv_trim_curve(
 /// hull is not certain (a kind without a control polygon of its own, a weight not positive)
 /// and one on a surface periodic in neither direction are left as they are.
 ///
-/// `split` is the UV point `uv` was cut at and the edge's tolerance there in the parameter
-/// plane, if it was cut. An edge split on the seam has its trim cut at the same parameter, and
-/// a trim fitted to the edge meets the seam's line a little before or after it: the piece past
-/// the side then starts a sliver inside the domain (solidcraft#36240, a rib's round at a
-/// boss's seam, whose piece was left a period away from the edge before it). A cut that near the
-/// side is on the seam, so the hull may reach inside as far as the cut itself does and no
-/// further, and the piece must run further past the side than that.
-///
 /// # Errors
 /// Those of the domain, the periodicity tests, the copy and the move.
-pub(crate) fn uv_into_period(
-    k: &Kernel,
-    surface: &Surface,
-    uv: &mut Curve,
-    split: Option<(Point2, f64)>,
-) -> Result<()> {
+pub(crate) fn uv_into_period(k: &Kernel, surface: &Surface, uv: &mut Curve) -> Result<()> {
     use crate::geom::axis2_placement::Axis2Placement;
     let Some(hull) = uv_hull(uv)? else {
         return Ok(());
@@ -2981,21 +2977,9 @@ pub(crate) fn uv_into_period(
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), (p, e)| {
                 (a.min(along(p) - e), b.max(along(p) + e))
             });
-        // how far inside each side the cut lies, where it is on the seam
-        let sliver = |inside: f64, reach: f64| {
-            if inside > 0.0 && inside <= reach {
-                inside
-            } else {
-                0.0
-            }
-        };
-        let (at_lo, at_hi) = split.map_or((0.0, 0.0), |(p, reach)| {
-            let at = if param == SurfParamType::U { p.x } else { p.y };
-            (sliver(at - lo, reach), sliver(hi - at, reach))
-        });
-        let by = if min >= hi - at_hi - tol && max > hi + at_hi + tol && max <= hi + period + tol {
+        let by = if min >= hi - tol && max > hi + tol && max <= hi + period + tol {
             -period
-        } else if max <= lo + at_lo + tol && min < lo - at_lo - tol && min >= lo - period - tol {
+        } else if max <= lo + tol && min < lo - tol && min >= lo - period - tol {
             period
         } else {
             continue;
@@ -4054,6 +4038,39 @@ mod tests {
     use crate::math::det;
     use crate::topology::Region;
 
+    /// The region list's link order is the recorded order, then the regions appended since in
+    /// arena order, each once, whatever was moved, taken off or put back in between.
+    #[test]
+    fn region_links_hold_the_recorded_order_then_the_appended_regions() {
+        let mut b = Brep::new();
+        let add = |b: &mut Brep| {
+            b.add_region_record(Region {
+                in_brep: true,
+                ..Region::default()
+            })
+            .unwrap()
+        };
+        let first: Vec<RegionId> = (0..5).map(|_| add(&mut b)).collect();
+        assert_eq!(b.region_links(), first);
+        let [r0, r1, r2, r3, r4] = first[..] else {
+            panic!("five regions");
+        };
+        b.set_region_list_head(Some(r2));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1]);
+        let (r5, r6) = (add(&mut b), add(&mut b));
+        assert_eq!(b.region_links(), [r2, r3, r4, r0, r1, r5, r6]);
+        b.region_mut(r3).unwrap().in_brep = false;
+        assert_eq!(b.region_links(), [r2, r4, r0, r1, r5, r6]);
+        assert_eq!(regions(&b, None).unwrap(), b.region_links());
+
+        // the same regions are found one by one, and none that is off the list
+        for r in b.region_links() {
+            assert!(b.any_region(|id, _| id == r).unwrap());
+        }
+        assert!(!b.any_region(|id, _| id == r3).unwrap());
+        assert!(!b.any_region(|_, region| !region.in_brep).unwrap());
+    }
+
     fn cross_body_face(k: &mut Kernel, surface: Surface) -> Brep {
         use crate::geom::tol;
         use crate::topology::brep::p2::ArenaNotifyState;
@@ -4697,7 +4714,7 @@ mod tests {
             let p = crossing.evaluate_point(&k, f64::from(i) / 8.0).unwrap();
             assert!(p.x >= hi, "sample {i} at {}", p.x);
         }
-        uv_into_period(&k, &surface, &mut crossing, None).unwrap();
+        uv_into_period(&k, &surface, &mut crossing).unwrap();
         let p = crossing.evaluate_point(&k, 1.0 / 16.0).unwrap();
         assert_eq!((p.x, p.y), (hi - q, v));
         let p = crossing.evaluate_point(&k, 1.0).unwrap();
@@ -4708,62 +4725,11 @@ mod tests {
             &[Point2::new(hi, v), Point2::new(hi + q, v)],
             &[0.0, 1.0],
         );
-        uv_into_period(&k, &surface, &mut past, None).unwrap();
+        uv_into_period(&k, &surface, &mut past).unwrap();
         for (t, u) in [(0.0, lo), (1.0, lo + q)] {
             let p = past.evaluate_point(&k, t).unwrap();
             assert!((p.x - u).abs() <= 1e-12 * hi.abs(), "{t}: {} {u}", p.x);
             assert!((p.y - v).abs() <= 1e-12, "{t}: {}", p.y);
-        }
-    }
-
-    /// solidcraft#36240: a UV piece cut at the seam whose cut lies a sliver inside the domain
-    /// is moved into the period where the cut is within the edge's tolerance of the seam, on
-    /// both sides of the domain: each of its points moves by exactly the period. It is left
-    /// as it is where the cut is not that near the seam, where the piece reaches further
-    /// inside the domain than its cut, and where nothing says it was cut.
-    #[test]
-    fn a_uv_piece_cut_a_sliver_inside_the_seam_is_moved_a_period() {
-        let k = Kernel::default();
-        let probe = cylinder_and_uv_polyline(
-            &k,
-            &[Point2::new(0.0, 0.0), Point2::new(1.0, 0.0)],
-            &[0.0, 1.0],
-        )
-        .0;
-        let domain = probe.natural_uv_domain_with_nurb(&k).unwrap();
-        let (lo, hi) = (domain.u_interval().min(), domain.u_interval().max());
-        let period = hi - lo;
-        let (sliver, reach, q) = (2e-7, 1e-5, period / 8.0);
-        for (side, out) in [(hi, 1.0), (lo, -1.0)] {
-            let start = side - out * sliver;
-            let end = side + out * q;
-            let cut = Point2::new(start, 1.0);
-            let dented = side - out * 3.0 * sliver;
-            for (middle, split, moved) in [
-                (side + out * q / 2.0, Some((cut, reach)), true),
-                (side + out * q / 2.0, Some((cut, sliver / 2.0)), false),
-                (dented, Some((cut, reach)), false),
-                (side + out * q / 2.0, None, false),
-            ] {
-                let us = [start, middle, end];
-                let (surface, mut piece) = cylinder_and_uv_polyline(
-                    &k,
-                    &us.map(|u| Point2::new(u, 1.0)),
-                    &[0.0, 0.5, 1.0],
-                );
-                uv_into_period(&k, &surface, &mut piece, split).unwrap();
-                let by = if moved { -out * period } else { 0.0 };
-                for (t, u) in [0.0, 0.5, 1.0].into_iter().zip(us) {
-                    let p = piece.evaluate_point(&k, t).unwrap();
-                    assert!(
-                        (p.x - (u + by)).abs() <= 1e-12 * hi.abs(),
-                        "side {side}, {split:?}, {middle}, {t}: {} {}",
-                        p.x,
-                        u + by
-                    );
-                    assert!((p.y - 1.0).abs() <= 1e-12, "{t}: {}", p.y);
-                }
-            }
         }
     }
 

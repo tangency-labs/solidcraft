@@ -83,9 +83,9 @@ pub fn command_choice_checked(session: &Session, id: &str, params: &Value, curre
         "layout.apply" => "name",
         "select.filter" | "select.mode" => "mode",
         "view.tool" => "tool",
-        "view.visual_style" => "style",
+        "body.visual_style" | "view.visual_style" => "style",
         // The row toggles the setting, so its argument is the next value.
-        "view.ribbon_tabs_only" | "select.dimensions_on_click" => return current.as_bool(),
+        "view.body_styles" | "view.ribbon_tabs_only" | "select.dimensions_on_click" => return current.as_bool(),
         _ => return None,
     };
     let choice = params.get(key)?;

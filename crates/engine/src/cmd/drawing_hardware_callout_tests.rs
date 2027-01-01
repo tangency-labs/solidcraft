@@ -154,6 +154,7 @@ fn a_callout_on_a_view_of_the_model_reads_the_record() {
         cap_mm: None,
         wrap_mm: None,
         align: None,
+        rotation: 0.0,
         branches: Vec::new(),
         hardware: Some(solidcraft_doc::drawing::hardware_callout::HardwareRef { feature: first, copy: 0 }),
         format: false,
@@ -263,7 +264,7 @@ fn holes_before(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> 
     seen.into_iter()
         .filter_map(|(feature, copy)| {
             let read = hardware_callout::read(&state.surface_sheets, &HardwareRef { feature, copy }).ok()?;
-            Some((feature, copy, hardware_callout::text(&read, &style).ok()?.join(" ")))
+            Some((feature, copy, hardware_callout::text(&read, hardware_callout::saved_name(read.kind, "en"), &style).ok()?.join(" ")))
         })
         .collect()
 }
@@ -351,7 +352,8 @@ fn random_plates_list_the_same_holes() {
 }
 
 /// A plate with no hardware, a view the drawing doesn't have, a flat view whose body is no sheet metal body,
-/// and a sheet its flat no longer matches (a mirror combined into it): the same empty lists as before.
+/// a sheet whose flat a later change no longer matches (a block joined onto it), and a sheet a mirror
+/// doubled (both halves' nuts in the flat and the folded view alike): each view lists what it has.
 #[test]
 fn edge_cases_list_the_same_holes() {
     let mut s = sheet_plate();
@@ -373,12 +375,29 @@ fn edge_cases_list_the_same_holes() {
     assert!(lists[0].is_empty(), "{lists:?}");
     assert_eq!(lists[1].len(), 1, "{lists:?}");
 
+    // A block joined onto the sheet is a change its flat can't hold: the flat is refused, so the
+    // flat view lists nothing.
+    let mut s = sheet_plate();
+    nut(&mut s, "M5", 20.0, 30.0);
+    let (flat, front) = views(&mut s);
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "offset": 2, "name": "Block"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [40, 20], "p1": [60, 35]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": "Block", "distance": 10, "operation": "join"}));
+    });
+    assert!(crate::cmd::flat_reply(&s, Some("Plate"), "test").is_err(), "the joined block isn't in the flat");
+    assert!(same(&s, &[flat, front], "joined")[0].is_empty());
+
+    // A mirror combined into the sheet across its own plane doubles it: the copy's nut is in the
+    // flat beside the sheet's own, and the folded view lists the same two.
     let mut s = sheet_plate();
     nut(&mut s, "M5", 20.0, 30.0);
     let (flat, front) = views(&mut s);
     in_the_model(&mut s, "solid.mirror", json!({"bodies": ["Plate"], "plane": "YZ", "combine": true}));
-    assert!(crate::cmd::flat_reply(&s, Some("Plate"), "test").is_err(), "the mirrored half isn't in the flat");
-    assert!(same(&s, &[flat, front], "mirrored")[0].is_empty());
+    let lists = same(&s, &[flat, front], "mirrored");
+    assert_eq!(lists[0].len(), 2, "the nut and its mirrored copy, in the flat: {lists:?}");
+    assert_eq!(lists[1].len(), 2, "the same two, in the folded view: {lists:?}");
 }
 
 /// Two nuts of one thread, then a nut and a pattern of three of it (the nut and its copies 0 and 1, at x 45
@@ -567,4 +586,80 @@ fn the_holes_list_is_kept_until_the_design_changes() {
     assert_eq!(holes(&s, &copy, front), listed(&s, front));
     assert_eq!(holes(&s, &copy, front), listed(&s, front));
     assert_eq!(read(), 2, "the copy twice, the design's drawing kept");
+}
+
+/// A callout names its hardware in the drawing's language (#22084), and again when that changes: the
+/// catalog's word, German's own where its catalog lacks it, else the English. In a drawing saved before
+/// the name was a drawing message it stays as it was, English under any language but German.
+#[test]
+fn a_callout_names_its_hardware_in_the_drawings_language() {
+    use crate::paper_words::PSEUDO;
+    crate::paper_words::install_test_catalogs();
+    let (mut s, [first, _], view) = nuts();
+    let note = note_id(&add(&mut s, view, first));
+    for (language, text) in [(PSEUDO, "2× ‹FLUSH NUT› M5"), ("de", "2× BÜNDIGE EINPRESSMUTTER M5"), ("sw", "2× FLUSH NUT M5")] {
+        run(&mut s, "drawing.set", json!({"language": language}));
+        assert_eq!(inspect(&mut s, note)["text"], text, "{language}");
+        assert_eq!(holes(&s, s.drawing("test").unwrap(), view)[0].2, text, "{language}: as the view's panel offers it");
+    }
+    for (language, text) in [(PSEUDO, "2× FLUSH NUT M5"), ("de", "2× BÜNDIGE EINPRESSMUTTER M5")] {
+        s.edit_drawing("test", |d| {
+            (d.language, d.prints_as_saved) = (language.into(), true);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(inspect(&mut s, note)["text"], text, "{language}, saved before");
+    }
+}
+
+/// A view of the configuration that has both nuts, while the design is in one that leaves one out:
+/// a callout is read on what the view shows, when added, when inspected and on the sheet, both for
+/// the nut left out and for the one that stays, which the design counts alone.
+#[test]
+fn a_callout_on_a_view_of_another_configuration_reads_that_configurations_hardware() {
+    for left_out in [0, 1] {
+        callout_on_the_other_configuration(left_out);
+    }
+}
+
+fn callout_on_the_other_configuration(left_out: usize) {
+    let (mut s, features, _) = nuts();
+    let first = features[0];
+    let name = s.doc.feature(features[left_out]).unwrap().name.clone();
+    with_the_model(&mut s, |s| {
+        run(s, "config.configure", json!({"features": [name]}));
+        run(s, "config.row", json!({"name": "Bare", "values": {format!("suppress:{name}"): true}}));
+        run(s, "config.activate", json!({"row": "Bare"}));
+    });
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let p = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [100, 100], "configuration": "Default"});
+    let front = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let reply = run(&mut s, ADD, json!({"view": front, "feature": first, "at": [10, 10]}));
+    assert_eq!(reply["text"], "2× FLUSH NUT M5", "{reply}");
+    assert_eq!(reply["status"], "ok", "{reply}");
+    let at: Vec<f64> = reply["point"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!((at[0] - 20.0).abs() < 1e-6 && (at[1] - 30.0).abs() < 1e-6, "the hole's centre: {reply}");
+    let read = inspect(&mut s, note_id(&reply));
+    assert_eq!((&read["text"], &read["status"]), (&reply["text"], &reply["status"]), "{read}");
+    let d = s.drawing("test").unwrap().clone();
+    let sheet = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
+    let group = sheet.scene.groups.iter().find(|group| group.object == note_id(&reply)).unwrap();
+    let printed: Vec<&str> = group
+        .items
+        .iter()
+        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.as_str()) } else { None })
+        .collect();
+    assert!(printed.concat().contains("2×"), "{printed:?}");
+    // The view also draws the part exploded: the hole's edge is still found, by a point, without `corner`.
+    let part = with_the_model(&mut s, |s| {
+        let made = run(s, "component.from_bodies", json!({"bodies": ["Plate"]}))["components"][0]["component"].as_u64().unwrap();
+        let part = s.doc.occurrence_of(made).unwrap().id;
+        run(s, "occurrence.copy", json!({"occurrence": part, "translate": [300, 0, 0]}));
+        part
+    });
+    let apart = run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": part, "translate": [0, 0, 50]}]}));
+    run(&mut s, "explode.show", json!({"view": null}));
+    run(&mut s, "drawing.view.edit", json!({"view": front, "set": {"exploded": apart["view"]}}));
+    let exploded = run(&mut s, ADD, json!({"view": front, "feature": first, "at": [10, -10]}));
+    assert_eq!(exploded["status"], "ok", "{exploded}");
 }

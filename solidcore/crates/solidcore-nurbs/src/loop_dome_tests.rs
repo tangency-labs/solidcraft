@@ -1,5 +1,4 @@
 use super::*;
-use std::f64::consts::PI;
 
 type Side = Box<dyn Fn(f64) -> [f64; 2]>;
 
@@ -339,6 +338,196 @@ fn a_dome_moves_and_scales_with_its_loop() {
             );
         }
     }
+}
+
+/// The loops of #38384, and two with a corner that points further in.
+fn inward_loops() -> [(&'static str, [[f64; 2]; 4]); 4] {
+    [
+        (
+            "shallow",
+            [[0.0, 0.0], [40.0, 0.0], [15.94, 17.202], [0.0, 40.0]],
+        ),
+        (
+            "narrow",
+            [[0.0, 0.0], [47.17, -13.63], [8.04, 5.15], [-8.92, 33.42]],
+        ),
+        (
+            "arrow",
+            [[0.0, 0.0], [60.0, 10.0], [15.0, 12.0], [20.0, 50.0]],
+        ),
+        ("deep", [[0.0, 0.0], [40.0, 0.0], [6.0, 6.0], [0.0, 40.0]]),
+    ]
+}
+
+/// The angle at the inward corner, and the power of φ it asks for: `3·ω/π`, rounded up, for a dome
+/// that touches the plane. With `a` and `b` the steps to the corner's neighbours, `ω` is 360° less
+/// the angle between them, `atan2(|a × b|, a · b)`:
+/// - shallow: a = (24.06, -17.202), b = (-15.94, 22.798): 199.5°, 3.32, so 4;
+/// - narrow: a = (39.13, -18.78), b = (-16.96, 28.27): 213.4°, 3.56, so 4;
+/// - arrow: a = (45, -2), b = (5, 38): 275.0°, 4.58, so 5;
+/// - deep: a = (34, -6), b = (-6, 34): 250.0°, 4.17, so 5.
+///
+/// It is the same angle whichever way the loop runs, and loops that point nowhere inward have none.
+#[test]
+fn an_inward_corner_is_found_with_the_power_it_needs() {
+    let widest = |sides: &[Side]| {
+        let mut point = |k: usize, t: f64| {
+            let [x, y] = sides.get(k)?(t);
+            Some(Vec3::new(x, y, 0.0))
+        };
+        let seats = sample(&vec![FRAME_POINTS; sides.len()], &mut point).unwrap();
+        let plan = Plan::new(&seats).unwrap();
+        let found = inward_corner(&plan, sides.len(), &mut point);
+        assert_eq!(opens_inward(sides.len(), &mut point), found.is_some());
+        found
+    };
+    for ((name, corners), (degrees, power)) in
+        inward_loops()
+            .into_iter()
+            .zip([(199.5, 4), (213.4, 4), (275.0, 5), (250.0, 5)])
+    {
+        let mut back = corners;
+        back.reverse();
+        for corners in [corners, back] {
+            let found = widest(&polygon(&corners)).expect("an inward corner");
+            assert!(
+                (found * 180.0 / PI - degrees).abs() < 0.1,
+                "{name}: {}",
+                found * 180.0 / PI
+            );
+            assert_eq!(corner_power(1, found), power, "{name}");
+        }
+    }
+    for (name, sides, _) in shapes() {
+        assert_eq!(widest(&sides), None, "{name}");
+    }
+    assert_eq!(
+        [1, 2, 3].map(|contact| corner_power(contact, PI)),
+        [3, 4, 5]
+    );
+    assert_eq!(corner_power(3, 2.0 * PI), 10);
+}
+
+/// A crown on a loop with an inward corner is one smooth dome (#38384).
+///
+/// The dome is `H ψ^p`, `ψ = φ/max φ`. Multiplying `Δφ = -1` by `ψ^(2p-1)` and integrating gives
+/// `∫|∇h|² = H² p²/(2p-1) · ∫ψ^(2p-1) / max φ`. The part of the loop where `φ > t` has an area
+/// `a(t)` with `-a'(t) ≥ 4π` (the isoperimetric inequality, its flux being `a(t)`), so
+/// `a(t) ≥ 4π (max φ - t)`, and `∫ψ^(2p-1) ≥ 4π max φ/(2p)`. A low dome's area is
+/// `∫√(1 + |∇h|²) = A + ½∫|∇h|²` less a small part, so it gains at least about `G = π H² p/(2p-1)`,
+/// and exactly that over a circle. These loops gain more, by how far they are from round: at most
+/// half as much again for the first two, which is what is held here. `H` is 3.30 and 3.88 at crown
+/// 0.05 and `p` is 2 or 4, so the area is 662.8 + 18.9 to 34.2 and 333.6 + 26.2 to 47.3; the lumpy
+/// ones were 662.8 + 125 and 333.6 + 48.9.
+///
+/// From the highest point to the loop, wherever the straight line stays inside, the dome bends
+/// down and then up: its second derivative changes sign once. A line that passes close by the inward
+/// corner, or runs down a narrow arm, bends once more each way, and rounding may add as much again:
+/// 5 in all. The narrow loop's lumpy dome bent up to 25 times.
+#[test]
+fn a_dome_with_an_inward_corner_has_no_lumps() {
+    for (name, corners) in inward_loops() {
+        let sides = polygon(&corners);
+        let d = dome(&sides, 5e-5, 0.05, 1).unwrap();
+        assert!(d.deviation <= 5e-5, "{name}: {:e}", d.deviation);
+        let h = d.height;
+        let (mut gain, mut flat, mut top) = (0.0, 0.0, (0.0, [0.0; 2]));
+        let step = 0.125;
+        let low = |k: usize| corners.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
+        for i in 0..480 {
+            for j in 0..480 {
+                let q = [
+                    low(0) + (f64::from(i) + 0.5) * step,
+                    low(1) + (f64::from(j) + 0.5) * step,
+                ];
+                if !inside_loop(q, &corners) {
+                    continue;
+                }
+                let p = Vec3::new(q[0], q[1], 0.0) - d.origin;
+                let (at, u, v) = d
+                    .surface
+                    .derivs([p.dot(d.axes[0]), p.dot(d.axes[1])])
+                    .unwrap();
+                let normal = u.cross(v);
+                // The axes are unit and square, so this is the area over a unit of the plane, and
+                // the surface never turns over.
+                assert!(normal.dot(d.normal) > 0.0, "{name}: turned over at {q:?}");
+                gain += (normal.len() - 1.0) * step * step;
+                flat += step * step;
+                if at.z > top.0 {
+                    top = (at.z, q);
+                }
+            }
+        }
+        let shoelace: f64 = (0..4)
+            .map(|k| {
+                0.5 * (corners[k][0] * corners[(k + 1) % 4][1]
+                    - corners[k][1] * corners[(k + 1) % 4][0])
+            })
+            .sum();
+        assert!(
+            (flat - shoelace).abs() < 0.01 * shoelace,
+            "{name}: {flat} of {shoelace}"
+        );
+        let least = |p: f64| PI * h * h * p / (2.0 * p - 1.0);
+        eprintln!("{name}: height {h}, area {shoelace} + {gain}");
+        if name == "shallow" || name == "narrow" {
+            assert!(
+                gain > 0.97 * least(4.0) && gain < 1.5 * least(2.0),
+                "{name}: gains {gain} at height {h}"
+            );
+        }
+        let mut most_bends = 0;
+        for side in &sides {
+            for i in 0..24 {
+                let rim = side((f64::from(i) + 0.37) / 24.0);
+                let at = |s: f64| [0, 1].map(|k| top.1[k] + (rim[k] - top.1[k]) * s);
+                if !(1..100).all(|s| inside_loop(at(f64::from(s) / 100.0), &corners)) {
+                    continue;
+                }
+                let heights: Vec<f64> = (0..=200)
+                    .map(|s| over(&d, at(f64::from(s) / 200.0)) / h)
+                    .collect();
+                let bend: Vec<f64> = heights
+                    .windows(3)
+                    .map(|w| w[0] - 2.0 * w[1] + w[2])
+                    .collect();
+                let most = bend.iter().fold(0.0f64, |m, b| m.max(b.abs()));
+                let signs: Vec<bool> = bend
+                    .iter()
+                    .filter(|b| b.abs() > 5e-3 * most)
+                    .map(|b| *b > 0.0)
+                    .collect();
+                most_bends = signs
+                    .windows(2)
+                    .filter(|w| w[0] != w[1])
+                    .count()
+                    .max(most_bends);
+            }
+        }
+        assert!(most_bends <= 5, "{name}: bends {most_bends} times");
+    }
+}
+
+/// The corner (2, 2) leaves arms 2 wide and 40 long, under five cells of the finest grid across:
+/// no dome follows that loop, and the crown says so.
+#[test]
+fn a_loop_no_dome_follows_says_so() {
+    let slit = polygon(&[[0.0, 0.0], [40.0, 0.0], [2.0, 2.0], [0.0, 40.0]]);
+    let refused = dome(&slit, 5e-5, 0.25, 1).unwrap_err().to_string();
+    assert!(refused.contains("a smooth crown on this loop"), "{refused}");
+}
+
+/// The power an inward corner needs is for loops with one. The equilateral triangle of side 20 has
+/// none, so where the grids miss its tolerance it is left to the caller, as it always was, and no
+/// other dome is made (one dipped 2.7e-6 under the plane at crown 1). Its `φ` is a cubic, the
+/// product of the distances to its sides, whose square has the sixth degree and is no biquintic: a
+/// grid follows it closely, but not to the 1e-12 asked here.
+#[test]
+fn a_convex_loop_takes_no_other_dome() {
+    let triangle = polygon(&[[40.0, 0.0], [60.0, 0.0], [50.0, 10.0 * 3.0f64.sqrt()]]);
+    let refused = dome(&triangle, 1e-12, 1.0, 1).unwrap_err().to_string();
+    assert!(refused.contains("a dome over this loop"), "{refused}");
 }
 
 #[test]

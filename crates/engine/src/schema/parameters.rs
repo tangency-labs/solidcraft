@@ -397,7 +397,10 @@ pub struct ParamChangeKeys {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text`. Default: the parameter's own,
-    /// or for a new one its value's kind's unit, a length in the design's units.
+    /// or for a new one its value's kind's unit, a length in the design's units. A sketch
+    /// dimension keeps the one given, as a user parameter does. A feature's size has no unit of its
+    /// own: a plain number is read in the one given, and another expression that would change with
+    /// it is refused.
     #[serde(default, deserialize_with = "unit_text")]
     pub unit: Option<String>,
     /// A note to show with the parameter.
@@ -520,7 +523,7 @@ impl<'de> Deserialize<'de> for ParamChangeParams {
                 keys.remove("value");
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamChangeParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -628,6 +631,10 @@ pub struct ParamChanged {
     /// The change itself is kept. Left out when every joint still holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mate_warnings: Vec<String>,
+    /// The sketch constraints and dimensions that were on copies a sketch pattern no longer makes
+    /// after the change: they went with those copies. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost_with_copies: Vec<super::sketch_modify::LostWithCopy>,
 }
 
 /// The shapes of a `parameters.change` reply.
@@ -738,7 +745,7 @@ impl<'de> Deserialize<'de> for ParamListParams {
         if let Some(keys) = value.as_object_mut().filter(|o| o.get("favorites") == Some(&Value::Bool(true))) {
             keys.remove("filter");
         }
-        serde_path_to_error::deserialize(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamListParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -955,9 +962,13 @@ pub enum ParameterUser {
     Mirror { occurrence: u64, name: String, input: String },
     /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
     Occurrence { occurrence: u64, name: String, input: String },
+    /// A saved plane's distance from its support.
+    Section { section: u64, name: String, plane: u64 },
     /// A part number built from an expression (its `part_number_expression`): a component's, or
     /// the design's own (component 0).
     PartNumber { component: u64, name: String },
+    /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
+    Weld { weld: u64, name: String, field: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -972,8 +983,10 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
             ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
+            ParamUser::Section { section, name, plane } => ParameterUser::Section { section, name, plane },
             ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
+            ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
         }
     }
 }
@@ -1117,7 +1130,7 @@ impl<'de> Deserialize<'de> for ParamImportParams {
                 _ => {}
             }
         }
-        serde_path_to_error::deserialize(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ParamImportParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -1224,7 +1237,7 @@ impl<'de> Deserialize<'de> for ExprEvaluateParams {
         {
             keys.remove("kind");
         }
-        serde_path_to_error::deserialize(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(ExprEvaluateParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

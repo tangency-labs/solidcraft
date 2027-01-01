@@ -147,3 +147,67 @@ fn an_as_built_revolute_joint_keeps_its_motion_with_both_holes() {
     let j = s.doc.assembly.joints.first().cloned();
     assert!(matches!(j.as_ref().map(|j| &j.a.snap), Some(solidcraft_doc::joints::Snap::Frame { .. })), "{j:?}");
 }
+
+/// A plate `W` = 100 mm long with a hole 10 mm from its far end, and a screw's shank in the hole.
+fn plate_and_screw() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "100 mm"}));
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": "W", "width": 40, "height": 5, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": ["W - 10 mm", 20, 0], "radius": 3.25, "height": 5, "operation": "cut"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Screw"}));
+    run(&mut s, "solid.cylinder", json!({"base": [90, 20, -11], "radius": 3, "height": 16}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    s
+}
+
+/// What the help of a joint origin and the mechanisms guide for agents say of each form at a hole:
+/// when the plate grows 12 mm and its hole moves with its end, a `circle` takes the screw along, a
+/// `face` moves it with the face's centre, and a `point` or no `at` leaves it, without an error or
+/// a conflict to say so.
+#[test]
+fn each_joint_origin_at_a_hole_follows_what_its_help_says() {
+    let at = |form: &str, pick: [f64; 3]| {
+        let mut origin = json!({"occurrence": "Plate"});
+        origin[form] = json!(pick);
+        origin
+    };
+    let hole = [90.0, 20.0, 5.0];
+    let joined = |origin: Option<serde_json::Value>| {
+        let mut p = json!({"type": "rigid", "a": "Plate", "b": "Screw"});
+        if let Some(origin) = origin {
+            p["at"] = origin;
+        }
+        ("joint.as_built", p)
+    };
+    let created =
+        |a: serde_json::Value| ("joint.create", json!({"type": "rigid", "flip": true, "a": a, "b": {"occurrence": "Screw", "circle": hole}}));
+    for (what, (command, params), moves) in [
+        ("a circle by its centre", created(at("circle", hole)), 12.0),
+        ("a circle by its rim", created(at("circle", [93.25, 20.0, 5.0])), 12.0),
+        ("a face", created(at("face", [5.0, 5.0, 5.0])), 6.0),
+        ("a point", created(at("point", hole)), 0.0),
+        ("as built at a circle", joined(Some(at("circle", hole))), 12.0),
+        ("as built at a point", joined(Some(at("point", hole))), 0.0),
+        ("as built without at", joined(None), 0.0),
+    ] {
+        let mut s = plate_and_screw();
+        run(&mut s, command, params);
+        let before = place(&s, "Screw", Vec3::new(90.0, 20.0, 5.0));
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": "112 mm"}));
+        let moved = place(&s, "Screw", Vec3::new(90.0, 20.0, 5.0)) - before;
+        assert!(moved.dist(Vec3::new(moves, 0.0, 0.0)) < 1e-6, "{what}: {moved:?}");
+        let list = run(&mut s, "joint.list", json!({}));
+        assert!(list["errors"] == json!([]) && list["conflicts"] == json!([]), "{what}: {list}");
+    }
+    // An edge picked on the hole's rim is a point of the rim, not the hole's centre.
+    let mut s = plate_and_screw();
+    run(&mut s, "joint.origin", json!({"name": "Rim", "occurrence": "Plate", "edge": [93.25, 20, 5]}));
+    let rim = s.doc.assembly.origins.first().map(|o| s.doc.origin_world(&s.model.state(), &o.origin));
+    let Some(Ok(rim)) = rim else { panic!("{rim:?}") };
+    let from_centre = Vec3::new(rim[3][0], rim[3][1], rim[3][2]).dist(Vec3::new(90.0, 20.0, 5.0));
+    assert!((from_centre - 3.25).abs() < 0.05, "{from_centre}");
+}

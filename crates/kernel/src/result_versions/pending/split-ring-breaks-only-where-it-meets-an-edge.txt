@@ -1,1 +1,0 @@
-split: a curve dropped near a face's edge or opposite its seam is broken only where it meets them, so a ring cuts with one line instead of several (#36885)

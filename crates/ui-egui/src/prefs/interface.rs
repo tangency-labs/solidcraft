@@ -247,9 +247,12 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A picture of the user's behind the model.
     let label = tr!(app, "prefs.background_image");
     ui_kit::row(ui, label, |ui| {
-        if ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal).clicked() {
-            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], |app, path| {
-                if let Some(path) = path {
+        let response = ui_kit::button(ui, tr!(app, "prefs.background_choose"), ui_kit::Button::Normal);
+        crate::scenario::publish_target("prefs:background_choose", response.rect);
+        if response.clicked() {
+            let session = app.prefs_window.session();
+            app.pick_open_for(&["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"], move |app, path| {
+                if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                     app.preferences.background_image = path;
                 }
             });
@@ -1004,8 +1007,9 @@ fn check_row(ui: &mut egui::Ui, label: &str, help: &str, value: &mut bool, key: 
 /// Choose a font file for the interface, or go back to the built-in font.
 fn font_file_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
     if ui_kit::button(ui, tr!(app, "prefs.choose_font"), ui_kit::Button::Normal).clicked() {
-        app.pick_open_for(&["ttf", "otf", "ttc"], |app, path| {
-            if let Some(path) = path {
+        let session = app.prefs_window.session();
+        app.pick_open_for(&["ttf", "otf", "ttc"], move |app, path| {
+            if let Some(path) = path.filter(|_| app.prefs_window.session() == session) {
                 if crate::fonts::ui_font(&path).is_some() {
                     app.preferences.ui_font = path;
                 } else {

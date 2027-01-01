@@ -29,12 +29,10 @@ Then the run needs only the repository checks: the change was tested, and main t
 result after it lands. Any doubt (an error, an API failure, an unexpected shape) prints
 `carried=` and nothing is carried.
 
-With --linted it prints `linted=<url>` instead: the run in which this very commit passed Clippy, so
-adding approved-for-ci again need not lint it a second time. With --full-ci (the
-label full-ci was added) a pass of another commit counts only where the merge tooling can see it too:
-not for another commit with the same tree, and not for a merge of main on which Clippy passed by
-itself, whose skipped tests then read as tests still due; that one also prints `again=<url>`, the
-pass not used. Reads GH_TOKEN from the environment for the API.
+With --full-ci (the label full-ci was added) a pass of another commit counts only where the merge
+tooling can see it too: not for another commit with the same tree, and not for a merge of main on
+which Clippy passed by itself, whose skipped tests then read as tests still due; that one also
+prints `again=<url>`, the pass not used. Reads GH_TOKEN from the environment for the API.
 """
 import argparse
 import json
@@ -184,18 +182,8 @@ def main():
     ap.add_argument("--head-ref", required=True)
     ap.add_argument("--run-id", default="")
     ap.add_argument("--attempt", type=int, default=1)
-    ap.add_argument("--linted", action="store_true")
     ap.add_argument("--full-ci", action="store_true")
     a = ap.parse_args()
-    if a.linted:
-        linted = ""
-        try:
-            token = os.environ.get("GH_TOKEN", "")
-            linted = passing_run(a.repo, a.head, token, a.pr, a.head_repo, a.head_ref, LINT_JOB) if token else ""
-        except (OSError, ValueError, KeyError) as e:
-            print(f"not known to be linted ({e})", file=sys.stderr)
-        print(f"linted={linted}")
-        return
     carried = ""
     try:
         token = os.environ.get("GH_TOKEN", "")

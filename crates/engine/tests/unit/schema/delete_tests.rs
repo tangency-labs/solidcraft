@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "occurrences",
             "point_clouds",
             "preserve_projection_link",
+            "to_marker",
         ],
     );
 }

@@ -30,7 +30,7 @@
   },
   "de": {
     "ui.send_app_label": "App",
-    "ui.send_app_none": "Noch keine App hinzugefügt. Wählen Sie App hinzufügen…, um ein Programm auszuwählen.",
+    "ui.send_app_none": "Noch keine App hinzugefügt. Wählen Sie Neue App…, um ein Programm auszuwählen.",
     "ui.send_app_add": "Neue App…",
     "ui.send_app_remove": "Entfernen",
     "ui.send_app_remove_tip": "{app} aus dieser Liste nehmen. Das Programm selbst bleibt unberührt.",

@@ -76,7 +76,10 @@ fn on_forms(b: &mut Brep) {
             continue;
         }
         if let Some((n, d)) = form::surface(&surface(&f.surface), f.domain) {
-            (f.nurbs, f.domain) = (Some(solidcore_convert::record_surface(n).unwrap()), d);
+            (f.nurbs, f.domain) = (
+                Some(solidcore_convert::record_surface(n).unwrap().into()),
+                d,
+            );
         }
     }
     for e in &mut b.edges {
@@ -91,7 +94,7 @@ fn on_forms(b: &mut Brep) {
         ) {
             (e.curve, e.nurbs, e.interval) = (
                 solidcore_convert::record_curve(label).unwrap(),
-                Some(solidcore_convert::record_curve(n).unwrap()),
+                Some(solidcore_convert::record_curve(n).unwrap().into()),
                 iv,
             );
         }
@@ -126,7 +129,7 @@ fn fit_pcurves(b: &mut Brep) {
         for (l, pcs) in f.loops.iter_mut().zip(fitted) {
             if let Loop::Edges { edges } = l {
                 for (u, pc) in edges.iter_mut().zip(pcs) {
-                    u.pcurve = pc;
+                    u.pcurve = pc.into();
                 }
             }
         }
@@ -185,7 +188,7 @@ fn faceted(points: &[[f64; 3]], shells: &[&[&[usize]]], regions: Vec<Region>) ->
                 loop_.push(OrientedEdge {
                     edge,
                     forward,
-                    pcurve: segment(0., 1.),
+                    pcurve: segment(0., 1.).into(),
                 });
             }
             uses.push(OrientedFace {
@@ -279,22 +282,22 @@ fn tube() -> Brep {
                     OrientedEdge {
                         edge: 0,
                         forward: true,
-                        pcurve: segment(0., TAU),
+                        pcurve: segment(0., TAU).into(),
                     },
                     OrientedEdge {
                         edge: 1,
                         forward: true,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     },
                     OrientedEdge {
                         edge: 2,
                         forward: false,
-                        pcurve: segment(0., TAU),
+                        pcurve: segment(0., TAU).into(),
                     },
                     OrientedEdge {
                         edge: 1,
                         forward: false,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     },
                 ],
             }],
@@ -357,7 +360,7 @@ fn one_face(
                     .map(|&(edge, forward)| OrientedEdge {
                         edge,
                         forward,
-                        pcurve: segment(0., 1.),
+                        pcurve: segment(0., 1.).into(),
                     })
                     .collect(),
             }],
@@ -787,6 +790,49 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
             "{first:?} {second:?}"
         );
     }
+}
+
+/// A distance measured from an edge's points taken once is the one measured from scratch, bit for
+/// bit, at each sag the points are taken at: the tube's circles and seam, from points around
+/// them, on them, past their ends, far off and not a number; an edge the record lacks has none
+/// either way.
+#[test]
+fn a_distance_from_an_edges_points_taken_once_is_the_same() {
+    let b = tube();
+    let q = Query::new(&b);
+    let mut seed = 28_830u64;
+    let mut next = || {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 11) as f64 / (1u64 << 53) as f64 * 16.0 - 4.0
+    };
+    let mut points: Vec<Vec3> = (0..200)
+        .map(|_| Vec3::new(next(), next(), next()))
+        .collect();
+    points.extend([
+        Vec3::new(3., 2., 3.),
+        Vec3::new(1., 2., 5.5),
+        Vec3::new(3., 2., 9.),
+        Vec3::new(1e300, -1e300, 0.),
+        Vec3::new(f64::NAN, 2., 3.),
+        Vec3::new(f64::INFINITY, 2., 3.),
+    ]);
+    for sag in [1e-6, 1e-4, 1e-2, 0.5] {
+        for e in 0..3 {
+            let sampled = q.edge_points(e, sag).unwrap();
+            for &p in &points {
+                let from = q.edge_distance_from(e, &sampled, p).map(f64::to_bits);
+                assert_eq!(
+                    from,
+                    q.edge_distance(e, p, sag).map(f64::to_bits),
+                    "edge {e} at {p:?}, sag {sag}"
+                );
+            }
+        }
+        assert_eq!(q.edge_distance(7, Vec3::new(1., 2., 3.), sag), None);
+    }
+    assert_eq!(q.edge_distance_from(7, &[], Vec3::new(1., 2., 3.)), None);
 }
 
 /// On an unfilleted T-junction (2 mm plate + 2 mm rib), the shrinking ball from `(0, 0, 0)` on

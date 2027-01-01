@@ -11,6 +11,8 @@ pub(crate) mod draft;
 mod driven;
 mod extrusion_preview;
 mod freeze;
+pub(crate) mod interpolate;
+mod net_lines;
 mod objects;
 mod placement;
 mod surface_extrusion;
@@ -21,6 +23,7 @@ pub mod validation;
 
 pub use driven::DrivenShift;
 pub use extrusion_preview::{ExtrusionPreview, ExtrusionResponse};
+pub use net_lines::{NetLine, NetPick};
 pub use objects::Part;
 pub use transform_job::{BrowserTransform, FormTargetSpace, FormTransformJob, FormTransformStamp, PreparedFormTransform};
 pub(crate) use transform_job::{derived_edit_tolerance, qualify_derived_edit};
@@ -121,6 +124,8 @@ pub struct Form {
     pub placement: crate::doc::forms::Placement,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
+    /// The Weld or Unweld previewed on this Form turned symmetry off. Apply replies it and clears it.
+    pub symmetry_off: bool,
     pub cage: Cage,
     pub logical: Cage,
     pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
@@ -156,6 +161,18 @@ enum ResponseSpace {
     BaseSurface,
     HierarchicalControl,
     HierarchicalSurface(usize),
+    /// As `HierarchicalSurface`, with every control that was not requested left where it shows.
+    HierarchicalThrough(usize),
+}
+
+/// What a refined solve is given places for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    Controls,
+    /// The controls' points on the surface. Controls beside them go part of the way along.
+    Surface,
+    /// The controls' points on the surface, and no control but these moves (Interpolate).
+    SurfaceAlone,
 }
 
 struct ResponseCache {
@@ -211,10 +228,10 @@ impl Form {
         mut evaluate: impl FnMut(&crate::doc::forms::Definition) -> Result<DimensionShape>,
     ) -> Result<()> {
         if let Some(pipe) = &self.pipe {
-            let settings = if pipe.generator.is_some() {
-                "use Extrude settings to regenerate from its source profile"
-            } else {
-                "use Pipe settings to regenerate its source path"
+            let settings = match pipe.generator {
+                Some(crate::doc::forms::Generator::Extrude(_)) => "use Extrude settings to regenerate from its source profile",
+                Some(crate::doc::forms::Generator::Revolve(_)) => "use Revolve settings to regenerate from its source profile",
+                None => "use Pipe settings to regenerate its source path",
             };
             return Err(error(settings));
         }
@@ -456,6 +473,7 @@ impl Form {
             placement,
             local_vertices,
             tool_original: None,
+            symmetry_off: false,
             cage,
             logical,
             hierarchy,
@@ -656,19 +674,50 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
-        if self.symmetry.is_some() {
+        // Circular symmetry has one chain per sector, which Insert Point does not insert.
+        if self.symmetry.as_ref().is_some_and(|symmetry| symmetry.circular.is_some()) {
             return Err(error(
-                "Insert Point needs a Form without symmetry: turn it off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
+                "Insert Point supports mirror symmetry only: turn circular symmetry off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
             ));
         }
         if !(2..=32).contains(&records.len()) {
             return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
-        self.insert_source_points(records, state, tolerance, false)
+        // Before a mirror pair averages its fractions, which could move a position off an edge's end.
+        inside_edges(records)?;
+        // Around a corner of a face, one edge and the next share that corner.
+        let turns = records.windows(2).any(|pair| pair[0].0.iter().filter(|id| pair[1].0.contains(id)).count() == 1);
+        let Some(symmetry) = &self.symmetry else {
+            return if turns { self.cut_corners(&[records]) } else { self.insert_source_points(records, state, tolerance, false) };
+        };
+        // A chain that is its own mirror image names every face twice, which gives one seam.
+        let [chain, mirrored] = topology::mirrored_chain(records, symmetry)?;
+        if turns {
+            return self.cut_corners(&[&chain, &mirrored]);
+        }
+        self.insert_source_chains(&[&chain, &mirrored], state, tolerance, false)
+    }
+    /// Local refinement only halves faces and cannot turn a corner. So such a chain splits the cage itself,
+    /// which moves the surface slightly, as Insert Edge's whole loop does on an unrefined Form.
+    fn cut_corners(&mut self, chains: &[&[InsertRecord]]) -> Result<()> {
+        if self.hierarchy.is_some() {
+            return Err(error(
+                "Insert Point turns a corner only on a Form without local refinement or dissolved seams; here, pick opposite edges of each face",
+            ));
+        }
+        // The cut itself takes its edges in any order.
+        let has = |face: &[usize], edge: [usize; 2]| face.iter().zip(face.iter().cycle().skip(1)).any(|(&a, &b)| edge == [a, b] || edge == [b, a]);
+        let on_one_face = |pair: &[InsertRecord]| self.cage.faces.iter().any(|face| pair.iter().all(|&(edge, _)| has(face, edge)));
+        if !chains.iter().all(|chain| chain.windows(2).all(on_one_face)) {
+            return Err(error("each edge of a cut that turns a corner must lie on one face with the edge before it"));
+        }
+        let cage = self.cage.cut_along(&chains.concat(), self.symmetry.as_ref()).map_err(error)?;
+        // A cut only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)
     }
 
     // Independent mirror chains share one topology and Match transaction. The
-    // public point tool retains its separate 32-record, symmetry-off contract.
+    // public point tool retains its separate 32-record contract.
     fn insert_source_points(
         &mut self,
         records: &[InsertRecord],
@@ -705,9 +754,6 @@ impl Form {
         }
         if self.cage.faces.iter().any(|face| face.len() != 4) {
             return Err(error("Insert Point requires a quad source cage"));
-        }
-        if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
-            return Err(error("insert positions must be inside their edges"));
         }
         let mut source = self.definition();
         let mut candidate = self.clone();
@@ -784,7 +830,7 @@ impl Form {
                 let mut edges = [canonical(pair[0].0), canonical(pair[1].0)];
                 edges.sort_unstable();
                 if union.insert(face, (axis, edges)).is_some_and(|previous| previous != (axis, edges)) {
-                    return Err(error("mirrored Insert Loop strips overlap with different parent seams"));
+                    return Err(error("the mirrored strips overlap with different parent seams"));
                 }
                 plan.push((face, axis));
             }
@@ -1029,6 +1075,11 @@ impl Form {
         let next = candidate.hierarchy.take().ok_or_else(|| error("missing uncapped Form source"))?;
         self.adopt_hierarchy(next, true)
     }
+    /// Delete Edges on a refined Form, with the rules of `Hierarchy::delete_edges`.
+    pub fn delete_logical_edges(&mut self, edges: &[[usize; 2]], points: &[usize]) -> Result<()> {
+        let h = self.hierarchy.as_ref().ok_or_else(|| error("missing refined Form"))?;
+        self.adopt_hierarchy(h.delete_edges(edges, points).map_err(error)?, true)
+    }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
         let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         self.adopt_hierarchy(h.dissolve_edges(edges).map_err(error)?, true)
@@ -1098,7 +1149,7 @@ impl Form {
     }
     fn set_local(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool) -> Result<()> {
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, false);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Controls);
         }
         if indices.is_empty() || indices.len() != positions.len() || indices.len() > self.cage.points.len() {
             return Err(EngineError::Other("select matching vertices and positions".into()));
@@ -1175,7 +1226,7 @@ impl Form {
             return self.set_local(indices, positions, checkpoint);
         }
         if self.hierarchy.is_some() {
-            return self.set_hierarchical(indices, positions, checkpoint, true);
+            return self.set_hierarchical(indices, positions, checkpoint, Placed::Surface);
         }
         if indices.len() != positions.len() {
             return Err(error("select matching vertices and positions"));
@@ -1283,7 +1334,8 @@ impl Form {
             self.response.clone_from(&other.response);
         }
     }
-    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
+    fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, placed: Placed) -> Result<()> {
+        let surface = placed != Placed::Controls;
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));
         }
@@ -1322,7 +1374,11 @@ impl Form {
         if rhs.iter().all(|v| v.len() < 1e-12) {
             return Ok(());
         }
-        let space = if surface { ResponseSpace::HierarchicalSurface(order) } else { ResponseSpace::HierarchicalControl };
+        let space = match placed {
+            Placed::Controls => ResponseSpace::HierarchicalControl,
+            Placed::Surface => ResponseSpace::HierarchicalSurface(order),
+            Placed::SurfaceAlone => ResponseSpace::HierarchicalThrough(order),
+        };
         let response = match &self.response {
             Some(response) if response.matches(indices, self.levels, space) => response.clone(),
             // Frozen controls that the moved ones would carry along join the solve, held in place.
@@ -1331,6 +1387,11 @@ impl Form {
         rhs.resize(response.vertices.len(), Vec3::ZERO);
         let deltas = solve_response(&response.matrix, rhs)?;
         h.add_deltas(&response.vertices, &deltas).map_err(error)?;
+        if placed == Placed::SurfaceAlone {
+            // What the moved controls carried along goes back, as the response reckoned.
+            let kept = interpolate::left_in_place(&h, indices);
+            h = self.put_back(h, &kept)?;
+        }
         self.adopt_hierarchy(h, checkpoint)?;
         // Only detail coefficients changed. Structural edits and history restores
         // clear this cache through their ordinary adoption paths.
@@ -1365,6 +1426,22 @@ impl Form {
             || self.hierarchy.as_ref().is_some_and(|h| {
                 !h.is_retired_collapse_control(id) && h.has_trim_wall() && id >= self.cage.points.len() && id < self.logical.points.len()
             })
+    }
+    /// The points a whole-Form tool (Smooth, Interpolate) works on: `vertices`, or every point of
+    /// a face that can be edited when none is given. A point that is none of this Form's, or
+    /// that is given twice, is refused.
+    pub fn editable_points(&self, vertices: &[usize]) -> Result<BTreeSet<usize>> {
+        let editable = |id: usize| id < self.logical.points.len() && self.selectable_control(id);
+        let mut points = BTreeSet::new();
+        if vertices.is_empty() {
+            points.extend(self.logical.faces.iter().flatten().copied().filter(|&id| editable(id)));
+        }
+        for &id in vertices {
+            if !editable(id) || !points.insert(id) {
+                return Err(error(format!("point {id} is not a point of this Form, or is listed twice")));
+            }
+        }
+        Ok(points)
     }
     pub fn history(&mut self, redo: bool) -> Result<()> {
         let snap = if redo { self.redo.last() } else { self.undo.last() }
@@ -1561,7 +1638,13 @@ pub(crate) fn checked_finish_options(
 
 /// Derived exact curves for an insertion marker, prepared on a worker. The
 /// original Match is recomputed before extracting its saved-basis curves.
+///
+/// Worked out on the design's own kernel, also on a thread of its own.
 pub fn insertion_curves(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
+    session.doc.runs_on.run(|| insertion_curves_on_its_kernel(session, tolerance, edges))
+}
+
+fn insertion_curves_on_its_kernel(session: &crate::Session, tolerance: f64, edges: &[[usize; 2]]) -> Result<Vec<crate::doc::forms::EdgeCurve>> {
     let form = session.forms_prototype.as_ref().ok_or_else(|| error("no Form is being edited"))?;
     let mut source = form.definition();
     if let Some(matching) = &source.matching {
@@ -1722,6 +1805,12 @@ fn solve_full(matrix: &[Vec<f64>], mut rhs: Vec<Vec3>) -> Result<Vec<Vec3>> {
 }
 fn error(e: impl std::fmt::Display) -> EngineError {
     EngineError::Other(e.to_string())
+}
+fn inside_edges(records: &[InsertRecord]) -> Result<()> {
+    if records.iter().any(|(_, fraction)| !fraction.is_finite() || !(1e-6..=1.0 - 1e-6).contains(fraction)) {
+        return Err(error("insert positions must be inside their edges"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

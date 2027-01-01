@@ -1979,6 +1979,14 @@ fn cpu_saved_closed_optics_do_not_broaden_geometry_or_guess_stale_targets() {
     s.execute("browser.visibility", &json!({"items":["Curved"],"visible":false})).unwrap();
     let error = s.execute("render.preflight", &json!({"setup":"CPU glass"})).unwrap_err().to_string();
     assert!(error.contains("hidden or absent"), "{error}");
+    assert!(error.contains("render setup `CPU glass`") && error.contains("target `Curved`"), "the refusal names the setup and the body: {error}");
+    assert_eq!(host.admitted_bytes(), 0);
+    // A renamed body is a different identity: the refusal still names the body the binding was saved for.
+    s.execute("browser.visibility", &json!({"items":["Curved"],"visible":true})).unwrap();
+    s.execute("body.rename", &json!({"body":"Curved","name":"Bent"})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"CPU glass"})).unwrap_err().to_string();
+    assert!(error.contains("explicit rebinding required"), "{error}");
+    assert!(error.contains("render setup `CPU glass`") && error.contains("target `Curved`"), "{error}");
     assert_eq!(host.admitted_bytes(), 0);
 }
 

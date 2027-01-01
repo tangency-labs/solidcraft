@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 mod build;
 mod source;
-pub use build::{BuiltPipe, PipeSettings, SegmentGeometry, SegmentOverride};
+pub use build::{BuiltPipe, EndShape, PipeSettings, SegmentGeometry, SegmentOverride};
 pub use source::{BranchSettings, Network, swept_path};
 
 /// An already evaluated source curve. Keys are persistent CAD/sketch identities;

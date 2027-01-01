@@ -206,8 +206,8 @@ pub fn system(app: &SolveApp, ctx: Option<&egui::Context>) -> (serde_json::Map<S
         s.push_str(&format!("Window: {w}\n"));
         f.insert("window".into(), json!(w));
     }
-    // Which kernel made the bodies, the default route included, so triage knows.
-    let kernel = solidcraft_kernel::kernel_route();
+    // Which kernel made the design's bodies, the default route included, so triage knows.
+    let kernel = app.session.doc.runs_on.run(solidcraft_kernel::kernel_route);
     s.push_str(&kernel.line());
     s.push('\n');
     f.insert("kernel".into(), json!(kernel));
@@ -1183,12 +1183,12 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
         });
     // Ticking or unticking the model box is kept for the next report, across restarts too.
     if ticket.evidence.design.is_some() {
-        app.preferences.report_include_design = ticket.ticks.design;
+        crate::prefs::remember_send_choice(app, |p| p.report_include_design = ticket.ticks.design);
     }
     // So is the kernel case box, where the report offers it. Not when the box was unticked for
     // the person because this failure has no kernel case: that was not their choice.
     if !matches!(ticket.kernel_case, KernelCaseBuild::NotOffered | KernelCaseBuild::Unavailable) {
-        app.preferences.report_kernel_case = ticket.ticks.kernel_case;
+        crate::prefs::remember_send_choice(app, |p| p.report_kernel_case = ticket.ticks.kernel_case);
     }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
         // Never refused for a missing title: one is made from the description.

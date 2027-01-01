@@ -110,9 +110,13 @@ struct Case {
     #[serde(default)]
     #[allow(dead_code)]
     description: String,
-    /// A command's parameters, or an importer's or exporter's options. Default `{}`.
+    /// A command's parameters, or an importer's or exporter's options. Default `{}` (or the
+    /// case's `ui_event` when `ui_event` is set and `params` is omitted, matching the app).
     #[serde(default)]
     params: Option<Value>,
+    /// A panel command: the typed panel event (`ui_event`) sent as the desktop app sends it.
+    #[serde(default)]
+    ui_event: Option<Value>,
     /// A command or an exporter: the design it runs on, in the tests folder. Default: an empty
     /// design.
     #[serde(default)]
@@ -536,15 +540,26 @@ fn run_case(
         if s.plugin_state.grants.get(&manifest.id) != Some(&grants) {
             return Err("grants: the stored approval did not read back".into());
         }
-        let params = case.params.clone().unwrap_or_else(|| json!({}));
+        let params = match (&case.params, &case.ui_event) {
+            (Some(params), _) => params.clone(),
+            (None, Some(event)) => event.clone(),
+            (None, None) => json!({}),
+        };
         let reply = match entry.kind {
             EntryKind::Command => {
                 if case.file.is_some() {
                     return Err("a command runs on a design: give it a \"design\", not a \"file\"".into());
                 }
-                s.execute("plugin.run", &json!({"path": installed_path, "approval": approval, "entry": entry.name, "params": params}))
+                let mut call = json!({"path": installed_path, "approval": approval, "entry": entry.name, "params": params});
+                if let Some(event) = &case.ui_event {
+                    call["ui_event"] = event.clone();
+                }
+                s.execute("plugin.run", &call)
             }
             EntryKind::Importer => {
+                if case.ui_event.is_some() {
+                    return Err("an importer has no panel UI: remove \"ui_event\"".into());
+                }
                 let file = case.file.as_deref().ok_or("an importer test needs a \"file\" to open, in the tests folder")?;
                 let file = in_tests(tests, file, "file")?;
                 s.execute(
@@ -555,6 +570,9 @@ fn run_case(
             EntryKind::Exporter => {
                 if case.file.is_some() {
                     return Err("an exporter writes the design: give it a \"design\", not a \"file\"".into());
+                }
+                if case.ui_event.is_some() {
+                    return Err("an exporter has no panel UI: remove \"ui_event\"".into());
                 }
                 // Into the scratch folder, under the case's name and the slot's first extension.
                 let extension = entry.extensions.first().map(String::as_str).unwrap_or("out");

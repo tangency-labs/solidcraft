@@ -29,7 +29,7 @@ use gerber_parser::{ContentError, GerberParserErrorWithContext};
 
 use crate::gerber_area::{self, Aperture, Item, Seg, Shape};
 use crate::sketch2d::{MAX_DRAWING_BYTES, MAX_ENTITIES};
-use crate::{Geom2, IoError, Result};
+use crate::{DrillArc, DrillHit, DrillSlot, Drills, Geom2, IoError, Result};
 
 /// A board outline layer (the profile the board is cut along), in millimetres, y up.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -91,11 +91,21 @@ pub fn read_gerber_layer(text: &str) -> Result<GerberLayer> {
     read(text, true)?.finish_layer()
 }
 
+/// Read a Gerber X2 drill or rout layer (`Plated` / `NonPlated`): round flashes as holes and
+/// round strokes or arcs as slots, in millimetres, y up.
+pub fn read_gerber_drills(text: &str) -> Result<Drills> {
+    read_with(text, false, true)?.finish_drills()
+}
+
 fn read(text: &str, image: bool) -> Result<Reader> {
+    read_with(text, image, false)
+}
+
+fn read_with(text: &str, image: bool, drill: bool) -> Result<Reader> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid(format!("the Gerber file is too large (over {} MiB)", MAX_DRAWING_BYTES >> 20)));
     }
-    let mut r = Reader { image, ..Reader::default() };
+    let mut r = Reader { image, drill, ..Reader::default() };
     let lines = r.prepare(text)?;
     let doc = match gerber_parser::parse(BufReader::new(lines.as_bytes())) {
         Ok(doc) => doc,
@@ -245,6 +255,8 @@ impl Warnings {
 struct Reader {
     /// Reading an image layer (its area), not an outline (its centre lines).
     image: bool,
+    /// Reading a Gerber X2 drill/rout layer (round flashes as holes, round strokes as slots).
+    drill: bool,
     // Pre-pass.
     /// The unit the file has said (`MOIN` or `MOMM`): saying it again, as old files do with
     /// both `%MOIN*%` and G70, changes nothing.
@@ -254,6 +266,13 @@ struct Reader {
     /// The format statement asks for incremental coordinates.
     prep_incremental: bool,
     file_function: Option<String>,
+    /// Plating declared by `TF.FileFunction` (`Plated` / `NonPlated`) for drill layers.
+    file_plated: Option<bool>,
+    /// Current `TA.AperFunction` plating and via state while reading drill aperture definitions.
+    pending_plated: Option<bool>,
+    pending_via: Option<bool>,
+    /// Per-aperture `(plated, via)` metadata captured when each `%AD...*%` is defined.
+    aperture_meta: HashMap<i32, (Option<bool>, Option<bool>)>,
     /// The file has an end command (M00/M01/M02).
     has_end: bool,
     // Commands.
@@ -473,7 +492,7 @@ impl Reader {
         // An aperture macro's body has `*` inside; aperture shapes do not change a centre line,
         // and an image's are read here, not by the parser.
         if let Some(def) = body.strip_prefix("AM") {
-            if self.image {
+            if self.image || self.drill {
                 let (name, prims) = def.split_once('*').unwrap_or((def, ""));
                 if self.macros.len() >= MAX_MACROS {
                     return Err(IoError::Invalid(format!("the Gerber file defines more than {MAX_MACROS} aperture macros")));
@@ -498,9 +517,11 @@ impl Reader {
                     }
                 },
                 "TF" => self.attribute(cmd),
+                // Drill layers read aperture function attributes (`TA`/`TD`); other layers ignore them.
+                "TA" | "TD" if self.drill => self.attribute(cmd),
                 // Other attributes, and the deprecated layer name, say nothing about geometry.
                 "TA" | "TO" | "TD" | "LN" => {}
-                "AD" if self.image => lines.extend(self.aperture_definition(cmd)?),
+                "AD" if self.image || self.drill => lines.extend(self.aperture_definition(cmd)?),
                 "AD" | "AB" | "LP" | "LM" | "LR" | "LS" | "SR" | "IP" | "IN" | "OF" | "SF" | "MI" | "IR" | "AS" => {
                     lines.push(format!("%{cmd}*%"));
                 }
@@ -586,6 +607,9 @@ impl Reader {
                 }
                 self.aperture_vertices = total;
                 self.apertures.insert(code, ap);
+                if self.drill {
+                    self.aperture_meta.insert(code, (self.pending_plated, self.pending_via));
+                }
                 Ok(Some(format!("%ADD{code}C,0*%")))
             }
             Err(e) => {
@@ -595,12 +619,43 @@ impl Reader {
         }
     }
 
-    /// A file attribute, `TF.<name>,<value>...` (from `%TF...%` or a `G04 #@! TF...` comment).
+    /// A file or aperture attribute (`TF`, `TA`, `TD`, from `%...%` or a `G04 #@! ...` comment).
     fn attribute(&mut self, cmd: &str) {
-        let Some(rest) = cmd.strip_prefix("TF") else { return };
-        let mut parts = rest.splitn(2, ',');
-        if parts.next().map(str::trim) == Some(".FileFunction") {
-            self.file_function = Some(parts.next().unwrap_or("").trim().to_string());
+        if let Some(rest) = cmd.strip_prefix("TF") {
+            let mut parts = rest.splitn(2, ',');
+            if parts.next().map(str::trim) == Some(".FileFunction") {
+                let value = parts.next().unwrap_or("").trim();
+                if self.drill {
+                    match value.split(',').next().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+                        Some("plated") => self.file_plated = Some(true),
+                        Some("nonplated") => self.file_plated = Some(false),
+                        _ => {}
+                    }
+                }
+                self.file_function = Some(value.to_string());
+            }
+        } else if self.drill {
+            if let Some(rest) = cmd.strip_prefix("TA") {
+                let mut parts = rest.splitn(2, ',');
+                if parts.next().map(str::trim) == Some(".AperFunction") {
+                    self.pending_plated = None;
+                    self.pending_via = None;
+                    let fields: Vec<String> = parts.next().unwrap_or("").split(',').map(|s| s.trim().to_ascii_lowercase()).collect();
+                    match fields.first().map(String::as_str) {
+                        Some("plated") => self.pending_plated = Some(true),
+                        Some("nonplated") => self.pending_plated = Some(false),
+                        _ => {}
+                    }
+                    if fields.iter().any(|f| f == "viadrill") {
+                        self.pending_via = Some(true);
+                    } else if fields.iter().any(|f| matches!(f.as_str(), "componentdrill" | "mechanicaldrill" | "backdrill" | "otherdrill")) {
+                        self.pending_via = Some(false);
+                    }
+                }
+            } else if cmd == "TD" || cmd == "TD.AperFunction" {
+                self.pending_plated = None;
+                self.pending_via = None;
+            }
         }
     }
 
@@ -613,6 +668,57 @@ impl Reader {
             Some((_, line)) => self.warn(format!("Skipped a command that could not be read: `{}`", quote(line))),
             None => self.warn(format!("Skipped a command that could not be read ({})", quote(&e.error.to_string()))),
         }
+    }
+
+    fn finish_drills(mut self) -> Result<Drills> {
+        if self.in_region {
+            self.close_contour();
+            self.warn("The file ends inside a region (G36 without G37).".into());
+        }
+        self.end_repeat_at_end()?;
+        if !self.has_end {
+            self.warn("The file has no end command (M02); it may be cut short.".into());
+        }
+        let unit = self.unit();
+        let mut out = Drills::default();
+        for item in std::mem::take(&mut self.items) {
+            if item.clear {
+                continue;
+            }
+            let (code, hit, line, arc) = match item.shape {
+                Shape::Flash(at, code) => (code, Some(at), None, None),
+                Shape::Stroke(Seg::Line(a, b), code) if dist(a, b) <= 1e-9 => (code, Some(a), None, None),
+                Shape::Stroke(Seg::Line(a, b), code) => (code, None, Some((a, b)), None),
+                Shape::Stroke(Seg::Arc { from, to, c, ccw }, code) => {
+                    let (a, b) = if ccw { (from, to) } else { (to, from) };
+                    (code, None, None, Some((c, a, b)))
+                }
+                Shape::Region(_) => continue,
+            };
+            let Some(ap) = self.apertures.get(&code) else {
+                self.warn(format!("Skipped a drill object using undefined aperture D{code}."));
+                continue;
+            };
+            let Some(diameter) = ap.round_diameter().map(|d| d * unit) else {
+                self.warn(format!("Skipped a drill object using non-round aperture D{code}."));
+                continue;
+            };
+            if !diameter.is_finite() || diameter <= 0.0 {
+                self.warn(format!("Skipped a drill object using aperture D{code} with no usable diameter."));
+                continue;
+            }
+            let (ap_plated, via) = self.aperture_meta.get(&code).copied().unwrap_or((None, None));
+            let plated = ap_plated.or(self.file_plated);
+            if let Some(at) = hit {
+                out.hits.push(DrillHit { at, diameter, plated, via });
+            } else if let Some((a, b)) = line {
+                out.slots.push(DrillSlot { a, b, diameter, plated });
+            } else if let Some((c, a, b)) = arc {
+                out.arcs.push(DrillArc { c, a, b, diameter, plated });
+            }
+        }
+        out.warnings = self.warnings.into_vec();
+        Ok(out)
     }
 
     fn finish_layer(mut self) -> Result<GerberLayer> {
@@ -745,11 +851,16 @@ impl Reader {
             ExtendedCode::OffsetImage(o) if o.a != 0.0 || o.b != 0.0 => self.image_setting("OF"),
             ExtendedCode::ScaleImage(s) if s.a != 1.0 || s.b != 1.0 => self.image_setting("SF"),
             ExtendedCode::AxisSelect(a) if *a != AxisSelect::AXBY => self.image_setting("AS"),
-            ExtendedCode::LoadPolarity(p) => self.clear = *p == Polarity::Clear,
-            ExtendedCode::ImagePolarity(ImagePolarity::Negative) if self.image => {
+            ExtendedCode::LoadPolarity(p) => {
+                self.clear = *p == Polarity::Clear;
+                if self.drill && self.clear {
+                    self.warn("Clear polarity (%LPC%) in a drill file is not supported; clear objects were skipped.".into());
+                }
+            }
+            ExtendedCode::ImagePolarity(ImagePolarity::Negative) if self.image || self.drill => {
                 self.warn("The file asks for a negative image (%IPNEG%), which is not supported; it was read as positive.".into());
             }
-            ExtendedCode::LoadMirroring(_) | ExtendedCode::LoadRotation(_) | ExtendedCode::LoadScaling(_) if self.image => {
+            ExtendedCode::LoadMirroring(_) | ExtendedCode::LoadRotation(_) | ExtendedCode::LoadScaling(_) if self.image || self.drill => {
                 self.warn("Mirrored, turned or scaled apertures (%LM%, %LR%, %LS%) are not supported; they were drawn as defined.".into());
             }
             // Apertures, polarity, aperture transformations, attributes, image name and polarity:
@@ -796,12 +907,13 @@ impl Reader {
         let (dx, dy) = (r.dx * unit, r.dy * unit);
         check_range(dx * f64::from(r.nx - 1))?;
         check_range(dy * f64::from(r.ny - 1))?;
-        let block = if self.image { self.items.len().saturating_sub(r.items_start) } else { self.geom.len().saturating_sub(r.geom_start) };
+        let uses_items = self.image || self.drill;
+        let block = if uses_items { self.items.len().saturating_sub(r.items_start) } else { self.geom.len().saturating_sub(r.geom_start) };
         if block == 0 {
             return Ok(());
         }
         // A region counts its segments: each copy repeats them.
-        let weight: usize = if self.image {
+        let weight: usize = if uses_items {
             self.items
                 .get(r.items_start..)
                 .unwrap_or_default()
@@ -815,12 +927,12 @@ impl Reader {
         // image its objects, a region by its segments) against one limit, checked before any
         // copy is made.
         let copies = u64::from(r.nx) * u64::from(r.ny) - 1;
-        let held = if self.image { self.placed } else { self.geom.len() as u64 };
+        let held = if uses_items { self.placed } else { self.geom.len() as u64 };
         let placed = held.saturating_add(copies.saturating_mul(weight as u64));
         if placed > MAX_ENTITIES as u64 {
             return Err(IoError::Invalid(format!("the Gerber file's step and repeat makes more than {MAX_ENTITIES} objects")));
         }
-        if self.image {
+        if uses_items {
             self.placed = placed;
         }
         for j in 0..r.ny {
@@ -830,7 +942,7 @@ impl Reader {
                 }
                 let off = Vec2::new(dx * f64::from(i), dy * f64::from(j));
                 for k in 0..block {
-                    if self.image {
+                    if uses_items {
                         let Some(item) = self.items.get(r.items_start + k).cloned() else { break };
                         let shape = moved_shape(&item.shape, off)?;
                         if self.items.len() >= MAX_ENTITIES {
@@ -920,7 +1032,7 @@ impl Reader {
                 self.current = self.target(x, y)?;
                 if self.block_depth == 0 {
                     self.flashes = self.flashes.saturating_add(1);
-                    if self.image {
+                    if self.image || self.drill {
                         match self.aperture {
                             Some(code) => return self.item(Shape::Flash(self.current, code)),
                             None => self.warn("A flash comes before any aperture is selected; it was skipped.".into()),
@@ -944,8 +1056,12 @@ impl Reader {
         }
         if !self.contour.is_empty() {
             let contour = std::mem::take(&mut self.contour);
-            self.placed = self.placed.saturating_add(1);
-            self.items.push(Item { clear: self.clear, shape: Shape::Region(contour) });
+            if self.drill {
+                self.warn("Regions (G36/G37) in a drill file are not supported and were skipped.".into());
+            } else {
+                self.placed = self.placed.saturating_add(1);
+                self.items.push(Item { clear: self.clear, shape: Shape::Region(contour) });
+            }
         }
     }
 
@@ -965,13 +1081,13 @@ impl Reader {
             }
         };
         let seg = match mode {
-            // A stroke of no length still marks a dot in an image.
-            InterpolationMode::Linear => (start != end || (self.image && !self.in_region)).then_some(Seg::Line(start, end)),
+            // A stroke of no length still marks a dot in an image or a hole in a drill file.
+            InterpolationMode::Linear => (start != end || ((self.image || self.drill) && !self.in_region)).then_some(Seg::Line(start, end)),
             InterpolationMode::ClockwiseCircular => self.arc(start, end, di, dj, false),
             InterpolationMode::CounterclockwiseCircular => self.arc(start, end, di, dj, true),
         };
         let Some(seg) = seg else { return Ok(()) };
-        if !self.image {
+        if !self.image && !self.drill {
             return self.push(match seg {
                 Seg::Line(a, b) => Geom2::Line(a, b),
                 Seg::Arc { from, to, c, .. } if from == to => Geom2::Circle(c, dist(c, from)),
@@ -981,6 +1097,10 @@ impl Reader {
             });
         }
         if self.in_region {
+            if self.drill {
+                self.warn("Regions (G36/G37) in a drill file are not supported and were skipped.".into());
+                return Ok(());
+            }
             if (self.contour.len() as u64).saturating_add(self.placed) >= MAX_ENTITIES as u64 {
                 return Err(IoError::Invalid(format!("the Gerber layer has more than {MAX_ENTITIES} objects")));
             }

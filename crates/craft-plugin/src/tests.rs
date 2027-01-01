@@ -2680,6 +2680,19 @@ fn theme_files_must_be_theme_json() {
 }
 
 #[test]
+fn a_byte_order_mark_is_not_part_of_a_manifest_or_theme_file() {
+    let marked = |bytes: &[u8]| [b"\xEF\xBB\xBF".as_slice(), bytes].concat();
+    let text = serde_json::to_vec(&manifest()).unwrap();
+    assert_eq!(parse_manifest(&marked(&text), "sample").unwrap().id, parse_manifest(&text, "sample").unwrap().id);
+    // An old plugin with the mark is still told what is wrong with it.
+    let mut old = manifest();
+    old["runtime"]["api"] = json!("craft:plugin@0.0.1");
+    let refused = parse_manifest(&marked(&serde_json::to_vec(&old).unwrap()), "sample").unwrap_err();
+    assert!(matches!(refused, HostError::UnsupportedCapability { .. }), "{refused}");
+    theme::check_file("night", &marked(br#"{"format":"solidcraft-theme/1","name":"Night","base":"dark"}"#)).unwrap();
+}
+
+#[test]
 fn a_manifest_without_themes_reads_and_writes_as_before() {
     let legacy = manifest();
     let parsed = parse(&legacy).unwrap();
@@ -2837,6 +2850,32 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
             ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
         ]
     );
+}
+
+#[test]
+fn panel_on_show_requires_a_capability_and_a_read_command() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, reason })
+        if field == "runtime.ui.panels.on_show" && reason.contains("panel-on-show@0.1")));
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+    assert!(parse(&value).is_ok());
+    value["runtime"]["entries"][0]["effect"] = json!("edit");
+    assert!(parse(&value).is_err());
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("missing");
+    assert!(parse(&value).is_err());
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+}
+
+#[test]
+fn panel_on_show_accepts_a_numeric_patch_version() {
+    let mut value = panel_manifest();
+    value["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+    value["runtime"]["entries"] = json!([{"name":"make","effect":"read"}]);
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1.0"]);
+    assert!(parse(&value).is_ok());
 }
 
 #[test]

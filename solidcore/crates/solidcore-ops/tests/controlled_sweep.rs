@@ -502,13 +502,13 @@ fn has_trim_knot_at(record: &Record, crossing: Vec3) -> bool {
             continue;
         }
         let surface =
-            solidcore_convert::surface(face.nurbs.as_ref().unwrap_or(&face.surface)).unwrap();
+            solidcore_convert::surface(face.nurbs.as_deref().unwrap_or(&face.surface)).unwrap();
         let evaluator = SurfaceEval::new(&surface).unwrap();
         for lp in &face.loops {
             let Loop::Edges { edges } = lp else { continue };
             for edge in edges {
                 let [lo, hi] = record.edges[edge.edge as usize].interval;
-                let (knots, count) = match &edge.pcurve {
+                let (knots, count) = match &*edge.pcurve {
                     Curve2::Spline { knots, points } => (knots, points.len()),
                     Curve2::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
                 };
