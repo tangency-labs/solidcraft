@@ -1001,7 +1001,9 @@ pub(super) fn follow_placed_renames_batch_session(
     apply_placed_rename_map(s.doc_mut(), &renames, 0)
 }
 
-fn collect_placed_renames<'r>(
+/// The further placements' bodies (`before`) that `doc` names anew, by their names before. `st` is the
+/// model `before` was read from, and `resolve_source` the new name of a body renamed since.
+pub(super) fn collect_placed_renames<'r>(
     doc: &Document,
     st: &solidcraft_doc::ModelState,
     before: &PlacedBodies,

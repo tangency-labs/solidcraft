@@ -4385,15 +4385,25 @@ fn move_bodies_aside(s: &mut Session, cmd: &str, name: &str, takers: &[usize], s
     let Some(free) = removed_body_new_names(&copy, name, takers, sources) else { return false };
     let before = s.doc.clone();
     let mut renamed = (*before).clone();
+    let live = s.model.state();
+    let mut shown = BTreeMap::new();
     // The last one first: a rename takes along what names the body from where it is made on, so the
-    // references to the earlier bodies of that name stay theirs.
+    // references to the earlier bodies of that name stay theirs. What is hidden, locked or see-through
+    // under the name follows the last one.
     for (&at, free) in takers.iter().zip(&free).rev() {
         set_marker(&mut copy, Some(at));
         let rolled = copy.doc_mut();
         *rolled = renamed;
         rolled.marker = Some(at);
+        let st = copy.model.state();
+        let placed = copy.doc.body_frames_with_source(&st);
         if rename_one(&mut copy, cmd, name, free, false).is_err() {
             return false;
+        }
+        let further = super::sketch_project::collect_placed_renames(&copy.doc, &st, &placed, |own| (own == name).then_some(free.as_str()));
+        // A body in the model that is itself called `Bit (Drill:2)` keeps its own.
+        for (old, new) in further.into_iter().filter(|(old, _)| live.body(old).is_none()).chain([(name.to_string(), free.clone())]) {
+            shown.entry(old).or_insert(new);
         }
         renamed = (*copy.doc).clone();
     }
@@ -4403,7 +4413,7 @@ fn move_bodies_aside(s: &mut Session, cmd: &str, name: &str, takers: &[usize], s
     s.refresh_from(&before, false);
     s.selection = selection;
     s.visibility = visibility;
-    follow_moved_bodies(s, &free.into_iter().map(|free| (name.to_string(), free)).collect());
+    follow_moved_bodies(s, &shown);
     true
 }
 
@@ -8423,6 +8433,54 @@ mod tests {
         assert_eq!(s.visibility.hidden_bodies, ["Base (2)"]);
         let shown: Vec<&str> = s.visibility.before_isolate.as_ref().unwrap().shown_bodies.iter().map(String::as_str).collect();
         assert_eq!(shown, ["Base", "Base (2)"]);
+    }
+
+    /// What is hidden, locked or see-through at a further placement only follows the removed body too,
+    /// the last one of two, and not the body given the name. A body that is itself called like that
+    /// placement's keeps its own.
+    #[test]
+    fn a_removed_body_keeps_its_display_state_at_a_further_placement() {
+        let placed = "Bit (Drill:2)";
+        for same_name in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Drill", "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 7, "width": 7, "height": 7, "body_name": "Plate"}));
+            run(&mut s, "occurrence.copy", json!({"component": "Drill", "translate": [70, 0, 0]}));
+            for (x, remove) in [(20, "RemoveFirst"), (40, "RemoveSecond")] {
+                run(&mut s, "component.activate", json!({"component": "Drill"}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new", "body_name": "Bit"}),
+                );
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                if x == 40 && !same_name {
+                    s.visibility.locked_bodies.push(placed.into());
+                    run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [placed]}));
+                    run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+                }
+                run(&mut s, "solid.remove", json!({"bodies": ["Bit"], "name": remove}));
+            }
+            if same_name {
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 5, "width": 5, "height": 5, "corner": [0, 50, 0], "operation": "new", "body_name": placed}),
+                );
+                run(&mut s, "browser.visibility", json!({"items": [placed], "visible": false}));
+            }
+            run(&mut s, "body.rename", json!({"body": "Plate", "name": "Bit"}));
+            if same_name {
+                assert_eq!(s.visibility.hidden_bodies, [placed]);
+                continue;
+            }
+            let moved = "Bit (3) (Drill:2)".to_string();
+            assert!(s.placed_body_names().into_values().any(|name| name == placed), "the body given the name has this one there");
+            assert_eq!(s.visibility.opacity.bodies(), &std::collections::BTreeMap::from([(moved.clone(), 30)]));
+            assert_eq!((&s.visibility.hidden_bodies, &s.visibility.locked_bodies), (&vec![moved.clone()], &vec![moved.clone()]));
+            run(&mut s, "timeline.rollback", json!({"position": 4}));
+            assert!(s.placed_body_names().into_values().any(|name| name == moved), "the name the removed body has there");
+        }
     }
 
     /// Two Remove features keep one name, for two bodies made one after the other: both bodies take
