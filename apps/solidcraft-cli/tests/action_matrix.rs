@@ -264,7 +264,10 @@ fn actions(s: &Session) -> Vec<Action> {
                 if let Some(e) = longest {
                     add(
                         "face.angle_plane",
-                        Act::Run("construct.plane.perpendicular", json!({"plane": {"face": pt(p)}, "line": {"edge": pt(polyline_mid(e))}})),
+                        Act::Run(
+                            "construct.plane.perpendicular",
+                            json!({"plane": {"face": pt(p), "body": world}, "line": {"edge": pt(polyline_mid(e))}}),
+                        ),
                     );
                 }
                 // Midplane with the nearest opposite parallel face of the body.
@@ -312,10 +315,16 @@ fn actions(s: &Session) -> Vec<Action> {
                 if !walls.is_empty() {
                     add(
                         "face.draft_neutral",
-                        Act::Run("solid.draft", json!({"faces": walls, "angle": "2 deg", "neutral": {"origin": pt(p), "normal": pt(n)}})),
+                        Act::Run(
+                            "solid.draft",
+                            json!({"body": world, "faces": walls, "angle": "2 deg", "neutral": {"origin": pt(p), "normal": pt(n)}}),
+                        ),
                     );
                 }
-                add("face.shell", Act::Run("solid.shell", json!({"faces": [pt(p)], "thickness": round3((size * 0.01).clamp(0.1, 0.5))})));
+                add(
+                    "face.shell",
+                    Act::Run("solid.shell", json!({"body": world, "faces": [pt(p)], "thickness": round3((size * 0.01).clamp(0.1, 0.5))})),
+                );
             } else {
                 let curved = matches!(
                     face_surface(&b.body, i),
@@ -1630,6 +1639,39 @@ fn edge_round_actions_keep_the_picked_body() {
         }
         assert_eq!(tried, 2);
     }
+}
+
+/// Two boxes in one place: every point of a face lies on both, and without the body's name a
+/// command takes the first. Each action tried on the second one's faces is that one's.
+#[test]
+fn face_actions_keep_the_picked_body() {
+    let mut s = crate::cli_support::session();
+    for name in ["Plate", "Block"] {
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": name, "operation": "new"})).unwrap();
+    }
+    let volumes = |s: &Session| -> BTreeMap<String, f64> {
+        let st = s.world_state().unwrap();
+        st.bodies.iter().map(|b| (b.name.clone(), b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.005)).unwrap().measure().volume)).collect()
+    };
+    let before = volumes(&s);
+    let mut tried = BTreeMap::new();
+    for a in actions(&s).iter().filter(|a| a.entity.starts_with("Block/")) {
+        let Act::Run(_, p) = &a.act else { continue };
+        let solid = match a.action {
+            "face.angle_plane" => false,
+            "face.draft_neutral" | "face.shell" => true,
+            _ => continue,
+        };
+        let named = if solid { &p["body"] } else { &p["plane"]["body"] };
+        assert_eq!(named, "Block", "{} on {}: {p}", a.action, a.entity);
+        let mut t = s.scratch();
+        perform(&mut t, &a.act, &errors(&s)).unwrap();
+        let after = volumes(&t);
+        assert_eq!(after["Plate"], before["Plate"], "{} on {}", a.action, a.entity);
+        assert_eq!((after["Block"] - before["Block"]).abs() > 1.0, solid, "{} on {}: {after:?}", a.action, a.entity);
+        *tried.entry(a.action).or_insert(0) += 1;
+    }
+    assert_eq!(tried, BTreeMap::from([("face.angle_plane", 6), ("face.draft_neutral", 6), ("face.shell", 6)]));
 }
 
 #[test]
