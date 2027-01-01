@@ -6964,6 +6964,99 @@ fn a_round_ends_partly_under_a_slab_and_partly_on_the_top_beside_it() {
     assert!((got - want).abs() < 1e-6, "four uprights: {got} vs {want}");
 }
 
+/// A slab lies on a strip of a block and hangs over the block's side
+/// (tangency-labs/solidcraft#44743). Its upright edge, blended wider than that strip, ends partly on
+/// the block's top, which the blend lays bare, and partly over the open, where it trims the slab's
+/// underside. The block's top was carried on to the whole of the blend's end and the underside left
+/// untrimmed, so the two lay on each other: the volume was right and the area too large.
+///
+/// By hand, for a 40 x 20 x 10 block and a 20 x 20 x 3 slab on the last `s` = 4 of it: a blend of
+/// `d` takes a section `a` off the slab's corner, `(1 - pi / 4) d^2` for a round and `d^2 / 2` for a
+/// chamfer, 3 high. The sharp part's area is `2800 + 1040 - 2 * 20 s`. The blend's own face
+/// replaces `2 d` of side by `pi d / 2` or `sqrt(2) d`. The slab's top loses `a`; over the strip the
+/// block's top gains what is taken, and past it the underside loses `p`. So the ends change the area
+/// by `(a - p) - p - a = -2 p`, where `p` is the section more than `s` from the corner:
+/// `(d - s)^2 / 2` for a chamfer, and for a round `d u - (u sqrt(d^2 - u^2) + d^2 asin(u / d)) / 2`
+/// with `u = d - s`, nothing where `d <= s`. At 8 that is 3666.922 and 3649.941.
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+#[test]
+fn a_blend_wider_than_the_strip_an_overhanging_slab_lies_on_trims_the_slab_s_underside() {
+    use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let faces = |b: &Body| kernel_copy(b).1.face_list().len();
+    let blended = |b: Body, kind: Blend, at: &[[f64; 3]], d: f64, label: &str| {
+        let picked: Vec<usize> = at.iter().map(|&p| edge_at(&b, p)).collect();
+        let each = vec![d; picked.len()];
+        blend(&b, kind, &picked, &each, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+        b
+    };
+    let s = 4.0;
+    for kind in [Blend::Round, Blend::Chamfer] {
+        for d in [3.0, 4.0, 5.0, 8.0, 12.0] {
+            let u = if d > s { d - s } else { 0.0 };
+            let (a, face, p) = if kind == Blend::Round {
+                let under = (u * (d * d - u * u).sqrt() + d * d * (u / d).asin()) / 2.0;
+                ((1.0 - PI / 4.0) * d * d, PI * d / 2.0, d * u - under)
+            } else {
+                (d * d / 2.0, 2.0_f64.sqrt() * d, u * u / 2.0)
+            };
+            // (the block's top, the slab on it) and the same part upside down, where the edge runs
+            // the other way, and a block that is wider than the slab, its side not the block's
+            for (way, width, slab_z) in [
+                ("on top", 40.0, 10.0),
+                ("below", 40.0, -3.0),
+                ("wider block", 50.0, 10.0),
+            ] {
+                let label = format!("{kind:?} {d}, {way}");
+                let block = || make_box([0.0; 3], [width, 20.0, 10.0]).unwrap();
+                let slab = || make_box([20.0, 16.0, slab_z], [20.0, 20.0, 3.0]).unwrap();
+                let edge = [40.0, 16.0, slab_z + 1.5];
+                let last = blended(union(block(), slab()), kind, &[edge], d, &label);
+                let first = union(blended(slab(), kind, &[edge], d, &label), block());
+                let volume_want = width * 200.0 + 1200.0 - 3.0 * a;
+                let sharp = 2.0 * (width * 30.0 + 200.0) + 1040.0 - 2.0 * 20.0 * s;
+                let area_want = sharp + 3.0 * (face - 2.0 * d) - 2.0 * p;
+                for (what, made) in [("blend last", &last), ("blend first", &first)] {
+                    let (v, area) = (volume(made), made.area(1e-10).unwrap());
+                    assert!(
+                        (v - volume_want).abs() < 1e-6,
+                        "{label}, {what}: volume {v} vs {volume_want}"
+                    );
+                    assert!(
+                        (area - area_want).abs() < 1e-6,
+                        "{label}, {what}: area {area} vs {area_want}"
+                    );
+                }
+                assert_eq!(faces(&last), faces(&first), "{label}");
+            }
+        }
+        // both uprights that stand on the block, in one blend
+        let d = 8.0;
+        let label = format!("{kind:?}, two edges");
+        let block = || make_box([0.0; 3], [60.0, 20.0, 10.0]).unwrap();
+        let slab = || make_box([20.0, 16.0, 10.0], [20.0, 20.0, 3.0]).unwrap();
+        let edges = [[20.0, 16.0, 11.5], [40.0, 16.0, 11.5]];
+        let last = blended(union(block(), slab()), kind, &edges, d, &label);
+        let first = union(blended(slab(), kind, &edges, d, &label), block());
+        for (what, got, want) in [
+            ("volume", volume(&last), volume(&first)),
+            (
+                "area",
+                last.area(1e-10).unwrap(),
+                first.area(1e-10).unwrap(),
+            ),
+        ] {
+            assert!((got - want).abs() < 1e-6, "{label}: {what} {got} vs {want}");
+        }
+        assert_eq!(faces(&last), faces(&first), "{label}");
+    }
+}
+
 /// A strip with a notch in one of its long edges, that edge's upper piece and the whole other edge
 /// rounded at one radius (tangency-labs/solidcraft#36568, found in review): the two do not run over
 /// one length, so each gets its own round and they meet in a crease, as where all three pieces are

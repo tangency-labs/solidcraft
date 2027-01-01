@@ -1,0 +1,1 @@
+blend: a round or chamfer of a slab's corner wider than the strip it lies on trims the slab's underside, not the block's top carried on under it (#44743)

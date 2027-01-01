@@ -8075,6 +8075,38 @@ fn blend_routes(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream, tangency-labs/solidcraft#44743) the upright edge of a slab that lies partly on
+    // a block and hangs over its side, blended wider than the strip on the block: it ends on two
+    // faces in one plane that face opposite ways. The executives end a blend on one face, so they
+    // carry the block's top on under the slab; the blend is cut between its ends' planes first
+    // ([`blend_running_out`])
+    if (mitred_chamfer || kind == Blend::Round)
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns)
+    {
+        match crate::attempts::run_opt("ops.blend.past_the_floor", || {
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastTheFloor,
+            )
+        }) {
+            Ok(Some(made)) => {
+                return Ok(made);
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e);
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
     // swallow a short edge of it: the corners of a chain do not build the neighbours' bands
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
@@ -15874,7 +15906,8 @@ fn planned_run_out(
         beside_outline, plan, plan_chamfer_cut, plan_chamfer_cut_past_sides,
         plan_chamfer_fill_to_square_ends, plan_chamfer_through_walls, plan_past_narrow_ends,
         plan_past_narrow_side, plan_past_overlapping_strips, plan_past_swallowed_chain,
-        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_to_square_ends, RunOutKind,
+        plan_past_swallowed_strip, plan_past_swallowed_strips, plan_past_the_floor,
+        plan_to_square_ends, RunOutKind,
     };
     let Some(kind) = run_out_kind(kind) else {
         return Ok(None);
@@ -15916,6 +15949,7 @@ fn planned_run_out(
             RunOutPlan::PastSwallowedStrips => {
                 plan_past_swallowed_strips(k, b, &picked, kind, each)?
             }
+            RunOutPlan::PastTheFloor => plan_past_the_floor(k, b, &picked, kind, each)?,
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
             RunOutPlan::SquareEnds => match kind {
                 RunOutKind::Round => plan_to_square_ends(k, b, &picked, each)?,
@@ -17022,6 +17056,9 @@ enum RunOutPlan {
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
     /// ([`solidcore::blend::run_out::plan_past_swallowed_chain`]).
     PastSwallowedEdges,
+    /// Before the executives: convex edges that end on a floor their blends reach past, over the
+    /// open ([`solidcore::blend::run_out::plan_past_the_floor`]).
+    PastTheFloor,
     /// Interacting rounds whose original sections must be cut together.
     OverlappingRounds,
     /// The two long edges of a narrow flat strip their blends swallow, rounds before the

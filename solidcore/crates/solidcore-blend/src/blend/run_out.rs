@@ -47,6 +47,8 @@
 //!
 //! [`plan_to_square_ends`] plans a convex round that stops at the planes its edge ends on, where a
 //! face in such a plane covers only part of the round's end: a slab on part of a block's top.
+//! [`plan_past_the_floor`] plans the same for a round or an equal chamfer of the slab's own edge,
+//! where the slab hangs over the block's side.
 //!
 //! A concave edge's fill ends where the faces at the edge's ends, carried on, close it. Where
 //! those faces are extrusions along one of the edge's faces' normals (a section extruded, its
@@ -163,7 +165,8 @@ pub enum RunOutSection {
 }
 
 /// One edge's run-out. Obtain it from [`plan`], [`plan_past_narrow_ends`],
-/// [`plan_past_swallowed_edges`], [`plan_past_narrow_side`] or [`plan_to_square_ends`]:
+/// [`plan_past_swallowed_edges`], [`plan_past_narrow_side`], [`plan_to_square_ends`] or
+/// [`plan_past_the_floor`]:
 /// the end limits depend on both the body's edges and the full selection.
 /// The private limits prevent construction by struct literal or struct update.
 /// Call the planner again when the selection or the body changes.
@@ -5065,6 +5068,106 @@ pub fn plan_to_square_ends(
     Ok(planned.and_then(|(plans, missed)| missed.then_some(plans)))
 }
 
+/// The run-outs of blends of `kind` and sizes `each` on convex `edges` that end on planes square to
+/// them, where one ends partly on the floor its edge stands on and partly over the open beside that
+/// floor; `None` where that is not the case.
+///
+/// A slab that lies partly on a block and hangs over the block's side has an upright edge that ends
+/// on the block's top. A blend of it wider than the strip that lies on the block takes its end off
+/// two faces in one plane that face opposite ways: the block's top, which it lays bare, and the
+/// slab's underside, which it trims. The blend executives end a blend on one face: they carry the
+/// block's top on past its edge to the whole of the blend's end and leave the underside as it was,
+/// so the two lie on each other with nothing between them. The blend itself is plain, as in
+/// [`plan_to_square_ends`].
+///
+/// A plan is made only where the edges are as [`plan_to_square_ends`] takes them, where an end is
+/// such a one ([`ends_past_the_floor`]), and where the part has nothing but its material at the
+/// edge within the blend's section ([`ends_once_from_the_edge`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_past_the_floor(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let Some((plans, true)) = between_square_ends(k, b, edges, each, kind, false)? else {
+        return Ok(None);
+    };
+    let mut past = false;
+    for (&e, p) in edges.iter().zip(&plans) {
+        let Some(w) = flat_wedge(k, b, e, p.tolerance)? else {
+            return Ok(None);
+        };
+        past = past || ends_past_the_floor(k, b, &w, p.reach, p.tolerance)?;
+    }
+    if !past {
+        return Ok(None);
+    }
+    for p in &plans {
+        if !ends_once_from_the_edge(k, b, p)? {
+            return Ok(None);
+        }
+    }
+    Ok(Some(plans))
+}
+
+/// Whether the convex edge of `w` ends on a floor, a face across its end that faces back along it,
+/// and a contact point of its blend there, `reach` in along one of its faces, lies off that floor on
+/// a face of the part in the same plane that faces the other way, out past the end. The faces at the
+/// edge's ends are flat and square to it ([`ends_square`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walks and the point queries.
+fn ends_past_the_floor(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    const OP: &str = "blend::run_out::ends_past_the_floor";
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    let ways_out = [w.along * -1.0, w.along];
+    for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
+        let mut floors = Vec::new();
+        for f in vertex::faces(b, v)? {
+            if !w.faces.contains(&f)
+                && face_normal_at(k, b, f, at, zone)?.is_some_and(|n| n.dot(way_out) < 0.0)
+            {
+                floors.push(f);
+            }
+        }
+        if floors.is_empty() {
+            continue;
+        }
+        for into in w.into {
+            let contact = at + into * reach;
+            let mut on_floor = false;
+            for &f in &floors {
+                on_floor = on_floor || point_on_face(k, b, f, contact, tolerance)?.is_some();
+            }
+            if on_floor {
+                continue;
+            }
+            for f in b.face_list().to_vec() {
+                k.check_cancelled(OP)?;
+                let level = plane_normal(k, b, f, tolerance)?
+                    .is_some_and(|n| n.cross(w.along).length() * reach <= tolerance);
+                if level
+                    && point_on_face(k, b, f, contact, tolerance)?.is_some()
+                    && face_normal_at(k, b, f, contact, zone)?.is_some_and(|n| n.dot(way_out) > 0.0)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The run-outs of equal chamfers (distances `each`) of convex `edges` that end on planes square
 /// to them, for chamfers refused because their plane breaks through a wall into the open air
 /// behind it (the corner of a rim standing on a plate, chamfered past the rim's inner corner);
@@ -5503,7 +5606,13 @@ fn convex_within(k: &Kernel, b: &mut Brep, p: &RunOut, tolerance: f64) -> Result
 fn ends_once_from_the_edge(k: &Kernel, b: &mut Brep, p: &RunOut) -> Result<bool> {
     const OP: &str = "blend::run_out::ends_once_from_the_edge";
     let tolerance = p.tolerance;
-    let (Some(trough), RunOutSection::Triangle(corners)) = (Trough::of(p), &p.section) else {
+    // a round's section lies in the triangle up to its chord ([`Trough::of`])
+    let corners = match p.section {
+        RunOutSection::Triangle(corners) => corners,
+        RunOutSection::Round { t0, t1, .. } => [[0.0; 2], t0, t1],
+        _ => return Ok(false),
+    };
+    let Some(trough) = Trough::of(p) else {
         return Ok(false);
     };
     let along = p.x.cross(p.y);
