@@ -4263,20 +4263,23 @@ fn stands_against_side(
 }
 
 /// The face that runs on smoothly from the face `f` across its edge `e`, by their normals at the
-/// edge's middle. `None` where the two meet at an angle, or the edge has no other face.
+/// edge's middle. `None` where the two meet at an angle, or the edge has no other face. Every use
+/// of the edge is asked, as [`edge::blend_edgeuse`] has none for an edge between tangent faces.
 fn smooth_neighbour(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<FaceId>> {
-    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
-        return Ok(None);
-    };
-    let Some(u1) = eu1::radial(b, u0)? else {
-        return Ok(None);
-    };
     let mid = b.edge(e)?.interval.evaluate(0.5);
-    let (f0, n0) = outward(k, b, u0, mid)?;
-    let (f1, n1) = outward(k, b, u1, mid)?;
-    let other = if f0 == f { f1 } else { f0 };
+    let (mut own, mut next) = (None, None);
+    for u in edge::edgeuses(b, e, None, None)? {
+        if eu1::is_loop_edgeuse(b, u)? {
+            let (face, normal) = outward(k, b, u, mid)?;
+            let side = if face == f { &mut own } else { &mut next };
+            side.get_or_insert((face, normal));
+        }
+    }
+    let (Some((_, n0)), Some((other, n1))) = (own, next) else {
+        return Ok(None);
+    };
     let smooth = n0.dot(n1) > 0.0 && n0.cross(n1).length() <= TANGENT_EDGE;
-    Ok((smooth && other != f).then_some(other))
+    Ok(smooth.then_some(other))
 }
 
 /// The equal chamfer `d` of `e` that keeps the far edge of a face narrower than it, where
