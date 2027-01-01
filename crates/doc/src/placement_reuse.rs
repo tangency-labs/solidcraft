@@ -1617,6 +1617,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        least_face_id,
         guessed_side_names,
         numbered_piece_order,
         piece_axes,
@@ -1671,6 +1672,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *least_face_id == b.least_face_id
         && *guessed_side_names == b.guessed_side_names
         && *numbered_piece_order == b.numbered_piece_order
         && *piece_axes == b.piece_axes

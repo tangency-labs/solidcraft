@@ -332,18 +332,6 @@ fn splits_of_copied_bodies(s: &Session, copied: &[solidcraft_doc::Feature]) -> s
     copied.iter().filter(|f| f.shell_piece_order || f.least_face_piece_order).filter(own).map(|f| f.id).collect()
 }
 
-/// Whether the face names of the features `copies` maps to their copies sort as those of the copies do.
-/// Names are compared as text, where `F10:` comes before `F8:`: an order by the least face name
-/// (`Feature::least_face_piece_order`) is the original's only then.
-fn sort_alike(copies: &BTreeMap<u64, u64>) -> bool {
-    // An id ends a name's part with either.
-    [':', '.'].iter().all(|end| {
-        let mut pairs: Vec<(String, String)> = copies.iter().map(|(from, to)| (format!("F{from}{end}"), format!("F{to}{end}"))).collect();
-        pairs.sort();
-        pairs.is_sorted_by(|a, b| a.1 < b.1)
-    })
-}
-
 /// What [`Session::clipboard_ups`] keeps of `f`, a Surface Chamfer, in `s`, where what it is made on
 /// is built.
 fn up_frame(s: &Session, f: &solidcraft_doc::Feature) -> Option<MadeIn> {
@@ -753,6 +741,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut splits: Vec<(u64, Vec<(String, String)>)> = Vec::new();
     let renames = s.clipboard_doc.as_ref().map(|copied| copied.body_renames_to(&s.doc)).unwrap_or_default();
     let mut turned: Vec<Turned> = Vec::new();
+    // The number each copied feature's names read as (below).
+    let read_as: BTreeMap<u64, u64> = feats.iter().map(|f| (f.id, f.least_face_id.unwrap_or(f.id))).collect();
     // The bodies of features deleted since they were copied have their materials and looks in the
     // design as it was then.
     let (now, then) = (s.doc.clone(), s.clipboard_doc.clone());
@@ -1172,7 +1162,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // is cut into other pieces here, which are counted as in a design made now.
             nf.kernel_piece_order = f.kernel_piece_order;
             nf.shell_piece_order = f.shell_piece_order && !anew && splits_own;
-            nf.least_face_piece_order = f.least_face_piece_order && !anew && splits_own && sort_alike(&sketches);
+            nf.least_face_piece_order = f.least_face_piece_order && !anew && splits_own;
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.
@@ -1213,6 +1203,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         names.insert(f.name.clone(), new_name.clone());
         made.push(Pasted { id, name: new_name, from: f.name.clone() });
+    }
+    // An older design orders a body's pieces by their least face name, and names compare as text,
+    // where `F10:` comes before `F8:`. A copy that keeps that order reads the number of each feature
+    // pasted with it as its original's (as the original reads it), so its pieces take its body names
+    // in the same order. Each pasted feature stores its one number.
+    if made.iter().any(|pasted| s.doc.feature(pasted.id).is_some_and(|f| f.least_face_piece_order)) {
+        let doc = s.doc_mut();
+        for (from, to) in &sketches {
+            if let Some(nf) = doc.feature_mut(*to) {
+                nf.least_face_id = Some(read_as.get(from).copied().unwrap_or(*from));
+            }
+        }
     }
     // A copy's dimension or input that names an original's dimension or input names the copy's
     // instead, as a copy into a new component does: changing or deleting the original leaves the
@@ -2537,9 +2539,9 @@ mod tests {
     }
 
     /// The same bar with six features in front of it is `F8` and its cut `F10`, which sorts first as
-    /// text, where on the copy (`F13`, `F15`) the bar does. By the least face name the copy would then
-    /// order the pieces another way than the original: it orders them as in a design made now, which
-    /// here is the original's order.
+    /// text, where on the copy (`F13`, `F15`) the bar does. By the least face name with its own
+    /// numbers the copy would then order the pieces another way than the original: it reads them as
+    /// the original's numbers.
     #[test]
     fn a_copy_whose_numbers_sort_another_way_keeps_the_pieces_of_the_original() {
         let mut bar = Session::default();
@@ -2570,6 +2572,84 @@ mod tests {
                 let got: Vec<_> = bodies_past(&mut s, from).into_iter().filter(|b| b[1] < 200.0).collect();
                 assert!(alike(&got, &want), "{name}, from {from}: {got:?}, not {want:?}");
             }
+        }
+    }
+
+    /// `slotted-bar-behind-a-box-0.50.0.sc`, saved by SolidCraft 0.50.0, before a cut body's pieces
+    /// were ordered first by the faces the cut made: a box 5 x 5 x 5 at x = 300, then a bar 100 x 10
+    /// x 10 (`Extrude1`, `F3`) and two slots across it, x = 20 to 25 and 60 to 70 (`Extrude2`, `F5`).
+    /// The pieces are 20, 35 and 30 long, so 2000, 3500 and 3000 mm³ with middles at x = 10, 42.5 and
+    /// 85, at y = z = 5. The design names them by their least face name, as 0.50.0 saved them:
+    /// `Body2` is the piece at x = 85, `Body2 (1)` the one at 10, `Body2 (2)` the one at 42.5. Each in
+    /// turn is moved up by 50 (its middle at z = 55), and the bar, the slots and the Move are pasted
+    /// 200 along y. The copies are `F8` and `F10`, and `F10` sorts before `F8` as text: the copy's
+    /// pieces took their names in another order, and it lifted another piece than the original,
+    /// also once saved and opened again.
+    #[test]
+    fn a_copy_of_a_cut_bar_saved_by_0_50_0_lifts_the_piece_its_original_lifts() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slotted-bar-behind-a-box-0.50.0.sc");
+        for (name, middle) in [("Body2", 85.0), ("Body2 (1)", 10.0), ("Body2 (2)", 42.5)] {
+            let mut s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+            let at = measures(&mut s, name)["center_of_mass"][0].as_f64().unwrap_or(f64::NAN);
+            assert!((at - middle).abs() < 1e-6, "{name} is at x = {at}");
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, 50], "name": "Up"}));
+            run(&mut s, "timeline.copy", json!({"features": ["Sketch1", "Extrude1", "Sketch2", "Extrude2", "Up"]}));
+            let r = run(&mut s, "timeline.paste", json!({"translate": [0, 200, 0]}));
+            assert_eq!(r["errors"], json!([]), "{r}");
+            let up = |x: f64| if (x - middle).abs() < 1.0 { 55.0 } else { 5.0 };
+            let want = [[2000.0, 10.0, 5.0, up(10.0)], [3000.0, 85.0, 5.0, up(85.0)], [3500.0, 42.5, 5.0, up(42.5)]];
+            let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for (when, s) in [("pasted", &mut s), ("saved and opened again", &mut reopened)] {
+                for from in [0.0, 200.0] {
+                    let got: Vec<_> = bodies_past(s, from).into_iter().filter(|b| b[1] < 200.0).collect();
+                    assert!(alike(&got, &want), "{name} moved, {when}, from y = {from}: {got:?}, not {want:?}");
+                }
+                // Each copy is named after its original's piece, so every copied feature that names
+                // a piece works on the same one.
+                for (original, copy) in [("Body2", "Body2 (3)"), ("Body2 (1)", "Body2 (1)(2)"), ("Body2 (2)", "Body2 (2)(2)")] {
+                    let [a, b] = [original, copy].map(|body| measures(s, body)["center_of_mass"][0].as_f64().unwrap_or(f64::NAN));
+                    assert!((a - b).abs() < 1e-6, "{name} moved, {when}: {original} at x = {a}, {copy} at x = {b}");
+                }
+            }
+        }
+    }
+
+    /// A paste that keeps an older design's order of pieces stores one number on each feature it
+    /// makes: the number of the feature it is a copy of (`least_face_id`). Each copy that kept the
+    /// order stored a pair for every feature pasted before it, which grows with the square of the
+    /// paste: four pastes of 1,000 such features stored 2,002,000 pairs, more than the 2,000,000
+    /// arrays a design may hold where face anchors are looked for, and the saved design did not open.
+    /// Here the 0.50.0 bar of the test above, `Body2` moved up 50, its 6 features pasted 4 times
+    /// (copies numbered 7 to 30) and 5 of the first copies pasted again (31 to 35): 4 · 6 + 5 = 29
+    /// numbers, the copy of the first copy's cut reading as the original cut, 5. Saved and opened
+    /// again, each copy lifts its piece at x = 85 by 50, as the original does.
+    #[test]
+    fn repeated_pastes_of_an_older_design_store_one_number_a_feature() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/slotted-bar-behind-a-box-0.50.0.sc");
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": path}));
+        run(&mut s, "solid.move", json!({"bodies": ["Body2"], "translate": [0, 0, 50], "name": "Up"}));
+        run(&mut s, "timeline.copy", json!({"features": ["Box1", "Sketch1", "Extrude1", "Sketch2", "Extrude2", "Up"]}));
+        for k in 1..=4 {
+            let r = run(&mut s, "timeline.paste", json!({"translate": [0, 200 * k, 0]}));
+            assert_eq!(r["errors"], json!([]), "{r}");
+        }
+        run(&mut s, "timeline.copy", json!({"features": ["Sketch1 (2)", "Extrude1 (2)", "Sketch2 (2)", "Extrude2 (2)", "Up (2)"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 1000, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        let cut = r["pasted"].as_array().unwrap().iter().find(|p| p["from"] == "Extrude2 (2)").unwrap()["id"].clone();
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let features = saved["features"].as_array().unwrap();
+        let stored: Vec<&Value> = features.iter().filter_map(|f| f.get("least_face_id")).collect();
+        assert!(stored.len() == 29 && stored.iter().all(|n| n.is_u64()), "{stored:?}");
+        assert!(features.iter().all(|f| f.get("least_face_ids").is_none()));
+        assert_eq!(features.iter().find(|f| f["id"] == cut).unwrap()["least_face_id"], json!(5));
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let want = [[2000.0, 10.0, 5.0, 5.0], [3000.0, 85.0, 5.0, 55.0], [3500.0, 42.5, 5.0, 5.0]];
+        for from in [0.0, 200.0, 400.0, 600.0, 800.0, 1200.0] {
+            let got: Vec<_> = bodies_past(&mut reopened, from).into_iter().filter(|b| b[1] < 200.0).collect();
+            assert!(alike(&got, &want), "from y = {from}: {got:?}, not {want:?}");
         }
     }
 

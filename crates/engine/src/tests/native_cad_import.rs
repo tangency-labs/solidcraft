@@ -385,6 +385,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         kernel_piece_order: false,
         piece_axes: Vec::new(),
         least_face_piece_order: false,
+        least_face_id: None,
         guessed_side_names: false,
         numbered_piece_order: false,
         name_kept_by: None,
