@@ -52,6 +52,7 @@ mod browser {
         color: Option<[f32; 3]>,
         display_only_edges: bool,
         smooth_edges: Vec<bool>,
+        tangent_edges: Vec<bool>,
         sharp_edges: Vec<bool>,
     }
 
@@ -104,7 +105,7 @@ mod browser {
         pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 
         pub(super) fn capture(session: &Session, params: serde_json::Value) -> Result<Vec<u8>, String> {
-            let spec = solidcraft_engine_app::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
+            let spec = solidcraft_engine::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
             session.check_command(spec, &params).map_err(|error| error.to_string())?;
             if !independent_form(session) || !independent_design(&session.doc) || !session.pending_moves.is_empty() || !session.exploded.is_empty() {
                 return Err(SOURCE_LIMIT.into());
@@ -159,6 +160,7 @@ mod browser {
                     color: entry.color,
                     display_only_edges: entry.mesh.display_only_edges,
                     smooth_edges: entry.mesh.smooth_edges.clone(),
+                    tangent_edges: entry.mesh.tangent_edges.clone(),
                     sharp_edges: entry.mesh.sharp_edges.clone(),
                     mesh: entry.mesh,
                 })
@@ -177,10 +179,11 @@ mod browser {
             let entries = self
                 .entries
                 .into_iter()
-                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, sharp_edges }| {
+                .map(|DisplayEntry { name, mut mesh, color, display_only_edges, smooth_edges, tangent_edges, sharp_edges }| {
                     let m = Arc::make_mut(&mut mesh);
                     m.display_only_edges = display_only_edges;
                     m.smooth_edges = smooth_edges;
+                    m.tangent_edges = tangent_edges;
                     m.sharp_edges = sharp_edges;
                     context::Entry { name, index: None, mesh, color, exact: None, detached_companion: false }
                 })
@@ -403,7 +406,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let scratch = app.session.scratch();
         let (tx, done) = std::sync::mpsc::channel();
         let wake = ctx.clone();
-        match std::thread::Builder::new().name("form-combined-preview".into()).spawn(move || {
+        match solidcraft_engine::kernel::kernel_thread("form-combined-preview").spawn(move || {
             let _ = tx.send(compute(scratch, &params, NATIVE_DISPLAY_BUDGET));
             wake.request_repaint();
         }) {
@@ -551,6 +554,7 @@ mod tests {
                 actual.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count(),
                 expected.mesh.smooth_edges.iter().filter(|&&smooth| smooth).count()
             );
+            assert_eq!(actual.mesh.tangent_edges, expected.mesh.tangent_edges);
             assert_eq!(
                 actual.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count(),
                 expected.mesh.sharp_edges.iter().filter(|&&sharp| sharp).count()
@@ -668,6 +672,12 @@ mod tests {
         assert!(!combined.is_empty(), "the actual combined CAD result still renders");
         assert_ne!(combined, before, "the combined result, not the tinted source surface, is drawn");
         assert!(replaced.iter().any(|name| name == "Base"), "the main view hides the body the result replaces: {replaced:?}");
+        let lit = |app: &SolveApp| crate::viewport::build_highlight(app).merged().tris;
+        let plain = lit(&app);
+        app.session.execute("inspect.zebra", &json!({})).unwrap();
+        assert_eq!(lit(&app), plain, "Zebra does not light the source surface's faces over the result");
+        app.session.execute("inspect.zebra", &json!({"clear":true})).unwrap();
+        assert!(app.session.analysis.is_none());
         app.forms_prototype.show_combination = false;
         let (restored, _) = draw(&mut app);
         assert_eq!(restored, before, "the source surface and its tints return when the combined preview is hidden");

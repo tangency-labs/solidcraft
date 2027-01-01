@@ -114,8 +114,10 @@ pub(super) fn fit(
                 tol: tolerance * 0.2,
                 angle_tol: super::PATCH_ANGLE_TOL_DEG.to_radians(),
                 crown: 0.0,
+                crease_free: false,
                 corner_turn: 1.0_f64.to_radians(),
                 points: guides,
+                least_degree: 1,
             };
             let fill = iso_fill(edges, &mut across, &spec).map_err(failed)?;
             let fitted = fill.patches.iter().map(|patch| prepared(&patch.surface)).collect::<Result<Vec<_>>>()?;

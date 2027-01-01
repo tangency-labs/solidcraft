@@ -19,13 +19,13 @@ use solidcore::primitive::api_primitives::{create_box, create_plane};
 use solidcore::primitive::api_trim_ops::trim_surface_with_3d_curves;
 use solidcore::surface::plane::p1::Plane;
 use solidcore::surface::surface::Surface;
+use solidcore::sweep::segments::build_faces;
 use solidcore::topology::Brep;
 use solidcore::topology::brep::p2::{ArenaNotifyState, copy_source_ref};
 use solidcore::topology::brep::p3::{merge_brep, new_brep};
 use solidcore::topology::brep::p8::create_face_from_surface;
 
 use super::merge::{merge_faces, stitch};
-use super::sweep::build_faces;
 use super::{Body, area, bounds, counts, make_box, run, to_arrays, volume};
 use crate::export::native;
 use crate::{BooleanOp, Error};
