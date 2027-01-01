@@ -1671,6 +1671,8 @@ fn build_to(
             Some(body) => picked.on(body),
             None => picked.edges_on(&edge_bodies),
         };
+        // The scan is not copied: the copy's planes stay where theirs are now.
+        origin.doc.fix_scan_points(old.component, &mut f.kind);
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
         // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
@@ -2699,7 +2701,7 @@ fn seed_cloned_capture_bases(
         targets.insert(new_id, target);
         bases.insert(new_id, seed);
     }
-    let (vals, _) = scratch.doc.param_values();
+    let vals = scratch.doc.evaluation_values();
     let marker = scratch.doc.marker.unwrap_or(usize::MAX);
     let mat_close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-10);
     let max_passes = (touched.len() + 1).clamp(8, solidcraft_doc::MAX_PLACEMENT_DEPTH);

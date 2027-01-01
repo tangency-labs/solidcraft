@@ -1034,7 +1034,7 @@ impl ThicknessJob {
         let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let job = ThicknessJob { progress: progress.clone(), done: done.clone(), total: names.len(), finished: finished.clone() };
-        let spawned = std::thread::Builder::new().name("thickness".into()).spawn(solidcraft_kernel::held_kernel::carrying(move || {
+        let spawned = solidcraft_kernel::kernel_thread("thickness").spawn(solidcraft_kernel::held_kernel::carrying(move || {
             let body = |name: &String| st.bodies.iter().find(|b| &b.name == name);
             let shown: Vec<&solidcraft_doc::ModelBody> = all.iter().filter_map(body).collect();
             let shares = thickness_shares(&shown, method, edge_margin);
@@ -1067,8 +1067,7 @@ impl ThicknessJob {
             std::thread::scope(|scope| {
                 // A helper that cannot start leaves its bodies to the others.
                 for _ in 1..workers {
-                    let _ =
-                        std::thread::Builder::new().name("thickness".into()).spawn_scoped(scope, solidcraft_kernel::held_kernel::carrying(measure));
+                    let _ = solidcraft_kernel::kernel_thread("thickness").spawn_scoped(scope, solidcraft_kernel::held_kernel::carrying(measure));
                 }
                 measure();
             });

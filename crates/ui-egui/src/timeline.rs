@@ -15,6 +15,7 @@ use crate::SolveApp;
 use crate::history_bar;
 use crate::ui_kit::Item;
 use solidcraft_engine::doc::Document;
+use solidcraft_engine::doc::KeptSeparate;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
@@ -376,8 +377,7 @@ fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
     }
     NAMING.with(|naming| {
         let mut naming = naming.borrow_mut();
-        *naming = std::thread::Builder::new()
-            .name("pick-names".into())
+        *naming = solidcraft_engine::kernel::kernel_thread("pick-names")
             .spawn(move || {
                 for b in bodies.iter().filter_map(|name| world.body(name)) {
                     let _ = solidcraft_engine::doc::naming::face_names(b);
@@ -473,7 +473,7 @@ fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
     match item {
         Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
-        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => true,
         _ => false,
     }
 }
@@ -721,7 +721,7 @@ fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
         PlaneRef::AxisPoint { .. } => "plane_axis_point",
-        PlaneRef::ThreePoints { .. } => "plane_three_points",
+        PlaneRef::ThreePoints { .. } | PlaneRef::BestFit { .. } => "plane_three_points",
         PlaneRef::Tangent { .. } => "plane_tangent",
         PlaneRef::AlongPath { .. } => "plane_along_path",
         PlaneRef::Perpendicular { .. } => "plane_perpendicular",
@@ -1154,10 +1154,20 @@ pub(crate) fn type_label(kind: solidcraft_engine::doc::DefaultFeatureKind) -> St
     solidcraft_ui_text::tr_label(&words).to_string()
 }
 
+/// Why a join kept pieces that only touch as bodies of their own, and how to join them.
+fn kept_separate_text(kept: KeptSeparate) -> &'static str {
+    match kept {
+        KeptSeparate::AtPoint => tr!("timeline.kept_separate_at_point"),
+        KeptSeparate::Touching => tr!("timeline.kept_separate_touching"),
+        KeptSeparate::AlongLine => tr!("timeline.kept_separate_along_line"),
+        KeptSeparate::AlongEdge => tr!("timeline.kept_separate_along_edge"),
+    }
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type (`ty`, from
 /// [`type_label`]), its error and warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
-/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
-/// identical (#14027).
+/// state, why a join left bodies apart, the time it took and the edit hint. Both Histories show
+/// this one, so the two stay identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
@@ -1176,6 +1186,10 @@ pub(crate) fn feature_tooltip(
     if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
         let distance = format!("{distance:.6}");
         lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
+    // A join that left bodies apart looks as if it had failed: say why (#39880).
+    if let Some(kept) = result.filter(|_| !rolled).and_then(|r| r.state.kept_separate(r.id)) {
+        lines.push(kept_separate_text(kept).to_string());
     }
     // No time for a feature taken from a design file that keeps none (#33202).
     lines.extend(result.and_then(FeatureResult::time_ms).map(|ms| format!("{ms:.1} ms")));
@@ -2745,6 +2759,28 @@ mod tests {
         }
     }
 
+    /// #39880: the tooltip of a join that left bodies apart says why, in the reader's language. The
+    /// other features and a rolled-back join say nothing of it.
+    #[test]
+    fn a_join_that_only_touches_says_so_in_its_history_tooltip() {
+        crate::i18n::install();
+        let mut s = solidcraft_engine::Session::default();
+        let mut add = |corner: [f64; 3], operation: &str| {
+            let params = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": operation});
+            s.execute("solid.box", &params).unwrap()["feature"].as_u64().unwrap()
+        };
+        let first = add([0.0; 3], "new");
+        let join = add([10.0, 10.0, 0.0], "join");
+        let tip = |id: u64, rolled: bool| super::feature_tooltip("Block", "BoxFeature", s.model.result(id), rolled, None, None).plain();
+        let _english = solidcraft_ui_text::scope("en");
+        let why = "These bodies only touch along an edge, so they were kept as separate bodies. To join them, let the shapes overlap a little.";
+        assert!(tip(join, false).lines().any(|line| line == why), "{}", tip(join, false));
+        assert!(!tip(first, false).contains("only touch") && !tip(join, true).contains("only touch"));
+        let _japanese = solidcraft_ui_text::scope("ja");
+        let translated = solidcraft_ui_text::tr_by_id("timeline.kept_separate_along_edge");
+        assert!(translated != why && tip(join, false).contains(translated), "{}", tip(join, false));
+    }
+
     /// #8301: the feature menu's suppress item is drawn from the catalog, so it follows the
     /// reader's language. The literals it used were in no catalog and stayed English in every
     /// language, the Japanese UI included.
@@ -2816,7 +2852,7 @@ mod tests {
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None, point: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
+            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), distance: None, chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));

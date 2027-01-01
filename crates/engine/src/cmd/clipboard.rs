@@ -584,7 +584,6 @@ fn held_planes(
     use solidcraft_sketch::{LinkSource, PlaneOf};
     let FeatureKind::Sketch { sketch, .. } = &f.kind else { return Default::default() };
     let state = s.model.state();
-    let built = state.sketch(f.id);
     // A further placement's body (`Block (Part:2)`) is in the placed model only.
     let world = std::cell::OnceCell::new();
     let placed = |name: &str| world.get_or_init(|| s.world_state().ok()).as_ref().and_then(|w| w.body(name));
@@ -624,10 +623,26 @@ fn held_planes(
         let shift = match translate.filter(|&t| !copied && t != Vec3::ZERO) {
             None => 0.0,
             Some(by) => {
-                // Where the plane is: as the original is built, else as it was when it was copied.
-                let live = built.and_then(|b| b.sketch.wire_constraints.iter().find(|x| x.id == c.id)).and_then(|x| x.kind.model_plane());
-                let at = live.filter(|p| *p == original && p.resolved.is_some()).unwrap_or(original);
-                let (_, normal) = PlaneOf::Model(Box::new(at.clone())).frame()?;
+                // Where the plane is now: it may have moved since the copy.
+                let mut at = original.clone();
+                let home = s.doc.component_transform(f.component);
+                let to_home = match &at.source {
+                    LinkSource::Face { body, at: point } => {
+                        let target = placed(renames.get(body).unwrap_or(body))?;
+                        let point = solidcraft_doc::apply_point(&home, *point);
+                        let (face, _) = solidcraft_doc::naming::face_on_body(target, at.face_name.as_ref()?, point)?;
+                        at.resolved = target.body.planar_face(face);
+                        solidcraft_doc::mat_inverse(&home)?
+                    }
+                    _ => {
+                        let values = s.doc.param_values().0;
+                        solidcraft_doc::project::resolve_model_plane(&s.design_document(), &values, &state, &mut at, Some(&(f.component, home)))
+                            .ok()?;
+                        solidcraft_doc::IDENTITY
+                    }
+                };
+                let (_, normal) = PlaneOf::Model(Box::new(at)).frame()?;
+                let normal = solidcraft_doc::apply_vector(&to_home, normal);
                 solidcraft_kernel::affine::distance_along([0.0; 3], solidcraft_doc::apply_vector(frame, normal).into(), by.into())
             }
         };
@@ -720,6 +735,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         shift[3][1] = t.y;
         shift[3][2] = t.z;
     }
+    // Whether the copies are placed elsewhere in the design, and not just in another component's frame.
+    let elsewhere = shift.iter().zip(&solidcraft_doc::IDENTITY).any(|(row, own)| row.iter().zip(own).any(|(v, o)| (v - o).abs() > 1e-12));
     let world_shift = solidcraft_doc::mat_mul(&target_frame, &solidcraft_doc::mat_mul(&shift, &to_target));
     let copied_frames: BTreeMap<u64, solidcraft_doc::Mat> =
         feats.iter().map(|f| (f.id, solidcraft_doc::mat_mul(&shift, frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY)))).collect();
@@ -1034,6 +1051,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             dropped = super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift, held)?;
+        }
+        if elsewhere || scaled.is_some() || plane_translation.is_some() {
+            // Placed elsewhere, a plane on a scan cannot follow the scan where it is.
+            doc.fix_scan_points(f.component, &mut kind);
         }
         if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
