@@ -239,6 +239,7 @@ pub(crate) mod mesh_lod;
 pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod mirror_edges;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
@@ -318,6 +319,8 @@ mod extrude_face_snap;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod file_copy_tests;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -3482,6 +3485,7 @@ impl SolveApp {
             if !(explicit && sketch_palette::mode(self) == 1) {
                 sketch_palette::apply_mode(self, id, v);
             }
+            sketch_palette::apply_mirror(self, id, params.and_then(|p| p.get("sketch")), v);
             sketch_palette::apply_grid_choice(self, id);
         }
         // Settings profiles live in the app: the engine only checked the parameters.
@@ -3741,6 +3745,7 @@ impl SolveApp {
         if self.session.active_sketch.is_none() && self.ui.tab == "SKETCH" {
             self.tool = None;
         }
+        sketch_palette::end_left_mirror(self);
         workspace::sync_context(self);
     }
 
@@ -6905,6 +6910,7 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        sketch_palette::end_left_mirror(self);
         if self.hovered_sketch_plane.is_some()
             && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
         {
@@ -7017,6 +7023,7 @@ impl SolveApp {
             self.fitted = true;
         }
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if self.cam.up != self.ui.up_axis {
             self.set_up_axis(self.ui.up_axis);
         }
@@ -7112,6 +7119,7 @@ impl SolveApp {
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
+        plugin_events::read_clock(self);
         if fresh_input {
             self.escape_owner = None;
             self.esc_handled = false;
@@ -7520,6 +7528,7 @@ impl SolveApp {
             issue_report::show(self, ui.ctx());
         }
         if !self.home.open {
+            keymap::show_first(self, ui.ctx());
             agent_cursor::paint(self, ui.ctx());
         }
         if self.file_picker_busy() {
@@ -7879,6 +7888,11 @@ impl SolveApp {
             // The design's text has the part where a release puts it, which a file operation holds.
             || (req.method == "document.export" && self.released.is_some() && self.file_operation_runs())
             || self.copy_read_answering_full(req, target)
+            || control_job::waits_for_a_file_copy(
+                req,
+                self.session.uid,
+                self.control_answering.iter().chain(&self.chat_jobs.answering).filter_map(control_job::file_copy_uid),
+            )
             || (req.chat_turn.is_some() && agent_chat::is_busy_in_background(self))
             || (self.file_picker_busy() && matches!(req.method.as_str(), "ui.file" | "ui.home"))
             // A screenshot shows the whole design: it waits until an opened one is meshed.
