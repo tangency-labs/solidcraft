@@ -1,8 +1,10 @@
 //! Sewing and merging: a body's faces sewn along the vertices and edges that coincide within a
 //! tolerance, then oriented; several bodies gathered into one and sewn ([`gather`], [`sew`]);
 //! the edges one face uses ([`open_edges`]); the edges lying on one two other faces share, which
-//! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]); and faces merged across
-//! the edges between them ([`merge_faces`], [`merge_faces_with`]).
+//! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]); the narrow slots left
+//! open between the sheets sewn ([`open_slots`]); the edges that run on past the end of a joint
+//! ([`overhangs`]); and faces merged across the edges between them ([`merge_faces`],
+//! [`merge_faces_with`]).
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
@@ -72,14 +74,16 @@ use solidcore::topology::face::p2::{self as face_p2, face_side_regions};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::topology_traverser::Marks;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, RegionId, VertexId};
-use solidcore::EntityRef;
+use solidcore::{EntityRef, Point3};
 
-use crate::body::{finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof};
+use crate::body::{
+    finish, finish_under, give_missing_trims, Body, Contract, Expect, Proof, RayState,
+};
 use crate::error::status;
 use crate::history::{self, History, Made};
 use crate::order::{self, Order};
 use crate::pick::{self, Miss};
-use crate::session::{note, note_back, read_body, run_on, run_taking, with_body};
+use crate::session::{note, note_back, read_body, run_on, run_taking, with_body, with_body_proof};
 use crate::{Error, Result};
 
 type Out<T> = std::result::Result<T, Error>;
@@ -961,6 +965,183 @@ pub fn open_edges(body: &Body) -> Result<Vec<usize>> {
 }
 
 pub use solidcore::query::shared_edges::EdgeOnShared;
+
+/// A side of a sheet that stops short of another sheet ([`open_slots`]), in record indices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShortSide {
+    /// The free edge.
+    pub edge: usize,
+    /// Its face.
+    pub face: usize,
+    /// A point of the edge at the gap.
+    pub at: Point3,
+}
+
+/// A narrow slot left open between two sheets of a sewn body ([`open_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenSlot {
+    /// The side that stops short of `other`.
+    pub short: ShortSide,
+    /// The face it stops short of, a record index.
+    pub other: usize,
+    /// That face's own side, where it stops short of the first as well.
+    pub other_short: Option<ShortSide>,
+    /// The widest gap found.
+    pub gap: f64,
+}
+
+/// The slots `body` (`order` its record's) leaves open between faces of different sheets, where a
+/// free side of one stops short of the other along the line they were to meet on
+/// ([`solidcore::query::open_slots::open_slots`], which says what counts as one). `sheets` gives
+/// each face's sheet by its record index; a face it has none for is not asked about. `reach` is
+/// the distance the body was sewn at. The body is only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn open_slots(
+    body: &Body,
+    order: &Order,
+    sheets: &[Option<usize>],
+    reach: f64,
+) -> Result<Vec<OpenSlot>> {
+    const CALL: &str = "stitch::open_slots";
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    let members: Vec<(FaceId, usize)> = order
+        .faces
+        .iter()
+        .zip(sheets)
+        .filter_map(|(f, sheet)| sheet.map(|s| (*f, s)))
+        .collect();
+    let faces: BTreeMap<FaceId, usize> = order
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (*f, i))
+        .collect();
+    let edges: BTreeMap<EdgeId, usize> = order
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (*e, i))
+        .collect();
+    let side = |s: &solidcore::query::open_slots::ShortSide| {
+        Some(ShortSide {
+            edge: *edges.get(&s.edge)?,
+            face: *faces.get(&s.face)?,
+            at: s.at,
+        })
+    };
+    with_body_proof(CALL, body, |k, b, proof, kept| {
+        // The only edit is a UV trim a face lacks, made to classify points on it. Where none was
+        // made the body keeps what it held for this B-rep ([`Body::to_record`] does the same).
+        let before = RayState::of(b);
+        let found = solidcore::query::open_slots::open_slots(k, b, &members, reach)?;
+        if RayState::of(b) == before {
+            *kept = proof;
+        }
+        let named = found.iter().filter_map(|s| {
+            Some(OpenSlot {
+                short: side(&s.short)?,
+                other: *faces.get(&s.other)?,
+                other_short: s.other_short.as_ref().and_then(side),
+                gap: s.gap,
+            })
+        });
+        Ok(Ok(named.collect()))
+    })?
+}
+
+/// A free edge that runs on past the end of the joint of two sheets ([`overhangs`]), in record
+/// indices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overhang {
+    /// The free edge.
+    pub edge: usize,
+    /// Its face.
+    pub face: usize,
+    /// The face it runs on past.
+    pub past: usize,
+    /// The middle of the free edge; the end of the joint where the edge turns off the joint's line.
+    pub at: Point3,
+    /// The middle of the joint.
+    pub joint: Point3,
+    /// How far apart two things at the joint are taken for one.
+    pub tolerance: f64,
+}
+
+/// The free edges of `body` (`order` its record's) that run on past the end of a joint of two
+/// sheets, such as the foot of a wall wider than the floor it was sewn to
+/// ([`solidcore::query::overhangs::overhangs`], which says what counts as one). `sheets` and
+/// `reach` are those of [`open_slots`], and `slots` its answer, or none where slots are not told of:
+/// a joint that ends at one of them is told of there. The body is only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn overhangs(
+    body: &Body,
+    order: &Order,
+    sheets: &[Option<usize>],
+    slots: &[OpenSlot],
+    reach: f64,
+) -> Result<Vec<Overhang>> {
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    let members: Vec<(FaceId, usize)> = order
+        .faces
+        .iter()
+        .zip(sheets)
+        .filter_map(|(f, sheet)| sheet.map(|s| (*f, s)))
+        .collect();
+    let gaps: Vec<EdgeId> = slots
+        .iter()
+        .flat_map(|s| std::iter::once(&s.short).chain(s.other_short.as_ref()))
+        .filter_map(|side| order.edges.get(side.edge).copied())
+        .collect();
+    let face = |id: FaceId| order.faces.iter().position(|f| *f == id);
+    with_body_proof("stitch::overhangs", body, |k, b, proof, kept| {
+        // As in `open_slots`: the only edit is a UV trim a face lacks.
+        let before = RayState::of(b);
+        let found = solidcore::query::overhangs::overhangs(k, b, &members, &gaps, reach)?;
+        if RayState::of(b) == before {
+            *kept = proof;
+        }
+        let named = found.iter().filter_map(|o| {
+            Some(Overhang {
+                edge: order.edges.iter().position(|e| *e == o.edge)?,
+                face: face(o.face)?,
+                past: face(o.past)?,
+                at: o.at,
+                joint: o.joint,
+                tolerance: o.tolerance,
+            })
+        });
+        Ok(Ok(named.collect()))
+    })?
+}
+
+/// Whether the sheet `body` goes on all round `p`, a point of the joint of two sheets cut from it
+/// and another: the joint runs through this one
+/// ([`solidcore::query::overhangs::runs_through`]). `None` where the kernel can't say. The body is
+/// only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `tolerance` that is not finite and at least 0; the kernel's error.
+pub fn runs_through(body: &Body, p: Point3, tolerance: f64) -> Result<Option<bool>> {
+    if !(tolerance.is_finite() && tolerance >= 0.0) {
+        return Err(Error::Argument);
+    }
+    with_body_proof("stitch::runs_through", body, |k, b, proof, kept| {
+        let before = RayState::of(b);
+        let through = solidcore::query::overhangs::runs_through(k, b, p, tolerance)?;
+        if RayState::of(b) == before {
+            *kept = proof;
+        }
+        Ok(Ok(through))
+    })?
+}
 
 /// The edges of `body` (`order` its record's) that lie whole along an edge two other faces share:
 /// where a third face, or a further pair, meets two that are already sewn. An edge joins at most

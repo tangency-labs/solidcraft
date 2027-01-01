@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/stitch-sheets-and-solids-0.74.0.sc` | SolidCraft | made for the test, not from anyone's model: three sheets that meet along a line stitched with a block and a bar beside them, once with the two touching and once with them overlapping, saved with SolidCraft 0.74.0 (#37048) | MIT OR Apache-2.0 |

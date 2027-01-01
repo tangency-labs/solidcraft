@@ -2,8 +2,11 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
+use solidcore_ops::cancel::{self, CancelToken};
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_ops::stitch::{
-    edges_on_shared_edges, gather, open_edges, sew, stitch, stitch_sheets,
+    edges_on_shared_edges, gather, open_edges, open_slots, overhangs, runs_through, sew, stitch,
+    stitch_sheets,
 };
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
@@ -136,6 +139,310 @@ fn an_edge_along_a_shared_one_is_listed_once() {
         for reach in [-1.0, f64::NAN, f64::INFINITY] {
             let refused = edges_on_shared_edges(&sewn, &order, reach).unwrap_err();
             assert_eq!(refused, Error::Argument, "{reach}");
+        }
+    }
+}
+
+/// A floor 40 x 40 and two walls on its sides at x 0 and y 0, each stopping 3 short of the corner:
+/// one slot, 3 wide, with both walls short of it. Stopped at any poll the search answers
+/// `Cancelled`, or the same slot where the poll stops nothing, and never that there is none.
+#[test]
+fn a_stopped_search_for_open_slots_is_a_stop() {
+    all_fixes();
+    let sheets = [
+        square(0.0, 40.0),
+        sheet(&[[3., 0., 0.], [40., 0., 0.], [40., 0., 20.], [3., 0., 20.]]),
+        sheet(&[[0., 3., 0.], [0., 40., 0.], [0., 40., 20.], [0., 3., 20.]]),
+    ];
+    let refs: Vec<&Body> = sheets.iter().collect();
+    let sewn = sew(&refs, 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    // Each sheet is one face, so any numbering tells them apart.
+    let of = [Some(0), Some(1), Some(2)];
+    let search = || open_slots(&sewn, &order, &of, 1e-6);
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, search).unwrap();
+    assert_eq!(want.len(), 1, "{want:?}");
+    assert!((want[0].gap - 3.0).abs() < 1e-6, "{want:?}");
+    assert!(want[0].other_short.is_some(), "{want:?}");
+    let polls = counted.polls().unwrap();
+    let mut cancelled = 0;
+    for n in 1..=polls {
+        match cancel::within(&CancelToken::after_polls(n), search) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(found) => assert_eq!(found, want, "poll {n}"),
+            Err(other) => panic!("poll {n} of {polls}: {other:?}"),
+        }
+    }
+    assert!(cancelled >= 3, "{cancelled} of {polls} cancelled");
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = open_slots(&sewn, &order, &of, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+    }
+}
+
+/// A floor 40 x 40 and a wall 20 high on its side y 0, whose foot runs on 10 past either end, with a
+/// corner where the floor ends: two edges run on past the floor, from the middle of the joint
+/// (20, 0, 0). The joint runs through neither sheet, being a side of the floor and of the wall; it
+/// runs through a floor that goes on behind it. A second wall that fills what the first leaves at
+/// one end leaves the other. A wall that ends where the floor does has none.
+#[test]
+fn the_edges_that_run_on_past_a_joint_are_listed() {
+    all_fixes();
+    let floor = square(0.0, 40.0);
+    let wide: Vec<[f64; 3]> = [
+        [-10., 0.],
+        [0., 0.],
+        [40., 0.],
+        [50., 0.],
+        [50., 20.],
+        [-10., 20.],
+    ]
+    .iter()
+    .map(|&[x, z]| [x, 0., z])
+    .collect();
+    let wide = sheet(&wide);
+    let same = sheet(&[[0., 0., 0.], [40., 0., 0.], [40., 0., 20.], [0., 0., 20.]]);
+    let under = sheet(&[
+        [40., 0., 0.],
+        [50., 0., 0.],
+        [50., 0., -20.],
+        [40., 0., -20.],
+    ]);
+    for (sheets, xs) in [
+        (vec![&floor, &wide], vec![-5.0, 45.0]),
+        (vec![&wide, &floor], vec![-5.0, 45.0]),
+        (vec![&floor, &wide, &under], vec![-5.0]),
+        (vec![&floor, &same], vec![]),
+    ] {
+        let sewn = sew(&sheets, 1e-6).unwrap().body;
+        let (_, order) = sewn.to_record().unwrap();
+        let of: Vec<Option<usize>> = (0..sheets.len()).map(Some).collect();
+        let slots = open_slots(&sewn, &order, &of, 1e-6).unwrap();
+        assert!(slots.is_empty(), "{xs:?}: {slots:?}");
+        let found = overhangs(&sewn, &order, &of, &slots, 1e-6).unwrap();
+        let mut at: Vec<f64> = found.iter().map(|o| o.at.x).collect();
+        at.sort_by(f64::total_cmp);
+        assert_eq!(at.len(), xs.len(), "{xs:?}: {found:?}");
+        assert!(at.iter().zip(&xs).all(|(a, b)| (a - b).abs() < 1e-9));
+        for o in &found {
+            assert!((o.joint.x - 20.0).abs() < 1e-9 && o.joint.z.abs() < 1e-9);
+            for (whole, through) in [(&floor, false), (&wide, false)] {
+                assert_eq!(runs_through(whole, o.joint, 1e-6).unwrap(), Some(through));
+            }
+            let behind = sheet(&[
+                [0., -30., 0.],
+                [40., -30., 0.],
+                [40., 40., 0.],
+                [0., 40., 0.],
+            ]);
+            assert_eq!(runs_through(&behind, o.joint, 1e-6).unwrap(), Some(true));
+            assert_eq!(runs_through(&same, o.at, 1e-6).unwrap(), Some(false));
+        }
+    }
+    let sewn = sew(&[&floor, &wide], 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    let of = [Some(0), Some(1)];
+    let search = || overhangs(&sewn, &order, &of, &[], 1e-6);
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, search).unwrap();
+    assert_eq!(want.len(), 2);
+    for n in 1..=counted.polls().unwrap() {
+        match cancel::within(&CancelToken::after_polls(n), search) {
+            Err(Error::Cancelled) => {}
+            Ok(found) => assert_eq!(found, want, "poll {n}"),
+            Err(other) => panic!("poll {n}: {other:?}"),
+        }
+    }
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = overhangs(&sewn, &order, &of, &[], reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+        let refused = runs_through(&floor, want[0].joint, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
+    }
+}
+
+/// The flat sheet inside `sides`, given in the plane of x and y, or of x and z where `upright`: a line
+/// from a point to a point, or an arc about a centre from an angle to an angle, counter-clockwise.
+fn outlined(upright: bool, sides: &[Side]) -> Body {
+    let at = |[a, b]: [f64; 2]| {
+        if upright {
+            [a, 0.0, b]
+        } else {
+            [a, b, 0.0]
+        }
+    };
+    let curves: Vec<Curve> = sides
+        .iter()
+        .map(|side| match *side {
+            Side::Line(a, b) => Curve::Line {
+                start: at(a),
+                end: at(b),
+            },
+            Side::Arc(center, radius, [start, end]) => Curve::Arc {
+                center: at(center),
+                axis: if upright {
+                    [0.0, -1.0, 0.0]
+                } else {
+                    [0.0, 0.0, 1.0]
+                },
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start,
+                end,
+            },
+        })
+        .collect();
+    planar_faces(&curves).unwrap()
+}
+
+/// A side of a sheet ([`outlined`]).
+#[derive(Clone, Copy)]
+enum Side {
+    Line([f64; 2], [f64; 2]),
+    Arc([f64; 2], f64, [f64; 2]),
+}
+
+/// Sheets whose outlines curve, joined on a line from x 0 to 40 at y 0, z 0. An outline that leads
+/// round its sheet to the joint's other end is no opening, and one that comes back farther along
+/// the line is.
+///
+/// - A wall whose foot reaches 5 past a square floor either way and then goes round corners of
+///   radius 5: both ends of the foot, middles -2.5 and 42.5.
+/// - A round wall about (20, 48) of radius 52 = sqrt(20^2 + 48^2), so that its foot is as wide as
+///   the floor. It bulges past the floor on both sides, and is told of at the joint's ends.
+/// - A floor of radius sqrt(20^2 + 50^2) about (20, 50), whose rim parts from the line by the angle
+///   of tangent 20 / 50, 21.8 degrees, under a wall that reaches 40 past it: the wall runs on, at
+///   -20 and 60, and the rim doesn't. Under a wall as wide as the joint it is the rim that runs on.
+/// - A wall with an arched opening in its foot from x 15 to 25, over a notch of the floor there. The
+///   arch leaves the foot at 30 degrees: radius 10 about (20, -10 cos 30).
+#[test]
+#[allow(clippy::disallowed_methods)] // the outlines' closed forms, not ops computing geometry
+fn an_outline_that_leads_round_a_sheet_is_no_opening() {
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, PI, TAU};
+    // Which sheet runs on past which, and where along x it is told of: all of the places, or some.
+    type Told<'a> = (usize, usize, &'a [f64], bool);
+    all_fixes();
+    let line = Side::Line;
+    let floor = square(0.0, 40.0);
+    let quarter = |c: [f64; 2], n: f64| Side::Arc(c, 5.0, [(n - 1.0) * FRAC_PI_2, n * FRAC_PI_2]);
+    let rounded = outlined(
+        true,
+        &[
+            line([-5., 0.], [0., 0.]),
+            line([0., 0.], [40., 0.]),
+            line([40., 0.], [45., 0.]),
+            quarter([45., 5.], 0.0),
+            line([50., 5.], [50., 15.]),
+            quarter([45., 15.], 1.0),
+            line([45., 20.], [-5., 20.]),
+            quarter([-5., 15.], 2.0),
+            line([-10., 15.], [-10., 5.]),
+            quarter([-5., 5.], 3.0),
+        ],
+    );
+    // From (40, 0) round over the top to (0, 0), about (20, `up`).
+    let round = |upright: bool, up: f64| {
+        let radius = (400.0 + up * up).sqrt();
+        let half = solidcore::math::det::atan(20.0 / up);
+        let ends = [half - FRAC_PI_2, TAU - half - FRAC_PI_2];
+        let foot = line([0., 0.], [40., 0.]);
+        outlined(upright, &[foot, Side::Arc([20., up], radius, ends)])
+    };
+    let wall = |x0: f64, x1: f64| {
+        let mut sides = vec![line([0., 0.], [40., 0.])];
+        if x0 < 0.0 {
+            sides.insert(0, line([x0, 0.], [0., 0.]));
+            sides.push(line([40., 0.], [x1, 0.]));
+        }
+        sides.extend([
+            line([x1, 0.], [x1, 20.]),
+            line([x1, 20.], [x0, 20.]),
+            line([x0, 20.], [x0, 0.]),
+        ]);
+        outlined(true, &sides)
+    };
+    let arched = outlined(
+        true,
+        &[
+            line([0., 0.], [15., 0.]),
+            Side::Arc([20., -(75.0_f64.sqrt())], 10.0, [FRAC_PI_3, PI - FRAC_PI_3]),
+            line([25., 0.], [40., 0.]),
+            line([40., 0.], [40., 20.]),
+            line([40., 20.], [0., 20.]),
+            line([0., 20.], [0., 0.]),
+        ],
+    );
+    let notched = sheet(&[
+        [0., 0., 0.],
+        [15., 0., 0.],
+        [15., 3., 0.],
+        [25., 3., 0.],
+        [25., 0., 0.],
+        [40., 0., 0.],
+        [40., 40., 0.],
+        [0., 40., 0.],
+    ]);
+    let cases: [(&str, [&Body; 2], Option<Told>); 5] = [
+        (
+            "rounded corners",
+            [&floor, &rounded],
+            Some((1, 0, &[-2.5, 42.5], true)),
+        ),
+        (
+            "a round wall",
+            [&floor, &round(true, 48.0)],
+            Some((1, 0, &[0., 40.], false)),
+        ),
+        (
+            "past a round floor",
+            [&round(false, 50.0), &wall(-40., 80.)],
+            Some((1, 0, &[-20., 60.], true)),
+        ),
+        (
+            "on a round floor",
+            [&round(false, 50.0), &wall(0., 40.)],
+            Some((0, 1, &[0., 40.], false)),
+        ),
+        ("an arch", [&notched, &arched], None),
+    ];
+    // The floor, sheet 0 of every case, lies in z = 0 and the wall, sheet 1, stands on it.
+    let sheet_of = |face: &solidcore_record::brep::Face| {
+        let surface = ExactSurface::new(&face.surface).unwrap();
+        let [us, vs] = face.domain;
+        let mut corners = us.iter().flat_map(|&u| vs.iter().map(move |&v| [u, v]));
+        usize::from(!corners.all(|at| surface.point(at).unwrap().z.abs() < 1e-9))
+    };
+    for (what, sheets, told) in cases {
+        for turned in [false, true] {
+            let mut both = sheets;
+            if turned {
+                both.reverse();
+            }
+            let sewn = sew(&both, 1e-6).unwrap().body;
+            let (rec, order) = sewn.to_record().unwrap();
+            // The record numbers its faces along a walk of its own, not in the order they were sewn.
+            let of: Vec<usize> = rec.faces.iter().map(sheet_of).collect();
+            assert!(of == [0, 1] || of == [1, 0], "{what}: {of:?}");
+            let of: Vec<Option<usize>> = of.into_iter().map(Some).collect();
+            let found = overhangs(&sewn, &order, &of, &[], 1e-6).unwrap();
+            let Some((past, base, xs, all)) = told else {
+                assert!(found.is_empty(), "{what}: {found:?}");
+                continue;
+            };
+            assert!(!found.is_empty() && found.len() <= 2, "{what}: {found:?}");
+            let mut at: Vec<f64> = found.iter().map(|o| o.at.x).collect();
+            at.sort_by(f64::total_cmp);
+            at.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+            let near = |x: &f64| xs.iter().any(|want| (x - want).abs() < 1e-6);
+            assert!(at.iter().all(near), "{what}: {found:?}");
+            assert!(!all || at.len() == xs.len(), "{what}: {found:?}");
+            for o in &found {
+                let pair = (of[o.face], of[o.past]);
+                assert_eq!(pair, (Some(past), Some(base)), "{what}: {o:?}");
+                assert!(o.at.y.abs() < 1e-6 && o.at.z.abs() < 1e-6, "{what}: {o:?}");
+                assert!((o.joint.x - 20.0).abs() < 1e-6, "{what}: {o:?}");
+            }
         }
     }
 }
@@ -853,6 +1160,44 @@ fn a_floor_beside_the_others_is_turned_over_and_keeps_their_joints() {
         }
     }
     assert_eq!(turned, 64);
+}
+
+/// The sheets of [`a_floor_beside_the_others_is_turned_over_and_keeps_their_joints`] in every order
+/// and facing every way: three end on the seam x = 0, z = 0, y from -50 to 0, so one is left there
+/// with its edge open. [`edges_on_shared_edges`] lists that one edge and the one two others share,
+/// both the whole seam, whether a sheet was turned over, the seam sewn again or nothing changed.
+#[test]
+fn the_sheet_left_at_a_seam_is_listed_whichever_way_the_floors_came_to_face() {
+    all_fixes();
+    let sheets = floors_and_walls(flat_floor());
+    for code in 0..256_usize * 16 {
+        let (code, turn) = (code / 16, code % 16);
+        let order = [code / 64, code / 16 % 4, code / 4 % 4, code % 4];
+        if (0..4).any(|i| !order.contains(&i)) {
+            continue;
+        }
+        let given = order.map(|i| {
+            let sheet = gather(&[&sheets[i].1]).unwrap();
+            if turn >> i & 1 == 1 {
+                sheet.turn_over_listed(&[0]).unwrap();
+            }
+            sheet
+        });
+        let (made, _) = stitch_sheets(gather(&given.each_ref()).unwrap(), 1e-6).unwrap();
+        let (rec, places) = made.to_record().unwrap();
+        let on = edges_on_shared_edges(&made, &places, 1e-6).unwrap();
+        assert_eq!(on.len(), 1, "{order:?} {turn}: {on:?}");
+        let (edge, shared) = (&rec.edges[on[0].edge], &rec.edges[on[0].shared]);
+        assert_eq!((edge.uses.len(), shared.uses.len()), (1, 2));
+        for e in [edge, shared] {
+            let mut ends = e.vertices.map(|v| rec.vertices[v as usize].point);
+            ends.sort_by(|p, q| p[1].total_cmp(&q[1]));
+            for (end, y) in ends.iter().zip([-50.0, 0.0]) {
+                let off = end[0].abs().max((end[1] - y).abs()).max(end[2].abs());
+                assert!(off < 1e-9, "{order:?} {turn}: {ends:?}");
+            }
+        }
+    }
 }
 
 /// A, B and the wall on their seam alone: no second wall ties the wall's side to A's, so nothing

@@ -245,7 +245,12 @@ pub fn surface_closest_point(
         }
     }
     if uvs.is_empty() {
-        return Err(SolidError::query(OP, QueryFailure::Defect { why: "the best solution's own parameters evaluate to the selected point, so at least they are within the zone tolerance of it" }));
+        return Err(SolidError::query(
+            OP,
+            QueryFailure::Defect {
+                why: "the best solution's own parameters evaluate to the selected point, so at least they are within the zone tolerance of it",
+            },
+        ));
     }
     Ok(SurfaceClosestPoint {
         closest: ClosestPoint {
@@ -339,7 +344,12 @@ fn solution_point<O: SolutionObject>(
             _ => 0,
         };
     }
-    Err(SolidError::query(OP, QueryFailure::Defect { why: "a solution the topology solver returns names one object per B-rep, face set or probe it was solved on, and every caller asks for the index of one of them (a solution a caller hands brep_relationship_classify reaches here only under ignored)" }))
+    Err(SolidError::query(
+        OP,
+        QueryFailure::Defect {
+            why: "a solution the topology solver returns names one object per B-rep, face set or probe it was solved on, and every caller asks for the index of one of them (a solution a caller hands brep_relationship_classify reaches here only under ignored)",
+        },
+    ))
 }
 
 /// Closest point on a B-rep (`SmApiGetClosestPoint`); the adapter supplies its cache.
@@ -2094,6 +2104,18 @@ pub(crate) mod forced {
     }
 }
 
+/// What [`face_distances_or_beyond`] finds of one point and one face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum FaceDistance {
+    /// Their distance.
+    Measured(f64),
+    /// No point of the face comes within the reach.
+    Beyond,
+    /// The face's shape or the solve answered with a status: the face may be anywhere, on the
+    /// point too.
+    NotMeasured,
+}
+
 /// A pair's answer in [`faces_closest_distances_within`]: `Some` on success, `None` where the
 /// kernel answers with a status ([`SolidError::is_status_answer`]), which stands for no answer
 /// about that pair and is no failure of the pass. A cancellation, an unported stage, and every
@@ -2136,6 +2158,50 @@ pub fn faces_closest_distances_within(
     points: &[Point3],
     reach: f64,
 ) -> Result<Vec<Vec<Option<f64>>>> {
+    let rows = face_distances_or_beyond(k, brep, id, faces, points, reach)?;
+    let distance = |d| match d {
+        FaceDistance::Measured(d) => Some(d),
+        FaceDistance::Beyond | FaceDistance::NotMeasured => None,
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| row.into_iter().map(distance).collect())
+        .collect())
+}
+
+/// [`faces_closest_distances_within`], a face out of reach told from one that was not measured,
+/// for a caller that takes no distance to mean the face is not there.
+///
+/// # Errors
+///
+/// Those of [`faces_closest_distances_within`].
+pub(crate) fn face_distances_or_beyond(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    reach: f64,
+) -> Result<Vec<Vec<FaceDistance>>> {
+    face_distances_picked(k, brep, id, faces, points, reach, &mut |_, _| Ok(()))
+}
+
+/// [`face_distances_or_beyond`], where `pick` is shown each face with the points its box holds within
+/// `reach`, by position, before any is solved on. It may take points out, which are then
+/// [`FaceDistance::NotMeasured`] there, and what it fails with fails the pass.
+///
+/// # Errors
+///
+/// Those of [`face_distances_or_beyond`] and of `pick`.
+pub(crate) fn face_distances_picked(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    reach: f64,
+    pick: &mut dyn FnMut(FaceId, &mut Vec<usize>) -> Result<()>,
+) -> Result<Vec<Vec<FaceDistance>>> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
@@ -2150,7 +2216,9 @@ pub fn faces_closest_distances_within(
             .filter(|(_, p)| box3.contains_point(**p, reach))
             .map(|(j, _)| j)
             .collect();
-        let shape = if near.is_empty() {
+        let mut picked = near.clone();
+        pick(*face, &mut picked)?;
+        let shape = if picked.is_empty() {
             None
         } else {
             let made = Shape::new(k, &(id, &*brep), &[], &[(id, *face)], &[], &[]);
@@ -2158,27 +2226,32 @@ pub fn faces_closest_distances_within(
             let made = forced::on_shape(fi, made);
             status_is_no_answer(made)?
         };
-        work.push((fi, *face, near, shape));
+        work.push((fi, *face, near, picked, shape));
     }
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
     let mut out = Vec::new();
-    for (fi, face, near, shape) in work {
+    for (fi, face, near, picked, shape) in work {
         // the index only names the pair for a forced failure in this module's tests
         #[cfg(not(test))]
         let _ = fi;
-        let mut row = vec![None; points.len()];
-        if let Some(shape) = shape {
-            for j in near {
-                let Some(p) = points.get(j) else { continue };
-                let solved = face_closest_point_in_shape(&*k, &shape, &objects, (id, face), *p);
-                #[cfg(test)]
-                let solved = forced::on_solve(fi, j, solved);
-                let c = status_is_no_answer(solved)?;
-                if let Some(slot) = row.get_mut(j) {
-                    *slot = c.map(|c| c.distance);
-                }
+        let mut row = vec![FaceDistance::Beyond; points.len()];
+        for j in near {
+            if let Some(slot) = row.get_mut(j) {
+                *slot = FaceDistance::NotMeasured;
+            }
+        }
+        for j in picked {
+            let (Some(p), Some(slot)) = (points.get(j), row.get_mut(j)) else {
+                continue;
+            };
+            let Some(shape) = &shape else { continue };
+            let solved = face_closest_point_in_shape(&*k, shape, &objects, (id, face), *p);
+            #[cfg(test)]
+            let solved = forced::on_solve(fi, j, solved);
+            if let Some(c) = status_is_no_answer(solved)? {
+                *slot = FaceDistance::Measured(c.distance);
             }
         }
         out.push(row);
@@ -4872,6 +4945,46 @@ mod tests {
             faces_closest_distances_within(&mut k, &mut b, id, &faces, &points, 1e3).unwrap(),
             base
         );
+    }
+
+    /// A face out of reach and a face whose measurement failed are told apart. A box 1 x 2 x 3
+    /// and a point 1 over the middle of its top, at a reach of 1.5: the top is 1 away, the bottom
+    /// (4 away) is beyond it, and the four sides, which end 1 below the point, are measured.
+    /// Where the top's solve or its shape fails, the top alone is not measured.
+    #[test]
+    fn a_face_out_of_reach_is_told_from_one_not_measured() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let over = [Point3::new(0.5, 1.0, 4.0)];
+        let mut measure =
+            || face_distances_or_beyond(&mut k, &mut b, id, &faces, &over, 1.5).unwrap();
+        let rows = measure();
+        let beyond = |rows: &[Vec<FaceDistance>]| {
+            let of = |r: &&Vec<FaceDistance>| r[0] == FaceDistance::Beyond;
+            rows.iter().filter(of).count()
+        };
+        assert_eq!(beyond(&rows), 1, "{rows:?}");
+        let top = rows
+            .iter()
+            .position(|r| matches!(r[0], FaceDistance::Measured(d) if (d - 1.0).abs() < 1e-9))
+            .unwrap();
+        for whole in [false, true] {
+            let failed = SolidError::sm_err("forced");
+            let _clear = if whole {
+                forced::shape(top, failed)
+            } else {
+                forced::solve(top, 0, failed)
+            };
+            let got = measure();
+            assert_eq!(got[top][0], FaceDistance::NotMeasured);
+            for (f, row) in got.iter().enumerate().filter(|(f, _)| *f != top) {
+                assert_eq!(*row, rows[f], "face {f}");
+            }
+        }
     }
 
     /// [`nearest_face_distances`] on a 10 × 20 × 30 box: outside it, a point's distance is the
