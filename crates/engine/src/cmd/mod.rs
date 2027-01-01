@@ -477,6 +477,7 @@ pub(crate) use script::recorded_step_params;
 pub(crate) use script::step_params;
 mod package_flatten;
 mod panels;
+mod parameter_goal;
 mod parameter_sweep;
 mod parameters;
 mod plastic;
@@ -1221,6 +1222,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(script::COMMANDS.iter());
     v.extend(parameters::COMMANDS.iter());
     v.extend(parameter_sweep::COMMANDS.iter());
+    v.extend(parameter_goal::COMMANDS.iter());
     v.extend(file::COMMANDS.iter());
     v.extend(file_library::COMMANDS.iter());
     v.extend(file_locks::COMMANDS.iter());

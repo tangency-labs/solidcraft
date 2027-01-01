@@ -176,6 +176,7 @@ pub mod net_edits;
 pub mod new_design;
 pub mod notes;
 pub mod panels;
+pub mod parameter_goal;
 pub mod parameter_sweep;
 pub mod parameters;
 pub mod parting_draft;

@@ -268,6 +268,39 @@ to another dimension.
 sketch named `Base plate`, `base_plate_length` becomes `sketch_base_plate_length`. A name that
 already starts with `sketch`, such as `sketch1_length`, stays as it is.
 
+## Finding the value that gives a mass, a volume or a measurement
+
+When you know the result you need but not the size that gives it (a tube of 900 g, a gap of 2 mm),
+let SolidCraft look for the size:
+
+1. In Change Parameters, open the parameter's **…** menu and choose **Find Value…**.
+2. Choose the **Goal**: the mass or the volume of all bodies or of one, or a
+   measurement kept with the design.
+3. Type the **Target**, and the **Smallest value** and **Largest value** the parameter may have. A
+   box takes any unit of its kind: `900 g` or `0.9 kg`.
+4. Give a **Step** if the value has to be easy to make. With `0.1 mm` only multiples of 0.1 mm are
+   tried, and the nearest one is the answer. A count, such as how many holes a pattern has, needs a
+   step of 1.
+5. Choose **Find**. SolidCraft rebuilds a copy of the design at each value it tries and gets closer
+   each time. **Cancel** stops it.
+6. **Apply** sets the parameter to the value found, as one step to undo. A formula in the parameter
+   is replaced by the value. Until then the design isn't changed.
+
+Find Value isn't in the web version, where a search could not be stopped.
+
+If no value tried gives the target, the window says so and shows the nearest. A value at which a
+feature fails doesn't count, nor one at which a joint or a sketch no longer holds, and the window
+names what failed. If a feature fails at every value, repair or suppress it first. At most 40 values
+are tried. Where a result rises and falls again over the range, one of the values that fit is given:
+narrow the range to get another.
+
+Scripts and agents use `inspect.parameter_goal`. The values are numbers in the parameter's own unit,
+and the target is in g, mm³, mm, mm² or degrees:
+
+```json
+{"command": "inspect.parameter_goal", "params": {"parameter": "Wall", "from": 1, "to": 4, "goal": "mass", "item": "Tube", "target": 900, "step": 0.1}}
+```
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a

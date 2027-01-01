@@ -125,6 +125,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.parameter_goal",
+            reason: "Find Value in the Parameters window calls it with what is typed there",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "measurement.add",
             reason: "keeps a measurement of the items given",
         })

@@ -52,7 +52,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 type Frame = (Vec3, Vec3);
 
 /// What the design looks like at one value.
-struct Look {
+pub(super) struct Look {
     errors: BTreeMap<u64, (String, String)>,
     warnings: BTreeMap<u64, (String, String)>,
     /// Per joint: its name, its two origins (none: not found, with why).
@@ -64,7 +64,7 @@ struct Look {
     sketches: BTreeMap<u64, (String, Vec3, Vec<String>, Vec<String>)>,
 }
 
-fn look(s: &Session) -> Look {
+pub(super) fn look(s: &Session) -> Look {
     let st = s.model.state();
     let mut errors = BTreeMap::new();
     let mut warnings = BTreeMap::new();
@@ -110,7 +110,7 @@ fn degrees(a: Vec3, b: Vec3) -> Option<f64> {
 }
 
 /// What changed from `base` (the design as it is) to `at` (at one value).
-fn compare(base: &Look, at: &Look) -> SweepChanges {
+pub(super) fn compare(base: &Look, at: &Look) -> SweepChanges {
     let failed = at
         .errors
         .iter()

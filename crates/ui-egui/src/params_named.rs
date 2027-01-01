@@ -731,6 +731,10 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     if !r.group.is_empty() {
         items.push(ui_kit::Item::action("show_model", tr!("parameters.redesign.show_model"), "select"));
     }
+    // On the web nothing runs beside the window, so a search could not be stopped.
+    if !r.read_only && !is_text_param(r) && !cfg!(target_arch = "wasm32") {
+        items.push(ui_kit::Item::action("find_value", tr!("parameters.goal.menu"), "params"));
+    }
     if r.source != "user" {
         items.push(ui_kit::Item::action("demote", tr!("parameters.redesign.demote"), "rename"));
     } else {
@@ -811,6 +815,7 @@ pub(super) fn row_menu(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDial
     if let Some(picked) = picked {
         match picked.id.as_str() {
             "show_model" => show_feature(app, &r.group),
+            "find_value" => d.goal = Some(super::goal::FindValue::new(app, r)),
             "demote" => d.redesign.demote = Some(r.name.clone()),
             "delete" => d.error = app.run("parameters.delete", json!({"name":r.name})).err(),
             "before" | "after" => {
