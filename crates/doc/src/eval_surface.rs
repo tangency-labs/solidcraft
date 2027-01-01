@@ -349,10 +349,20 @@ pub(super) fn eval(
             if made.is_empty() {
                 return Err(DocError::Invalid("a patch needs a sketch region, a 3D sketch loop, or a loop of edges".into()));
             }
-            for (k, (b, rim_anchor)) in made.into_iter().enumerate() {
-                let name = new_name(st, f, k);
-                let tangent_corners = tangent_corners.get(k).copied().unwrap_or(0);
+            // Each fill has the name slot of its pick (#42077), and takes its tangent corners along.
+            tangent_corners.resize(made.len(), 0);
+            let made: Vec<_> = made.into_iter().zip(tangent_corners).collect();
+            let picked = crate::pick_slots::of_profiles(st, f, made.len());
+            let (made, slots) = match &picked {
+                Some(picked) => picked.sorted(made),
+                None => (made, Vec::new()),
+            };
+            for (k, ((b, rim_anchor), tangent_corners)) in made.into_iter().enumerate() {
+                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
                 st.bodies.push(ModelBody { rim_anchor, tangent_corners, ..ModelBody::traced_new(name, numbered(b), f.id) });
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             Ok(())
         }
@@ -1574,8 +1584,14 @@ pub(super) fn eval(
                 }
             };
             let count = pieces.len();
+            // Each face has the name slot of its pick (#42077).
+            let picked = crate::pick_slots::of_faces(&mb.body, f, count);
+            let (pieces, slots) = match &picked {
+                Some(picked) => picked.sorted(pieces),
+                None => (pieces, Vec::new()),
+            };
             for (k, piece) in pieces.into_iter().enumerate() {
-                let name = new_name(st, f, k);
+                let name = new_name(st, f, slots.get(k).copied().unwrap_or(k));
                 // Keep each unstitched face in the source body's component and frame so
                 // unstitching (and re-stitching) doesn't pull a subcomponent body to root.
                 let mut out = ModelBody::traced_new(name, source.then(piece), f.id);
@@ -1583,6 +1599,9 @@ pub(super) fn eval(
                 out.transferred = mb.transferred || mb.component != f.component;
                 out.source_transform = mb.source_transform.clone();
                 st.bodies.push(out);
+            }
+            if let Some(picked) = picked {
+                picked.note(f, st);
             }
             // Keep the unstitched pieces at the source body's slot so re-stitching them
             // preserves the body's rank in `st.bodies`.

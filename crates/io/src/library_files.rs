@@ -4,9 +4,25 @@ use std::path::Path;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn transfer(source: &str, destination: &str, original: &[u8], contents: &[u8], moving: bool) -> std::io::Result<()> {
+    transfer_with_options(source, destination, original, contents, moving, false)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn transfer_with_options(
+    source: &str,
+    destination: &str,
+    original: &[u8],
+    contents: &[u8],
+    moving: bool,
+    create_folders: bool,
+) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind, Write};
     crate::vfs::check(source)?;
-    crate::vfs::check(destination)?;
+    if create_folders {
+        crate::vfs::check_new(destination)?;
+    } else {
+        crate::vfs::check(destination)?;
+    }
     let source = Path::new(source);
     let destination = Path::new(destination);
     if !std::fs::symlink_metadata(source)?.file_type().is_file() {
@@ -58,6 +74,9 @@ pub fn transfer(source: &str, destination: &str, original: &[u8], contents: &[u8
         }
     }
     let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if create_folders {
+        crate::vfs::create_new_dir_all(&parent.to_string_lossy())?;
+    }
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(contents)?;
     temporary.as_file().set_permissions(std::fs::metadata(source)?.permissions())?;
@@ -85,6 +104,11 @@ pub fn transfer(source: &str, destination: &str, original: &[u8], contents: &[u8
 
 #[cfg(target_arch = "wasm32")]
 pub fn transfer(_: &str, _: &str, _: &[u8], _: &[u8], _: bool) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Local file management requires the desktop app"))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn transfer_with_options(_: &str, _: &str, _: &[u8], _: &[u8], _: bool, _: bool) -> std::io::Result<()> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "Local file management requires the desktop app"))
 }
 

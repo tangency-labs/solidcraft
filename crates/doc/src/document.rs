@@ -97,6 +97,23 @@ impl RibEndMode {
     }
 }
 
+/// Where a drafted wall has the thickness it is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessAt {
+    /// Where it is drawn.
+    #[default]
+    Sketch,
+    /// On the flat face of the part it stands on.
+    Support,
+}
+
+impl RibThicknessAt {
+    fn is_sketch(&self) -> bool {
+        *self == Self::Sketch
+    }
+}
+
 /// An ordered set of planes and the piece to retain in a body trim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrim {
@@ -224,6 +241,8 @@ pub enum PlaneRef {
     AxisPoint { axis: Box<GeoRef>, point: Box<GeoRef> },
     /// Through three points.
     ThreePoints { a: Box<GeoRef>, b: Box<GeoRef>, c: Box<GeoRef> },
+    /// Nearest three or more points (least squares), points of a scan among them (#32190).
+    BestFit { points: Vec<GeoRef> },
     /// Tangent to a face (cylinder, cone, sphere, torus) where the point `at` lies over it. With
     /// a `reference` (a plane or planar face), it touches where the face turns towards the
     /// reference instead, turned by `angle` about the face's axis, on the side of `at` (#8822).
@@ -242,10 +261,13 @@ pub enum PlaneRef {
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
-    /// all of them (#26900).
+    /// all of them (#26900). `distance` (a length, either sign) goes on from there along the path
+    /// (#14695).
     AlongPath {
         path: Box<GeoRef>,
         t: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance: Option<Expr>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
         /// The plane lies along the path instead of across it: it holds the path's tangent and
@@ -259,8 +281,14 @@ pub enum PlaneRef {
     Perpendicular { plane: Box<GeoRef>, line: Box<GeoRef> },
     /// Through a picked point, square to a straight edge (or line, axis): with the point on the
     /// line, Plane Along Path at that position; with it off the line, the plane keeps the line's
-    /// direction and passes through the point.
-    SquareToLine { line: Box<GeoRef>, point: Box<GeoRef> },
+    /// direction and passes through the point. `distance` (a length, either sign) moves it from
+    /// the point along the line (#14695).
+    SquareToLine {
+        line: Box<GeoRef>,
+        point: Box<GeoRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        distance: Option<Expr>,
+    },
     /// A planar body face. Certified attachments resolve only their exact source and report
     /// an error when it is lost; `plane` then supplies a repair guide. Legacy references without
     /// an anchor try the persistent `name`, then the nearest parallel face at `at`, and retain
@@ -436,6 +464,29 @@ pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
 }
 
 impl ProfileSel {
+    /// How many profiles this names one by one, a curve loop or a boundary each; `None` for a rule
+    /// over the whole sketch, and for picks by index or point, whose list changes with the sketch.
+    pub(crate) fn pick_count(&self) -> Option<usize> {
+        match self {
+            Self::Curves { loops, .. } => Some(loops.len()),
+            Self::SidedCurves { loops } => Some(loops.len()),
+            Self::WholeBoundaries { profiles } => Some(profiles.len()),
+            Self::Mixed { picks } => Some(picks.len()),
+            _ => None,
+        }
+    }
+
+    /// Whether this names the profiles `first` names, in the same places, and perhaps more after them.
+    pub(crate) fn starts_with(&self, first: &Self) -> bool {
+        match (self, first) {
+            (Self::Curves { loops, .. }, Self::Curves { loops: first, .. }) => loops.starts_with(first),
+            (Self::SidedCurves { loops }, Self::SidedCurves { loops: first }) => loops.starts_with(first),
+            (Self::WholeBoundaries { profiles }, Self::WholeBoundaries { profiles: first }) => profiles.starts_with(first),
+            (Self::Mixed { picks }, Self::Mixed { picks: first }) => picks.starts_with(first),
+            _ => self == first,
+        }
+    }
+
     /// Whether this is the default pick, with or without its twice-covered regions.
     pub fn is_drawn_material(&self) -> bool {
         matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
@@ -3301,6 +3352,10 @@ pub enum FeatureKind {
         /// The draft pull direction. By default the pull points back from the part toward the sketch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pull: Option<Dir>,
+        /// Where the drafted wall has its `thickness`. Ribs saved before this option have it at the
+        /// sketch (#36517).
+        #[serde(default, skip_serializing_if = "RibThicknessAt::is_sketch")]
+        thickness_at: RibThicknessAt,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -6511,7 +6566,7 @@ pub struct LoftConnectorPoint {
 /// without it: the direction it leaves in turned by `angle` (degrees, within 85 either way;
 /// positive from the section plane's normal towards the outside of the section) and its pull
 /// scaled by `strength` (above 0, below 3). Angle 0 and strength 1 is the loft without it, which
-/// a feature saves as no value.
+/// a feature saves as no value. An end whose `continuity` is above g0 takes a strength alone.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LoftEndLeave {
     pub angle: f64,
@@ -8294,6 +8349,13 @@ pub struct Feature {
     /// one after another too, see `eval::joined_name_places`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_by_place: bool,
+    /// Each body of this Extrude, Patch or Extract Faces has the name slot of the pick it comes from,
+    /// and a pick that makes no body leaves its slot empty (`pick_slots`, #42077), so the later
+    /// bodies keep their names. The session sets it once every pick makes a body of its own: named by
+    /// pick or counted, the bodies then have the same names. Without it (saved before then, or a pick
+    /// that makes no body of its own since the start) the bodies are counted as they come out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_by_pick: bool,
     /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
     /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
@@ -8514,6 +8576,7 @@ impl Feature {
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. A copied Frame Member
     /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole.
+    /// With `names_by_pick`, a pick that makes no body leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
@@ -8521,6 +8584,7 @@ impl Feature {
             | FeatureKind::FrameJointPlate { .. }
             | FeatureKind::FrameMember { .. }
             | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
+            _ if self.names_by_pick => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -8552,7 +8616,7 @@ impl Feature {
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
         let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
-            || (matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::FrameMember { .. }) && !left_out.is_empty());
+            || ((matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::FrameMember { .. }) || self.names_by_pick) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
@@ -9360,7 +9424,7 @@ pub struct Document {
     /// is evaluated again after a rename hands the freed name to the next body, and a script
     /// that names a body finds another one.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub reserved_body_names: std::collections::BTreeSet<String>,
+    pub reserved_body_names: crate::ReservedBodyNames,
     /// Features that keep taking the first body whose box holds a pick that names no body
     /// (`format/pending/box-pick-first-body.rs`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -12122,6 +12186,7 @@ impl Document {
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
+            names_by_pick: false,
             copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,
@@ -12802,6 +12867,7 @@ impl Document {
             | PlaneRef::TwoEdges { .. }
             | PlaneRef::AxisPoint { .. }
             | PlaneRef::ThreePoints { .. }
+            | PlaneRef::BestFit { .. }
             | PlaneRef::Tangent { .. }
             | PlaneRef::AlongPath { .. }
             | PlaneRef::Perpendicular { .. }
