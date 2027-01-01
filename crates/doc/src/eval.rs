@@ -7623,7 +7623,9 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     // holds, and the mark goes only where it changes nothing (`Document::with_sheet_bodies`).
     let definition;
     // The grids its copies had count only where they number a copy otherwise (`kept_apart`).
+    // The shapes of picked edges are only drawn.
     let f = if f.requested_body_names.is_empty()
+        && f.edge_refs.iter().all(|r| r.shape.is_empty())
         && f.requested_kept_names.is_empty()
         && f.copy_places.is_empty()
         && !f.sheet_by_order
@@ -7636,6 +7638,7 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
             feature.requested_body_names.clear();
             feature.requested_kept_names.clear();
             feature.copy_places.clear();
+            feature.edge_refs.iter_mut().for_each(|r| r.shape.clear());
             feature.sheet_by_order = false;
             feature.inactive_pattern_pieces = None;
             feature
@@ -21893,15 +21896,66 @@ pub struct EdgeRef {
     pub dir: Vec3,
     pub min: Vec3,
     pub max: Vec3,
+    /// The edge as a line of points, to draw it once it is gone ([`EdgeRef::shape_at`]): the two
+    /// ends of a straight edge, at most [`MAX_SHAPE`] points of a curved one. Display only: nothing
+    /// is found or built by it, and fingerprints leave it out ([`feature_json`]). Empty where none
+    /// was kept (`format/pending/picked-edge-shapes.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "read_shape")]
+    pub shape: Vec<Vec3>,
+}
+
+/// The most points [`EdgeRef::shape`] has: a whole circle in 32 chords.
+const MAX_SHAPE: usize = 33;
+/// The most points one feature's edges keep in all: past it the rest keep no shape, so that a blend
+/// of thousands of curved edges adds about half a megabyte to the design and no more.
+const MAX_SHAPES: usize = 20_000;
+
+/// A saved [`EdgeRef::shape`]; none for one this build would not have saved.
+fn read_shape<'de, D: serde::Deserializer<'de>>(from: D) -> std::result::Result<Vec<Vec3>, D::Error> {
+    let shape = Vec::<Vec3>::deserialize(from)?;
+    let sound = (2..=MAX_SHAPE).contains(&shape.len()) && shape.iter().all(|p| p.is_finite());
+    Ok(if sound { shape } else { Vec::new() })
+}
+
+/// [`EdgeRef::shape`] of edge `e`, from points on its exact curve, to 1e-5 mm. `size` is its body's.
+fn edge_shape(query: &kernel::query::Query<'_>, e: usize, straight: bool, size: f64) -> Vec<Vec3> {
+    let mut points = query.edge_points(e, size).unwrap_or_default();
+    if !straight {
+        // Again as finely as the edge's own reach asks for: it may be a small hole in a large body.
+        let reach = points.first().map_or(0.0, |(_, a)| points.iter().map(|(_, p)| p.dist(*a)).fold(0.0, f64::max));
+        points = query.edge_points(e, reach * 5e-3).unwrap_or_default();
+    }
+    let count = points.len().min(if straight { 2 } else { MAX_SHAPE });
+    if count < 2 {
+        return Vec::new();
+    }
+    let round = |v: f64| (v * 1e5).round() / 1e5 + 0.0;
+    // Evenly out of all of them, the first and the last among them.
+    let picked = (0..count).filter_map(|i| points.get(i * (points.len() - 1) / (count - 1)));
+    let shape: Vec<Vec3> = picked.map(|(_, p)| Vec3::new(round(p.x), round(p.y), round(p.z))).collect();
+    if shape.iter().all(|p| p.is_finite()) { shape } else { Vec::new() }
 }
 
 impl EdgeRef {
     /// The slot of a pick of which no place is kept, in a list with one a pick.
-    pub const NONE: EdgeRef = EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ZERO };
+    pub const NONE: EdgeRef = EdgeRef { dir: Vec3::ZERO, min: Vec3::ZERO, max: Vec3::ZERO, shape: Vec::new() };
 
     /// Whether a place is kept: a body with an edge has a box.
     pub fn is_kept(&self) -> bool {
         self.min != self.max
+    }
+
+    /// The shape kept of the edge picked at `p`. None where `p` is not by it: a feature pasted or
+    /// moved into another frame takes its picks along, and what it keeps of their edges stays.
+    pub fn shape_at(&self, p: Vec3) -> &[Vec3] {
+        let mut around = solidcraft_geom::Aabb3::EMPTY;
+        self.shape.iter().for_each(|q| around.add(*q));
+        if around.inflated(self.slack()).contains(p) { &self.shape } else { &[] }
+    }
+
+    /// How far a pick may lie off its edge or its body's box.
+    fn slack(&self) -> f64 {
+        ((self.max - self.min).len() * 1e-2).max(1e-3)
     }
 }
 
@@ -21950,13 +22004,14 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
 /// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge a blend
 /// takes at each pick ([`kernel::blend_edges`], the edge [`edge_names_for`] names) when its curve
 /// is one straight line ([`kernel::datum::edge_line`], what the references are read back with),
-/// else zero. A pick the blend finds no edge for has no direction. Nothing is read off a display
-/// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
+/// else zero, and its shape. A pick the blend finds no edge for has neither. Nothing is read off a
+/// display mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
 /// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
     let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
     let mut done: Vec<usize> = Vec::new();
+    let mut room = MAX_SHAPES;
     for &ti in &on {
         if done.contains(&ti) {
             continue;
@@ -21972,10 +22027,16 @@ pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
             // One pick with no edge refuses them all: each of the others still has its edge.
             Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
         };
+        let query = edges.iter().any(Option::is_some).then(|| kernel::query::Query::of(&b.body));
         for (i, e) in idx.into_iter().zip(edges) {
             let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+            let shape = match (&query, e) {
+                (Some(query), Some(e)) if room >= MAX_SHAPE => edge_shape(query, e, dir != Vec3::ZERO, bb.diagonal()),
+                _ => Vec::new(),
+            };
+            room = room.saturating_sub(shape.len());
             if let Some(slot) = out.get_mut(i) {
-                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max, shape });
             }
         }
     }
@@ -22304,7 +22365,7 @@ pub fn blend_target(state: &ModelState, body: &Option<crate::BodyName>, edges: &
 /// Whether `p` lies in the bounding box a reference recorded (with a little slack): an edge
 /// picked on a body lies in that body's box.
 fn in_ref_box(r: &EdgeRef, p: Vec3) -> bool {
-    let slack = ((r.max - r.min).len() * 1e-2).max(1e-3);
+    let slack = r.slack();
     (r.min.x - slack..=r.max.x + slack).contains(&p.x)
         && (r.min.y - slack..=r.max.y + slack).contains(&p.y)
         && (r.min.z - slack..=r.max.z + slack).contains(&p.z)
@@ -50547,7 +50608,7 @@ mod chain_tests {
             overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
-        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
+        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0), shape: Vec::new() };
         doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
         doc.change_param("w", "60", Some("mm"), None).unwrap();
         let mut m = Model::new();
@@ -53027,7 +53088,7 @@ mod blend_reference_hardening_tests {
         assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
-        let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0) };
+        let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0), shape: Vec::new() };
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
         assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 
@@ -53244,6 +53305,34 @@ mod blend_reference_hardening_tests {
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
         assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
+    }
+
+    /// What is kept to draw a picked edge once it is gone: a straight edge's two ends, points round a
+    /// whole rim, and neither for a pick that has moved away from it.
+    #[test]
+    fn edge_refs_keep_the_shape_of_the_edge() {
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap(), 1));
+        // The edge x = 40, z = 10 runs over the box's whole depth, y from 0 to 30.
+        let pick = Vec3::new(40.0, 15.0, 10.0);
+        let mut refs = edge_refs(&st, &None, &[pick]);
+        refs[0].shape.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(refs[0].shape, [Vec3::new(40.0, 0.0, 10.0), Vec3::new(40.0, 30.0, 10.0)]);
+        assert_eq!(refs[0].shape_at(pick).len(), 2);
+        assert!(refs[0].shape_at(pick + Vec3::X * 200.0).is_empty());
+
+        // A hole's rim, radius 2, in a plate 1000 long: its shape is as fine as the hole is small. A
+        // chord turns a twentieth of a turn at most, so it is at most 2 r sin(9 deg) = 0.626 long.
+        let plate = kernel::box_solid(Vec3::ZERO, Vec3::new(1000.0, 30.0, 10.0)).unwrap();
+        let drill = kernel::cylinder(Vec3::new(500.0, 15.0, -1.0), Vec3::Z, 2.0, 12.0).unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Plate".into(), kernel::boolean(&plate, &drill, BoolOp::Cut).unwrap().unwrap(), 1));
+        let refs = edge_refs(&st, &None, &[Vec3::new(500.0, 17.0, 10.0)]);
+        let shape = &refs[0].shape;
+        assert!((11..=MAX_SHAPE).contains(&shape.len()), "{shape:?}");
+        let centre = Vec3::new(500.0, 15.0, 10.0);
+        assert!(shape.iter().all(|p| p.z == 10.0 && (p.dist(centre) - 2.0).abs() < 2e-5), "{shape:?}");
+        assert!(shape.windows(2).all(|w| w[0].dist(w[1]) < 0.627), "{shape:?}");
     }
 }
 

@@ -4376,6 +4376,16 @@ mod tests {
             let check = |h: &Harness, lit: [bool; 2], when: &str| {
                 let marks = crate::lost_edges::shown(&h.app);
                 assert_eq!(marks.len(), 2, "moved {moved}, {when}: {marks:?}");
+                // The whole of each: the lug is 10 high and 20 wide, and its corner runs from the floor to its top.
+                let whole = [[corner + Vec3::Z * -5.0, corner + Vec3::Z * 5.0], [far + Vec3::Y * -10.0, far + Vec3::Y * 10.0]];
+                for (mark, [from, to]) in marks.iter().zip(whole) {
+                    let [a, b] = mark.shape[..] else { panic!("moved {moved}, {when}: {mark:?}") };
+                    let off = (a.dist(from) + b.dist(to)).min(a.dist(to) + b.dist(from));
+                    assert!(off < 1e-9, "moved {moved}, {when}: {mark:?}");
+                    let proj = crate::viewport::projection(&h.app, h.app.viewport.layout.clone().unwrap().viewport);
+                    let ends = [a, b].map(|p| proj.to_screen(p).unwrap());
+                    assert_eq!(crate::lost_edges::lines(&proj, mark), [ends.to_vec()], "moved {moved}, {when}");
+                }
                 for (mark, at, dir, lit) in [(&marks[0], corner, Vec3::Z, lit[0]), (&marks[1], far, Vec3::Y, lit[1])] {
                     assert!(mark.at.dist(at) < 1e-9, "moved {moved}, {when}: {mark:?}");
                     assert!(mark.dir.dist(dir).min(mark.dir.dist(dir * -1.0)) < 1e-9, "moved {moved}, {when}: {mark:?}");
@@ -4405,8 +4415,8 @@ mod tests {
             assert!(layout.drawable.contains(seen), "moved {moved}: at {seen:?}, under a panel: {layout:?}");
             assert!(off < layout.viewport.height() * 0.25, "moved {moved}: at {seen:?}, {off} from the middle: {layout:?}");
             // The edge was picked on a 120 x 60 x 20 part, 135.6 mm corner to corner. A tenth of that
-            // to each side is a cube whose corners are 23.5 mm from its middle: all of it is in view,
-            // and less than the block that is left, whose corners are 59.2 mm from its middle.
+            // to each side of the 20 mm edge is a box whose corners are 30.4 mm from its middle: that is
+            // in view, and less than the block that is left, whose corners are 59.2 mm from its middle.
             let half = h.app.cam.half_height();
             assert!((23.4..59.2).contains(&half), "moved {moved}: {half}");
             assert_eq!(h.app.dialog.as_ref().unwrap().missing_edges.len(), 2, "moved {moved}: the click removes nothing");
@@ -4420,7 +4430,8 @@ mod tests {
 
     /// A missing edge's dashed line reaches 30 points to each side of its mark at any depth: in a
     /// perspective view 150 mm from the target, for edges square to the view at the target, 75 mm
-    /// nearer and 300 mm farther. An edge with no saved direction has no line.
+    /// nearer and 300 mm farther. An edge with no saved direction has no line. One whose shape was saved
+    /// is drawn whole, and where it passes behind the eye each piece runs off its side of the screen.
     #[test]
     fn a_missing_edges_dashed_line_keeps_its_length_in_perspective() {
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
@@ -4432,15 +4443,24 @@ mod tests {
         }
         let proj = crate::viewport::Proj { cam, vp: cam.view_proj_bounds(1.4, &bounds), rect, bounds: None };
         for toward_eye in [0.0, 75.0, -300.0] {
-            let edge = crate::lost_edges::LostEdge { at: cam.back() * toward_eye, dir: right, lit: false };
+            let edge = crate::lost_edges::LostEdge { at: cam.back() * toward_eye, dir: right, shape: Vec::new(), lit: false };
             let at = proj.to_screen(edge.at).unwrap();
             let ends = crate::lost_edges::ends(&proj, &edge);
             assert_eq!(ends.len(), 2, "{toward_eye}");
             for end in ends {
                 assert!((end.distance(at) - 30.0).abs() < 0.01, "{toward_eye}: {}", end.distance(at));
             }
-            assert!(crate::lost_edges::ends(&proj, &crate::lost_edges::LostEdge { dir: Vec3::ZERO, ..edge }).is_empty());
+            assert_eq!(crate::lost_edges::lines(&proj, &edge).len(), 2, "{toward_eye}");
+            assert!(crate::lost_edges::lines(&proj, &crate::lost_edges::LostEdge { dir: Vec3::ZERO, ..edge }).is_empty());
         }
+        // Out from the target's right to 850 mm behind the eye, and back to the target's left.
+        let shape = vec![right * 20.0, cam.back() * 1000.0, right * -20.0];
+        let edge = crate::lost_edges::LostEdge { at: shape[0], dir: Vec3::ZERO, shape: shape.clone(), lit: false };
+        let lines = crate::lost_edges::lines(&proj, &edge);
+        let [out, back] = &lines[..] else { panic!("{lines:?}") };
+        assert_eq!((out.len(), back.len()), (2, 2), "{lines:?}");
+        assert_eq!((Some(out[0]), Some(back[1])), (proj.to_screen(shape[0]), proj.to_screen(shape[2])));
+        assert!(out[1].x > rect.right() && back[0].x < rect.left(), "{lines:?}");
     }
 
     /// #37850: an object of a pattern or a Mirror that an upstream edit removed. Four 5 x 5 x 40

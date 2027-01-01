@@ -1286,7 +1286,7 @@ pub struct PickNames {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "names_schema")]
     pub edge_names: Option<Value>,
-    /// Where each picked edge sat in its body when it was picked.
+    /// Where each picked edge sat in its body when it was picked, and its shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "edge_refs_schema")]
     pub edge_refs: Option<Value>,
@@ -1306,8 +1306,9 @@ fn edge_refs_schema(_: &mut SchemaGenerator) -> Schema {
         "type": "array",
         "items": {
             "type": "object",
-            "description": "The edge's direction (zero for a curved edge), and the corners of its body's bounding box then.",
-            "properties": {"dir": point, "min": point, "max": point},
+            "description": "The edge's direction (zero for a curved edge), the corners of its body's bounding box then, and points \
+                along the edge to draw it by (left out where none are stored).",
+            "properties": {"dir": point, "min": point, "max": point, "shape": {"type": "array", "items": point}},
             "required": ["dir", "min", "max"]
         }
     })

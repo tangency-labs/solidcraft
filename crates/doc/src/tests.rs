@@ -2662,6 +2662,39 @@ fn rounded_boxes(n: usize) -> Document {
     doc
 }
 
+/// The shape kept of a blend's edge is only drawn: a design without it (saved before) opens to the same
+/// solids with the same fingerprints and gets none, and one no build saves is dropped or refused.
+#[test]
+fn the_shape_of_a_picked_edge_changes_nothing_built() {
+    use serde_json::json;
+    let doc = rounded_boxes(1);
+    let round = doc.find_feature("Round 1").unwrap().id;
+    let shape = |doc: &Document| doc.feature(round).unwrap().edge_refs[0].shape.clone();
+    assert_eq!(shape(&doc).len(), 2);
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let at = saved["features"].as_array().unwrap().iter().position(|f| f["name"] == "Round 1").unwrap();
+    assert_eq!(shape(&crate::format::read(&saved.to_string()).unwrap()), shape(&doc));
+
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let mut older = saved.clone();
+    older["features"][at]["edge_refs"][0].as_object_mut().unwrap().remove("shape").unwrap();
+    let opened = crate::format::read(&older.to_string()).unwrap();
+    assert!(shape(&opened).is_empty() && !opened.to_json().contains("\"shape\""));
+    assert_eq!(m.own_fingerprints(&opened), m.own_fingerprints(&doc));
+    same_as_opened(&m, &opened, "without the shape");
+
+    for junk in [json!([]), json!([[1, 2, 3]]), json!(vec![[1.0, 2.0, 3.0]; 34]), json!(vec![[0.0; 3]; 100_000])] {
+        let mut file = saved.clone();
+        file["features"][at]["edge_refs"][0]["shape"] = junk;
+        assert!(shape(&crate::format::read(&file.to_string()).unwrap()).is_empty());
+    }
+    let mut file = saved.clone();
+    file["features"][at]["edge_refs"][0]["shape"] = json!([[0, 0, 0], ["far", 0, 0]]);
+    let far = file.to_string().replace("\"far\"", "1e999");
+    assert!(crate::format::read(&far).map_or(true, |doc| shape(&doc).is_empty()));
+}
+
 /// The number of a suppressed feature's stored name is not handed out: a body numbered before the
 /// feature was suppressed is not kept under it.
 #[test]
