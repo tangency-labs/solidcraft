@@ -8,7 +8,7 @@ use solidcraft_ui_egui::{SolveApp, ui_kit};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use crate::reopen::{self, Notes};
+use crate::reopen::{Notes, Shown};
 use crate::{check_download_size, design_url};
 
 type Reply = Result<(String, String, Vec<u8>), String>;
@@ -24,10 +24,8 @@ pub struct Download {
     /// The link of this page, until its design has stayed shown or could not be opened: while it is
     /// being opened, the tab's storage has a note of it (`reopen`).
     link: Option<String>,
-    /// The link's design is open.
-    shown: bool,
-    /// Since when all its parts are drawn (seconds): `None` while they are still being meshed.
-    drawn_since: Option<f64>,
+    /// The link's design, once it is open.
+    shown: Option<Shown>,
 }
 
 /// This tab's own storage, which outlives a reload. `None` when the browser blocks it: links then
@@ -92,19 +90,16 @@ impl Download {
         if let Some(link) = self.link.take() {
             change_notes(|notes| notes.end(&link));
         }
-        self.shown = false;
+        self.shown = None;
     }
 
     /// Take the note back once the design has stayed shown with all its parts: a large one is shown
-    /// early and needs more and more memory while its parts are meshed.
+    /// early and needs more and more memory while its parts are meshed. Or once it is closed.
     fn watch_shown(&mut self, app: &SolveApp, ctx: &egui::Context) {
-        if !self.shown {
-            return;
-        }
+        let Some(shown) = &mut self.shown else { return };
+        let open: Vec<u64> = solidcraft_ui_egui::documents::open_sessions(app).iter().map(|session| session.uid).collect();
         let now = ctx.input(|i| i.time);
-        if solidcraft_ui_egui::design_still_meshing(app) {
-            self.drawn_since = None;
-        } else if reopen::stayed(*self.drawn_since.get_or_insert(now), now) {
+        if shown.over(&open, app.session.uid, solidcraft_ui_egui::design_still_meshing(app), now) {
             self.finish_link();
         } else {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -225,7 +220,7 @@ impl Download {
         };
         let Some((_, path)) = self.opening.take() else { return };
         if reply["ok"].as_bool() == Some(true) {
-            self.shown = true;
+            self.shown = Some(Shown::new(app.session.uid));
         } else {
             self.finish_link();
         }

@@ -2496,7 +2496,7 @@ mod tests {
     /// the design was shown, or could not be opened, a reload opens it again as before (#45882).
     #[test]
     fn a_link_that_ended_the_page_is_not_opened_again_by_itself() {
-        use reopen::{Notes, STAYS, stayed};
+        use reopen::{Notes, STAYS, Shown};
         let link = "https://example.org/large.sc";
         let mut first = Notes::parse(None);
         assert!(!first.unfinished(link), "a first visit opens the design");
@@ -2515,9 +2515,15 @@ mod tests {
         second.end("https://example.org/small.sc");
         assert_eq!(second.text(), None, "nothing is left in the storage");
 
-        assert!(!stayed(12.0, 12.0));
-        assert!(!stayed(12.0, 12.0 + STAYS / 2.0));
-        assert!(stayed(12.0, 12.0 + STAYS));
+        let mut shown = Shown::new(7);
+        assert!(!shown.over(&[7, 8], 7, true, 0.0));
+        assert!(!shown.over(&[7, 8], 7, true, STAYS * 2.0), "its parts are still being meshed");
+        assert!(!shown.over(&[7, 8], 7, false, 12.0));
+        assert!(!shown.over(&[7, 8], 7, false, 12.0 + STAYS / 2.0));
+        assert!(!shown.over(&[7, 8], 8, false, 12.0 + STAYS), "another design is in front");
+        assert!(!shown.over(&[7, 8], 7, false, 20.0), "counted from when it is in front again");
+        assert!(shown.over(&[7, 8], 7, false, 20.0 + STAYS));
+        assert!(Shown::new(7).over(&[8], 8, true, 0.0), "it is closed");
     }
 
     #[test]
