@@ -707,6 +707,8 @@ pub struct Pending {
     /// agent (a message moved here from the startup queue); `None`: `text` itself, without its quote
     /// pills ([`typed_request`]).
     pub request: Option<String>,
+    /// Queued by an external client through `assistant.send` (not typed or edited by the person).
+    pub from_client: bool,
 }
 
 impl Pending {
@@ -919,6 +921,8 @@ pub struct AgentChat {
     steering: bool,
     /// The turn was stopped: its queue is not sent by itself.
     stopped: bool,
+    /// The turn was stopped by the person (not by `assistant.stop`).
+    stopped_by_person: bool,
     /// Why the last turn ended.
     ended: Option<String>,
     /// New chat while a message ran: its late end is not reported.
@@ -2861,7 +2865,7 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
         // Quotes are already written out. Keep the original picks until the user sends again.
         let Prompt { words: text, context } = prompt;
         chat.chips_version += 1;
-        chat.pending.insert(0, Pending { text, image, context, files, quotes: Vec::new(), request: Some(request) });
+        chat.pending.insert(0, Pending { text, image, context, files, quotes: Vec::new(), request: Some(request), from_client: false });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3467,13 +3471,13 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
         chat.chips_version += 1;
-        chat.pending.push(Pending { text, image, context, files, quotes, request: None });
+        chat.pending.push(Pending { text, image, context, files, quotes, request: None, from_client: false });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None, from_client: false });
         send_queue(app, ctx, false);
         return;
     }
@@ -3603,6 +3607,7 @@ pub fn send_now(app: &mut SolveApp, ctx: &egui::Context) {
     if app.agent_chat.state() == State::Busy {
         app.agent_chat.steering = true;
         app.agent_chat.stopped = false;
+        app.agent_chat.stopped_by_person = false;
         interrupt(app);
     } else {
         send_queue(app, ctx, false);
@@ -3679,6 +3684,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.unfinished = None;
     chat.steering = false;
     chat.stopped = false;
+    chat.stopped_by_person = false;
     chat.unread_done = false;
     chat.ended = None;
     chat.seen = None;
@@ -3926,6 +3932,7 @@ fn start_turn_with_on(
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
+    chat.stopped_by_person = false;
     chat.unread_done = false;
     chat.steering = false;
     chat.ended = None;
@@ -4067,14 +4074,27 @@ pub(crate) fn attach_dropped(app: &mut SolveApp, paths: impl Iterator<Item = std
 /// Stop: ask the agent to stop the message it is on; requests waiting for approval are declined.
 /// Messages queued meanwhile stay queued (they wait for Send).
 pub fn cancel(app: &mut SolveApp) {
+    cancel_as(app, true);
+}
+
+pub(super) fn cancel_by_client(app: &mut SolveApp) {
+    cancel_as(app, false);
+}
+
+fn cancel_as(app: &mut SolveApp, by_person: bool) {
     crate::edit_in_place::forget_after_turn(app);
     cancel_reviewed_edits(app);
-    cancel_on(&mut app.agent_chat);
+    cancel_on_as(&mut app.agent_chat, by_person);
 }
 
 fn cancel_on(chat: &mut AgentChat) {
+    cancel_on_as(chat, true);
+}
+
+pub(super) fn cancel_on_as(chat: &mut AgentChat, by_person: bool) {
     chat.steering = false;
     chat.stopped = true;
+    chat.stopped_by_person |= by_person;
     interrupt_on(chat);
 }
 
@@ -5161,7 +5181,8 @@ fn poll_background_events(
     turn_ended
 }
 
-fn after_turn_background(
+#[allow(clippy::too_many_arguments)]
+fn flush_background_queue(
     chat: &mut AgentChat,
     session: &solidcraft_engine::Session,
     cam: &solidcraft_viewport::Camera,
@@ -5169,19 +5190,11 @@ fn after_turn_background(
     entries: &[agents::Entry],
     viewport_dark: bool,
     show_grid: bool,
+    interrupted: bool,
 ) {
-    let reason = chat.ended.take().unwrap_or_default();
-    let steering = std::mem::take(&mut chat.steering);
     if chat.state() != State::Ready || chat.pending.is_empty() {
         return;
     }
-    let interrupted = if steering && !matches!(reason.as_str(), "auth" | "error") {
-        reason == "cancelled"
-    } else if !chat.stopped && reason.is_empty() {
-        false
-    } else {
-        return;
-    };
     let takes_paths = agents::pick_entry(entries, chat.agent_id.as_deref(), &preferences.agent_default).is_some_and(|e| !e.kind.is_api());
     let max = if takes_paths { attach::MAX_ON_MESSAGE } else { attach::MAX_FILES };
     chat.pending_edit = None;
@@ -5237,6 +5250,39 @@ fn after_turn_background(
     let prompt = Prompt { words, context };
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
     start_turn_with_on(chat, session, None, prompt, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE), view_png);
+}
+
+pub(super) fn send_background_queue(app: &mut SolveApp, index: usize, interrupted: bool) {
+    let viewport_dark = app.viewport_dark();
+    let show_grid = app.ui.show_grid;
+    let entries = agents::entries(app);
+    let SolveApp { docs, preferences, .. } = app;
+    let Some(slot) = docs.slot_mut(index) else { return };
+    flush_background_queue(&mut slot.agent_chat, &slot.session, &slot.cam, preferences, &entries, viewport_dark, show_grid, interrupted);
+}
+
+fn after_turn_background(
+    chat: &mut AgentChat,
+    session: &solidcraft_engine::Session,
+    cam: &solidcraft_viewport::Camera,
+    preferences: &crate::prefs::Prefs,
+    entries: &[agents::Entry],
+    viewport_dark: bool,
+    show_grid: bool,
+) {
+    let reason = chat.ended.take().unwrap_or_default();
+    let steering = std::mem::take(&mut chat.steering);
+    if chat.state() != State::Ready || chat.pending.is_empty() {
+        return;
+    }
+    let interrupted = if steering && !matches!(reason.as_str(), "auth" | "error") {
+        reason == "cancelled"
+    } else if !chat.stopped && reason.is_empty() {
+        false
+    } else {
+        return;
+    };
+    flush_background_queue(chat, session, cam, preferences, entries, viewport_dark, show_grid, interrupted);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {

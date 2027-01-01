@@ -4015,14 +4015,7 @@ fn conversation_in_viewport(
         }
     }
     if let Some((n, text)) = edit_done {
-        if let (Some(text), Some(p)) = (text.filter(|t| !t.trim().is_empty()), chat.pending.get_mut(n)) {
-            p.text = text;
-            // The words were edited: they are what is asked now.
-            p.request = None;
-            p.regroup();
-            chat.chips_version += 1;
-        }
-        chat.pending_edit = None;
+        finish_pending_edit(chat, n, text);
     }
     if let Some(n) = remove {
         chat.actions.push(PanelAction::RemovePending(n));
@@ -4055,6 +4048,20 @@ fn conversation_in_viewport(
         chat.actions.push(PanelAction::ShowModelChanges(n));
     }
     prose_rects
+}
+
+/// Apply or cancel an in-window edit of queued message `n`. Saving non-empty edited words clears
+/// `from_client`, because the text now belongs to the person using SolidCraft.
+pub(super) fn finish_pending_edit(chat: &mut AgentChat, n: usize, text: Option<String>) {
+    if let (Some(text), Some(p)) = (text.filter(|t| !t.trim().is_empty()), chat.pending.get_mut(n)) {
+        p.text = text;
+        // The words were edited: they are what is asked now, and belong to the person.
+        p.request = None;
+        p.from_client = false;
+        p.regroup();
+        chat.chips_version += 1;
+    }
+    chat.pending_edit = None;
 }
 
 /// A new chat's short introduction and the hint to type in the message box, at the bottom of the

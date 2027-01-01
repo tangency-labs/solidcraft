@@ -604,7 +604,7 @@ saying they need the desktop app. Confined clients cannot start persistent `them
 ### Delegating to the per-tab Assistant
 
 A harness can hand small local CAD work to the desktop app's built-in Assistant (one conversation
-per design tab) and read back what it did. Six tools, for external clients connected to the
+per design tab) and read back what it did. Seven tools, for external clients connected to the
 desktop app only:
 
 - `assistant_list {}` lists the tabs this client may use, each with `document` (the design's id),
@@ -627,6 +627,15 @@ desktop app only:
   the agent first when it is not running. It returns at once with a `status`; wait for completion
   with `assistant_wait` or read the outcome with `assistant_read`. A lost reply is never sent again
   by the server, so read the conversation before sending twice.
+- `assistant_send_now {document?}` force-sends queued messages, as the Send now button does:
+  interrupts/steers the running turn when `Busy` (`status: "steering"`) or flushes held queued
+  messages immediately when `Ready` (`status: "started"`). Refuses when the queue is empty, when
+  any waiting message was not queued by an external client (the person must send or clear it
+  first), after the person stopped the Assistant, while the person is editing a queued message,
+  while sign-in is required, when not ready (`Starting`, `Off`, `Exited` or `Failed`), while
+  another message already waits to start a `Ready` turn, for a tab that doesn't own the shared
+  conversation, or for the shared conversation's owner tab when it is behind the shown tab. A
+  lost reply is never sent again by the server.
 - `assistant_stop {document?}` stops the running turn, as the Stop button does. A lost reply is
   never sent again by the server so a stale stop cannot cancel a later turn.
 - `assistant_reset {document?, agent?}` stops any running turn, declines pending approvals and
@@ -662,7 +671,7 @@ Headless servers return an error saying they need the desktop app.
 
 Each tool says what it may do, for clients that ask before running tools (or auto-approve on
 these hints). `list_commands`, `describe_command`, `find_commands`, `inspect_design`, `measure`, `body_topology`,
-`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send`, `assistant_stop` and `assistant_reset`
+`skill_reference`, `crash_reports`, `assistant_list`, `assistant_read`, `assistant_wait`, `pending` and `running` are read-only. `assistant_send`, `assistant_send_now`, `assistant_stop` and `assistant_reset`
 change the app (not read-only, not destructive). `set_parameter`, `undo` and `redo`
 change the design undoably, and so does `check_parameters` (it changes the design and puts it back:
 not read-only, not destructive). `new_design` replaces it when it is saved or empty, or without the desktop app (destructive). `documents` and `quit_app` are also destructive because forced closes can discard unsaved work.
