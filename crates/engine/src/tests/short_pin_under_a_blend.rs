@@ -399,6 +399,71 @@ fn a_covered_block_s_u_shaped_bore_stays_open() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// #40740: a boss 3 square whose top is 0.5 over the floor, 1.5 to 4.5 from the wall, under a round of
+/// 8 that covers it, with a bore from 1 below the part right up through it: a square 1.2 wide in the
+/// boss's middle, an L of two slots 2 long and 0.4 wide, and a U of three. The middle of the L's box
+/// and of the U's lies in the boss, not in the bore, so the bore above the floor and the one below it
+/// were taken for two holes and the round closed it above the floor, as it had not done before.
+/// By hand, for the L: the plate and the step are 12000 + 4800, and the round adds
+/// `40 * 8^2 * (1 - pi/4)` = 549.381. The hole beside the boss, 3 wide and 6 to 10 from the wall, takes
+/// 48 from the plate and 0.505 from the round, 8 from the wall at its end: 17300.876. The L has an area
+/// of 1.44, so it takes 14.4 from the plate, and from the round above it, `8 - sqrt(64 - (8 - y)^2)`
+/// high at `y` from the wall, 2 wide from 3.6 to 4 and 0.4 wide from 2 to 3.6, 2.203: 17284.273. The
+/// U's third slot takes 0.64 more in area and its 0.4 from 2 to 3.6 under the round again; the
+/// square, 2.4 to 3.6 from the wall, has the L's area.
+#[test]
+fn a_covered_boss_s_square_l_and_u_shaped_bores_stay_open_with_their_volumes() {
+    /// A cut's corner and its length and width.
+    type Cut = ([f64; 2], [f64; 2]);
+    // the round's height over the floor, summed from `from` to `to` off the wall
+    let strips = 20_000_u32;
+    let under_round = |from: f64, to: f64| -> f64 {
+        let step = (to - from) / f64::from(strips);
+        (0..strips)
+            .map(|i| {
+                let in_from_end = 8.0 - (from + (f64::from(i) + 0.5) * step);
+                (8.0 - (64.0 - in_from_end * in_from_end).sqrt()) * step
+            })
+            .sum()
+    };
+    let no_bore = 12_000.0 + 4_800.0 + 40.0 * 64.0 * (1.0 - PI / 4.0) - 48.0 - 3.0 * under_round(6.0, 8.0);
+    let slot_to_the_wall = 0.4 * under_round(2.0, 3.6);
+    let l = 14.4 + 2.0 * under_round(3.6, 4.0) + slot_to_the_wall;
+    // each bore: its cuts, what it takes by hand, and the volume it is to leave
+    let along: Cut = ([9.0, -14.0], [2.0, 0.4]);
+    let (first, second): (Cut, Cut) = (([9.0, -14.0], [0.4, 2.0]), ([10.6, -14.0], [0.4, 2.0]));
+    let cases: [(&str, &[Cut], f64, f64); 3] = [
+        ("square", &[([9.4, -13.6], [1.2, 1.2])], 14.4 + 1.2 * under_round(2.4, 3.6), 17_283.926),
+        ("L", &[along, first], l, 17_284.273),
+        ("U", &[along, first, second], l + 6.4 + slot_to_the_wall, 17_276.624),
+    ];
+    // every case is run, so that one run shows all that fail
+    let mut wrong = Vec::new();
+    for (what, cuts, bore, listed) in cases {
+        let want = no_bore - bore;
+        if (want - listed).abs() >= 1e-3 {
+            wrong.push(format!("{what}: {want} by hand against {listed}"));
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [8.5, -14.5, 9], "length": 3, "width": 3, "height": 1.5, "operation": "join"}));
+        for &([x, y], [length, width]) in cuts {
+            run(&mut s, "solid.box", json!({"corner": [x, y, -1], "length": length, "width": width, "height": 40, "operation": "cut"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -20, 6], "length": 3, "width": 4, "height": 40, "operation": "cut"}));
+        if let Err(e) = s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 8})) {
+            wrong.push(format!("{what}: {e}"));
+            continue;
+        }
+        let made = volume(&mut s);
+        if (made - want).abs() >= 1e-5 || made.is_nan() {
+            wrong.push(format!("{what}: {made} against {want} ({listed})"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The 16 chamfers of #39830: 4 and 5, over a tube 0.1 and 0.4 high whose bore ends from 0 to 3 below
 /// the floor. By hand: the step with its whole chamfer, `d^2 / 2` in section, less the hole 3 wide and
 /// 2.5 deep that crosses its far side (the chamfer stands up to 0.5 over it), and less the bore, up to
