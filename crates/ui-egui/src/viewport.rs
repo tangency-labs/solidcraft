@@ -10202,14 +10202,26 @@ pub(crate) struct FaceMeasures {
     beside: std::sync::atomic::AtomicBool,
     /// The bodies to measure, each with its chord tolerance, the last asked for at the end.
     asked: std::sync::Arc<std::sync::Mutex<Vec<(solidcraft_engine::doc::ModelBody, f64)>>>,
-    /// How many were measured so far: part of the highlight's key.
+    /// How many were measured so far.
     done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// `done` as [`refresh_highlight`] began. The highlight's key holds this count, not the one
+    /// now: a body measured while the highlight is built may be missing from it.
+    seen: usize,
 }
 
 impl FaceMeasures {
     /// Whether bodies wait for a thread to measure them.
     pub(crate) fn waiting(&self) -> bool {
         self.asked.lock().is_ok_and(|asked| !asked.is_empty())
+    }
+
+    /// Whether a body was measured since the highlight drawn now was begun.
+    pub(crate) fn measured_since(&self) -> bool {
+        self.measured() != self.seen
+    }
+
+    fn measured(&self) -> usize {
+        self.done.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The work of that thread: every body asked for, also those asked for meanwhile, the last
@@ -12174,7 +12186,7 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
 /// again as a thread has them worked out ([`crate::timeline::name_followed`],
 /// [`crate::timeline::measure_followed`]), under a pointer that does not move.
 pub(crate) fn followed_names_known(app: &SolveApp) -> (usize, usize) {
-    (hovered_names_known(app), app.viewport.face_measures.done.load(std::sync::atomic::Ordering::Acquire))
+    (hovered_names_known(app), app.viewport.face_measures.seen)
 }
 
 fn hovered_names_known(app: &SolveApp) -> usize {
@@ -12410,6 +12422,7 @@ fn lit_blocks(hl: &GpuScene) -> std::collections::HashSet<u64> {
 /// Build the highlight over the model scene keyed `model_key` and hand it to the renderer, when it
 /// is not the one it has.
 fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
+    app.viewport.face_measures.seen = app.viewport.face_measures.measured();
     let routes = shown_route_lines(app);
     let key = highlight_key_with_projection_and_scene(app, model_key, &routes, || proj);
     if key == app.viewport.hl_key {
@@ -12420,6 +12433,10 @@ fn refresh_highlight(app: &mut SolveApp, model_key: u64, proj: Proj) {
     beside.store(!cfg!(target_arch = "wasm32"), std::sync::atomic::Ordering::Relaxed);
     let (hl, follows_view) = build_highlight_with_projection(app, &routes, Some(proj));
     beside.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    if tests::MEASURED_WHILE_BUILT.take() {
+        app.viewport.face_measures.work()();
+    }
     drop(routes);
     // The key hashes the view only while the highlight follows it: keep the key of what was built.
     let key = if follows_view == app.viewport.hl_follows_view {
@@ -24332,6 +24349,51 @@ mod tests {
         let key = h.app.viewport.hl_key;
         highlight_frame(&mut h.app);
         assert_eq!(h.app.viewport.hl_key, key, "a still view keeps the highlight");
+    }
+
+    /// The thread can be done before the view asks whether it is at work: the view still draws
+    /// again, or the faces would stay unlit until something else moved.
+    #[test]
+    fn faces_measured_before_the_view_asks_still_draw_again() {
+        let (mut h, id) = joined_pin();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        let (key, proj) = (scene_key(&h.app), display_proj(&h.app));
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(window_highlight(&h.app)[0].is_empty(), "no face is lit before it is known");
+        h.app.viewport.face_measures.work()();
+        assert!(!h.app.viewport.face_measures.waiting() && !crate::timeline::naming_at_work(), "all measured, no thread at work");
+        assert!(crate::timeline::measure_followed(&h.app), "the view draws again");
+        let proj = display_proj(&h.app);
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(!window_highlight(&h.app)[0].is_empty(), "with the faces lit");
+        assert!(!crate::timeline::measure_followed(&h.app), "and then rests");
+    }
+
+    std::thread_local! {
+        /// The next [`refresh_highlight`] has the bodies it asks for measured before it ends.
+        pub(super) static MEASURED_WHILE_BUILT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A dashed axis comes into the highlight, so its key is made again after it is built. Faces
+    /// measured in between are not in that highlight: the next frame builds it with them.
+    #[test]
+    fn faces_measured_while_the_highlight_is_built_are_lit_in_the_next() {
+        let (mut h, id) = joined_pin();
+        h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,40]},"b":{"point":[20,0,40]},"name":"Edge"})).unwrap();
+        h.app.session.selection = vec![Sel::Feature { id }];
+        assert!(!h.app.viewport.hl_follows_view);
+        MEASURED_WHILE_BUILT.set(true);
+        let (key, proj) = (scene_key(&h.app), display_proj(&h.app));
+        refresh_highlight(&mut h.app, key, proj);
+        assert!(h.app.viewport.hl_follows_view, "the axis came: the key was made again");
+        assert!(!h.app.viewport.face_measures.waiting(), "all measured meanwhile");
+        assert!(window_highlight(&h.app)[0].is_empty(), "too late for this highlight");
+        assert!(crate::timeline::measure_followed(&h.app), "the view draws again");
+        let proj = display_proj(&h.app);
+        refresh_highlight(&mut h.app, key, proj);
+        let lit = window_highlight(&h.app);
+        assert!(!lit[0].is_empty(), "the next highlight has the faces");
+        assert!(lit == whole_highlight(&h.app), "the same picture as when the window waits");
     }
 
     /// #34268: after each change, the highlight measured beside the window ends as the one that

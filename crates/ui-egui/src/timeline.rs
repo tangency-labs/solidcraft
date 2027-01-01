@@ -372,14 +372,19 @@ pub(crate) fn name_followed(app: &SolveApp) -> bool {
 }
 
 /// Has the faces measured that the light of a feature's row waits for
-/// ([`crate::viewport::FaceMeasures`]), on the same thread. `true` while that thread is at work, as
-/// for [`name_followed`]. The view asks after each highlight it draws, in whichever window.
+/// ([`crate::viewport::FaceMeasures`]), on the same thread. `true` while the view has to draw again
+/// for them: bodies wait, the thread is at work, or it measured one since the highlight drawn now
+/// was begun (it can be done before this asks). The view asks after each highlight it draws, in
+/// whichever window.
 pub(crate) fn measure_followed(app: &SolveApp) -> bool {
     let measures = &app.viewport.face_measures;
     if measures.waiting() {
+        // Refused while the thread is at work, also by one just ending that no longer looks for
+        // more: the next frame asks again.
         in_background(measures.work());
+        return true;
     }
-    naming_at_work()
+    naming_at_work() || measures.measured_since()
 }
 
 /// Works out the face names of `bodies` in `world`, in that order, on a thread of its own;
