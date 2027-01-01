@@ -690,9 +690,10 @@ fn switching_designs_drops_a_pending_network_question() {
 }
 
 /// W978: an extrusion stands on a sketch, so Delete of the sketch asks. The tab of a design with the
-/// same features comes up meanwhile: the question is gone, answering it deletes nothing in either design.
+/// same features comes up meanwhile: no question is left to answer there, and it deletes nothing. The question waits
+/// with the design it asked about (documents::tests::a_delete_confirmation_stays_with_the_design_it_asked_about).
 #[test]
-fn switching_designs_drops_a_pending_delete_question_w978() {
+fn switching_designs_leaves_a_pending_delete_question_with_its_design_w978() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
@@ -716,8 +717,9 @@ fn switching_designs_drops_a_pending_delete_question_w978() {
     assert!(!crate::delete::confirm(&mut h.app, true), "no question is left to answer");
     assert_eq!(h.app.session.doc.features.len(), features, "the design that came up is whole");
     crate::documents::switch(&mut h.app, 0);
-    assert!(h.app.menu.confirm.is_none());
     assert_eq!(h.app.session.doc.features.len(), features, "and so is the one asked about");
+    assert!(crate::delete::confirm(&mut h.app, false), "its own question still waits");
+    assert_eq!(h.app.session.doc.features.len(), features, "and No keeps everything");
 }
 
 /// Reload from file on a cloud whose file a design names on another computer asks first, naming
