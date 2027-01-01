@@ -557,9 +557,9 @@ mod sketch_create;
 mod sketch_cut_notes;
 mod sketch_group;
 mod sketch_helix;
-#[doc(hidden)]
-pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
+#[doc(hidden)]
+pub use sketch_create::{AT_MUST, WIDTH_MUST};
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;

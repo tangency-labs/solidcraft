@@ -13260,6 +13260,13 @@ impl Document {
                 if exprs.letter_spacing.is_some() && !style.letter_spacing.is_finite() {
                     return Err(DocError::Invalid("a text's letter spacing must be a finite length".into()));
                 }
+                if let Some(v) = number(&exprs.width, Kind::Length, "text width")? {
+                    style.width = v;
+                }
+                if exprs.width.is_some() && !(0.0..=solidcraft_sketch::MAX_BOX_WIDTH).contains(&style.width) {
+                    let most = solidcraft_sketch::MAX_BOX_WIDTH;
+                    return Err(DocError::Invalid(format!("a text's width must be positive and at most {most} mm, or 0 for none")));
+                }
             }
             if let Some(v) = number(&exprs.line_spacing, Kind::Unitless, "text line spacing")? {
                 style.line_spacing = v;
