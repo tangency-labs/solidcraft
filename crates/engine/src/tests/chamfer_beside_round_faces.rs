@@ -185,6 +185,25 @@ fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
     }
 }
 
+/// #45859: two distances too large for a post's rim, where the second is longer than the post is
+/// high. The kernel names a scale for the round face alone, which is refused in its turn: the scale
+/// the refusal names must build. Where the kernel's own scale builds (a tall post) it is kept.
+#[test]
+fn the_scale_named_for_two_distances_on_a_posts_rim_builds() {
+    for (height, first, second, words) in [(5.0, 8.0, 13.0, "it builds at "), (40.0, 8.0, 13.0, "the largest that fits is ")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-15, -14, -12], "length": 30, "width": 28, "height": 12, "body_name": "P"}));
+        run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 6, "height": height, "operation": "join", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let chamfer = |k: f64| json!({"edges": [[6, 0, height]], "distance": first * k, "distance2": second * k});
+        let refused = s.execute("solid.chamfer", &chamfer(1.0)).unwrap_err().to_string();
+        let (_, named) = refused.split_once(words).unwrap_or_else(|| panic!("{refused}"));
+        let (scale, _) = named.split_once(" times the distances given").unwrap();
+        run(&mut s, "solid.chamfer", chamfer(scale.parse().unwrap()));
+        assert!(volume(&mut s) < before - 1.0, "{refused}");
+    }
+}
+
 /// #41071: a large distance and angle on one of the two upright edges of a bar with a round bite is
 /// cut at that edge, not at the other one. The part is the same on both sides of y = 0, so its volume
 /// does not tell them apart: the picked edge must be gone, the other one still there, and the

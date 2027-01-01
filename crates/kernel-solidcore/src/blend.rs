@@ -2775,21 +2775,27 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     out
 }
 
-/// Whether the chamfer of `distance` and `angle`, a distance a refusal named, builds: the kernel
+/// Whether the two-sided chamfer of `d1` and `side`, sizes a refusal named, builds: the kernel
 /// names its estimate there, not a size it built. One held station by station is tried sampled
 /// first, and 5% larger too: named closer than that to the largest that fits, it takes a minute
 /// and more to prove or to fail, so it does not count as building and
 /// [`chamfer_sides_max_why`] looks for one that does.
-pub fn chamfer_angle_builds(body: &Body, edges: &[Vec3], distance: f64, angle: f64, first: impl Into<FirstFace>) -> bool {
+pub fn chamfer_sides_builds(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> bool {
     use solidcore_ops::session::{chamfers_held_stationwise, trying_sizes};
     let first = first.into();
-    let builds = |d: f64| chamfer_sides_carrying_face(body, edges, d, ChamferSide::Angle(angle), first).is_ok();
+    let builds = |scale: f64| {
+        let side = match side {
+            ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
+            angle => angle,
+        };
+        chamfer_sides_carrying_face(body, edges, d1 * scale, side, first).is_ok()
+    };
     let held = chamfers_held_stationwise();
-    if !trying_sizes(|| builds(distance)) {
+    if !trying_sizes(|| builds(1.0)) {
         return false;
     }
     // any other chamfer is built in full either way
-    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.05 * distance)) && builds(distance))
+    chamfers_held_stationwise() == held || (trying_sizes(|| builds(1.05)) && builds(1.0))
 }
 
 /// How far below the largest size tried the proof starts, and where it goes on when it fails. At

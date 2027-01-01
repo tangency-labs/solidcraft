@@ -2781,8 +2781,8 @@ pub fn fillet_max_why(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: Fillet
     refused("fillet max why")
 }
 
-/// Whether the chamfer of a distance a refusal named and an angle builds: none does in the stub.
-pub fn chamfer_angle_builds(_body: &Body, _edges: &[Vec3], _distance: f64, _angle: f64, _first: impl Into<FirstFace>) -> bool {
+/// Whether the two-sided chamfer of the sizes a refusal named builds: none does in the stub.
+pub fn chamfer_sides_builds(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> bool {
     false
 }
 

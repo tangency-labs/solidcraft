@@ -43392,13 +43392,19 @@ fn chamfer_with(
             }
             // A refusal as too large that names no fit: as for an equal chamfer, it names the
             // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            // So too where it names a distance by an angle that does not build: the kernel names its
-            // estimate there, not a size it built.
-            Err(kernel::KernelError::TooLarge(why))
-                if refusal_names_fit() && (!kernel::names_largest_fit(&why) || matches!(s, kernel::ChamferSide::Angle(_))) =>
-            {
-                if let (Some(fits), kernel::ChamferSide::Angle(a)) = (kernel::named_fit(&why), s)
-                    && as_the_design_builds(|| kernel::chamfer_angle_builds(b, edges, fits, a, first))
+            // So too where it names a size that does not build: the kernel names its estimate there,
+            // not a size it built (by two distances it can look at the round face alone, and not at
+            // the height of the post below it, #45859).
+            Err(kernel::KernelError::TooLarge(why)) if refusal_names_fit() => {
+                let named = match (kernel::named_blend_fit(&why), s) {
+                    (Some(kernel::BlendFit::Scale(scale)), kernel::ChamferSide::Distance(d2)) => {
+                        Some((d * scale, kernel::ChamferSide::Distance(d2 * scale)))
+                    }
+                    (_, kernel::ChamferSide::Angle(_)) => kernel::named_fit(&why).map(|fits| (fits, s)),
+                    _ => None,
+                };
+                if let Some((first_side, second)) = named
+                    && as_the_design_builds(|| kernel::chamfer_sides_builds(b, edges, first_side, second, first))
                 {
                     return Err(kernel::KernelError::TooLarge(why).into());
                 }
