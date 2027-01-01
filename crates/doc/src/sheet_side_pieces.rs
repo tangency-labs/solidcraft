@@ -12,7 +12,7 @@ use crate::{Document, Feature, FeatureKind, FlangeEdge, ModelState, Position};
 
 /// The part of the edge name `name` that says which sketch line draws the side, as the text before the
 /// line's id and the id: `F2:side:` and `r`.
-fn side_line(name: &str) -> Option<(&str, &str)> {
+pub(crate) fn side_line(name: &str) -> Option<(&str, &str)> {
     name.split('|').find_map(|face| {
         let (made, line) = face.split_once(":side:")?;
         let base = made.strip_prefix('F').is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()));
@@ -168,25 +168,24 @@ impl Document {
     }
 }
 
-/// Edge flange or hem `f` with an edge picked on each piece of its sides, at the middle of the piece in `st`, the
-/// model before it: what its window shows as picked. `None` where no side of it was cut.
-pub fn picked_on_each_piece(st: &ModelState, f: &Feature) -> Option<FeatureKind> {
+/// Edge flange or hem `f` of `doc` with an edge picked on each piece of its sides, at the middle of the piece in `st`,
+/// the model before it: what its window shows as picked. Pieces that are one edge of the body there have one pick.
+/// `None` where no side of it was cut.
+pub fn picked_on_each_piece(doc: &Document, st: &ModelState, f: &Feature) -> Option<FeatureKind> {
     let sides = whole_sides(f);
     if sides.is_empty() {
         return None;
     }
     let mut kind = f.kind.clone();
     let near = picks(&kind);
-    let middle = |name: &str, near: Vec3| {
-        st.bodies.iter().find_map(|b| {
-            let hit = crate::naming::locate_edge(b, name, near).ok()?;
-            Some(solidcraft_kernel::edge_middle(&b.body, hit.edge).ok().flatten().unwrap_or(hit.point))
-        })
-    };
     for (k, pieces) in sides {
         let Some(near) = near.get(k).copied() else { continue };
+        let mut shown = std::collections::BTreeSet::new();
         for (n, (name, _)) in pieces.iter().enumerate() {
-            let Some(at) = middle(name, near) else { continue };
+            let Some((at, edge)) = crate::eval::edge_on_body(doc, st, f, name, near) else { continue };
+            if !shown.insert(edge) {
+                continue;
+            }
             // The first is the edge picked; the others have its angle and height, which they are bent at.
             if n > 0 {
                 add_edge(&mut kind, k, at);
@@ -208,32 +207,57 @@ pub fn picked_on_each_piece(st: &ModelState, f: &Feature) -> Option<FeatureKind>
     Some(kind)
 }
 
-/// An edit of edge flange or hem `old` into `kind`, its edges named `names`: edges on several pieces of one side of
-/// `old` are that one side again, and a piece without an edge is no part of it any more. An edge with a height, an
-/// angle or segments of its own that are not the side's stays an edge of its own.
-pub fn gather_side_pieces(old: &Feature, kind: &mut FeatureKind, names: &mut Vec<String>) {
+/// An edit of edge flange or hem `old` of `doc` into `kind`, its edges named `names`: edges on several pieces of one side
+/// of `old` are that one side again, and a piece without an edge is no part of it any more. Pieces that are one edge of
+/// the body in `st`, the model before the feature, are all picked with it; without `st` each goes by its own name. An
+/// edge with a height, an angle or segments of its own that are not the side's stays an edge of its own.
+pub fn gather_side_pieces(doc: &Document, st: Option<&ModelState>, old: &Feature, kind: &mut FeatureKind, names: &mut Vec<String>) {
     let sides = whole_sides(old);
     let count = picks(kind).len();
     if runs_on(kind).is_none() || (sides.is_empty() && runs_on(kind).is_some_and(Vec::is_empty)) {
         return;
     }
-    let mut now = vec![Vec::new(); count];
+    let near = picks(&old.kind);
+    let mut now: Vec<Vec<String>> = vec![Vec::new(); count];
     let mut gone = std::collections::BTreeSet::new();
-    for (_, pieces) in sides {
-        let mut there = pieces.iter().filter_map(|(name, line)| Some((names.iter().take(count).position(|n| n == name)?, line)));
-        let Some((first, _)) = there.next() else { continue };
-        for (at, line) in there {
+    for (k, pieces) in sides {
+        let near = near.get(k).copied().unwrap_or(Vec3::ZERO);
+        // What the body calls the edge that each piece is on.
+        let on_body = |name: &String| {
+            let edge = st.and_then(|st| crate::eval::edge_on_body(doc, st, old, name, near));
+            edge.map_or_else(|| name.clone(), |(_, edge)| edge)
+        };
+        let edges: Vec<String> = pieces.iter().map(|(name, _)| on_body(name)).collect();
+        // Each edge sent for pieces of the side, with those pieces: the one that the side is named after comes first.
+        let mut sent: Vec<(usize, Vec<&(String, String)>)> = Vec::new();
+        for (piece, edge) in pieces.iter().zip(&edges) {
+            // A saved point is sent with the name of its piece.
+            let means = |name: &String| name == edge || pieces.iter().zip(&edges).any(|((own, _), on)| own == name && on == edge);
+            let Some(at) = names.iter().take(count).position(means) else { continue };
+            match sent.iter_mut().find(|(other, _)| *other == at) {
+                Some((_, there)) => there.push(piece),
+                None => sent.push((at, vec![piece])),
+            }
+        }
+        let Some(first) = sent.first().map(|(at, _)| *at) else { continue };
+        for (at, there) in sent {
             let same = match &*kind {
-                FeatureKind::SheetFlange { edges, .. } => edges.get(at).zip(edges.get(first)).is_some_and(|(e, side)| {
+                FeatureKind::SheetFlange { edges, .. } if at != first => edges.get(at).zip(edges.get(first)).is_some_and(|(e, side)| {
                     e.segments.is_empty() && (e.angle.is_none() || e.angle == side.angle) && (e.height.is_none() || e.height == side.height)
                 }),
                 _ => true,
             };
-            if same
-                && gone.insert(at)
-                && let Some(more) = now.get_mut(first)
-            {
-                more.push(line.clone());
+            let mut lines = there.iter().map(|(_, line)| line.clone());
+            if at == first || !same {
+                if let Some((name, (own, _))) = names.get_mut(at).zip(there.first()) {
+                    *name = own.clone();
+                }
+                lines.next();
+            } else if !gone.insert(at) {
+                continue;
+            }
+            if let Some(more) = now.get_mut(if same { first } else { at }) {
+                more.extend(lines);
             }
         }
     }

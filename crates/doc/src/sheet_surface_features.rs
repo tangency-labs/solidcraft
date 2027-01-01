@@ -338,7 +338,7 @@ fn straight(e: &FreeEdge) -> Result<(Vec2, Vec2, Vec2)> {
 
 /// Whether the segment `a`–`b` lies along the segment `c`–`d` for a positive length (not only at
 /// an end): the seam where the two halves of a doubled sheet meet.
-fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
+pub(crate) fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
     let span = b - a;
     let len = a.dist(b);
     if len <= tol {
@@ -652,6 +652,14 @@ impl SurfaceSheet {
         let at = line.point_at(if s > 1e-3 && s < 1.0 - 1e-3 { s } else { 0.5 });
         let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
         Ok((place.point(Vec3::new(at.x, at.y, z)), place.vector((edge.b - edge.a).extend(0.0))))
+    }
+
+    /// The middle of the free edge `edge`, on the face it was picked on, in the body's coordinates.
+    pub(crate) fn free_edge_middle(&self, edge: &FreeEdge) -> Result<Vec3> {
+        let place = crate::sheet_surface_profile::panel_place(self, edge.panel)?;
+        let at = Seg2::Line { a: edge.a, b: edge.b }.point_at(0.5);
+        let z = if edge.far_face { self.sheet.thickness } else { 0.0 };
+        Ok(place.point(Vec3::new(at.x, at.y, z)))
     }
 
     /// The start and the end of the free edge `edge`, as [`FlangeEnds`] has them, in the body's

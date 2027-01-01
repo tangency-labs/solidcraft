@@ -3613,19 +3613,6 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             nf.edge_names = names;
         }
     }
-    // Edges the edit sends that the flange did not have, or has on another sheet now, are new picks
-    // (#34762).
-    if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, body: was, .. }) = (&nf.kind, &f.kind)
-        && (body != was || a.iter().map(|x| x.point).ne(b.iter().map(|x| x.point)))
-    {
-        s.flush_deferred_edits_checked()?;
-        let st = s.model.state_before(id);
-        let old = super::features::flange_stays_on_sheet(s, &st, &f, &nf).then_some(&f);
-        let open = super::features::flange_open_picks(&st, old, a, &nf.edge_names);
-        if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
-            *open_picks = open;
-        }
-    }
     // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
     // go on deciding where they are built.
     if let (Some((now, body)), Some((was, was_body))) = (sheet_edge_picks(&nf.kind), sheet_edge_picks(&f.kind))
@@ -3646,8 +3633,27 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::SheetHem { edges, body, .. } => Some((edges.clone(), body.clone())),
         _ => None,
     };
-    if sets_path(set, "edges") || on_edges(&nf.kind) != on_edges(&f.kind) {
-        solidcraft_doc::gather_side_pieces(&f, &mut nf.kind, &mut nf.edge_names);
+    if on_edges(&nf.kind).is_some() && (sets_path(set, "edges") || on_edges(&nf.kind) != on_edges(&f.kind)) {
+        let before = if unbuilt_before {
+            None
+        } else {
+            s.flush_deferred_edits_checked()?;
+            Some(s.model.state_before(id))
+        };
+        solidcraft_doc::gather_side_pieces(&s.doc, before.as_deref(), &f, &mut nf.kind, &mut nf.edge_names);
+    }
+    // Edges the edit sends that the flange did not have, or has on another sheet now, are new picks
+    // (#34762).
+    if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, body: was, .. }) = (&nf.kind, &f.kind)
+        && (body != was || a.iter().map(|x| x.point).ne(b.iter().map(|x| x.point)))
+    {
+        s.flush_deferred_edits_checked()?;
+        let st = s.model.state_before(id);
+        let old = super::features::flange_stays_on_sheet(s, &st, &f, &nf).then_some(&f);
+        let open = super::features::flange_open_picks(&st, old, a, &nf.edge_names);
+        if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
+            *open_picks = open;
+        }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
     // outward normal of the face its position lies on, kept as numbers like any direction.

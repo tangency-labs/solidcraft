@@ -52,7 +52,8 @@ pub(crate) enum Operand {
     /// named as a whole first so pieces of one face in different results are told apart.
     Stage(Box<Stage>),
     /// The two halves of a sheet a combined mirror doubled (see [`sheet_lineage`]): its faces
-    /// named explicitly, each as the original or the copy half had it.
+    /// named explicitly, each as the original or the copy half had it. Or a sheet's body with
+    /// some of its faces called otherwise (see [`faces_called`]).
     Halves { faces: Arc<Vec<Option<FaceName>>> },
     /// The faces a sheet's build made (see [`sheet_lineage`]), by face: each named by its role
     /// (see [`GrownFace`]), after the faces of `body` (a body of the model before the feature, by
@@ -1645,6 +1646,35 @@ impl<'a> SheetBefore<'a> {
     /// `mb`, a body of the model before the feature, as the feature found it.
     pub(crate) fn found(mb: &'a crate::ModelBody, parts: &'a [Option<crate::sheet_surface_convert::SheetFace>]) -> SheetBefore<'a> {
         SheetBefore { name: &mb.name, body: &mb.body, model: mb, faces: mb.body.face_count(), parts, made: None }
+    }
+}
+
+/// The body `model` as a feature found it, its faces in `called` called by the name given with
+/// each: the side of a sheet that several sketch lines in one line draw, which an edge flange or
+/// hem on all of them takes as the side one line draws (#43215). The others keep their names.
+pub(crate) fn faces_called(model: &crate::ModelBody, called: &[(usize, String)]) -> Lineage {
+    let names = crate::naming::names(model);
+    let named = |(face, name): (usize, &String)| {
+        if let Some((_, name)) = called.iter().find(|(at, _)| *at == face) {
+            return Some(FaceName { name: name.clone(), aliases: Vec::new(), synonyms: Vec::new(), verified: true, former: None });
+        }
+        let info = names.info.get(face)?;
+        Some(FaceName {
+            name: name.clone(),
+            aliases: info.aliases.clone(),
+            synonyms: info.synonyms.clone(),
+            verified: info.verified,
+            former: info.former.clone(),
+        })
+    };
+    let named: Vec<Option<FaceName>> = names.faces.iter().enumerate().map(named).collect();
+    let faces = (0..named.len()).map(|face| FaceProv { origins: vec![FaceOrigin::Face { operand: 0, face }], change: Change::Kept }).collect();
+    Lineage {
+        history: History { operands: 1, faces, edges: Vec::new() },
+        operands: vec![Arc::new(Operand::Halves { faces: Arc::new(named) })],
+        cap_pieces: Vec::new(),
+        pieces: None,
+        placed: Vec::new(),
     }
 }
 
