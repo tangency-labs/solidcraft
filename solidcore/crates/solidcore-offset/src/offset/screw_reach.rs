@@ -43,7 +43,12 @@ const ORDER_LOST: &str = "offset::screw_reach::section_order";
 
 /// Preserve a proved loss of flank ordering and errors that stop computation.
 pub(super) fn refuses_move(error: &SolidError) -> bool {
-    error.is_unported_or_cancelled() || error.operation() == ORDER_LOST
+    error.is_unported_or_cancelled() || closes_a_flat(error)
+}
+
+/// Whether a move is refused because one of the thread's flats is proved to close on the way.
+pub(super) fn closes_a_flat(error: &SolidError) -> bool {
+    error.operation() == ORDER_LOST
 }
 
 fn bad(reason: &'static str) -> SolidError {

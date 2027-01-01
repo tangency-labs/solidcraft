@@ -7859,6 +7859,37 @@ fn move_face_carries_an_offset_flank_of_a_rod_there_and_back() {
     }
 }
 
+/// A flank that Offset Face has moved is carried along the axis by more than the flat beside it is wide:
+/// the move is refused with the distance at which that flat closes, and the rod stays as it was. It was
+/// refused only after all its faces had been intersected, half a minute and more.
+///
+/// By hand, for M6x1: an offset by `d` moves the flank at radius `r` by `d sqrt(1 + tan^2 30 + (P / 2 pi r)^2)`
+/// along the axis, into the groove. With `d` 0.0063 mm the crest's flat, P/8 at 3 mm, is then 0.132282 mm
+/// wide, and the root's, P/4 at 2.458734 mm, 0.242714 mm.
+#[test]
+fn move_face_refuses_an_offset_flank_past_the_flat_beside_it() {
+    for (rise, room) in [(0.245, 0.242_714), (-0.245, 0.132_282)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 11.135, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [3, 0, 5.5675], "designation": "M6x1", "modeled": true}));
+        let state = s.model.state();
+        let rod = state.body("Rod").unwrap();
+        let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+        let face = solidcraft_doc::naming::face_names(rod)[i].clone();
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [&face], "distance": 0.0063}));
+        let before = exact_volume(&s, "Rod");
+        let error = s.execute("solid.transform_face", &json!({"body": "Rod", "face": face, "translate": [0, 0, rise]})).unwrap_err().to_string();
+        println!("SIDE refused {rise} {error}");
+        let told = error.split("below ").nth(1).and_then(|rest| rest.split(' ').next()?.parse::<f64>().ok());
+        let other = 0.374_996 - room;
+        assert!(
+            error.contains("would close a thread land") && told.is_some_and(|t| (t - room).abs().min((t - other).abs()) < 2e-6),
+            "{rise}: {error}"
+        );
+        assert_eq!(exact_volume(&s, "Rod"), before, "{rise}");
+    }
+}
+
 /// Move Face takes a thread's flank along the axis after Offset Face has moved it. The offset flank
 /// keeps its exact definition, and the move was refused with "the screw offset's adjacent supports do
 /// not have a certified reach", as the thread's two flanks then turn about origins that differ.

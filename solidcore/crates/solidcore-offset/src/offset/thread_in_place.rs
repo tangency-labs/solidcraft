@@ -26,7 +26,7 @@ use std::f64::consts::{PI, TAU};
 
 use super::offset_executive::p2::as_written;
 use super::offset_executive::reach::extended_by_margin;
-use super::screw_reach::{slides_onto, thread_extension_reach, ThreadReach};
+use super::screw_reach::{closes_a_flat, slides_onto, thread_extension_reach, ThreadReach};
 use crate::curve::curve::Curve;
 use crate::curve::ellipse::Ellipse;
 use crate::curve::line::Line;
@@ -1290,14 +1290,19 @@ fn faces_out(k: &Kernel, b: &Brep) -> Result<bool> {
 /// move is not of the kind handled here: the caller then moves it the general way.
 ///
 /// # Errors
-/// A cancellation or an unmet kernel dependency; anything else is `false`.
+/// A cancellation, an unmet kernel dependency, or a flat of the thread that is proved to close on the way
+/// ([`closes_a_flat`]): no other way keeps it. Anything else is `false`.
 pub(super) fn offset(
     k: &mut Kernel,
     b: &mut Brep,
     replacements: &[(FaceId, Surface)],
     moved: &[FaceId],
 ) -> Result<bool> {
-    let Some(plan) = ignored(plan(k, b, replacements, moved))?.flatten() else {
+    let plan = match plan(k, b, replacements, moved) {
+        Err(e) if closes_a_flat(&e) => return Err(e),
+        plan => ignored(plan)?.flatten(),
+    };
+    let Some(plan) = plan else {
         return Ok(false);
     };
     let done = b.with_rollback(

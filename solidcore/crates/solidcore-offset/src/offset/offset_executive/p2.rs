@@ -6354,7 +6354,11 @@ pub fn local_operation_moved(
     if !turned_over {
         match crate::offset::thread_in_place::carry(kernel, b, face, &surface) {
             Ok(true) => return Ok(()),
-            Err(e) if e.is_cancelled() => return Err(e),
+            // (a flank carried past the one beside it is refused here: the general way took up to two
+            // minutes to refuse it, solidcraft#42106)
+            Err(e) if e.is_cancelled() || crate::offset::screw_reach::closes_a_flat(&e) => {
+                return Err(e);
+            }
             Ok(false) | Err(_) => {}
         }
     }
