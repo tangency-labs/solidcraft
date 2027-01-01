@@ -6863,6 +6863,13 @@ fn taking_rims_whole(
     }
 }
 
+/// Whether a shell refused now is made next with the pieces of a dome placed about its wall's axis
+/// ([`taking_rims_whole`]). That turns their seams: turning them in another way first, or taking
+/// the open pieces apart, is left to that shell.
+fn places_a_dome_next(kernel: &Kernel) -> bool {
+    kernel.split_rims.next_way() == Some(SplitRim::Placed)
+}
+
 /// The shell `make` gives with the rims of open domes taken whole ([`crate::kernel::WholeRims`]);
 /// where that is refused and changed what was made, what `make` gives without.
 ///
@@ -6907,13 +6914,6 @@ fn shell_joined_or_apart(
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
     }
-}
-
-/// Whether a shell refused now is made next with the pieces of a dome placed about its wall's axis
-/// ([`taking_rims_whole`]). That turns their seams: turning them in another way first, or taking
-/// the open pieces apart, is left to that shell.
-fn places_a_dome_next(kernel: &Kernel) -> bool {
-    kernel.split_rims.next_way() == Some(SplitRim::Placed)
 }
 
 /// [`shell_brep_simple_reporting`] with the open faces' pieces as `splits` says: the shell,
