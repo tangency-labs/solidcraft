@@ -7,7 +7,7 @@ use super::{all_fixes, order, split_by_plane, through, volume};
 use crate::boolean::{boolean, BooleanOp};
 use crate::offset::{draft, offset_faces};
 use crate::prism::extrude_planar_regions;
-use crate::{Body, CheckLevel, Error};
+use crate::{make_box, Body, CheckLevel, Error};
 
 /// One half of a top or a floor: its slope at the fold, and its curvature (1/mm).
 type Half = [f64; 2];
@@ -29,6 +29,19 @@ struct Part {
 enum Move {
     Draft { tangent: f64, about: f64 },
     Offset(f64),
+}
+
+impl Move {
+    /// The same from the wall's other side.
+    fn reversed(self) -> Move {
+        match self {
+            Move::Draft { tangent, about } => Move::Draft {
+                tangent: -tangent,
+                about,
+            },
+            Move::Offset(d) => Move::Offset(-d),
+        }
+    }
 }
 
 const FLAT: [Half; 2] = [[0.0, 0.0]; 2];
@@ -221,14 +234,14 @@ fn prism(plane: &Plane, segs: Vec<Seg2>) -> Body {
     extrude_planar_regions(plane, &[region], -60.0, 60.0).unwrap()
 }
 
-/// What is wrong with `b`, the built `part`, once `walls` are moved `by`, if anything is. A step left
-/// in front of the moved wall would be one more face.
-fn wrong(part: &Part, b: &Body, walls: &[usize], by: Move) -> Option<String> {
+/// What is wrong with `b`, which has the walls of `part`, once `walls` are moved `by`, if anything is:
+/// its volume should be `want` then. A step left in front of the moved wall would be one more face.
+fn wrong(part: &Part, b: &Body, walls: &[usize], by: Move, want: f64) -> Option<String> {
     let before = b.counts().unwrap()[0];
     if let Err(e) = part.moved(b, walls, by) {
         return Some(format!("walls {walls:?} {by:?}: refused: {e:?}"));
     }
-    let (got, want) = (volume(b), part.by_hand(walls, by));
+    let got = volume(b);
     let report = b.check(CheckLevel::All).unwrap();
     let after = b.counts().unwrap()[0];
     let sound = b.is_manifold_solid().unwrap() && report.failures == 0;
@@ -249,7 +262,8 @@ fn all_as_by_hand(parts: &[(String, Part)], walls: &[&[usize]], moves: &[Move]) 
             for &by in moves {
                 let b = part.build();
                 assert_eq!(b.counts().unwrap()[0], part.faces(), "{what}, before");
-                said.extend(wrong(part, &b, walls, by).map(|why| format!("{what}, {why}")));
+                let want = part.by_hand(walls, by);
+                said.extend(wrong(part, &b, walls, by, want).map(|why| format!("{what}, {why}")));
             }
         }
     }
@@ -349,6 +363,35 @@ fn a_wall_moved_where_a_plane_runs_into_an_arc_ends_on_the_half_it_lies_on() {
     all_as_by_hand(&parts, &[&[1], &[2]], &EVERY_MOVE);
 }
 
+/// A pocket of the part's form in a block, a fold of 0.49 degrees in its floor: the three edges at the
+/// corner are concave instead of convex.
+#[test]
+fn a_pockets_wall_moved_on_a_slight_fold_ends_on_the_half_it_lies_on() {
+    all_fixes();
+    let mut said = Vec::new();
+    for bend in [-0.49, 0.49] {
+        let [_, (_, cut)] = on_top_and_below("planes", bent(bend), 0.25);
+        let void = Part {
+            top: (20.0, FLAT),
+            ..cut
+        };
+        for walls in [&[1][..], &[2]] {
+            for by in EVERY_MOVE {
+                let block = make_box([-20.0; 3], [80.0, 70.0, 40.0]).unwrap();
+                let b = boolean(block, cut.build(), BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(b.counts().unwrap()[0], 13);
+                let want = 80.0 * 70.0 * 40.0 - void.by_hand(walls, by.reversed());
+                said.extend(
+                    wrong(&cut, &b, walls, by, want).map(|why| format!("bent {bend}, {why}")),
+                );
+            }
+        }
+    }
+    assert!(said.is_empty(), "{}", said.join("\n"));
+}
+
 /// A flat top split along the line through the corner: its halves are one plane, and the split ends
 /// on the moved wall.
 #[test]
@@ -367,7 +410,7 @@ fn a_wall_moved_under_a_split_flat_top_ends_on_it() {
                 ([20.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
             );
             assert_eq!(b.counts().unwrap()[0], part.faces() + 1);
-            said.extend(wrong(&part, &b, walls, by));
+            said.extend(wrong(&part, &b, walls, by, part.by_hand(walls, by)));
         }
     }
     assert!(said.is_empty(), "{}", said.join("\n"));
