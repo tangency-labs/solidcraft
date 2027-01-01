@@ -902,7 +902,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   surface run on, over a ledge narrower than the wall; the step at a round's tangent edge on the
   open face. So is a point its own face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
-  `solidcore-ops/src/offset/tests.rs`).
+  `solidcore-ops/src/offset/tests.rs`). An inset that shrinks to nothing, as that of the closed
+  piece of a bar's top past a hole whose inset touches the inset side in one point, can be left
+  as a sliver whose inside reads as the rest of its plane, and the point taken inside it lies
+  far off, in a wall. Such a point is known without asking the loops: it lies outside the box of
+  the face's own edges (`cavity::off_its_face`), which holds every point of a face.
 - **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
   Where an open face stands on a flat ledge and a side turns down from the
   ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the

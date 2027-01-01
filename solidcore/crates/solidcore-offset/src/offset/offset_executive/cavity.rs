@@ -553,7 +553,9 @@ pub(super) fn hollow_lost_behind_a_piece(
 /// openings cut an inset to, beside a wall that runs on past them.
 ///
 /// Nor is a point measured that the hollow's own face does not hold ([`off_its_face`]): it says
-/// nothing about the hollow. Whether a face is an inset is read from the whole surfaces of
+/// nothing about the hollow. Such a point comes from a face that shrank to a sliver, whose inside
+/// the kernel can read as the rest of its surface: it is known by lying outside the box of the
+/// face's own edges. Whether a face is an inset is read from the whole surfaces of
 /// [`whole_walls`] alone, so it is always decided where anything is judged: a body with a wall of
 /// another kind, as a spline, is not judged at all, as before.
 ///
@@ -706,10 +708,32 @@ fn past_an_opening(openings: &[WholeWall], p: Point3, foot: Point3, margin: f64)
     })
 }
 
-/// Whether `p`, given as a point inside face `f` of `b`, is known not to lie inside it: its
-/// parameters there, to `within`, classify on an edge, a vertex or off the face. A point whose
-/// parameters or classification cannot be read is taken as given.
+/// Whether `p`, given as a point inside face `f` of `b`, is known not to lie inside it: it lies
+/// more than `within` outside the box of the face's edges, or its parameters there, to `within`,
+/// classify on an edge, a vertex or off the face. A point whose box, parameters or classification
+/// cannot be read is taken as given.
+///
+/// The box is asked first, as it does not read which side of its loops the face lies on. A face
+/// that shrinks to nothing, as the inset of a wall between two other insets that touch in one
+/// point, can be left as a sliver whose loop is read the wrong way round: then the whole surface
+/// but the sliver classifies as the face, and the point taken inside it lies anywhere on the
+/// surface. The box ([`face_bounding_box`], not tight) holds every point of a face whatever its
+/// loops say: on a plane, cylinder or cone it is the box of the face's edges and vertices, and a
+/// point of the face lies on a straight line of the surface between two points of its edges; on
+/// any other surface it is the box of the surface over the face's parameters. So no point of a
+/// face is turned away by it.
 fn off_its_face(kernel: &Kernel, b: &mut Brep, f: FaceId, p: Point3, within: f64) -> Result<bool> {
+    if let Some(bx) = ignored(face_bounding_box(kernel, b, f, false))? {
+        let (lo, hi) = (bx.min(), bx.max());
+        let nearest_there = Point3::new(
+            p.x.max(lo.x).min(hi.x),
+            p.y.max(lo.y).min(hi.y),
+            p.z.max(lo.z).min(hi.z),
+        );
+        if p.distance(nearest_there) > within {
+            return Ok(true);
+        }
+    }
     let Some(uv) = ignored(face_parameters_at_point(kernel, b, f, p, within))?.flatten() else {
         return Ok(false);
     };
