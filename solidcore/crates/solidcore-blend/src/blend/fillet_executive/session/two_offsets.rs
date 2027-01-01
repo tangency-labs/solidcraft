@@ -1590,16 +1590,27 @@ const ALONG_RULING: f64 = 1e-2;
 /// curvature, which moves the ball's radius by far less than this.
 const PAST_RADIUS: f64 = 1.01;
 
-/// Whether no ball lies inside a cylinder and touches it and a plane at `setback` from their edge
-/// `id`, each in the section square to the edge at its widest station.
+/// How far below the cylinder's radius the ball must be at the narrowest station of an edge that
+/// is not closed, as a factor, for [`no_ball_at_widest`] to say there is none at the widest.
+const WITHIN_RADIUS: f64 = 0.99;
+
+/// Whether a trace of the balls that lie inside a cylinder and touch it and a plane at `setback`
+/// from their edge `id`, each in the section square to the edge, would have to pass the
+/// cylinder's own radius, past which there is no such ball.
 ///
 /// On a shaft's slanted end that station is the rim's lowest or highest point, and the section
 /// there runs along the shaft: a line on both faces, so the ball that touches both at `setback`
 /// has the radius `setback tan(wedge / 2)`. Inside the shaft a ball can't be larger than the shaft.
 /// A chamfer held at every station then has no section there (solidcraft#40576), which its trace
-/// takes many seconds to find, creeping towards the shaft's radius. False for faces of other
-/// kinds, for a widest section that does not run along the cylinder, for a ball outside it, and
-/// where the station can't be read.
+/// takes many seconds to find, creeping towards the shaft's radius from where the ball fits.
+///
+/// An edge that is not closed can be a short arc along which every ball would be too large: no
+/// trace crosses the shaft's radius there, so that is left to the trace. Said only where the ball
+/// at the narrowest station is smaller than the shaft: `setback tan(wedge / 2)` is never less than
+/// its radius there, as the wall bends towards it wherever the section leaves the shaft's line.
+///
+/// False for faces of other kinds, for a widest section that does not run along the cylinder, for a
+/// ball outside it, and where a station can't be read.
 ///
 /// # Errors
 ///
@@ -1625,29 +1636,50 @@ fn no_ball_at_widest(k: &Kernel, b: &mut crate::Brep, id: EdgeId, setback: f64) 
     if !on_plane(b, flat)? || !(gap.is_finite() && gap > 0.0) {
         return Ok(false);
     }
+    let (start, end) = edge::start_end_vertices(b, id)?;
+    let closed = start == end;
     let o = BinormalOptions::default();
-    let read = widest_wedge_station(k, b, id, gap).and_then(|t| {
-        let on_wall = evaluate_binormal(k, b, wall, t, false, &o)?;
-        let on_flat = evaluate_binormal(k, b, flat, t, false, &o)?;
-        Ok((
-            on_wall.point,
-            on_wall.binormal.unitize()?,
-            on_flat.binormal.unitize()?,
-        ))
-    });
-    let (at, into_wall, into_flat) = match read {
-        Ok(read) => read,
-        Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
+    let mut read_at = |station: fn(&Kernel, &mut crate::Brep, EdgeId, f64) -> Result<f64>| {
+        let read = station(k, b, id, gap).and_then(|t| {
+            let on_wall = evaluate_binormal(k, b, wall, t, false, &o)?;
+            let on_flat = evaluate_binormal(k, b, flat, t, false, &o)?;
+            Ok((
+                on_wall.point,
+                on_wall.binormal.unitize()?,
+                on_flat.binormal.unitize()?,
+            ))
+        });
+        match read {
+            Ok(read) => Ok(Some(read)),
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    // whether the ball between two flat faces at the setback is larger than `radius`
+    let larger_than = |into_wall: Vec3, into_flat: Vec3, radius: f64| {
+        // clamp: constant bounds, the lower below the upper (cannot panic)
+        let half = 0.5 * det::acos(into_wall.dot(into_flat).clamp(-1.0, 1.0));
+        setback * det::sin(half) > radius * det::cos(half)
+    };
+    let Some((at, into_wall, into_flat)) = read_at(widest_wedge_station)? else {
+        return Ok(false);
     };
     let from_axis = (at - origin) - axis * (at - origin).dot(axis);
     let inside = from_axis.dot(into_flat - into_wall * into_flat.dot(into_wall)) < 0.0;
     if !inside || into_wall.cross(axis).length() > ALONG_RULING {
         return Ok(false);
     }
-    // clamp: constant bounds, the lower below the upper (cannot panic)
-    let half = 0.5 * det::acos(into_wall.dot(into_flat).clamp(-1.0, 1.0));
-    Ok(setback * det::sin(half) > PAST_RADIUS * off_line(at, origin, axis) * det::cos(half))
+    let radius = off_line(at, origin, axis);
+    if !larger_than(into_wall, into_flat, PAST_RADIUS * radius) {
+        return Ok(false);
+    }
+    if closed {
+        return Ok(true);
+    }
+    let Some((_, into_wall, into_flat)) = read_at(narrowest_wedge_station)? else {
+        return Ok(false);
+    };
+    Ok(!larger_than(into_wall, into_flat, WITHIN_RADIUS * radius))
 }
 
 /// The wedge between the faces of edge uses `u0`, `u1` at parameter `t` of their edge.

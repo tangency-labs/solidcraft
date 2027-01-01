@@ -396,10 +396,10 @@ fn a_chamfer_on_a_leaning_flat_keeps_the_shaft_instead_of_overcutting() {
 /// point, where both sections are straight. Past `d = R / tan((90° + lean) / 2)` it is larger than
 /// the shaft, and no chamfer holds `d` all round. That is said before the rim is traced: the trace
 /// crept towards the ball of the shaft's own radius and took up to a hundred times the work of a
-/// chamfer that fits, only to fail too. The chamfer then comes with one offset, as it did, so it
-/// takes off less than a chamfer held all round would, and something.
+/// chamfer that fits, only to fail too. The chamfer then comes with one offset, as it did.
 #[test]
 fn a_chamfer_too_large_for_a_slanted_end_is_not_traced() {
+    use solidcore::blend::fillet_executive::session::with_open_chains_one_offset;
     use solidcore_ops::fuel;
     all_fixes();
     let radius = 10.0;
@@ -426,15 +426,18 @@ fn a_chamfer_too_large_for_a_slanted_end_is_not_traced() {
             );
             (volume(&shaft) - volume(&part), work)
         };
-        let (held, all_round) = chamfered(0.9 * fits);
+        let (_, all_round) = chamfered(0.9 * fits);
         for over in [1.05, 1.2, 1.5] {
             let (off, work) = chamfered(over * fits);
-            assert!(off > 0.0, "lean {lean}, {over} of the largest: nothing cut");
+            let (one_offset, _) = with_open_chains_one_offset(|| chamfered(over * fits));
+            assert!(
+                off > 0.0 && (off - one_offset).abs() < 1e-9 * off,
+                "lean {lean}, {over} of the largest: {off} off, {one_offset} with one offset"
+            );
             assert!(
                 work <= 2 * all_round,
                 "lean {lean}, {over} of the largest: {work} units of work, {all_round} where it fits"
             );
         }
-        assert!(held > 0.0);
     }
 }
