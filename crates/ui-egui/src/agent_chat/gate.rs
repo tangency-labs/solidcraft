@@ -2101,6 +2101,7 @@ mod tests {
     /// send does not cover it. A name that can't be shown whole is refused, the folder's as well.
     #[test]
     fn a_send_that_reads_a_preset_names_the_project_and_the_slicer() {
+        crate::i18n::install();
         solidcraft_engine_app::install();
         let id = "file.send_to_slicer";
         let key = |params: &Value| asking_keys("engine.execute", &json!({"command": id, "params": params}), 0);
@@ -2131,6 +2132,7 @@ mod tests {
     /// file command given one by mistake is still asked about by what it does use, its folder.
     #[test]
     fn a_preset_given_to_another_command_leaves_its_question_alone() {
+        crate::i18n::install();
         solidcraft_engine_app::install();
         let ask = |params: Value| match exec("file.locks", params) {
             Verdict::Ask(question) => question,

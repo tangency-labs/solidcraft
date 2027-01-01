@@ -1793,7 +1793,7 @@ pub(crate) mod tests {
         let project = project.to_string_lossy().into_owned();
         let answer = project.clone();
         h.app.services.pick_open = Some(Box::new(move |_| Box::pin(std::future::ready(Some(answer.clone())))));
-        let (row, choose) = (format!("dialog:{}", tr!("ui.save_mesh_project")), format!("dialog:{}", tr!("ui.save_mesh_project_choose")));
+        let row = format!("dialog:{}", tr!("ui.save_mesh_project"));
         let open = |h: &mut crate::scenario::Harness, id: &str| {
             h.app.dialog = None;
             h.app.start(id);
@@ -1828,7 +1828,7 @@ pub(crate) mod tests {
         h.settle();
         let (k, inputs) = dialog(&h);
         assert_eq!(commands(&k, &inputs).unwrap_err(), tr!("ui.save_mesh_project_none"));
-        h.step(&json!({"click": {"handle": choose}})).unwrap();
+        h.step(&json!({"widget": tr!("ui.save_mesh_project_choose")})).unwrap();
         h.settle();
         let (k, inputs) = dialog(&h);
         assert_eq!(commands(&k, &inputs).unwrap().remove(0).1["preset"], json!(project));
