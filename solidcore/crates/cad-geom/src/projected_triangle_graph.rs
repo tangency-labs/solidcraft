@@ -104,7 +104,7 @@ fn strict_inside(p: V2, t: [V2; 3]) -> bool {
     let s = [orient(a, b, p), orient(b, c, p), orient(c, a, p)];
     s.iter().all(|v| *v > 0.0) || s.iter().all(|v| *v < 0.0)
 }
-fn edges([a, b, c]: [V2; 3]) -> [[V2; 2]; 3] {
+fn edges<T: Copy>([a, b, c]: [T; 3]) -> [[T; 2]; 3] {
     [[a, b], [b, c], [c, a]]
 }
 fn compatible(a: [V3; 3], b: [V3; 3], axis: usize) -> bool {
@@ -538,6 +538,25 @@ pub fn certify(
     work_budget: &mut u64,
     cancelled: impl FnMut() -> bool,
 ) -> Result<(), CertificateError> {
+    certify_with_interior_edges(
+        triangles,
+        scratch_budget_bytes,
+        work_budget,
+        cancelled,
+        |_, _, _, _| {},
+    )
+}
+
+/// Also visit each full, oppositely wound shared edge once. Reports triangle
+/// and edge ordinals (AB, BC, CA), lower triangle first. Discard all reports
+/// if certification fails, including cancellation after an earlier pair.
+pub fn certify_with_interior_edges(
+    triangles: &[[V3; 3]],
+    scratch_budget_bytes: usize,
+    work_budget: &mut u64,
+    cancelled: impl FnMut() -> bool,
+    mut edge: impl FnMut(usize, usize, usize, usize),
+) -> Result<(), CertificateError> {
     let mut meter = Meter {
         remaining: work_budget,
         cancelled,
@@ -553,10 +572,20 @@ pub fn certify(
     }
     let axis = graph_axis(triangles, &mut meter)?;
     candidates(triangles, axis, scratch_budget_bytes, &mut meter, |i, j| {
-        triangles
-            .get(i)
-            .zip(triangles.get(j))
-            .is_some_and(|(a, b)| compatible(*a, *b, axis))
+        let Some((&a, &b)) = triangles.get(i).zip(triangles.get(j)) else {
+            return false;
+        };
+        if !compatible(a, b, axis) {
+            return false;
+        }
+        for (e, [u, v]) in edges(a).into_iter().enumerate() {
+            for (f, pair) in edges(b).into_iter().enumerate() {
+                if pair == [v, u] {
+                    edge(i, e, j, f);
+                }
+            }
+        }
+        true
     })
     .map(|_| ())
 }
@@ -623,6 +652,22 @@ mod tests {
             &mut work_bound(t.len()).unwrap(),
             cancel,
         )
+    }
+    #[test]
+    fn interior_edge_reports_only_opposite_full_pairs() {
+        let (a, b, c, d) = ([0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., 1., 0.]);
+        let mesh = [[a, b, c], [a, c, d], [c, [2., 1., 0.], [1., 2., 0.]]];
+        let mut pairs = Vec::new();
+        let mut work = work_bound(mesh.len()).unwrap();
+        certify_with_interior_edges(
+            &mesh,
+            scratch_bytes(mesh.len()).unwrap(),
+            &mut work,
+            || false,
+            |i, e, j, f| pairs.push((i, e, j, f)),
+        )
+        .unwrap();
+        assert_eq!(pairs, [(0, 2, 1, 0)]);
     }
     #[test]
     fn graph_certificate() {

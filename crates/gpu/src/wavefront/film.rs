@@ -96,7 +96,7 @@ pub fn render_linear_scanlines(
             }
             for _ in 0..options.samples {
                 cancel.check()?;
-                run.tile_pass().map_err(device_error)?;
+                run.tile_pass().map_err(core_setup_error)?;
             }
             cancel.check()?;
             let raw = run.snapshot_in_tile(x, y, w, scale).map_err(device_error)?;
@@ -430,7 +430,7 @@ impl TiledWork {
                 run.reset_tile(&camera, w * h).map_err(device_error)?;
                 state.request = Some(request);
             }
-            run.tile_pass().map_err(device_error)?;
+            run.tile_pass().map_err(core_setup_error)?;
             if matches!(run.sample, 3 | 12) {
                 let request = state.request.as_ref().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing provisional checkpoint raster"))?;
                 let raw = run.snapshot().map_err(device_error)?;
@@ -523,7 +523,7 @@ impl ImageWork for TiledWork {
         }
         let run = self.run.as_mut().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing Penumbra tile run during tracing"))?;
         if run.sample < self.options.samples {
-            run.tile_pass().map_err(device_error)?;
+            run.tile_pass().map_err(core_setup_error)?;
             let s = run.sample;
             return Ok(self.trace_progress(s));
         }

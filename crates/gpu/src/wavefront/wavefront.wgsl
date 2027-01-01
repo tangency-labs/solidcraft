@@ -1342,10 +1342,14 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
         // refraction. Its transmitted ray keeps direction and medium.
         if ray.medium.w!=0.0 {ray.state.w|=8u;rays[i]=ray;return;}
         let t=triangles[ray.state.y];
-        // P1 supports smooth authored sheets but not marked straight shadows.
-        // Host refuses that option before dispatch. Invalid packed data is a
-        // diagnostic, not silent fallback to ordinary opaque visibility.
-        if t.brush.w!=0.0 {ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;}
+        // A marked sheet uses the separately admitted planar, geometric
+        // normal contract. The old unmarked sheet remains unchanged.
+        let marked=t.brush.w==1.0;
+        if (t.brush.w!=0.0 && !marked) ||
+            (marked && (camera.optical_upper.w==0u || any(t.na.xyz!=vec3(0.0)) ||
+                any(t.nb.xyz!=vec3(0.0)) || any(t.nc.xyz!=vec3(0.0)))) {
+            ray.state.w|=SHEET_UNSUPPORTED_ERROR;rays[i]=ray;return;
+        }
         let incident=ray.d.xyz;
         let frame=thin_sheet_frame(t,ray.hit.xyz,incident);
         if !(dot(frame.ng,frame.ng)>0.0 && -dot(frame.ng,ray.d.xyz)>0.0) {
@@ -1362,10 +1366,20 @@ fn shade(@builtin(global_invocation_id) id: vec3<u32>) {
             ray.weight.w=1.0;
         } else {
             weight=response.transmission/(1.0-probability);
-            // P1 sheets block straight NEE visibility, so the sampled
-            // continuation may see the rectangle or HDR environment.
-            ray.d.w=1.0;
-            ray.weight.w=1.0;
+            // Unmarked sheets block straight NEE, preserving previous P1
+            // emitter inclusion. A marked unchanged direction is already
+            // covered by any previous NEE estimator for that source family:
+            // preserve the independent rectangle (d.w) and HDR (weight.w)
+            // eligibility flags. A primary/delta/reflected chain still sees
+            // emitters according to the preexisting optical convention.
+            // Initial marked admission is hard-directional only; broader
+            // source families need separate qualification.
+            if !marked {
+                ray.d.w=1.0;
+                ray.weight.w=1.0;
+            } else if primary_hit {
+                ray.d.w=1.0;
+            }
         }
         ray.state.x=rng;
         ray.weight=vec4(ray.weight.xyz*weight,ray.weight.w);

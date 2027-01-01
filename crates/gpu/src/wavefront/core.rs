@@ -423,6 +423,30 @@ impl Device {
     pub(super) fn supports_texture_storage(&self) -> bool {
         self.device.limits().max_storage_buffers_per_shader_stage >= 7
     }
+    pub(super) fn check_marked_sheet_dispatch(&self, triangles: u64, pixels: u64) -> Result<()> {
+        let limits = self.device.limits();
+        if !self.supports_texture_storage() || limits.max_bindings_per_bind_group < 9 {
+            return Err(
+                super::JobError::new(super::ErrorCode::HostUnavailable, "Penumbra device lacks the certified sheet-shadow storage bindings").into()
+            );
+        }
+        let count = u32::try_from(triangles).ok().filter(|&v| v > 0);
+        let pixels = u32::try_from(pixels).ok().filter(|&v| v > 0);
+        if count.is_none()
+            || triangles.checked_mul(TRIANGLE_BYTES).is_none_or(|bytes| bytes > self.geometry_binding_limit())
+            || pixels.is_none_or(|p| {
+                p.div_ceil(64) > limits.max_compute_workgroups_per_dimension
+                    || u64::from(p) * SHEET_QUERY_BYTES + SHEET_QUERY_HEADER > self.geometry_binding_limit()
+            })
+        {
+            return Err(super::JobError::new(
+                super::ErrorCode::LimitExceeded,
+                "Penumbra sheet-shadow geometry or query exceeds negotiated device dispatch limits",
+            )
+            .into());
+        }
+        Ok(())
+    }
     pub(super) fn geometry_binding_limit(&self) -> u64 {
         let limits = self.device.limits();
         limits.max_buffer_size.min(limits.max_storage_buffer_binding_size)
@@ -641,6 +665,87 @@ impl Device {
 }
 mod empty_tiles;
 
+// Exact host-side schedule for the certified planar marked-sheet subset.
+// A line can cross each planar occurrence at most once. One additional
+// search resolves the final miss or opaque blocker; a still-pending ray is
+// an error, never a silently occluded or admitted sample.
+const SHEET_SCAN_CHUNK: u32 = 64;
+const SHEET_QUERY_BYTES: u64 = 32;
+// WGSL runtime array aligns each vec4-containing record to 16 B.
+const SHEET_QUERY_HEADER: u64 = 16;
+const SHEET_SCAN_BATCH: u32 = 4;
+// Account for both queue length words even for a one-pixel tile.
+pub(super) const SHEET_SHADOW_EXTRA_BYTES: u64 = SHEET_QUERY_HEADER + 2 * size_of::<u32>() as u64;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SheetShadowPlan {
+    marked_occurrences: u32,
+    triangles: u32,
+    scans: u32,
+    searches: u32,
+}
+impl SheetShadowPlan {
+    fn from_capture(geometry: &[Triangle], cancel: &super::CancelToken) -> Result<Option<Self>> {
+        if !geometry.iter().any(|t| t.optics_or_coat[3] < 0.0 && t.brush[3] != 0.0) {
+            return Ok(None);
+        }
+        let count = u32::try_from(geometry.len())?;
+        let mut last = 0;
+        let mut previous_marked = false;
+        let mut marked_occurrences = 0u32;
+        // Actual lowering emits contiguous, ascending, one-based occurrences.
+        // Verify this before the BVH/layout cache permutes triangle order.
+        for (i, t) in geometry.iter().enumerate() {
+            if i % 1024 == 0 {
+                cancel.check()?;
+            }
+            // The exact edge predicate consumes packed binary32 words.
+            // A flushing adapter must not change a blocker or sheet edge.
+            if t.vertices.iter().flatten().any(|v| v.is_subnormal()) {
+                return Err("unsupported subnormal vertex in sheet-shadow geometry".into());
+            }
+            let marked = t.optics_or_coat[3] < 0.0 && t.brush[3] == 1.0;
+            if t.optics_or_coat[3] > 0.0
+                || (t.optics_or_coat[3] < 0.0 && t.brush[3] != 0.0 && t.brush[3] != 1.0)
+                || t.occurrence == 0
+                || t.occurrence < last
+                || (t.occurrence == last && marked != previous_marked)
+            {
+                return Err("invalid certified planar sheet-shadow capture ordering or optical marker".into());
+            }
+            if marked && t.occurrence != last {
+                marked_occurrences = marked_occurrences.checked_add(1).ok_or("sheet-shadow occurrence count overflow")?;
+            }
+            last = t.occurrence;
+            previous_marked = marked;
+        }
+        let searches = marked_occurrences.checked_add(1).ok_or("sheet-shadow search count overflow")?;
+        Ok(Some(Self { marked_occurrences, triangles: count, scans: count.div_ceil(SHEET_SCAN_CHUNK), searches }))
+    }
+    fn camera(self, camera: &mut [u8]) -> Result<()> {
+        // Camera.optical_upper is the final vec4 (8016-byte uniform).
+        // Legacy optical slots and their compatibility shadows may not mix.
+        if camera.len() != 8016 || camera[128..144].iter().any(|&v| v != 0) || camera[8000..8016].iter().any(|&v| v != 0) {
+            return Err("incompatible sheet-shadow camera descriptors".into());
+        }
+        // Camera.sun.xyz is the incident direction shared by all queries.
+        for bytes in camera[64..76].as_chunks::<4>().0 {
+            if f32::from_le_bytes(*bytes).is_subnormal() {
+                return Err("unsupported subnormal sheet-shadow direction".into());
+            }
+        }
+        camera[8012..8016].copy_from_slice(&self.marked_occurrences.to_le_bytes());
+        Ok(())
+    }
+}
+struct SheetShadowDispatch {
+    plan: SheetShadowPlan,
+    query: wgpu::Buffer,
+    scan: wgpu::ComputePipeline,
+    commit: wgpu::ComputePipeline,
+    finish: wgpu::ComputePipeline,
+    cancel: super::CancelToken,
+}
+
 pub(super) struct Run {
     empty_bounds: Option<empty_tiles::Bounds>,
     empty_tile: bool,
@@ -661,6 +766,7 @@ pub(super) struct Run {
     depth: u32,
     pixels: u32,
     adaptive: Option<Arc<[u8]>>,
+    sheet_shadow: Option<SheetShadowDispatch>,
     pub(super) sample: u32,
 }
 /// Maps a film-buffer index to its full-frame sample and output pixel. Jobs
@@ -690,7 +796,7 @@ fn compile_stages<T>(cancel: &super::CancelToken, mut compile: impl FnMut(&'stat
 impl Run {
     pub(super) fn new(
         gpu: Arc<Device>,
-        camera: Vec<u8>,
+        mut camera: Vec<u8>,
         light_data: Vec<u8>,
         mut caustic_data: Option<Vec<u8>>,
         geometry: Vec<Triangle>,
@@ -706,6 +812,21 @@ impl Run {
         gpu.ensure_available()?;
         let device = &gpu.device;
         let has_sheet = geometry.iter().any(|t| t.optics_or_coat[3] < 0.0);
+        let sheet_plan = if has_sheet { SheetShadowPlan::from_capture(&geometry, cancel)? } else { None };
+        if let Some(plan) = sheet_plan {
+            gpu.check_marked_sheet_dispatch(u64::from(plan.triangles), u64::from(pixels))?;
+            if adaptive.is_some()
+                || caustic_data.is_some()
+                || texture_data.is_some()
+                || hdr_data.is_some()
+                || aging
+                || gpu.importance_lights
+                || gpu.benchmark_panels.is_some()
+            {
+                return Err("unsupported device or shader combination for planar sheet-shadow continuation".into());
+            }
+            plan.camera(&mut camera)?;
+        }
         let eligible = std::env::var_os("SOLIDCRAFT_EXPERIMENTAL_EMPTY_TILES").is_some_and(|v| v == "1")
             && adaptive.is_none()
             && caustic_data.is_none()
@@ -714,6 +835,12 @@ impl Run {
             Some((cache, eligible)) => cache.pack(geometry, eligible && !has_sheet)?,
             None => pack(geometry)?,
         };
+        if let Some(plan) = sheet_plan {
+            let actual = u32::try_from(geo.len() as u64 / TRIANGLE_BYTES)?;
+            if !(geo.len() as u64).is_multiple_of(TRIANGLE_BYTES) || actual != plan.triangles {
+                return Err("packed sheet-shadow geometry count mismatch".into());
+            }
+        }
         let empty_bounds = if eligible { empty_tiles::Bounds::root(&node) } else { None };
         let empty_tile = empty_bounds.and_then(|b| b.empty(&camera, pixels)).is_some();
         let binding_limit = gpu.geometry_binding_limit();
@@ -796,7 +923,7 @@ impl Run {
         } else {
             source
         };
-        let source = if aging {
+        let source: std::borrow::Cow<'_, str> = if aging {
             let switch = "const AGING_ENABLED: bool = false;";
             if !source.contains(switch) {
                 return Err("missing aging support switch".into());
@@ -812,6 +939,16 @@ impl Run {
             inactive.push_str(aging_program()?);
             inactive.push_str(include_str!("aging_wavefront.wgsl"));
             std::borrow::Cow::Owned(inactive)
+        };
+        let source = if sheet_plan.is_some() {
+            let mut active = source.into_owned();
+            active.push_str("\n");
+            active.push_str(include_str!("sheet_shadow_query.wgsl"));
+            active.push_str("\n");
+            active.push_str(include_str!("sheet_shadow_entry.wgsl"));
+            std::borrow::Cow::Owned(active)
+        } else {
+            source
         };
         cancel.check()?;
         let allocation = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -837,7 +974,12 @@ impl Run {
             .or_else(|| texture_data.as_ref().map(|data| init("immutable planar textures", data, B::STORAGE)))
             .transpose()?;
         let hdr = hdr_data.as_ref().map(|data| init("immutable HDRI table", data, B::STORAGE)).transpose()?;
-        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some())))
+        // The extra 32 B/pixel fits the existing 240 B/pixel admission
+        // (144 path + 8 queue ids + 16 film + 16 readback + 32 query).
+        // The existing two four-byte queue counters are unchanged.
+        let query = sheet_plan
+            .map(|_| empty("sheet-shadow query", u64::from(pixels) * SHEET_QUERY_BYTES + SHEET_QUERY_HEADER, B::STORAGE | B::COPY_DST | B::COPY_SRC));
+        let entries: Vec<_> = (0..(8 + u32::from(auxiliary.is_some()) + u32::from(hdr.is_some()) + u32::from(query.is_some())))
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
                 visibility: wgpu::ShaderStages::COMPUTE,
@@ -845,7 +987,7 @@ impl Run {
                     ty: if binding == 0 || binding == 7 {
                         wgpu::BufferBindingType::Uniform
                     } else {
-                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || binding >= 8 }
+                        wgpu::BufferBindingType::Storage { read_only: binding <= 2 || (binding >= 8 && query.is_none()) }
                     },
                     has_dynamic_offset: false,
                     min_binding_size: None,
@@ -860,6 +1002,7 @@ impl Run {
             let mut all = vec![&params, &triangles, &bvh, &paths, a, b, &film, &lights];
             all.extend(auxiliary.iter());
             all.extend(hdr.iter());
+            all.extend(query.iter());
             let entries: Vec<_> =
                 all.iter().enumerate().map(|(i, b)| wgpu::BindGroupEntry { binding: i as u32, resource: b.as_entire_binding() }).collect();
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &entries })
@@ -876,7 +1019,28 @@ impl Run {
                 cache: None,
             })
         };
-        let stages = compile_stages(cancel, pipe);
+        let stages = compile_stages(cancel, &pipe);
+        let sheet_shadow = (|| -> Result<Option<SheetShadowDispatch>> {
+            let Some(plan) = sheet_plan else { return Ok(None) };
+            if stages.is_err() {
+                return Ok(None);
+            }
+            cancel.check()?;
+            let scan = pipe("shadow_sheet_scan");
+            cancel.check()?;
+            let commit = pipe("shadow_sheet_commit");
+            cancel.check()?;
+            let finish = pipe("shadow_sheet_finish");
+            cancel.check()?;
+            Ok(Some(SheetShadowDispatch {
+                plan,
+                query: query.ok_or("missing sheet-shadow query buffer")?,
+                scan,
+                commit,
+                finish,
+                cancel: cancel.clone(),
+            }))
+        })();
         // Always drain both scopes. Preserve allocation errors even on cancellation.
         finish_setup_scopes(validation, allocation)?;
         let [primary, intersect, shade, shadow, sum] = stages?;
@@ -898,6 +1062,7 @@ impl Run {
             pixels,
             depth,
             adaptive,
+            sheet_shadow: sheet_shadow?,
             empty_bounds,
             empty_tile,
             sample: 0,
@@ -911,7 +1076,13 @@ impl Run {
         }
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&self.film, 0, None);
-        self.gpu.queue.write_buffer(&self.params, 0, camera);
+        if let Some(sheet) = &self.sheet_shadow {
+            let mut marked = camera.to_vec();
+            sheet.plan.camera(&mut marked)?;
+            self.gpu.queue.write_buffer(&self.params, 0, &marked);
+        } else {
+            self.gpu.queue.write_buffer(&self.params, 0, camera);
+        }
         self.wait(self.gpu.queue.submit([encoder.finish()]))?;
         self.empty_tile = self.empty_bounds.and_then(|b| b.empty(camera, pixels)).is_some();
         self.pixels = pixels;
@@ -938,6 +1109,11 @@ impl Run {
 
     pub(super) fn pass(&mut self) -> Result<()> {
         self.gpu.ensure_available()?;
+        if let Some(sheet) = &self.sheet_shadow {
+            self.pass_sheet_shadow(sheet)?;
+            self.sample += 1;
+            return Ok(());
+        }
         let block_count = self.pixels.div_ceil(64);
         let dispatch = |encoder: &mut wgpu::CommandEncoder, group: &wgpu::BindGroup, pipeline: &wgpu::ComputePipeline| {
             let mut pass = encoder.begin_compute_pass(&Default::default());
@@ -963,6 +1139,96 @@ impl Run {
         self.wait(queue.submit([encoder.finish()]))?;
         self.sample += 1;
         Ok(())
+    }
+    fn pass_sheet_shadow(&self, sheet: &SheetShadowDispatch) -> Result<()> {
+        // Never accumulate a partially-dispatched sample. Each submission is
+        // drained before another is issued or cancellation returned. This
+        // bounds per-command work and preserves the existing healthy-device
+        // retirement on timeout; it is not a measured watchdog guarantee.
+        let submit = |bind: &wgpu::BindGroup, pipelines: &[&wgpu::ComputePipeline], clear: Option<&wgpu::Buffer>| -> Result<()> {
+            sheet.cancel.check()?;
+            self.gpu.ensure_available()?;
+            let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+            if let Some(next) = clear {
+                encoder.clear_buffer(next, 0, Some(4));
+            }
+            for pipeline in pipelines {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.dispatch_workgroups(self.pixels.div_ceil(64), 1, 1);
+            }
+            self.wait(self.gpu.queue.submit([encoder.finish()]))?;
+            sheet.cancel.check()?;
+            Ok(())
+        };
+        sheet.cancel.check()?;
+        self.gpu.queue.write_buffer(&self.params, 124, &self.sample.to_le_bytes());
+        submit(&self.even, &[&self.primary], None)?;
+        for b in 0..self.depth {
+            let (bind, next) = if b % 2 == 0 { (&self.even, &self.q1) } else { (&self.odd, &self.q0) };
+            submit(bind, &[&self.intersect, &self.shade], Some(next))?;
+            for _ in 0..sheet.plan.searches {
+                let mut remaining = sheet.plan.scans;
+                loop {
+                    let scans = remaining.min(SHEET_SCAN_BATCH);
+                    let pending = self.sheet_shadow_pending(sheet, bind, &sheet.scan, scans)?;
+                    remaining -= scans;
+                    if !pending {
+                        break;
+                    }
+                    if remaining == 0 {
+                        return Err("sheet-shadow scan failed to complete within geometric progress bound".into());
+                    }
+                }
+                if !self.sheet_shadow_pending(sheet, bind, &sheet.commit, 1)? {
+                    break;
+                }
+            }
+            submit(bind, &[&sheet.finish], None)?;
+        }
+        submit(&self.even, &[&self.sum], None)
+    }
+    fn sheet_shadow_pending(
+        &self,
+        sheet: &SheetShadowDispatch,
+        bind: &wgpu::BindGroup,
+        pipeline: &wgpu::ComputePipeline,
+        count: u32,
+    ) -> Result<bool> {
+        sheet.cancel.check()?;
+        self.gpu.ensure_available()?;
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
+        for _ in 0..count {
+            encoder.clear_buffer(&sheet.query, 0, Some(4));
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.dispatch_workgroups(self.pixels.div_ceil(64), 1, 1);
+        }
+        // Reuse the existing film readback between snapshot requests. Its
+        // minimum size is 16 bytes, and no image mapping may be live here.
+        encoder.copy_buffer_to_buffer(&sheet.query, 0, &self.readback, 0, 4);
+        let index = self.gpu.queue.submit([encoder.finish()]);
+        let slice = self.readback.slice(..4);
+        let (send, recv) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = send.send(r);
+        });
+        self.wait(index)?;
+        let result = (|| -> Result<u32> {
+            recv.recv_timeout(Duration::from_secs(5))??;
+            let mapped = slice.get_mapped_range()?;
+            Ok(u32::from_le_bytes(mapped[..4].try_into()?))
+        })();
+        self.readback.unmap();
+        let pending = result?;
+        sheet.cancel.check()?;
+        match pending {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err("invalid sheet-shadow continuation status".into()),
+        }
     }
     pub(super) fn snapshot(&self) -> Result<Vec<[f32; 4]>> {
         self.snapshot_with_region(None)
@@ -1038,6 +1304,66 @@ mod layout_tests {
         }
         let stages = compile_stages(&super::super::CancelToken::default(), |entry| entry).unwrap();
         assert_eq!(stages, ["primary", "intersect", "shade", "shadow", "accumulate"]);
+    }
+
+    #[test]
+    fn sheet_shadow_schedule_counts_certified_occurrences_not_triangles() {
+        let cancel = super::super::CancelToken::default();
+        let mut geometry: Vec<_> = (0..259)
+            .map(|i| {
+                let mut t = tri(i);
+                t.occurrence = if i < 130 {
+                    2
+                } else if i < 258 {
+                    5
+                } else {
+                    8
+                };
+                t.optics_or_coat[3] = if i < 258 { -1.5 } else { 0.0 };
+                t.brush[3] = if i < 258 { 1.0 } else { 0.0 };
+                t
+            })
+            .collect();
+        let plan = SheetShadowPlan::from_capture(&geometry, &cancel).unwrap().unwrap();
+        assert_eq!(plan, SheetShadowPlan { marked_occurrences: 2, triangles: 259, scans: 5, searches: 3 });
+        let mut camera = vec![0; 8016];
+        plan.camera(&mut camera).unwrap();
+        assert_eq!(camera[8012..8016], 2u32.to_le_bytes());
+        assert!(plan.camera(&mut camera).is_err());
+        let mut camera = vec![0; 8016];
+        camera[128] = 1;
+        assert!(plan.camera(&mut camera).is_err());
+        let mut tiny = vec![0; 8016];
+        tiny[68..72].copy_from_slice(&1u32.to_le_bytes());
+        assert!(plan.camera(&mut tiny).is_err());
+        let v = geometry[258].vertices[0][1];
+        geometry[258].vertices[0][1] = f32::from_bits(1);
+        assert!(SheetShadowPlan::from_capture(&geometry, &cancel).is_err());
+        geometry[258].vertices[0][1] = v;
+        geometry[129].brush[3] = 0.0;
+        assert!(SheetShadowPlan::from_capture(&geometry, &cancel).is_err());
+        geometry[129].brush[3] = 1.0;
+        geometry.swap(0, 258);
+        assert!(SheetShadowPlan::from_capture(&geometry, &cancel).is_err());
+        geometry.swap(0, 258);
+        for t in &mut geometry {
+            t.brush[3] = 0.0;
+        }
+        assert_eq!(SheetShadowPlan::from_capture(&geometry, &cancel).unwrap(), None);
+
+        // Repeated crossings are limited by certified occurrences, not 256.
+        for (i, t) in geometry.iter_mut().enumerate() {
+            t.occurrence = (i + 1) as u32;
+            t.brush[3] = if t.optics_or_coat[3] < 0.0 { 1.0 } else { 0.0 };
+        }
+        let plan = SheetShadowPlan::from_capture(&geometry, &cancel).unwrap().unwrap();
+        assert_eq!(plan.marked_occurrences, 258);
+        assert_eq!(plan.searches, 259);
+        cancel.cancel();
+        assert_eq!(
+            super::super::core_setup_error(SheetShadowPlan::from_capture(&geometry, &cancel).unwrap_err()).code,
+            solidcraft_render::job::ErrorCode::Cancelled
+        );
     }
 
     fn tri(i: u32) -> Triangle {
