@@ -2382,8 +2382,8 @@ enum AheadPiece {
     Both(Box<PieceEnclosures>),
 }
 
-/// [`piece_enclosures`] of the piece from `a` to `b` without definitions, its middle's taken
-/// only where the piece's is proved ([`AheadPiece`]).
+/// [`piece_enclosures`] of the piece from `a` to `b`, with optional cloned definitions, its
+/// middle's taken only where the piece's is proved ([`AheadPiece`]).
 #[allow(clippy::too_many_arguments)]
 fn piece_ahead(
     k: &Kernel,
@@ -2398,6 +2398,7 @@ fn piece_ahead(
     n: usize,
     law: Option<&GnLaw<'_>>,
     extra: usize,
+    mut defs: Option<&mut GnDefs<'_>>,
 ) -> Result<AheadPiece> {
     let e5 = gn_enclose(
         k,
@@ -2410,13 +2411,13 @@ fn piece_ahead(
         n,
         4 + TAYLOR + extra,
         law,
-        None,
+        defs.as_deref_mut(),
     )?;
     if e5.is_none() {
         return Ok(AheadPiece::Unproved);
     }
     piece_middle(
-        k, faces_n, leader_n, faces, center, a, b, r, side, n, law, extra, None, false, e5,
+        k, faces_n, leader_n, faces, center, a, b, r, side, n, law, extra, defs, false, e5,
     )
     .map(|pe| AheadPiece::Both(Box::new(pe)))
 }
@@ -2432,8 +2433,11 @@ fn pieces_ahead_batch() -> usize {
     crate::beside::one_round()
 }
 
-/// A piece's enclosures worked out ahead, with the work it counted.
-type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
+/// A piece's enclosures worked out ahead, with any updated definitions and the work it counted.
+type AheadMade<'d> = (
+    Result<(AheadPiece, Option<GnDefs<'d>>)>,
+    crate::kernel::Counted,
+);
 
 /// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
 /// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
@@ -2442,20 +2446,20 @@ type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
 /// the ones the level would, bit for bit: the level takes them in its own order, adds the
 /// work each counted as it takes it, and decides every piece as before. The pieces of a
 /// batch past the one where the level stops are dropped, their work not counted.
-struct PiecesAhead<'a> {
+struct PiecesAhead<'a, 'd> {
     k: &'a Kernel,
     /// A piece's enclosures on a worker's kernel.
-    work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
+    work: &'a (dyn Fn(&Kernel, usize) -> Result<(AheadPiece, Option<GnDefs<'d>>)> + Sync + 'a),
     /// The level's pieces.
     pieces: usize,
     /// Whether pieces are worked out ahead (off once a batch is not).
     on: bool,
     /// The batch held, from piece `from`.
     from: usize,
-    held: Vec<Option<AheadMade>>,
+    held: Vec<Option<AheadMade<'d>>>,
 }
 
-impl<'a> PiecesAhead<'a> {
+impl<'a, 'd> PiecesAhead<'a, 'd> {
     /// The ahead of a level of `pieces` pieces; working nothing out ahead where `allowed` is
     /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
     /// ([`crate::beside::declines_within`]: a span worked out ahead beside others shares its
@@ -2464,7 +2468,7 @@ impl<'a> PiecesAhead<'a> {
         k: &'a Kernel,
         pieces: usize,
         allowed: bool,
-        work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
+        work: &'a (dyn Fn(&Kernel, usize) -> Result<(AheadPiece, Option<GnDefs<'d>>)> + Sync + 'a),
     ) -> Self {
         let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
@@ -2479,7 +2483,7 @@ impl<'a> PiecesAhead<'a> {
 
     /// Piece `i`'s enclosures worked out ahead, its work added to the kernel's counts; `None`
     /// where they were not (the level works them out itself).
-    fn take(&mut self, i: usize) -> Option<Result<AheadPiece>> {
+    fn take(&mut self, i: usize) -> Option<Result<(AheadPiece, Option<GnDefs<'d>>)>> {
         if !self.on {
             return None;
         }
@@ -3556,8 +3560,13 @@ fn take_tight_with(
     Ok(())
 }
 
-/// The feet's Taylor models of a piece worked out ahead, with the work they counted.
-type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
+/// The feet's Taylor models of a piece worked out ahead, with any updated definitions and
+/// the work they counted.
+type FeetMade<'d> = (
+    Result<Option<Enclosure>>,
+    Option<GnDefs<'d>>,
+    crate::kernel::Counted,
+);
 
 /// Not upstream: the feet's Taylor models of a level's pieces ([`take_tight`], each from the
 /// piece's inputs alone) worked out ahead on worker threads beside each other
@@ -3568,22 +3577,18 @@ type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
 /// dropped, their work not counted. Nothing is worked out ahead for fewer than
 /// [`PIECES_AHEAD_FROM`] pieces or where the helper declines
 /// ([`crate::beside::declines_within`], as for [`PiecesAhead`]).
-struct FeetAhead<'a, 'l> {
-    k: &'a Kernel,
+struct FeetAhead<'k, 'a, 'l> {
+    k: &'k Kernel,
     ft: FeetTm<'a, 'l>,
     which: Vec<usize>,
     on: bool,
     /// The batch held, by piece.
-    held: Vec<(usize, Option<FeetMade>)>,
+    held: Vec<(usize, Option<FeetMade<'a>>)>,
 }
 
-impl<'a, 'l> FeetAhead<'a, 'l> {
-    fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
-        // a blend by its definition caches the stations it solves in its own copy, one
-        // for the span: its models are taken in the level's order, not ahead
-        let on = which.len() >= PIECES_AHEAD_FROM
-            && fc.defs.is_none()
-            && !crate::beside::declines_within(k);
+impl<'k, 'a, 'l> FeetAhead<'k, 'a, 'l> {
+    fn new(k: &'k Kernel, fc: &FeetCtx<'a, 'l>, which: Vec<usize>) -> Self {
+        let on = which.len() >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3594,7 +3599,7 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
     }
 
     /// Works out the batch from piece `i` where `i` is listed and not held.
-    fn ready(&mut self, i: usize, pieces: &[CertifiedPiece]) {
+    fn ready(&mut self, i: usize, pieces: &[CertifiedPiece], fc: &FeetCtx<'a, 'l>) {
         if !self.on || self.held.iter().any(|&(j, _)| j == i) {
             return;
         }
@@ -3609,9 +3614,19 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
             .copied()
             .collect();
         let ft = self.ft;
+        let defs_snap = fc.defs.as_ref().map(|c| c.borrow().clone());
         let made = crate::beside::work_beside_within(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
-            Some(feet_tm(wk, &ft, inp, [None, None]))
+            let mut local_defs = defs_snap.clone();
+            let def_refs = match local_defs.as_mut() {
+                Some(d) => {
+                    let [a, b] = &mut d.faces;
+                    [a.as_mut(), b.as_mut()]
+                }
+                None => [None, None],
+            };
+            let res = feet_tm(wk, &ft, inp, def_refs);
+            Some((res, local_defs))
         });
         let Some(made) = made else {
             self.on = false;
@@ -3621,20 +3636,23 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
         self.held = batch
             .iter()
             .zip(made)
-            .map(|(&j, (tm, counted))| (j, tm.map(|tm| (tm, counted))))
+            .map(|(&j, (tm, counted))| (j, tm.map(|(res, local_defs)| (res, local_defs, counted))))
             .collect();
     }
 
     /// [`take_tight`] of piece `i`, its feet's Taylor models taken from the batch where they
     /// were worked out ahead (their work added to the kernel's counts).
-    fn take_tight(&mut self, i: usize, p: &mut CertifiedPiece, fc: &FeetCtx<'_, '_>) -> Result<()> {
+    fn take_tight(&mut self, i: usize, p: &mut CertifiedPiece, fc: &FeetCtx<'a, 'l>) -> Result<()> {
         let made = self
             .held
             .iter_mut()
             .find(|(j, _)| *j == i)
             .and_then(|(_, made)| made.take());
         match made {
-            Some((tm, counted)) => {
+            Some((tm, local_defs, counted)) => {
+                if let (Some(cell), Some(src)) = (fc.defs.as_ref(), local_defs.as_ref()) {
+                    cell.borrow_mut().absorb_pieces(src);
+                }
                 self.k.work_counters.add_counted(&counted);
                 take_tight_with(p, fc, |_| tm)
             }
@@ -4262,7 +4280,7 @@ fn resolve_pending(
             continue;
         }
         k.check_cancelled(OP_CERTIFY_SPAN)?;
-        ahead.ready(i, pieces);
+        ahead.ready(i, pieces, sc.feet);
         let (Some(held), Some(p)) = (acc.pieces.get_mut(i), pieces.get_mut(i)) else {
             break;
         };
@@ -4367,7 +4385,7 @@ fn tighten_feet(
             continue;
         }
         k.check_cancelled(OP_CERTIFY_SPAN)?;
-        ahead.ready(i, pieces);
+        ahead.ready(i, pieces, sc.feet);
         let (Some(held), Some(p)) = (acc.pieces.get_mut(i), pieces.get_mut(i)) else {
             break;
         };
@@ -5196,8 +5214,12 @@ pub fn gn_certify_span_reusing(
         solved_ends = Some((level, ends.clone()));
         let mut acc = LevelAcc::new(bar.w.len());
         let mut level_pieces = Vec::new();
-        // (the pieces' enclosures worked out ahead, beside each other, a batch at a time:
-        // only without definitions to enclose, whose faces keep what they solved)
+        // (the pieces' enclosures worked out ahead, beside each other, a batch at a time;
+        // definitions are cloned per worker and their solved piece caches absorbed in order)
+        let defs_snap = defs
+            .as_deref()
+            .filter(|d| d.faces.iter().any(Option::is_some))
+            .cloned();
         let ahead_piece = |wk: &Kernel, i: usize| {
             let (Some(ea), Some(eb)) = (ends.get(i), ends.get(i + 1)) else {
                 return Err(SolidError::invalid_input(
@@ -5205,11 +5227,25 @@ pub fn gn_certify_span_reusing(
                     "a piece past the level's ends",
                 ));
             };
-            piece_ahead(
-                wk, faces_n, leader_n, faces, center, ea, eb, r, side, l_jets, law, extra,
-            )
+            let mut local_defs = defs_snap.clone();
+            let res = piece_ahead(
+                wk,
+                faces_n,
+                leader_n,
+                faces,
+                center,
+                ea,
+                eb,
+                r,
+                side,
+                l_jets,
+                law,
+                extra,
+                local_defs.as_mut(),
+            )?;
+            Ok((res, local_defs))
         };
-        let mut ahead = PiecesAhead::new(k, pieces, defs.is_none(), &ahead_piece);
+        let mut ahead = PiecesAhead::new(k, pieces, true, &ahead_piece);
         for (i, (ea, eb)) in ends.iter().zip(ends.iter().skip(1)).enumerate() {
             if !acc.proved {
                 break;
@@ -5220,11 +5256,31 @@ pub fn gn_certify_span_reusing(
             // the piece's is not proved, for its feet's Taylor models (#14405)
             let always = tm_faces && gate(&acc, &ctx, lb) <= target;
             let pe = match ahead.take(i) {
-                Some(Ok(AheadPiece::Both(pe))) => Ok(*pe),
-                Some(Ok(AheadPiece::Unproved)) => piece_middle(
-                    k, faces_n, leader_n, faces, center, ea, eb, r, side, l_jets, law, extra, None,
-                    always, None,
-                ),
+                Some(Ok((ap, local_defs))) => {
+                    if let (Some(dst), Some(src)) = (defs.as_deref_mut(), local_defs.as_ref()) {
+                        dst.absorb_pieces(src);
+                    }
+                    match ap {
+                        AheadPiece::Both(pe) => Ok(*pe),
+                        AheadPiece::Unproved => piece_middle(
+                            k,
+                            faces_n,
+                            leader_n,
+                            faces,
+                            center,
+                            ea,
+                            eb,
+                            r,
+                            side,
+                            l_jets,
+                            law,
+                            extra,
+                            defs.as_deref_mut(),
+                            always,
+                            None,
+                        ),
+                    }
+                }
                 Some(Err(e)) => Err(e),
                 None => piece_enclosures(
                     k,

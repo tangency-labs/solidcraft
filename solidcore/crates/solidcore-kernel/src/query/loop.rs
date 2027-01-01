@@ -240,10 +240,7 @@ fn eval_with_tangent(
     orient: OrientType,
     pt_der: &mut [Vec3; 2],
 ) -> Result<(Point3, Vec3, f64)> {
-    let der = trim.evaluate(k, t, 1, false, true)?;
-    for (slot, v) in pt_der.iter_mut().zip(der) {
-        *slot = v;
-    }
+    trim.evaluate_into(k, t, false, true, pt_der)?;
     let [pt, mut tan] = *pt_der;
     if orient == OrientType::Opposite {
         tan = -tan;
@@ -325,12 +322,57 @@ pub(crate) fn contains_uv_point_with_topology(
         .loop_(l)?
         .loopuse
         .ok_or_else(|| null("ContainsUVPoint: loop without loop use"))?;
-    let listed;
+    // Stack-buffer small loops (up to 16 edge uses, covering every box/cylinder/slot face) to
+    // avoid per-call heap allocations in `contains_uv_point`.
+    let mut stack_eus = [EdgeuseId::from_index(0); 16];
+    let mut stack_len = 0usize;
+    let mut heap_eus = Vec::new();
     let eus: &[EdgeuseId] = if let Some(near) = near {
         near.edge_uses
     } else {
-        listed = eu1::loopuse_edgeuses(b, lu)?;
-        &listed
+        match b.loopuse(lu)?.start {
+            crate::topology::LoopuseStart::Edgeuse(Some(start)) => {
+                let max_steps = b.edgeuses().len();
+                let mut cur = start;
+                let mut steps = 0usize;
+                loop {
+                    if steps > max_steps {
+                        return Err(SolidError::invalid_input(
+                            "topology::loopuse",
+                            "loop use CCW chain does not close",
+                        ));
+                    }
+                    steps += 1;
+                    if heap_eus.is_empty() && stack_len < stack_eus.len() {
+                        stack_eus[stack_len] = cur;
+                        stack_len += 1;
+                    } else {
+                        if heap_eus.is_empty() {
+                            heap_eus.extend_from_slice(&stack_eus[..stack_len]);
+                        }
+                        heap_eus.push(cur);
+                    }
+                    let next = b.edgeuse(cur)?.ccw.ok_or_else(|| {
+                        SolidError::invalid_input(
+                            "topology::loopuse",
+                            "loop use CCW chain does not close",
+                        )
+                    })?;
+                    if next == start {
+                        break;
+                    }
+                    cur = next;
+                }
+                if heap_eus.is_empty() {
+                    &stack_eus[..stack_len]
+                } else {
+                    &heap_eus
+                }
+            }
+            crate::topology::LoopuseStart::Unknown
+            | crate::topology::LoopuseStart::Edgeuse(None)
+            | crate::topology::LoopuseStart::Vertexuse(_) => &[],
+        }
     };
     let Some(&last_eu) = eus.last() else {
         // could be a vertex loopuse

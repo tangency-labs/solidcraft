@@ -229,7 +229,9 @@ pub fn nurbs_partials_tm(
                     let m = mono_at(i - a, j - b);
                     let hij = hm.get(i * hm_cols + j).copied().unwrap_or([IZ; 4]);
                     for (he, &x) in h.iter_mut().zip(&hij) {
-                        *he = *he + m.scale(x);
+                        if !(x.lo == 0.0 && x.hi == 0.0) {
+                            *he = *he + m.scale(x);
+                        }
                     }
                 }
             }
@@ -263,10 +265,15 @@ pub fn nurbs_partials_tm(
                         continue;
                     }
                     let wij = hat(i, j, 3);
+                    if wij.is_exact_zero() {
+                        continue;
+                    }
                     let c = wij.scale(Ivl::from(binom(a, i) * binom(b, j)));
                     let pij = out.at(a - i, b - j);
                     for (vq, pq) in v3.iter_mut().zip([pij.x, pij.y, pij.z]) {
-                        *vq = *vq - c * pq;
+                        if !pq.is_exact_zero() {
+                            *vq = *vq - c * pq;
+                        }
                     }
                 }
             }
@@ -369,10 +376,15 @@ pub fn curve_derivs_tm(
             let wi = hd
                 .get(i)
                 .map_or_else(|| Ft::constant(IZ), |&[_, _, _, w]| w);
+            if wi.is_exact_zero() {
+                continue;
+            }
             let c = wi.scale(Ivl::from(binom(d, i)));
             let prev = out.get(d - i).copied().unwrap_or_else(zero_v);
             for (vq, pq) in v.iter_mut().zip([prev.x, prev.y, prev.z]) {
-                *vq = *vq - c * pq;
+                if !pq.is_exact_zero() {
+                    *vq = *vq - c * pq;
+                }
             }
         }
         let [x, y, z] = v.map(|q| q * inv_w);

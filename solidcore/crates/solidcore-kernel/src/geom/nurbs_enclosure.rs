@@ -26,10 +26,11 @@
 use crate::blend::fillet_section::certificate::no_part_of_the_box;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_K, V3, VZ};
-use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, Partials};
+use crate::blend::fillet_section::station::{knot, span, Nurbs, Partials};
 use crate::error::blend::{BlendFailure, SectionProof};
 use crate::error::geom::GeomFailure;
 use crate::error::{Result, SolidError};
+use crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice;
 
 /// The operation the errors name: where these functions were, kept so that no message
 /// changes with the move.
@@ -53,6 +54,43 @@ pub const IZ: Ivl = Ivl::new(0.0, 0.0);
 /// One piece's `Hm` table at a middle, as a [`MiddleMemo`] holds it.
 type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
 
+/// Fast non-cryptographic hasher for `[u64; 4]` [`MiddleMemo`] keys.
+#[derive(Default)]
+struct MiddleKeyHasher(u64);
+
+impl core::hash::Hasher for MiddleKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks_exact(8) {
+            let v = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            self.write_u64(v);
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+#[derive(Debug, Default)]
+struct MiddleKeyBuildHasher;
+
+impl core::hash::BuildHasher for MiddleKeyBuildHasher {
+    type Hasher = MiddleKeyHasher;
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        MiddleKeyHasher(0)
+    }
+}
+
 /// A memo of the homogeneous point derivatives at a piece's middle (`Hm` of
 /// [`partials_over_piece`], before any shift) for one net, keyed by the spans and the
 /// middle's bits. They read the net, the spans and the middle alone, so an enclosure that
@@ -61,7 +99,8 @@ type MiddleTable = std::rc::Rc<Vec<[Ivl; 4]>>;
 /// exclusion phase and drop, all at one middle (not upstream).
 #[derive(Debug, Default)]
 pub(crate) struct MiddleMemo {
-    held: core::cell::RefCell<std::collections::HashMap<[u64; 4], MiddleTable>>,
+    held:
+        core::cell::RefCell<std::collections::HashMap<[u64; 4], MiddleTable, MiddleKeyBuildHasher>>,
 }
 
 impl Clone for MiddleMemo {
@@ -167,8 +206,8 @@ pub(crate) fn middle_derivatives_into(
             (&mut nu_heap, &mut nv_heap, &mut tmp_heap)
         };
 
-    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, nu);
-    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
+    ders_basis_ivl_into_slice(&cn.u, ku, la, Ivl::from(um), la, nu);
+    ders_basis_ivl_into_slice(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
     let basis_ok = nu
         .get(..nu_cols)
         .is_some_and(|r| r.iter().all(|x| x.is_finite()))
@@ -229,11 +268,153 @@ pub(crate) fn middle_derivatives_into(
     basis_ok
 }
 
+/// Stack-allocated bit-exact computation of `Hm[a][b]` (x, y, z, w) into `hm` (length at
+/// least `(p + 1) * (q + 1)`), preserving the exact summation order of [`middle_derivatives`]
+/// while eliminating heap allocations for `p, q <= 8` and using [`ders_basis_ivl_into_slice`]
+/// (precomputed knot reciprocals, bit-exact with `ders_basis_into`).
+fn middle_derivatives_exact_into(
+    cn: &Nurbs,
+    ku: usize,
+    kv: usize,
+    um: f64,
+    vm: f64,
+    about: Option<[f64; 3]>,
+    hm: &mut [[Ivl; 4]],
+) {
+    const STACK_DEG: usize = 8;
+    const MAX_DIM: usize = STACK_DEG + 1;
+    let (la, lb) = (cn.p, cn.q);
+    let nu_cols = la + 1;
+    let nv_cols = lb + 1;
+    let mut nu_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut nv_stack = [IZ; MAX_DIM * MAX_DIM];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let (nu, nv): (&mut [Ivl], &mut [Ivl]) = if la <= STACK_DEG && lb <= STACK_DEG {
+        (
+            &mut nu_stack[..nu_cols * nu_cols],
+            &mut nv_stack[..nv_cols * nv_cols],
+        )
+    } else {
+        nu_heap.resize(nu_cols * nu_cols, IZ);
+        nv_heap.resize(nv_cols * nv_cols, IZ);
+        (&mut nu_heap, &mut nv_heap)
+    };
+    ders_basis_ivl_into_slice(&cn.u, ku, la, Ivl::from(um), la, nu);
+    ders_basis_ivl_into_slice(&cn.v, kv, lb, Ivl::from(vm), lb, nv);
+    let hm_cols = lb + 1;
+    let total = nu_cols * nv_cols;
+    if let Some(o) = about {
+        // Precompute shifted control points once instead of `(p + 1) * (q + 1)` times per point,
+        // preserving exact bit-for-bit shifted intervals and summation order.
+        let mut shifted_stack = [[IZ; 4]; MAX_DIM * MAX_DIM];
+        let mut shifted_heap = Vec::new();
+        let shifted_pw: &mut [[Ivl; 4]] = if la <= STACK_DEG && lb <= STACK_DEG {
+            &mut shifted_stack[..total]
+        } else {
+            shifted_heap.resize(total, [IZ; 4]);
+            &mut shifted_heap
+        };
+        for i in 0..=la {
+            let row_base = (ku + i - la) * cn.nv;
+            let dst_row = i * nv_cols;
+            for j in 0..=lb {
+                let li = 4 * (row_base + (kv + j - lb));
+                let w = pw_at(&cn.pw, li + 3);
+                let w_ivl = Ivl::from(w);
+                let mut cell = [IZ; 4];
+                for (e, (ce, &oe)) in cell.iter_mut().zip(&o).enumerate() {
+                    let x = Ivl::from(pw_at(&cn.pw, li + e));
+                    *ce = if w == 1.0 {
+                        x - Ivl::from(oe)
+                    } else {
+                        x - Ivl::from(oe) * w_ivl
+                    };
+                }
+                cell[3] = w_ivl;
+                shifted_pw[dst_row + j] = cell;
+            }
+        }
+        for a in 0..=la {
+            let nu_row = a * nu_cols;
+            for b in 0..=lb {
+                let nv_row = b * nv_cols;
+                let mut h = [IZ; 4];
+                for i in 0..=la {
+                    let nui = nu[nu_row + i];
+                    if is_iz(nui) {
+                        continue;
+                    }
+                    let pw_row = i * nv_cols;
+                    for j in 0..=lb {
+                        let nvj = nv[nv_row + j];
+                        if is_iz(nvj) {
+                            continue;
+                        }
+                        let c = nui * nvj;
+                        let cell = shifted_pw[pw_row + j];
+                        h[0] = add_nz(h[0], c * cell[0]);
+                        h[1] = add_nz(h[1], c * cell[1]);
+                        h[2] = add_nz(h[2], c * cell[2]);
+                        h[3] = add_nz(h[3], c * cell[3]);
+                    }
+                }
+                if let Some(hab) = hm.get_mut(a * hm_cols + b) {
+                    *hab = h;
+                }
+            }
+        }
+    } else {
+        // Pre-load the span's `(p + 1) * (q + 1)` control points into a contiguous stack array
+        // once so the 4-deep loop accesses L1D linearly with zero bounds checks.
+        let mut pw_stack = [[0.0_f64; 4]; MAX_DIM * MAX_DIM];
+        let mut pw_heap = Vec::new();
+        let pw_local: &mut [[f64; 4]] = if la <= STACK_DEG && lb <= STACK_DEG {
+            &mut pw_stack[..total]
+        } else {
+            pw_heap.resize(total, [0.0; 4]);
+            &mut pw_heap
+        };
+        for i in 0..=la {
+            let row_base = (ku + i - la) * cn.nv;
+            let dst_row = i * nv_cols;
+            for j in 0..=lb {
+                let li = 4 * (row_base + (kv + j - lb));
+                pw_local[dst_row + j] = [
+                    pw_at(&cn.pw, li),
+                    pw_at(&cn.pw, li + 1),
+                    pw_at(&cn.pw, li + 2),
+                    pw_at(&cn.pw, li + 3),
+                ];
+            }
+        }
+        for a in 0..=la {
+            let nu_row = a * nu_cols;
+            for b in 0..=lb {
+                let nv_row = b * nv_cols;
+                let mut h = [IZ; 4];
+                for i in 0..=la {
+                    let nui = nu[nu_row + i];
+                    let pw_row = i * nv_cols;
+                    for j in 0..=lb {
+                        let c = nui * nv[nv_row + j];
+                        let p = pw_local[pw_row + j];
+                        h[0] = h[0] + c * Ivl::from(p[0]);
+                        h[1] = h[1] + c * Ivl::from(p[1]);
+                        h[2] = h[2] + c * Ivl::from(p[2]);
+                        h[3] = h[3] + c * Ivl::from(p[3]);
+                    }
+                }
+                if let Some(hab) = hm.get_mut(a * hm_cols + b) {
+                    *hab = h;
+                }
+            }
+        }
+    }
+}
+
 /// `Hm[a][b]` (x, y, z, w) of [`partials_over_piece`]: the homogeneous point derivatives of
-/// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row. When `about` is
-/// given, each control point `(x, y, z, w)` is shifted to `(x − o_x w, y − o_y w, z − o_z w, w)`
-/// before summing the basis products, avoiding `O(|P| * eps)` rounding bloat for surfaces far
-/// from the origin.
+/// the piece (spans `ku`, `kv`) at `(um, vm)`, `a <= p`, `b <= q`, row by row.
 fn middle_derivatives(
     cn: &Nurbs,
     ku: usize,
@@ -242,56 +423,8 @@ fn middle_derivatives(
     vm: f64,
     about: Option<[f64; 3]>,
 ) -> Vec<[Ivl; 4]> {
-    let (la, lb) = (cn.p, cn.q);
-    let nu_cols = la + 1;
-    let nv_cols = lb + 1;
-    let mut nu = vec![IZ; nu_cols * nu_cols];
-    let mut nv = vec![IZ; nv_cols * nv_cols];
-    ders_basis_into(&cn.u, ku, la, Ivl::from(um), la, &mut nu);
-    ders_basis_into(&cn.v, kv, lb, Ivl::from(vm), lb, &mut nv);
-    let hm_cols = lb + 1;
-    let mut hm = vec![[IZ; 4]; (la + 1) * hm_cols];
-    for a in 0..=la {
-        for b in 0..=lb {
-            let mut h = [IZ; 4];
-            for i in 0..=la {
-                let nui = nu.get(a * nu_cols + i).copied().unwrap_or(IZ);
-                if about.is_some() && is_iz(nui) {
-                    continue;
-                }
-                for j in 0..=lb {
-                    let nvj = nv.get(b * nv_cols + j).copied().unwrap_or(IZ);
-                    if about.is_some() && is_iz(nvj) {
-                        continue;
-                    }
-                    // ku >= p and kv >= q (sm_Span)
-                    let li = 4 * ((ku + i - la) * cn.nv + (kv + j - lb));
-                    let c = nui * nvj;
-                    if let Some(o) = about {
-                        let w = pw_at(&cn.pw, li + 3);
-                        let w_ivl = Ivl::from(w);
-                        for (e, (he, &oe)) in h.iter_mut().zip(&o).enumerate() {
-                            let x = Ivl::from(pw_at(&cn.pw, li + e));
-                            let shifted = if w == 1.0 {
-                                x - Ivl::from(oe)
-                            } else {
-                                x - Ivl::from(oe) * w_ivl
-                            };
-                            *he = add_nz(*he, c * shifted);
-                        }
-                        h[3] = add_nz(h[3], c * w_ivl);
-                    } else {
-                        for (e, he) in h.iter_mut().enumerate() {
-                            *he = *he + c * Ivl::from(pw_at(&cn.pw, li + e));
-                        }
-                    }
-                }
-            }
-            if let Some(hab) = hm.get_mut(a * hm_cols + b) {
-                *hab = h;
-            }
-        }
-    }
+    let mut hm = vec![[IZ; 4]; (cn.p + 1) * (cn.q + 1)];
+    middle_derivatives_exact_into(cn, ku, kv, um, vm, about, &mut hm);
     hm
 }
 
@@ -421,14 +554,41 @@ pub(crate) fn partials_over_piece_memo(
             ));
         }
     }
+    const STACK_DEG: usize = 8;
+    const STACK_DIM: usize = STACK_DEG + 1;
+    const STACK_K: usize = 3;
+    const STACK_K_DIM: usize = STACK_K + 1;
+
     let um = 0.5 * (ua + ub);
     let vm = 0.5 * (va + vb);
     let (la, lb) = (cn.p, cn.q);
     let hm_cols = lb + 1;
+    let hm_len = (la + 1) * hm_cols;
+    let mut hm_stack = [[IZ; 4]; STACK_DIM * STACK_DIM];
+    let mut hm_heap: Vec<[Ivl; 4]> = Vec::new();
+    let mut memo_rc: Option<MiddleTable> = None;
+    let hm_needs_mut = matches!(shift, Shift::About(_) | Shift::Middle);
+
     // homogeneous point derivatives Hm[a][b] (x, y, z, w) at the middle
-    let mut hm = match (shift, memo) {
-        (Shift::ControlAbout(o), _) => middle_derivatives(cn, ku, kv, um, vm, Some(o)),
-        (_, None) => middle_derivatives(cn, ku, kv, um, vm, None),
+    match (shift, memo) {
+        (Shift::ControlAbout(o), _) => {
+            let dst: &mut [[Ivl; 4]] = if la <= STACK_DEG && lb <= STACK_DEG {
+                &mut hm_stack[..hm_len]
+            } else {
+                hm_heap.resize(hm_len, [IZ; 4]);
+                &mut hm_heap
+            };
+            middle_derivatives_exact_into(cn, ku, kv, um, vm, Some(o), dst);
+        }
+        (_, None) => {
+            let dst: &mut [[Ivl; 4]] = if la <= STACK_DEG && lb <= STACK_DEG {
+                &mut hm_stack[..hm_len]
+            } else {
+                hm_heap.resize(hm_len, [IZ; 4]);
+                &mut hm_heap
+            };
+            middle_derivatives_exact_into(cn, ku, kv, um, vm, None, dst);
+        }
         (_, Some(memo)) => {
             let key = [ku as u64, kv as u64, um.to_bits(), vm.to_bits()];
             let held = memo
@@ -436,21 +596,31 @@ pub(crate) fn partials_over_piece_memo(
                 .try_borrow()
                 .ok()
                 .and_then(|h| h.get(&key).cloned());
-            if let Some(hm) = held {
-                (*hm).clone()
+            let rc = if let Some(rc) = held {
+                rc
             } else {
                 let hm = middle_derivatives(cn, ku, kv, um, vm, None);
+                let rc = std::rc::Rc::new(hm);
                 // (a borrow refused keeps nothing: the next enclosure computes it again)
                 if let Ok(mut held) = memo.held.try_borrow_mut() {
                     if held.len() >= MIDDLE_MEMO_CAP {
                         held.clear();
                     }
-                    held.insert(key, std::rc::Rc::new(hm.clone()));
+                    held.insert(key, std::rc::Rc::clone(&rc));
                 }
-                hm
+                rc
+            };
+            if hm_needs_mut {
+                if la <= STACK_DEG && lb <= STACK_DEG && rc.len() <= hm_stack.len() {
+                    hm_stack[..rc.len()].copy_from_slice(&rc);
+                } else {
+                    hm_heap = (*rc).clone();
+                }
+            } else {
+                memo_rc = Some(rc);
             }
         }
-    };
+    }
     // the point the quotient is taken about, and whether it is added back to P[0][0]
     let (about, add_back) = match shift {
         Shift::None | Shift::ControlAbout(_) => (None, false),
@@ -458,7 +628,13 @@ pub(crate) fn partials_over_piece_memo(
         Shift::Middle => {
             // the surface's point at the middle, as doubles: any finite point is sound,
             // this one makes S − o smallest over the box
-            let h = hm.first().copied().unwrap_or([IZ; 4]);
+            let h = if let Some(rc) = memo_rc.as_deref() {
+                rc.first().copied().unwrap_or([IZ; 4])
+            } else if !hm_heap.is_empty() {
+                hm_heap.first().copied().unwrap_or([IZ; 4])
+            } else {
+                hm_stack[0]
+            };
             let w = h[3].mid();
             let o = [h[0].mid() / w, h[1].mid() / w, h[2].mid() / w];
             let finite = o.iter().all(|x| x.is_finite());
@@ -466,7 +642,12 @@ pub(crate) fn partials_over_piece_memo(
         }
     };
     if let Some(o) = about {
-        for h in &mut hm {
+        let dst: &mut [[Ivl; 4]] = if !hm_heap.is_empty() {
+            &mut hm_heap
+        } else {
+            &mut hm_stack[..hm_len]
+        };
+        for h in dst.iter_mut() {
             // (A − o w): the homogeneous form of S − o
             let w = h[3];
             for (he, &oe) in h.iter_mut().zip(&o) {
@@ -474,39 +655,100 @@ pub(crate) fn partials_over_piece_memo(
             }
         }
     }
+    let hm_ref: &[[Ivl; 4]] = if let Some(rc) = memo_rc.as_deref() {
+        rc.as_slice()
+    } else if !hm_heap.is_empty() {
+        &hm_heap
+    } else {
+        &hm_stack[..hm_len]
+    };
+
+    static INV_INT: std::sync::OnceLock<[Ivl; 17]> = std::sync::OnceLock::new();
+    let inv_int = INV_INT.get_or_init(|| {
+        let mut tbl = [Ivl::from(1.0); 17];
+        for (i, slot) in tbl.iter_mut().enumerate().skip(1) {
+            *slot = Ivl::from(1.0) / Ivl::from(i as f64);
+        }
+        tbl
+    });
     let du = Ivl::new(ua, ub) - Ivl::from(um);
     let dv = Ivl::new(va, vb) - Ivl::from(vm);
-    let mut pu = vec![IZ; la + 1];
-    let mut pv = vec![IZ; lb + 1];
+    let mut pu_stack = [IZ; STACK_DIM];
+    let mut pv_stack = [IZ; STACK_DIM];
+    let mut pu_heap = Vec::new();
+    let mut pv_heap = Vec::new();
+    let (pu, pv): (&mut [Ivl], &mut [Ivl]) = if la <= STACK_DEG && lb <= STACK_DEG {
+        (&mut pu_stack[..=la], &mut pv_stack[..=lb])
+    } else {
+        pu_heap.resize(la + 1, IZ);
+        pv_heap.resize(lb + 1, IZ);
+        (&mut pu_heap, &mut pv_heap)
+    };
     if let (Some(u0), Some(v0)) = (pu.first_mut(), pv.first_mut()) {
         *u0 = Ivl::from(1.0);
         *v0 = Ivl::from(1.0);
     }
     for i in 1..=la {
-        let x = at1(&pu, i - 1, IZ) * du * (Ivl::from(1.0) / Ivl::from(i as f64));
+        let inv = inv_int
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| Ivl::from(1.0) / Ivl::from(i as f64));
+        let x = at1(pu, i - 1, IZ) * du * inv;
         if let Some(pi) = pu.get_mut(i) {
             *pi = x;
         }
     }
     for j in 1..=lb {
-        let x = at1(&pv, j - 1, IZ) * dv * (Ivl::from(1.0) / Ivl::from(j as f64));
+        let inv = inv_int
+            .get(j)
+            .copied()
+            .unwrap_or_else(|| Ivl::from(1.0) / Ivl::from(j as f64));
+        let x = at1(pv, j - 1, IZ) * dv * inv;
         if let Some(pj) = pv.get_mut(j) {
             *pj = x;
         }
     }
     let k_cols = lk + 1;
-    let mut av = vec![VZ; k_cols * k_cols];
-    let mut wv = vec![IZ; k_cols * k_cols];
+    let k_len = k_cols * k_cols;
+    let mut av_stack = [VZ; STACK_K_DIM * STACK_K_DIM];
+    let mut wv_stack = [IZ; STACK_K_DIM * STACK_K_DIM];
+    let mut av_heap = Vec::new();
+    let mut wv_heap = Vec::new();
+    let (av, wv): (&mut [V3<Ivl>], &mut [Ivl]) = if lk <= STACK_K {
+        (&mut av_stack[..k_len], &mut wv_stack[..k_len])
+    } else {
+        av_heap.resize(k_len, VZ);
+        wv_heap.resize(k_len, IZ);
+        (&mut av_heap, &mut wv_heap)
+    };
+    // Precompute `pu[di] * pv[dj]` once instead of recomputing it for every `(a, b)` order.
+    let mut puv_stack = [IZ; STACK_DIM * STACK_DIM];
+    let mut puv_heap = Vec::new();
+    let puv: &mut [Ivl] = if la <= STACK_DEG && lb <= STACK_DEG {
+        &mut puv_stack[..hm_len]
+    } else {
+        puv_heap.resize(hm_len, IZ);
+        &mut puv_heap
+    };
+    for (di, &pui) in pu.iter().enumerate() {
+        let puv_row = di * hm_cols;
+        for (dj, &pvj) in pv.iter().enumerate() {
+            puv[puv_row + dj] = pui * pvj;
+        }
+    }
     for a in 0..=lk {
         for b in 0..=(lk - a) {
             let mut h = [IZ; 4];
             for i in a..=la {
+                let puv_row = (i - a) * hm_cols;
+                let hm_row = i * hm_cols;
                 for j in b..=lb {
-                    let c = at1(&pu, i - a, IZ) * at1(&pv, j - b, IZ);
-                    let hij = hm.get(i * hm_cols + j).copied().unwrap_or([IZ; 4]);
-                    for (he, &x) in h.iter_mut().zip(&hij) {
-                        *he = *he + x * c;
-                    }
+                    let c = puv[puv_row + (j - b)];
+                    let hij = hm_ref.get(hm_row + j).copied().unwrap_or([IZ; 4]);
+                    h[0] = h[0] + hij[0] * c;
+                    h[1] = h[1] + hij[1] * c;
+                    h[2] = h[2] + hij[2] * c;
+                    h[3] = h[3] + hij[3] * c;
                 }
             }
             let idx = a * k_cols + b;
@@ -531,6 +773,8 @@ pub(crate) fn partials_over_piece_memo(
             BlendFailure::SectionNotProved(SectionProof::FaceWeightPositive),
         ));
     }
+    // `w00.lo > 0.0`, so `v / w00` is bit-for-bit `v * Ivl::checked(1.0 / w00.hi, 1.0 / w00.lo)`.
+    let w00_inv = Ivl::checked(1.0 / w00.hi, 1.0 / w00.lo);
     let mut out = Partials::with_order(lk);
     for a in 0..=lk {
         for b in 0..=(lk - a) {
@@ -559,9 +803,9 @@ pub(crate) fn partials_over_piece_memo(
                 a,
                 b,
                 V3 {
-                    x: v3.x / w00,
-                    y: v3.y / w00,
-                    z: v3.z / w00,
+                    x: v3.x * w00_inv,
+                    y: v3.y * w00_inv,
+                    z: v3.z * w00_inv,
                 },
             );
         }
@@ -686,6 +930,25 @@ fn over_box(
     over_box_memo(cn, ua, ub, va, vb, lk, continuity, shift, None)
 }
 
+/// Fast single-span check matching [`knot_cuts`] without heap allocation: returns `Some(k)`
+/// when `[lo, hi]` lies within the net's domain on one non-empty span `k` without crossing
+/// any interior knot (or landing on an interior knot when `lo == hi`).
+fn single_span(knots: &[f64], p: usize, n: usize, lo: f64, hi: f64) -> Option<usize> {
+    let (first, last) = (knot(knots, p as isize), knot(knots, n as isize));
+    if !(lo >= first && hi <= last && lo <= hi) {
+        return None;
+    }
+    let k = span(knots, p, n, lo);
+    if lo == hi {
+        if k > p && knot(knots, k as isize) == lo {
+            return None;
+        }
+        return Some(k);
+    }
+    let k_hi = knot(knots, k as isize + 1);
+    (knot(knots, k as isize) <= lo && hi <= k_hi).then_some(k)
+}
+
 /// [`over_box`] with each piece's middle taken from `memo` ([`MiddleMemo`]).
 #[allow(clippy::too_many_arguments)]
 fn over_box_memo(
@@ -699,6 +962,12 @@ fn over_box_memo(
     shift: Shift,
     memo: Option<&MiddleMemo>,
 ) -> Result<Partials<Ivl>> {
+    if let (Some(ku), Some(kv)) = (
+        single_span(&cn.u, cn.p, cn.nu, ua, ub),
+        single_span(&cn.v, cn.q, cn.nv, va, vb),
+    ) {
+        return partials_over_piece_memo(cn, ku, kv, ua, ub, va, vb, lk, None, shift, memo);
+    }
     let us = knot_cuts(&cn.u, cn.p, cn.nu, ua, ub, continuity)?;
     let vs = knot_cuts(&cn.v, cn.q, cn.nv, va, vb, continuity)?;
     let mut out: Option<Partials<Ivl>> = None;

@@ -1861,19 +1861,43 @@ fn point_classify_with_topology(
     pc.set_class_object(PointClassType::Unknown, None);
 
     // We must enable out-of-bounds evaluation, otherwise a point outside the surface
-    // domain will be classified on a boundary.
-    let surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::FaceWithoutSurface))?;
-    // (an owned surface: the loop classification edits the B-rep while it walks)
-    let surface: Surface = if let Some(copy) = with_out_of_bounds_enabled(surface)? {
-        copy
-    } else {
-        surface.clone_for_evaluation()?
+    // domain will be classified on a boundary. On a read-only B-rep (`Prepared`/`Requested`),
+    // borrow the face's surface directly without cloning when out-of-bounds is already enabled
+    // or when a `Plane`'s analytic domain already contains `uv` (so clamping cannot fire).
+    let ro_brep: Option<&Brep> = match &*b {
+        QueryTopology::Prepared(brep) | QueryTopology::Requested(brep, _) => Some(brep),
+        QueryTopology::Mutable(_) => None,
     };
-    let surface = &surface;
+    let mut owned_surface: Option<Surface> = None;
+    let surface: &Surface = if let Some(ro_brep) = ro_brep {
+        let s = ro_brep
+            .face(f)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::FaceWithoutSurface))?;
+        let plane_inside =
+            matches!(s.kind(), SurfaceKind::Plane(p) if p.step_uv_domain().contains_point(uv, 0.0));
+        if plane_inside {
+            s
+        } else if let Some(copy) = with_out_of_bounds_enabled(s)? {
+            owned_surface.insert(copy)
+        } else {
+            s
+        }
+    } else {
+        let s = b
+            .face(f)?
+            .surface
+            .as_ref()
+            .ok_or_else(|| SolidError::query(OP_CLASSIFY, QueryFailure::FaceWithoutSurface))?;
+        // (an owned surface: the loop classification edits the B-rep while it walks)
+        let copy = if let Some(copy) = with_out_of_bounds_enabled(s)? {
+            copy
+        } else {
+            s.clone_for_evaluation()?
+        };
+        owned_surface.insert(copy)
+    };
 
     // Eval Surface at TargetPoint (status ignored)
     let surf_pt = ignored(surface.evaluate_1st_derivatives(k, uv, false, false))?
@@ -1909,44 +1933,116 @@ fn point_classify_with_topology(
         });
         let vertex_index =
             vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
-        let verts = match own_vertices.or(vertex_index) {
-            Some(index) => {
-                if index.buckets.is_empty() && index.tail_vertices.is_empty() {
-                    Vec::new()
-                } else {
-                    let pad = if index.all_tols_finite
-                        && face_tolerance.is_finite()
-                        && pc.tolerance().is_finite()
-                        && surf_pt.x.is_finite()
-                        && surf_pt.y.is_finite()
-                        && surf_pt.z.is_finite()
-                    {
-                        face_tolerance.max(index.max_vertex_tol).max(pc.tolerance())
-                    } else {
-                        f64::NAN
-                    };
-                    index.near(surf_pt, pad)
-                }
-            }
-            None => face_vertices(b, f, tgt_loops_only, tgt_loops)?,
-        };
-
-        // see if the target point is on a vertex location
-        for v in verts {
+        let pc_tol = pc.tolerance();
+        let mut check_vertex = |v: VertexId| -> Result<bool> {
             let vert = b.vertex(v)?;
             let mut vert_tol = max2(face_tolerance, vert.tolerance);
-            vert_tol = max2(vert_tol, pc.tolerance());
-
+            vert_tol = max2(vert_tol, pc_tol);
             if vert.point.closer_than(vert_tol, surf_pt) {
                 pc.set_class_object(PointClassType::Vertex, Some(EntityRef::Vertex(v)));
-
                 // Need to calculate the deviation.
                 pc.set_deviation(vert.point.distance(surf_pt));
                 pc.set_src_zone_tol_3d(vert_tol);
                 pc.set_pre_snap_param(BIG_DOUBLE);
-                return Ok(());
+                return Ok(true);
             }
-        } // end iter every face vertex
+            Ok(false)
+        };
+        if let Some(index) = own_vertices.or(vertex_index) {
+            let verts = if index.buckets.is_empty() && index.tail_vertices.is_empty() {
+                Vec::new()
+            } else {
+                let pad = if index.all_tols_finite
+                    && face_tolerance.is_finite()
+                    && pc_tol.is_finite()
+                    && surf_pt.x.is_finite()
+                    && surf_pt.y.is_finite()
+                    && surf_pt.z.is_finite()
+                {
+                    face_tolerance.max(index.max_vertex_tol).max(pc_tol)
+                } else {
+                    f64::NAN
+                };
+                index.near(surf_pt, pad)
+            };
+            for v in verts {
+                if check_vertex(v)? {
+                    return Ok(());
+                }
+            }
+        } else if tgt_loops.is_none_or(<[LoopId]>::is_empty) {
+            // Walk the face's selected loop uses directly without allocating `Vec<VertexId>`
+            // or a dedup `BTreeSet`: checking the first matching vertex in loop/CCW order
+            // produces the exact same hit or miss as iterating `face_vertices`.
+            if let Some(fu) = b.face(f)?.faceuse {
+                let lus = &b.faceuse(fu)?.loopuses;
+                let lu_slice = if tgt_loops_only {
+                    lus.get(..1).unwrap_or(&[])
+                } else {
+                    lus.as_slice()
+                };
+                let max_steps = b.edgeuses().len();
+                for &lu in lu_slice {
+                    match b.loopuse(lu)?.start {
+                        crate::topology::LoopuseStart::Vertexuse(Some(vu)) => {
+                            let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                null(OP_CLASSIFY, "GetVertices: vertex use without vertex")
+                            })?;
+                            if check_vertex(v)? {
+                                return Ok(());
+                            }
+                        }
+                        crate::topology::LoopuseStart::Vertexuse(None) => {
+                            return Err(null(
+                                OP_CLASSIFY,
+                                "GetVertices: vertex use without vertex",
+                            ));
+                        }
+                        crate::topology::LoopuseStart::Unknown
+                        | crate::topology::LoopuseStart::Edgeuse(None) => {}
+                        crate::topology::LoopuseStart::Edgeuse(Some(start)) => {
+                            let mut cur = start;
+                            let mut steps = 0usize;
+                            loop {
+                                if steps > max_steps {
+                                    return Err(SolidError::invalid_input(
+                                        "topology::loopuse",
+                                        "loop use CCW chain does not close",
+                                    ));
+                                }
+                                steps += 1;
+                                let rec = b.edgeuse(cur)?;
+                                let vu = rec.vertexuse.ok_or_else(|| {
+                                    null(OP_CLASSIFY, "GetVertices: vertex use without vertex")
+                                })?;
+                                let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                    null(OP_CLASSIFY, "GetVertices: vertex use without vertex")
+                                })?;
+                                if check_vertex(v)? {
+                                    return Ok(());
+                                }
+                                let next = rec.ccw.ok_or_else(|| {
+                                    SolidError::invalid_input(
+                                        "topology::loopuse",
+                                        "loop use CCW chain does not close",
+                                    )
+                                })?;
+                                if next == start {
+                                    break;
+                                }
+                                cur = next;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for v in face_vertices(b, f, tgt_loops_only, tgt_loops)? {
+                if check_vertex(v)? {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     // arrive here when TargetPoint is not on a vertex,
@@ -1955,8 +2051,20 @@ fn point_classify_with_topology(
     let mut type_outer = PointContainment::Unknown;
     let mut checked_outer_loop = false;
 
-    // (not upstream) what is needed to leave out walks or edge uses at this point
-    let exclusion = if (!tgt_loops_only || index.is_some()) && k.memoize_curve_caches {
+    let face_loop_count = match b.face(f)?.faceuse {
+        Some(fu) => b.faceuse(fu)?.loopuses.len(),
+        None => 0,
+    };
+    let indexed_loops = if !tgt_loops_only && index.is_none() && k.memoize_curve_caches {
+        loop_index.filter(|idx| idx.face() == f && idx.is_fresh(b) && idx.outer_is_first())
+    } else {
+        None
+    };
+    // (not upstream) what is needed to leave out walks or edge uses at this point; only
+    // needed when an index is active or when the face actually has inner loops to exclude.
+    let need_exclusion =
+        index.is_some() || indexed_loops.is_some() || (!tgt_loops_only && face_loop_count > 1);
+    let exclusion = if need_exclusion && k.memoize_curve_caches {
         WalkExclusion::at(k, b, f, surface, uv)
     } else {
         None
@@ -1976,8 +2084,8 @@ fn point_classify_with_topology(
     // every point (each hole of a plate placed into it walking every hole placed before)
     let exclusion = exclusion.filter(|_| !tgt_loops_only);
 
-    let indexed_loops = if !tgt_loops_only && indexed.is_none() && k.memoize_curve_caches {
-        loop_index.filter(|idx| idx.face() == f && idx.is_fresh(b) && idx.outer_is_first())
+    let indexed_loops = if indexed.is_none() {
+        indexed_loops
     } else {
         None
     };
@@ -2055,6 +2163,38 @@ fn point_classify_with_topology(
                     }
                 }
             }
+        }
+    } else if indexed.is_none()
+        && tgt_loops.is_none_or(<[LoopId]>::is_empty)
+        && face_loop_count <= 1
+    {
+        // Fast path for the common single-loop (or zero-loop) face: avoid allocating three
+        // temporary `Vec`s in `fp2::outer_loops` + `fp2::loops`.
+        if face_loop_count == 0 {
+            return Ok(());
+        }
+        let Some(fu) = b.face(f)?.faceuse else {
+            return Ok(());
+        };
+        let Some(&lu) = b.faceuse(fu)?.loopuses.first() else {
+            return Ok(());
+        };
+        let l = b
+            .loopuse(lu)?
+            .loop_
+            .ok_or_else(|| null(OP_CLASSIFY, "GetLoops: loop use without loop"))?;
+        let UvContainment {
+            containment,
+            on_edge,
+            edge_param,
+            ..
+        } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d, None)?;
+        type_outer = containment;
+        checked_outer_loop = true;
+        if type_outer == PointContainment::Outside {
+            return Ok(());
+        } else if type_outer == PointContainment::OnBoundary {
+            return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
         }
     } else {
         let (outer_loop, loops) = if let Some((outer, near)) = indexed {

@@ -100,6 +100,21 @@ impl DefPiece {
     };
 }
 
+/// Cache key for [`partials_on`]'s `s`-only feet enclosure (`t`-independent).
+type EnclosureKey = (usize, u64, u64, usize, usize, usize);
+
+/// Cached proved feet enclosure for one `(kk, s, leader, feet_order, use_lk)` query.
+#[derive(Clone, Debug)]
+struct CachedEnclosure {
+    key: EnclosureKey,
+    enclosure: Arc<Enclosure>,
+    crossed: bool,
+    held: bool,
+}
+
+/// Maximum number of recent `s`-only enclosures memoized per [`GnDefFace`].
+const ENCLOSURE_CACHE_CAP: usize = 8;
+
 /// `sm_GnDefFace`: a face that is a blend by its definition, for the certificate of a
 /// blend on it: its definition's partials over a box of its `(u, v)` enclosed
 /// ([`definition_partials_over_box`]), on the faces it rolls on.
@@ -152,6 +167,10 @@ pub struct GnDefFace<'a> {
     /// offset's loops sets it ([`gn_chord_or_arc_face_of`]); the certificate, the section and
     /// the other queries read every box as `main` does.
     ends_cut: bool,
+    /// Small LRU/ring cache of proved `s`-only feet enclosures for [`partials_on`]: avoids
+    /// re-running inner Krawczyk + series enclosures across outer Krawczyk iterations that
+    /// keep the same midpoint `s` or identical `s` span.
+    enclosures: Vec<CachedEnclosure>,
 }
 
 /// `sm_GnDefs`: the enclosed definitions among a blend's two faces (`None`: a NURBS
@@ -160,6 +179,43 @@ pub struct GnDefFace<'a> {
 pub struct GnDefs<'a> {
     /// `ap`.
     pub faces: [Option<GnDefFace<'a>>; 2],
+}
+
+impl GnDefs<'_> {
+    /// Merge newly solved [`DefPiece`]s and recent `s`-only enclosures from a worker's
+    /// cloned [`GnDefs`] back into `self` without overwriting already-populated slots.
+    pub(crate) fn absorb_pieces(&mut self, other: &Self) {
+        for (dst, src) in self.faces.iter_mut().zip(&other.faces) {
+            let (Some(d), Some(s)) = (dst.as_mut(), src.as_ref()) else {
+                continue;
+            };
+            if d.pieces.len() < s.pieces.len() {
+                d.pieces.resize(s.pieces.len(), DefPiece::NONE);
+            }
+            if d.failed.len() < s.failed.len() {
+                d.failed.resize(s.failed.len(), None);
+            }
+            for ((dp, df), (sp, sf)) in d
+                .pieces
+                .iter_mut()
+                .zip(d.failed.iter_mut())
+                .zip(s.pieces.iter().zip(s.failed.iter()))
+            {
+                if dp.state == 0 && sp.state != 0 {
+                    *dp = *sp;
+                    *df = sf.clone();
+                }
+            }
+            for entry in &s.enclosures {
+                if !d.enclosures.iter().any(|e| e.key == entry.key) {
+                    if d.enclosures.len() >= ENCLOSURE_CACHE_CAP {
+                        d.enclosures.remove(0);
+                    }
+                    d.enclosures.push(entry.clone());
+                }
+            }
+        }
+    }
 }
 
 /// `sm_DefinitionEnclosable`: a definition the certificate encloses, the ball's circle of
@@ -395,6 +451,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             cells
         }),
         ends_cut: false,
+        enclosures: Vec::new(),
     })
 }
 
@@ -925,86 +982,113 @@ fn partials_on(
     // the net's piece that holds the part: the caller names the piece its own box's middle is
     // in, and a box across a knot of the net puts a part of it on the next piece
     let kk = holding_piece(d, net, kk, s);
-    let piece = def_piece_at(k, d, net, kk)?;
-    // the feet over s, guessed at its ends from the piece's middle
-    let [x0, x1, x2] = piece.ax;
-    let mut at = SpanAt {
-        s,
-        xa: [0.0; 4],
-        xb: [0.0; 4],
-        ku: [0; 2],
-        kv: [0; 2],
-        leader: Some(leader),
-        piecewise: true,
-    };
-
-    let da = s.lo - piece.s;
-    let db = s.hi - piece.s;
-    for (q, (xa, xb)) in at.xa.iter_mut().zip(at.xb.iter_mut()).enumerate() {
-        let (c0, c1, c2) = (
-            x0.get(q).copied().unwrap_or(f64::NAN),
-            x1.get(q).copied().unwrap_or(f64::NAN),
-            x2.get(q).copied().unwrap_or(f64::NAN),
-        );
-        *xa = c0 + da * (c1 + da * c2);
-        *xb = c0 + db * (c1 + db * c2);
-    }
-    let [n0, n1] = &d.sup_n;
     let feet_order = lk + usize::from(d.law.is_some());
-    let mut on_piece: Option<[bool; 2]> = None;
-    let e = match gn_enclose_over_using(
-        k,
-        [n0, n1],
-        &d.leader,
-        &at,
-        d.r,
-        d.side,
-        d.n,
+    let cache_key: EnclosureKey = (
+        kk,
+        s.lo.to_bits(),
+        s.hi.to_bits(),
+        leader,
         feet_order,
-        d.enclosure_law(),
-        None,
-        d.ends,
         use_lk,
-    ) {
-        Ok(Some(e)) => e,
-        // a foot past its support's domain end, refused by name (#14284)
-        Err(e) if is_foot_past_domain_end(&e) => return Err(e),
-        // the feet across a knot line below C^2, refused by name (cell by cell, #14284)
-        Err(e @ SolidError::Unsupported { .. }) => return Err(e),
-        // the enclosure not proved over the feet's box (a narrower box may prove it); across a
-        // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
-        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, feet_order)? {
-            Some((e, p)) => {
-                on_piece = Some(p);
-                e
-            }
-            None => match reseeded(k, d, net, kk, &piece, &at, feet_order, use_lk)? {
+    );
+    let (e_arc, crossed, held) = if let Some(hit) = d.enclosures.iter().find(|c| c.key == cache_key)
+    {
+        k.check_cancelled(OP)?;
+        (Arc::clone(&hit.enclosure), hit.crossed, hit.held)
+    } else {
+        let piece = def_piece_at(k, d, net, kk)?;
+        // the feet over s, guessed at its ends from the piece's middle
+        let [x0, x1, x2] = piece.ax;
+        let mut at = SpanAt {
+            s,
+            xa: [0.0; 4],
+            xb: [0.0; 4],
+            ku: [0; 2],
+            kv: [0; 2],
+            leader: Some(leader),
+            piecewise: true,
+        };
+
+        let da = s.lo - piece.s;
+        let db = s.hi - piece.s;
+        for (q, (xa, xb)) in at.xa.iter_mut().zip(at.xb.iter_mut()).enumerate() {
+            let (c0, c1, c2) = (
+                x0.get(q).copied().unwrap_or(f64::NAN),
+                x1.get(q).copied().unwrap_or(f64::NAN),
+                x2.get(q).copied().unwrap_or(f64::NAN),
+            );
+            *xa = c0 + da * (c1 + da * c2);
+            *xb = c0 + db * (c1 + db * c2);
+        }
+        let [n0, n1] = &d.sup_n;
+        let mut on_piece: Option<[bool; 2]> = None;
+        let e = match gn_enclose_over_using(
+            k,
+            [n0, n1],
+            &d.leader,
+            &at,
+            d.r,
+            d.side,
+            d.n,
+            feet_order,
+            d.enclosure_law(),
+            None,
+            d.ends,
+            use_lk,
+        ) {
+            Ok(Some(e)) => e,
+            // a foot past its support's domain end, refused by name (#14284)
+            Err(e) if is_foot_past_domain_end(&e) => return Err(e),
+            // the feet across a knot line below C^2, refused by name (cell by cell, #14284)
+            Err(e @ SolidError::Unsupported { .. }) => return Err(e),
+            // the enclosure not proved over the feet's box (a narrower box may prove it); across a
+            // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
+            Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, feet_order)? {
                 Some((e, p)) => {
-                    on_piece = p;
+                    on_piece = Some(p);
                     e
                 }
-                None => {
-                    return Err(SolidError::blend(
-                        OP,
-                        BlendFailure::SectionNotProved(SectionProof::Enclosure),
-                    ))
-                }
+                None => match reseeded(k, d, net, kk, &piece, &at, feet_order, use_lk)? {
+                    Some((e, p)) => {
+                        on_piece = p;
+                        e
+                    }
+                    None => {
+                        return Err(SolidError::blend(
+                            OP,
+                            BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                        ))
+                    }
+                },
             },
-        },
-        // any other failure of the enclosure, kept as the cause
-        Err(e) => {
-            return Err(
-                Failure::new(OP, BlendFailure::SectionNotProved(SectionProof::Enclosure))
-                    .caused_by(e)
-                    .into_error(),
-            )
+            // any other failure of the enclosure, kept as the cause
+            Err(e) => {
+                return Err(Failure::new(
+                    OP,
+                    BlendFailure::SectionNotProved(SectionProof::Enclosure),
+                )
+                .caused_by(e)
+                .into_error())
+            }
+        };
+        let crossed = feet_cross_a_knot([n0, n1], &e).iter().any(|&c| c);
+        // held only where every face whose feet cross a knot line is on its held piece: a face
+        // the held enclosure hulled may cross a line of C^2 or more, past which the definition is
+        // only as smooth as that line (T-4812 kernel review)
+        let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
+        let e_arc = Arc::new(e);
+        if d.enclosures.len() >= ENCLOSURE_CACHE_CAP {
+            d.enclosures.remove(0);
         }
+        d.enclosures.push(CachedEnclosure {
+            key: cache_key,
+            enclosure: Arc::clone(&e_arc),
+            crossed,
+            held,
+        });
+        (e_arc, crossed, held)
     };
-    let crossed = feet_cross_a_knot([n0, n1], &e).iter().any(|&c| c);
-    // held only where every face whose feet cross a knot line is on its held piece: a face
-    // the held enclosure hulled may cross a line of C^2 or more, past which the definition is
-    // only as smooth as that line (T-4812 kernel review)
-    let held = on_piece.is_some_and(|p| every_crossing_face_held([n0, n1], &e, p));
+    let e = &*e_arc;
 
     let sum = match (&d.form, &mut d.area) {
         (Some(form), _) => form_over(&e, form, d.n, t, lk)?,

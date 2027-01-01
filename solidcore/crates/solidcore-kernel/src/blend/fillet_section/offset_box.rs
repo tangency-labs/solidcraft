@@ -14,7 +14,9 @@ use super::interval::Ivl;
 use super::series::{v_add, v_hull, v_scale, v_sub, V3, VZ};
 use super::station::{Nurbs, Partials};
 use crate::error::{Result, SolidError};
-use crate::geom::nurbs_enclosure::{partials_over_piece, Shift};
+use crate::geom::nurbs_enclosure::{
+    partials_over_piece, partials_over_piece_memo, MiddleMemo, Shift,
+};
 
 const OP: &str = "blend::fillet_section::offset_box";
 
@@ -148,6 +150,27 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
     lk: usize,
     shift: Shift,
 ) -> Result<(Partials<Ivl>, Partials<Ivl>)> {
+    offset_and_base_partials_over_piece_shifted_memo(
+        net, d, ku, kv, ua, ub, va, vb, lk, shift, None,
+    )
+}
+
+/// [`offset_and_base_partials_over_piece_shifted`], reusing the base surface's middle
+/// derivatives from `memo` where it holds them (bit-for-bit identical).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn offset_and_base_partials_over_piece_shifted_memo(
+    net: &Nurbs,
+    d: Ivl,
+    ku: usize,
+    kv: usize,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    shift: Shift,
+    memo: Option<&MiddleMemo>,
+) -> Result<(Partials<Ivl>, Partials<Ivl>)> {
     if lk > 2 {
         return Err(SolidError::port_invariant(
             OP,
@@ -156,10 +179,10 @@ pub(crate) fn offset_and_base_partials_over_piece_shifted(
     }
     // Exact-zero offset identity (Q = S), not a tolerance.
     if d.lo == 0.0 && d.hi == 0.0 {
-        let s = partials_over_piece(net, ku, kv, ua, ub, va, vb, lk, None, shift)?;
+        let s = partials_over_piece_memo(net, ku, kv, ua, ub, va, vb, lk, None, shift, memo)?;
         return Ok((s.clone(), s));
     }
-    let b = partials_over_piece(net, ku, kv, ua, ub, va, vb, lk + 1, None, shift)?;
+    let b = partials_over_piece_memo(net, ku, kv, ua, ub, va, vb, lk + 1, None, shift, memo)?;
     Ok((offset_of_base(&b, d, lk), b))
 }
 

@@ -140,6 +140,9 @@ fn ders_basis_with_scratch<T: GnScalar>(
         set(out, j, at(ndu, j * stride + p));
     }
     let du = d.min(p);
+    if du == 0 {
+        return;
+    }
     for r in 0..=p {
         let (mut s1, mut s2) = (0usize, 1usize);
         set(a, 0, T::of(1.0));
@@ -242,6 +245,105 @@ pub(crate) fn ders_basis_into<T: GnScalar>(
     ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
 }
 
+/// [`ders_basis_ivl_into_slice`] for `p <= 3`: keeps all scratch on the stack, avoids
+/// `Option<Ivl>` unwrapping on valid knot spans, and returns early when `d == 0`.
+/// Bit-for-bit identical to [`ders_basis_ivl_with_scratch`].
+fn ders_basis_ivl_deg3(u: &[f64], k: usize, p: usize, x: Ivl, d: usize, out: &mut [Ivl]) {
+    let stride = p + 1;
+    let ki = k as isize;
+    let mut ndu = [IZ; 16];
+    let mut inv = [IZ; 16];
+    let mut left = [IZ; 4];
+    let mut right = [IZ; 4];
+    let mut all_valid = true;
+
+    ndu[0] = Ivl::from(1.0);
+    for j in 1..=p {
+        let ji = j as isize;
+        left[j] = x - Ivl::from(knot(u, ki + 1 - ji));
+        right[j] = Ivl::from(knot(u, ki + ji)) - x;
+        let mut saved = IZ;
+        for r in 0..j {
+            let ri = r as isize;
+            let denom = Ivl::from(knot(u, ki + ri + 1)) - Ivl::from(knot(u, ki + 1 - ji + ri));
+            let temp = if denom.lo > 0.0 || denom.hi < 0.0 {
+                let by = Ivl::checked(1.0 / denom.hi, 1.0 / denom.lo);
+                inv[j * stride + r] = by;
+                ndu[r * stride + (j - 1)] * by
+            } else {
+                all_valid = false;
+                Ivl::whole()
+            };
+            ndu[r * stride + j] = saved + right[r + 1] * temp;
+            saved = left[j - r] * temp;
+        }
+        ndu[j * stride + j] = saved;
+    }
+    if !all_valid {
+        // Rare degenerate knot span: fall back to exact generic path with `Option<Ivl>`.
+        ders_basis_ivl_on_stack::<4>(u, k, p, x, d, out);
+        return;
+    }
+    for j in 0..=p {
+        if let Some(slot) = out.get_mut(j) {
+            *slot = ndu[j * stride + p];
+        }
+    }
+    let du = d.min(p);
+    if du == 0 {
+        return;
+    }
+    let mut a = [IZ; 8];
+    for r in 0..=p {
+        let (mut s1, mut s2) = (0usize, 1usize);
+        a[0] = Ivl::from(1.0);
+        for kk in 1..=du {
+            let mut dd = IZ;
+            let rk = r as isize - kk as isize;
+            let pk = p - kk;
+            let inv_row = (pk + 1) * stride;
+            if r >= kk {
+                let rku = rk as usize;
+                let v = a[s1 * stride] * inv[inv_row + rku];
+                a[s2 * stride] = v;
+                dd = v * ndu[rku * stride + pk];
+            }
+            let j1 = if rk >= -1 { 1usize } else { (-rk) as usize };
+            let j2 = if (r as isize) - 1 <= pk as isize {
+                kk - 1
+            } else {
+                p - r
+            };
+            for j in j1..=j2 {
+                let rkj = (rk + j as isize) as usize;
+                let v = (a[s1 * stride + j] - a[s1 * stride + (j - 1)]) * inv[inv_row + rkj];
+                a[s2 * stride + j] = v;
+                dd = dd + v * ndu[rkj * stride + pk];
+            }
+            if r <= pk {
+                let v = (IZ - a[s1 * stride + (kk - 1)]) * inv[inv_row + r];
+                a[s2 * stride + kk] = v;
+                dd = dd + v * ndu[r * stride + pk];
+            }
+            if let Some(slot) = out.get_mut(kk * stride + r) {
+                *slot = dd;
+            }
+            core::mem::swap(&mut s1, &mut s2);
+        }
+    }
+    let mut f = p as f64;
+    for kk in 1..=du {
+        let tf = Ivl::from(f);
+        let row = kk * stride;
+        for j in 0..=p {
+            if let Some(slot) = out.get_mut(row + j) {
+                *slot = *slot * tf;
+            }
+        }
+        f *= (p - kk) as f64;
+    }
+}
+
 /// [`ders_basis_into`] for intervals, with the same bits: the outward rounded reciprocal of
 /// each knot difference is taken once and multiplied by, where the generic loop divides by the
 /// difference every time.
@@ -255,7 +357,7 @@ pub(crate) fn ders_basis_ivl_into_slice(
 ) {
     out.fill(IZ);
     if p <= 3 {
-        ders_basis_ivl_on_stack::<4>(u, k, p, x, d, out);
+        ders_basis_ivl_deg3(u, k, p, x, d, out);
     } else if p <= MAX_STACK_DEG {
         ders_basis_ivl_on_stack::<MAX_STACK_DIM>(u, k, p, x, d, out);
     } else {
@@ -364,6 +466,9 @@ fn ders_basis_ivl_with_scratch(
         set(out, j, at(ndu, j * stride + p));
     }
     let du = d.min(p);
+    if du == 0 {
+        return;
+    }
     for r in 0..=p {
         let (mut s1, mut s2) = (0usize, 1usize);
         set(a, 0, Ivl::from(1.0));
@@ -632,33 +737,47 @@ enum CurveShift {
     Middle,
 }
 
-/// Evaluates one span `[a, b]` of [`derivs_over`] using caller-supplied scratch slices
-/// (`nb` of len >= `(p+1)^2`, `am`/`wm` >= `p+1`, `av`/`wv`/`cv` >= `ld+1`).
+/// Cached `1 / s!` intervals matching `Ivl::from(1.0) / Ivl::from(f)` bit for bit.
+#[inline]
+fn inv_fact_table() -> &'static [Ivl; 17] {
+    static INV_FACT: std::sync::OnceLock<[Ivl; 17]> = std::sync::OnceLock::new();
+    INV_FACT.get_or_init(|| {
+        let mut tbl = [Ivl::from(1.0); 17];
+        let mut f = 1.0_f64;
+        for (s, slot) in tbl.iter_mut().enumerate() {
+            if s > 0 {
+                f *= s as f64;
+            }
+            *slot = Ivl::from(1.0) / Ivl::from(f);
+        }
+        tbl
+    })
+}
+
+/// Evaluates one span `[a, b]` of [`derivs_over`] using a precomputed basis table `nb` at
+/// `m = 0.5 * (a + b)` and precomputed Taylor `steps` (when `compute_steps` is false).
 #[allow(clippy::too_many_arguments)]
-fn derivs_over_span_with_scratch(
+fn derivs_over_span_with_basis(
     cn: &NurbsCurve,
     k: usize,
     a: f64,
     b: f64,
+    m: f64,
     ld: usize,
     shift: CurveShift,
-    nb: &mut [Ivl],
+    nb: &[Ivl],
     am: &mut [V3<Ivl>],
     wm: &mut [Ivl],
     av: &mut [V3<Ivl>],
     wv: &mut [Ivl],
     cv: &mut [V3<Ivl>],
     steps: &mut [Ivl],
+    compute_steps: bool,
     rd: &mut [V3<Ivl>],
     first: &mut bool,
 ) {
     let p = cn.p;
     let stride = p + 1;
-    // the homogeneous curve is a polynomial of degree p on the span: its derivatives
-    // over [a, b] are its Taylor polynomials at the middle m, from exact point
-    // derivatives (rounding only)
-    let m = 0.5 * (a + b);
-    ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb);
     for d in 0..=p {
         let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
         let row = d * stride;
@@ -716,15 +835,22 @@ fn derivs_over_span_with_scratch(
             ad.z = ad.z - Ivl::from(oz) * w;
         }
     }
-    let dt = Ivl::new(a, b) - Ivl::from(m);
-    // the Taylor steps `dt^s / s!`, shared by the derivatives
-    let (mut pwr, mut f) = (Ivl::from(1.0), 1.0_f64);
-    for (s, step) in steps.iter_mut().take(stride).enumerate() {
-        if s > 0 {
-            pwr = pwr * dt;
-            f *= s as f64;
+    if compute_steps {
+        let dt = Ivl::new(a, b) - Ivl::from(m);
+        let inv_fact = inv_fact_table();
+        // the Taylor steps `dt^s / s!`, shared by the derivatives
+        let (mut pwr, mut f) = (Ivl::from(1.0), 1.0_f64);
+        for (s, step) in steps.iter_mut().take(stride).enumerate() {
+            if s > 0 {
+                pwr = pwr * dt;
+                f *= s as f64;
+            }
+            let inv = inv_fact
+                .get(s)
+                .copied()
+                .unwrap_or_else(|| Ivl::from(1.0) / Ivl::from(f));
+            *step = pwr * inv;
         }
-        *step = pwr * (Ivl::from(1.0) / Ivl::from(f));
     }
     for d in 0..=ld {
         let (mut x, mut y, mut z, mut w) = (IZ, IZ, IZ, IZ);
@@ -780,6 +906,180 @@ fn derivs_over_span_with_scratch(
     *first = false;
 }
 
+/// Evaluates one span `[a, b]` of [`derivs_over`] using caller-supplied scratch slices
+/// (`nb` of len >= `(p+1)^2`, `am`/`wm` >= `p+1`, `av`/`wv`/`cv` >= `ld+1`).
+#[allow(clippy::too_many_arguments)]
+fn derivs_over_span_with_scratch(
+    cn: &NurbsCurve,
+    k: usize,
+    a: f64,
+    b: f64,
+    ld: usize,
+    shift: CurveShift,
+    nb: &mut [Ivl],
+    am: &mut [V3<Ivl>],
+    wm: &mut [Ivl],
+    av: &mut [V3<Ivl>],
+    wv: &mut [Ivl],
+    cv: &mut [V3<Ivl>],
+    steps: &mut [Ivl],
+    rd: &mut [V3<Ivl>],
+    first: &mut bool,
+) {
+    let p = cn.p;
+    let m = 0.5 * (a + b);
+    ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, nb);
+    derivs_over_span_with_basis(
+        cn, k, a, b, m, ld, shift, nb, am, wm, av, wv, cv, steps, true, rd, first,
+    );
+}
+
+/// [`curve_derivs_over`] written into a caller-supplied slice `rd` (length >= `ld + 1`),
+/// avoiding heap allocation for the output vector. Bit-for-bit identical to [`curve_derivs_over`].
+pub(crate) fn curve_derivs_over_into(
+    cn: &NurbsCurve,
+    s: Ivl,
+    ld: usize,
+    piece: Option<usize>,
+    rd: &mut [V3<Ivl>],
+) -> Result<()> {
+    derivs_over_into(cn, s, ld, piece, CurveShift::None, rd)
+}
+
+/// Evaluates `plain = curve_derivs_over(wn, s, ld, None)`, `middle = curve_derivs_over(wn, Ivl::from(s.mid()), 0, None)`,
+/// and `about = curve_derivs_over_about(wn, s, ld, None, c)` sharing the B-spline basis matrix
+/// `nb` and Taylor `steps` when `s` lies on a single span (`k0 == k1`). Returns `None` when
+/// multi-span (caller falls back to the three calls), or `Some((plain, c, about))` bit-for-bit
+/// identical to calling all three separately.
+pub(crate) fn curve_plain_and_about_single_span(
+    wn: &NurbsCurve,
+    s: Ivl,
+    ld: usize,
+) -> Result<Option<(Vec<V3<Ivl>>, Option<([f64; 3], Vec<V3<Ivl>>)>)>> {
+    if s.lo >= s.hi {
+        return Ok(None);
+    }
+    let p = wn.p;
+    let k0 = span(&wn.u, p, wn.n, s.lo);
+    let k1 = span(&wn.u, p, wn.n, s.hi);
+    if k0 != k1 || p > MAX_STACK_DEG || ld > MAX_STACK_DEG {
+        return Ok(None);
+    }
+    let ki = k0 as isize;
+    if !(knot(&wn.u, ki) < knot(&wn.u, ki + 1)) {
+        return Ok(None);
+    }
+    let a = if k0 == p {
+        s.lo
+    } else {
+        cmax(s.lo, knot(&wn.u, ki))
+    };
+    let b = if k0 + 1 == wn.n {
+        s.hi
+    } else {
+        cmin(s.hi, knot(&wn.u, ki + 1))
+    };
+    if a > b || a == b {
+        return Ok(None);
+    }
+    let m = 0.5 * (a + b);
+    // `s.mid()` is `0.5 * (s.lo + s.hi)`. Only reuse `nb` for `middle` when `m == s.mid()`
+    // and `span(m) == k0` (always true when `a == s.lo && b == s.hi`, the 99.9% case).
+    if a.to_bits() != s.lo.to_bits()
+        || b.to_bits() != s.hi.to_bits()
+        || span(&wn.u, p, wn.n, m) != k0
+    {
+        return Ok(None);
+    }
+    let stride = p + 1;
+    let mut nb = [IZ; MAX_STACK_DIM * MAX_STACK_DIM];
+    let mut am = [VZ; MAX_STACK_DIM];
+    let mut wm = [IZ; MAX_STACK_DIM];
+    let mut av = [VZ; MAX_STACK_DIM];
+    let mut wv = [IZ; MAX_STACK_DIM];
+    let mut cv = [VZ; MAX_STACK_DIM];
+    let mut steps = [IZ; MAX_STACK_DIM];
+    let nb_slice = &mut nb[..stride * stride];
+    ders_basis_ivl_into_slice(&wn.u, k0, p, Ivl::from(m), p, nb_slice);
+
+    let mut plain = vec![VZ; ld + 1];
+    let mut first = true;
+    derivs_over_span_with_basis(
+        wn,
+        k0,
+        a,
+        b,
+        m,
+        ld,
+        CurveShift::None,
+        nb_slice,
+        &mut am[..stride],
+        &mut wm[..stride],
+        &mut av[..ld + 1],
+        &mut wv[..ld + 1],
+        &mut cv[..ld + 1],
+        &mut steps[..stride],
+        true,
+        &mut plain,
+        &mut first,
+    );
+
+    // `middle` at `Ivl::from(m)` uses the exact same `nb_slice`, `am[..stride]`, `wm[..stride]`
+    // just computed above! Only its `dt = Ivl::new(m, m) - Ivl::from(m)` Taylor step differs.
+    let mut mid_steps = [IZ; MAX_STACK_DIM];
+    let dt_mid = Ivl::new(m, m) - Ivl::from(m);
+    let inv_fact = inv_fact_table();
+    let mut pwr = Ivl::from(1.0);
+    for (idx, step) in mid_steps.iter_mut().take(stride).enumerate() {
+        if idx > 0 {
+            pwr = pwr * dt_mid;
+        }
+        *step = pwr * inv_fact[idx];
+    }
+    let (mut mx, mut my, mut mz, mut mw) = (IZ, IZ, IZ, IZ);
+    for j in 0..=p {
+        let c = mid_steps[j];
+        let aj = am[j];
+        mx = mx + aj.x * c;
+        my = my + aj.y * c;
+        mz = mz + aj.z * c;
+        mw = mw + wm[j] * c;
+    }
+    let by_mw = ivl_reciprocal(mw);
+    let mid_pt = V3 {
+        x: ivl_mul_recip(mx, by_mw),
+        y: ivl_mul_recip(my, by_mw),
+        z: ivl_mul_recip(mz, by_mw),
+    };
+    let c = [mid_pt.x.mid(), mid_pt.y.mid(), mid_pt.z.mid()];
+    if !c.iter().all(|x| x.is_finite()) {
+        return Ok(Some((plain, None)));
+    }
+    // `about` reuses BOTH `nb_slice` AND `steps[..stride]` (zero basis or Taylor recomputation!).
+    let mut about = vec![VZ; ld + 1];
+    let mut first_about = true;
+    derivs_over_span_with_basis(
+        wn,
+        k0,
+        a,
+        b,
+        m,
+        ld,
+        CurveShift::About(c),
+        nb_slice,
+        &mut am[..stride],
+        &mut wm[..stride],
+        &mut av[..ld + 1],
+        &mut wv[..ld + 1],
+        &mut cv[..ld + 1],
+        &mut steps[..stride],
+        false,
+        &mut about,
+        &mut first_about,
+    );
+    Ok(Some((plain, Some((c, about)))))
+}
+
 /// [`curve_derivs_over`], the quotient taken about the point `shift` names.
 fn derivs_over(
     cn: &NurbsCurve,
@@ -788,6 +1088,30 @@ fn derivs_over(
     piece: Option<usize>,
     shift: CurveShift,
 ) -> Result<Vec<V3<Ivl>>> {
+    let ld_len = ld.checked_add(1).ok_or_else(|| {
+        SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why:
+                    "the curve's degree or the derivative order is past what its scratch can hold: \
+                      a B-spline curve the kernel holds has more control points than its degree",
+            },
+        )
+    })?;
+    let mut rd = vec![VZ; ld_len];
+    derivs_over_into(cn, s, ld, piece, shift, &mut rd)?;
+    Ok(rd)
+}
+
+/// [`derivs_over`] writing into caller-supplied `rd` (length >= `ld + 1`).
+fn derivs_over_into(
+    cn: &NurbsCurve,
+    s: Ivl,
+    ld: usize,
+    piece: Option<usize>,
+    shift: CurveShift,
+    rd: &mut [V3<Ivl>],
+) -> Result<()> {
     let k0 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.lo));
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
     let fixed = piece.is_some();
@@ -838,7 +1162,8 @@ fn derivs_over(
         ));
     };
     let mut first = true;
-    let mut rd = vec![VZ; ld_len];
+    let rd = &mut rd[..ld_len];
+    rd.fill(VZ);
 
     let mut run_spans = |nb: &mut [Ivl],
                          am: &mut [V3<Ivl>],
@@ -852,7 +1177,7 @@ fn derivs_over(
                 continue;
             };
             derivs_over_span_with_scratch(
-                cn, k, a, b, ld, shift, nb, am, wm, av, wv, cv, steps, &mut rd, &mut first,
+                cn, k, a, b, ld, shift, nb, am, wm, av, wv, cv, steps, rd, &mut first,
             );
         }
     };
@@ -899,7 +1224,7 @@ fn derivs_over(
             BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
         ));
     }
-    Ok(rd)
+    Ok(())
 }
 
 #[cfg(test)]

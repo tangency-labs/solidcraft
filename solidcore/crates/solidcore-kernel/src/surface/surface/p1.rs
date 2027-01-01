@@ -868,18 +868,34 @@ pub fn map_to_2d_dir(
 ///
 /// Those of [`map_to_2d_dir`].
 pub fn map_to_2d(k: &Kernel, tol_3d: f64, uv: Point2, surface: &Surface) -> Result<f64> {
-    // evaluate SurfacePt = rSurface(rUVTrimCurve(dParam))
+    // evaluate SurfacePt = rSurface(rUVTrimCurve(dParam)) once (bit-exact with `map_to_2d_dir`)
     let (_, du, dv) = first_derivatives_or_zero(k, surface, uv)?;
 
-    // pick the max 1st deriv direction
-    let uv_dir = if du.length_squared() > dv.length_squared() {
-        Vec2::new(1.0, 0.0)
+    // locals
+    let uv_domain = surface.natural_uv_domain_with_nurb(k)?;
+    let scaled_zero = EFF_ZERO;
+    let du_size = du.length();
+    let dv_size = dv.length();
+
+    // Scale dTol3d to dTolUV in the U and V directions - limit scaled dTolUV values when
+    // rDU or rDV are very small (near singularities)
+    let scaled_u = if du_size < scaled_zero {
+        uv_domain.u_interval().length() / 100.0
     } else {
-        Vec2::new(0.0, 1.0)
+        tol_3d / du_size
+    };
+    let scaled_v = if dv_size < scaled_zero {
+        uv_domain.v_interval().length() / 100.0
+    } else {
+        tol_3d / dv_size
     };
 
-    // pass the call along for Max 1st deriv (yields Min Tol2d value)
-    map_to_2d_dir(k, tol_3d, uv, uv_dir, surface)
+    // pick the max 1st deriv direction (yields Min Tol2d value)
+    Ok(if du.length_squared() > dv.length_squared() {
+        1.0 * scaled_u + 0.0 * scaled_v
+    } else {
+        0.0 * scaled_u + 1.0 * scaled_v
+    })
 }
 
 /// `SmTol::MapTo2d(rTol3d, dParam, rTrimCurve, rSurface)` (the result as an
@@ -917,13 +933,13 @@ pub fn map_to_2d_on_curve(
     let mut pd = [Vec3::UNDEF; 2];
     let evaluated = match trim_curve.kind() {
         // (`GetUVCurve()->Evaluate(dParam, 1, TRUE, sPD)`)
-        CurveKind::CrvOnSurf(c) if own_surface => c.uv_curve().evaluate(k, param, 1, true, true),
-        _ => trim_curve.evaluate(k, param, 1, true, true),
-    };
-    if let Some(d) = ignored(evaluated)? {
-        for (slot, v) in pd.iter_mut().zip(d) {
-            *slot = v;
+        CurveKind::CrvOnSurf(c) if own_surface => {
+            c.uv_curve().evaluate_into(k, param, true, true, &mut pd)
         }
+        _ => trim_curve.evaluate_into(k, param, true, true, &mut pd),
+    };
+    if ignored(evaluated)?.is_none() {
+        pd = [Vec3::UNDEF; 2];
     }
     let [p0, p1] = pd;
     let (uv, uv_dir) = if trim_curve.dim() == 2 || own_surface {

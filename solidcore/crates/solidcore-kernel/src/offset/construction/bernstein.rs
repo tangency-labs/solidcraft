@@ -79,6 +79,12 @@ impl Binomials {
             .copied()
             .unwrap_or(0.0)
     }
+
+    /// Row `n` (`C(n, 0..=n)`), or empty if `n` is out of bounds.
+    #[must_use]
+    pub fn row(&self, n: usize) -> &[f64] {
+        self.rows.get(n).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// The rows [`Bernstein2::values_on`] keeps on hand for a low degree.
@@ -183,33 +189,120 @@ impl Bernstein2 {
         if du > MAX_DEGREE || dv > MAX_DEGREE {
             return Err(invalid("Bernstein product degree too large"));
         }
-        let mut out = vec![0.0; (du + 1) * (dv + 1)];
-        // the second factor's scaled coefficients, each the same product as in the loop below
-        // (`y C(du_b, ib) C(dv_b, jb)`, multiplied in that order), made once instead of once
-        // per coefficient of the first factor
-        let mut scaled = Vec::with_capacity(other.c.len());
-        for (ib, rb) in other.rows().enumerate() {
-            for (jb, &y) in rb.iter().enumerate() {
-                scaled.push(y * b.get(other.du, ib) * b.get(other.dv, jb));
+        let width_a = self.dv + 1;
+        let width_b = other.dv + 1;
+        let out_width = dv + 1;
+
+        // Pre-scale both factors' coefficients (`c * C(du, i) * C(dv, j)`, in that exact
+        // multiplication order) using direct row slices. Small/medium factors stay on the stack.
+        const STACK_SCALED: usize = 1024;
+        let mut a_stack = [0.0_f64; STACK_SCALED];
+        let mut b_stack = [0.0_f64; STACK_SCALED];
+        let mut a_heap = Vec::new();
+        let mut b_heap = Vec::new();
+        let a_scaled: &mut [f64] = if self.c.len() <= STACK_SCALED {
+            &mut a_stack[..self.c.len()]
+        } else {
+            a_heap.resize(self.c.len(), 0.0);
+            &mut a_heap
+        };
+        let b_scaled: &mut [f64] = if other.c.len() <= STACK_SCALED {
+            &mut b_stack[..other.c.len()]
+        } else {
+            b_heap.resize(other.c.len(), 0.0);
+            &mut b_heap
+        };
+
+        let row_au = b.row(self.du);
+        let row_av = b.row(self.dv);
+        for (ia, (ra, dst_row)) in self
+            .c
+            .chunks_exact(width_a)
+            .zip(a_scaled.chunks_exact_mut(width_a))
+            .enumerate()
+        {
+            let bu = row_au.get(ia).copied().unwrap_or(0.0);
+            for ((dst, &x), &bv) in dst_row.iter_mut().zip(ra).zip(row_av) {
+                *dst = x * bu * bv;
             }
         }
-        let width = other.dv + 1;
-        for (ia, ra) in self.rows().enumerate() {
-            for (ja, &x) in ra.iter().enumerate() {
-                let x = x * b.get(self.du, ia) * b.get(self.dv, ja);
-                for (ib, rb) in scaled.chunks(width).enumerate() {
-                    let row = (ia + ib) * (dv + 1) + ja;
-                    if let Some(slots) = out.get_mut(row..row + rb.len()) {
-                        for (slot, &y) in slots.iter_mut().zip(rb) {
+
+        let row_bu = b.row(other.du);
+        let row_bv = b.row(other.dv);
+        let mut other_all_finite = true;
+        for (ib, (rb, dst_row)) in other
+            .c
+            .chunks_exact(width_b)
+            .zip(b_scaled.chunks_exact_mut(width_b))
+            .enumerate()
+        {
+            let bu = row_bu.get(ib).copied().unwrap_or(0.0);
+            for ((dst, &y), &bv) in dst_row.iter_mut().zip(rb).zip(row_bv) {
+                let s = y * bu * bv;
+                other_all_finite &= s.is_finite();
+                *dst = s;
+            }
+        }
+
+        let row_du = b.row(du);
+        let row_dv = b.row(dv);
+        let mut out = vec![0.0; (du + 1) * out_width];
+        let mut row_acc = [0.0_f64; MAX_DEGREE + 1];
+
+        // Compute one output row `i` at a time in a stack-resident L1D buffer, walking `ia`
+        // (and `ja` within each `(ia, ib)` pair) in strictly increasing order so every cell's
+        // floating-point addition order is bit-for-bit identical to the reference loop.
+        for (i, out_row) in out.chunks_exact_mut(out_width).enumerate() {
+            let acc = &mut row_acc[..out_width];
+            acc.fill(0.0);
+            let ia_lo = i.saturating_sub(other.du);
+            let ia_hi = i.min(self.du);
+            for ia in ia_lo..=ia_hi {
+                let ib = i - ia;
+                let ra = &a_scaled[ia * width_a..(ia + 1) * width_a];
+                let rb = &b_scaled[ib * width_b..(ib + 1) * width_b];
+                let mut ja = 0;
+                if width_b >= 4 {
+                    while ja + 4 <= width_a {
+                        let (x0, x1, x2, x3) = (ra[ja], ra[ja + 1], ra[ja + 2], ra[ja + 3]);
+                        if other_all_finite && x0 == 0.0 && x1 == 0.0 && x2 == 0.0 && x3 == 0.0 {
+                            ja += 4;
+                            continue;
+                        }
+                        acc[ja] += x0 * rb[0];
+                        acc[ja + 1] = (acc[ja + 1] + x0 * rb[1]) + x1 * rb[0];
+                        acc[ja + 2] = ((acc[ja + 2] + x0 * rb[2]) + x1 * rb[1]) + x2 * rb[0];
+                        let dst = &mut acc[ja + 3..ja + width_b];
+                        let r0 = &rb[3..width_b];
+                        let r1 = &rb[2..width_b - 1];
+                        let r2 = &rb[1..width_b - 2];
+                        let r3 = &rb[0..width_b - 3];
+                        for ((((slot, &y0), &y1), &y2), &y3) in
+                            dst.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3)
+                        {
+                            *slot = (((*slot + x0 * y0) + x1 * y1) + x2 * y2) + x3 * y3;
+                        }
+                        let end = ja + width_b;
+                        acc[end] = ((acc[end] + x1 * rb[width_b - 1]) + x2 * rb[width_b - 2])
+                            + x3 * rb[width_b - 3];
+                        acc[end + 1] = (acc[end + 1] + x2 * rb[width_b - 1]) + x3 * rb[width_b - 2];
+                        acc[end + 2] += x3 * rb[width_b - 1];
+                        ja += 4;
+                    }
+                }
+                while ja < width_a {
+                    let x = ra[ja];
+                    if !(other_all_finite && x == 0.0) {
+                        for (slot, &y) in acc[ja..ja + width_b].iter_mut().zip(rb) {
                             *slot += x * y;
                         }
                     }
+                    ja += 1;
                 }
             }
-        }
-        for (i, row) in out.chunks_mut(dv + 1).enumerate() {
-            for (j, slot) in row.iter_mut().enumerate() {
-                *slot /= b.get(du, i) * b.get(dv, j);
+            let b_du_i = row_du.get(i).copied().unwrap_or(0.0);
+            for ((dst, &val), &b_dv_j) in out_row.iter_mut().zip(acc.iter()).zip(row_dv) {
+                *dst = val / (b_du_i * b_dv_j);
             }
         }
         Self::new(du, dv, out)
@@ -278,18 +371,15 @@ impl Bernstein2 {
             };
         }
         let k = self.du as f64;
-        let rows: Vec<&[f64]> = self.rows().collect();
-        let c = rows
-            .windows(2)
-            .flat_map(|w| match *w {
-                [a, b] => a
-                    .iter()
-                    .zip(b.iter())
-                    .map(|(x, y)| k * (y - x))
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            })
-            .collect();
+        let width = self.dv + 1;
+        let mut c = Vec::with_capacity(self.du * width);
+        for i in 0..self.du {
+            let a = &self.c[i * width..(i + 1) * width];
+            let b = &self.c[(i + 1) * width..(i + 2) * width];
+            for (&x, &y) in a.iter().zip(b) {
+                c.push(k * (y - x));
+            }
+        }
         Self {
             du: self.du - 1,
             dv: self.dv,
@@ -308,17 +398,14 @@ impl Bernstein2 {
             };
         }
         let k = self.dv as f64;
-        let c = self
-            .rows()
-            .flat_map(|r| {
-                r.windows(2)
-                    .map(|w| match *w {
-                        [x, y] => k * (y - x),
-                        _ => 0.0,
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        let mut c = Vec::with_capacity((self.du + 1) * self.dv);
+        for r in self.rows() {
+            for w in r.windows(2) {
+                if let [x, y] = *w {
+                    c.push(k * (y - x));
+                }
+            }
+        }
         Self {
             du: self.du,
             dv: self.dv - 1,
@@ -400,12 +487,16 @@ impl Bernstein2 {
     /// reparametrised to `[0, 1]` (de Casteljau).
     #[must_use]
     pub fn split_v(&self, t: f64) -> (Self, Self) {
-        let mut left = Vec::with_capacity(self.c.len());
-        let mut right = Vec::with_capacity(self.c.len());
-        for row in self.rows() {
-            let (l, r) = split_1d(row, t);
-            left.extend(l);
-            right.extend(r);
+        let width = self.dv + 1;
+        let mut left = vec![0.0; self.c.len()];
+        let mut right = vec![0.0; self.c.len()];
+        let mut cur = [0.0_f64; MAX_DEGREE + 1];
+        for ((row, l_row), r_row) in self
+            .rows()
+            .zip(left.chunks_exact_mut(width))
+            .zip(right.chunks_exact_mut(width))
+        {
+            split_1d_into(row, t, &mut cur[..width], l_row, r_row);
         }
         (
             Self {
@@ -424,8 +515,42 @@ impl Bernstein2 {
     /// The two halves split at `t` of the first parameter.
     #[must_use]
     pub fn split_u(&self, t: f64) -> (Self, Self) {
-        let (l, r) = self.transpose().split_v(t);
-        (l.transpose(), r.transpose())
+        let rows = self.du + 1;
+        let cols = self.dv + 1;
+        let mut left = vec![0.0; self.c.len()];
+        let mut right = vec![0.0; self.c.len()];
+        let mut col = [0.0_f64; MAX_DEGREE + 1];
+        let mut cur = [0.0_f64; MAX_DEGREE + 1];
+        let mut l_col = [0.0_f64; MAX_DEGREE + 1];
+        let mut r_col = [0.0_f64; MAX_DEGREE + 1];
+        for j in 0..cols {
+            for i in 0..rows {
+                col[i] = self.c[i * cols + j];
+            }
+            split_1d_into(
+                &col[..rows],
+                t,
+                &mut cur[..rows],
+                &mut l_col[..rows],
+                &mut r_col[..rows],
+            );
+            for i in 0..rows {
+                left[i * cols + j] = l_col[i];
+                right[i * cols + j] = r_col[i];
+            }
+        }
+        (
+            Self {
+                du: self.du,
+                dv: self.dv,
+                c: left,
+            },
+            Self {
+                du: self.du,
+                dv: self.dv,
+                c: right,
+            },
+        )
     }
 
     /// The polynomial on `[u0, u1] x [v0, v1]` (inside the square), reparametrised to
@@ -501,8 +626,8 @@ impl Bernstein2 {
     /// The value at `(u, v)` (de Casteljau).
     #[must_use]
     pub fn eval(&self, u: f64, v: f64) -> f64 {
-        // up to degree STACK - 1 both ways on the stack (the same steps, no allocation)
-        const STACK: usize = 16;
+        // up to MAX_DEGREE both ways on the stack (the same steps, no allocation)
+        const STACK: usize = MAX_DEGREE + 1;
         if self.du < STACK && self.dv < STACK && self.c.len() == (self.du + 1) * (self.dv + 1) {
             let mut column = [0.0; STACK];
             let mut cur = [0.0; STACK];
@@ -517,27 +642,23 @@ impl Bernstein2 {
     }
 }
 
-/// de Casteljau's halves of the Bernstein coefficients `c` at `t`.
-fn split_1d(c: &[f64], t: f64) -> (Vec<f64>, Vec<f64>) {
-    let mut left = Vec::with_capacity(c.len());
-    let mut right = Vec::with_capacity(c.len());
-    let mut cur = c.to_vec();
-    while let (Some(&first), Some(&last)) = (cur.first(), cur.last()) {
-        left.push(first);
-        right.push(last);
-        if cur.len() == 1 {
-            break;
-        }
-        cur = cur
-            .windows(2)
-            .map(|w| match *w {
-                [a, b] => (1.0 - t) * a + t * b,
-                _ => 0.0,
-            })
-            .collect();
+/// de Casteljau's halves of the Bernstein coefficients `c` at `t`, reduced in place in `cur`
+/// without heap allocation (`left`, `right`, and `cur` all have length `c.len()`).
+fn split_1d_into(c: &[f64], t: f64, cur: &mut [f64], left: &mut [f64], right: &mut [f64]) {
+    let n = c.len();
+    if n == 0 {
+        return;
     }
-    right.reverse();
-    (left, right)
+    cur.copy_from_slice(c);
+    let one_minus_t = 1.0 - t;
+    for step in 0..n {
+        let len = n - step;
+        left[step] = cur[0];
+        right[len - 1] = cur[len - 1];
+        for i in 0..len - 1 {
+            cur[i] = one_minus_t * cur[i] + t * cur[i + 1];
+        }
+    }
 }
 
 /// [`eval_1d`] in the buffer `buf` (at least as long as `c`, else in a new one).
@@ -1163,14 +1284,23 @@ mod tests {
             ((3, 5), (4, 2)),
             ((2, 2), (2, 2)),
             ((6, 1), (0, 7)),
+            ((9, 11), (10, 8)),
+            ((16, 13), (12, 15)),
         ] {
             for seed in [0.37, -1.9, 12.25] {
                 let a = poly(da.0, da.1, wobble(seed));
                 let o = poly(db.0, db.1, wobble(seed * 0.5 + 0.1));
                 let ones = poly(db.0, db.1, |_, _| 1.0);
-                for other in [&o, &ones] {
-                    let got = a.mul(other, &b).unwrap();
-                    let want = mul_reference(&a, other, &b);
+                let sparse = poly(da.0, da.1, |i, j| {
+                    if (i + j) % 3 == 0 {
+                        0.0
+                    } else {
+                        wobble(seed)(i, j)
+                    }
+                });
+                for (lhs, other) in [(&a, &o), (&a, &ones), (&sparse, &o)] {
+                    let got = lhs.mul(other, &b).unwrap();
+                    let want = mul_reference(lhs, other, &b);
                     let bits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
                     assert_eq!(
                         bits(got.coefficients()),
