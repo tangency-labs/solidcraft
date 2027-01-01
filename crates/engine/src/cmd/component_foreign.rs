@@ -115,7 +115,7 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(look) = look {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
-        let mut faces: Vec<_> = copy.doc.appearances.faces.iter().filter(|face| face.body == *old).cloned().collect();
+        let mut faces: Vec<_> = copy.face_looks.iter().filter(|face| face.body == *old).cloned().collect();
         if let (false, Some(was)) = (faces.is_empty(), copy.world.body(seen)) {
             let state = scratch.model.state();
             let now = state.body(new).map(|body| (body, solidcraft_doc::naming::face_names(body)));

@@ -955,8 +955,8 @@ impl CopiedModel {
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
 /// nothing else: each one's material (a material the design defines with its definition), the mass it
-/// is given (`body.mass`) and its look, its own or else its component's, with those of its faces. A
-/// pasted body is made of, weighs and looks like that.
+/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
+/// weighs and looks like that ([`ForeignCopy::face_looks`] has the looks of its faces).
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
@@ -981,9 +981,6 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
         let look = session.doc.appearances.bodies.get(name).or_else(|| component.and_then(|c| session.doc.appearances.components.get(&c)));
         if let Some(look) = look {
             doc.appearances.bodies.insert(name.clone(), look.clone());
-        }
-        if let Some(body) = state.body(name) {
-            doc.appearances.faces.extend(copied_face_looks(&session.doc, body));
         }
     }
     doc
@@ -1031,6 +1028,10 @@ pub struct ForeignCopy {
     /// The name each of `bodies` has in its component (without the placement a body seen in
     /// another placement is named after): the name it pastes as.
     pub names: Vec<String>,
+    /// The looks the faces of `names` show instead of their body's, those of the features that made
+    /// them too, as looks of the faces. `doc` holds more than is shown when components are copied
+    /// with the bodies: a carried look whose face is gone waits there.
+    pub face_looks: Vec<solidcraft_doc::appearance::FaceLook>,
     /// The component placements copied, by path.
     pub placements: Vec<Vec<u64>>,
     /// Each of `placements`: the component placed, the occurrence and where it is in the world.
@@ -1067,6 +1068,9 @@ impl ForeignCopy {
             }
             model_state_with_bodies(copied_bodies)
         };
+        let state = session.model.state();
+        let copied: std::collections::BTreeSet<&String> = names.iter().collect();
+        let face_looks = copied.into_iter().filter_map(|name| state.body(name)).flat_map(|body| copied_face_looks(&session.doc, body)).collect();
         let model = CopiedModel::of(session, &placed);
         let (doc, pending_moves) = if placed.is_empty() {
             (Arc::new(copied_body_properties(session, &names)), std::collections::BTreeMap::new())
@@ -1079,6 +1083,7 @@ impl ForeignCopy {
             world,
             bodies,
             names,
+            face_looks,
             placements,
             placed,
             doc,
@@ -1095,6 +1100,7 @@ impl ForeignCopy {
             world: Arc::new(solidcraft_doc::ModelState::default()),
             bodies: Vec::new(),
             names: Vec::new(),
+            face_looks: Vec::new(),
             placements: Vec::new(),
             placed: Vec::new(),
             doc: session.doc.clone(),

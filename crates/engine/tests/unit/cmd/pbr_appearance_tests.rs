@@ -1777,6 +1777,31 @@ fn a_body_pasted_into_another_design_keeps_every_faces_finish() {
     }
 }
 
+/// A body cut together with a component: what its faces show in its design they show in the other
+/// one, a feature's finish too. A carried finish whose face is gone is left behind, and gives its
+/// color to no face that stands there now.
+#[test]
+fn a_body_cut_with_a_component_shows_the_same_faces_in_another_design() {
+    let mut source = blue_pocket();
+    did(&mut source, "solid.fillet", json!({"name": "Red Round", "edges": [[15, 30, 7]], "radius": 2, "transfer_appearance": true}));
+    let carried = source.doc.appearances.faces.iter().find(|look| look.name_only).unwrap().point;
+    did(&mut source, "timeline.suppress", json!({"feature": "Red Round", "suppressed": true}));
+    did(&mut source, "solid.box", json!({"name": "Rib", "operation": "join", "corner": [carried.x, 20, 4], "length": 3, "width": 10, "height": 6}));
+    assert!(source.doc.appearances.faces.iter().any(|look| look.name_only), "it waits for its round");
+    let points = [FLOOR, WALLS[1], PAINTED_WALL, [carried.x, carried.y, carried.z], SLOT_WALL, TOP];
+    let shown = colors_on(&source, "Plate", points);
+    assert_eq!(shown, [Some(BLUE), Some(BLUE), Some(RED), Some(GRAY), Some(GRAY), Some(GRAY)]);
+    let part = did(&mut source, "component.create", json!({"name": "Part", "grounded": false}))["occurrence"].as_u64().unwrap();
+    did(&mut source, "solid.box", json!({"name": "Other", "corner": [100, 0, 0], "length": 10, "width": 10, "height": 10}));
+    did(&mut source, "component.activate", json!({"component": 0}));
+    for placements in [Vec::new(), vec![vec![part]]] {
+        let mut s = Session::default();
+        s.foreign_copy = crate::ForeignCopy::of(&source, vec!["Plate".into()], placements.clone()).ok().map(Arc::new);
+        did(&mut s, "component.paste_from_design", json!({}));
+        assert_eq!(colors_on(&s, "Plate", points), shown, "with {placements:?}");
+    }
+}
+
 /// A body in a component that stands elsewhere, which it was moved to: its finish is on the same
 /// faces in the other design, where it is pasted as it is seen.
 #[test]
