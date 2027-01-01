@@ -618,7 +618,77 @@ pub(crate) fn closest_param(c: &C3, p: Vec3) -> Option<f64> {
     }
 }
 
-/// Zero set of `normal . d` on a chart grid over the face's chart box.
+/// A face whose `normal . d` is no larger than this over an area runs along `d` there: it leans
+/// from `d` by less than a tenth of the width at which two lines on screen are one (`cover`: 1e-9
+/// of the scene), and by more than the rounding of its control points.
+const EDGE_ON: f64 = 1e-10;
+
+/// The grid points in areas where a face runs along `d`, and whether each area counts as below
+/// zero (`None` for a point in none). `vals` is `normal . d` on the grid of `g` cells a side, and
+/// `depth` how far a grid point lies along `d`. Points no larger than [`EDGE_ON`] beside one another
+/// are an area where one of them has only such neighbours: a curve has only the points along it. An
+/// area is on the side of zero of the point beside it farthest along `d`, and above it with none
+/// beside it. So where the sides differ, the outline is the area's border nearest the viewer: from
+/// any other point of the area the line of sight would run along the face to it.
+fn edge_on_areas(vals: &[f64], g: usize, depth: impl Fn(usize) -> f64) -> Vec<Option<bool>> {
+    let small = |k: usize| vals.get(k).is_some_and(|v| v.abs() <= EDGE_ON);
+    // The points beside `k`, corner to corner too.
+    let beside = |k: usize| {
+        let (i, j) = (
+            k.checked_rem(g + 1).unwrap_or(0),
+            k.checked_div(g + 1).unwrap_or(0),
+        );
+        let (across, up) = (
+            i.saturating_sub(1)..=(i + 1).min(g),
+            j.saturating_sub(1)..=(j + 1).min(g),
+        );
+        up.flat_map(move |j| across.clone().map(move |i| j * (g + 1) + i))
+    };
+    let mut areas = vec![None; vals.len()];
+    let mut seen = vec![false; vals.len()];
+    for first in 0..vals.len() {
+        if !small(first) || seen.get(first) == Some(&true) {
+            continue;
+        }
+        let (mut found, mut next) = (vec![first], 0);
+        let (mut area, mut below, mut farthest) = (false, false, f64::NEG_INFINITY);
+        if let Some(s) = seen.get_mut(first) {
+            *s = true;
+        }
+        while let Some(&k) = found.get(next) {
+            next += 1;
+            let mut inner = true;
+            for m in beside(k) {
+                if !small(m) {
+                    inner = false;
+                    let far = depth(m);
+                    if let Some(v) = vals.get(m).filter(|v| v.is_finite() && far > farthest) {
+                        (below, farthest) = (*v <= 0., far);
+                    }
+                } else if let Some(s) = seen.get_mut(m).filter(|s| !**s) {
+                    *s = true;
+                    found.push(m);
+                }
+            }
+            area |= inner;
+        }
+        if area {
+            for k in found {
+                if let Some(a) = areas.get_mut(k) {
+                    *a = Some(below);
+                }
+            }
+        }
+    }
+    areas
+}
+
+/// Zero set of `normal . d` on a chart grid over the face's chart box. Where the face runs along
+/// `d` over an area (an extruded wall seen along its extrusion), `normal . d` is rounding of
+/// either sign. That area counts as one side of zero, that of what lies behind it
+/// ([`edge_on_areas`]), so no curve is traced inside it. On screen it is one curve: the face's edges
+/// draw it, or the curve traced on the area's near border where the face turns from facing along
+/// `d` to facing against it across the area. Where it faces the same way on both sides there is none.
 fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
     let Some((lo, hi)) = trim.uv_bounds() else {
         return Vec::new();
@@ -636,13 +706,26 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             lo[1] + (hi[1] - lo[1]) * j as f64 / g as f64,
         ]
     };
-    let f = |p: [f64; 2]| s.normal(p).map_or(f64::NAN, |n| n.dot(d));
+    let f = |p: [f64; 2]| s.exact_normal(p).map_or(f64::NAN, |n| n.dot(d));
     let vals: Vec<f64> = (0..=g)
         .flat_map(|j| (0..=g).map(move |i| (i, j)))
         .map(|(i, j)| f(uv(i, j)))
         .collect();
-    let val = |i: usize, j: usize| vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN);
-    let zero = |a: [f64; 2], b: [f64; 2], fa: f64| -> [f64; 2] {
+    let areas = edge_on_areas(&vals, g, |k| {
+        let (i, j) = (
+            k.checked_rem(g + 1).unwrap_or(0),
+            k.checked_div(g + 1).unwrap_or(0),
+        );
+        s.point(uv(i, j)).dot(d)
+    });
+    let area = |i: usize, j: usize| areas.get(j * (g + 1) + i).copied().flatten();
+    let val = |i: usize, j: usize| match area(i, j) {
+        Some(true) => -EDGE_ON,
+        Some(false) => EDGE_ON,
+        None => vals.get(j * (g + 1) + i).copied().unwrap_or(f64::NAN),
+    };
+    // Where `f` passes `level` between `a` and `b`.
+    let zero = |a: [f64; 2], b: [f64; 2], fa: f64, level: f64| -> [f64; 2] {
         let (mut lo, mut hi, mut flo) = (a, b, fa);
         for _ in 0..50 {
             let m = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
@@ -650,7 +733,7 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             if fm.is_nan() {
                 break;
             }
-            if (fm > 0.) == (flo > 0.) {
+            if (fm > level) == (flo > level) {
                 lo = m;
                 flo = fm;
             } else {
@@ -666,9 +749,15 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
         if fa.is_nan() || fb.is_nan() || (fa > 0.) == (fb > 0.) {
             return None;
         }
-        points
-            .entry(id)
-            .or_insert_with(|| zero(uv(a.0, a.1), uv(b.0, b.1), fa));
+        points.entry(id).or_insert_with(|| {
+            // An area's border is where `f` leaves it, on the other side of zero from the area.
+            let level = match area(a.0, a.1).or_else(|| area(b.0, b.1)) {
+                Some(true) => EDGE_ON,
+                Some(false) => -EDGE_ON,
+                None => 0.,
+            };
+            zero(uv(a.0, a.1), uv(b.0, b.1), fa, level)
+        });
         Some(id)
     };
     let mut links: std::collections::BTreeMap<usize, Vec<usize>> =
@@ -754,10 +843,17 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             let n = [-(b[1] - a[1]), b[0] - a[0]];
             let (x, y) = ([m[0] - n[0], m[1] - n[1]], [m[0] + n[0], m[1] + n[1]]);
             let (fx, fy) = (f(x), f(y));
-            if fx.is_nan() || fy.is_nan() || (fx > 0.) == (fy > 0.) {
+            let level = if fx.abs() <= EDGE_ON {
+                EDGE_ON.copysign(fy)
+            } else if fy.abs() <= EDGE_ON {
+                EDGE_ON.copysign(fx)
+            } else {
+                0.
+            };
+            if fx.is_nan() || fy.is_nan() || (fx > level) == (fy > level) {
                 continue;
             }
-            let exact = s.point(zero(x, y, fx));
+            let exact = s.point(zero(x, y, fx, level));
             dev = dev.max(exact.dist_to_segment(*pa, *pb));
         }
         out.push((C3::Polyline(pts), dev));

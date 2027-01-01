@@ -105,6 +105,8 @@ mod fillet_sheets_long_run;
 mod heal;
 #[path = "../hlr_edge_past_its_outline.rs"]
 mod hlr_edge_past_its_outline;
+#[path = "../hlr_wall_along_the_view.rs"]
+mod hlr_wall_along_the_view;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]

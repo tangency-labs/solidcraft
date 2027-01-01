@@ -551,6 +551,15 @@ impl S3 {
         }
     }
 
+    /// [`Self::normal`], a spline's from its own derivatives rather than differences: right to
+    /// rounding, where a difference leaves about 1e-10. `None` too on a side collapsed to a point.
+    pub fn exact_normal(&self, uv: [f64; 2]) -> Option<Vec3> {
+        match self {
+            S3::Nurbs(n) => n.exact_normal(uv),
+            _ => self.normal(uv),
+        }
+    }
+
     /// Chart coordinates of a point on (or very near) the surface. `hint` guides spline
     /// Newton iterations and the choice of periodic branch.
     pub fn inverse(&self, p: Vec3, hint: Option<[f64; 2]>) -> Option<[f64; 2]> {
@@ -1879,6 +1888,20 @@ impl Nurbs {
             }
         };
         (fd(0), fd(1))
+    }
+
+    /// See [`S3::exact_normal`].
+    fn exact_normal(&self, uv: [f64; 2]) -> Option<Vec3> {
+        let [u, v] = self.clamp(uv);
+        let (su, sv) = self.s.partials(u, v)?;
+        // Along a side collapsed to a point the derivative is the control points' rounding, and so
+        // is its direction.
+        let [across, up] = self.dom.map(|[a, b]| b - a);
+        let rounding = 1e-14 * (1. + self.point(uv).len() + self.size_hint());
+        if su.len() * across <= rounding || sv.len() * up <= rounding {
+            return None;
+        }
+        su.cross(sv).normalized()
     }
 
     fn clamp(&self, uv: [f64; 2]) -> [f64; 2] {
