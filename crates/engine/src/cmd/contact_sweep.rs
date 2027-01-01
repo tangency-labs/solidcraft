@@ -460,6 +460,10 @@ pub(super) enum Exclude {
 /// A member of a checked set: (key, display name).
 pub(super) type Member = (MemberKey, String);
 
+/// Two bodies (indices in [`ContactGeometry`]) under different members of a set, and those members. A set
+/// of many bodies has thousands of pairs for each: all the pairs of a member hold the one.
+type Pair = (usize, usize, Arc<Member>, Arc<Member>);
+
 pub(super) fn member_pair(a: &MemberKey, b: &MemberKey) -> (MemberKey, MemberKey) {
     if a <= b { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
 }
@@ -500,7 +504,7 @@ pub(super) struct Spent {
 pub(super) struct ContactGeometry {
     bodies: Vec<CachedBody>,
     /// Body indices, and the set members (occurrence id, name) they are under.
-    pairs: Vec<(usize, usize, Member, Member)>,
+    pairs: Vec<Pair>,
     step: f64,
     /// What [`ContactGeometry::depth`] last measured for each pair of bodies, and where.
     measured: Measured,
@@ -1060,30 +1064,33 @@ impl ContactGeometry {
         let bodies = bodies_under(s, &sets.iter().flatten().copied().collect(), &mut step, BodySetup::Sweep)?;
         let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), cleared: Cleared::default() };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
-        let mut pairs = BTreeSet::new();
+        let mut pairs: Vec<Pair> = Vec::new();
         for set in sets {
             let has_root = set.contains(&0);
-            let tagged: Vec<(usize, Member)> = out
+            let tagged: Vec<(usize, Arc<Member>)> = out
                 .bodies
                 .iter()
                 .enumerate()
                 .filter_map(|(i, b)| {
                     if b.path.is_empty() {
-                        has_root.then(|| (i, (MemberKey::RootBody(b.name.clone()), b.name.clone())))
+                        has_root.then(|| (i, Arc::new((MemberKey::RootBody(b.name.clone()), b.name.clone()))))
                     } else {
-                        b.path.iter().rev().find(|id| **id != 0 && set.contains(id)).map(|id| (i, (MemberKey::Occurrence(*id), name(*id))))
+                        b.path.iter().rev().find(|id| **id != 0 && set.contains(id)).map(|id| (i, Arc::new((MemberKey::Occurrence(*id), name(*id)))))
                     }
                 })
                 .collect();
             for (i, (a, ma)) in tagged.iter().enumerate() {
                 for (b, mb) in tagged.iter().skip(i + 1) {
                     if ma.0 != mb.0 {
-                        pairs.insert((*a, *b, ma.clone(), mb.clone()));
+                        pairs.push((*a, *b, ma.clone(), mb.clone()));
                     }
                 }
             }
         }
-        out.pairs = pairs.into_iter().collect();
+        // In order, each once: two sets can hold the same pair.
+        pairs.sort_unstable();
+        pairs.dedup();
+        out.pairs = pairs;
         Ok(out)
     }
 
@@ -1638,7 +1645,7 @@ impl ContactGeometry {
     /// [`ContactGeometry::overlaps`] decides it; `None` when it is clear.
     fn decide(
         &self,
-        (a, b, oa, ob): &(usize, usize, Member, Member),
+        (a, b, oa, ob): &Pair,
         frames: &[Mat],
         spent: &mut Spent,
         placed: &mut [Option<solidcraft_kernel::Body>],
@@ -1682,7 +1689,7 @@ impl ContactGeometry {
     /// Decides a pair [`ContactGeometry::still_clear`] leaves out all the same: it must be clear, and take of
     /// the budgets, from `before`, what was counted for it. The tests' own counts stay as they were.
     #[cfg(test)]
-    fn check_still_clear(&self, pair: &(usize, usize, Member, Member), frames: &[Mat], before: Spent, counted: &Spent) {
+    fn check_still_clear(&self, pair: &Pair, frames: &[Mat], before: Spent, counted: &Spent) {
         let flat_pairs = FLAT_PAIRS.with(Cell::get);
         let mut spent = before;
         let found = self.decide(pair, frames, &mut spent, &mut vec![None; self.bodies.len()]);
@@ -1942,7 +1949,7 @@ impl ContactGeometry {
             if hit {
                 undecided.remove(&key);
                 found.insert(key);
-                out.push((oa.clone(), ob.clone(), depth.lower));
+                out.push(((**oa).clone(), (**ob).clone(), depth.lower));
                 if !all {
                     break;
                 }
@@ -2000,7 +2007,7 @@ impl ContactGeometry {
 
     /// The set members pair `i` is between.
     pub(super) fn members(&self, i: usize) -> Option<(Member, Member)> {
-        self.pairs.get(i).map(|(_, _, a, b)| (a.clone(), b.clone()))
+        self.pairs.get(i).map(|(_, _, a, b)| ((**a).clone(), (**b).clone()))
     }
 
     /// How far the meshes of pair `i` may stray from their faces (see [`ContactGeometry::chord`]).
@@ -2284,7 +2291,7 @@ impl ContactGeometry {
                 continue;
             };
             if closest.is_none_or(|g| mm <= g.mm) {
-                nearest.insert(key, Gap { a: oa.clone(), b: ob.clone(), mm, at: (pa, pb), bodies: (*a, *b) });
+                nearest.insert(key, Gap { a: (**oa).clone(), b: (**ob).clone(), mm, at: (pa, pb), bodies: (*a, *b) });
             }
         }
         if undecided && nearest.is_empty() {
