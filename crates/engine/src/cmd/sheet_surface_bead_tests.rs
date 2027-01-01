@@ -168,6 +168,30 @@ fn beads_that_cannot_be_pressed_are_refused() {
     assert!(e.contains("meets a recess"), "{e}");
 }
 
+/// #46062: a refused bead's lengths are written in the design's unit, with the unit beside them.
+#[test]
+fn a_refused_beads_lengths_are_in_the_designs_unit() {
+    let refusal = |units: &str| {
+        let mut s = Session::default();
+        rule(&mut s, "Test", T, 0.44, 1.0, 0.5);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
+        run(&mut s, "document.units", json!({"units": units}));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, T]}, "project_edges": false, "name": "Bead"}));
+        run(&mut s, "sketch.line", json!({"points": [[15, 20], [45, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s.execute("sheet.bead", &json!({"sketch": "Bead", "curves": ["l1"], "width": "10 in", "depth": "2 in"})).unwrap_err().to_string()
+    };
+    let length = |units: &str| solidcraft_doc::display_units::format_length(30.0, units, 4);
+    let e = refusal("in");
+    assert!(length("in").ends_with(" in") && e.contains(&format!("a bead {} long is too short", length("in"))), "{e}");
+    assert!(!e.contains("30.0000"), "{e}");
+    let e = refusal("mm");
+    assert!(length("mm").ends_with(" mm") && e.contains(&format!("a bead {} long is too short", length("mm"))), "{e}");
+}
+
 /// Each face of the plate the model names, by name, with its centroid.
 fn named_faces(s: &mut Session) -> Vec<(String, [f64; 3])> {
     let r = run(s, "model.faces", json!({"body": "Plate"}));

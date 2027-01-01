@@ -2119,7 +2119,7 @@ pub(crate) fn absorb(
                 Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, sides: named.sides.clone() })
             })
             .transpose()?;
-        match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
+        match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref(), &doc.units) {
             Ok((mut cut, built, noted)) => {
                 cut.side_moved |= end;
                 let drilled_tip = matches!(
@@ -2201,7 +2201,7 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
 /// that made the cut, if one did, gives its pockets their depths. Also what is to be said
-/// of it (see [`Noted`]).
+/// of it (see [`Noted`]). A refused bead's lengths are in the design's `units`.
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
@@ -2209,6 +2209,7 @@ pub(crate) fn cut(
     weigh: bool,
     drawn: Option<&Drawn>,
     named: Option<&CutSketch>,
+    units: &str,
 ) -> std::result::Result<(SurfaceSheet, Body, Noted), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was), None)?;
@@ -2219,7 +2220,7 @@ pub(crate) fn cut(
     if walls.iter().any(|f| !read.claimed.contains(f)) {
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
     }
-    let built = out.build().map_err(|e| e.to_string())?;
+    let built = out.build_in(units).map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
     let moved = bends_off(sk, &out, read.bend_gone);
     // A change that gave material back, or that left the sheet as it was though it made walls, is
