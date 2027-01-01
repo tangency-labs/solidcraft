@@ -28,7 +28,7 @@ use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 use solidcraft_kernel_solidcore::blend_choices;
 
-use crate::blends::{by_the_older_rule, cavities_kept};
+use crate::blends::{cavities_kept, only_by_the_older_rule};
 
 /// The axis-aligned box between two opposite corners.
 ///
@@ -370,7 +370,7 @@ fn held_one<T>(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    let made = crate::held_kernel::ask(op.name(), |k| if by_the_older_rule(op) { None } else { ask(k, held.held()) })?;
+    let made = crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?;
     Some(made.and_then(|(made, extra)| cavities_kept(op, body, adopt::made_from(made, body)?).map(|b| (b, extra))))
 }
 
@@ -398,6 +398,16 @@ fn held_body(
     ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
 ) -> Option<Result<Body>> {
     held_one(body, op, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
+}
+
+/// [`held_body`] for a chamfer of the edges at `picks`, refused where only solidcore has its rule
+/// ([`only_by_the_older_rule`]).
+fn held_chamfer(
+    body: &Body,
+    picks: &[Vec3],
+    ask: impl FnOnce(&dyn HeldKernel, &dyn HeldBody) -> Option<std::result::Result<std::sync::Arc<dyn HeldBody>, solidcraft_kernel_api::BackendError>>,
+) -> Option<Result<Body>> {
+    held_body(body, OpKind::Chamfer, |k, h| only_by_the_older_rule(body, picks).map(Err).or_else(|| ask(k, h)))
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
@@ -476,7 +486,7 @@ pub fn fillet_setback(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec
 /// # Errors
 /// As [`chamfer`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_carrying_face(h, edges, distance, &blend_choices())) {
+    if let Some(made) = held_chamfer(body, edges, |k, h| k.chamfer_carrying_face(h, edges, distance, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -496,7 +506,7 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, first: impl Into<FirstFace>) -> Result<Body> {
     let first = first.into();
     // Which surface a face was sewn from is in `body`'s history, which a held body need not have.
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| {
+    if let Some(made) = held_chamfer(body, edges, |k, h| {
         if first.sewn_from.is_some() { None } else { k.chamfer_sides_carrying_face(h, edges, d1, side, first, &blend_choices()) }
     }) {
         return made;
@@ -511,7 +521,7 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
 /// # Errors
 /// The kernel's refusal (a distance too large, an edge it cannot cut).
 pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer(h, edges, distance, &blend_choices())) {
+    if let Some(made) = held_chamfer(body, edges, |k, h| k.chamfer(h, edges, distance, &blend_choices())) {
         return made;
     }
     #[cfg(feature = "backend-occt")]
@@ -529,7 +539,7 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
 /// # Errors
 /// As [`chamfer`].
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    if let Some(made) = held_body(body, OpKind::Chamfer, |k, h| k.chamfer_sides(h, edges, d1, side, flip, &blend_choices())) {
+    if let Some(made) = held_chamfer(body, edges, |k, h| k.chamfer_sides(h, edges, d1, side, flip, &blend_choices())) {
         return made;
     }
     match which(OpKind::Chamfer) {

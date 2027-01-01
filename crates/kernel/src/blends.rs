@@ -18,11 +18,41 @@ use crate::{Body, RadiusSpline, Result, Taper, Which, which};
 use solidcraft_kernel_solidcore as adapter;
 use solidcraft_kernel_solidcore::{adopt, blend_choices, checks};
 
-/// Whether `op` is a chamfer of a design saved before chamfers of a knife edge were measured along
-/// its faces ([`crate::chamfers_as_before_scope`]). Only solidcore has that rule, so no other kernel
-/// is asked for it: it would build the newer shape without a word.
-pub(crate) fn by_the_older_rule(op: OpKind) -> bool {
-    op == OpKind::Chamfer && adapter::chamfers_are_as_before()
+/// The cosine of 1°: two faces of an edge that fold back on each other by less than that count as a
+/// knife edge. Solidcore draws its own line far closer; between the two it is asked.
+const FOLDED_BACK: f64 = 0.999_847_695_156_391_2;
+
+/// Why a kernel other than solidcore is not asked to chamfer `body` at `picks`: the design was saved
+/// before chamfers of a knife edge (two faces that run out into each other) were measured along its
+/// faces ([`crate::chamfers_as_before_scope`]), and one of the edges is a knife edge. Another kernel
+/// would build the newer shape there without a word; at every other edge the two rules are one.
+/// An edge that can't be read counts as a knife edge.
+pub(crate) fn only_by_the_older_rule(body: &Body, picks: &[Vec3]) -> Option<BackendError> {
+    if !adapter::chamfers_are_as_before() {
+        return None;
+    }
+    let edges = match adapter::blend_edges(body, picks) {
+        Ok(edges) => edges,
+        Err(crate::KernelError::Invalid(why)) => return Some(BackendError::Invalid(why)),
+        Err(crate::KernelError::Stopped(why)) => return Some(BackendError::Cancelled(why)),
+        Err(e) => return Some(BackendError::Failed(e.to_string())),
+    };
+    let folds_back = |edge: usize| {
+        let middle = crate::edge_middle(body, edge).ok().flatten();
+        let faces = body.topology().edge_faces(edge);
+        let (Some(at), &[f, g]) = (middle, faces.as_slice()) else { return true };
+        let normal = |face| body.face_normal_at(face, at).ok().flatten();
+        let Some((m, n)) = normal(f).zip(normal(g)) else { return true };
+        let between = m.x * n.x + m.y * n.y + m.z * n.z;
+        between.is_nan() || between < -FOLDED_BACK
+    };
+    edges.into_iter().any(folds_back).then(|| {
+        BackendError::Failed(
+            "this chamfer is from an older version, and where two faces run out into each other only solidcore builds it as it was; \
+             this edge is such a place, or can't be read. Delete the chamfer and make it again to build it the new way"
+                .into(),
+        )
+    })
 }
 
 /// `made`, which a kernel other than solidcore made of `body` by `op`: refused as too large where it
@@ -479,6 +509,48 @@ mod tests {
                 assert!(radii.iter().all(|r| (16.0..17.0711).contains(r)), "{radii:?}");
                 assert_eq!(cavities(&made), 1);
             });
+        });
+    }
+
+    /// A chamfer of a design saved before the rule for knife edges, on another kernel: built like any
+    /// other at a right angle and at the far end of the curved wall, and refused with the reason at
+    /// the knife edge, where that wall (radius 21) runs out into the flat back, whether by one
+    /// distance or two. Saved since, it is built there too. With an ordinary edge beside it, it is
+    /// refused as well. A pick near no edge is refused as one.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_chamfer_by_the_older_rule_is_refused_at_a_knife_edge_alone() {
+        use solidcraft_kernel_api::{BoolOp, ChamferSide};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, hold};
+        let tip = 62.0 + 1.0 / 6.0;
+        let plate = crate::box_solid(Vec3::new(0.0, -21.0, 0.0), Vec3::new(tip, 0.0, 10.0)).unwrap();
+        let disc = crate::cylinder(Vec3::new(tip, -21.0, -1.0), Vec3::Z, 21.0, 12.0).unwrap();
+        let part = hold(crate::boolean(&plate, &disc, BoolOp::Cut).unwrap().unwrap());
+        let (knife, square, wall) = (Vec3::new(tip, 0.0, 5.0), Vec3::new(0.0, 0.0, 5.0), Vec3::new(tip - 21.0, -21.0, 5.0));
+        let refused = |made: Result<Body>| made.err().map(|e| e.to_string()).unwrap_or_default();
+        crate::held_kernel::WorkKernel::only(Arc::new(LoopbackKernel)).run(|| {
+            for older in [true, false] {
+                let _measure = crate::chamfers_as_before_scope(older);
+                for edge in [square, wall] {
+                    for made in [crate::chamfer(&part, &[edge], 2.0), crate::chamfer_carrying_face(&part, &[edge], 2.0)] {
+                        assert!(made.unwrap().held_body().is_some(), "{edge:?}");
+                    }
+                }
+                let side = ChamferSide::Distance(2.0);
+                for made in [
+                    crate::chamfer(&part, &[knife], 2.0),
+                    crate::chamfer(&part, &[square, knife], 2.0),
+                    crate::chamfer_carrying_face(&part, &[knife], 2.0),
+                    crate::chamfer_sides(&part, &[knife], 2.0, side, false),
+                    crate::chamfer_sides_carrying_face(&part, &[knife], 2.0, side, false),
+                ] {
+                    let why = refused(made);
+                    assert_eq!(why.contains("from an older version"), older, "{why}");
+                }
+                assert!(crate::chamfer(&part, &[knife], 2.0).is_ok() != older);
+                let nowhere = refused(crate::chamfer(&part, &[Vec3::new(30.0, 40.0, 5.0)], 2.0));
+                assert!(nowhere.contains("no edge near the pick"), "{nowhere}");
+            }
         });
     }
 
