@@ -445,6 +445,9 @@ struct OpeningCorner<O> {
     along: O,
 }
 
+/// An edge at a vertex with its two uses on one side of the body there.
+type EdgeWithUses<O> = (O, [O; 2]);
+
 /// The three other edges at a vertex of four faces, seen from the fourth
 /// ([`OffsetGeometryCreation::around_corner`]).
 struct AroundCorner<O> {
@@ -9892,8 +9895,8 @@ impl OffsetGeometryCreation {
         let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
             return Ok(None);
         };
-        let mut crossing: Option<(O, [O; 2])> = None;
-        let mut others: Vec<(O, [O; 2])> = Vec::new();
+        let mut crossing: Option<EdgeWithUses<O>> = None;
+        let mut others: Vec<EdgeWithUses<O>> = Vec::new();
         for (e, [one, two]) in edges {
             // (`crosses_at` holds too for an edge whose faces meet at an angle)
             if !executive.crosses_at(one)
@@ -9995,7 +9998,7 @@ impl OffsetGeometryCreation {
         brep: &impl OffsetBrep<O>,
         base_edgeuse: O,
         base_vertex: O,
-    ) -> Result<Option<Vec<(O, [O; 2])>>> {
+    ) -> Result<Option<Vec<EdgeWithUses<O>>>> {
         let edges = brep.vertex_edges(base_vertex)?;
         if edges.len() != 4 {
             return Ok(None);
@@ -10030,7 +10033,7 @@ impl OffsetGeometryCreation {
     /// [`SolidError::InvalidInput`] for dangling topology.
     fn around_corner<O: ClassObject>(
         brep: &impl OffsetBrep<O>,
-        others: &[(O, [O; 2])],
+        others: &[EdgeWithUses<O>],
         own: [Option<O>; 2],
     ) -> Result<Option<AroundCorner<O>>> {
         let mut beside: [Option<(O, O)>; 2] = [None; 2];
@@ -10099,8 +10102,8 @@ impl OffsetGeometryCreation {
         let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
             return Ok(None);
         };
-        let mut smooth: Option<(O, [O; 2])> = None;
-        let mut others: Vec<(O, [O; 2])> = Vec::new();
+        let mut smooth: Option<EdgeWithUses<O>> = None;
+        let mut others: Vec<EdgeWithUses<O>> = Vec::new();
         for (e, uses) in edges {
             if !brep.edgeuse_is_tangent_sector(k, uses[0], self.tangency_tol_degrees())? {
                 others.push((e, uses));
