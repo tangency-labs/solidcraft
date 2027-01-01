@@ -60,6 +60,18 @@ pub struct KeptFace {
     pub frame: Option<Plane>,
 }
 
+/// Bodies behind a body kept as it was saved that the design does not build at the moment, each by
+/// its name and the feature that makes it ([`Document::kept_pieces`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptPieces {
+    /// Those the kept body holds: its Remove feature takes them away again when they come back.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub hidden: std::collections::BTreeSet<(String, u64)>,
+    /// Those that stand beside it as bodies of their own.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub own: std::collections::BTreeSet<(String, u64)>,
+}
+
 /// What holds each sketch an older design keeps on a sheet metal panel to the panel's bend, by the
 /// sketch's feature, with the attachment it was worked out for ([`Document::find_sheet_holds`]).
 /// Kept with the open design and never saved: a sketch that is rolled back or suppressed when the
@@ -215,20 +227,43 @@ fn has_face_reference(plane: &PlaneRef) -> bool {
     }
 }
 
+/// Whether `name` is of a piece of a face told from the other pieces by the faces around it (`#[…]`),
+/// not by a number, which another piece can get.
+fn is_piece_by_its_neighbours(name: &str) -> bool {
+    crate::naming::strip_piece(name) != name && !crate::piece_names::has_tie_number(name)
+}
+
+/// The one face of `body` with the whole of `name`, a piece's name by its neighbours
+/// ([`is_piece_by_its_neighbours`]): that piece, wherever it lies now.
+fn piece_named(body: &ModelBody, name: &str) -> Option<usize> {
+    if !is_piece_by_its_neighbours(name) {
+        return None;
+    }
+    let names = crate::naming::face_names(body);
+    let mut called = names.iter().enumerate().filter(|(_, n)| *n == name).map(|(face, _)| face);
+    let face = called.next()?;
+    called.next().is_none().then_some(face)
+}
+
+/// The face `name` of `body` picked at `point`: the only one of that name, wherever the point is, since
+/// the face may have moved under its name after the pick; of several, the one the point lies on.
+fn picked_face(body: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
+    if let Some(piece) = piece_named(body, name) {
+        return Some(piece);
+    }
+    let named = crate::naming::faces_with_stem(body, name);
+    if let [only] = named[..] {
+        return Some(only);
+    }
+    let mut under = named.into_iter().filter(|&index| body.body.point_lies_on_face(index, point, LINKED_FACE_TOLERANCE).ok().flatten().is_some());
+    let face = under.next()?;
+    under.next().is_none().then_some(face)
+}
+
 // Resolve a replacement only from the old surface and this reference's own pick.
 // The kernel checks both surface membership and the trimmed boundary.
 fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> Option<usize> {
-    let old_indices = crate::naming::faces_with_stem(old, name);
-    let old_index = if old_indices.len() == 1 {
-        *old_indices.first()?
-    } else {
-        let mut exact = old_indices.into_iter().filter(|&index| old.body.point_lies_on_face(index, point, 1e-6).ok().flatten().is_some());
-        let index = exact.next()?;
-        if exact.next().is_some() {
-            return None;
-        }
-        index
-    };
+    let old_index = picked_face(old, name, point)?;
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
     let analytic = analytic_surface(old, old_index);
@@ -268,6 +303,109 @@ fn on_surface(
     }
 }
 
+/// Whether, and how surely, a joint picked at `point` on the face `name` of `old` may go to face
+/// `index` of `new`, which lies there now: it still has the name, is the same face, is a piece of the
+/// face the joint's piece was of and not known to be another one, or is the only one on that surface
+/// that can be it, since every other one there is accounted for.
+fn joint_follows((old, name, point): (&ModelBody, &str, Vec3), (new, index): (&ModelBody, usize)) -> Option<Follows> {
+    let of_the_face = crate::naming::faces_with_stem(new, name).contains(&index);
+    if of_the_face && !is_piece_by_its_neighbours(name) {
+        return Some(Follows::Surely);
+    }
+    let was = picked_face(old, name, point)?;
+    if same_place((new, index), (old, was)) {
+        return Some(Follows::Surely);
+    }
+    if of_the_face {
+        let names = crate::naming::face_names(new);
+        let another = names.get(index).and_then(|now| piece_named(new, now).and(piece_named(old, now))).is_some_and(|before| before != was);
+        if another {
+            return None;
+        }
+        // A cut beside it that came, went or got shorter gives the piece other neighbours, and so another
+        // name. Where the rest of the face is accounted for, it is still that piece, grown or cut.
+        let in_place = lies_in_face((new, index), (old, was)) || lies_in_face((old, was), (new, index));
+        let sure = in_place && only_one_left((old, was), (new, index));
+        return Some(if sure { Follows::Surely } else { Follows::Likely });
+    }
+    only_one_left((old, was), (new, index)).then_some(Follows::Likely)
+}
+
+/// How sure it is that a joint's face is the one found where it was picked ([`joint_follows`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Follows {
+    /// It has the name or the place and size the joint's face had, or is the same piece of its face,
+    /// grown or cut where it was.
+    Surely,
+    /// It is not in the same place and of the same size, but is a piece of the same face, or no other
+    /// face is left that could be it.
+    Likely,
+}
+
+/// A joint or named joint origin that went to a face which is not in the same place and of the same
+/// size as the one it was on ([`Follows::Likely`]), or a joint origin whose face is lost.
+struct ChangedFace {
+    /// The first of the updated links it did so for.
+    link: usize,
+    /// The joint's id; `None` for a named joint origin.
+    joint: Option<u64>,
+    name: String,
+    constraint: bool,
+    /// Which of the joint's two sides, 1 or 2.
+    sides: Vec<u8>,
+    /// Another face lies where a joint origin was: it did not go there, and its own is lost.
+    lost: bool,
+}
+
+impl ChangedFace {
+    /// What Update Links says of it: which joint, and how to pick the face again.
+    fn line(&self) -> String {
+        let (what, again) = if self.joint.is_none() {
+            ("joint origin", "delete this joint origin and place it again with Joint Origin".to_string())
+        } else {
+            let (command, field) = if self.constraint { ("Edit Constraint", "Reference") } else { ("Edit Joint", "Component") };
+            let fields: Vec<String> = self.sides.iter().map(|side| format!("{field} {side}")).collect();
+            ("joint", format!("pick {} again in {command}", fields.join(" and ")))
+        };
+        let name = &self.name;
+        if self.lost {
+            return format!("{what} {name}: the face it was on is lost. To put it on a face, {again}");
+        }
+        format!(
+            "{what} {name} is now on a face that is not in the same place and of the same size as the one it was on. If it is the wrong face, {again}"
+        )
+    }
+}
+
+/// Whether faces `was` of `old` and `index` of `new` are the only ones on `was`'s surface that no other
+/// face accounts for. A face is accounted for by the one that has its name in the other body, where
+/// one face has it on each side, or by the only one there of the same place and size.
+fn only_one_left((old, was): (&ModelBody, usize), (new, index): (&ModelBody, usize)) -> bool {
+    let (names_old, names_new) = (crate::naming::face_names(old), crate::naming::face_names(new));
+    let once = |names: &[String], name: &String| names.iter().filter(|n| *n == name).count() == 1;
+    let named = |name: &String| once(&names_old, name) && once(&names_new, name);
+    let left = |body: &ModelBody, names: &[String]| -> Vec<usize> {
+        faces_on_surface(body, (old, was)).into_iter().filter(|&face| !names.get(face).is_some_and(named)).collect()
+    };
+    let (before, after) = (left(old, &names_old), left(new, &names_new));
+    let pairs: Vec<(usize, usize)> =
+        before.iter().flat_map(|&b| after.iter().map(move |&a| (b, a))).filter(|&(b, a)| same_place((new, a), (old, b))).collect();
+    let sure = |&(b, a): &(usize, usize)| pairs.iter().filter(|p| p.0 == b || p.1 == a).count() == 1;
+    let rest = |faces: &[usize], side: fn(&(usize, usize)) -> usize| -> Vec<usize> {
+        faces.iter().copied().filter(|face| !pairs.iter().any(|p| side(p) == *face && sure(p))).collect()
+    };
+    rest(&before, |p| p.0) == [was] && rest(&after, |p| p.1) == [index]
+}
+
+/// The faces of `body` that lie on the surface of face `face` of `of`.
+fn faces_on_surface(body: &ModelBody, (of, face): (&ModelBody, usize)) -> Vec<usize> {
+    let (Some(exact), Ok(region)) = (of.body.face_exact(face), body.body.exact_bounds()) else { return Vec::new() };
+    let analytic = analytic_surface(of, face);
+    (0..body.body.face_count())
+        .filter(|&index| on_surface(analytic.as_ref(), &exact, body, index, analytic_surface(body, index).as_ref(), &region))
+        .collect()
+}
+
 /// The one face of `state` that `target` is, as an attachment finds it: by its certificate, since the
 /// name of a linked face's piece is only the name its pieces share.
 fn target_face<'a>(design: &Document, state: &'a ModelState, target: &ConfigFaceTarget) -> Option<(&'a ModelBody, usize)> {
@@ -289,7 +427,7 @@ fn same_place(new: (&ModelBody, usize), old: (&ModelBody, usize)) -> bool {
 /// Whether every edge of face `new` lies on face `old`.
 fn lies_in_face((new, face): (&ModelBody, usize), (old, whole): (&ModelBody, usize)) -> bool {
     let edges = new.body.face_edge_polylines(face);
-    let on = |p: &Vec3| old.body.point_lies_on_face(whole, *p, 1e-6).ok().flatten().is_some();
+    let on = |p: &Vec3| old.body.point_lies_on_face(whole, *p, LINKED_FACE_TOLERANCE).ok().flatten().is_some();
     !edges.is_empty() && edges.iter().flatten().all(on)
 }
 
@@ -347,30 +485,49 @@ impl Document {
             None
         };
         // A joint face that Update Links split follows the piece at its own pick, per source.
-        for &(feature, before, after) in links {
-            for origin in self
-                .assembly
-                .joints
-                .iter_mut()
-                .flat_map(|joint| [&mut joint.a, &mut joint.b])
-                .chain(self.assembly.origins.iter_mut().map(|named| &mut named.origin))
-            {
+        let mut changed: Vec<ChangedFace> = Vec::new();
+        for (link, &(feature, before, after)) in links.iter().enumerate() {
+            let joints = self.assembly.joints.iter_mut().flat_map(|joint| {
+                let (id, name, constraint) = (Some(joint.id), joint.name.as_str(), joint.constraint.is_some());
+                [(id, name, constraint, 1, &mut joint.a), (id, name, constraint, 2, &mut joint.b)]
+            });
+            let origins = self.assembly.origins.iter_mut().map(|named| (None, named.name.as_str(), false, 1, &mut named.origin));
+            for (joint, holder, constraint, side, origin) in joints.chain(origins) {
                 let Some(component) = self.occurrences.iter().find(|o| o.id == origin.part()).map(|o| o.component) else { continue };
                 for (name, pick) in joint_face_picks(&mut origin.snap) {
                     for old in before.bodies.iter().filter(|b| b.component == component && b.feature == feature) {
                         let Some(new) = after.bodies.iter().find(|b| b.definition_name() == old.definition_name()) else { continue };
-                        if crate::naming::faces_with_stem(new, name).len() == 1 {
+                        if crate::naming::faces_with_stem(new, name).len() == 1 || piece_named(new, name).is_some() {
                             continue;
                         }
                         let local =
                             self.body_offsets.get(old.definition_name()).and_then(crate::mat_inverse).map_or(pick, |m| crate::apply_point(&m, pick));
-                        if let Some(index) = linked_face_at(old, new, name, local)
-                            && let Some(replacement) = crate::naming::face_names(new).get(index)
-                        {
+                        let Some(index) = linked_face_at(old, new, name, local) else { continue };
+                        let follows = joint_follows((old, name, local), (new, index));
+                        let lost = follows.is_none();
+                        if !lost && let Some(replacement) = crate::naming::face_names(new).get(index) {
                             *name = replacement.clone();
+                        }
+                        // A joint whose face is lost is an error of its own; a joint origin has none.
+                        if follows == Some(Follows::Surely) || lost && joint.is_some() {
+                            continue;
+                        }
+                        match changed.iter_mut().find(|c| c.joint == joint && c.name == holder) {
+                            Some(c) => {
+                                c.lost |= lost;
+                                if !c.sides.contains(&side) {
+                                    c.sides.push(side);
+                                }
+                            }
+                            None => changed.push(ChangedFace { link, joint, name: holder.to_string(), constraint, sides: vec![side], lost }),
                         }
                     }
                 }
+            }
+        }
+        for face in &changed {
+            if let Some(note) = notes.get_mut(face.link) {
+                note.push(face.line());
             }
         }
         // The same walk as the renewal, which renews nothing without a design to read.
@@ -390,7 +547,7 @@ impl Document {
                 (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                     .then(|| target.name.clone())
             };
-            *note = self.rebind_faces(Some(&snapshot), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| true);
+            note.extend(self.rebind_faces(Some(&snapshot), None, Become::Feature(feature), before, After::Now(after), &pick, &|_| true));
         }
         notes
     }
@@ -558,6 +715,7 @@ impl Document {
                     geometry(axis, depth + 1, targets);
                     geometry(point, depth + 1, targets);
                 }
+                PlaneRef::BestFit { points } => points.iter_mut().for_each(|g| geometry(g, depth + 1, targets)),
                 PlaneRef::ThreePoints { a, b, c } => {
                     geometry(a, depth + 1, targets);
                     geometry(b, depth + 1, targets);
@@ -1068,6 +1226,7 @@ impl Document {
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
+        author: u64,
         name: Option<&str>,
         at: cad_values::Vec3,
         saved: &Plane,
@@ -1084,7 +1243,7 @@ impl Document {
         ) {
             return None;
         }
-        if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
+        if anchor.component != author || anchor.path != anchor.author_path || anchor.placement.is_some() {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
@@ -1095,6 +1254,10 @@ impl Document {
         if self.model_body_component(body) != anchor.component {
             return None;
         }
+        // Resolve both paths to reject deleted or reparented occurrences. The equal
+        // component and paths above establish the same definition frame without requiring
+        // inverse(frame) * frame to round to exact identity for rotated occurrences.
+        anchor.source_to_author(self, author, body).ok()?;
         // The feature the certificate names is still of the kind that makes such a face.
         let solid = self.feature(target.origin_feature).is_some_and(|f| match certificate {
             crate::config::FaceCertificate::Box { .. } => {
@@ -1171,7 +1334,7 @@ impl Document {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some((saved, *at))) {
                         Ok(found) => found,
-                        Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
+                        Err(error) => doc.old_cap_plane(anchor, author, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
@@ -1991,7 +2154,7 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
         PlaneRef::Midplane { a, b, .. }
         | PlaneRef::TwoEdges { a, b }
         | PlaneRef::AxisPoint { axis: a, point: b }
-        | PlaneRef::SquareToLine { line: a, point: b } => {
+        | PlaneRef::SquareToLine { line: a, point: b, .. } => {
             collect_geo_anchors(a, depth + 1, out);
             collect_geo_anchors(b, depth + 1, out);
         }
@@ -1999,6 +2162,7 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
             collect_geo_anchors(plane, depth + 1, out);
             collect_geo_anchors(line, depth + 1, out);
         }
+        PlaneRef::BestFit { points } => points.iter().for_each(|g| collect_geo_anchors(g, depth + 1, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             collect_geo_anchors(a, depth + 1, out);
             collect_geo_anchors(b, depth + 1, out);
@@ -2055,7 +2219,7 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
         PlaneRef::Midplane { a, b, .. }
         | PlaneRef::TwoEdges { a, b }
         | PlaneRef::AxisPoint { axis: a, point: b }
-        | PlaneRef::SquareToLine { line: a, point: b } => {
+        | PlaneRef::SquareToLine { line: a, point: b, .. } => {
             collect_geo_anchors_mut(a, depth + 1, out);
             collect_geo_anchors_mut(b, depth + 1, out);
         }
@@ -2063,6 +2227,7 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
             collect_geo_anchors_mut(plane, depth + 1, out);
             collect_geo_anchors_mut(line, depth + 1, out);
         }
+        PlaneRef::BestFit { points } => points.iter_mut().for_each(|g| collect_geo_anchors_mut(g, depth + 1, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             collect_geo_anchors_mut(a, depth + 1, out);
             collect_geo_anchors_mut(b, depth + 1, out);
