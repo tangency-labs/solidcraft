@@ -1,0 +1,1 @@
+offset: a chamfer that runs past a short round face beside its edge is the size asked or refused, never a flat elsewhere (#45355)
