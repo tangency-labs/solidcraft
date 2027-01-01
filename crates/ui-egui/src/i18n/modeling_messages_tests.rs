@@ -129,7 +129,7 @@ fn a_blend_too_large_says_where_why_and_what_fits() {
             ("chamfer_too_large", &[]),
             ("blend_edge", &[("at", at)]),
             ("chamfer_offset", &[]),
-            ("fits_distance", &[("size", "5")]),
+            ("builds_distance", &[("size", "5")]),
             ("tangent_chain", &[]),
         ]),
     );
