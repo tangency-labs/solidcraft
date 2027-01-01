@@ -1310,6 +1310,16 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
+/// How near the pointer must be to an edge to pick it: the preference, or the usual distance when
+/// a saved value is outside the accepted range (a hand edit).
+pub fn selection_distance(p: &Prefs) -> f32 {
+    if accepted::selection_distance(p) { p.selection_distance } else { SELECTION_DISTANCE_DEFAULT }
+}
+
+/// The range of [`Prefs::selection_distance`], in pixels at 100% scaling, and its default.
+pub(crate) const SELECTION_DISTANCE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
+pub(crate) const SELECTION_DISTANCE_DEFAULT: f32 = 6.0;
+
 /// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit).
 fn sketch_line_scale(p: &Prefs) -> f32 {
@@ -1867,6 +1877,9 @@ impl Snapshot {
         // Library places change through their commands, not the dialog: Cancel keeps them too.
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
+        // Company joint rule sets change in the Fabrication Rules window, not here: Cancel keeps a
+        // set saved there meanwhile.
+        let joint_rule_sets = std::mem::take(&mut app.preferences.joint_rule_sets);
         // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
         // keeps a size saved while it was open.
         let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
@@ -1883,6 +1896,7 @@ impl Snapshot {
         let render_library_favorites = std::mem::take(&mut app.preferences.render_library_favorites);
         let render_library_recent = std::mem::take(&mut app.preferences.render_library_recent);
         app.preferences = self.prefs;
+        app.preferences.joint_rule_sets = joint_rule_sets;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
@@ -1999,6 +2013,7 @@ impl Snapshot {
             }
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
+            held.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
             held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.own_finishes.clone_from(&app.preferences.own_finishes);
@@ -2092,6 +2107,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
+    prefs.joint_rule_sets.clone_from(&app.preferences.joint_rule_sets);
     prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.own_finishes.clone_from(&app.preferences.own_finishes);
@@ -5053,6 +5069,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::selection_distance(&p) {
+        p.selection_distance = SELECTION_DISTANCE_DEFAULT;
+    }
     if !accepted::sketch_line_scale(&p) {
         p.sketch_line_scale = Prefs::default().sketch_line_scale;
     }
@@ -5505,6 +5524,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::selection_distance(&new) {
+        return Err("`selection_distance` must be 1…20".into());
     }
     if !accepted::sketch_line_scale(&new) {
         return Err("`sketch_line_scale` must be 1…3".into());
@@ -8335,6 +8357,47 @@ mod tests {
         assert!(wide.is_empty(), "{}", wide.join("\n"));
     }
 
+    /// The Layout page's window preview keeps each panel's name inside its panel, in every language.
+    #[test]
+    fn the_layout_previews_labels_fit_their_panels_in_every_language() {
+        crate::i18n::install();
+        let ctx = crate::fonts::test_context();
+        let state = crate::ui_kit::LayoutPreview { compact: false, labels: true, history_in_browser: false };
+        let mut cut = Vec::new();
+        for catalog in crate::i18n::LOCALES {
+            let _language = solidcraft_ui_text::scope(catalog.id);
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.set_width(255.0);
+                crate::ui_kit::layout_preview(ui, state, "");
+            });
+            out.textures_delta.clear();
+            let mut labels = 0;
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    labels += 1;
+                    let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if !clipped.clip_rect.contains_rect(ink) {
+                        cut.push(format!("{} \"{}\" {ink:?} in {:?}", catalog.id, text.galley.job.text, clipped.clip_rect));
+                    }
+                }
+            }
+            assert_eq!(labels, 3, "{}", catalog.id);
+            // Nor does a tree row's mark cross a name.
+            for clipped in &out.shapes {
+                let egui::Shape::Text(text) = &clipped.shape else { continue };
+                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                for line in &out.shapes {
+                    if let egui::Shape::LineSegment { points: [a, b], .. } = &line.shape
+                        && ink.intersects(egui::Rect::from_two_pos(*a, *b))
+                    {
+                        cut.push(format!("{} \"{}\" {ink:?} crossed at {a:?}", catalog.id, text.galley.job.text));
+                    }
+                }
+            }
+        }
+        assert!(cut.is_empty(), "{}", cut.join("\n"));
+    }
+
     /// The circles' tooltips come from the one function the rows' labels come from, after a
     /// reassignment, for both kinds of driver mapping (and none), and an inverted axis reads the same.
     #[test]
@@ -8900,6 +8963,34 @@ mod tests {
         assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Note);
     }
 
+    /// #23906: Insert Design, STEP and Mesh ask for their own folder, each for its dialog only.
+    #[test]
+    fn insert_commands_open_their_dialogs_in_their_own_folder() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (one, many) = (asked.clone(), asked.clone());
+        let (folder, folder_many) = (h.app.services.open_dialog_folder.clone(), h.app.services.open_dialog_folder.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.borrow_mut().push(folder.borrow().clone());
+            Box::pin(async { None })
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.borrow_mut().push(folder_many.borrow().clone());
+            Box::pin(async { Vec::new() })
+        }));
+        let ask = |h: &mut crate::scenario::Harness| {
+            for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
+                h.app.start(command);
+                h.frames(2);
+            }
+            std::mem::take(&mut *asked.borrow_mut())
+        };
+        assert_eq!(ask(&mut h), [""; 5], "no folder set: the dialogs open where they did");
+        h.call("ui.prefs", json!({"insert_design_folder":"/parts/designs","insert_step_folder":" /parts/step ","insert_mesh_folder":"/parts/mesh"}));
+        assert_eq!(ask(&mut h), ["/parts/designs", "/parts/step", "/parts/mesh", "", ""], "Open and other inserts stay as they are");
+    }
+
     /// #5522: Browse… fills a folder setting with the folder chosen, starting in the one it
     /// names; Clear empties it; Defaults empties both; a host without folders shows neither.
     #[test]
@@ -8940,6 +9031,22 @@ mod tests {
         assert_eq!(h.app.preferences.designs_folder, "/home/sam/Designs", "scripts set it by name");
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert_eq!((h.app.preferences.designs_folder.as_str(), h.app.preferences.exports_folder.as_str()), ("", ""));
+
+        // Insert Design, STEP and Mesh have one each, as #23906 asks; Defaults empties them too.
+        for name in ["insert_design_folder", "insert_step_folder", "insert_mesh_folder"] {
+            h.app.prefs_window.shell.filter = "Insert".into();
+            h.frames(5);
+            super::reveal_preference(&mut h, &format!("prefs:{name}:browse"));
+            h.step(&json!({"click":{"handle":format!("prefs:{name}:browse")}})).unwrap();
+            h.frames(3);
+        }
+        let inserts = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            [&p.insert_design_folder, &p.insert_step_folder, &p.insert_mesh_folder].map(|folder| folder.clone())
+        };
+        assert_eq!(inserts(&h), ["/home/sam/Picked"; 3]);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(inserts(&h), [""; 3]);
 
         // The web app has no folders: no rows to show.
         h.app.services.pick_folder = None;
@@ -9145,6 +9252,7 @@ mod tests {
             ("dimension_colour", json!([18, 52, 86]), PAGE_SKETCH),
             ("select_other_hidden", json!(false), PAGE_SKETCH),
             ("select_hidden_edges", json!(true), PAGE_SKETCH),
+            ("selection_distance", json!(3.0), PAGE_SKETCH),
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
@@ -17637,6 +17745,28 @@ mod perspective_fov_tests {
         raw("ui.prefs", json!({"button": "cancel"}));
         let cam = raw("ui.camera", serde_json::Value::Null);
         assert!((cam["result"]["distance"].as_f64().unwrap() / distance - 1.0).abs() < 1e-9, "{cam}");
+    }
+
+    /// Company joint rule sets saved in the Fabrication Rules window while Preferences is open
+    /// stay through its Cancel, and the held settings written meanwhile carry them (#21885).
+    #[test]
+    fn cancel_keeps_a_company_rule_set_saved_meanwhile() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Graphics"}));
+        let acme = solidcraft_engine::doc::joint_rules::Company {
+            name: "Acme".into(),
+            base: solidcraft_engine::doc::joint_rules::Set::Eurocode,
+            edge_factor: 1.1,
+            pitch_factor: 1.0,
+            bolts: Vec::new(),
+            thicknesses: Vec::new(),
+            punching: true,
+        };
+        h.app.preferences.joint_rule_sets.add(acme).unwrap();
+        let held = super::held_overlay(&h.app).unwrap();
+        assert_eq!(held["preferences"]["joint_rule_sets"].as_array().map(Vec::len), Some(1), "{held:?}");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.joint_rule_sets.sets().len(), 1);
     }
 
     /// The angle is kept between runs.

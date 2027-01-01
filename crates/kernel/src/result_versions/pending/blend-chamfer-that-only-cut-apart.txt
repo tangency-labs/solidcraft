@@ -1,0 +1,1 @@
+blend: an equal chamfer a little too large for a slanted shaft end is built with a single offset, where it could leave the shaft cut in two along the chamfer with nothing taken off (#40576)
