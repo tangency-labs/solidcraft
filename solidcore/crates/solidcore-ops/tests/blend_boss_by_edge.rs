@@ -102,3 +102,37 @@ fn a_boss_at_each_edge_keeps_its_own_part_only() {
         assert!((off - want).abs() < 1e-4, "{kind:?}: {off}, not {want}");
     }
 }
+
+/// All four edges round the side a boss stands at: they meet in mitres, and the lower one loses its
+/// whole band as it does without the boss.
+#[test]
+fn a_boss_at_the_top_edge_of_a_side_blended_all_round() {
+    all_fixes();
+    for (kind, size) in [
+        (Blend::Chamfer, 3.0),
+        (Blend::Chamfer, 4.5),
+        (Blend::Round, 4.5),
+    ] {
+        let picks = |part: &Body| {
+            [
+                [0.0, 3.0, 10.0],
+                [0.0, 3.0, 0.0],
+                [0.0, 0.0, 5.0],
+                [0.0, 20.0, 5.0],
+            ]
+            .map(|at| edge_at(part, at))
+        };
+        let off = |part: Body| {
+            let before = volume(&part);
+            blend(&part, kind, &picks(&part), &[size], &[], Corners::Filled).unwrap();
+            before - volume(&part)
+        };
+        let plain = off(make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap());
+        let with_boss = off(plate_with_boss(7.0, 5.0));
+        let want = plain - kept_under(kind, size, 7.0, 5.0);
+        assert!(
+            (with_boss - want).abs() < 1e-4,
+            "{kind:?} {size}: {with_boss}, not {want}"
+        );
+    }
+}

@@ -354,17 +354,16 @@ impl WallColumn {
 
     /// Whether a blend of `size` along the edge `e` can take off material under the column's face
     /// that the column gives back: part of `e` lies under the face, no further than [`REACH`] sizes
-    /// from what the column holds.
+    /// from the column's depth and `by` from its outline.
     ///
     /// # Errors
     /// The kernel's errors reading the edge.
-    fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64) -> Result<bool> {
+    fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64, by: f64) -> Result<bool> {
         for i in 0..=2 * SAMPLES {
             let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
             let over = (p - self.at).dot(self.up);
             let deep = over < -self.tolerance && over > -(self.above + REACH * size);
-            // the outline is the loop's grown by one size already
-            if deep && self.covers(p, (REACH - 1.0) * size) {
+            if deep && self.covers(p, by) {
                 return Ok(true);
             }
         }
@@ -2537,15 +2536,19 @@ fn linked_groups(
 /// the lower edge of a plate under a boss that stands at an upper one. So each set of linked edges on
 /// the face of such a column is one of its own, and all others are one together.
 ///
-/// `None` where no column reaches another set's edge, where a column is not of a wall loop
-/// ([`WallColumn::open`], [`WallColumn::bore`]: [`turns`] orders those), and where the edge reached is
-/// linked to the column's own, as the two then meet in a corner that only one blend of both builds.
+/// Edges that meet in a corner are one set, blended together. Only where a column reaches another
+/// edge of its own set (the lower edge of a plate's side, all four edges round that side picked) are
+/// they parted too, at the corners that are mitres ([`mitres`]): there each blend alone runs on to
+/// where the other's surface crosses it, which is what the intersection keeps.
+///
+/// `None` where no column reaches another set's edge, and where a column is not of a wall loop
+/// ([`WallColumn::open`], [`WallColumn::bore`]: [`turns`] orders those).
 ///
 /// # Errors
 /// The kernel's errors reading the edges.
 pub fn sets_apart(
     k: &Kernel,
-    b: &Brep,
+    b: &mut Brep,
     picked: &[EdgeId],
     columns: &[WallColumn],
     size: f64,
@@ -2557,17 +2560,47 @@ pub fn sets_apart(
     for &e in picked {
         ends_of.push(ends(b, e)?);
     }
-    let group = linked_groups(&ends_of, |_| false);
+    let whole = linked_groups(&ends_of, |_| false);
+    if let Some(sets) = sets_of(k, b, picked, columns, size, &ends_of, &whole)? {
+        return Ok(Some(sets));
+    }
+    let corners = mitres(k, b, picked, &ends_of)?;
+    if corners.is_empty() {
+        return Ok(None);
+    }
+    let parted = linked_groups(&ends_of, |v| corners.contains(&v));
+    sets_of(k, b, picked, columns, size, &ends_of, &parted)
+}
+
+/// [`sets_apart`] for the edges in the groups `group`.
+fn sets_of(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    size: f64,
+    ends_of: &[Option<[VertexId; 2]>],
+    group: &[usize],
+) -> Result<Option<Vec<Vec<usize>>>> {
     let mut alone: Vec<usize> = Vec::new();
     for column in columns {
-        let mut own = Vec::new();
-        for (&e, &g) in picked.iter().zip(&group) {
+        let (mut own, mut corners) = (Vec::new(), Vec::new());
+        for ((&e, &g), vs) in picked.iter().zip(group).zip(ends_of) {
             if edge::faces(b, e, None)?.contains(&column.face) {
                 own.push(g);
+                corners.extend(vs.iter().flatten());
             }
         }
-        for (&e, g) in picked.iter().zip(&group) {
-            if !own.contains(g) && column.reaches_under(k, b, e, size)? {
+        for ((&e, g), vs) in picked.iter().zip(group).zip(ends_of) {
+            if own.contains(g) {
+                continue;
+            }
+            // an edge that runs down from the column's own is always near it: only what the
+            // column itself can hold of its blend counts (the outline is the loop's grown by one
+            // size already)
+            let meets = vs.iter().flatten().any(|v| corners.contains(&v));
+            let by = if meets { 0.0 } else { (REACH - 1.0) * size };
+            if column.reaches_under(k, b, e, size, by)? {
                 alone.append(&mut own);
                 break;
             }
@@ -2588,6 +2621,35 @@ pub fn sets_apart(
         sets.push(rest);
     }
     Ok((sets.len() > 1).then_some(sets))
+}
+
+/// The corners of two picked edges whose blends are a mitre: three edges meet there, all straight,
+/// and the third, not picked, is not concave.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+fn mitres(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    ends_of: &[Option<[VertexId; 2]>],
+) -> Result<Vec<VertexId>> {
+    let mut found = Vec::new();
+    for &v in ends_of.iter().flatten().flatten() {
+        if found.contains(&v) {
+            continue;
+        }
+        let at = vertex::edges(b, v, None)?;
+        let mut mitre = at.len() == 3 && at.iter().filter(|e| picked.contains(e)).count() == 2;
+        for &e in &at {
+            mitre = mitre && straight(k, b, e)?;
+            mitre = mitre && (picked.contains(&e) || !is_concave_edge(k, b, e)?);
+        }
+        if mitre {
+            found.push(v);
+        }
+    }
+    Ok(found)
 }
 
 /// Not the fork's (SolidCraft #18424): when each of the edges `picked` is blended, for the
