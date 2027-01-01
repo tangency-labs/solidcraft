@@ -131,6 +131,14 @@ impl Catalog {
         Self::decode(&crate::vfs::read(path, MAX_BYTES).map_err(|e| invalid(e.to_string()))?)
     }
     pub fn from_document(doc: &Document, id: &str, name: &str, provenance: Provenance) -> Result<Self> {
+        Self::collect_document(doc, id, name, provenance, false).map(|(catalog, _)| catalog)
+    }
+    /// Export the whole design, leaving out looks the library cannot preserve. Each omitted
+    /// glowing look is named once; physical materials retain their other properties.
+    pub fn export_document(doc: &Document, id: &str, name: &str, provenance: Provenance) -> Result<(Self, Vec<String>)> {
+        Self::collect_document(doc, id, name, provenance, true)
+    }
+    fn collect_document(doc: &Document, id: &str, name: &str, provenance: Provenance, omit_glowing: bool) -> Result<(Self, Vec<String>)> {
         if !identifier(id) || !text(name, 128) {
             return Err(invalid("invalid material library identifier or name"));
         }
@@ -146,6 +154,18 @@ impl Catalog {
             return Err(invalid("library export exceeds 100000 source references"));
         }
         let mut entries = BTreeMap::new();
+        let mut omitted = std::collections::BTreeSet::new();
+        let mut export_look = |look: &solidcraft_doc::appearance::Look| -> Result<Option<LibraryLook>> {
+            if omit_glowing && look.emissive.is_some() {
+                if !text(&look.name, 128) {
+                    return Err(invalid("library appearance needs a 1–128 byte name, with no control characters or surrounding spaces"));
+                }
+                omitted.insert(format!("The appearance `{}` was left out because a library cannot hold its glow.", look.name));
+                Ok(None)
+            } else {
+                LibraryLook::from_look(look).map(Some)
+            }
+        };
         let mut budget = 4096usize;
         let mut insert = |definition| -> Result<()> {
             let entry = Entry::new(id, definition, provenance.clone())?;
@@ -166,17 +186,22 @@ impl Catalog {
             Ok(())
         };
         for look in doc.appearances.bodies.values().chain(doc.appearances.components.values()).chain(doc.appearances.faces.iter().map(|f| &f.look)) {
-            insert(Definition::Appearance(LibraryLook::from_look(look)?))?;
+            if let Some(look) = export_look(look)? {
+                insert(Definition::Appearance(look))?;
+            }
         }
         for material in &doc.user_materials {
-            insert(Definition::Material(LibraryMaterial::from_material(material)?))?;
-            if let Some(look) = &material.appearance {
-                insert(Definition::Appearance(LibraryLook::from_look(look)?))?;
+            let look = material.appearance.as_ref().map(&mut export_look).transpose()?.flatten();
+            let mut definition = LibraryMaterial::from_material(material)?;
+            definition.appearance = look.clone();
+            insert(Definition::Material(definition))?;
+            if let Some(look) = look {
+                insert(Definition::Appearance(look))?;
             }
         }
         let out = Self { format: FORMAT.into(), id: id.into(), name: name.into(), entries: entries.into_values().collect() };
         out.validate()?;
-        Ok(out)
+        Ok((out, omitted.into_iter().collect()))
     }
 }
 

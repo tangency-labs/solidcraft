@@ -12,10 +12,11 @@ There is no second renderer or external material dataset.
 
 The Appearance editor has an **Opaque PBR** checkbox and separate Metallic,
 Roughness and Dielectric IOR fields. Enabling it explicitly sets opacity to one.
-View the response in Render or export a product PNG; Design retains its simple
-color preview. Apply/OK, swatch reuse and component/face targeting use the existing
-assignment command. A later scalar face override replaces a body's PBR response
-on that face; it does not inherit the optical response implicitly.
+Design shows opaque finishes in its studio shading. View the fixed-light PBR
+response in Render or export a product PNG. Apply/OK, swatch reuse and
+component/face targeting use the existing assignment command. A later scalar face
+override replaces a body's PBR response on that face; it does not inherit the
+optical response implicitly.
 
 Parameters are finite and bounded: metallic [0,1], perceptual roughness [0.045,1],
 relative dielectric IOR [1,3]. For PBR, unknown optical fields and
@@ -36,10 +37,29 @@ look; it is not a partial parameter patch.
 {"command":"appearance.assign","params":{"bodies":["Led"],"color":"#c81e1e","emissive":{"color":"#ff2800","strength":2}}}
 ```
 
-The glow is saved with the look, copied and pasted with it, and written to GLB. The
-views, Render, and the Appearance editor do not show it yet; the editor keeps it when
-you change the look's other values. A library file cannot hold a glowing look, so
-saving one there is refused.
+The glow is saved with the look, copied and pasted with it, and written to GLB.
+The 3D view, CLI snapshots and design thumbnails add its linear colour times
+strength after shading, so lights and shadows do not darken it. It clips at the
+display ceiling before alpha blending, without bloom, and keeps the look's opacity.
+Body, face and component looks, physical-material defaults and the active
+configuration's look can glow. A face's own look replaces its body's glow,
+including when that face's look has no glow. A look without a glow, or with
+strength zero, keeps its previous shading.
+
+Both opaque GPU paths (including the pass without section clipping used by tiled
+GPUs) and sorted or order-independent transparency carry the glow. The CPU raster
+fallback adds the same glow to its legacy shading; it does not reproduce PBR
+finishes. Snapshot and thumbnail scenes keep opacity per body; they do not carry
+independent face opacity. Selection and surface-analysis colours,
+colour-by-component views, wireframes and section caps retain their display
+colours rather than the glow.
+
+The Render workspace preview and path tracer do not show the glow yet. The
+Appearance editor keeps it when you change the look's other values. A library
+file cannot hold a glowing look: `library.export` leaves it out with a warning
+that names it. Physical materials keep their density and engineering card when
+their glowing appearance is left out. Saving a glowing look as a single library
+entry is still refused.
 
 Use `name` with an explicit `color` to copy an inert look label, including labels
 that happen to equal a `starter.*` ID. `name` and `appearance` are mutually
@@ -177,21 +197,22 @@ The installed integrated `gpu-viewport` and `cpu-product` image hosts advertise 
 The static legacy `cpu-raster` descriptor retains its previous capabilities.
 No host gains HDRI, refraction, progressive/final rendering or EXR support.
 
-Look colors are decoded from sRGB8 to linear sRGB once in the shared document/scene
-adapter. On the GPU, a PBR triangle is a built triangle whose palette entry names its
-material: the palette's material table holds the linear reflectance and optical
-parameters, so a material edit rewrites table rows and no vertex. The CPU
-rasterizer interpolates world position and normals with perspective correction;
-the GPU uses the corresponding fragment interpolation. Both use the original
-[opaque BRDF](render-surface.md) and three fixed neutral directional lights in Z-up
-world coordinates. They sum BRDF × relative incident radiance × light cosine,
+For the fixed-light product response, look colours are decoded from sRGB8 to
+linear sRGB in the shared document/scene adapter. On the GPU, a PBR triangle is a
+built triangle whose palette entry names its material: the palette's material
+table holds the linear reflectance and optical parameters, so a material edit rewrites table rows and no vertex. The CPU
+product renderer interpolates world position and normals with perspective
+correction; the GPU product pipelines use the corresponding fragment
+interpolation. Both use the original [opaque BRDF](render-surface.md) and three
+fixed neutral directional lights in Z-up world coordinates. They sum BRDF × relative incident radiance × light cosine,
 apply per-channel Reinhard preview tone mapping, then encode exactly once.
 Linear and sRGB GPU attachments have distinct output transfer paths.
 
-This fixed studio has no cast shadows, environment illumination, indirect bounces,
-emission, anisotropy, coating, absorption or transmission. Lighting magnitudes are
-relative preview values, not calibrated lux or spectral data. The single-scattering
-model can darken rough metals. Transparent legacy looks retain approximate sorted
+This fixed product studio has no cast shadows, environment illumination, indirect
+bounces, anisotropy, coating, absorption or transmission. Its scene adapter does
+not yet supply glow; the modelling view and snapshot adapter do. Lighting
+magnitudes are relative preview values, not calibrated lux or spectral data. The
+single-scattering model can darken rough metals. Transparent legacy looks retain approximate sorted
 alpha blending, including when seen in front of an opaque PBR surface; that is not
 glass optics. Nondefault exposure/environment controls remain explicitly unsupported.
 

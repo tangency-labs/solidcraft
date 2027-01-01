@@ -93,8 +93,12 @@ impl Scratch {
             json!({"command": "solid.cylinder", "params": {"diameter": 12, "height": 14, "base": [0, 0, 0], "operation": "new_body", "body_name": "Tool"}}),
         ];
         steps.extend(more.iter().cloned());
+        self.commands(name, &steps)
+    }
+
+    fn commands(&self, name: &str, commands: &[Value]) -> PathBuf {
         let path = self.0.join(name);
-        std::fs::write(&path, json!({"commands": steps}).to_string()).unwrap();
+        std::fs::write(&path, json!({"commands": commands}).to_string()).unwrap();
         path
     }
 
@@ -176,6 +180,98 @@ fn a_pbr_finish_changes_the_picture_and_an_appearance_without_one_does_not() {
     let metal_png = dir.snapshot(&metal, "metal.png", &[]);
     assert_same(&same_png, &plain_png, "an appearance without a finish");
     assert_differs(&metal_png, &same_png, "the finish was ignored");
+}
+
+#[test]
+fn a_look_at_zero_glow_strength_draws_exactly_as_without_glow() {
+    let dir = Scratch::new();
+    let plain =
+        dir.script("plain.json", &[json!({"command": "appearance.assign", "params": {"bodies": ["Target"], "color": "#3c5064", "opacity": 0.25}})]);
+    let off = dir.script(
+        "off.json",
+        &[json!({"command": "appearance.assign", "params": {"bodies": ["Target"], "color": "#3c5064", "opacity": 0.25,
+            "emissive": {"color": [255, 80, 10], "strength": 0}}})],
+    );
+    // For every channel, decode(shaded colour) + decode(emitter colour) * 0 adds zero.
+    // The zero-strength look follows the unchanged shading path, including transparency.
+    let before = dir.snapshot(&plain, "plain.png", &[]);
+    let after = dir.snapshot(&off, "off.png", &[]);
+    assert_eq!(decode(&before), decode(&after));
+}
+
+/// The key light reaches the front of each box, but not its +X side. The emitted red stays
+/// at the display ceiling on both faces while the same unlit paint darkens on the side.
+#[test]
+fn a_glowing_body_stays_bright_on_its_shadow_side_in_a_snapshot() {
+    let dir = Scratch::new();
+    let script = dir.commands(
+        "glowing-twins.json",
+        &[
+            json!({"command": "solid.box", "params": {"length": 10, "width": 24, "height": 20, "center": [-17, 0, 0], "body_name": "Unlit"}}),
+            json!({"command": "solid.box", "params": {"length": 10, "width": 24, "height": 20, "center": [17, 0, 0], "operation": "new_body", "body_name": "Lit"}}),
+            json!({"command": "appearance.assign", "params": {"bodies": ["Unlit"], "color": "#ff0000", "opacity": 1.0}}),
+            json!({"command": "appearance.assign", "params": {"bodies": ["Lit"], "color": "#ff0000", "opacity": 1.0, "emissive": {"color": [255, 0, 0], "strength": 1.0}}}),
+        ],
+    );
+    let camera = json!({"target": [0, 0, 0], "yaw": -0.3, "pitch": 0, "distance": 100}).to_string();
+    let png = dir.snapshot(&script, "glowing-twins.png", &["--camera", &camera]);
+    let (_, _, pixels) = decode(&png);
+    let pixels = pixels.as_slice();
+    // Orthographic half-height = 100 * 0.4 = 40, hence 140 / 80 = 1.75 pixels/mm.
+    // Screen x = 100 + 1.75 * (x*cos(0.3) + y*sin(0.3)); z=0 is row 70.
+    // The +X face centres (x=-12 or 22,y=0) project to columns 80 and 137. The front
+    // centres (x=-17 or 17,y=-12) project to 65 and 122. Small patches avoid edges.
+    let patch = |x: usize| -> Vec<[u8; 4]> {
+        (68..=72).flat_map(|y| (x - 2..=x + 2).map(move |x| pixels[(y * SIZE.0 as usize + x) * 4..][..4].try_into().unwrap())).collect()
+    };
+    let mean_red = |patch: &[[u8; 4]]| patch.iter().map(|p| u32::from(p[0])).sum::<u32>() / patch.len() as u32;
+    let (unlit_side, unlit_front) = (mean_red(&patch(80)), mean_red(&patch(65)));
+    assert!(unlit_front > unlit_side + 20, "the unlit box must show its shadow side: front {unlit_front}, side {unlit_side}");
+    // sRGB 255 decodes to linear 1. Emission adds 1 after shading, so red clips to 1
+    // (encoded 255) even where the key light contributes nothing. Allow five byte levels
+    // across drivers; green and blue remain below the red because they have no emission.
+    for x in [122, 137] {
+        for p in patch(x) {
+            assert!(p[0] >= 250 && p[1] < 128 && p[2] < 128, "glow at column {x}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn a_glowing_translucent_lens_keeps_the_body_behind_it_visible_in_a_snapshot() {
+    let dir = Scratch::new();
+    let script = |name: &str, opacity: f64, strength: f64| {
+        dir.commands(
+            name,
+            &[
+                json!({"command": "solid.box", "params": {"length": 22, "width": 4, "height": 22, "center": [0, 0, 0], "body_name": "Lens"}}),
+                json!({"command": "solid.box", "params": {"length": 10, "width": 4, "height": 10, "center": [0, 10, 0], "operation": "new_body", "body_name": "Marker"}}),
+                json!({"command": "appearance.assign", "params": {"bodies": ["Lens"], "color": "#000000", "opacity": opacity, "emissive": {"color": [255, 0, 0], "strength": strength}}}),
+                json!({"command": "appearance.assign", "params": {"bodies": ["Marker"], "color": "#000000", "opacity": 1.0, "emissive": {"color": [0, 0, 255], "strength": 1.0}}}),
+            ],
+        )
+    };
+    let camera = json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 60}).to_string();
+    let extra = ["--camera", camera.as_str()];
+    let off = dir.snapshot(&script("lens-off.json", 0.25, 0.0), "lens-off.png", &extra);
+    let translucent = dir.snapshot(&script("lens-on.json", 0.25, 1.0), "lens-on.png", &extra);
+    let opaque = dir.snapshot(&script("lens-opaque.json", 1.0, 1.0), "lens-opaque.png", &extra);
+    let strong = dir.snapshot(&script("lens-strong.json", 0.25, 10_000.0), "lens-strong.png", &extra);
+    let centre = |png: &[u8]| -> [u8; 4] {
+        let (_, _, pixels) = decode(png);
+        pixels[((SIZE.1 / 2 * SIZE.0 + SIZE.0 / 2) * 4) as usize..][..4].try_into().unwrap()
+    };
+    let (off, lens, solid) = (centre(&off), centre(&translucent), centre(&opaque));
+    // The two lens faces each have alpha 1/4: they transmit (3/4)^2 = 9/16 of the
+    // blue marker and contribute 7/16 of clipped red. Byte-space blending gives red 112,
+    // blue 143; linear blending encoded to sRGB gives about red 177, blue 198. Both
+    // renderer paths must keep a substantial amount of each, and neither can become opaque.
+    assert!(lens[0] > off[0].saturating_add(50), "the lens emits red: off {off:?}, on {lens:?}");
+    assert!((100..=210).contains(&lens[0]) && (120..=215).contains(&lens[2]), "red glow with the blue body visible: {lens:?}");
+    assert!(solid[0] >= 250 && solid[2] < 64, "an opaque lens hides the blue body: {solid:?}");
+    // Emission clips before alpha blending. Maximum strength must leave the same blue
+    // transmission as strength 1, rather than overwhelming it with an unbounded red value.
+    assert_same(&strong, &translucent, "a stronger glow clips without making the lens opaque");
 }
 
 #[test]

@@ -264,6 +264,119 @@ fn catalog_inspection_export_and_no_clobber_do_not_touch_design_or_history() {
 }
 
 #[test]
+fn catalog_export_omits_glowing_looks_with_named_warnings_and_preserves_the_design() {
+    use solidcraft_doc::appearance::{FaceLook, Look};
+
+    let glow = |name: &str| {
+        let mut look = Look::custom([19, 73, 151], 0.6);
+        look.name = name.into();
+        look.emissive = solidcraft_doc::emissive::Emissive::new([80, 170, 240], 3.0).unwrap();
+        look
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    // Two identical body assignments count as one omitted look. Of the five distinct
+    // looks, four glow: the catalog therefore keeps one ordinary look and one physical
+    // material, whose density survives independently of its omitted glowing appearance.
+    doc.appearances.bodies.insert("Body1".into(), glow("Body glow"));
+    doc.appearances.bodies.insert("Body2".into(), glow("Body glow"));
+    let ordinary = Look { name: "Ordinary tint".into(), ..Look::custom([44, 89, 121], 0.75) };
+    doc.appearances.bodies.insert("Body3".into(), ordinary.clone());
+    doc.appearances.components.insert(1, glow("Component glow"));
+    doc.appearances.faces.push(FaceLook {
+        body: "Body1".into(),
+        point: Default::default(),
+        name: None,
+        strict_name: false,
+        certificate: None,
+        look: glow("Face glow"),
+    });
+    doc.user_materials.push(solidcraft_doc::UserMaterial {
+        name: "Lens material".into(),
+        density: 1.7,
+        appearance: Some(glow("Material glow")),
+        physical_card: None,
+        origin: None,
+    });
+    s.mark_saved();
+    let before = s.doc.clone();
+    let history = (s.undo.len(), s.redo.len(), s.revision);
+    let file = File::new();
+    for format in [FORMAT, solidcraft_io::catalog::V1_FORMAT] {
+        let result = s.execute("library.export", &json!({"path":file.0,"format":format,"overwrite":true})).unwrap();
+        assert_eq!(result["entries"], 2);
+        let warnings = result["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 4);
+        for name in ["Body glow", "Face glow", "Component glow", "Material glow"] {
+            assert!(warnings.iter().any(|warning| warning.as_str().unwrap().contains(name)), "{warnings:?}");
+        }
+        let catalog = Catalog::read(&file.0).unwrap();
+        assert_eq!(catalog.format, format);
+        assert!(catalog.entries.iter().any(|entry| matches!(&entry.definition, Definition::Appearance(look) if look.to_look() == ordinary)));
+        assert!(catalog.entries.iter().any(|entry| matches!(&entry.definition,
+            Definition::Material(material) if material.name == "Lens material" && material.density_g_cm3 == 1.7 && material.appearance.is_none())));
+        let output = crate::find_command("library.export").and_then(|spec| spec.output).unwrap();
+        let schema = crate::schema::published_output_schema("library.export", output);
+        assert!(crate::schema::tests::conforms(&schema, &schema, &result), "{result} doesn't match {schema}");
+        assert!(Arc::ptr_eq(&before, &s.doc));
+        assert_eq!((s.undo.len(), s.redo.len(), s.revision), history);
+        assert!(!s.is_dirty());
+    }
+    // Export's explicit omission policy does not make single-entry conversion lossy.
+    assert!(Catalog::from_document(&s.doc, "user.test", "Strict", Provenance::default()).is_err());
+}
+
+#[test]
+fn catalog_export_of_one_glowing_look_writes_an_empty_library_with_its_named_warning() {
+    let mut s = Session::default();
+    let mut look = solidcraft_doc::appearance::Look::custom([25, 50, 75], 0.5);
+    look.name = "Indicator glow".into();
+    look.emissive = solidcraft_doc::emissive::Emissive::new([255, 0, 0], 2.0).unwrap();
+    s.doc_mut().appearances.bodies.insert("Body1".into(), look.clone());
+    s.mark_saved();
+    let before = s.doc.clone();
+    let history = (s.undo.len(), s.redo.len(), s.revision);
+    let file = File::new();
+    for format in [FORMAT, solidcraft_io::catalog::V1_FORMAT] {
+        let result = s.execute("library.export", &json!({"path":file.0,"format":format,"overwrite":true})).unwrap();
+        // The sole source look glows: zero entries, one warning, with no silent fallback tint.
+        assert_eq!(result["entries"], 0);
+        assert_eq!(result["warnings"], json!(["The appearance `Indicator glow` was left out because a library cannot hold its glow."]));
+        let catalog = Catalog::read(&file.0).unwrap();
+        assert_eq!(catalog.format, format);
+        assert!(catalog.entries.is_empty());
+        assert!(Arc::ptr_eq(&before, &s.doc));
+        assert_eq!((s.undo.len(), s.redo.len(), s.revision), history);
+        assert!(!s.is_dirty());
+    }
+    // Saving the look itself as a library entry still refuses to discard the glow.
+    assert!(LibraryLook::from_look(&look).unwrap_err().to_string().contains("Indicator glow"));
+}
+
+#[test]
+fn catalog_export_keeps_a_materials_engineering_card_when_its_glowing_look_is_omitted() {
+    let source = rich_catalog();
+    let Definition::Material(material) = &source.entries[1].definition else { panic!("material fixture") };
+    let mut material = material.to_material("Lens material".into());
+    let look = material.appearance.as_mut().unwrap();
+    look.name = "Lens glow".into();
+    look.emissive = solidcraft_doc::emissive::Emissive::new([0, 255, 0], 1.0).unwrap();
+    let mut s = Session::default();
+    s.doc_mut().user_materials.push(material.clone());
+    let file = File::new();
+    let result = s.execute("library.export", &json!({"path":file.0})).unwrap();
+    // One physical material remains; its separate appearance entry is omitted.
+    assert_eq!(result["entries"], 1);
+    assert_eq!(result["warnings"], json!(["The appearance `Lens glow` was left out because a library cannot hold its glow."]));
+    let catalog = Catalog::read(&file.0).unwrap();
+    let Definition::Material(exported) = &catalog.entries[0].definition else { panic!("material export") };
+    assert_eq!(exported.name, material.name);
+    assert_eq!(exported.density_g_cm3, material.density);
+    assert_eq!(exported.physical_card, material.physical_card);
+    assert!(exported.appearance.is_none());
+}
+
+#[test]
 fn lossy_scalar_export_never_creates_or_replaces_a_file_or_changes_history() {
     let mut s = session();
     s.execute(

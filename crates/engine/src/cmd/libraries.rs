@@ -46,7 +46,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("library.export", "Export Design Library", crate::checked!("library.export", export)).icon("export").noundo().doc_only()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<LibraryExported>)
-        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards). Copies assigned looks and design-local physical definitions; never changes the design"),
+        .params("path: .json; id? (default user.local), name?, provenance?, overwrite? false, format? solidcraft-library/2 (default) | solidcraft-library/1 (refuses PBR/cards). Copies assigned looks and design-local physical definitions; glowing looks are left out with named warnings; never changes the design"),
     CommandSpec::new("library.apply", "Apply Local Library Entry", crate::checked!("library.apply", apply)).icon("import").enabled(super::not_in_sketch)
         .contract(&APPLY_CONTRACT)
         .output(output_schema_for::<LibraryApplied>)
@@ -159,8 +159,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !request.path.to_ascii_lowercase().ends_with(".json") {
         return Err(bad(cmd, "library export path must end in .json"));
     }
-    let catalog = Catalog::from_document(&s.doc, &request.id, &request.name, request.provenance)
-        .and_then(|catalog| catalog.in_format(&request.format))
+    let (catalog, warnings) = Catalog::export_document(&s.doc, &request.id, &request.name, request.provenance)
+        .and_then(|(catalog, warnings)| catalog.in_format(&request.format).map(|catalog| (catalog, warnings)))
         .map_err(|e| bad(cmd, e.to_string()))?;
     let bytes = catalog.encode().map_err(|e| bad(cmd, e.to_string()))?;
     #[cfg(not(target_arch = "wasm32"))]
@@ -177,7 +177,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     result.map_err(|e| bad(cmd, format!("could not export library: {e}")))?;
     let entries = catalog.entries.len();
-    reply(cmd, LibraryExported { path: request.path, entries, bytes: bytes.len(), catalog, param_warnings: Vec::new() })
+    reply(cmd, LibraryExported { path: request.path, entries, bytes: bytes.len(), catalog, warnings, param_warnings: Vec::new() })
 }
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "library.apply";
