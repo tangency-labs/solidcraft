@@ -4559,7 +4559,7 @@ mod tests {
     #[test]
     fn break_link_keeps_the_history_of_a_path_along_the_parts_own_edge() {
         let edge = |more: Value| {
-            let mut params = json!({"name": "Along", "path_body": "Block", "path_edges": [[20, 0, 10]]});
+            let mut params = json!({"name": "Along", "path_body": "Block", "path_edges": [[5, 0, 10]]});
             params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             params
         };

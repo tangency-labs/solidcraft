@@ -4113,19 +4113,22 @@ fn a_loft_between_the_parts_own_edges_is_copied() {
 
 /// A groove cut from the top level along an edge of the part goes along with the part's copy as a hole
 /// made there does (#46525): it was taken to need a sketch that isn't there, and the copy's block came
-/// without its history. A round groove of radius 2 mm centred on the edge takes a quarter of a rod:
+/// without its history. The part stands turned by 90 degrees about Z at x = 50 mm, so the edge the groove
+/// is picked on runs along Y there, and along X in the part. A round groove of radius 2 mm centred on the edge takes a quarter of a rod:
 /// π mm² of section. The copy's block made longer takes the groove along, and the original stays.
 #[test]
 fn paste_new_brings_a_groove_cut_from_outside_along_the_parts_edge() {
     let grooved = |length: f64| length * (30.0 * 10.0 - std::f64::consts::PI);
     let mut s = Session::default();
     let part = component(&mut s, "Part");
+    let occ = s.doc.occurrence_of(part).unwrap().id;
+    run(&mut s, "occurrence.move", json!({"occurrence":occ,"translate":[50,0,0],"angle":"90 deg","axis":[0,0,1],"capture":true}));
     run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
     run(&mut s, "component.activate", json!({"component":0}));
     run(
         &mut s,
         "solid.pipe",
-        json!({"path_body":"Block","path_edges":[[20,0,10]],"diameter":4,"operation":"cut","targets":["Block"],"name":"Groove"}),
+        json!({"path_body":"Block","path_edges":[[50,20,10]],"diameter":4,"operation":"cut","targets":["Block"],"name":"Groove"}),
     );
     near(volume(&mut s, part), grooved(40.0));
     let copied = copy(&mut s, part);
