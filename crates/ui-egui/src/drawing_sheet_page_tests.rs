@@ -9534,9 +9534,15 @@ mod still_sheet_on_the_gpu {
         assert_eq!(maker.asks(), 0);
     }
 
-    /// A zoom over a sheet with a shaded view's picture draws the lines under and over it anew at each step,
-    /// sharp, with the picture in its place: no picture of the ink is made or stretched (#38674). Nor is one
-    /// of the whole sheet from before the view had its picture, which would leave the view's out.
+    /// A zoom over a sheet with a shaded view's picture shows, at each step, every line under and over it as
+    /// drawn for that step's scale, with the picture in its place: no picture of the ink is made or stretched
+    /// (#38674). Nor is one of the whole sheet from before the view had its picture, which would leave the
+    /// view's out. The first step after a rest makes the lines to keep; the steps that follow it frame after
+    /// frame stroke the marks ([`Marks::hurried`]): the same shapes at the same places and widths, vertex for
+    /// vertex, as the lines made to keep. Their pixels are not compared: the window draws a stroked line's
+    /// round ends from its prepared discs and a kept line's as polygons, which differ by more than one step
+    /// of grey in the few pixels round a line's end or corner. Once the zoom has rested the sheet looks, at
+    /// every scale, as one drawn for that scale.
     #[test]
     fn a_zoom_over_a_shaded_view_stretches_no_picture_of_the_ink() {
         let Some(window) = Window::new() else { return };
@@ -9547,19 +9553,40 @@ mod still_sheet_on_the_gpu {
             let at = OnScreen { scale, ..at() };
             frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, &[], gpu))
         };
-        let check = |marks: &Marks, scale: f64, what: &str| {
-            let (shapes, shown) = paint(marks, scale, Some(&maker));
-            let textures = mesh_textures(&shapes);
+        // No picture of the ink among what is painted, and the view's own picture once.
+        let pictured = |shapes: &[egui::epaint::ClippedShape], scale: f64, what: &str| {
+            let textures = mesh_textures(shapes);
             assert!(!textures.iter().any(|id| matches!(id, egui::TextureId::User(_))), "{what}, at {scale}: {textures:?}");
             let views = textures.iter().filter(|id| **id != egui::TextureId::default()).count();
             assert_eq!(views, 1, "{what}, at {scale}: the view's own picture, among {textures:?}");
-            let (_, fresh) = paint(&Marks::of(&views_around_a_picture(6.0, true), 1, 0.01), scale, None);
-            assert!(largest_difference(&fresh, &shown) <= 1, "{what}, at {scale}: as drawn for that scale");
         };
+        // A sheet that has kept nothing, drawn for `scale`: its shapes and its pixels.
+        let fresh = |scale: f64| paint(&Marks::of(&views_around_a_picture(6.0, true), 1, 0.01), scale, None);
+        // One frame at `scale`, two frames after the one before it: a step of a zoom under way.
+        let step = |marks: &Marks, scale: f64, what: &str| {
+            let (shapes, _) = paint(marks, scale, Some(&maker));
+            pictured(&shapes, scale, what);
+            let (drawn, _) = fresh(scale);
+            assert!(drawn_vertices(&ctx, shapes) == drawn_vertices(&ctx, drawn), "{what}, at {scale}: every mark as drawn for that scale");
+        };
+        // The last of `frames` frames at `scale`: ten of them are twice the zoom's rest.
+        let still = |marks: &Marks, scale: f64, frames: usize, what: &str| {
+            (1..frames).for_each(|_| drop(paint(marks, scale, Some(&maker))));
+            let (shapes, shown) = paint(marks, scale, Some(&maker));
+            pictured(&shapes, scale, what);
+            assert!(largest_difference(&fresh(scale).1, &shown) <= 1, "{what}, at {scale}: as drawn for that scale");
+        };
+        let keeps_lines = |marks: &Marks| marks.ink.lock().unwrap().as_ref().is_some_and(|ink| !ink.meshes.is_empty());
 
         let marks = Marks::of(&views_around_a_picture(6.0, true), 1, 0.01);
-        for scale in [4.0, 4.4, 6.0, 3.0, 1.2] {
-            check(&marks, scale, "zoomed");
+        let scales = [4.0, 4.4, 6.0, 3.0, 1.2];
+        for (n, scale) in scales.into_iter().enumerate() {
+            step(&marks, scale, "zooming");
+            assert_eq!(keeps_lines(&marks), n == 0, "at {scale}: the first step makes lines to keep, those that follow it stroke");
+        }
+        for scale in scales {
+            still(&marks, scale, 10, "rested");
+            assert!(keeps_lines(&marks), "at {scale}: the rested sheet keeps its lines");
         }
         assert_eq!(maker.asks(), 0, "no picture of the ink");
 
@@ -9569,9 +9596,9 @@ mod still_sheet_on_the_gpu {
         }
         assert!(plain.whole.lock().unwrap().is_some(), "the picture of the whole sheet is kept");
         let shaded = Marks::for_sheet(&views_around_a_picture(6.0, true), 1, 0.01, true, Some(plain));
-        for scale in [6.0, 3.0] {
-            check(&shaded, scale, "after a sheet without the picture");
-        }
+        still(&shaded, 6.0, 1, "after a sheet without the picture");
+        step(&shaded, 3.0, "zooming after a sheet without the picture");
+        still(&shaded, 3.0, 10, "rested after a sheet without the picture");
     }
 
     /// When the device is lost the sheet paints its kept meshes; the maker for the new device draws the
