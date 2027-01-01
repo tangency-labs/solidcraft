@@ -1078,6 +1078,25 @@ A plane parallel to a cone's axis cuts it along one hyperbola, on both sides of 
 neighbour's surface cuts that curve once on each side, equally far from the old vertex. Beside a
 straight old edge the mate takes the cut on the side the edge lies on (`trim_extended_edge_ends`).
 
+**Two walls' corner on a smooth edge that stays.** Two walls meet in a corner on a line of the top
+where its two halves run into each other: smoothly, or in a fold within the tangency tolerance (0.5
+degrees), which counts as smooth. Both halves stay. Once one of the walls is drafted or moved, the
+corner lies beside that line, over one of the halves, and the vertex opens into two with an edge
+between them (`end_beside_smooth_edge`, `offset_geometry_creation.rs`). The smooth edge ends on the
+first wall it comes to from its far end. That wall runs on over the half the corner lies on, which
+cuts the edge between the two walls, and the wall cuts that half's edge with the second wall. Which
+half it is follows from where each wall's new surface cuts the line, run on past the vertex. With
+the cuts nearest the old vertex in their place, as beside any other kept tangent edge, the edge
+between the walls could end on the other half, run on past the fold: a strip of it then stood in
+front of the moved wall, or the move was refused. A fold of more than the tolerance is no tangent
+edge, and its corner is found by the cuts alone.
+
+It opens this way only where the three other edges at the vertex are all convex or all concave.
+Round an inside corner the top is what lies behind either wall, not behind both, and the line runs
+on to the last of them. Nothing is changed there
+(`a_wall_moved_at_an_outside_corner_ends_on_the_half_it_lies_on` and the tests beside it,
+`solidcore-ops/src/offset/tests/folded_top.rs`).
+
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as
 crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved
