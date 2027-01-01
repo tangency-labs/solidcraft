@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::FormatError;
+use crate::{FormatError, zip_list};
 
 /// How hard the payloads are compressed: Fast favours interactive file operations; Compact trades
 /// CPU time for space.
@@ -266,6 +266,13 @@ impl Writer {
         (self.open_expanded_limit)().saturating_sub(self.expanded)
     }
 
+    /// Count a written part of `stored` bytes, which holds `unpacked` bytes packed once more, as the
+    /// larger of the two: what is left for optional parts is what the reader has left
+    /// ([`Reader::has_room_unpacked`]).
+    pub fn count_unpacked(&mut self, stored: usize, unpacked: usize) {
+        self.expanded = self.expanded.saturating_add(unpacked.saturating_sub(stored));
+    }
+
     /// Add a payload as a blob, `blobs/<sha256>.<extension>`, and say its name, for the JSON that
     /// refers to it.
     pub fn blob(&mut self, bytes: &[u8], extension: &str, compressed: bool) -> Result<Value, FormatError> {
@@ -445,6 +452,8 @@ pub struct Reader<R: Read + Seek> {
     blobs: BTreeMap<String, Vec<u8>>,
     /// The bytes of payloads resolved so far, repeats counted: bounded by the expanded budget.
     pub hydrated: usize,
+    /// The bytes all parts expand to, as the directory declares them.
+    pub expanded: u64,
     document: Option<Arc<[u8]>>,
     /// Whether an entry or the total exceeds the optional opening budgets supplied at construction.
     pub exceeds_expanded_open_limit: bool,
@@ -461,39 +470,15 @@ impl<R: Read + Seek> Reader<R> {
     pub fn with_open_limits(mut source: R, limits: Limits, open_limits: Option<Limits>) -> Result<Self, FormatError> {
         let length = source.seek(SeekFrom::End(0)).map_err(invalid)?;
         (limits.check_size)(length).map_err(invalid)?;
-        let tail_length = length.min(65_557) as usize;
-        source.seek(SeekFrom::Start(length - tail_length as u64)).map_err(invalid)?;
-        let mut tail = vec![0; tail_length];
-        source.read_exact(&mut tail).map_err(invalid)?;
-        // zip's name index can coalesce duplicate central-directory entries. The bounded format
-        // does not need ZIP64/multiple disks: verify the declared entry count as well so
-        // duplicate names cannot silently select a payload.
-        let eocd = tail.windows(4).rposition(|v| v == b"PK\x05\x06").ok_or_else(|| invalid("missing ZIP directory"))?;
-        let end = tail.get(eocd..).filter(|v| v.len() >= 22).ok_or_else(|| invalid("truncated ZIP directory"))?;
-        let u16_at = |offset| -> Result<u16, FormatError> {
-            let array: [u8; 2] = end.get(offset..offset + 2).ok_or_else(|| invalid("truncated ZIP directory"))?.try_into().map_err(invalid)?;
-            Ok(u16::from_le_bytes(array))
-        };
-        let declared = u16_at(10)? as usize;
-        if declared > limits.max_entries
-            || u16_at(4)? != 0
-            || u16_at(6)? != 0
-            || u16_at(8)? as usize != declared
-            || end.len() != 22 + u16_at(20)? as usize
-        {
-            return Err(invalid("too many entries or unsupported ZIP directory"));
-        }
+        // zip's name index can coalesce duplicate central-directory entries: the declared entry
+        // count is compared with it below, so duplicate names cannot silently select a payload.
+        let declared = zip_list::listed(&mut source, limits.max_entries).map_err(invalid)?;
         // A container is a ZIP with nothing in front of it. Saying so skips zip's search for a
         // prefix, which reads back through the stored parts and would load a large payload
         // before a preview can be shown.
         let config = zip::read::Config { archive_offset: zip::read::ArchiveOffset::Known(0) };
         let mut zip = zip::ZipArchive::with_config(config, source).map_err(invalid)?;
-        if u16_at(4)? != 0
-            || u16_at(6)? != 0
-            || u16_at(8)? as usize != zip.len()
-            || u16_at(10)? as usize != zip.len()
-            || end.len() != 22 + u16_at(20)? as usize
-        {
+        if zip.len() != declared {
             return Err(invalid("duplicate entries or unsupported ZIP directory"));
         }
         let mut places = HashMap::with_capacity(zip.len());
@@ -516,7 +501,7 @@ impl<R: Read + Seek> Reader<R> {
         if total > (limits.max_expanded)() as u64 {
             return Err(FormatError::TooLarge { size: total, limit: (limits.max_expanded)() as u64 });
         }
-        Ok(Self { zip, places, blobs: BTreeMap::new(), hydrated: 0, document: None, exceeds_expanded_open_limit, limits })
+        Ok(Self { zip, places, blobs: BTreeMap::new(), hydrated: 0, expanded: total, document: None, exceeds_expanded_open_limit, limits })
     }
 
     /// The file's own part, `document.json`, read once and kept: provisional caches and the
@@ -527,6 +512,13 @@ impl<R: Read + Seek> Reader<R> {
             self.document = Some(self.limited_part("document.json", limit)?.into());
         }
         self.document.as_ref().filter(|d| d.len() <= limit).cloned().ok_or_else(|| invalid("metadata budget"))
+    }
+
+    /// Whether all parts stay within the expanded budget when one of `stored` bytes, which holds
+    /// `unpacked` bytes packed once more, counts as the larger of the two.
+    pub fn has_room_unpacked(&self, stored: usize, unpacked: usize) -> bool {
+        let more = unpacked.saturating_sub(stored) as u64;
+        self.expanded.checked_add(more).is_some_and(|total| total <= (self.limits.max_expanded)() as u64)
     }
 
     /// Whether the container has a part of this name.

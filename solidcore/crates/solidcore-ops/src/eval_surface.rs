@@ -355,6 +355,24 @@ fn extent_of(
     }
 }
 
+/// Certifies that a spline or rational spline surface of the record lies on the sphere of `centre`
+/// and `radius`, by its control points and never by samples: solidcore's
+/// [`solidcore::eval::sphere::surface_on_sphere`], with the tolerance a ball patch's net is read
+/// with. That tolerance is the answer: each coefficient of `|H - C W|^2 - R^2 W^2` is 0 to within
+/// that much of `(R max W)^2`, past its own rounding. A caller that states how far the surface can
+/// be from the sphere needs it.
+///
+/// # Errors
+///
+/// Those of the kernel's certificate, which say what is off the sphere and by how much; a record
+/// the kernel cannot read is [`EvalError::Invalid`].
+pub fn on_sphere(surface: &Surface, centre: [f64; 3], radius: f64) -> Result<f64, EvalError> {
+    use solidcore::eval::sphere::{surface_on_sphere, ON_SPHERE_REL_TOL};
+    let surface =
+        solidcore_convert::surface(surface).map_err(|e| EvalError::Invalid(e.0.to_string()))?;
+    surface_on_sphere(&surface, centre, radius, ON_SPHERE_REL_TOL).map(|()| ON_SPHERE_REL_TOL)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,6 +423,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_net_is_on_its_own_sphere_and_no_other() {
+        // An octant of the sphere of radius 5 about (1, 2, 3): a quarter circle from the equator
+        // to the pole, turned a quarter about z. Each arc's middle weight is 1/sqrt(2).
+        let (centre, radius, half) = ([1.0, 2.0, 3.0], 5.0, core::f64::consts::FRAC_1_SQRT_2);
+        let arc = [(1.0, 0.0, 1.0), (1.0, 1.0, half), (0.0, 1.0, 1.0)];
+        let octant = |lift: f64| Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: arc
+                .iter()
+                .map(|&(x, y, wu)| {
+                    arc.iter()
+                        .map(|&(out, up, wv)| {
+                            let w = wu * wv;
+                            let [cx, cy, cz] = centre;
+                            let z = cz + radius * up + if w < 0.6 { lift } else { 0.0 };
+                            [
+                                w * (cx + radius * out * x),
+                                w * (cy + radius * out * y),
+                                w * z,
+                                w,
+                            ]
+                        })
+                        .collect()
+                })
+                .collect(),
+        };
+        let tolerance = on_sphere(&octant(0.0), centre, radius).unwrap();
+        assert!(
+            tolerance > 0.0 && tolerance <= 1e-11,
+            "of the square of the radius: {tolerance}"
+        );
+        assert!(on_sphere(&octant(0.0), centre, radius + 1e-6).is_err());
+        assert!(on_sphere(&octant(0.0), [1.0, 2.0, 3.0 + 1e-6], radius).is_err());
+        // Its middle control point, the one of weight 1/2, a millionth of a millimetre up.
+        assert!(on_sphere(&octant(1e-6), centre, radius).is_err());
+        let plane = Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        };
+        assert!(matches!(
+            on_sphere(&plane, centre, radius),
+            Err(EvalError::Unsupported(_))
+        ));
     }
 
     #[test]

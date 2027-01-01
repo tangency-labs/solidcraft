@@ -39,7 +39,7 @@ fn schemas_and_the_key_check_agree() {
             "translate",
         ],
     );
-    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "linked_bodies"]);
+    assert_keys(input_schema_for::<UpdateLinksParams>(), &["allow_failing_features", "component", "components", "keep_units", "linked_bodies"]);
     assert_keys(
         input_schema_for::<RelinkParams>(),
         &["component", "configuration", "configuration_identity", "flexible", "names", "occurrence", "parameters", "path", "structure"],
@@ -47,7 +47,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<LinkModeParams>(), &["component", "flexible", "occurrence", "structure"]);
     assert_keys(input_schema_for::<SetLinkParametersParams>(), &["component", "merge", "parameters"]);
     assert_keys(input_schema_for::<BreakLinkParams>(), &["component"]);
-    assert_keys(input_schema_for::<LinksParams>(), &[]);
+    assert_keys(input_schema_for::<LinksParams>(), &["component"]);
     assert_keys(input_schema_for::<ExtractParams>(), &["component", "path", "structure"]);
     assert_keys(input_schema_for::<CopiesParams>(), &["component"]);
     assert_keys(input_schema_for::<ReplaceWithLinkParams>(), &["component", "components", "path", "with"]);
@@ -144,6 +144,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"allow_failing_features": true}), true),
             (json!({"allow_failing_features": false}), true),
             (json!({"allow_failing_features": "yes"}), false),
+            (json!({"keep_units": true}), true),
+            (json!({"keep_units": "yes"}), false),
             (json!({"component": 1, "components": [1]}), false),
             (json!({"components": []}), false),
             (json!({"components": [true]}), false),
@@ -361,6 +363,10 @@ fn link_replies_match_the_output_schema() {
     assert_eq!(listed["links"].as_array().map(Vec::len), Some(3), "{listed}");
     assert!(listed["links"][0]["found"] == true && listed["links"][0]["changed"] == false, "{listed}");
     matches(output_schema_for::<LinksResult>(), "component.links", &listed);
+
+    let one = run("component.links", json!({"component": "B"}));
+    assert!(one["links"].as_array().map(Vec::len) == Some(1) && one["links"][0]["component"] == second["component"], "{one}");
+    matches(output_schema_for::<LinksResult>(), "component.links", &one);
 
     // The design B links changed, and C's file is gone: B updates, C is named in `failed`.
     save_box(&b, 25);

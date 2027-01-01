@@ -302,6 +302,16 @@ pub fn rail_end_near(
     Some(finite && ahead && near && fits)
 }
 
+/// Whether `line`'s last point lies nearer to `at` than its first: the line runs toward `at`. `false`
+/// for an empty line, for ends as far as each other, and for a NaN.
+#[must_use]
+pub fn ends_nearer(line: &[Vec3], at: Vec3) -> bool {
+    match line {
+        [first, .., last] => last.dist(at) < first.dist(at),
+        _ => false,
+    }
+}
+
 /// Whether a rail starts where its sweep's profile does, and whether it ends as it starts:
 /// `(starts, ends)`. It starts there when its first point lies within `tol` of the plane through
 /// the path's first point parallel to the profile's (of normal `normal`), whichever way the path
@@ -362,13 +372,23 @@ pub fn square_onto(q: Vec3, p: Vec3, t: Vec3) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Measured, point_segment_distance, polyline_fraction_at, polyline_point_at, segment_side,
-        smooth_runs,
+        Measured, ends_nearer, point_segment_distance, polyline_fraction_at, polyline_point_at,
+        segment_side, smooth_runs,
     };
     use crate::Aabb2;
     use crate::det::DetMath;
     use crate::vec_geom::Vec3Geom;
     use cad_values::{Vec2, Vec3};
+
+    #[test]
+    fn a_line_that_runs_toward_a_point_ends_nearer_to_it() {
+        let p = |x: f64| Vec3::new(x, 1.0, 0.0);
+        assert!(ends_nearer(&[p(9.0), p(20.0), p(2.0)], p(0.0)));
+        assert!(!ends_nearer(&[p(2.0), p(20.0), p(9.0)], p(0.0)));
+        assert!(!ends_nearer(&[p(2.0), p(-2.0)], p(0.0)));
+        assert!(!ends_nearer(&[p(9.0), p(f64::NAN)], p(0.0)));
+        assert!(!ends_nearer(&[p(9.0)], p(0.0)) && !ends_nearer(&[], p(0.0)));
+    }
 
     /// #38663: how far a point is from a segment and on which side of it, and the distance to a
     /// box that tells a run of segments is farther off.

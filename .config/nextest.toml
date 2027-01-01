@@ -67,6 +67,7 @@ not (
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-ui-egui) & test(=viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
     | (package(solidcraft-sketch) & (
         test(=construct_tests::fan_polygons_mirror_without_the_seed)
@@ -113,6 +114,7 @@ not (
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-ui-egui) & test(=viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
     | (package(solidcraft-sketch) & (
         test(=construct_tests::fan_polygons_mirror_without_the_seed)
@@ -141,11 +143,13 @@ slow-timeout = { period = "60s", terminate-after = 20 }
 # The action matrix sample runs its designs in parallel workers (ACTION_MATRIX_JOBS, set to match in
 # ci.yml). Its workers reserve that many of nextest's threads, so the cores are not oversubscribed
 # (a pi-case hole that takes 8 s alone went past the matrix's 90 s action limit when they were),
-# and it starts first, beside the other slow tests.
+# and it starts first, beside the other slow tests. Its log says which failing actions have no entry in
+# the baseline (docs/action-matrix.md), so it is shown when the test passes too.
 [[profile.ci.overrides]]
 filter = "binary(action_matrix) & test(=action_matrix_sample)"
 threads-required = 12
 priority = 100
+success-output = "final"
 
 # The UI icon audit runs its parts on up to 12 threads (THREADS in crates/ui-egui/tests/icon_audit.rs).
 [[profile.ci.overrides]]

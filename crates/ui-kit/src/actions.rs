@@ -582,6 +582,13 @@ impl ActionLook {
     }
 }
 
+const APPLY_HELP: &str = "sc_apply_help";
+
+/// Explain Apply in the current form, whether its actions are above or below the fields.
+pub fn with_apply_help<R>(ui: &mut Ui, help: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(egui::UiStackInfo::default().with_tag_value(APPLY_HELP, help.to_owned())), add).inner
+}
+
 /// One OK, Apply or Cancel button, `padding` at its sides and at least `min_width` wide, with its
 /// scenario handles (`dialog:ok`, `dialog:apply`, `dialog:cancel` and `dialog:<label>`).
 fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padding: f32, min_width: f32, wrap: bool) -> Response {
@@ -619,6 +626,11 @@ fn action_button(ui: &mut Ui, label: &str, kind: Action, look: &ActionLook, padd
     // OK keeps its script handle when a window with Apply calls it Done.
     let handle = if kind == Action::Ok && label == solidcraft_ui_text::tr("ui.dialog_done") { "OK" } else { label };
     solidcraft_ui_registry::publish_handle(&format!("dialog:{handle}"), response.rect.center());
+    if kind == Action::Apply
+        && let Some(help) = ui.stack().iter().find_map(|node| node.tags().get_downcast::<String>(APPLY_HELP))
+    {
+        return response.backing_on_hover_help(help.as_str());
+    }
     response
 }
 

@@ -284,7 +284,10 @@ pub fn sheet(ts: &TSplineDef, one_face: bool) -> Result<Body> {
     let _ = which(OpKind::Loft);
     match which(OpKind::TSplines) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.tspline_sheet(ts, one_face),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[], OpKind::TSplines.name())?;
+            Solidcore.tspline_sheet(ts, one_face)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("a T-spline sheet: {NO_KERNEL}"))),
     }
@@ -299,7 +302,10 @@ pub fn sheet_noted(ts: &TSplineDef, one_face: bool) -> Result<(Body, Vec<String>
     let _ = which(OpKind::Loft);
     match which(OpKind::TSplines) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.tspline_sheet_noted(ts, one_face),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[], OpKind::TSplines.name())?;
+            Solidcore.tspline_sheet_noted(ts, one_face)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("a T-spline sheet: {NO_KERNEL}"))),
     }
@@ -336,6 +342,17 @@ pub fn locked(ts: &TSplineDef, sides: &[(usize, TSide, Continuity)]) -> std::res
     }
 }
 
+/// The bodies whose edges the sides in `ties` run along.
+#[cfg(feature = "solidcore")]
+fn tied<'a>(ties: &[TTie<'a, Body>]) -> Vec<&'a Body> {
+    ties.iter()
+        .filter_map(|tie| match &tie.chain {
+            solidcraft_kernel_api::tspline::TChain::Edges { target, .. } => Some(*target),
+            _ => None,
+        })
+        .collect()
+}
+
 /// `ts` as a surface body with its sides tied to edge chains of other bodies or to sketch curves
 /// (`ties`), with the
 /// cage as fitted, its locked points, how each side meets its chain, and the flip widgets. Marks
@@ -347,7 +364,10 @@ pub fn attached_sheet(ts: &TSplineDef, ties: &[TTie<'_, Body>]) -> Result<TAttac
     let _ = which(OpKind::Loft);
     match which(OpKind::TSplines) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.tspline_attached_sheet(ts, ties),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&tied(ties), OpKind::TSplines.name())?;
+            Solidcore.tspline_attached_sheet(ts, ties)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("an attached T-spline sheet: {NO_KERNEL}"))),
     }
@@ -363,7 +383,10 @@ pub fn fill(fill: &TFill<'_, Body>) -> Result<TFilled<Body>> {
     let _ = which(OpKind::Loft);
     match which(OpKind::TSplines) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.tspline_fill(fill),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[fill.target], OpKind::TSplines.name())?;
+            Solidcore.tspline_fill(fill)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("a T-spline fill: {NO_KERNEL}"))),
     }
@@ -394,7 +417,10 @@ pub fn replace(replace: &TReplace<'_, Body>) -> Result<TReplaced<Body>> {
     let _ = which(OpKind::Loft);
     match which(OpKind::TSplines) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.tspline_replace(replace),
+        Which::Solidcore => {
+            crate::held_kernel::only_solidcore(&[replace.target], OpKind::TSplines.name())?;
+            Solidcore.tspline_replace(replace)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(crate::KernelError::Failed(format!("a T-spline replacement: {NO_KERNEL}"))),
     }
