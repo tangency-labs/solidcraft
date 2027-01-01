@@ -1196,7 +1196,7 @@ fn validate_authored_sheets(scene: &ProductScene, request: &ImageRequest, o: Job
             if i == j {
                 continue;
             }
-            if let Some((a, z)) = other
+            if let Some((a, z)) = *other
                 && !authored_sheet::packed_bounds_separated(lo, hi, a, z, 0.001)
             {
                 return Err(scene_error("Penumbra authored sheet bounds must be separated from other bodies"));
