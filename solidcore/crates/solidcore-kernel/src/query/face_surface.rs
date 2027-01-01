@@ -435,19 +435,6 @@ impl Continued {
         matches!(self.0, Over::Curved(_))
     }
 
-    /// Whether it is a cylinder, which [`Continued::misses`] answers for.
-    pub(super) fn is_cylinder(&self) -> bool {
-        matches!(&self.0, Over::Curved(c) if c.sweep.is_some())
-    }
-
-    /// Whether it is the same surface whatever points it is continued for.
-    pub(super) fn is_whole(&self) -> bool {
-        match &self.0 {
-            Over::Flat { .. } => true,
-            Over::Curved(c) => AnalyticSupport::of(&c.stored).is_none(),
-        }
-    }
-
     /// Whether `p`, one of the points it is continued for, is known without a solve to be higher
     /// over it than `tolerance`; `false` says nothing.
     ///

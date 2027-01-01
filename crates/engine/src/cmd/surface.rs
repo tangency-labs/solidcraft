@@ -9132,10 +9132,10 @@ mod tests {
     }
 
     /// The same three sheets stitched with curved walls beside them, 0.2 apart, each near all the
-    /// others. With 3 walls the gap is named as without them. 50 of them ask for 50 x 49 x 4 sides and
-    /// as many corners, 19600 nearest points on curved faces, which is more than one search may take:
-    /// then the Stitch says only that its result is open, and is the same body, 10 and 4 free edges a
-    /// wall and 3080 and the walls' area (#37078).
+    /// others. With 3 walls the gap is named as without them. 50 of them ask for three points of
+    /// 50 x 49 x 4 sides and for as many corners, 39200 nearest points on curved faces, which is more
+    /// than one search may take: then the Stitch says only that its result is open, and is the same
+    /// body, 10 and 4 free edges a wall, and 40 x 40 and 2 of 37 x 20, 3080, and the walls (#37078).
     #[test]
     fn a_stitch_of_very_many_curved_walls_says_only_that_it_is_open() {
         for walls in [3, 50] {
@@ -9150,7 +9150,9 @@ mod tests {
                 wall(&mut s, &name, [[200.0, 0.2 * f64::from(i), 0.0], X, Y], curve, 25.0);
                 bodies.push(name);
             }
-            let apart: f64 = bodies.iter().map(|b| area(&s, b)).sum();
+            let flat: f64 = bodies.iter().take(3).map(|b| area(&s, b)).sum();
+            assert!((flat - 3080.0).abs() < 1e-6, "{flat}");
+            let apart = 3080.0 + f64::from(walls) * area(&s, "Wall0");
             let reply = run(&mut s, "surface.stitch", json!({"bodies": bodies}));
             let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
             let open = format!("Stitch result `Base` remains open (boundary edges: {}).", 10 + 4 * walls);

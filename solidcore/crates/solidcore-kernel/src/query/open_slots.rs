@@ -37,9 +37,11 @@
 //! nearest-point solve. Every free edge and every free vertex near a face is asked for its height
 //! over the face's surface, so walls close together ask for a number that grows with the square of
 //! theirs. A cylinder clears most of them by a closed form ([`Continued::misses`]). On any other
-//! curved surface an edge is asked for at its middle, and not further where that is off the surface.
-//! What is left is counted before it is asked, and a search that would take more than
-//! [`MOST_SOLVES`] has no answer.
+//! curved surface an edge is asked for at its middle, and at its first and last station where that
+//! is off the surface. None of these can be left out: a height past a side of the surface is taken
+//! over the tangent plane there, so that no distance at the middle bounds the height at an end. A
+//! vertex is asked for once for each face. All this is counted before it is asked, and a search that
+//! would take more than [`MOST_SOLVES`] has no answer.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -86,12 +88,12 @@ const NARROW: f64 = SQRT_2 - 1.0;
 
 /// The most nearest-point solves on curved faces one search may take.
 ///
-/// `n` four-sided walls that are no cylinders, all near each other, ask each of their `n` surfaces for
-/// the middle of each of the 4 sides of the `n - 1` others and for each of their 4 corners: `8 n (n -
-/// 1)` solves, 12480 for 40 walls. This lets those 40 through, with a quarter over for what follows.
-/// A solve takes some hundredths of a millisecond, so a search at the limit takes a good part of a
-/// second. Without a limit 160 such walls would take 203520.
-const MOST_SOLVES: usize = 16_000;
+/// `n` four-sided walls on curved faces other than cylinders, all near each other, ask each of their
+/// `n` surfaces for three stations of each of the 4 sides of the `n - 1` others and for each of their
+/// 4 corners: `16 n (n - 1)` solves, 24960 for 40 walls. The four sides and corners of a plate they
+/// stand on add 16 for each wall, 640. This lets those 40 through, with 60 a wall over for what
+/// follows. Without a limit 160 such walls would take 407040.
+const MOST_SOLVES: usize = 28_000;
 
 /// The solves on curved faces that a search may still take.
 struct Solves {
@@ -744,17 +746,11 @@ fn edges_near(k: &Kernel, brep: &Brep, rims: &[Rim], reach: f64) -> Result<Vec<N
         let Some(surface) = known(Continued::over(k, brep, face, &points))? else {
             continue;
         };
-        // The ends cost nothing on a plane and little on a cylinder.
-        let at_most = if surface.is_curved() && !surface.is_cylinder() {
-            1
-        } else {
-            3
-        };
         let mut asked = Vec::new();
         for i in &others {
             let Some(r) = rims.get(*i) else { continue };
             let tolerance = reach.max(2.0 * r.tolerance);
-            let stations = stations(i).into_iter().take(at_most).flatten();
+            let stations = stations(i).into_iter().flatten();
             asked.push(NearRim {
                 rim: *i,
                 tolerance,
@@ -928,41 +924,44 @@ fn corners_near(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Near
         surfaces: Vec::new(),
         rims: Vec::new(),
     };
-    // The rims of one face share its surface where that is the same for any points.
-    let mut whole: BTreeMap<FaceId, usize> = BTreeMap::new();
+    let mut near: Vec<(usize, &Rim, Vec<(VertexId, Point3, f64)>)> = Vec::new();
+    let mut points: BTreeMap<FaceId, Vec<Point3>> = BTreeMap::new();
     for (i, e) in rims.list.iter().enumerate() {
         k.check_cancelled(OP)?;
         let within = e.within();
-        let near: Vec<(VertexId, Point3, f64)> = corners
+        let corners: Vec<(VertexId, Point3, f64)> = corners
             .iter()
             .take_while(|c| c.1.x <= within.max.x)
             .filter(|c| within.contains_point(c.1, 0.0))
             .copied()
             .collect();
-        if near.is_empty() {
-            continue;
+        if !corners.is_empty() {
+            let of_face = points.entry(e.face).or_default();
+            of_face.extend(corners.iter().map(|c| c.1));
+            near.push((i, e, corners));
         }
-        let at = if let Some(&at) = whole.get(&e.face) {
-            at
-        } else {
-            let points: Vec<Point3> = near.iter().map(|c| c.1).collect();
-            let Some(surface) = known(Continued::over(k, brep, e.face, &points))? else {
-                continue;
-            };
-            if surface.is_whole() {
-                whole.insert(e.face, out.surfaces.len());
-            }
+    }
+    // The rims of one face share its surface, continued for the vertices near any of them.
+    let mut at: BTreeMap<FaceId, usize> = BTreeMap::new();
+    for (face, points) in points {
+        k.check_cancelled(OP)?;
+        if let Some(surface) = known(Continued::over(k, brep, face, &points))? {
+            at.insert(face, out.surfaces.len());
             out.surfaces.push(AtVertices {
                 surface,
                 asked: BTreeMap::new(),
             });
-            out.surfaces.len() - 1
+        }
+    }
+    for (i, e, corners) in near {
+        let Some(&at) = at.get(&e.face) else {
+            continue;
         };
         let Some(AtVertices { surface, asked }) = out.surfaces.get_mut(at) else {
             continue;
         };
         let mut may = Vec::new();
-        for (vertex, to, own) in near {
+        for (vertex, to, own) in corners {
             let tolerance = reach.max(e.tolerance + own);
             // A vertex of the rim's own face is nothing it stops short of.
             let faces = rims.faces_at.get(&vertex);
@@ -1561,15 +1560,15 @@ mod tests {
     }
 
     /// 40 curved walls 0.5 apart, each near all the others: their arcs reach 43.4 to every side, the
-    /// walls stand within 19.5. As B-splines each of the 40 surfaces is asked once for the middle of
-    /// each of the 4 sides of the 39 others, and once for each of their 4 corners: 2 x 40 x 39 x 4 =
-    /// 12480 solves, and no more, as nothing lies on another's surface. With one fewer allowed there
+    /// walls stand within 19.5. As B-splines each of the 40 surfaces is asked for three stations
+    /// of each of the 4 sides of the 39 others, and once for each of their 4 corners: 40 x 39 x 4 x
+    /// (3 + 1) = 24960 solves, and no more, as nothing lies on another's surface. With one fewer allowed there
     /// is no answer, and not one solve is made. As cylinders none is needed.
     #[test]
     fn curved_walls_side_by_side_take_a_solve_for_each_side_and_corner_near() {
         let mut k = Kernel::default();
         let k = &mut k;
-        for (spline, want) in [(true, 12_480), (false, 0)] {
+        for (spline, want) in [(true, 24_960), (false, 0)] {
             let (mut b, members) = walls(k, 40, spline);
             counted::take();
             let solves = Solves::of(want);
