@@ -3166,6 +3166,13 @@ pub(crate) mod tests {
             entry.read_to_string(&mut unpacked).unwrap();
             assert!(unpacked == xml, "the entry unpacks to the model's XML");
             drop(entry);
+            if deflate::in_pieces(xml.len()) {
+                let model = package.index_for_name("3D/3dmodel.model").unwrap();
+                let mut packed = Vec::new();
+                package.by_index_raw(model).unwrap().read_to_end(&mut packed).unwrap();
+                let pieces = deflate::deflated(xml.as_bytes(), MODEL_LEVEL).unwrap();
+                assert!(pieces.len() > 1 && packed == pieces.concat(), "packed in {} pieces", pieces.len());
+            }
             let (read, warnings) = read_3mf(&file).unwrap();
             // A mesh body has one colour, so the painted one's second is left out, and said so.
             assert!(warnings.len() == usize::from(objects.len() > 1) && warnings.iter().all(|w| w.contains("more than one colour")), "{warnings:?}");
