@@ -1,0 +1,1 @@
+| tests/step-regressions/block_with_loose_edge.step | @bherbruck | Synthetic block with a bowed edge from [SolidCraft issue #45723](https://github.com/tangency-labs/solidcraft/issues/45723), used to test STEP measurement and cutting | MIT OR Apache-2.0 |

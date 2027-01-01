@@ -5,6 +5,7 @@ public commands, or entity by entity from formulas; none comes from another prog
 
 | File | Made by | What it holds |
 | --- | --- | --- |
+| `block_with_loose_edge.step` | @bherbruck, [#45723](https://github.com/tangency-labs/solidcraft/issues/45723) | A 40 × 30 × 10 mm block with one bowed edge. Measuring it before cutting a pocket could change whether the cut succeeded. |
 | `thin_plate_spline_round.step` | Written entity by entity from formulas | A 100 × 40 × 1 mm plate with a radius 10 corner. Two cubic Bézier spans approximate the round between its circular rims. A section through the round had a gap between projected edges, which left the solid fill open and blocked drawing exports. |
 | `rod_doubled_edge.step` | SolidCraft main (`edf57cec`), the commands of #4598: a Ø40 × 60 rod, a Ø8 cross bore cut 15 deep, the rod moved 100 mm, exported | The bore's rim exported as a B-spline of 1 399 control points running back and forth across the bore: before #4598 a moved edge's tolerance grew with the move. The triangulator's assertion lost the body on import (#4031, #4598). |
 | `tiny_rounds_coarse_tolerance.step` | Written entity by entity from formulas | Three faces of radius 0.05 mm (a pin's quarter round, a corner ball, a quarter torus round a rim) in a file of 0.1 mm uncertainty, as an exporter writing a coarse tolerance gives them. A collapse test that took a surface thinner than the tolerance for a pole refused all three, and an enclosure lost 887 faces of its connectors. |
