@@ -27,10 +27,11 @@ impl FacePicks for Solidcore {
         let value = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
         let topology = body.topology();
         let tolerance = body.tolerance().max(1e-6);
-        // A rim cut where the seams of its two faces end is one rim, read once, at its first edge.
-        let in_pieces = |edge: usize| {
+        // A rim cut where the seams of its two faces end is one rim, read once for a face, at the
+        // first of its edges that bounds the face: a wall in two halves has a piece of it on each.
+        let in_pieces = |edge: usize, edges: &[usize]| {
             let pieces = crate::topo::whole_edge(body, edge);
-            if pieces.len() < 2 || pieces.first() != Some(&edge) {
+            if pieces.len() < 2 || pieces.iter().find(|piece| edges.contains(piece)) != Some(&edge) {
                 return None;
             }
             let arc = |&piece: &usize| {
@@ -44,12 +45,13 @@ impl FacePicks for Solidcore {
             array(near),
             tolerance,
             |f| {
-                crate::surface_kind::face_edge_indices(body, f)
-                    .into_iter()
-                    .filter_map(|edge| {
+                let edges = crate::surface_kind::face_edge_indices(body, f);
+                edges
+                    .iter()
+                    .filter_map(|&edge| {
                         let c = crate::surface_kind::edge_circle(body, edge)?;
                         // Read only whole circular rims: one closed edge, or the pieces of one.
-                        whole_rim(edge, [array(c.start), array(c.end)], array(c.center), c.radius, tolerance).or_else(|| in_pieces(edge))
+                        whole_rim(edge, [array(c.start), array(c.end)], array(c.center), c.radius, tolerance).or_else(|| in_pieces(edge, &edges))
                     })
                     .collect()
             },
