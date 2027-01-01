@@ -576,12 +576,13 @@ mod tests {
     #[test]
     fn variants_leave_half_a_narrow_table_for_scrolling_trials() {
         let h = crate::scenario::Harness::new();
-        let _ = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
             ui.set_width(400.0);
             let overhead = ui_kit::table_min_width(ui, &[]);
             let width = ui_kit::table_min_width(ui, &[parameter_column(ui, 210.0)]) - overhead;
             assert!(width >= solidcraft_theme::Tokens::get().form_label_width);
             assert!(width + solidcraft_theme::Tokens::get().space_8 <= (400.0 - overhead) * 0.5);
         });
+        output.textures_delta.clear();
     }
 }
