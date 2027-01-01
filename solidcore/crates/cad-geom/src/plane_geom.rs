@@ -146,6 +146,12 @@ pub struct WallPlanes {
     pub planes: [(WallFace, [Vec3; 2]); 6],
 }
 
+/// Whether a unit direction `dir` runs along `plane` (perpendicular to its normal within `tol`).
+#[must_use]
+pub fn direction_in_plane(plane: &Plane, dir: Vec3, tol: f64) -> bool {
+    dir.is_finite() && dir.dot(plane.normal()).abs() <= tol
+}
+
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
 /// from it.
 // `new` makes a plane, or none from degenerate axes.
@@ -1991,5 +1997,15 @@ mod swept_through_tests {
         ));
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
+    }
+
+    #[test]
+    fn direction_in_plane_checks_orthogonality_and_finiteness() {
+        let p = Plane::XY;
+        assert!(direction_in_plane(&p, Vec3::X, 1e-6));
+        assert!(direction_in_plane(&p, Vec3::Y, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::Z, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(1.0, 0.0, 1e-4), 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(f64::NAN, 0.0, 0.0), 1e-6));
     }
 }
