@@ -1301,6 +1301,68 @@ fn steps_on_a_face_a_surface_body_cut_survive_edits_before_the_split() {
     }
 }
 
+/// A 100 x 40 x 30 block split by a U-shaped surface body of the component "Cutter", drawn with its
+/// walls at x = `at` and `at` + 30 there and the component moved by `moved` along x. The piece with
+/// `keep` in it keeps the name "Block".
+fn cut_from_another_component(at: i32, moved: i32, keep: i32) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Cutter"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let points = [[at, -10], [at, 60], [at + 30, 60], [at + 30, -10]];
+    run(&mut s, "sketch.line", json!({"points": points, "ids": ["l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "surface.extrude",
+        json!({"sketch": "Line", "curves": ["l1", "l2", "l3"], "distance": 120, "direction": "symmetric", "body_name": "Sheet", "name": "Sheet"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    if moved != 0 {
+        move_cutter(&mut s, moved);
+    }
+    run(
+        &mut s,
+        "solid.split_body",
+        json!({"body": "Block", "tool": {"body": "Sheet", "point": [at + moved, 20, 1]}, "tool_sheet": "body", "keep_name_at": [keep, 20, 2], "name": "Split"}),
+    );
+    s
+}
+
+fn move_cutter(s: &mut Session, by: i32) {
+    run(s, "occurrence.move", json!({"occurrence": "Cutter:1", "translate": [by, 0, 0], "capture": true, "move_grounded": true}));
+}
+
+/// The two faces a surface body of a moved component cuts into a block are named after the walls that
+/// cut them, as they are where the component was not moved.
+#[test]
+fn faces_cut_by_a_surface_body_of_a_moved_component_are_named_after_it() {
+    for (at, moved) in [(60, 0), (30, 30), (20, 40)] {
+        let mut s = cut_from_another_component(at, moved, 75);
+        let sheet = id(&s, "Sheet");
+        let faces = listed(&mut s, "Block");
+        for (wall, x) in [("l1", 60.0), ("l3", 90.0)] {
+            let face = faces.iter().find(|(_, _, c)| (c[0] - x).abs() < 1e-6).unwrap_or_else(|| panic!("no face at {x}: {faces:?}"));
+            assert_eq!(face.0, format!("F{sheet}:side:{wall}"), "walls at {at}, moved by {moved}: {faces:?}");
+        }
+    }
+}
+
+/// A push on the wall `l1` cut stays on it when the component of the cutting body is moved by the
+/// distance between its walls, which puts the other wall where this one was.
+#[test]
+fn a_step_on_a_cut_face_follows_the_moved_component_of_the_cutting_body() {
+    let mut s = cut_from_another_component(60, 0, 45);
+    run(&mut s, "solid.offset_face", json!({"faces": [[60, 20, 15]], "body": "Block", "distance": -2, "name": "Push"}));
+    assert!(has_volume(&s, "Block", 58.0 * 1200.0), "{}", volume_of(&s, "Block"));
+    move_cutter(&mut s, -30);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let faces = listed(&mut s, "Block");
+    let at = |x: f64| faces.iter().any(|(_, _, c)| (c[0] - x).abs() < 1e-6);
+    assert!(at(32.0) && at(60.0), "{faces:?}");
+}
+
 /// `surface-cut-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: a 100 x 40 x 30 block split at x = 60 by the
 /// surface body `Sheet`, with `Twin` in the same place. `Push` moves the cut face of the piece `Block` in by
 /// 2, and `Round` is a 2 mm round on the top edge of the other piece's. 0.79.0 named both faces after the
