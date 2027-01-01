@@ -1969,6 +1969,55 @@ fn a_dialog_whose_plane_gave_way_to_another_cut_keeps_the_saved_planes() {
     }
 }
 
+/// The same with the section shown again beside the other cut: its planes come back under other numbers,
+/// and the one the dialog had is now the section's other plane. Save took that one out.
+#[test]
+fn a_dialog_whose_plane_came_back_under_another_number_keeps_the_saved_planes() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Other"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+    let before = planes_of(&h, "Pair");
+    crate::dialogs::edit_section_plane(&mut h.app, Some(2));
+    h.frames(3);
+    for (name, shown) in [("Pair", false), ("Other", true), ("Pair", true)] {
+        crate::browser::set_saved_section_shown(&mut h.app, name, shown);
+        h.frames(3);
+    }
+    let second = h.app.session.section.iter().find(|c| c.id == 2).unwrap();
+    assert_eq!((second.origin, second.normal), (before[0].origin, before[0].normal), "number 2 is Pair's first plane now");
+    set_offset(&mut h, "4 mm");
+    ok(&mut h);
+    assert_eq!(planes_of(&h, "Pair"), before);
+    assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
+}
+
+/// A section with a hidden plane picked in the dialog's list, and saved as it is: the plane stays hidden.
+#[test]
+fn a_section_picked_in_the_dialogs_list_keeps_its_hidden_plane_hidden() {
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+    h.app.run("inspect.section", json!({"hide":2})).unwrap();
+    h.app.run("inspect.section.save", json!({"name":"Hidden"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Plain"})).unwrap();
+    let (before, plain) = (planes_of(&h, "Hidden"), planes_of(&h, "Plain"));
+    let hidden = |planes: &[solidcraft_engine::doc::SavedSectionPlane]| planes.iter().map(|p| p.hidden).collect::<Vec<_>>();
+    assert_eq!(hidden(&before), [false, true]);
+    crate::dialogs::edit_saved_section(&mut h.app, "Plain");
+    h.frames(3);
+    h.step(&json!({"widget":"Hidden"})).unwrap();
+    h.frames(5);
+    ok(&mut h);
+    let after = planes_of(&h, "Hidden");
+    assert_eq!(hidden(&after), [false, true]);
+    assert!(before.iter().zip(&after).all(|(a, b)| (a.origin - b.origin).len() < 1e-9 && (a.normal - b.normal).len() < 1e-9), "{after:?}");
+    assert_eq!(planes_of(&h, "Plain"), plain);
+}
+
 /// Another saved section picked in the dialog's list: the dialog shows its plane, and Save moves that
 /// plane of that section. It put the plane in place of the planes of the section it was opened on.
 #[test]
@@ -2048,6 +2097,27 @@ fn a_dialog_on_a_section_that_has_no_id_spares_another_of_its_old_name() {
     set_offset(&mut h, "4 mm");
     ok(&mut h);
     assert_eq!((planes_of(&h, "Old"), planes_of(&h, "New")), (spare, new));
+
+    // Neither has an id, both are renamed in the dialog's list, and the dialog's own is deleted there.
+    let mut h = harness();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Spare"})).unwrap();
+    h.app.run("inspect.section", json!({"plane":"XY","at":10,"save":"Old"})).unwrap();
+    for saved in &mut h.app.session.doc_mut().saved_sections {
+        saved.id = 0;
+    }
+    let spare = planes_of(&h, "Spare");
+    crate::dialogs::edit_saved_section(&mut h.app, "Old");
+    h.frames(3);
+    for (old, new) in [("Old", "New"), ("Spare", "Old")] {
+        click(&mut h, &format!("section:rename:{old}"));
+        type_into(&mut h, "Name", new);
+        click(&mut h, "dialog:action:save_section");
+    }
+    click(&mut h, "section:delete:New");
+    set_offset(&mut h, "4 mm");
+    ok(&mut h);
+    assert_eq!(planes_of(&h, "Old"), spare);
 }
 
 /// Undo brings a section deleted in the browser back, under the dialog opened on it: Save is that

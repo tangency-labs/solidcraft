@@ -79,10 +79,13 @@ pub(super) fn input() -> SelInput {
 /// The dialog is on the saved section `name`. Its id is kept too: it stays that section when it is
 /// renamed while the dialog is open.
 pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
-    let id = s.doc.saved_sections.iter().find(|x| x.name == name).map_or(0, |x| x.id);
+    forget_saved(d);
+    let saved = s.doc.saved_sections.iter().find(|x| x.name == name);
     d.extra.insert("saved".into(), json!(name));
-    d.extra.insert("saved_id".into(), json!(id));
-    d.extra.remove("saved_before");
+    d.extra.insert("saved_id".into(), json!(saved.map_or(0, |x| x.id)));
+    if let Some(saved) = saved.filter(|x| x.id == 0) {
+        d.extra.insert("saved_as".into(), json!(saved.planes));
+    }
 }
 
 /// The saved section the dialog is on was renamed to `name` in its list. One of an older design has no
@@ -90,19 +93,20 @@ pub(crate) fn open_saved(s: &Session, d: &mut Dialog, name: &str) {
 pub(crate) fn renamed_without_id(s: &Session, d: &mut Dialog, name: &str) {
     let mut before = d.extra.remove("saved_before").and_then(|x| x.as_array().cloned()).unwrap_or_default();
     before.extend(d.extra.get("saved").cloned());
+    let plane = ["saved_plane", "edited_plane"].map(|key| d.extra.remove_entry(key));
     open_saved(s, d, name);
+    d.extra.extend(plane.into_iter().flatten());
     d.extra.insert("saved_before".into(), json!(before));
 }
 
 /// The saved section `name` was picked in the dialog's list: Save keeps that one from here on, not the
 /// one the dialog was opened on (#46082).
 pub(super) fn picked_saved(s: &Session, d: &mut Dialog, name: &str) {
-    forget_saved(d);
     open_saved(s, d, name);
 }
 
 fn forget_saved(d: &mut Dialog) {
-    for key in ["saved", "saved_id", "saved_plane", "saved_before"] {
+    for key in ["saved", "saved_id", "saved_as", "saved_before", "saved_plane", "edited_plane"] {
         d.extra.remove(key);
     }
 }
@@ -110,18 +114,20 @@ fn forget_saved(d: &mut Dialog) {
 /// The saved section the dialog was opened on, as the design has it now. `None` where it is gone (or,
 /// opened while it was not on show, the plane it was opened on): Save then makes a new one, and never
 /// puts one plane in place of several.
-pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft_engine::doc::saved_sections::SavedSection> {
+pub(super) fn saved_now<'a>(s: &'a Session, d: &Dialog) -> Option<&'a solidcraft_engine::doc::SavedSection> {
     use serde_json::Value;
+    use solidcraft_engine::doc::SavedSection;
     let name = d.extra.get("saved").and_then(Value::as_str)?;
     let sections = &s.doc.saved_sections;
     let found = match d.extra.get("saved_id").and_then(Value::as_u64).filter(|id| *id != 0) {
         Some(id) => sections.iter().find(|x| x.id == id),
-        // A section of an older design has no id, and goes by its name: the last one it had here that
-        // the design has now.
-        None => sections.iter().find(|x| x.id == 0 && x.name == name).or_else(|| {
-            let before = d.extra.get("saved_before").and_then(Value::as_array)?;
-            before.iter().rev().filter_map(Value::as_str).find_map(|name| sections.iter().find(|x| x.id == 0 && x.name == name))
-        }),
+        // A section of an older design has no id. It goes by its planes and its name: the last one it
+        // had here that the design has now. Another section can have got that name since.
+        None => {
+            let before = d.extra.get("saved_before").and_then(Value::as_array).into_iter().flatten().rev().filter_map(Value::as_str);
+            let same = |x: &&SavedSection| x.id == 0 && d.extra.get("saved_as") == Some(&json!(x.planes));
+            std::iter::once(name).chain(before).find_map(|name| sections.iter().filter(same).find(|x| x.name == name))
+        }
     }?;
     let plane = d.extra.get("saved_plane").and_then(Value::as_u64);
     let opened = plane.is_none_or(|plane| found.planes.iter().any(|p| p.id == plane));

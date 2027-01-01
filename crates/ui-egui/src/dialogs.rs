@@ -12421,6 +12421,16 @@ pub(crate) fn load_section_plane(app: &SolveApp, d: &mut Dialog, plane: Option<u
     }
     as_on_show(app, d, plane.id);
     open_shown_box(app, d);
+    keep_saved_plane(app, d);
+}
+
+/// Keeps which plane of its saved section the dialog edits. The number that plane has on show can go to
+/// another one while the dialog is open.
+fn keep_saved_plane(app: &SolveApp, d: &mut Dialog) {
+    let Kind::Section { edit: Some(edit), .. } = d.kind else { return };
+    if let Some(plane) = section::saved_now(&app.session, d).and_then(|saved| saved_plane_of(app, &saved.name, edit)) {
+        d.extra.insert("edited_plane".into(), json!(plane));
+    }
 }
 
 /// The dialog's plane, opened from plane `id` of the section on show: what that one follows, and its
@@ -12627,12 +12637,13 @@ pub(crate) fn section_ring_drag(app: &SolveApp, d: &mut Dialog, g: crate::gizmo:
 /// plane through the origin, as the Section status shows it, and no plane picked.
 /// Keep the draft in sync when the section list shows a saved cut.
 pub(crate) fn load_shown_section(app: &SolveApp, d: &mut Dialog, name: &str) {
-    let planes = app.session.section.iter().chain(&app.session.section_hidden);
-    let Some(plane) = planes.max_by_key(|plane| plane.id) else { return };
-    section_from_geometry(&app.session, d, *plane, app.session.section_hatch, Some(plane.id));
+    let last = |planes: &[solidcraft_engine::SectionPlane]| planes.iter().max_by_key(|plane| plane.id).copied();
+    let Some(plane) = last(&app.session.section).or_else(|| last(&app.session.section_hidden)) else { return };
+    section_from_geometry(&app.session, d, plane, app.session.section_hatch, Some(plane.id));
     as_on_show(app, d, plane.id);
     open_shown_box(app, d);
     section::picked_saved(&app.session, d, name);
+    keep_saved_plane(app, d);
 }
 
 fn section_from_geometry(s: &Session, d: &mut Dialog, plane: solidcraft_engine::SectionPlane, hatch: bool, edit: Option<u64>) {
@@ -12750,6 +12761,7 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             }
             // Save keeps the section opened, even where another one has the same cut.
             section::open_saved(&app.session, d, name);
+            keep_saved_plane(app, d);
         }
         return;
     }
@@ -14771,9 +14783,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if let Some(over) = over {
                 p["save_plane"] = json!(over);
             }
+            // Not the saved section's plane that the dialog was opened on: another cut took its place on show.
+            let own = d.extra.get("edited_plane").and_then(Value::as_u64).filter(|_| edit.is_some());
+            let other = over.is_none() || own.is_some_and(|own| over != Some(own));
             match edit {
-                // None of the saved section's planes: another cut took its place on show.
-                _ if over.is_none() && section::would_drop_planes(s, d, edit) => {
+                _ if other && section::would_drop_planes(s, d, edit) => {
                     p["add"] = json!(true);
                     p["save"] = json!(next_section_name(s));
                 }
