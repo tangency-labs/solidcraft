@@ -284,10 +284,25 @@ fn attached_plane(kind: &mut FeatureKind) -> Option<&mut PlaneRef> {
     Some(base_plane(plane)).filter(|plane| matches!(plane, PlaneRef::Face { anchor: Some(_), .. }))
 }
 
-/// The plane an attachment ([`attached_plane`]) of a feature of `component` gives in `state`.
-fn plane_on_face(doc: &solidcraft_doc::Document, component: u64, state: &solidcraft_doc::ModelState, on: &PlaneRef) -> Option<Plane> {
-    let PlaneRef::Face { plane, at, anchor: Some(anchor), .. } = on else { return None };
-    doc.resolve_face_anchor_saved(anchor, component, state, Some((plane, *at))).ok().map(|(plane, _)| plane)
+/// Where a copied feature is on the face it is attached to, for a face whose own plane is measured from
+/// the origin of its body's component. An attachment keeps its place as coordinates in the face's plane,
+/// and they are others there once the paste moves the body, or takes it into another component. The plane
+/// of any other face (an extrude's, an import's, a sheet metal panel's) goes with its body.
+#[derive(Clone)]
+pub(crate) struct CopiedFace {
+    body: String,
+    /// The attachment's origin, x direction and normal, in the coordinates the body was made in.
+    place: [Vec3; 3],
+    from: MeasuredFrom,
+}
+
+#[derive(Clone)]
+enum MeasuredFrom {
+    /// The side of box `maker` as it was made, for its `inner` wall once it is shelled seen from
+    /// within. What moved the box later moved its sides' planes too, copied or not.
+    BoxSide { maker: u64, axis: u8, high: bool, inner: bool },
+    /// The foot of the component's origin on a face known by its history, a chamfer's or a cut one's.
+    History(GoesWith),
 }
 
 /// What a copied body goes by when it is pasted.
@@ -295,63 +310,78 @@ fn plane_on_face(doc: &solidcraft_doc::Document, component: u64, state: &solidcr
 enum GoesWith {
     /// The paste, as its feature's own geometry does.
     Paste { maker: u64 },
-    /// The profile sketch it was made from, which can stay behind or go another way: where its maker
-    /// saw that sketch.
-    Profile { sketch: u64, seen: Mat, component: u64 },
+    /// The sketch it was made from, which can stay behind or go another way: where its maker saw that
+    /// sketch.
+    Sketch { sketch: u64, seen: Mat, component: u64 },
     /// Nothing: an import has no place of its own.
     Stays,
 }
 
-/// Where a copied feature is on the face it is attached to.
-#[derive(Clone)]
-pub(crate) struct CopiedFace {
-    body: String,
-    /// The attachment's plane, in the coordinates the body was made in.
-    plane: Plane,
-    with: GoesWith,
-}
-
 impl CopiedFace {
     fn of(s: &Session, doc: &solidcraft_doc::Document, f: &Feature) -> Option<Self> {
+        use solidcraft_doc::config::FaceCertificate;
         let mut kind = f.kind.clone();
         let on = attached_plane(&mut kind)?;
+        let PlaneRef::Face { plane: saved, at, anchor: Some(anchor), .. } = on else { return None };
+        let target = &anchor.target;
+        let side = match target.certificate.as_ref()? {
+            FaceCertificate::Box { axis, high } => Some((target.origin_feature, *axis, *high, false)),
+            FaceCertificate::ShellPlanar { source_producer, source, inner } => match source.as_ref() {
+                FaceCertificate::Box { axis, high } => Some((*source_producer, *axis, *high, *inner)),
+                _ => return None,
+            },
+            FaceCertificate::Lineage => None,
+            _ => return None,
+        };
+        if let Some((maker, axis, high, inner)) = side {
+            let side = box_side(s, maker, axis, high, inner)?;
+            let ([x, y], [along, across]) = (anchor.coordinates, anchor.x_axis);
+            let place = [side.to_world(Vec2::new(x, y)), side.dir_to_world(Vec2::new(along, across)), side.normal()];
+            return Some(CopiedFace { body: target.body.clone(), place, from: MeasuredFrom::BoxSide { maker, axis, high, inner } });
+        }
         let state = s.model.state_before(f.id);
-        let plane = plane_on_face(doc, f.component, &state, on)?;
-        let anchor = super::sketch::face::anchor(on)?;
-        let body = doc.anchored_body(&state, &anchor.target)?;
+        let body = doc.anchored_body(&state, target)?;
+        let index = *doc.anchored_face_indices(&state, body, target).ok()?.0.first()?;
+        if body.sketch_frame(index).is_some() {
+            return None;
+        }
+        let (plane, _) = doc.resolve_face_anchor_saved(anchor, f.component, &state, Some((saved, *at))).ok()?;
         let to_body = solidcraft_doc::mat_inverse(&anchor.source_to_author(doc, f.component, body).ok()?)?;
-        Some(CopiedFace {
-            body: anchor.target.body.clone(),
-            plane: solidcraft_doc::map_plane(&to_body, &plane)?,
-            with: GoesWith::of(doc, &state, anchor, body)?,
-        })
+        let plane = solidcraft_doc::map_plane(&to_body, &plane)?;
+        let with = GoesWith::of(doc, &state, [target.origin_feature, body.feature])?;
+        Some(CopiedFace { body: target.body.clone(), place: [plane.origin, plane.x, plane.normal()], from: MeasuredFrom::History(with) })
     }
 }
 
-impl GoesWith {
-    /// The feature that made the face tells it, else the one that made the body: a chamfer's face goes
-    /// where the body goes.
-    fn of(
-        doc: &solidcraft_doc::Document,
-        state: &solidcraft_doc::ModelState,
-        anchor: &solidcraft_doc::FaceAnchor,
-        body: &solidcraft_doc::ModelBody,
-    ) -> Option<Self> {
-        use solidcraft_doc::config::FaceCertificate;
-        if let Some(FaceCertificate::Box { .. } | FaceCertificate::CylinderCap { .. }) = anchor.target.certificate {
-            return Some(GoesWith::Paste { maker: anchor.target.origin_feature });
+/// The plane of a side of the box that feature `maker` makes, as it is just made ([`MeasuredFrom::BoxSide`]).
+fn box_side(s: &Session, maker: u64, axis: u8, high: bool, inner: bool) -> Option<Plane> {
+    use solidcraft_kernel::FaceSource;
+    let bodies = &s.model.result(maker)?.state.bodies;
+    let side = bodies.iter().filter_map(|b| b.body.face_sources()).flatten().flatten().find_map(|source| match source {
+        FaceSource::Box { producer: Some(producer), axis: along, high: end, plane } if (*producer, *along, *end) == (maker, axis, high) => {
+            Some(*plane)
         }
-        for maker in [anchor.target.origin_feature, body.feature] {
+        _ => None,
+    })?;
+    Some(if inner { side.flipped(false) } else { side })
+}
+
+impl GoesWith {
+    /// Of the features that made the face and the body, the first that says it: a chamfer's face goes
+    /// where the body goes.
+    fn of(doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState, makers: [u64; 2]) -> Option<Self> {
+        for maker in makers {
             let maker = doc.feature(maker)?;
             if matches!(maker.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }) {
                 return Some(GoesWith::Stays);
             }
-            if let Some(sketch) = maker.kind.constructor_profile_sketch().or(maker.kind.turned_sketch().map(|sketch| sketch.0)) {
+            let profile = maker.kind.constructor_profile_sketch().or_else(|| maker.kind.turned_sketch().map(|sketch| sketch.0));
+            if let Some(sketch) = profile.or_else(|| maker.kind.input_sketches().first().copied()) {
                 let seen = plane_seen(doc, state, sketch, maker.component)?;
-                return Some(GoesWith::Profile { sketch, seen, component: maker.component });
+                return Some(GoesWith::Sketch { sketch, seen, component: maker.component });
             }
         }
-        Some(GoesWith::Paste { maker: body.feature })
+        Some(GoesWith::Paste { maker: makers[1] })
     }
 }
 
@@ -392,12 +422,12 @@ struct PasteMoves<'a> {
 }
 
 impl PasteMoves<'_> {
-    /// How a body that goes `with` this has gone. `None` while the copy of its profile has no result.
+    /// How a body that goes `with` this has gone. `None` while the copy of its sketch has no result.
     fn of(&self, doc: &solidcraft_doc::Document, state: &solidcraft_doc::ModelState, with: &GoesWith) -> Option<Mat> {
         match with {
             GoesWith::Stays => Some(solidcraft_doc::IDENTITY),
             GoesWith::Paste { maker } => self.copied_frames.get(maker).copied(),
-            GoesWith::Profile { sketch, seen, component } => match self.features.get(sketch) {
+            GoesWith::Sketch { sketch, seen, component } => match self.features.get(sketch) {
                 Some(copy) => {
                     let now = plane_seen(doc, state, *copy, doc.feature(*copy)?.component)?;
                     Some(solidcraft_doc::mat_mul(&now, &solidcraft_doc::mat_inverse(seen)?))
@@ -409,44 +439,44 @@ impl PasteMoves<'_> {
 }
 
 /// Put each of `attached`, pasted features with where their originals were, at the same place on the
-/// copied face, now that the copied bodies are built. An attachment keeps its place as coordinates in
-/// the face's own plane, and for a box, or a face known by its history, those are measured from the
-/// origin of the body's component: they are others once the paste moves the body there or takes it into
-/// another component's frame (#46523). Whether any was changed: what stands on it is evaluated again.
+/// copied face, now that the copied bodies are built (#46523). Whether any was changed: what stands on
+/// it is evaluated again.
 fn keep_places_on_faces(s: &mut Session, attached: &[(u64, CopiedFace)], moves: &PasteMoves) -> bool {
     let changed: Vec<(u64, FeatureKind)> = {
         let (placed, state) = (s.design_document(), s.model.state());
         let kept = |(id, was): &(u64, CopiedFace)| {
-            let f = placed.feature(*id)?;
-            let mut kind = f.kind.clone();
-            let on = attached_plane(&mut kind)?;
-            let before = s.model.state_before(*id);
-            let now = plane_on_face(&placed, f.component, &before, on)?;
-            let anchor = super::sketch::face::anchor_mut(on)?;
+            let mut kind = placed.feature(*id)?.kind.clone();
+            let anchor = super::sketch::face::anchor_mut(attached_plane(&mut kind)?)?;
             // Left on its original's face.
             if anchor.target.body == was.body {
                 return None;
             }
-            let body = placed.anchored_body(&before, &anchor.target)?;
-            let to_author = anchor.source_to_author(&placed, f.component, body).ok()?;
-            let gone = solidcraft_doc::mat_mul(&to_author, &moves.of(&placed, &state, &was.with)?);
-            let wanted = solidcraft_doc::map_plane(&gone, &was.plane)?;
+            let (own, gone) = match &was.from {
+                MeasuredFrom::BoxSide { maker, axis, high, inner } => {
+                    (box_side(s, *moves.features.get(maker)?, *axis, *high, *inner)?, *moves.copied_frames.get(maker)?)
+                }
+                MeasuredFrom::History(with) => {
+                    let before = s.model.state_before(*id);
+                    let body = placed.anchored_body(&before, &anchor.target)?;
+                    let index = *placed.anchored_face_indices(&before, body, &anchor.target).ok()?.0.first()?;
+                    let own = placed.anchor_face_plane(body, index, anchor.target.certificate.as_ref(), false)?;
+                    (own, moves.of(&placed, &state, with)?)
+                }
+            };
+            let [origin, x, normal] = was.place;
             // A parameter changed since the copy can have turned the face: it keeps the place it has.
-            if !cad_geom::plane_geom::normals_aligned(now.normal(), wanted.normal(), 1e-9) {
+            if !cad_geom::plane_geom::normals_aligned(own.normal(), solidcraft_doc::apply_vector(&gone, normal), 1e-9) {
                 return None;
             }
-            // Out of the plane the attachment follows its face by itself.
-            let (off, along) = (now.to_local(wanted.origin), now.dir_to_local(wanted.x));
-            if off.dist(Vec2::ZERO) < 1e-9 * (1.0 + wanted.origin.len()) && along.dist(Vec2::X) < 1e-9 {
+            // Out of its plane the attachment follows the face by itself.
+            let origin = solidcraft_doc::apply_point(&gone, origin);
+            let (at, along) = (own.to_local(origin), own.dir_to_local(solidcraft_doc::apply_vector(&gone, x)));
+            let ([was_x, was_y], [was_along, was_across]) = (anchor.coordinates, anchor.x_axis);
+            let stays = at.dist(Vec2::new(was_x, was_y)) < 1e-9 * (1.0 + origin.len()) && along.dist(Vec2::new(was_along, was_across)) < 1e-9;
+            if stays && !anchor.moved_frame {
                 return None;
             }
-            let index = *placed.anchored_face_indices(&before, body, &anchor.target).ok()?.0.first()?;
-            (anchor.coordinates, anchor.x_axis) = ([0.0, 0.0], [1.0, 0.0]);
-            (anchor.held, anchor.moved_frame, anchor.old_kernel_frame) = (None, false, false);
-            let own = placed.resolve_face_anchor(anchor, f.component, &before).ok()?;
-            let (at, along) = (own.to_local(wanted.origin), own.dir_to_local(wanted.x));
-            (anchor.coordinates, anchor.x_axis) = ([at.x, at.y], [along.x, along.y]);
-            solidcraft_doc::Document::hold_to_bend(anchor, &before, body, index);
+            (anchor.coordinates, anchor.x_axis, anchor.moved_frame) = ([at.x, at.y], [along.x, along.y], false);
             anchor.validate().ok()?;
             Some((*id, kind))
         };
@@ -1409,7 +1439,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             let profile_left = following.is_none() && f.kind.turned_sketch().is_some_and(|sketch| !sketches.contains_key(&sketch.0));
             turned.push(Turned { id, original: f.kind.clone(), before: before.clone().pasted_now(s, &f, profile_left), moved });
         }
-        if let Some(face) = s.copied_faces.get(&f.id).filter(|_| moved) {
+        // The body can go where the feature on it does not: out of another component, under a sketch here.
+        if let Some(face) = s.copied_faces.get(&f.id).filter(|_| elsewhere || !frame_change.is_empty()) {
             attached.push((id, face.clone()));
         }
         names.insert(f.name.clone(), new_name.clone());
@@ -3244,6 +3275,10 @@ mod tests {
             // along y and up the slope: (38, 15, 8) is the middle of the slope.
             run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 4}));
             round_on_face(&mut s, "Ring", [38.0, 15.0, 8.0], ([15.0, -450_f64.sqrt()], 1.0), 3, "join");
+        } else if case.ends_with("shell") {
+            // On the floor inside: its plane is the bottom's, seen from above.
+            run(&mut s, "solid.shell", json!({"faces": [top], "thickness": 2}));
+            round_on_face(&mut s, "Ring", [20.0, 15.0, 2.0], ([10.0, 10.0], 4.0), 6, "join");
         } else if case.ends_with("hole") {
             run(&mut s, "sketch.create", json!({"plane": {"face": top}, "name": "Spot"}));
             run(&mut s, "sketch.point", json!({"point": [10, 10], "id": "c"}));
@@ -3267,7 +3302,8 @@ mod tests {
     /// moved by the paste (#46523). A boss stood beside the box, and a pocket missed it.
     #[test]
     fn what_is_on_a_copied_face_is_at_its_place_on_the_pasted_part() {
-        let cases = ["box, boss", "box, pocket", "box, hole", "box, side", "box, two bosses", "box, chamfer", "extruded, boss", "extruded, chamfer"];
+        let boxes = ["box, boss", "box, pocket", "box, hole", "box, side", "box, two bosses", "box, chamfer", "box, shell"];
+        let cases = boxes.into_iter().chain(["extruded, boss", "extruded, side", "extruded, chamfer", "extruded, shell"]);
         for case in cases {
             let mut s = block_with(case);
             let before = measured(&mut s);
@@ -3296,22 +3332,84 @@ mod tests {
         }
     }
 
-    /// So it is where the part is copied out of a component that stands elsewhere, to the top level.
+    /// What a copied feature stood on can be gone from the copy: with the Move that took the block 15 mm
+    /// along x left out, the boss stays at its place on the face, as it did before (#46523).
+    #[test]
+    fn a_boss_on_a_moved_block_keeps_its_place_on_a_copy_without_the_move() {
+        for case in ["box", "extruded"] {
+            let mut s = Session::default();
+            if case == "box" {
+                run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"sketch": "Base", "distance": 10, "body_name": "Block"}));
+            }
+            let moved = run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [15, 0, 0]}))["feature"].as_u64().unwrap();
+            round_on_face(&mut s, "Ring", [35.0, 15.0, 10.0], ([30.0, 10.0], 4.0), 6, "join");
+            let before = measured(&mut s);
+            let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).filter(|id| *id != moved).collect();
+            for (translate, by) in [([0, 0, 50], [-15, 0, 50]), ([100, 7, 3], [85, 7, 3])] {
+                run(&mut s, "timeline.copy", json!({"features": features}));
+                let r = run(&mut s, "timeline.paste", json!({"translate": translate}));
+                assert_eq!(r["errors"], json!([]), "{case}: {r}");
+                assert_copied(&mut s, &before, by, &format!("{case} by {translate:?}"));
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// A loft pasted without its sketches stays where they are, and so does what is on its end.
+    #[test]
+    fn a_boss_on_a_loft_pasted_without_its_sketches_stays_on_it() {
+        let mut s = Session::default();
+        for (name, offset) in [("Low", 0), ("High", 20)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": offset, "name": name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [40, 30]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let loft = run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "body_name": "Block"}));
+        round_on_face(&mut s, "Ring", [25.0, 20.0, 20.0], ([25.0, 20.0], 4.0), 6, "join");
+        let before = measured(&mut s);
+        let on_it = s.doc.features.iter().map(|f| f.id).filter(|id| *id >= loft["feature"].as_u64().unwrap()).collect::<Vec<_>>();
+        run(&mut s, "timeline.copy", json!({"features": on_it}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [50, 0, 0]}));
+        assert_eq!(r["errors"], json!([]), "{r}");
+        assert_copied(&mut s, &before, [0; 3], "a loft");
+    }
+
+    /// So it is where the part is copied out of a component that stands elsewhere, to the top level,
+    /// whether what is on its face was drawn in the component or at the top level.
     #[test]
     fn what_is_on_a_face_of_a_placed_part_is_at_its_place_at_the_top_level() {
-        let mut s = Session::default();
-        let (component, at) = turned_component(&mut s, [60, 20, 5], [0, 0, 1], 90);
-        run(&mut s, "component.activate", json!({"component": component}));
-        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
-        let on_top = solidcraft_doc::apply_point(&s.doc.path_transform(component, &[at]).unwrap(), cad_values::Vec3::new(20.0, 15.0, 10.0));
-        round_on_face(&mut s, "Ring", [on_top.x, on_top.y, on_top.z], ([10.0, 10.0], 4.0), 6, "join");
-        run(&mut s, "component.activate", json!({"component": 0}));
-        let before = measured(&mut s);
-        let features: Vec<u64> = s.doc.features.iter().filter(|f| f.component == component).map(|f| f.id).collect();
-        run(&mut s, "timeline.copy", json!({"features": features}));
-        let r = run(&mut s, "timeline.paste", json!({"component": 0}));
-        assert_eq!(r["errors"], json!([]), "{r}");
-        assert_copied(&mut s, &before, [0; 3], "out of a component");
+        for drawn_inside in [true, false] {
+            let mut s = Session::default();
+            let (component, at) = turned_component(&mut s, [60, 20, 5], [0, 0, 1], 90);
+            run(&mut s, "component.activate", json!({"component": component}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+            if !drawn_inside {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            let to_world = s.doc.path_transform(component, &[at]).unwrap();
+            let on_top = solidcraft_doc::apply_point(&to_world, cad_values::Vec3::new(20.0, 15.0, 10.0));
+            run(&mut s, "sketch.create", json!({"plane": {"face": [on_top.x, on_top.y, on_top.z]}, "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 4}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.extrude",
+                json!({"sketch": "Ring", "distance": 6, "operation": if drawn_inside { "join" } else { "new" }, "body_name": "Boss"}),
+            );
+            run(&mut s, "component.activate", json!({"component": 0}));
+            let before = measured(&mut s);
+            let own = |f: &&solidcraft_doc::Feature| !matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. });
+            let features: Vec<u64> = s.doc.features.iter().filter(own).map(|f| f.id).collect();
+            run(&mut s, "timeline.copy", json!({"features": features}));
+            let r = run(&mut s, "timeline.paste", json!({"component": 0}));
+            assert_eq!(r["errors"], json!([]), "{r}");
+            assert_copied(&mut s, &before, [0; 3], &format!("out of a component, drawn inside: {drawn_inside}"));
+        }
     }
 
     /// Copied while the history is rolled back before it, or pasted once its original is deleted, a
