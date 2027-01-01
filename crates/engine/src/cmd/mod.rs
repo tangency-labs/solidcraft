@@ -268,8 +268,8 @@ pub(crate) use features::sketch_key;
 pub(crate) use features::sketch_profiles as feature_sketch_profiles;
 #[doc(hidden)]
 pub use features::sweep_orientation;
-pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
+pub(crate) use features::{transform_face_motion, transform_face_picks};
 pub(crate) use features_more::MAX_SKETCH_ID;
 pub(crate) use features_more::SNAP_KINDS;
 pub(crate) use features_more::SidePoint;

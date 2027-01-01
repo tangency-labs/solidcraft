@@ -12,7 +12,12 @@ use std::sync::{Arc, Weak};
 const AXES: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
 
 fn input() -> SelInput {
-    SelInput::new("Face", FACES, false)
+    SelInput::new("Faces", FACES, true)
+}
+
+/// Several faces move as one piece, which has no turn.
+pub(super) fn several(d: &Dialog) -> bool {
+    matches!(d.kind, Kind::TransformFace { .. }) && super::sels(d, 0).len() > 1
 }
 
 pub(super) const PICK_ON_FACE: &str = "ui.transform_face.pick_on_face";
@@ -40,9 +45,20 @@ pub(super) fn set_pivot_mode(d: &mut Dialog, mode: usize) {
     d.pick_refused = None;
     d.error = None;
     if mode == 2 {
-        // With no target yet, take the face first. The shared picker then advances to Point.
+        // With no target yet, take the face first ([`after_pick`]).
         d.active = usize::from(!super::sels(d, 0).is_empty());
         d.inputs.push(SelInput::new("Point", crate::selection::VERTICES | crate::selection::SNAP_POINTS, false).tip(PICK_ON_FACE));
+    }
+}
+
+/// After a pick of a face the one-shot picker asks for its point; several faces have no pivot.
+pub(super) fn after_pick(d: &mut Dialog) {
+    if d.active == 0 && pivot_input(d).is_some() {
+        match super::sels(d, 0).len() {
+            0 => {}
+            1 => d.advance(),
+            _ => set_pivot_mode(d, 0),
+        }
     }
 }
 
@@ -80,14 +96,14 @@ pub(super) fn start(s: &Session) -> Dialog {
     Dialog::new(kind, vec![input()])
 }
 
-struct CheckedPick {
+/// The picks of `world` asked about so far, each with its point.
+struct CheckedPicks {
     world: Weak<ModelState>,
-    pick: Sel,
-    at: Option<Vec3>,
+    picks: Vec<(Sel, Option<Vec3>)>,
 }
 
 thread_local! {
-    static CHECKED_PICK: RefCell<Option<CheckedPick>> = const { RefCell::new(None) };
+    static CHECKED_PICKS: RefCell<CheckedPicks> = const { RefCell::new(CheckedPicks { world: Weak::new(), picks: Vec::new() }) };
 }
 
 /// A curved face's display triangle can be off its exact surface. Project only onto the face
@@ -96,9 +112,12 @@ thread_local! {
 pub(crate) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
     let Sel::Face { body, index, point } = pick else { return None };
     let world = crate::open_meshing::session_world(s);
-    CHECKED_PICK.with_borrow_mut(|cached| {
-        if let Some(c) = cached.as_ref().filter(|c| c.world.as_ptr() == Arc::as_ptr(&world) && &c.pick == pick) {
-            return c.at;
+    CHECKED_PICKS.with_borrow_mut(|checked| {
+        if checked.world.as_ptr() != Arc::as_ptr(&world) {
+            *checked = CheckedPicks { world: Arc::downgrade(&world), picks: Vec::new() };
+        }
+        if let Some((_, at)) = checked.picks.iter().find(|(checked, _)| checked == pick) {
+            return *at;
         }
         let at = world.body(body).and_then(|b| {
             if *index >= b.body.face_count() || b.body.is_mesh() || !point.is_finite() {
@@ -111,7 +130,7 @@ pub(crate) fn pick_point(s: &Session, pick: &Sel) -> Option<Vec3> {
             let q = b.body.point_lies_on_face(*index, *point, reach).ok()??;
             (b.body.face_at_point(q).ok()? == Some(*index)).then_some(q)
         });
-        *cached = Some(CheckedPick { world: Arc::downgrade(&world), pick: pick.clone(), at });
+        checked.picks.push((pick.clone(), at));
         at
     })
 }
@@ -128,7 +147,7 @@ fn valid_length(v: f64) -> bool {
     v.abs() < 1e9
 }
 
-pub(super) fn motion(
+fn motion(
     s: &Session,
     translate: &[String; 3],
     axis: usize,
@@ -136,14 +155,9 @@ pub(super) fn motion(
     angle: &str,
     origin: Option<&[String; 3]>,
 ) -> Result<Value, String> {
-    // The point contract accepts lengths of magnitude less than 1e9 mm. Hidden pivot fields
-    // neither enter the command nor prevent a picked-pivot edit from being accepted.
-    for e in translate.iter().chain(origin.into_iter().flatten()) {
-        let length = s.doc.eval(e, ValueKind::Length).map_err(|err| err.to_string())?;
-        if !valid_length(length) {
-            return Err(tr!("ui.transform_face.length_range").to_owned());
-        }
-    }
+    // Hidden pivot fields neither enter the command nor prevent a picked-pivot edit from being
+    // accepted.
+    lengths_checked(s, translate.iter().chain(origin.into_iter().flatten()))?;
     s.doc.eval(angle, ValueKind::Angle).map_err(|err| err.to_string())?;
     let dir = direction(axis, custom).ok_or_else(|| tr!("ui.transform_face.invalid_axis").to_owned())?;
     let mut p = json!({"translate": translate, "axis": pt(dir), "angle": angle});
@@ -151,6 +165,16 @@ pub(super) fn motion(
         p["origin"] = json!(origin);
     }
     Ok(p)
+}
+
+/// The point contract accepts lengths of magnitude less than 1e9 mm.
+fn lengths_checked<'a>(s: &Session, fields: impl IntoIterator<Item = &'a String>) -> Result<(), String> {
+    for e in fields {
+        if !valid_length(s.doc.eval(e, ValueKind::Length).map_err(|err| err.to_string())?) {
+            return Err(tr!("ui.transform_face.length_range").to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// Resolve editable fields with the same design-unit defaults that Apply will use.
@@ -164,11 +188,10 @@ pub(crate) fn triad(app: &SolveApp, d: &Dialog) -> Option<gizmo::Triad> {
     if pivot_input(d).is_some() {
         return None;
     }
-    let [pick] = super::sels(d, 0) else { return None };
-    let at = pick_point(&app.session, pick)?;
+    let at = pick_point(&app.session, super::sels(d, 0).first()?)?;
     let pivot = if *explicit_pivot { lengths(&app.session, origin)? } else { at };
     let at = affine::translated_point(pivot.into(), lengths(&app.session, translate)?.into());
-    Some(gizmo::Triad::world(at.into(), true, true))
+    Some(gizmo::Triad::world(at.into(), true, !several(d)))
 }
 
 /// A handle reports the total motion since the press, not the change since the last frame.
@@ -272,11 +295,36 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, grid_ctx: sol
     }
 }
 
-/// The edited feature stores the face, distances, axis and pivot in its input body's definition.
+/// The command for what is picked: one face with its turn and pivot, or all of them as one piece.
+pub(super) fn params(s: &Session, d: &Dialog) -> Result<Value, String> {
+    let Kind::TransformFace { translate, axis, custom_axis, angle, explicit_pivot, origin } = &d.kind else { return Err(String::new()) };
+    let picks = super::sels(d, 0);
+    let [Sel::Face { body, .. }, ..] = picks else { return Err("select a face first".into()) };
+    if let Some(input) = pivot_input(d) {
+        return Err(super::pick_first(input));
+    }
+    super::on_one_body(picks)?;
+    if super::is_mesh_body(s, body) {
+        return Err(tr!("ui.transform_face.mesh_body", body = body));
+    }
+    let at = |pick| pick_point(s, pick).map(pt).ok_or_else(|| tr!("ui.transform_face.pick_interior").to_owned());
+    let mut p = if let [pick] = picks {
+        let mut p = motion(s, translate, *axis, custom_axis, angle, explicit_pivot.then_some(origin))?;
+        p["face"] = at(pick)?;
+        p
+    } else {
+        lengths_checked(s, translate)?;
+        json!({"faces": picks.iter().map(at).collect::<Result<Vec<_>, _>>()?, "translate": translate})
+    };
+    p["body"] = json!(body);
+    Ok(p)
+}
+
+/// The edited feature stores the faces, distances, axis and pivot in its input body's definition.
 /// Show all four through that same body's placement, including any body offset. A missing or
-/// split named face leaves the picker empty for repair instead of attaching to a nearby face.
+/// split named face is left out of the picks for repair instead of attaching to a nearby face.
 pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
-    let FeatureKind::TransformFace { face, body, translate, rotate_axis, origin, angle } = &feature.kind else { return None };
+    let FeatureKind::TransformFace { body, translate, rotate_axis, origin, angle, .. } = &feature.kind else { return None };
     let local = s.model.state();
     let owner = local.body(body)?;
     let placed = s.placed_document();
@@ -286,15 +334,19 @@ pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
     let path = path.or(first_path.as_deref())?;
     let frame = placed.body_frame_at(owner, path).ok()?;
     let world_name = placed.world_body_name(&local, &owner.name, component, path);
-    let original_face = owner.body.face_at_point(face.0).ok().flatten();
-    let resolved = match feature.face_names.first().filter(|n| !n.is_empty()) {
-        Some(name) => naming::locate_face_on_body(&local, Some(body), name, face.0)
-            .filter(|hit| local.bodies.get(hit.body).is_some_and(|b| b.name == owner.name))
-            .map(|hit| (hit.face, if original_face == Some(hit.face) { face.0 } else { hit.pick_point(&local, face.0) })),
-        None => original_face.map(|index| (index, face.0)),
+    let resolved = |(at, name): (Vec3, Option<&String>)| {
+        let original_face = owner.body.face_at_point(at).ok().flatten();
+        match name.filter(|n| !n.is_empty()) {
+            Some(name) => naming::locate_face_on_body(&local, Some(body), name, at)
+                .filter(|hit| local.bodies.get(hit.body).is_some_and(|b| b.name == owner.name))
+                .map(|hit| (hit.face, if original_face == Some(hit.face) { at } else { hit.pick_point(&local, at) })),
+            None => original_face.map(|index| (index, at)),
+        }
     };
+    let names = feature.face_names.iter().map(Some).chain(std::iter::repeat(None));
+    let picks = feature.kind.face_points().into_iter().zip(names).filter_map(resolved);
     let mut input = input();
-    input.items = resolved.map(|(index, p)| Sel::Face { body: world_name, index, point: apply_point(&frame, p) }).into_iter().collect();
+    input.items = picks.map(|(index, p)| Sel::Face { body: world_name.clone(), index, point: apply_point(&frame, p) }).collect();
     let mut translate = translate.clone();
     let mut origin = origin.clone();
     let mut dir = rotate_axis.0;
@@ -315,3 +367,7 @@ pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
     };
     Some(Dialog::new(kind, vec![input]))
 }
+
+#[cfg(test)]
+#[path = "dialogs_transform_face_tests.rs"]
+mod tests;

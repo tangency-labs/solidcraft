@@ -411,6 +411,11 @@ fn transform_face_uses_the_picked_components_frame_on_create_and_redefine() {
     check(&s, 4.);
     run(&mut s, "parameters.change", json!({"name":"travel","expression":"3 mm"}));
     check(&s, 6.);
+    // several faces, the side beside the top too (#29371)
+    let side = [lo.x, world_pick[1], (lo.z + hi.z) / 2.];
+    let params = json!({"faces":[world_pick,side],"body":"Body1","translate":[0,0,"travel"]});
+    run(&mut s, "timeline.redefine", json!({"feature":"Raise","command":cmd,"params":params}));
+    check(&s, 3.);
 }
 
 #[test]

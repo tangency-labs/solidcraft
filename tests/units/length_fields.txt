@@ -2075,6 +2075,8 @@ solid.torus .major LengthExpr
 solid.torus .minor LengthExpr
 solid.transform_face .face<FaceRef> Point3
 solid.transform_face .face<FaceRef>.point Point3
+solid.transform_face .faces<FaceRefs>[]<FaceRef> Point3
+solid.transform_face .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.transform_face .origin PointExpr3
 solid.transform_face .origin<PointExpr3>.x LengthExpr
 solid.transform_face .origin<PointExpr3>.y LengthExpr

@@ -1099,6 +1099,14 @@ operation (`a_half_ball_on_a_pin_moves_along_the_pin`,
 `a_half_round_slot_bottom_moves_along_the_slots_sides` and
 `a_half_ball_does_not_move_through_another_face`, `solidcore-ops/src/offset/tests.rs`).
 
+Several faces move the same way with `slide_faces` (`move_faces_with`, solidcraft#29371), met smoothly
+or not, with the edges between them: all walls of a slot, a hole with its counterbore, a part's end
+with its chamfer. A picked face that the move runs along and that touches a face which stays, as the
+flat side of an open notch does, is a wall like the others. There is no local operation to fall back
+on, so it says which face holds the others back, or that one is in the way. No wall that closed over
+the place the faces left may run into a face of the body either, and no moved face may come to lie on
+one (`faces_run_into`) (`solidcore-ops/src/offset/tests/moved_faces.rs`).
+
 **A plane crossing a kept rail.** At a three-face corner, a kept spline and a kept
 quadric can meet tangentially along an edge. The spline's UV trim identifies the
 isoparametric boundary row and its interval on the kept surface. A Bernstein identity

@@ -1,0 +1,1 @@
+offset: a face that runs smoothly into a wall an earlier move made longer slides along it, and not into a face where the walls close behind it (#29371)

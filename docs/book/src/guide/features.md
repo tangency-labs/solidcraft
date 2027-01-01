@@ -1226,7 +1226,7 @@ still be added through `set`. The fields of the common features:
 | Draft | `angle`, `faces`, `neutral`, `pull`, `body`, `tangent` (fill undercuts from the reflect lines) |
 | Parting Draft | `plane`, `angle`, `angle2` (optional opposite angle), `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
-| Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
+| Transform Face | `face`, `additional_faces`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |
 | Pattern | `pattern` (its kind and counts/spacing), `features`, `bodies` |
 | Mirror | `plane`, `features`, `bodies`, `combine` |
 
@@ -1264,7 +1264,19 @@ its front edge and then raise it:
 {"command":"solid.transform_face","params":{"body":"Block","face":[5,5,10],"axis":[1,0,0],"origin":[0,0,10],"angle":"45 deg","translate":[0,0,2]}}
 ```
 
-Select a face and choose **Transform Face** from its context menu or the command palette.
+Several faces of one body move as one piece, with the edges between them: all walls of a slot,
+a hole with its counterbore and the step between, a boss with its top, or a part's end with the
+chamfer or the rounds beside it. Pick them one after the other; a second click takes a face out.
+This works on imported parts too. The faces beside the picked ones have to run along the move, as
+a plate's top does for a hole moved sideways: they only get longer or shorter. A move that would
+take the faces through another face, or a neighbor that would have to change its shape, is refused
+and the part stays as it is. Several faces can't turn. In a script, give `faces`:
+
+```json
+{"command":"solid.transform_face","params":{"body":"Plate","faces":[[105,25,8],[107,25,18],[95,36,16]],"translate":[8,0,0]}}
+```
+
+Select a face, or several of one body, and choose **Transform Face** from the context menu or the command palette.
 To give Transform Face its own key, bind it in **Preferences → Shortcuts**.
 The **Move/Copy** shortcut still moves the whole body, even when a face is selected.
 

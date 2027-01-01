@@ -241,6 +241,7 @@ const ANSWERING: &[&str] = &[
     "rest_of_flat_ends",
     "rounds_left_on_edges",
     "offset_faces_by_index",
+    "move_faces",
     "offset_faces",
     "transform_face",
     "thicken",
@@ -469,6 +470,7 @@ fn every_entry_point_answers() {
     says("offset_faces", a.offset_faces(&top, 0.1, 1.0));
     says("offset_faces_by_index", a.offset_faces_by_index(&[0], 1.0).map(|(moved, _)| moved));
     assert!(a.offset_faces_by_index(&[usize::MAX], 1.0).is_err());
+    says("move_faces", a.move_faces(&[0], [0.0, 0.0, 1.0]).map(|(moved, _)| moved));
     says("rounds_left_on_edges", a.rounds_left_on_edges(&[0, usize::MAX], None));
     says("rounds_left_on_edges", a.rounds_left_on_edges(&[0], Some(([1.0; 3], [0.0; 3], [f64::NAN; 3], 0.5))));
     let lost_face = crate::PickedFace { index: usize::MAX, at: top[0], tolerance: 0.1 };

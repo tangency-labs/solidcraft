@@ -1868,7 +1868,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let locked = sel.iter().any(|s| matches!(s, Sel::Face { body, .. } if app.session.visibility.locked_bodies.contains(body)));
         // The row moves the face itself; the ring's Move/Copy moves its body.
         v.push(cmd(app, "solid.move", "Move/Copy").with(json!({ "face": true })).on(!locked));
-        if matches!(sel, [Sel::Face { .. }]) {
+        if sel.iter().all(|s| matches!(s, Sel::Face { body, .. } if *body == face)) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
         }
         // Convert to freeform, asked for: the face's control net opens in Form mode (Edit Face),
@@ -6445,7 +6445,7 @@ mod tests {
     }
 
     #[test]
-    fn transform_face_menu_accepts_a_single_curved_or_planar_face() {
+    fn transform_face_menu_accepts_curved_and_planar_faces_of_one_body() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("solid.cylinder", json!({"diameter":30,"height":20})).unwrap();
         let state = crate::open_meshing::session_world(&h.app.session);
@@ -6458,6 +6458,10 @@ mod tests {
             h.app.session.selection = vec![sel];
             assert!(offered(&h.app));
         }
+        h.app.session.selection = all.clone();
+        assert!(offered(&h.app));
+        h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"corner":[50,0,0],"operation":"new","body_name":"Other"})).unwrap();
+        all.push(Sel::Face { body: "Other".into(), index: 0, point: cad_values::Vec3::new(50.0, 2.5, 2.5) });
         h.app.session.selection = all;
         assert!(!offered(&h.app));
     }

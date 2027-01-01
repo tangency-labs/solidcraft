@@ -8062,6 +8062,7 @@ fn transform_face_mirror_replays_the_resolved_pick_and_reflects_the_pivot_and_tu
             FeatureKind::TransformFace {
                 // The right face was picked before the block grew wider.
                 face: Vec3::new(4.0, 0.0, 5.0).into(),
+                additional_faces: vec![],
                 body: "Block".into(),
                 translate: point_expr(Vec3::X),
                 rotate_axis: Vec3::Y.into(),

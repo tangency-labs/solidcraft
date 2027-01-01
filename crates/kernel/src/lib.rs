@@ -13,7 +13,7 @@
 //! [`runtime`], [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
 //! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
 //! fillets and chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`],
-//! [`offset_faces`], [`transform_face`], [`draft`]; the splits and [`trim_keep`]; the sweeps,
+//! [`offset_faces`], [`transform_face`], [`move_faces`], [`draft`]; the splits and [`trim_keep`]; the sweeps,
 //! [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the sheets made from curves,
 //! [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; what a report says of
 //! the route, [`kernel_route`] and its kin; the blends solidcore's adapter used to route part-way
@@ -223,12 +223,12 @@ pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cut_in_turn, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extended_to_meet, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
     extrude_whole_sides, face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, further_ends, kept_ends_to_meet, loft, loft_regions,
-    loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim,
-    mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve, revolve_joining_arcs,
-    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_noted, shell_outward, sphere, split_body,
-    split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix,
-    sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume, swept_volume_along, swept_volume_direct,
-    thicken, torus, transform_face, trim_keep, union_all, wedge,
+    loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, move_faces,
+    mutual_trim, mutual_trim_extending_first, mutual_trim_noted, mutual_trim_part, offset_faces, offset_faces_numbered, revolve,
+    revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, rounds_left_on_edges, shell, shell_noted,
+    shell_outward, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
+    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_parts, swept_volume,
+    swept_volume_along, swept_volume_direct, thicken, torus, transform_face, trim_keep, union_all, wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).

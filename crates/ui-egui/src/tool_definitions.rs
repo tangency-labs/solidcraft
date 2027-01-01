@@ -5,6 +5,7 @@ use solidcraft_ui_intent::form::Quantity;
 
 pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     let through_point = offset_through_point(d).is_some();
+    let several_faces = super::transform_face::several(d);
     Some(match &mut d.kind {
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
@@ -196,6 +197,9 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             let mut fields = Vec::new();
             for ((id, label), value) in [("dx", "X Distance"), ("dy", "Y Distance"), ("dz", "Z Distance")].into_iter().zip(translate) {
                 fields.push(Field::expr(id, label, value, ""));
+            }
+            if several_faces {
+                return Some(fields);
             }
             fields.push(Field::segments("axis", "Axis", axis, &["X", "Y", "Z", "Custom"], &[]));
             if custom {

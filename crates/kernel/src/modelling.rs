@@ -9,7 +9,7 @@
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
 //! [`fillet`], [`fillet_removing`], [`fillet_each`], [`fillet_setback`], [`chamfer`],
 //! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
-//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
+//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`move_faces`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
 //! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`],
 //! [`mutual_trim`].
@@ -723,6 +723,18 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::TransformFace.name(), || Solidcore.transform_face(b, at, translate, origin, axis, angle))
         }
+    }
+}
+
+/// The faces near `at` moved by `by` as one piece, with the edges between them. The faces beside
+/// them have to run along the move, and get longer or shorter.
+///
+/// # Errors
+/// The kernel's refusal (a neighbour that does not run along the move, a face in the way).
+pub fn move_faces(b: &Body, at: &[Vec3], by: Vec3) -> Result<Body> {
+    crate::held_kernel::only_solidcore(&[b], OpKind::TransformFace.name())?;
+    match which(OpKind::TransformFace) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::TransformFace.name(), || solidcraft_kernel_solidcore::move_faces(b, at, by)),
     }
 }
 

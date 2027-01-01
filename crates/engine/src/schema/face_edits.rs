@@ -67,16 +67,26 @@ pub struct OffsetFaceParams {
 
 fn face_motion(schema: &mut Schema) {
     schema.insert("anyOf".into(), serde_json::json!([{"required": ["translate"]}, {"required": ["angle"]}]));
+    schema.insert("oneOf".into(), serde_json::json!([{"required": ["face"]}, {"required": ["faces"]}]));
 }
 
 /// Rotate one face, then translate it. Its neighbours extend or trim to meet it. Supply a
-/// translation, an angle, or both; either may be zero. No other body takes part.
+/// translation, an angle, or both; either may be zero. Several faces of one body move as one piece,
+/// with the edges between them and without a turn, where the faces beside them run along the move,
+/// such as all walls of a hole or a slot. No other body takes part.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = face_motion)]
 pub struct TransformFaceFields {
     /// A point on the selected face or its name from `model.faces`.
-    pub face: FaceRef,
-    /// The body that owns the face. Required if the pick could refer to more than one body.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FaceRef")]
+    pub face: Option<FaceRef>,
+    /// The faces to move as one piece, in place of `face`. Of two or more, a round wall in two halves
+    /// moves whole.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FaceRefs")]
+    pub faces: Option<FaceRefs>,
+    /// The body that owns the faces. Required if a pick could refer to more than one body.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub body: Option<String>,
@@ -111,6 +121,9 @@ impl TryFrom<TransformFaceFields> for TransformFaceParams {
     fn try_from(fields: TransformFaceFields) -> Result<Self, Self::Error> {
         if fields.translate.is_none() && fields.angle.is_none() {
             return Err("give `translate`, `angle`, or both");
+        }
+        if fields.face.is_some() == fields.faces.is_some() {
+            return Err("give `face`, or `faces` for several that move as one piece");
         }
         Ok(Self(fields))
     }

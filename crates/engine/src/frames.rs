@@ -246,7 +246,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.split_face" => {
             &[("faces", Picks), ("face_bodies", Body), ("plane", Plane), ("tool", ToolFace), ("direction", ActiveDir), ("body", Body)]
         }
-        TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
+        TRANSFORM_FACE => &[("face", Pick), ("faces", Picks), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
         "solid.emboss" => &[("face", Make)],
@@ -1806,7 +1806,7 @@ fn thread_body_picks(s: &Session, input: &solidcraft_doc::ModelState, faces: &[V
 /// A face transform is expressed in the world, including its default axis. Resolve the
 /// owner there before mapping any motion. A named face stays named for the constructor.
 fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::Arc<solidcraft_doc::ModelState>>) -> crate::Result<Value> {
-    let face = params.get("face").ok_or_else(|| crate::params::bad(TRANSFORM_FACE, "`face` must be a point or a face name"))?;
+    let (face, more) = crate::cmd::transform_face_picks(params)?;
     let explicit =
         params.get("body").map(|v| v.as_str().ok_or_else(|| crate::params::bad(TRANSFORM_FACE, "`body` must be a body name"))).transpose()?;
     let (translate, axis, origin, _) = crate::cmd::transform_face_motion(s, params)?;
@@ -1833,8 +1833,17 @@ fn transform_face_local(s: &Session, params: &Value, prefix: Option<std::sync::A
     let owner = crate::cmd::transform_face_owner(&world, face, explicit.or(selected))?;
     let mut out = params.clone();
     out["body"] = Value::String(owner.name.clone());
-    if let crate::cmd::FaceRefForm::Point(p) = pick {
-        out["face"] = pt(p);
+    let plain = |pick: &Value| match crate::cmd::face_ref_form(pick).map_err(|why| crate::params::bad(TRANSFORM_FACE, why))? {
+        crate::cmd::FaceRefForm::Point(p) => crate::Result::Ok(pt(p)),
+        crate::cmd::FaceRefForm::Name(_) => Ok(pick.clone()),
+    };
+    if params.get("faces").is_some() {
+        for pick in more {
+            crate::cmd::transform_face_owner(&world, pick, Some(&owner.name))?;
+        }
+        out["faces"] = Value::Array(std::iter::once(face).chain(more).map(plain).collect::<crate::Result<_>>()?);
+    } else {
+        out["face"] = plain(face)?;
     }
     if !placed {
         return Ok(out);

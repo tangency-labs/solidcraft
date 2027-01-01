@@ -22,6 +22,7 @@ use solidcore::math::det;
 // The tests build their sheets from closed forms (circles, an ellipse); ops itself computes none.
 #[allow(clippy::disallowed_methods)]
 mod free_edges;
+mod moved_faces;
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();

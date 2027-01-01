@@ -1112,7 +1112,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             usize::from(matches!(d.kind, Kind::TransformFace { explicit_pivot: true, .. }))
         };
         let mut selected = mode;
-        render(host, [Field::choice("transform_face_pivot", "Pivot", &mut selected, &["Picked point", "Custom", transform_face::PICK_ON_FACE])]);
+        if !transform_face::several(d) {
+            render(host, [Field::choice("transform_face_pivot", "Pivot", &mut selected, &["Picked point", "Custom", transform_face::PICK_ON_FACE])]);
+        }
         if selected != mode {
             transform_face::set_pivot_mode(d, selected);
             if selected == 2 {
