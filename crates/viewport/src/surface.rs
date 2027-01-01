@@ -64,6 +64,12 @@ impl std::fmt::Display for SurfaceError {
 }
 impl std::error::Error for SurfaceError {}
 
+/// Whether the viewport brushes a finish: a metal between polished and blasted (the shader's
+/// `brushing` strength is above zero).
+pub fn is_brushed(metallic: f64, roughness: f64) -> bool {
+    metallic > 0.5 && roughness > 0.18 && roughness < 0.75
+}
+
 impl OpaqueSurface {
     /// `base_color` is a linear-sRGB reflectance, never encoded sRGB or an HDR emitter.
     /// IOR is relative to air; it only controls dielectric normal-incidence reflectance.

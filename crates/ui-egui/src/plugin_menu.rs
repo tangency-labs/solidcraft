@@ -102,6 +102,12 @@ struct PanelRun {
     received: Option<Value>,
 }
 
+impl State {
+    pub(crate) fn has_dialog(&self, id: u64) -> bool {
+        self.dialogs.iter().any(|dialog| dialog.id == id)
+    }
+}
+
 #[cfg(test)]
 impl State {
     /// The most recently opened entry dialog.
@@ -1092,6 +1098,16 @@ pub(crate) struct RibbonButton {
     /// The command's description (its schema's `description`), under its name in the tooltip.
     /// None for a group's or a screen's button.
     pub(crate) description: Option<String>,
+    /// What the toolbar settings remember when the user takes the button off the ribbon: a
+    /// command's `id`, or `plugin_group:<plugin id>:<label>` for a declared group, whose place in the
+    /// plugin's list may change with an update (its label is its only one in the plugin). None for a
+    /// screen's button, which stays.
+    pub(crate) pin: Option<String>,
+}
+
+/// The [`RibbonButton::pin`] of a group `plugin` declares.
+fn group_pin(plugin: &Listed, group: &solidcraft_engine::plugin::RibbonGroup) -> String {
+    format!("{RIBBON_GROUP_PREFIX}{}:{}", plugin.id, group.label.trim())
 }
 
 /// A saved individual pin always keeps the entry accessible as its own button. Toolbar layouts
@@ -1118,6 +1134,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 name: format!("{}: {}", plugin.name, spec.title),
                 icon: crate::plugin_images::GENERIC.to_owned(),
                 description: None,
+                pin: None,
             });
         }
         for (index, group) in plugin.ribbon_groups.iter().enumerate() {
@@ -1128,6 +1145,7 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
                 name: format!("{}: {}", plugin.name, group.label.trim()),
                 icon: icon.to_owned(),
                 description: None,
+                pin: Some(group_pin(plugin, group)),
             });
         }
         for entry in &plugin.entries {
@@ -1140,8 +1158,10 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
             }
             let title = standalone_ribbon_title(plugin, entry);
             let name = if title == plugin.name { title.clone() } else { format!("{}: {title}", plugin.name) };
+            let id = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
             buttons.push(RibbonButton {
-                id: format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name),
+                pin: Some(id.clone()),
+                id,
                 label: slot_label_or_name(entry, "ribbon").unwrap_or(title),
                 name,
                 icon: command_icon(plugin, entry).to_owned(),
@@ -1332,29 +1352,19 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 }
 
 /// The Model ribbon menu preserves the ordinary Plugins entries and adds a
-/// shared secondary pin toggle to each eligible individual ribbon command.
+/// shared secondary pin toggle to each eligible individual ribbon command and declared group.
 pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
     let buttons = ribbon_buttons(app);
     fn add_pins(app: &SolveApp, buttons: &[RibbonButton], items: &mut [ui_kit::Item]) {
         for item in items {
-            if let Some((p, e)) = item
-                .id
-                .strip_prefix("entry:")
-                .and_then(|id| id.split_once(':'))
-                .and_then(|(p, e)| Some((p.parse::<usize>().ok()?, e.parse::<usize>().ok()?)))
-                && let Some(plugin) = app.plugin_menu.listed.get(p)
-                && let Some(entry) = plugin.entries.get(e)
-            {
-                let id = format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name);
-                if buttons.iter().any(|button| button.id == id) {
-                    let pinned = app.toolbar_custom.plugin_pinned(&id);
-                    let label = if pinned { tr!(app, "ui.removeFromToolbar") } else { tr!(app, "ui.pinToToolbar") };
-                    let mut pin = ui_kit::Item::action(&format!("plugin_pin:{id}"), label, if pinned { "status_pin" } else { "plus" })
-                        .checked(pinned)
-                        .keep_open(true);
-                    pin.tip = Some(label.to_owned());
-                    item.secondary = Some(Box::new(pin));
-                }
+            if let Some(id) = row_pin(app, &item.id).filter(|id| buttons.iter().any(|button| button.pin.as_ref() == Some(id))) {
+                let pinned = app.toolbar_custom.plugin_pinned(&id);
+                let label = if pinned { tr!(app, "ui.removeFromToolbar") } else { tr!(app, "ui.pinToToolbar") };
+                let mut pin = ui_kit::Item::action(&format!("plugin_pin:{id}"), label, if pinned { "status_pin" } else { "plus" })
+                    .checked(pinned)
+                    .keep_open(true);
+                pin.tip = Some(label.to_owned());
+                item.secondary = Some(Box::new(pin));
             }
             add_pins(app, buttons, &mut item.children);
         }
@@ -1364,11 +1374,25 @@ pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
     items
 }
 
+/// The [`RibbonButton::pin`] of the button a row of [`rows`] stands for: a command's (`entry:<p>:<e>`)
+/// or a declared group's (`plugin:<p>:group:<g>`).
+fn row_pin(app: &SolveApp, row: &str) -> Option<String> {
+    let listed = |p: &str| app.plugin_menu.listed.get(p.parse::<usize>().ok()?);
+    if let Some((p, e)) = row.strip_prefix("entry:").and_then(|id| id.split_once(':')) {
+        let plugin = listed(p)?;
+        let entry = plugin.entries.get(e.parse::<usize>().ok()?)?;
+        return Some(format!("{RIBBON_PREFIX}{}:{}", plugin.id, entry.name));
+    }
+    let (p, g) = row.strip_prefix("plugin:")?.split_once(":group:")?;
+    let plugin = listed(p)?;
+    Some(group_pin(plugin, plugin.ribbon_groups.get(g.parse::<usize>().ok()?)?))
+}
+
 /// Dispatch a pin without running its plugin command. Recheck that the
 /// command is still eligible (the plugin may have changed while open).
 pub(crate) fn choose_pin(app: &mut SolveApp, id: &str) -> bool {
     let Some(command) = id.strip_prefix("plugin_pin:") else { return false };
-    if ribbon_buttons(app).iter().any(|b| b.id == command && b.id.starts_with(RIBBON_PREFIX)) {
+    if ribbon_buttons(app).iter().any(|b| b.pin.as_deref() == Some(command)) {
         app.toolbar_custom.toggle_plugin_pin(command);
     }
     true
@@ -1735,6 +1759,10 @@ fn poll_hooks(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         let Some(hook) = &mut dialog.hook else { continue };
+        // The draft previews Live values. Only the submitted value belongs to on_change.
+        if crate::tool_form::adapter::previewing(ctx, dialog.id) {
+            continue;
+        }
         let Some(fields) = &mut dialog.fields else { continue };
         let values: Vec<Input> = fields.iter().map(|(_, i)| i.clone()).collect();
         let document_changed = dialog.session == app.session.uid && !Arc::ptr_eq(&hook.document, &app.session.doc);
@@ -3737,6 +3765,8 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     };
     let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
     let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
+    let panel_key = format!("tool:plugin:{}", dialog.id);
+    let epoch = dialog.id;
     let mut draw = |ui: &mut egui::Ui| {
         if let Some(source) = &dialog.source {
             let name = dialog
@@ -3790,7 +3820,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     };
     let (closed, action) = match docked_card {
         Some((panel, drag_key, moved, docked)) => {
-            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
+            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked).session(&panel_key, epoch);
             let mut shown = (false, ui_kit::Action::None);
             let mut open = true;
             let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
@@ -3806,7 +3836,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             }
             (shown.0 || !open, shown.1)
         }
-        None => ToolHost::window(ctx, window_id, header, actions, draw),
+        None => ToolHost::window(ctx, window_id, (&panel_key, epoch), header, actions, draw),
     };
     if let Some(mut picker) = picker {
         take_picks(dialog, &picker, &app.session.doc.clone());
@@ -4027,6 +4057,7 @@ fn body(
                         continue;
                     }
                     let before = input.clone();
+                    let phase = crate::tool_form::adapter::active_phase(ui.ctx());
                     let mut row_edited = false;
                     // A preview error can appear above the row during an edit. Keep its widget
                     // identity tied to the dialog and schema key throughout the edit or drag.
@@ -4051,7 +4082,13 @@ fn body(
                             }
                         }
                     });
-                    if row_edited || *input != before {
+                    let after = crate::tool_form::adapter::active_phase(ui.ctx());
+                    let changed = *input != before;
+                    if phase != after {
+                        // A value set from outside keeps the person's choice only while the path stays the same.
+                        field.edited |= after == Some(crate::ui_intent::Phase::Commit);
+                        field.folder_chosen &= !changed;
+                    } else if row_edited || changed {
                         field.edited = true;
                         // The folder the field names now is the person's pick only if they put it there.
                         field.folder_chosen = !app.scripted_input;

@@ -1,1 +1,0 @@
-blend: a chamfer that rolls onto a smooth neighboring face reports its reduced setback when rebuilt (#41948)

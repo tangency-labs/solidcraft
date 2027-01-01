@@ -13,6 +13,8 @@ Every workspace and tool behaves like the rest of the app. People learn the cont
 - **Tool lifecycle:** a tool starts, shows its options, takes picks, applies or cancels, and Esc leaves it, the same way as the sketch tools (`crates/ui-egui/src/tools.rs`). The work is a command (`.agents/skills/solidcraft-commands/SKILL.md`).
 - **Camera:** every page with a camera calls `navigation::handle` (`crates/ui-egui/src/navigation.rs`); see `.agents/skills/solidcraft-ui/SKILL.md`.
 - **Dimensions and editing values** work the way they do in a sketch.
+- **A field for an axis** is made with `SelInput::axis(label)` (`crates/ui-egui/src/selection.rs`), never with its own set of kinds. It brings the picks, the hint, the axis drawn in the view and the name on the chip.
+- **A tool with inputs in the view** is registered with its fields in `tools::REGISTRATIONS` (`crates/ui-egui/src/tools.rs`); a new command that never opens a tool gives its reason there. See "Registering a command" in [the UI architecture](../../../docs/design/ui-architecture.md#viewport-controls-and-dimensions).
 - If a shared piece lacks what you need, extend it for everyone. Don't copy it into a private version.
 
 ## Where a choice goes

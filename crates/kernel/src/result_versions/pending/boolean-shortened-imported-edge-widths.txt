@@ -1,1 +1,0 @@
-boolean: surviving imported edges use certified bounds for the geometry left by the cut instead of their parent edge's excess width (#42544)

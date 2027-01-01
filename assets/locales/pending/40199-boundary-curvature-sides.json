@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.boundary_curve_meets": "Meets the face beside it with a gap of {gap}, an angle of {angle} and a curvature difference of {curvature}."
+  },
+  "ar": {
+    "ui.boundary_curve_meets": "يلتقي بالسطح المجاور بفجوة {gap} وزاوية {angle} وفرق انحناء {curvature}."
+  },
+  "de": {
+    "ui.boundary_curve_meets": "Trifft die Nachbarfläche mit einem Spalt von {gap}, einem Winkel von {angle} und einem Krümmungsunterschied von {curvature}."
+  },
+  "he": {
+    "ui.boundary_curve_meets": "פוגש את המשטח השכן במרווח של {gap}, בזווית של {angle} ובהפרש עקמומיות של {curvature}."
+  },
+  "ja": {
+    "ui.boundary_curve_meets": "隣の面との隙間 {gap}、角度 {angle}、曲率の差 {curvature}。"
+  },
+  "ko": {
+    "ui.boundary_curve_meets": "이웃 면과의 틈 {gap}, 각도 {angle}, 곡률 차이 {curvature}."
+  },
+  "vi": {
+    "ui.boundary_curve_meets": "Gặp mặt bên cạnh với khe hở {gap}, góc {angle} và chênh lệch độ cong {curvature}."
+  },
+  "zh": {
+    "ui.boundary_curve_meets": "与相邻面的间隙为 {gap}，夹角为 {angle}，曲率差为 {curvature}。"
+  }
+}

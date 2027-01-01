@@ -234,6 +234,42 @@ fn the_extrude_view_waits_while_its_sketch_is_drawn() {
     }
 }
 
+/// The view Extrude turns back to (#9176) belongs to its design: another design's view is not
+/// moved when the tab changes with Extrude open, kept or closed by the switch.
+#[test]
+fn the_extrude_view_to_return_to_stays_with_its_design() {
+    for keep in [false, true] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.extrude_view_isometric = true;
+        h.app.preferences.extrude_view_return = true;
+        h.app.preferences.keep_work_on_tab_switch = keep;
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        crate::documents::new_design(&mut h.app);
+        h.frames(30);
+        let other = h.app.settled_cam();
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(30);
+        h.app.cam_anim = None;
+        h.app.cam.yaw = 0.3;
+        h.app.cam.pitch = 0.2;
+        h.app.start("solid.extrude");
+        h.frames(30);
+        crate::documents::switch(&mut h.app, 1);
+        h.frames(30);
+        let shown = h.app.settled_cam();
+        assert_eq!((shown.yaw, shown.pitch), (other.yaw, other.pitch), "the other design keeps its view (keep: {keep})");
+        crate::documents::switch(&mut h.app, 0);
+        h.frames(30);
+        if keep {
+            h.step(&json!({"widget": "Cancel"})).unwrap();
+            h.frames(30);
+        }
+        let back = h.app.settled_cam();
+        assert_eq!((back.yaw, back.pitch), (0.3, 0.2), "its own design goes back to its view (keep: {keep})");
+    }
+}
+
 /// With "Keep dialogs and tools open when switching designs", the waiting Extrude stays with
 /// its design: another design is untouched, and the flow goes on after the switch back.
 #[test]

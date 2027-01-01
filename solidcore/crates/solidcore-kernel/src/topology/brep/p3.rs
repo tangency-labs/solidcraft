@@ -5903,6 +5903,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
     }
     // each shell's outer shell: itself, or the outer shell a void lies directly inside
     let mut outer: Vec<usize> = (0..shells.len()).collect();
+    let mut rays = shell::NestingRays::new(b);
     for (i, &s) in shells.iter().enumerate() {
         if !void.get(i).copied().unwrap_or(false) {
             continue;
@@ -5913,7 +5914,7 @@ fn regroup_split_region(k: &mut Kernel, b: &mut Brep, r: RegionId) -> Result<()>
             if i == j || void.get(j).copied().unwrap_or(true) {
                 continue;
             }
-            let nested = shell::is_inner_shell_of(k, b, s, Some(t))?;
+            let nested = shell::is_inner_shell_of_kept(k, b, s, Some(t), &mut rays)?;
             if nested == TRUE {
                 held_by = Some(j);
                 break;
@@ -9519,12 +9520,12 @@ mod tests {
                     let whole = entities(&a).len() as u64;
                     // (step 2: an edit that writes nothing)
                     let asked = step(&mut ka, &mut a, 2, &mut keys_a, &mut added_a);
-                    r.geometry_writes.0 = None;
+                    r.geometry_writes.geometry = None;
                     step(&mut kr, &mut r, 2, &mut keys_r, &mut added_r).unwrap();
                     assert_eq!(asked, Some(whole));
                     assert_eq!(owners(&a), owners(&r));
                 }
-                r.geometry_writes.0 = None;
+                r.geometry_writes.geometry = None;
                 let asked = step(&mut ka, &mut a, seed, &mut keys_a, &mut added_a);
                 let walked = step(&mut kr, &mut r, seed, &mut keys_r, &mut added_r);
                 if let (Some(asked), Some(walked)) = (asked, walked) {

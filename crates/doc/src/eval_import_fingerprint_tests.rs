@@ -111,6 +111,7 @@ fn records_box(origin: Vec3, size: Vec3, name: &str) -> kernel::SharedRecords {
             copy_of: None,
             mesh: None,
             unchecked_faces: Vec::new(),
+            own_form: None,
         }],
         vec![step_node(name)],
         Vec::new(),
@@ -198,6 +199,11 @@ fn an_imports_fingerprint_follows_every_field_of_it() {
     let edits: Vec<Edit> = vec![
         ("linked face names", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0][1] = "F1:link:renamed".into())),
         ("a linked face more", true, Box::new(|f: &mut Feature| Arc::make_mut(&mut f.link_faces)[0].push("F1:link:extra".into()))),
+        (
+            "linked face numbers",
+            true,
+            Box::new(|f: &mut Feature| f.link_face_numbers.bodies = vec![crate::linked_face_numbers::FaceNumbers { faces: vec![1, 0], next: 2 }]),
+        ),
         ("body names", true, Box::new(|f: &mut Feature| f.body_names = vec!["Renamed".into()])),
         ("name", true, Box::new(|f: &mut Feature| f.name = "Other".into())),
         ("suppressed", true, Box::new(|f: &mut Feature| f.suppressed = true)),

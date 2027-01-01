@@ -1,0 +1,20 @@
+{
+  "en": {
+    "dialog.interference_nothing_checked": "Nothing was checked: this takes two solid bodies. Select another one, or none to check them all."
+  },
+  "ar": {
+    "dialog.interference_nothing_checked": "لم يُفحص شيء: يتطلب هذا جسمين صلبين. حدّد جسمًا آخر، أو لا تحدّد شيئًا لفحصها كلها."
+  },
+  "he": {
+    "dialog.interference_nothing_checked": "לא נבדק דבר: נדרשים שני גופים מוצקים. בחרו גוף נוסף, או אל תבחרו דבר כדי לבדוק את כולם."
+  },
+  "ja": {
+    "dialog.interference_nothing_checked": "何も確認していません。確認にはソリッドボディが 2 つ必要です。もう 1 つ選択するか、すべてを確認するには何も選択しないでください。"
+  },
+  "vi": {
+    "dialog.interference_nothing_checked": "Chưa kiểm tra gì: cần hai vật thể đặc. Hãy chọn thêm một vật thể, hoặc không chọn gì để kiểm tra tất cả."
+  },
+  "zh": {
+    "dialog.interference_nothing_checked": "未进行任何检查：需要两个实体。请再选择一个，或不选择任何实体以检查全部。"
+  }
+}
