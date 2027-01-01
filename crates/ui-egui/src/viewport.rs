@@ -11960,8 +11960,9 @@ pub(crate) fn hover_drawn(hover: &Option<Hit>) -> String {
 fn hovered_body(app: &SolveApp) -> Option<String> {
     let hit = app.viewport.hover.as_ref()?;
     if app.tool.is_some() || crate::brush_3d::edit_picking(app) {
+        let repairs_body = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.repair_link") && crate::sketch_tools::repairs_body();
         return match hit {
-            Hit::Face { body, .. } => brush_face_hover(app).then(|| body.clone()),
+            Hit::Face { body, .. } => (repairs_body || brush_face_hover(app)).then(|| body.clone()),
             _ => None,
         };
     }
@@ -28860,6 +28861,28 @@ mod tests {
         dialog_pick(&mut app, &hit, sel);
         assert!(app.highlighted().contains(&Sel::Body { name: body.name.clone() }));
         assert_eq!(build_highlight(&app).merged().tris.len(), expected, "hover must not duplicate the selected body's faces");
+    }
+
+    /// Repair Link on a projection made from a whole body lights the body a click takes (#46022); on
+    /// one made from a face it keeps lighting the face, edge or vertex there.
+    #[test]
+    fn repair_link_lights_the_whole_body_for_a_projection_made_from_one() {
+        let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Plate"})).unwrap();
+        let face = Hit::Face { body: "Plate".into(), index: 0, point: Vec3::ZERO };
+        let edge = Hit::Edge { body: "Plate".into(), index: 0, mid: Vec3::ZERO, point: Vec3::ZERO };
+        for (source, whole) in [(json!({"body":"Plate"}), true), (json!({"body":"Plate","face":[20,15,10]}), false)] {
+            app.run("sketch.create", json!({"plane":"XY","offset":20})).unwrap();
+            let made = app.run("sketch.project", json!({ "refs": [source] })).unwrap();
+            crate::sketch_tools::start_repair(&mut app, made["links"][0]["link"].as_str().unwrap());
+            assert_eq!(tool_hover(&app, &[edge.clone(), face.clone()]), Some(if whole { face.clone() } else { edge.clone() }));
+            app.viewport.hover = Some(face.clone());
+            assert_eq!(hovered_body(&app), whole.then(|| "Plate".to_string()));
+            // Another tool started over Repair Link lights no whole body.
+            app.start("sketch.include_3d");
+            assert_eq!(hovered_body(&app), None);
+            app.finish_sketch();
+        }
     }
 
     #[test]

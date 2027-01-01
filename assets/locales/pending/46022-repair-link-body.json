@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.hint.repair_link_body": "Repair Link: click the body the projection should follow now"
+  },
+  "ar": {
+    "sketch.hint.repair_link_body": "إصلاح الرابط: انقر الجسم الذي يجب أن يتبعه الإسقاط الآن"
+  },
+  "de": {
+    "sketch.hint.repair_link_body": "Verknüpfung reparieren: Den Körper anklicken, dem die Projektion jetzt folgen soll"
+  },
+  "he": {
+    "sketch.hint.repair_link_body": "תיקון קישור: לחצו על הגוף שההטלה צריכה לעקוב אחריו מעכשיו"
+  },
+  "ja": {
+    "sketch.hint.repair_link_body": "リンクを修復: 今後投影が従うボディをクリックします"
+  },
+  "ko": {
+    "sketch.hint.repair_link_body": "링크 복구: 이제부터 투영이 따를 바디를 클릭하세요"
+  },
+  "vi": {
+    "sketch.hint.repair_link_body": "Sửa liên kết: nhấp vào thân khối mà phép chiếu sẽ theo từ bây giờ"
+  },
+  "zh": {
+    "sketch.hint.repair_link_body": "修复链接：单击投影现在应跟随的实体"
+  }
+}
