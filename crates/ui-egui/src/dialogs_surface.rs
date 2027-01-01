@@ -2633,7 +2633,7 @@ fn tool_sel(app: &SolveApp, plane: &PlaneRef, tool: Option<&FaceAt>, name: Optio
 
 /// The frame body `name` is shown in, with the moves not captured yet; `frame` (the feature's
 /// component's) when no body has that name.
-fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
+pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
     let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
     found.map_or(*frame, |(.., m)| *m)

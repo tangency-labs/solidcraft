@@ -7,9 +7,9 @@ use crate::tool_form::Field;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::plastic::PlasticRule;
+use solidcraft_engine::doc::{FeatureKind, Mat, apply_point, apply_vector};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -454,13 +454,17 @@ fn s(o: &Option<solidcraft_engine::doc::Expr>) -> String {
     o.as_deref().map(str::to_string).unwrap_or_default()
 }
 
-/// The dialog editing a plastic feature, filled from it.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// The dialog editing a plastic feature, filled from it; `frame` is that of the feature's component.
+pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let ss = &app.session;
+    // The feature keeps its point and its directions in the frame of its body. The dialog and the
+    // command take them where the design shows that body (#46137).
+    let frame = kind.face_body().map_or(*frame, |body| crate::dialogs_surface::shown_frame(ss, body, frame));
+    let shown = |d: Vec3| apply_vector(&frame, d);
     let mut extra = Map::new();
     let (pl, id, at): (Pl, &str, Vec3) = match kind {
         FeatureKind::Boss { position, direction, body, .. } => {
-            extra.insert("direction".into(), pt(direction.0));
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
@@ -473,14 +477,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             (Pl::simple_restore(kind)?, "plastic.lip", face.0)
         }
         FeatureKind::SnapFit { position, direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body } => {
-            extra.insert("direction".into(), pt(direction.0));
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            let dirs = hook_dirs(direction.0);
-            let h = dirs.iter().position(|(_, d)| d.dist(hook.0) < 1e-6);
+            let dirs = hook_dirs(shown(direction.0));
+            let catch = shown(hook.0);
+            let h = dirs.iter().position(|(_, d)| d.dist(catch) < 1e-6);
             if h.is_none() {
-                extra.insert("hook".into(), pt(hook.0));
+                extra.insert("hook".into(), pt(catch));
             }
             let f = Pl::SnapFit {
                 // None of the four listed (past their end): OK keeps the feature's own catch.
@@ -496,9 +501,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             (f, "plastic.snap_fit", position.0)
         }
         FeatureKind::Rest { position, direction, along, body, .. } => {
-            extra.insert("direction".into(), pt(direction.0));
+            extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(a) = along {
-                extra.insert("along".into(), pt(a.0));
+                extra.insert("along".into(), pt(shown(a.0)));
             }
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -515,7 +520,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     }
     // A pick that no longer finds its face keeps the stored point.
     if let Some(i) = inputs.first_mut().filter(|i| i.items.is_empty()) {
-        i.items = vec![Sel::Face { body: extra.get("body").and_then(Value::as_str).unwrap_or_default().to_string(), index: 0, point: at }];
+        i.items = vec![Sel::Face {
+            body: extra.get("body").and_then(Value::as_str).unwrap_or_default().to_string(),
+            index: 0,
+            point: apply_point(&frame, at),
+        }];
     }
     Some((Kind::Plastic(pl), inputs, extra))
 }

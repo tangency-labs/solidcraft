@@ -364,3 +364,63 @@ fn optional_field_hints_have_messages() {
         assert_ne!(ja.label(hint), hint, "`{hint}` has a Japanese message");
     }
 }
+
+/// #46137: Boss, Snap Fit, Rest and Dogbone keep their directions in the frame of their body. Edit
+/// Feature shows them where the design shows that body, in a part turned in the assembly and on a
+/// body turned inside its part, and OK without a change leaves the part as it was. By hand the plate
+/// with its boss is 40 x 30 x 4 + 25 pi x 8 mm3, with its rest 4800 + 20 x 12 x 5 mm3.
+#[test]
+fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
+    let snap = |hook: Value| json!({"position": [20, 15, 4], "hook": hook, "length": "12 mm", "thickness": "2 mm", "width": "6 mm", "catch_depth": "1 mm", "catch_length": "3 mm"});
+    let cases = [
+        ("plastic.boss", json!({"position": [20, 15, 4], "diameter": "10 mm", "height": "8 mm"}), Some(4800.0 + 200.0 * std::f64::consts::PI)),
+        ("plastic.snap_fit", snap(json!([0, 1, 0])), None),
+        ("plastic.snap_fit", snap(json!([0.6, 0.8, 0])), None),
+        ("plastic.rest", json!({"position": [20, 15, 4], "width": "12 mm", "length": "20 mm", "height": "5 mm", "along": [0, 1, 0]}), Some(6000.0)),
+        ("solid.dogbone", json!({"faces": [[15, 10, 2]], "diameter": "2 mm", "along": [0, 0, 1]}), None),
+    ];
+    for (command, mut params, by_hand) in cases {
+        params["body"] = json!("Block");
+        for placing in ["part turned", "body turned in its part"] {
+            let case = format!("{command} {params}, {placing}");
+            let mut app = app_with(&[
+                ("component.create", json!({"name": "Part", "grounded": false})),
+                ("solid.box", json!({"length": 40, "width": 30, "height": 4, "corner": [0, 0, 0], "body_name": "Block"})),
+            ]);
+            if command == "solid.dogbone" {
+                let pocket = json!({"length": 10, "width": 8, "height": 2, "corner": [10, 6, 2], "operation": "cut", "targets": ["Block"]});
+                app.run("solid.box", pocket).unwrap();
+            }
+            let id = app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+            app.run("component.activate", json!({"component": "root"})).unwrap();
+            if placing == "part turned" {
+                app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+            } else {
+                // A quarter turn about X: y goes up, z goes back.
+                let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+                std::sync::Arc::make_mut(&mut app.session.doc).body_offsets.insert("Block".into(), turn);
+                app.session.refresh();
+            }
+            // The feature's directions, and the volume of the part.
+            let state = |app: &mut SolveApp| -> (Vec<[f64; 3]>, f64) {
+                let kind = serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+                let list = ["direction", "hook", "along"].iter().filter_map(|k| kind.get(*k).filter(|v| !v.is_null()));
+                let directions = list.map(|v| [0, 1, 2].map(|i| v[i].as_f64().unwrap())).collect();
+                let measured = app.run("inspect.measure", json!({})).unwrap();
+                (directions, measured["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum())
+            };
+            let (directions, volume) = state(&mut app);
+            assert!(!directions.is_empty(), "{case}");
+            if let Some(by_hand) = by_hand {
+                assert!((volume - by_hand).abs() < 0.01, "{case}: {volume}");
+            }
+            app.edit_feature(id);
+            let d = app.dialog.take().unwrap_or_else(|| panic!("{case}: no dialog"));
+            crate::dialogs::run_dialog(&mut app, &d).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let (after, now) = state(&mut app);
+            let moved = directions.iter().flatten().zip(after.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9);
+            assert!(after.len() == directions.len() && !moved, "{case}: {directions:?} became {after:?}");
+            assert!((now - volume).abs() < 0.01, "{case}: {volume} became {now}");
+        }
+    }
+}
