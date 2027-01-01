@@ -545,6 +545,10 @@ const MAX_POINT_MAGNITUDE: f64 = 1e9;
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MotionStudyParams {
+    /// Appearance keys on the study clock. Omit to keep existing tracks.
+    #[serde(default)]
+    #[schemars(schema_with = "finish_schema")]
+    pub finish: Option<solidcraft_doc::motion_finish::Timeline>,
     /// A study to change, by id (a number) or name; left out, a new one is made.
     #[serde(default, deserialize_with = "some_study", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_ref_schema")]
@@ -572,6 +576,26 @@ pub struct MotionStudyParams {
     #[serde(default, deserialize_with = "study_params", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "study_params_schema")]
     pub params: Option<Vec<Value>>,
+}
+
+fn finish_schema(_: &mut SchemaGenerator) -> Schema {
+    let image = json!({"type":["integer","string"],"description":"Embedded canvas ID."});
+    json_schema!({"type":"object","additionalProperties":false,"required":["fps","tracks"],"properties":{
+        "fps":{"type":"number","minimum":1,"maximum":50},
+        "tracks":{"type":"array","maxItems":256,"items":{"type":"object","additionalProperties":false,"required":["owners","input"],"properties":{
+            "owners":{"type":"array","minItems":1,"maxItems":128,"items":{"type":"object","additionalProperties":false,"required":["feature","body"],
+                "properties":{"feature":{"type":"integer","minimum":1},"body":{"type":"string"},"decal":image.clone()}}},
+            "input":{"type":"string","enum":["base_color","roughness","emission_color","strength","mask","offset_x","offset_y","scale","angle","image"]},
+            "keys":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["step","value","curve"],"properties":{
+                "step":{"type":"integer","minimum":0},"curve":{"enum":["hold","linear","ease"]},
+                "value":{"oneOf":[{"type":"number"},{"type":"array","minItems":3,"maxItems":3,"items":{"type":"integer","minimum":0,"maximum":255}}]}
+            }}},
+            "sequence":{"type":"object","additionalProperties":false,"required":["start","fps","repeat","missing","images"],"properties":{
+                "start":{"type":"integer","minimum":0},"fps":{"type":"number","minimum":0.001,"maximum":240},"repeat":{"type":"boolean"},
+                "missing":{"enum":["error","hold","hide"]},"images":{"type":"array","minItems":1,"items":image}
+            }}
+        }}}
+    }})
 }
 
 fn some_joint_track<'de, D: Deserializer<'de>>(d: D) -> Result<Option<MotionStudyJointTrack>, D::Error> {
@@ -940,6 +964,9 @@ pub struct MotionStudies {
 /// A motion study, in the form `motion.study` takes its keys back unchanged.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MotionStudyInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "finish_schema")]
+    pub finish: Option<solidcraft_doc::motion_finish::Timeline>,
     pub id: u64,
     pub name: String,
     pub steps: u32,

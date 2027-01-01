@@ -10554,6 +10554,13 @@ impl Document {
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+        for timeline in self.assembly.studies.iter_mut().filter_map(|s| s.finish.as_mut()) {
+            for owner in timeline.tracks.iter_mut().flat_map(|t| &mut t.owners) {
+                if let Some(new) = renames.get(owner.body.as_str()) {
+                    owner.body = (*new).to_owned();
+                }
+            }
+        }
         // A rename need not evaluate the design again: the copies' sources have their new names at once.
         if self.copied_bodies.values().flatten().any(|name| renames.contains_key(name.as_str())) {
             for name in std::sync::Arc::make_mut(&mut self.copied_bodies).values_mut().flatten() {

@@ -460,7 +460,8 @@ pub(super) fn clone_assembly_with_joint_ids(
         if !old.keys.iter().any(|k| touched_joints.contains(&k.joint)) {
             continue;
         }
-        if old.keys.iter().all(|k| joints.contains_key(&k.joint)) {
+        // The copied study must never drive the source definitions or their image IDs.
+        if old.finish.is_none() && old.keys.iter().all(|k| joints.contains_key(&k.joint)) {
             let mut item = old.clone();
             item.id = next_id(&mut item_id)?;
             item.name = unique_name(&old.name, &mut study_names)?;

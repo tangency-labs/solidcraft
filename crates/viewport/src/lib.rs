@@ -62,6 +62,7 @@ pub use raster::render;
 pub use raster::render_picture;
 pub use raster::render_png;
 pub use raster::render_transparent;
+pub use raster::render_with_sheets;
 pub use raster::shade;
 pub use raster::unblend;
 pub use scene::EdgeSides;

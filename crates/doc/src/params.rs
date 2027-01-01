@@ -4317,6 +4317,7 @@ pub(crate) mod param_rows_tests {
         doc.set_text_param("caption", "width", None).unwrap();
         doc.set_param("height", "20 mm", None, None).unwrap();
         doc.assembly.studies.push(crate::motion::MotionStudy {
+            finish: None,
             id: 1,
             name: "S".into(),
             steps: 10,
@@ -4339,6 +4340,7 @@ pub(crate) mod param_rows_tests {
         doc.set_param("A", "10 mm", None, None).unwrap();
         doc.set_text_param("caption", "none", None).unwrap();
         doc.assembly.studies.push(crate::motion::MotionStudy {
+            finish: None,
             id: 1,
             name: "S".into(),
             steps: 10,
@@ -4774,6 +4776,7 @@ mod user_group_tests {
         doc.add_user_param("tag", "literal", Some("text"), None).unwrap();
         let study_id = doc.allocate_id().unwrap();
         doc.assembly.studies.push(crate::motion::MotionStudy {
+            finish: None,
             id: study_id,
             name: "Study".into(),
             steps: 10,
@@ -4836,6 +4839,7 @@ mod user_group_tests {
         let (mut d, a) = base_doc();
         let study_id = d.allocate_id().unwrap();
         d.assembly.studies.push(crate::motion::MotionStudy {
+            finish: None,
             id: study_id,
             name: "Study".into(),
             steps: 5,

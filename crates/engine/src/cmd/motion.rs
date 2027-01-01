@@ -139,7 +139,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "name?; study? (edit an existing one); steps? (timeline length, default 100); keys?: [{joint, index?, points: [[step, value], …], easings?, curves?, expressions?}] \
          (values: degrees for angles, mm for distances, or expressions; optional `expressions` matches `points` in length with `null` for plain numbers so `motion.list` keys round-trip unchanged; expressions naming parameters are kept and re-evaluated when parameters or configurations change); \
          remove_joint_track?: {joint: numeric id, index: degree of freedom} (remove a saved degree of freedom track from an existing study, mutually exclusive with keys); \
-         configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
+         finish?: {fps, tracks: [{owners: [{feature, body, decal?}], input, keys?: [{step, value, curve}], sequence?}]} (empty tracks clear the animation); configs?: [{step, config}] (step-keyed configuration switches); params?: [{step, name, value}] (step-keyed parameter overrides) \
          → study, name, steps, keys, warnings?: [string] (one for each key that asks a joint value for more than its limits allow: motion.play holds the value at the limit)",
         ),
     CommandSpec::new("motion.play", "Play Motion Study", crate::checked!("motion.play", play))
@@ -169,7 +169,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "study: id|name, or joint: id|name with from and to (degrees for angles, mm for distances, or expressions) and index?, or \
          view: id|name (an exploded view, coming apart from the assembled placement) with back? (default false; true: back together \
          too, exploded at the middle frame of an odd count); path: a .gif file, or a folder for PNG frames (frame-0001.png, \
-         frame-0002.png, …); samples? (frames, 2…1000; default the study's steps + 1, 100 for a joint, 41 for a view or 81 with \
+         frame-0002.png, …); png_range?: [first, last] (inclusive zero-based frames, keep other files); samples? (frames, 2…1000; default the study's steps + 1, 100 for a joint, 41 for a view or 81 with \
          back); width?, height? (16…4096 pixels, default 800 × 500); camera?: {target, yaw, pitch, roll?, distance, fov?, up?} \
          (ui.camera's reply; fields left out keep the default view: view.apply's camera, or the home view framing the model, for a \
          view both assembled and exploded); fps? (1…50, default 20); grid?, axes? (default true: the ground grid and the origin's \
@@ -1507,7 +1507,25 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("parameter key step {} exceeds study steps ({total_steps})", k.step)));
     }
     let eff_keys = if replaces_keys { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
+    let finish = match p.get("finish") {
+        Some(value) => {
+            let timeline: solidcraft_doc::motion_finish::Timeline = serde_json::from_value(value.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+            timeline.check(total_steps).map_err(|e| bad(cmd, e))?;
+            if !timeline.tracks.is_empty() {
+                let mut trial = s.doc.as_ref().clone();
+                timeline.apply(&mut trial, &s.model.state(), total_steps, 0., false).map_err(|e| bad(cmd, e))?;
+                Some(timeline)
+            } else {
+                None
+            }
+        }
+        None => cur_study.and_then(|m| m.finish.clone()),
+    };
+    if let Some(timeline) = &finish {
+        timeline.check(total_steps).map_err(|e| bad(cmd, e))?;
+    }
     let preview_study = MotionStudy {
+        finish: None,
         id: 0,
         name: given.clone().or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
         steps: total_steps,
@@ -1540,6 +1558,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let a = &mut doc.assembly;
     let out = match existing.and_then(|i| a.studies.get_mut(i)) {
         Some(m) => {
+            m.finish = finish;
             if let Some(n) = steps {
                 m.steps = n;
             }
@@ -1562,6 +1581,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "too many motion studies"));
             }
             let m = MotionStudy {
+                finish,
                 id,
                 name: given.unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
                 steps: steps.unwrap_or(100),
@@ -2426,12 +2446,17 @@ fn motion_plan(s: &Session, p: &Value, cmd: &str) -> Result<(usize, BTreeSet<(u6
             let n = (raw.steps as usize).saturating_add(1);
             let given = keyed(&m);
             let mut applier = StudyModelApplier::new(s);
+            let rate = p.get("fps").and_then(Value::as_f64);
             let cmd_name = cmd.to_string();
             (
                 n,
                 given,
                 Box::new(move |t, k, n| {
-                    let step = f64::from(raw.steps) * k as f64 / (n - 1) as f64;
+                    let step = if matches!(cmd_name.as_str(), "motion.export_animation" | "animation poses") {
+                        raw.output_step(k, n, rate)
+                    } else {
+                        f64::from(raw.steps) * k as f64 / (n - 1) as f64
+                    };
                     if k == 0 {
                         applier.reset();
                     }
@@ -2614,7 +2639,7 @@ fn study_info(s: &Session, m: &MotionStudy) -> MotionStudyInfo {
     }
     let configs = m.configs.iter().map(|c| StudyConfigKeyInfo { step: c.step, config: c.config.clone() }).collect();
     let params = m.params.iter().map(|p| StudyParamKeyInfo { step: p.step, name: p.name.clone(), value: p.value.clone() }).collect();
-    MotionStudyInfo { id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
+    MotionStudyInfo { finish: m.finish.clone(), id: m.id, name: m.name.clone(), steps: m.steps, keys, configs, params, errors }
 }
 
 fn delete_study(s: &mut Session, p: &Value) -> Result<Value> {

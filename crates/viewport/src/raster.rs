@@ -119,7 +119,22 @@ pub fn render(scene: &Scene, cam: &Camera, w: usize, h: usize) -> Canvas {
 /// scene's own background.
 fn render_full_canvas(scene: &Scene, cam: &Camera, w: usize, h: usize, background: (Rgb, Rgb), middle: Option<Rgb>) -> Canvas {
     let (w, h) = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
-    render_over::<true>(scene, cam, [w, h], 0..h, background, middle, None)
+    render_over::<true>(scene, cam, [w, h], 0..h, background, middle, None, None)
+}
+
+/// Draw display sheets with an unlit colour at the visible world point. The
+/// ordinary depth, perspective, clipping and antialiasing rules still apply.
+/// Transparent output is straight RGBA, as in `render_transparent`.
+pub fn render_with_sheets(scene: &Scene, cam: &Camera, w: usize, h: usize, sample: &dyn Fn(usize, Vec3) -> Option<[f64; 3]>) -> Canvas {
+    let (w, h) = (w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM));
+    let draw = |background, middle| render_over::<true>(scene, cam, [w, h], 0..h, background, middle, None, Some(sample));
+    if !scene.transparent {
+        return draw(scene.background.unwrap_or((Rgb(236, 240, 245), Rgb(205, 212, 222))), scene.background_middle);
+    }
+    let black = draw((Rgb(0, 0, 0), Rgb(0, 0, 0)), None);
+    let mut out = draw((Rgb(255, 255, 255), Rgb(255, 255, 255)), None);
+    unblend(&mut out.rgba, &black.rgba);
+    out
 }
 
 /// The same screen coverage, depth tests and section caps are used for shaded pictures and for
@@ -132,6 +147,7 @@ fn render_over<const DRAW: bool>(
     (top, bot): (Rgb, Rgb),
     middle: Option<Rgb>,
     mut coverage: Option<&mut CoverageTile<'_>>,
+    sheets: Option<&dyn Fn(usize, Vec3) -> Option<[f64; 3]>>,
 ) -> Canvas {
     let (sw, sh) = (w * SS, h * SS);
     let (first_row, end_row) = (rows.start * SS, rows.end * SS);
@@ -418,6 +434,12 @@ fn render_over<const DRAW: bool>(
                             let n = (ns[0] * p0 + ns[1] * p1 + ns[2] * p2).normalized().unwrap_or(Vec3::Z);
                             if cut {
                                 c.put(x, y, cap_color(x, y, base, exit.map_or(0, |(_, k)| k), (tint, turned)), 1.0);
+                                continue;
+                            }
+                            if !sm.closed
+                                && let Some(rgb) = sheets.and_then(|sample| sample(mesh_index, at))
+                            {
+                                c.put(x, y, rgb, 1.);
                                 continue;
                             }
                             let mut col = light.shade(n, base);

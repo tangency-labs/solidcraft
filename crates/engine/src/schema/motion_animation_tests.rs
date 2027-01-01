@@ -43,6 +43,21 @@ fn out_dir(test: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn png_ranges_are_inclusive_bounded_and_only_for_png() {
+    let parse = |path: &str, range: Value| {
+        serde_json::from_value::<ExportAnimationParams>(json!({"study":"Display","path":path,"samples":48,"png_range":range}))
+    };
+    assert_eq!(parse("frames", json!([12, 12])).unwrap().png_range, Some([12, 12]));
+    assert_eq!(parse("frames", json!([12, 47])).unwrap().png_range, Some([12, 47]));
+    for bad in [json!([12]), json!([0, 48]), json!([13, 12]), json!([-1, 11]), json!([0, 12, 24])] {
+        assert!(parse("frames", bad).is_err());
+    }
+    for file in ["clip.gif", "clip.apng"] {
+        assert!(parse(file, json!([12, 47])).is_err());
+    }
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     let keys = [
         "axes",
@@ -59,6 +74,7 @@ fn schemas_and_the_key_check_agree() {
         "index",
         "joint",
         "path",
+        "png_range",
         "samples",
         "study",
         "to",

@@ -425,6 +425,9 @@ pub struct StudyParamKey {
 /// A motion study: a timeline of `steps` steps along which joints follow their keys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MotionStudy {
+    /// Omitted for existing studies and studies with no keyed appearance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<crate::motion_finish::Timeline>,
     pub id: u64,
     pub name: String,
     pub steps: u32,
@@ -436,6 +439,16 @@ pub struct MotionStudy {
 }
 
 impl MotionStudy {
+    /// Camera, joints and finish inputs share one clock. Retiming the output
+    /// leaves the original key times in seconds intact.
+    pub fn output_step(&self, frame: usize, samples: usize, fps: Option<f64>) -> f64 {
+        let last = f64::from(self.steps);
+        if let Some(t) = &self.finish {
+            return (frame as f64 * t.fps / fps.unwrap_or(t.fps)).clamp(0., last);
+        }
+        last * frame as f64 / samples.saturating_sub(1).max(1) as f64
+    }
+
     /// Whether this study keys configuration switches or parameter overrides alongside/instead of joints.
     pub fn has_model_keys(&self) -> bool {
         !self.configs.is_empty() || !self.params.is_empty()
@@ -470,6 +483,78 @@ pub struct ExplodedView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finish_clock_is_random_access_and_round_trips() {
+        use crate::ids::ObjectId;
+        use crate::motion_finish::{Curve, Input, Key, Missing, Owner, Sequence, Timeline, Track, Value};
+        let old = serde_json::json!({"id":1, "name":"LED", "steps":47, "keys":[]});
+        let mut study: MotionStudy = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&study).unwrap(), old);
+        let lamp = Owner { feature: 2, body: "Lamp".into(), decal: None };
+        let mut track = Track {
+            owners: vec![lamp.clone()],
+            input: Input::Strength,
+            keys: vec![
+                Key { step: 0, value: Value::Number(0.), curve: Curve::Linear },
+                Key { step: 24, value: Value::Number(4.), curve: Curve::Linear },
+            ],
+            sequence: None,
+        };
+        let mut seq = Sequence { start: 0, fps: 12., repeat: false, missing: Missing::Error, images: (1..=24).map(ObjectId::numbered).collect() };
+        let display =
+            Track { owners: vec![Owner { decal: Some(seq.images[0]), ..lamp }], input: Input::Image, keys: vec![], sequence: Some(seq.clone()) };
+        let timeline = Timeline { fps: 24., tracks: vec![track.clone(), display] };
+        timeline.check(47).unwrap();
+        study.finish = Some(timeline);
+        let data = serde_json::to_value(&study).unwrap();
+        assert_eq!(serde_json::from_value::<MotionStudy>(data).unwrap(), study);
+        for k in [24, 0, 12].into_iter().chain((0..48).rev()) {
+            let at = study.output_step(k, 48, Some(24.));
+            assert_eq!(seq.index(at, 24.), Some(k / 2));
+            let Some(Value::Number(strength)) = track.sample(at) else { panic!("expected strength") };
+            assert!((strength - k.min(24) as f64 / 6.).abs() < 1e-12);
+        }
+        let at = study.output_step(15, 60, Some(30.));
+        assert_eq!(track.sample(at), Some(Value::Number(2.)));
+        assert_eq!(seq.index(at, 24.), Some(6));
+        seq.start = 2;
+        assert_eq!(seq.index(1., 24.), None);
+        assert_eq!(seq.index(50., 24.), Some(23));
+        seq.repeat = true;
+        assert_eq!(seq.index(50., 24.), Some(0));
+        track.keys[0].curve = Curve::Hold;
+        assert_eq!(track.sample(23.9), Some(Value::Number(0.)));
+        assert_eq!(track.sample(24.), Some(Value::Number(4.)));
+        track.keys[0].curve = Curve::Ease;
+        assert_eq!(track.sample(6.), Some(Value::Number(0.625)));
+        track.input = Input::EmissionColor;
+        track.keys[0].value = Value::Color([0; 3]);
+        track.keys[1].value = Value::Color([255; 3]);
+        assert_eq!(track.sample(12.), Some(Value::Color([188; 3])));
+    }
+
+    #[test]
+    fn finish_keys_reject_wrong_types_domains_and_duplicate_bindings() {
+        use crate::motion_finish::{Timeline, Value};
+        let mut data = serde_json::json!({"fps":24,"tracks":[{"owners":[{"feature":9,"body":"Lamp"}],"input":"roughness",
+            "keys":[{"step":0,"curve":"linear","value":0.4}]}]});
+        let mut t: Timeline = serde_json::from_value(data.clone()).unwrap();
+        t.check(47).unwrap();
+        data["tracks"][0]["shader"] = serde_json::json!("untrusted");
+        assert!(serde_json::from_value::<Timeline>(data).is_err());
+        t.tracks.push(t.tracks[0].clone());
+        assert!(t.check(47).is_err());
+        t.tracks.pop();
+        let k = t.tracks[0].keys[0];
+        t.tracks[0].keys.push(k);
+        assert!(t.check(47).is_err());
+        t.tracks[0].keys.pop();
+        for bad in [Value::Number(1.1), Value::Number(f64::NAN), Value::Color([0; 3])] {
+            t.tracks[0].keys[0].value = bad;
+            assert!(t.check(47).is_err());
+        }
+    }
 
     #[test]
     fn keys_interpolate_and_hold() {
@@ -572,7 +657,15 @@ mod tests {
 
         // Adding the study referencing `stroke` and local `t`: `used_params` includes `stroke` (via curve_exprs)
         // and parameter renaming skips local `t` on curves, while blocking renames to `t`/`step` when referenced.
-        doc.assembly.studies.push(MotionStudy { id: 1, name: "S".into(), steps: 10, keys: vec![curve_key], configs: Vec::new(), params: Vec::new() });
+        doc.assembly.studies.push(MotionStudy {
+            finish: None,
+            id: 1,
+            name: "S".into(),
+            steps: 10,
+            keys: vec![curve_key],
+            configs: Vec::new(),
+            params: Vec::new(),
+        });
         assert!(doc.rename_param("t", "thick").is_ok());
         assert_eq!(doc.assembly.studies[0].keys[0].curve(0), Some("stroke * t^2 + step"));
         assert!(doc.rename_param("stroke", "travel").is_ok());
@@ -596,6 +689,7 @@ mod tests {
         assert!(saved.get("params").is_none());
 
         let study = MotionStudy {
+            finish: None,
             id: 2,
             name: "Modes".into(),
             steps: 20,

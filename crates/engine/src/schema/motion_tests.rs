@@ -21,7 +21,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ContactNoParams>(), &[]);
     assert_keys(input_schema_for::<ContactCreateParams>(), &["name", "occurrences"]);
     assert_keys(input_schema_for::<ContactEditParams>(), &["delete", "name", "occurrences", "set", "suppressed"]);
-    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "keys", "name", "params", "remove_joint_track", "steps", "study"]);
+    assert_keys(input_schema_for::<MotionStudyParams>(), &["configs", "finish", "keys", "name", "params", "remove_joint_track", "steps", "study"]);
     assert_keys(input_schema_for::<MotionListParams>(), &[]);
     assert_keys(input_schema_for::<MotionStudyDeleteParams>(), &["study"]);
     assert_keys(input_schema_for::<ExplodeCreateParams>(), &["moves", "name", "scale"]);

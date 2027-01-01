@@ -1,4 +1,6 @@
 //! Selection-following appearance editor. All mutations use the appearance registry.
+#[path = "finish_keys.rs"]
+mod finish_keys;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, dialogs_appearance, ui_kit};
 use serde_json::{Value, json};
@@ -11,6 +13,7 @@ use ui_kit::LookStep;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
+    keys: finish_keys::Editor,
     selection: Vec<Sel>,
     mode: usize,
     pick_mode: usize,
@@ -396,6 +399,9 @@ pub(in crate::render_workspace) fn controls(app: &mut SolveApp, ui: &mut egui::U
         None
     };
     ui_kit::settings_form(ui, t.form_label_width + t.space_8, |ui| super::materials::selection_controls(app, ui, body));
+    if let Some(name) = body {
+        ui_kit::settings_form(ui, t.form_label_width + t.space_8, |ui| finish_keys::show(app, ui, name, &mut view.keys));
+    }
     // Resource forms keep their existing explicit prepare/review/apply flow until
     // the Surfaces and references editor owns them. They never duplicate optics.
     let resource_kinds = ["surfaces", "materials", "selene_appearances", "physical_profiles"];
