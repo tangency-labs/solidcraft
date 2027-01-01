@@ -3,7 +3,7 @@
 //! The joint solver, mass properties and URDF export see the record as those rigid joints
 //! ([`Document::rigid_group_joints`]); the joint list shows it as one row.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -89,10 +89,9 @@ impl Document {
     /// The other rigid groups that hold something inside `group`'s component (an assembly imported
     /// into an import), innermost first: `component.unlock` refuses `group`'s while one is left.
     fn rigid_groups_inside(&self, group: &RigidGroup) -> Vec<&RigidGroup> {
-        let holds_inside = |g: &RigidGroup| {
-            let mut held = self.occurrences.iter().filter(|o| o.parent != 0 && g.members.contains(&o.id));
-            held.any(|o| self.component_within(o.parent, group.component))
-        };
+        let parents: BTreeMap<_, _> = self.occurrences.iter().filter(|o| o.parent != 0).map(|o| (o.id, o.parent)).collect();
+        let holds_inside =
+            |g: &RigidGroup| g.members.iter().filter_map(|id| parents.get(id)).any(|&parent| self.component_within(parent, group.component));
         let mut inside: Vec<&RigidGroup> = self.assembly.rigid_groups.iter().filter(|g| g.id != group.id && holds_inside(g)).collect();
         let all = inside.clone();
         inside.sort_by_cached_key(|g| std::cmp::Reverse(all.iter().filter(|other| self.component_within(g.component, other.component)).count()));
