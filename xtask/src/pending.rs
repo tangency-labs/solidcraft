@@ -1,12 +1,12 @@
-//! Pending files: one file per change for what many pull requests add to, folded on `main`.
+//! Pending files: one file per change for what many pull requests add to, folded for each release.
 //!
 //! - `assets/locales/pending/<slug>.json`: `{"<locale>": {"<id>": "<text>"}}`, folded into the
 //!   catalogs (`assets/locales/<locale>.json`, sorted as `cargo xtask lists` expects).
 //!   An id the shared catalogs (`crates/ui-text/locales/<locale>.json`) already have is refused too.
 //! - `attribution/pending/<slug>.md`: rows of the ATTRIBUTION.md files table, appended to it.
 //!
-//! `cargo xtask fold-pending` folds and deletes them (the Generated files workflow runs it on
-//! `main`); `check_*` is what `cargo xtask lists`, `i18n` and `assets` run on every pull request.
+//! `cargo xtask fold-pending` folds and deletes them (for each release, docs/releasing.md);
+//! `check_*` is what `cargo xtask lists`, `i18n` and `assets` run on every pull request.
 //! Both read `README.md` in each folder as documentation, never as a pending file.
 
 use std::collections::BTreeMap;
