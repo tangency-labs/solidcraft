@@ -1641,6 +1641,11 @@ requires the Join section-gap bound `2 o tan(a/2)` to be below the body's inters
 where `o` is the solver's largest absolute support offset and `a` the tangent-plane angle. The
 angular budget is also capped by the solver's angle tolerance.
 
+Such a wall that goes right round its axis is continued past every corner of the blend, not only those at
+the notch: where the axis leans along the edge, those can all lie higher on it than the blend's foot. Of a
+wall that is part of a turn only the corners at that end count, since the far ones can make it grow round
+its axis. Test: `blend_room.rs` `a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge`.
+
 For concave overflow the added material ends flush with the continued cliff face, keeping the
 original cliff edge, the default of T-FLEX on Parasolid [52]. A concave chamfer can touch a sharp
 rim tangentially where its planar support ends. Its strips share their section on the continued

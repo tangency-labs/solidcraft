@@ -1,0 +1,1 @@
+blend: a ray hit clamped onto a face boundary now classifies on that boundary edge or vertex (#43478)

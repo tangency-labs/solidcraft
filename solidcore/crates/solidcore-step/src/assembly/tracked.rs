@@ -11,28 +11,33 @@
 //! part of the surface the edge is on even where another part of it passes within a few
 //! hundredths of a millimetre.
 //!
-//! Only a use whose pcurve lies [`FAR`] off its edge is made again, and only when the followed
-//! pcurve lies nearer it. It is followed from whichever of the kernel's ends lies on the edge's
+//! Only a use whose pcurve lies beyond the edge's tolerance and the fitting floor is made again,
+//! and only when the followed pcurve lies nearer it. It is followed from whichever of the kernel's ends lies on the edge's
 //! part of the surface, and its other end is put on its neighbour's; the loop's uses after it are
 //! then moved by whole periods to run on from it ([`align`]). Each piece is a cubic Hermite spline through the followed parameters and the slopes the
 //! surface's derivatives give (the edge's velocity taken into parameters by least squares),
 //! halved until its middle lies no farther from the edge than the nearest point of the surface
-//! does, within [`FIT`] (or than its ends do: the kernel's ends may lie a little off the edge).
+//! does, within the smaller of [`FIT`] and a share of the edge's tolerance (or than its ends do: the kernel's ends may lie a little off the edge).
 
 use crate::kernel::{CurveEval, SurfaceEval};
 use crate::vec::Vec3Geom as _;
 use solidcore_ops::pcurve;
 use solidcore_record::Vec3;
-use solidcore_record::brep::{Curve2, Surface as BSurface};
+use solidcore_record::brep::{Curve as BCurve, Curve2, Surface as BSurface};
+use std::cell::Cell;
 
 use super::{EDGE_GAP_SAMPLES, EdgeB, MAX_SPLINE_POINTS, R};
 use solidcore::math::det;
 
-/// How far (mm) a pcurve's surface lies off its edge before it is made again.
-const FAR: f64 = 0.1;
-/// How much farther (mm) than the surface's nearest point to the edge a piece's middle may lie.
+/// Maximum distance (mm) beyond the nearest point that a fitted piece may lie.
 const FIT: f64 = 1e-3;
-/// The pieces the edge is first followed in.
+/// The threshold for the original evenly spaced samples.
+const FAR: f64 = 0.1;
+/// Bound the number of Newton steps spent on one trim, including both directions.
+const MAX_WALK_STEPS: usize = 8192;
+/// Limit additional knot stops and samples for a single trim.
+const MAX_KNOT_STOPS: usize = 128;
+/// The minimum pieces the edge is first followed in, in addition to its knot spans.
 const FIRST_PIECES: usize = 64;
 /// The most nodes a followed pcurve has, and the most times a piece is halved.
 const MAX_NODES: usize = 1024;
@@ -85,27 +90,59 @@ fn at(on: &SurfaceEval, q: [f64; 2]) -> Option<Vec3> {
     on.point(fold(on, q))
 }
 
-/// How far the surface at `pc` lies off the edge, over the samples the record check takes.
-fn gap(on: &SurfaceEval, curve: &CurveEval, pc: &Curve2, [t0, t1]: [f64; 2]) -> f64 {
-    let mut worst = 0.0f64;
-    for k in 0..=EDGE_GAP_SAMPLES {
-        let t = if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * (k as f64 / EDGE_GAP_SAMPLES as f64) };
-        if let (Some(q), Some(p)) = (pcurve::eval(pc, t), curve.point(t))
+/// The largest gaps at the original samples and within short knot spans.
+#[derive(Clone, Copy)]
+struct Gaps {
+    even: f64,
+    short: f64,
+}
+
+/// How far the surface at `pc` lies off the edge. The original samples retain
+/// their original threshold; extra samples catch mismatches in short spans.
+fn gap(on: &SurfaceEval, curve: &CurveEval, record: &BCurve, pc: &Curve2, [t0, t1]: [f64; 2]) -> Gaps {
+    let pc_eval = solidcore_convert::curve2(pc).evaluator();
+    let measure = |t| {
+        if let (Some(q), Some(p)) = (pc_eval.as_ref().and_then(|c| c.eval(t)), curve.point(t))
             && let Some(s) = at(on, q)
         {
-            worst = worst.max(s.dist(p));
+            return s.dist(p);
+        }
+        0.0
+    };
+    let even = (0..=EDGE_GAP_SAMPLES)
+        .map(|k| measure(if k == EDGE_GAP_SAMPLES { t1 } else { t0 + (t1 - t0) * k as f64 / EDGE_GAP_SAMPLES as f64 }))
+        .fold(0.0f64, f64::max);
+    let mut knots = vec![t0, t1];
+    if let BCurve::Spline { knots: ks, .. } | BCurve::RationalSpline { knots: ks, .. } = record {
+        knots.extend(ks.iter().copied().filter(|t| *t > t0 && *t < t1).take(MAX_KNOT_STOPS + 1));
+    }
+    let (Curve2::Spline { knots: ks, .. } | Curve2::RationalSpline { knots: ks, .. }) = pc;
+    knots.extend(ks.iter().copied().filter(|t| *t > t0 && *t < t1).take(MAX_KNOT_STOPS + 1));
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    let mut short = 0.0f64;
+    if knots.len() <= MAX_KNOT_STOPS + 2 {
+        for w in knots.windows(2) {
+            if let [a, b] = w
+                && *b - *a < (t1 - t0) / EDGE_GAP_SAMPLES as f64
+            {
+                for f in [0.0, 0.25, 0.5, 0.75] {
+                    short = short.max(measure(*a + f * (*b - *a)));
+                }
+            }
         }
     }
-    worst
+    Gaps { even, short }
 }
 
 /// The nearest point of the surface to `p` found from the parameters `from` by Gauss-Newton steps
 /// (each at most [`LONGEST_STEP`] long, kept in the surface's box), and how far it lies from `p`:
 /// the one nearest `from`, not the nearest of the whole surface.
-fn near(on: &SurfaceEval, p: Vec3, from: [f64; 2]) -> Option<([f64; 2], f64)> {
+fn near(on: &SurfaceEval, p: Vec3, from: [f64; 2], steps: &Cell<usize>) -> Option<([f64; 2], f64)> {
     let domain = on.domain();
     let mut q = from;
     for _ in 0..NEWTON_STEPS {
+        steps.set(steps.get().checked_sub(1)?);
         let f = fold(on, q);
         let (s, su, sv) = on.derivs(f[0], f[1])?;
         let r = p - s;
@@ -168,10 +205,12 @@ fn between(a: &Node, b: &Node, s: f64) -> [f64; 2] {
     [hermite([a.q[0], b.q[0]], [h * a.m[0], h * b.m[0]], s), hermite([a.q[1], b.q[1]], [h * a.m[1], h * b.m[1]], s)]
 }
 
-/// The surface and the edge the pcurve is followed along.
+/// The surface, edge, and allowed fitting error for a followed pcurve.
 struct Walk<'s> {
+    fit: f64,
     on: &'s SurfaceEval,
     curve: &'s CurveEval,
+    steps: &'s Cell<usize>,
 }
 
 impl Walk<'_> {
@@ -179,7 +218,7 @@ impl Walk<'_> {
     /// mm of on the surface.
     fn node(&self, t: f64, hint: [f64; 2], reach: f64) -> Option<Node> {
         let p = self.curve.point(t)?;
-        let (q, off) = near(self.on, p, hint)?;
+        let (q, off) = near(self.on, p, hint, self.steps)?;
         if off > NODE_OFF || at(self.on, q)?.dist(at(self.on, hint)?) > reach {
             return None;
         }
@@ -191,6 +230,9 @@ impl Walk<'_> {
     /// step from where the slope predicts, or in halves where that lies too far off the part of
     /// the surface the edge is on.
     fn advance(&self, prev: Node, t: f64, depth: u32) -> Option<Vec<Node>> {
+        if self.steps.get() == 0 {
+            return None;
+        }
         let h = t - prev.t;
         let hint = [prev.q[0] + h * prev.m[0], prev.q[1] + h * prev.m[1]];
         let reach = REACH_SHARE * self.curve.point(prev.t)?.dist(self.curve.point(t)?) + REACH_MORE;
@@ -209,6 +251,9 @@ impl Walk<'_> {
 
     /// The nodes after `a` up to and with `b`, halving until each piece fits.
     fn pieces(&self, a: Node, b: Node, depth: u32, out: &mut Vec<Node>) -> Option<()> {
+        if self.steps.get() == 0 {
+            return None;
+        }
         let h = b.t - a.t;
         let mut fits = true;
         for s in [0.25, 0.5, 0.75] {
@@ -216,8 +261,11 @@ impl Walk<'_> {
             let hq = between(&a, &b, s);
             let p = self.curve.point(t)?;
             let on = at(self.on, hq)?.dist(p);
-            let nearest = near(self.on, p, hq).map_or(on, |(_, d)| d);
-            if on > nearest.max(a.off).max(b.off) + FIT {
+            let nearest = near(self.on, p, hq, self.steps).map_or(on, |(_, d)| d);
+            if self.steps.get() == 0 {
+                return None;
+            }
+            if on > nearest.max(a.off).max(b.off) + self.fit {
                 fits = false;
                 break;
             }
@@ -240,22 +288,51 @@ impl Walk<'_> {
 /// The pcurve of the edge on `curve` over `interval`, followed along the surface from the start
 /// of `seed` (the kernel's), or `None` where the edge cannot be followed or ends elsewhere than
 /// `seed` does.
-fn followed(on: &SurfaceEval, curve: &CurveEval, interval: [f64; 2], seed: &Curve2, meets: [Option<[f64; 2]>; 2], backward: bool) -> Option<Curve2> {
+fn followed(
+    on: &SurfaceEval,
+    curve: &CurveEval,
+    interval: [f64; 2],
+    seed: &Curve2,
+    meets: [Option<[f64; 2]>; 2],
+    backward: bool,
+    fit: f64,
+    record: &BCurve,
+    steps: &Cell<usize>,
+) -> Option<Curve2> {
     let [t0, t1] = interval;
     if !(t1 > t0) {
         return None;
     }
-    let walk = Walk { on, curve };
+    let walk = Walk { on, curve, fit, steps };
     // The edge is followed from the end of the kernel's pcurve that is on the right part of the
     // surface: tried from its start, then from its end (the start may lie on the wrong one of two
     // sheets a few hundredths of a millimetre apart).
-    let (anchor_t, far_t, sign) = if backward { (t1, t0, -1.0) } else { (t0, t1, 1.0) };
+    let (anchor_t, far_t) = if backward { (t1, t0) } else { (t0, t1) };
     let q0 = pcurve::eval(seed, anchor_t)?;
     let first = Node { t: anchor_t, q: q0, m: slope(on, curve, anchor_t, q0)?, off: at(on, q0)?.dist(curve.point(anchor_t)?) };
     let mut coarse = vec![first];
     let mut prev = first;
-    for i in 1..=FIRST_PIECES {
-        let t = if i == FIRST_PIECES { far_t } else { anchor_t + sign * (t1 - t0) * (i as f64 / FIRST_PIECES as f64) };
+    let mut stops: Vec<f64> =
+        (1..=FIRST_PIECES).map(|i| if i == FIRST_PIECES { t1 } else { t0 + (t1 - t0) * (i as f64 / FIRST_PIECES as f64) }).collect();
+    let even_stops = stops.clone();
+    if let BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } = record {
+        stops.extend(knots.iter().copied().filter(|t| *t > t0 && *t < t1).take(MAX_KNOT_STOPS + 1));
+    }
+    let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) = seed;
+    stops.extend(knots.iter().copied().filter(|t| *t > t0 && *t < t1).take(MAX_KNOT_STOPS + 1));
+    stops.sort_by(f64::total_cmp);
+    stops.dedup();
+    // Dense knot vectors used to be followed at the even stops. Keep that
+    // behavior when the additional knots would consume the walk's budget.
+    if stops.len() > FIRST_PIECES + MAX_KNOT_STOPS {
+        stops = even_stops;
+    }
+    if backward {
+        stops.pop();
+        stops.reverse();
+        stops.push(t0);
+    }
+    for t in stops {
         let more = walk.advance(prev, t, 0)?;
         for n in more {
             prev = n;
@@ -420,7 +497,9 @@ fn jumps(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &[Curve2]) -> R<Vec<
 fn install(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &mut [Curve2], k: usize, again: Curve2) -> R<bool> {
     let kept = pcs.to_vec();
     let was = jumps(periods, l, pcs)?;
-    let Some(slot) = pcs.get_mut(k) else { return Ok(false) };
+    let Some(slot) = pcs.get_mut(k) else {
+        return Ok(false);
+    };
     *slot = again;
     align(periods, l, pcs, k)?;
     if jumps(periods, l, pcs)?.iter().zip(&was).any(|(now, before)| *now && !*before) {
@@ -432,13 +511,41 @@ fn install(periods: [Option<f64>; 2], l: &[(u32, bool)], pcs: &mut [Curve2], k: 
     Ok(true)
 }
 
-/// The pcurves of a spline face's uses (`pcs`, in the order of `edge_loops`) that lie [`FAR`] off
-/// their edges, made again where following the edge brings them nearer it: how many were.
+/// A followed trim must pass the same 2D spline validity tests used by the
+/// body checker. In particular, tiny parameter spans can create slow points
+/// even when the sampled spatial gap is small.
+fn valid_followed(pc: &Curve2, kernel: &solidcore::Kernel) -> bool {
+    use solidcore::geom::assert_array::{AssertArray, ObjectKey};
+    use solidcore::nurbs::b_spline_curve::p1::BSplineCurve;
+    use solidcore::nurbs::math::{CPoint, NOW, NOZ};
+    let Curve2::Spline { knots, points } = pc else {
+        return false;
+    };
+    let Some(n) = points.len().checked_sub(1) else {
+        return false;
+    };
+    let Some(m) = knots.len().checked_sub(1) else {
+        return false;
+    };
+    let Some(degree) = m.checked_sub(n + 1) else {
+        return false;
+    };
+    let control: Vec<_> = points.iter().map(|p| CPoint::new(p[0], p[1], NOZ, NOW)).collect();
+    let Ok(curve) = BSplineCurve::from_data(2, n, m, degree, &control, knots) else {
+        return false;
+    };
+    let mut reports = AssertArray::new();
+    matches!(curve.assert_valid(kernel, Some(&mut reports), true, ObjectKey(0)), Ok(true)) && reports.is_empty()
+}
+
+/// The pcurves of a spline face's uses (`pcs`, in the order of `edge_loops`) are made again
+/// where following the edge brings them nearer to it. Returns the number made.
 ///
 /// # Errors
 /// An edge or surface that cannot be evaluated.
 pub(super) fn retrack(surface: &BSurface, edges: &[EdgeB], edge_loops: &[Vec<(u32, bool)>], pcs: &mut [Vec<Curve2>]) -> R<usize> {
     let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
+    let kernel = solidcore::Kernel::default();
     let mut made = 0;
     for (l, loop_pcs) in edge_loops.iter().zip(pcs.iter_mut()) {
         let n = l.len();
@@ -452,8 +559,8 @@ pub(super) fn retrack(surface: &BSurface, edges: &[EdgeB], edge_loops: &[Vec<(u3
                 None => (&edge.curve, edge.interval),
             };
             let eval = CurveEval::new(curve).map_err(|m| m.to_string())?;
-            let off = gap(&on, &eval, &pc, interval);
-            if !(off > FAR) {
+            let off = gap(&on, &eval, curve, &pc, interval);
+            if !(off.even > FAR || off.short > edge.tolerance.max(FIT)) {
                 continue;
             }
             // Where the uses next to this one end and start, as ends of this pcurve.
@@ -467,12 +574,21 @@ pub(super) fn retrack(surface: &BSurface, edges: &[EdgeB], edge_loops: &[Vec<(u3
                 if forward { [before, next] } else { [next, before] }
             };
             let mut best: Option<(f64, Curve2)> = None;
+            let steps = Cell::new(MAX_WALK_STEPS);
             for backward in [false, true] {
-                if let Some(again) = followed(&on, &eval, interval, &pc, meets, backward) {
-                    let g = gap(&on, &eval, &again, interval);
-                    if g < off && best.as_ref().is_none_or(|(b, _)| g < *b) {
-                        best = Some((g, again));
+                if let Some(again) = followed(&on, &eval, interval, &pc, meets, backward, FIT, curve, &steps) {
+                    let g = gap(&on, &eval, curve, &again, interval);
+                    let score = g.even.max(g.short);
+                    if steps.get() > 0
+                        && score < off.even.max(off.short)
+                        && best.as_ref().is_none_or(|(b, _)| score < *b)
+                        && valid_followed(&again, &kernel)
+                    {
+                        best = Some((score, again));
                     }
+                }
+                if steps.get() == 0 {
+                    break;
                 }
             }
             if let Some((_, again)) = best
@@ -495,6 +611,109 @@ mod tests {
         Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![a, b] }
     }
 
+    /// A short initial knot span carries a different parameter speed from the rest of the edge.
+    /// Even samples miss the mismatch, although the edge itself lies exactly on the patch.
+    #[test]
+    fn retracks_a_parameter_mismatch_inside_a_short_knot_span() {
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let curve = BCurve::Spline {
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.01, 0.01, 0.01, 1.0, 1.0, 1.0, 1.0],
+            points: [0.0, 0.0001, 0.0002, 0.01, 0.34, 0.67, 1.0].into_iter().map(|x| [x, 0.0, 0.0]).collect(),
+        };
+        let on = SurfaceEval::new(&surface).unwrap();
+        let eval = CurveEval::new(&curve).unwrap();
+        let seed = line([0.0, 0.0], [1.0, 0.0]);
+        assert!(gap(&on, &eval, &curve, &seed, [0.0, 1.0]).short > 0.001);
+        let edge = EdgeB {
+            curve: curve.clone(),
+            interval: [0.0, 1.0],
+            vertices: [0, 1],
+            tolerance: 0.0001,
+            pcurve_tolerance: 0.0001,
+            form: None,
+            origin: None,
+        };
+        let mut pcs = vec![vec![seed]];
+        assert_eq!(retrack(&surface, &[edge], &[vec![(0, true)]], &mut pcs).unwrap(), 1);
+        let repaired = gap(&on, &eval, &curve, &pcs[0][0], [0.0, 1.0]);
+        assert!(repaired.even.max(repaired.short) < 0.001);
+    }
+
+    /// An already matching pcurve is kept.
+    #[test]
+    fn keeps_a_pcurve_within_the_edge_tolerance() {
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let edge = EdgeB {
+            curve: BCurve::Line { start: [0.0, 0.0, 0.0], end: [1.0, 0.0, 0.0] },
+            interval: [0.0, 1.0],
+            vertices: [0, 1],
+            tolerance: 0.0001,
+            pcurve_tolerance: 0.0001,
+            form: None,
+            origin: None,
+        };
+        let seed = line([0.0, 0.0], [1.0, 0.0]);
+        let mut pcs = vec![vec![seed.clone()]];
+        assert_eq!(retrack(&surface, &[edge], &[vec![(0, true)]], &mut pcs).unwrap(), 0);
+        assert_eq!(pcs[0][0], seed);
+    }
+
+    /// A densely knotted edge still gets the original 64-stop repair.
+    #[test]
+    fn dense_edges_fall_back_to_even_stops() {
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let count = 1100;
+        let mut knots = vec![0.0];
+        knots.extend((0..=count).map(|i| i as f64 / count as f64));
+        knots.push(1.0);
+        let curve = BCurve::Spline { knots, points: (0..=count).map(|i| [i as f64 / count as f64, 0.0, 0.0]).collect() };
+        let seed = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.4], [1.0, 0.0]] };
+        let edge = EdgeB {
+            curve: curve.clone(),
+            interval: [0.0, 1.0],
+            vertices: [0, 1],
+            tolerance: 0.0001,
+            pcurve_tolerance: 0.0001,
+            form: None,
+            origin: None,
+        };
+        let mut pcs = vec![vec![seed]];
+        assert_eq!(retrack(&surface, &[edge], &[vec![(0, true)]], &mut pcs).unwrap(), 1);
+        let on = SurfaceEval::new(&surface).unwrap();
+        let eval = CurveEval::new(&curve).unwrap();
+        assert!(gap(&on, &eval, &curve, &pcs[0][0], [0.0, 1.0]).even < 0.0001);
+    }
+
+    #[test]
+    fn dense_edges_fall_back_to_even_stops_when_followed_backward() {
+        let surface = BSurface::Spline {
+            u_knots: vec![0.0, 0.0, 1.0, 1.0],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![vec![[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]], vec![[1.0, 0.0, 0.0], [1.0, 1.0, 0.0]]],
+        };
+        let count = 1100;
+        let mut knots = vec![0.0];
+        knots.extend((0..=count).map(|i| i as f64 / count as f64));
+        knots.push(1.0);
+        let curve = BCurve::Spline { knots, points: (0..=count).map(|i| [i as f64 / count as f64, 0.0, 0.0]).collect() };
+        let seed = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.4], [1.0, 0.0]] };
+        let on = SurfaceEval::new(&surface).unwrap();
+        let eval = CurveEval::new(&curve).unwrap();
+        let followed = followed(&on, &eval, [0.0, 1.0], &seed, [None, None], true, FIT, &curve, &Cell::new(MAX_WALK_STEPS)).unwrap();
+        assert!(gap(&on, &eval, &curve, &followed, [0.0, 1.0]).even < 0.0001);
+    }
     /// #20575's loop: the cut's second piece followed round the tube the other way from the
     /// kernel's trim, a period up from it, and the seam's second use after it on the kernel's side.
     /// Both are moved a period down to run on from the cut's first piece, and the loop closes.

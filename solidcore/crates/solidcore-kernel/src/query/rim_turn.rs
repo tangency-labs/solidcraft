@@ -441,6 +441,14 @@ pub fn rounded_corner(curve: &Curve) -> Result<Option<RoundedCorner>> {
     }))
 }
 
+/// The area of the flat view of a loop that shows most of it: the length of its [`loop_area`].
+///
+/// # Errors
+/// As [`loop_area`].
+pub fn view_area(curves: &[(&Curve, bool)]) -> Result<f64> {
+    Ok(loop_area(curves)?.length())
+}
+
 /// The vector area `½ ∮ x × dx` of a closed chain of curves (module notes), each with whether the
 /// loop runs along it (from its parameter's start to its end).
 ///
