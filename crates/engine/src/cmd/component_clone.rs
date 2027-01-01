@@ -1204,6 +1204,20 @@ fn build_to(
         }
         occurrences.insert(old.id, id);
     }
+    // A placement a copied Pattern of components made that is not copied (placed outside the
+    // copy, or gone) keeps its place in the copied pattern's list, under an id of the copy that
+    // names no placement, as a gone one does in the original. The list is read in blocks of one
+    // length for each component, so the pattern's other copies stay in their own blocks with
+    // their joints; the copied pattern places that one again where it is next placed.
+    let mut not_copied = BTreeMap::new();
+    for f in &feats {
+        let FeatureKind::Pattern { occurrences: copies, .. } = &f.kind else { continue };
+        for copy in copies.iter().filter(|copy| !occurrences.contains_key(copy)) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = not_copied.entry(*copy) {
+                slot.insert(scratch.doc_mut().allocate_model_id()?);
+            }
+        }
+    }
     // Collect historical outputs too: a later Combine may have consumed a named tool body.
     let mut outputs: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     // The names the bodies of a feature have in the model, where they are its stored names, numbered.
@@ -1444,7 +1458,7 @@ fn build_to(
         if let Some(info) = brought.get(&f.id) {
             external::prepare_brought_kind(&mut kind, info, None);
         }
-        transfer_into_copy(&mut kind, &components, &occurrences)?;
+        transfer_into_copy(&mut kind, &components, &occurrences, &not_copied)?;
         let src_comp = brought.get(&f.id).map_or(f.component, |b| b.target_comp);
         let into = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
@@ -1769,7 +1783,7 @@ fn build_to(
         }) {
             pending_anchor_rebinds.push((f.id, feat_index));
         }
-        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences, &not_copied)?;
         picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
@@ -2896,8 +2910,15 @@ impl LeftOut {
 }
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
-/// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
+/// outside the copy is where the copy starts (it stays in place, in its destination). A copied
+/// Pattern of components names the copies of its placements, and `not_copied`'s id for each one
+/// that was not copied.
+fn transfer_into_copy(
+    kind: &mut FeatureKind,
+    components: &BTreeMap<u64, u64>,
+    occurrences: &BTreeMap<u64, u64>,
+    not_copied: &BTreeMap<u64, u64>,
+) -> Result<()> {
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {
@@ -2913,8 +2934,9 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         }
         // The copies the pattern placed are copied like every other placement, and are its copies
         // here too: with none, the copy's reconcile would place them a second time, and one of a
-        // suppressed pattern would show.
-        *copies = copies.iter().map(|id| occurrences.get(id).copied()).collect::<Option<_>>().unwrap_or_default();
+        // suppressed pattern would show. One that is not copied keeps its place in the list under
+        // its `not_copied` id, and the pattern places it again.
+        *copies = copies.iter().map(|id| occurrences.get(id).or_else(|| not_copied.get(id)).copied()).collect::<Option<_>>().unwrap_or_default();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
