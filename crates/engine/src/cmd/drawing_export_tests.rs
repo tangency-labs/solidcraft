@@ -2960,8 +2960,9 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     }
 
     /// A word no language writes: a number, a date, a scale, a unit, or one capital letter (a zone's,
-    /// a view's or a revision's).
+    /// a view's or a revision's), with the semicolon after it in a list.
     fn symbol(word: &str) -> bool {
+        let word = word.strip_suffix(';').unwrap_or(word);
         let letter = word.len() == 1 && word.bytes().all(|b| b.is_ascii_uppercase());
         !word.contains([PSEUDO_OPEN, PSEUDO_CLOSE]) && (!word.chars().any(char::is_alphabetic) || SYMBOLS.contains(&word) || letter)
     }
@@ -3114,16 +3115,25 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
         }
     }
 
-    // The first sheet again, of the plate with a general tolerance: it goes before the template's note (#36553).
+    // The first sheet of an assembly's drawing and of a part's, of the plate with a general tolerance: it goes
+    // before what the template's note says beside its own (#36553).
     let plate = s.doc.components.iter().find(|c| c.name == "Plate").unwrap().id;
     let sizes = json!({"ranges": [{"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}], "angle_deg": 1});
     let surface = json!({"tolerance_mm": 0.3, "except": [[50, 0, 10]]});
     let all = json!({"component": plate, "sizes": sizes, "applies_to": ["sizes", "distances", "angles"], "surface": surface});
     run(&mut s, "annotation.general.set", all);
-    run(&mut s, "drawing.sheet.set", json!({"sheet": sheet, "documents": {"source": source, "component": plate}}));
-    let d = s.drawing("test").unwrap().clone();
-    let scene = crate::drawing_scene::build(&s, &d, record.id).unwrap().scene;
-    walk(&format!("{} / {} (general tolerance)", d.name, record.name), scene.groups.as_slice());
+    for assembly in [true, false] {
+        let id = s.doc.drawings.iter().find(|d| d.name == template::default_for(assembly)).map(|d| d.id).unwrap();
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "drawing.open", json!({"drawing": ids::encode(id)}));
+        let d = s.drawing("test").unwrap().clone();
+        let (record, source) = (d.sheets[0].id, ids::encode(d.sources[0].id));
+        let documents = json!({"source": source, "component": plate});
+        run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(record), "documents": documents}));
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(&s, &d, record).unwrap().scene;
+        walk(&format!("{} (general tolerance)", d.name), scene.groups.as_slice());
+    }
 
     println!("G2: words still to translate, each a follow-up of #19884:");
     for (phrase, why) in &to_translate {

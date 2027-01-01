@@ -163,31 +163,170 @@ fn a_templates_note_writes_its_tolerances_with_the_drawings_mark() {
     assert_eq!(note(&mut s), point);
 }
 
-/// #36553: the general tolerance of the part goes before the template's note, each of its lines on a line
-/// of its own and with the drawing's words and decimal mark, never over what a person typed there. A part
-/// without one keeps the note.
+/// #36553: the general tolerance of the part goes before the tolerances of a built-in template's note, each of
+/// its lines on a line of its own and with the drawing's words and decimal mark. What the note says beside its
+/// tolerances stays on a line under it. A part without one keeps the note.
 #[test]
-fn a_parts_general_tolerance_goes_before_the_templates_note() {
+fn a_parts_general_tolerance_goes_before_the_templates_tolerances() {
     let (mut s, sheet) = drawing();
-    let note = |s: &mut Session| cells(s).into_iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].clone();
-    let (template, printed) = (note(&mut s), runs(&s, sheet));
+    let (template, printed) = (tolerances(&mut s)["text"].clone(), runs(&s, sheet));
     let table = json!({"ranges": [{"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}], "angle_deg": 1});
-    let given = json!({"sizes": table, "applies_to": ["sizes", "distances", "angles"], "text": "company standard 4711"});
+    let given = json!({"sizes": table, "applies_to": ["sizes", "distances", "angles"], "text": "company standard 47.11"});
     run(&mut s, "annotation.general.set", given.clone());
-    let lines = ["company standard 4711", "Sizes, Distances: ≤ 30 ±0.2; > 30 ±0.3 mm", "Angles: ±1°"];
-    assert_eq!(note(&mut s), lines.join("\n"));
+    let lines = ["company standard 47.11", "Sizes, Distances: ≤ 30 ±0.2; > 30 ±0.3 mm; Angles: ±1°", "Break sharp edges 0.2 mm."];
+    assert_eq!(tolerances(&mut s)["text"], lines.join("\n"));
+    assert_eq!(tolerances(&mut s)["under_general"], lines[2]);
     let on_paper = runs(&s, sheet);
     let at: Vec<f64> = lines.iter().map(|line| find(&on_paper, line).origin.y).collect();
-    assert!(at[0] > at[1] && at[1] > at[2], "one under the other: {at:?}");
+    assert!(at.windows(2).all(|pair| pair[0] > pair[1]), "one under the other: {at:?}");
     let said = notes(&mut s, "general_tolerances");
     assert!(!said.as_array().into_iter().flatten().any(|note| note["fit"] == "too_long" || note["fit"] == "clipped"), "{said}");
     run(&mut s, "annotation.general.clear", json!({}));
-    assert_eq!((note(&mut s), runs(&s, sheet)), (template, printed), "as before it had one");
+    assert_eq!((tolerances(&mut s)["text"].clone(), runs(&s, sheet)), (template, printed), "as before it had one");
     run(&mut s, "annotation.general.set", given);
     run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
-    assert_eq!(note(&mut s), lines.join("\n").replace("0.", "0,"));
-    typed(&mut s, json!({"general_tolerances": "By hand ±0.4"}));
-    assert_eq!(note(&mut s), "By hand ±0.4");
+    assert_eq!(tolerances(&mut s)["text"], lines.join("\n").replace("0.", "0,"), "the decimals, and not the text");
+    // In inches too: the sentence has its own unit.
+    let inches = json!({"ranges": [{"up_to": 1, "deviation": 0.005}, {"deviation": 0.01}], "unit": "in"});
+    run(&mut s, "annotation.general.set", json!({"sizes": inches, "text": null}));
+    run(&mut s, "drawing.set", json!({"units": "in", "profile": "asme_y14_5"}));
+    assert_eq!(tolerances(&mut s)["text"], "Sizes, Distances: ≤ 1 ±0.005; > 1 ±0.01 in\nBreak sharp edges 0.2 mm.");
+}
+
+/// A built-in note a release before the notes were messages saved, typed in English, is the built-in note, and an
+/// assembly's keeps where its parts' tolerances are. In the drawing's language.
+#[test]
+fn a_built_in_note_keeps_what_it_says_beside_its_tolerances_however_it_was_saved() {
+    use solidcraft_doc::drawing::template::{ASSEMBLY_NOTE, PART_NOTE};
+    crate::paper_words::install_test_catalogs();
+    let (mut s, _) = drawing();
+    run(&mut s, "annotation.general.set", json!({"text": "company standard 4711"}));
+    let part = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
+    let before = "Unless stated: assembled positions ±0.5 mm, angles ±1°. Part tolerances are on the part drawings.";
+    let now = "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings.";
+    let message = |id: &str| json!({"message": id});
+    for (note, under) in [
+        (message(PART_NOTE), "Break sharp edges 0.2 mm."),
+        (json!(part), "Break sharp edges 0.2 mm."),
+        (message(ASSEMBLY_NOTE), "Part tolerances: part drawings."),
+        (json!(now), "Part tolerances: part drawings."),
+        (json!(before), "Part tolerances: part drawings."),
+    ] {
+        typed(&mut s, json!({"general_tolerances": note}));
+        assert_eq!(tolerances(&mut s)["text"], format!("company standard 4711\n{under}"), "{note}");
+    }
+    typed(&mut s, json!({"general_tolerances": part}));
+    run(&mut s, "drawing.set", json!({"language": "de"}));
+    assert_eq!(tolerances(&mut s)["text"], "company standard 4711\nKanten 0.2 mm brechen.");
+}
+
+/// What someone wrote over the cell, in a template or on the sheet, or in a block of their own stays whole, with
+/// the part's general tolerance over it.
+#[test]
+fn a_note_of_someones_own_stays_whole_under_the_parts_general_tolerance() {
+    let (mut s, _) = drawing();
+    let note = "By hand: ±0.4 mm\nBreak sharp edges 0.2 mm.";
+    typed(&mut s, json!({"general_tolerances": note}));
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    run(&mut s, "annotation.general.set", json!({"text": "ISO 2768-mK"}));
+    let cell = tolerances(&mut s);
+    assert_eq!((&cell["text"], &cell["under_general"]), (&json!(format!("ISO 2768-mK\n{note}")), &json!(note)));
+    run(&mut s, "annotation.general.clear", json!({}));
+    let cell = tolerances(&mut s);
+    assert_eq!((&cell["text"], cell.get("under_general")), (&json!(note), None));
+    // The same for the words in a block of someone's own.
+    run(&mut s, "annotation.general.set", json!({"text": "ISO 2768-mK"}));
+    let mut block = serde_json::to_value(&s.drawing("test").unwrap().sheets[0].title_block).unwrap();
+    let own = block["cells"].as_array_mut().unwrap().iter_mut().find(|cell| cell["name"] == "general_tolerances").unwrap();
+    own["kind"]["text"]["content"] = json!([{"text": "Welds: see plan"}]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block, "title_block_overrides": null}));
+    assert_eq!(tolerances(&mut s)["text"], "ISO 2768-mK\nWelds: see plan");
+}
+
+/// All a general tolerance can say, with the template's sentence under it, is whole and inside its cell on A4 and
+/// A3, in English and German, in mm and inches, and in a drawing 0.69.0 saved, which doesn't shrink its texts.
+#[test]
+fn a_full_general_tolerance_stays_inside_its_cell() {
+    crate::paper_words::install_test_catalogs();
+    let ranges = |k: f64| json!([{"up_to": 6.0 * k, "deviation": 0.1 * k}, {"up_to": 30.0 * k, "deviation": 0.2 * k}, {"deviation": 0.3 * k}]);
+    let with_all = |s: &mut Session, face: [[f64; 3]; 3], unit: &str| {
+        let plane = run(s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].clone();
+        for at in face {
+            run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+        }
+        let sizes = json!({"ranges": ranges(if unit == "in" { 0.04 } else { 1.0 }), "unit": unit, "angle_deg": 0.5});
+        let surface = json!({"tolerance_mm": 0.3, "datums": [{"letters": "A"}, {"letters": "B"}, {"letters": "C"}]});
+        let all = json!({"standard": "iso2768_1_1989", "text": "company standard 4711", "sizes": sizes, "surface": surface, "applies_to": ["sizes", "distances", "angles"]});
+        run(s, "annotation.general.set", all);
+    };
+    let inside = |s: &mut Session, sheet: u64, called: &str, edges: &str| -> f64 {
+        let cell = placed(s, "general_tolerances");
+        let set = value_caps(s, sheet, "general_tolerances");
+        let said = tolerances(s)["text"].as_str().unwrap().to_owned();
+        let words = |text: &str| text.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+        let on_paper = set.iter().map(|(r, _)| r.text.as_str()).collect::<Vec<_>>().join(" ");
+        assert_eq!(words(&on_paper), words(&said), "{called}: whole");
+        assert!(said.lines().last() == Some(edges) && said.lines().count() == 4, "{called}: {said}");
+        assert!(set.iter().any(|(r, _)| r.text == edges), "{called}: on a row of its own: {on_paper}");
+        for (r, cap) in &set {
+            let end = r.glyphs.last().map_or(r.origin.x, |g| r.origin.x + g.x + g.advance);
+            let (left, right) = (cell.value_box.min.x - 1e-6, cell.value_box.max.x + 1e-6);
+            assert!(r.origin.x >= left && end <= right, "{called}: `{}` beside its cell", r.text);
+            assert!(r.origin.y >= cell.value_box.min.y - 1e-6 && r.origin.y + cap <= cell.value_box.max.y + 1e-6, "{called}: `{}`", r.text);
+        }
+        set.iter().map(|(_, cap)| *cap).fold(f64::INFINITY, f64::min)
+    };
+    let mut caps = Vec::new();
+    for unit in ["mm", "in"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+        with_all(&mut s, [[50.0, 25.0, 0.0], [0.0, 25.0, 10.0], [50.0, 50.0, 10.0]], unit);
+        for template in ["iso-a4-part", "iso-a3-part"] {
+            run(&mut s, "drawing.create", json!({"template": template}));
+            let sheet = s.drawing("test").unwrap().sheets[0].id;
+            for (language, edges) in [("en", "Break sharp edges 0.2 mm."), ("de", "Kanten 0.2 mm brechen.")] {
+                run(&mut s, "drawing.set", json!({"language": language}));
+                let called = format!("{template} {language} {unit}");
+                let cap = inside(&mut s, sheet, &called, edges);
+                let too_long = notes(&mut s, "general_tolerances").to_string().contains("too_long");
+                assert_eq!(too_long, cap < 1.8 - 1e-6, "{called}: {cap} mm");
+                caps.push((called, cap));
+            }
+            run(&mut s, "drawing.close", json!({}));
+        }
+    }
+    assert!(caps.iter().all(|(_, cap)| *cap > 1.2), "{caps:?}");
+}
+
+/// A drawing that prints as 0.69.0 saved it, its built-in note typed: the general tolerance its part gets now goes
+/// into the cell whole, smaller than the release would have set it, and the sentence on the edges stays.
+#[test]
+fn a_drawing_saved_by_0_69_0_takes_its_parts_general_tolerance_inside_its_cell() {
+    let (mut s, sheet, saved) = saved_by_0_69_0(|_| {});
+    let note = saved["sheets"][0]["title_block_overrides"]["general_tolerances"].clone();
+    assert_eq!(note, "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.");
+    let printed = runs(&s, sheet);
+    let component = saved["sheets"][0]["documents"]["component"].clone();
+    let sizes =
+        json!({"ranges": [{"up_to": 6, "deviation": 0.1}, {"up_to": 30, "deviation": 0.2}, {"deviation": 0.3}], "angle_deg": 0.5, "unit": "mm"});
+    run(&mut s, "annotation.general.set", json!({"component": component, "sizes": sizes, "text": "company standard 4711, and a longer name for it"}));
+    assert!(s.drawing("test").unwrap().prints_as_saved);
+    let said = tolerances(&mut s);
+    assert_eq!(said["under_general"], "Break sharp edges 0.2 mm.");
+    let value_box = placed(&s, "general_tolerances").value_box;
+    let set = value_caps(&s, sheet, "general_tolerances");
+    assert!(set.iter().any(|(r, _)| r.text == "Break sharp edges 0.2 mm."), "{said}");
+    for (r, _) in &set {
+        let end = r.glyphs.last().map_or(r.origin.x, |g| r.origin.x + g.x + g.advance);
+        assert!(end <= value_box.max.x + 1e-6 && r.origin.y >= value_box.min.y - 1e-6, "`{}` in its cell", r.text);
+    }
+    run(&mut s, "annotation.general.clear", json!({"component": component}));
+    assert_eq!(runs(&s, sheet), printed, "as 0.69.0 printed it");
+}
+
+/// The sheet's cell for general tolerances, as `drawing.inspect` gives it.
+fn tolerances(s: &mut Session) -> Value {
+    cells(s).into_iter().find(|cell| cell["name"] == "general_tolerances").unwrap()
 }
 
 /// `cells` typed over the sheet's cells.
@@ -1731,8 +1870,10 @@ fn japanese_and_chinese_text_takes_the_second_row_of_its_cell() {
 /// `Title` label's, set in the same font.
 fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {
     let drawn = runs(s, sheet);
-    let label = find(&drawn, "Title").scale;
-    let label_mm = s.drawing("test").unwrap().sheets[0].title_block.as_ref().unwrap().cells[0].label.as_ref().unwrap().cap_mm;
+    let d = s.drawing("test").unwrap();
+    let title = d.sheets[0].title_block.as_ref().unwrap().cells[0].label.as_ref().unwrap();
+    let label = find(&drawn, &crate::paper_words::resolve(&d.language, &title.text)).scale;
+    let label_mm = title.cap_mm;
     let value_box = placed(s, name).value_box;
     drawn
         .into_iter()

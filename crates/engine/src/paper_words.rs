@@ -312,6 +312,9 @@ pub(crate) fn install_test_catalogs() {
             "drawing.paper.heading.item": "POS.", "drawing.paper.heading.quantity": "MENGE",
             "drawing.paper.view_label.view": "ANSICHT", "drawing.paper.view_label.detail": "EINZELHEIT",
             "drawing.paper.view_label.scale": "MASSSTAB", "ui.untitled": "Ohne Titel",
+            "drawing.paper.general.sizes": "Größenmaße", "drawing.paper.general.distances": "Abstände", "drawing.paper.general.angles": "Winkel",
+            "drawing.paper.general.surface": "Flächenform", "drawing.paper.general.left_out": "Flächen ausgenommen",
+            "drawing.paper.template.part_edges": "Kanten 0.2 mm brechen.",
             "drawing.paper.material.steel": "Stahl", "ui.finish.common.anodized_black": "Eloxiert, schwarz",
             "ui.finish.common.passivated": "Zweimal", "ui.finish.common.mill": "Zweimal", "ui.finish.common.brushed": "Gebürstet"}"#,
     );
@@ -343,7 +346,7 @@ pub(crate) fn install_test_catalogs() {
 mod tests {
     use solidcraft_doc::drawing::SheetComponent;
     use solidcraft_doc::drawing::table::{Kind, MassFormat, PartsList};
-    use solidcraft_doc::drawing::template::{BUILT_INS, built_in};
+    use solidcraft_doc::drawing::template::{ASSEMBLY_PARTS, BUILT_INS, PART_EDGES, built_in};
     use solidcraft_doc::drawing::view::{DETAIL_WORDS, ViewLabel};
     use solidcraft_geom::title_block::{default_block, iso_7200_block};
 
@@ -383,9 +386,17 @@ mod tests {
         }
         // And nothing here that nothing names.
         let mut ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
-        // And the words no record holds: a callout's, press-in hardware's, a bend's, a general tolerance's
-        // and First Issue.
-        let read = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.general.", "drawing.paper.hardware.", "revision."];
+        // And the words no record holds: a callout's, press-in hardware's, a bend's, a general tolerance's,
+        // what a template's note says beside its tolerances, and First Issue.
+        let read = [
+            "drawing.paper.bend.",
+            "drawing.paper.callout.",
+            "drawing.paper.general.",
+            "drawing.paper.hardware.",
+            PART_EDGES,
+            ASSEMBLY_PARTS,
+            "revision.",
+        ];
         ids.extend(MESSAGES.iter().map(|(id, _)| *id).filter(|id| read.iter().any(|start| id.starts_with(start))));
         assert!(ids.contains(crate::drawing_hardware_callout::THROUGH));
         assert_eq!(ids.len(), MESSAGES.len());

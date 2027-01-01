@@ -64,6 +64,13 @@ const SIZES: [(PaperSize, &str); 5] =
 pub const PART_NOTE: &str = "drawing.paper.template.part_note";
 /// The built-in message of the general tolerances an assembly's built-ins carry.
 pub const ASSEMBLY_NOTE: &str = "drawing.paper.template.assembly_note";
+/// What a part's note says beside its tolerances ("Break sharp edges 0.2 mm." in English): a requirement of
+/// its own, which stays when the part's general tolerance goes before the note's (#36553).
+pub const PART_EDGES: &str = "drawing.paper.template.part_edges";
+/// What an assembly's note says beside its tolerances, where its parts' are.
+pub const ASSEMBLY_PARTS: &str = "drawing.paper.template.assembly_parts";
+/// An assembly's note as releases before its words were a message wrote it.
+const ASSEMBLY_NOTE_BEFORE: &str = "Unless stated: assembled positions ±0.5 mm, angles ±1°. Part tolerances are on the part drawings.";
 /// The title block cell the notes are given over.
 pub const TOLERANCES_CELL: &str = "general_tolerances";
 /// The built-in messages a part's built-ins and an assembly's call their document by ("Part drawing",
@@ -71,6 +78,17 @@ pub const TOLERANCES_CELL: &str = "general_tolerances";
 pub const PART_TYPE: &str = "drawing.paper.template.part_type";
 pub const ASSEMBLY_TYPE: &str = "drawing.paper.template.assembly_type";
 const TYPE_CELL: &str = "document_type";
+
+/// The message of what built-in note `note` says beside its tolerances. None for words of someone's own.
+/// A release from before the notes were messages saved one as typed English, which counts as the note.
+pub fn beside_the_tolerances(note: &PaperText) -> Option<&'static str> {
+    let typed = note.typed_text().map(str::trim);
+    let is = |id: &str| note.message() == Some(id) || typed.is_some_and(|typed| super::words::english(id) == Some(typed));
+    if is(PART_NOTE) {
+        return Some(PART_EDGES);
+    }
+    (is(ASSEMBLY_NOTE) || typed == Some(ASSEMBLY_NOTE_BEFORE)).then_some(ASSEMBLY_PARTS)
+}
 
 /// The built-in a new drawing starts from when nothing else is chosen: ISO A3 for a part, ISO A2 for
 /// an assembly.

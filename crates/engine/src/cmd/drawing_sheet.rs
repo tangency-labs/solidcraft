@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              merged into its own (a layer it doesn't set follows the drawing's), or null to drop them all; terminator?: how its dimension lines, leaders and \
              balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
-             its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
+             its value (`general_tolerances` under the general tolerance of the component it documents, when that has one), or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, border margins, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
              it drops. One undo step, none when nothing changes.",
         ),

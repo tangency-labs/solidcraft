@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use serde_json::Value;
 use solidcraft_doc::annotations::general::{Applies, Covers, GeneralSurface, Measured, NotCovered, Unknown, in_order};
 use solidcraft_doc::annotations::{AnnotationId, AnnotationPlane, Annotations, GeneralSpecification, ModelControls, ModelFrame};
+use solidcraft_doc::display_units::DecimalMarker;
 use solidcraft_doc::drawing::dimension::{EdgePick, Reference, ReferencePart};
 use solidcraft_doc::model_ref::ModelFace;
 use solidcraft_doc::sketch_pmi::{End, On, SketchPmi};
@@ -672,14 +673,15 @@ pub(super) fn findings(
 
 /// `general` in one line, for a reply.
 pub(super) fn line(s: &Session, general: &GeneralSpecification) -> String {
-    lines(general, standard_of(s, general.component), "en").join("; ")
+    lines(general, standard_of(s, general.component), "en", DecimalMarker::Point).join("; ")
 }
 
-/// `general` as a drawing in `language` writes it: the standard and the text, the table, and the surface
-/// profile, each on a line of its own where it has one. Numbers are in the table's unit.
-pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::gdt::Standard, language: &str) -> Vec<String> {
+/// `general` as a drawing in `language` writes it: the standard and the text, the table with its angle, and the surface
+/// profile, each on a line of its own where it has one. Numbers are in the table's unit, with `marker` for
+/// their decimals, and the text is as typed.
+pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::gdt::Standard, language: &str, marker: DecimalMarker) -> Vec<String> {
     let word = |id: &str| crate::paper_words::word(language, id).to_owned();
-    let number = |v: f64| format!("{}", (v * 1e6).round() / 1e6);
+    let number = |v: f64| marker.written(&format!("{}", (v * 1e6).round() / 1e6)).into_owned();
     let mut out = Vec::new();
     let named: Vec<&str> =
         general.standard.map(|edition| edition.name()).into_iter().chain((!general.text.is_empty()).then_some(general.text.as_str())).collect();
@@ -693,6 +695,7 @@ pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::g
             .filter(|(covers, _)| general.covers(*covers))
             .map(|(_, id)| word(id))
             .collect();
+        let mut table = Vec::new();
         if !kinds.is_empty() {
             let mut line = format!("{}: ", kinds.join(", "));
             let mut below = None;
@@ -705,14 +708,18 @@ pub(crate) fn lines(general: &GeneralSpecification, standard: solidcraft_geom::g
                 below = row.up_to;
                 let _ = write!(line, "{}{end}±{}", if i == 0 { "" } else { "; " }, number(row.deviation / scale));
             }
-            out.push(format!("{line} {unit}"));
+            table.push(format!("{line} {unit}"));
         }
         if let Some(angle) = angle.filter(|_| general.covers(Covers::Angles)) {
-            out.push(format!("{}: ±{}°", word("drawing.paper.general.angles"), number(angle.to_degrees())));
+            table.push(format!("{}: ±{}°", word("drawing.paper.general.angles"), number(angle.to_degrees())));
+        }
+        if !table.is_empty() {
+            out.push(table.join("; "));
         }
     }
     if let (Some(surface), Some(frame)) = (&general.surface, general.frame(standard)) {
         let cells = frame.compartments().map(|cells| cells.into_iter().skip(1).collect::<Vec<_>>().join(" | "));
+        let cells = cells.map(|cells| marker.written_in(&cells).into_owned());
         let mut line = format!("{}: {}", word("drawing.paper.general.surface"), cells.unwrap_or_else(|_| number(surface.zone.value_mm)));
         if !surface.except.is_empty() {
             let _ = write!(line, " ({}: {})", word("drawing.paper.general.left_out"), surface.except.len());

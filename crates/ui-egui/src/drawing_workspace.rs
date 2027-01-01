@@ -1066,7 +1066,7 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
         .as_array()
         .and_then(|sheets| sheets.iter().find(|s| s["id"].as_str() == Some(encode(sheet).as_str())))
         .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.name.as_str())))
-        .and_then(|c| c["text"].as_str().map(str::to_owned));
+        .and_then(|c| cell_text_to_edit(c).map(str::to_owned));
     let Some(text) = text.filter(|text| !text.contains('\n')) else { return false };
     // Titled as the sheet prints the cell's label, in the drawing's language.
     let title = cell
@@ -1082,6 +1082,12 @@ pub(crate) fn edit_title_cell(app: &mut SolveApp, sheet: u64, point: Vec2, at: e
     close_panel(app);
     crate::dim_view::edit_sheet_text(crate::dim_view::SheetText::TitleCell { sheet, cell: cell.name.clone() }, &title, text, at);
     true
+}
+
+/// What a person edits of `cell`, one of `drawing.inspect`'s `title_block_cells`: its text, without the general
+/// tolerance of the part, which the model has.
+pub(crate) fn cell_text_to_edit(cell: &serde_json::Value) -> Option<&str> {
+    cell["under_general"].as_str().or(cell["text"].as_str())
 }
 
 /// The text cell of sheet `sheet`'s title block at paper point `point`, if one is there: what a

@@ -7,7 +7,8 @@
 //!   with each field read ([`read`], [`Values::text`]). `drawing.inspect` lists it, and the sheet scene
 //!   sets it. A note's text reads its fields by the same [`read`].
 //!   The cell for general tolerances shows the documented component's general tolerance once it has one
-//!   (`annotation.general.set`, #36553), before the template's words and never over what a person typed there.
+//!   (`annotation.general.set`, #36553), in place of a built-in template's tolerances. What the template says
+//!   beside them stays under it, and so does all that a person wrote there.
 //! - [`lay`] measures each label as one line at its place (a built-in one in the drawing's
 //!   language, [`crate::paper_words`]), and each value's lines in its value box,
 //!   broken between words, or between Chinese or Japanese characters, to the box's width when its fit wraps. A label or a line too wide is set
@@ -27,7 +28,7 @@ use solidcraft_doc::bom::{Mass, Tree, Unmade};
 use solidcraft_doc::display_units::legible_mass;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
-use solidcraft_doc::drawing::template::TOLERANCES_CELL;
+use solidcraft_doc::drawing::template::{TOLERANCES_CELL, beside_the_tolerances};
 use solidcraft_geom::cell::{Content, DESCENDER_OF_CAP, HAlign, PADDING_MM, PaperText, Part, Source, Warning, place_lines, right_to_left};
 use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
@@ -45,6 +46,10 @@ pub struct CellText {
     pub text: String,
     /// The cell's own value, when text typed over it is shown instead.
     pub replaced: Option<String>,
+    /// When it starts with the general tolerance of the component its sheet documents (#36553): what stands
+    /// under that, which is the part a person edits. No release a drawing prints as it was saved by had one, so
+    /// such a cell is laid out whole in every drawing.
+    pub under_general: Option<String>,
 }
 
 /// What a cell's text on paper says of itself: what doesn't fit, or why the text is off the sheet.
@@ -117,20 +122,29 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
     let general = texts.iter().any(|(name, ..)| *name == TOLERANCES_CELL).then(|| resolved.general_tolerance()).flatten();
     for &(name, content, mass_unit) in &texts {
         resolved.with(mass_unit, |values| {
-            // What the component it documents says holds before what the drawing's own template says.
-            let general = general.as_ref().filter(|_| name == TOLERANCES_CELL);
-            let value = general.cloned().unwrap_or_else(|| values.text(content));
-            let typed = |over: &&PaperText| general.is_none() || over.message().is_none();
-            let cell = match sheet.title_block_overrides.get(name).filter(typed) {
-                Some(over) => {
-                    let text = crate::paper_words::resolve(&d.language, over);
-                    // A built-in template's note writes its tolerances as the dimensions beside it do.
-                    let text = if over.message().is_some() { d.decimal_marker().written_in(&text).into_owned() } else { text.into_owned() };
-                    CellText { name: name.clone(), text, replaced: Some(value) }
-                }
-                None => CellText { name: name.clone(), text: value, replaced: None },
+            let over = sheet.title_block_overrides.get(name);
+            let printed = |over: &PaperText| {
+                let text = crate::paper_words::resolve(&d.language, over);
+                // A built-in template's note writes its tolerances as the dimensions beside it do.
+                if over.message().is_some() { d.decimal_marker().written_in(&text).into_owned() } else { text.into_owned() }
             };
-            each(cell, content, values);
+            let value = values.text(content);
+            let (text, replaced) = match over {
+                Some(over) => (printed(over), Some(value)),
+                None => (value, None),
+            };
+            // What the component it documents says holds before the tolerances a built-in template gives. The
+            // rest of the cell stays: what such a template says beside them, or all that someone wrote.
+            let general = general.as_ref().filter(|_| name == TOLERANCES_CELL);
+            let (text, under_general) = match general {
+                Some(general) => {
+                    let built_in = over.map_or_else(|| beside_the_tolerances(&PaperText::typed(text.as_str())), beside_the_tolerances);
+                    let under = built_in.map_or(text, |message| printed(&PaperText::built_in(message)));
+                    (if under.trim().is_empty() { general.clone() } else { format!("{general}\n{under}") }, Some(under))
+                }
+                None => (text, None),
+            };
+            each(CellText { name: name.clone(), text, replaced, under_general }, content, values);
         });
     }
 }
@@ -220,9 +234,9 @@ impl<'a> SheetValues<'a> {
     fn general_tolerance(&self) -> Option<String> {
         let (design, id) = (self.design.flatten()?, self.id?);
         let general = design.doc.annotations.general_of(id)?;
-        let lines =
-            crate::cmd::annotation_general::lines(general, design.doc.annotations.standard_in_use(id, &design.doc.units), &self.drawing.language);
-        Some(self.drawing.decimal_marker().written_in(&lines.join("\n")).into_owned())
+        let standard = design.doc.annotations.standard_in_use(id, &design.doc.units);
+        let lines = crate::cmd::annotation_general::lines(general, standard, &self.drawing.language, self.drawing.decimal_marker());
+        Some(lines.join("\n"))
     }
 
     fn with<R>(&self, unit: MassUnit, answer: impl FnOnce(&Values) -> R) -> R {
@@ -361,9 +375,10 @@ pub fn lay(
 ) -> Laid {
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
-    let shown_in = |name: &str| shown.iter().find(|shown| shown.name == name).map(|shown| shown.text.as_str());
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
+        let shown = shown.iter().find(|shown| shown.name == cell.name);
+        let value_as_saved = as_saved && shown.is_none_or(|shown| shown.under_general.is_none());
         let label = cell.label.as_ref().zip(placed.label_at);
         // A label has the width its value has below it: both are padded in from the cell's sides.
         let width = placed.value_box.size().x;
@@ -389,11 +404,11 @@ pub fn lay(
             value_box.max.y -= (lines.pitch * lines.lines.len().saturating_sub(1) as f64 - up).max(0.0);
             Ok((lines, at))
         });
-        let mut value = match (&cell.kind, shown_in(&cell.name)) {
-            (CellKind::Text(text), Some(value)) => Some(value_lines(text, value_box, fonts, value, right_to_left, as_saved, &mut notes)),
+        let mut value = match (&cell.kind, shown) {
+            (CellKind::Text(text), Some(shown)) => Some(value_lines(text, value_box, fonts, &shown.text, right_to_left, value_as_saved, &mut notes)),
             _ => None,
         };
-        if let (false, CellKind::Text(text), Some(Ok((lines, at)))) = (as_saved, &cell.kind, &mut value)
+        if let (false, CellKind::Text(text), Some(Ok((lines, at)))) = (value_as_saved, &cell.kind, &mut value)
             && text.fit.wrap
             && cell.label.as_ref().is_some_and(|label| label.cap_mm < SMALL_LABEL_MM)
         {
@@ -402,16 +417,16 @@ pub fn lay(
             let spare = (*at - value_box.min).y - lines.pitch * lines.lines.len().saturating_sub(1) as f64;
             at.y -= (spare / 2.0).clamp(0.0, UNDER_A_SMALL_LABEL_MM);
         }
-        if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown_in(&cell.name), &mut value)
+        if let (CellKind::Text(text), Some(shown), Some(Ok((lines, at)))) = (&cell.kind, shown, &mut value)
             && text.date_format
             && shows_a_date(&text.content)
-            && dates.stands_by(shown)
+            && dates.stands_by(&shown.text)
             && lines.lines.len() <= 1
             && let Some((hint, date_y)) = date_hint(dates, text, value_box, *at, right_to_left, fonts)
         {
             at.y = date_y;
             out.hints.push(hint);
-        } else if let (false, CellKind::Text(text), Some(Ok(set))) = (as_saved, &cell.kind, &mut value) {
+        } else if let (false, CellKind::Text(text), Some(Ok(set))) = (value_as_saved, &cell.kind, &mut value) {
             let label = label.as_ref().and_then(|label| label.as_ref().ok()).zip(cell.label.as_ref()).map(|((lines, at), label)| {
                 // Its own marks count; a g's or a y's tail, for which the padding allows, doesn't.
                 // From its last row's baseline.

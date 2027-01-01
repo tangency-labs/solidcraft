@@ -2087,6 +2087,48 @@ fn double_click_edits_a_title_block_cells_text_in_place() {
     assert!(!crate::dim_view::editing(), "the projection symbol has no text");
 }
 
+/// A double-click on the cell for general tolerances (#36553) edits what stands under the part's own one, and
+/// never copies that into the drawing: the box closed as it opened changes nothing, and nothing typed leaves the
+/// part's alone.
+#[test]
+fn double_click_edits_what_stands_under_the_parts_general_tolerance() {
+    let (mut h, _) = plate_sheet();
+    h.app.run("annotation.general.set", json!({"text": "ISO 2768-mK"})).unwrap();
+    settle(&mut h);
+    let cell = |h: &mut Harness| {
+        let read = h.app.run("drawing.inspect", json!({})).unwrap();
+        let cells = read["sheets"][0]["title_block_cells"].as_array().unwrap().clone();
+        cells.into_iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].as_str().unwrap().to_owned()
+    };
+    let close_with = |h: &mut Harness, text: Option<&str>| {
+        let at = {
+            let record = &h.app.session.drawing("drawing.inspect").unwrap().sheets[0];
+            let (block, placed) = (record.title_block.as_ref().unwrap(), record.title_block_layout().unwrap().unwrap());
+            let i = block.cells.iter().position(|cell| cell.name == "general_tolerances").unwrap();
+            let (centre, paper) = (placed.cells[i].rect.center(), crate::scenario::rect_of("sheet:paper").unwrap());
+            [paper.left() + paper.width() * centre.x as f32 / 420.0, paper.bottom() - paper.height() * centre.y as f32 / 297.0]
+        };
+        h.step(&json!({"click": at, "double": true})).unwrap();
+        h.frames(4);
+        assert!(crate::dim_view::editing(), "the double-click opens the box");
+        if let Some(text) = text {
+            h.step(&json!({"key": "A", "cmd": true})).unwrap();
+            h.step(&if text.is_empty() { json!({"key": "Delete"}) } else { json!({"text": text}) }).unwrap();
+        }
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing());
+    };
+    assert_eq!(cell(&mut h), "ISO 2768-mK\nBreak sharp edges 0.2 mm.");
+    let undo = h.app.session.undo.len();
+    close_with(&mut h, None);
+    assert_eq!((cell(&mut h).as_str(), h.app.session.undo.len()), ("ISO 2768-mK\nBreak sharp edges 0.2 mm.", undo), "no step");
+    close_with(&mut h, Some("Break edges 0.5 mm"));
+    assert_eq!(cell(&mut h), "ISO 2768-mK\nBreak edges 0.5 mm");
+    close_with(&mut h, Some(""));
+    assert_eq!(cell(&mut h), "ISO 2768-mK");
+}
+
 /// ISO 7200's cells (#20121) are edited where the others are: a double-click on each of the six opens
 /// the box, and Enter types the text over the cell, which shows it on the sheet.
 #[test]

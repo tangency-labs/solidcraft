@@ -477,8 +477,11 @@ tolerance, its limits, where it is from (`source`), why (`reason`) and other tol
 something else (`conflicts`).
 
 A drawing shows the general tolerance of the component its sheet documents in the title block's cell for
-general tolerances, before the note of its template. Text typed over that cell stays. A drawing of a
-component without one is as it was. A sheet dimension's `effective` says which tolerance holds
+general tolerances, in place of the tolerances of a built-in template's note. What that note says beside its
+tolerances ("Break sharp edges 0.2 mm.", or where an assembly's part tolerances are) stays on a line under it, and so does
+all that a person wrote in the cell or its template. Where the two say different things, the person decides:
+`under_general` of `drawing.inspect` is that part, which a double-click on the cell edits. A drawing of a
+component without a general tolerance is as it was. A sheet dimension's `effective` says which tolerance holds
 for it; a chain, a baseline or ordinate set and a dimension on a flat pattern don't have it yet.
 
 A STEP export doesn't write the general tolerance, and its reply says so ([STEP PMI](formats/step-pmi.md)).

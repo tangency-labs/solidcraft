@@ -1752,7 +1752,8 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str) -> Resu
                 .and_then(|s| s["title_block_cells"].as_array()?.iter().find(|c| c["name"].as_str() == Some(cell.as_str())))
                 .cloned()
                 .unwrap_or_default();
-            if shown["text"].as_str() == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
+            let text = crate::drawing_workspace::cell_text_to_edit(&shown);
+            if text == Some(typed) || (typed.is_empty() && shown["value"].is_null()) {
                 return Ok(read);
             }
             let own = typed.is_empty() || shown["value"].as_str() == Some(typed);

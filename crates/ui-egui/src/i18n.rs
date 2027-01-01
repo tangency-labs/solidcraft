@@ -1327,6 +1327,20 @@ mod tests {
         }
     }
 
+    /// What a built-in template's note says beside its tolerances prints alone under a part's own general
+    /// tolerance (#36553), in the words the whole note ends with in each language.
+    #[test]
+    fn a_templates_note_ends_with_what_it_says_beside_its_tolerances() {
+        install();
+        for catalog in LOCALES {
+            let locale = Locale::new(catalog);
+            for (note, under) in [("part_note", "part_edges"), ("assembly_note", "assembly_parts")] {
+                let [note, under] = [note, under].map(|id| locale.reading(&format!("drawing.paper.template.{id}")).unwrap_or_default());
+                assert!(catalog.id == "en-GB" || (!under.is_empty() && note.len() > under.len() && note.ends_with(under)), "{}: {note}", catalog.id);
+            }
+        }
+    }
+
     #[test]
     fn component_ambiguity_is_translated_without_truncating_names() {
         install();
