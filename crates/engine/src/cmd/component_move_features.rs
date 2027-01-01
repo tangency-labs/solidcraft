@@ -514,12 +514,13 @@ fn displaced_plane(before: &Session, after: &Session, errors: &BTreeMap<u64, boo
         let state = s.model.state();
         let ConstructGeom::Plane(plane) = state.construct.iter().find(|c| c.feature == id)?.geom.placed(&frame) else { return None };
         let row = |v: Vec3, w: f64| [v.x, v.y, v.z, w];
-        Some([row(plane.x, 0.0), row(plane.y, 0.0), row(plane.normal(), 0.0), row(plane.origin, 1.0)])
+        // The normal follows from the two directions.
+        Some([row(plane.x, 0.0), row(plane.y, 0.0), [0.0; 4], row(plane.origin, 1.0)])
     };
     let on_face = |f: &&Feature| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if anchor(plane).is_some());
-    let compared = before.doc.features.iter().filter(on_face).filter(|f| !errors.get(&f.id).copied().unwrap_or(false));
+    let mut compared = before.doc.features.iter().filter(on_face).filter(|f| !errors.get(&f.id).copied().unwrap_or(false));
     let shifted = |f: &&Feature| place(before, f.id).zip(place(after, f.id)).is_some_and(|(was, is)| !same_place(&was, &is));
-    compared.into_iter().find(shifted).map(|f| f.name.clone())
+    compared.find(shifted).map(|f| f.name.clone())
 }
 
 /// Why the move of `moving` is refused when it would shift body `name`, with what to move too: the

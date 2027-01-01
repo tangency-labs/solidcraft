@@ -1157,7 +1157,7 @@ pub(super) fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::
 }
 
 /// The planes [`face_anchors`] reads, to change.
-pub(super) fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
+pub(in crate::cmd) fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
     match kind {
         FeatureKind::Sketch { plane, .. }
         | FeatureKind::ConstructionPlane { plane }
