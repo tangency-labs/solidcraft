@@ -489,10 +489,16 @@ fn keep_cut(x: &Body, split: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<
 /// on the tool (its quarter, middle and three-quarter points within [`touch_of`]: the cut runs
 /// along it). A join of `x` beside the cut, however near it, joins its faces.
 fn cut_regions(x: &Body, split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, usize)> {
+    let on_cut = on_the_cut(x, split, tool)?;
+    crate::splitface::regions_where(split, |k, _| Ok(on_cut.get(k) == Some(&true)))
+}
+
+/// For each edge of `split`, `x` cut by `tool`, whether the cut runs along it ([`cut_regions`]).
+fn on_the_cut(x: &Body, split: &Body, tool: &SplitTool) -> Result<Vec<bool>> {
     let history = split.history().ok_or_else(|| KernelError::Failed("mutual trim: the cut surface has no history".into()))?;
     let side = ToolSide::of(tool, x)?;
     let touch = touch_of(x);
-    crate::splitface::regions_where(split, |k, e| {
+    let along = |(k, e): (usize, &solidcore_record::brep::Edge)| -> Result<bool> {
         let made = history.edges.get(k).is_none_or(|p| !p.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })));
         if made {
             return Ok(true);
@@ -501,7 +507,8 @@ fn cut_regions(x: &Body, split: &Body, tool: &SplitTool) -> Result<(Vec<usize>, 
         let [t0, t1] = e.interval;
         let at: Vec<Vec3> = [0.25, 0.5, 0.75].iter().filter_map(|s| curve.point(t0 + (t1 - t0) * s)).collect();
         Ok(at.len() == 3 && at.iter().all(|p| side.at(*p).abs() <= touch))
-    })
+    };
+    split.record().edges.iter().enumerate().map(along).collect()
 }
 
 /// The walls of a surface extrude (`walls`, swept along `along`) cut where they first run into
@@ -1827,7 +1834,9 @@ fn sheet_meet(x: &Body, sheet: &Body, keep: TrimKeep, name: &str) -> Result<Meet
 /// sheet of those faces alone (#46226: a plate narrower than the wall it crosses, stitched to the
 /// walls of a pocket beside that). `keep` picks connected regions, as it does where the whole sheet
 /// cuts. `None` where faces on several surfaces come to `x` (none of them alone says where the cut
-/// runs on), where one comes only to its boundary, or where the surface does not part `x`.
+/// runs on), where one comes only to its boundary, or where the surface does not part `x`, can't be
+/// continued across it, only touches it along a line, or cuts it along a line of its own that the
+/// sheet comes to nowhere (the far leg of a channel, [`crosses_where_met`]).
 fn cut_by_face_inside(x: &Body, rim: &Boundary, sheet: &Body, gaps: &[(f64, Vec3)], keep: TrimKeep) -> Result<Option<Body>> {
     let touch = touch_of(x);
     let met: Vec<(usize, Vec3)> = gaps.iter().enumerate().filter(|(_, (gap, _))| *gap <= touch).map(|(face, (_, on_x))| (face, *on_x)).collect();
@@ -1841,11 +1850,50 @@ fn cut_by_face_inside(x: &Body, rim: &Boundary, sheet: &Body, gaps: &[(f64, Vec3
         }
     }
     let tool = SplitTool::Face { body: sheet, face };
-    let FaceMeet::Split(split) = face_meet(x, &tool, false)? else { return Ok(None) };
-    if cut_regions(x, &split, &tool)?.1 < 2 {
+    let split = match face_meet(x, &tool, false) {
+        Ok(FaceMeet::Split(split)) => split,
+        Ok(FaceMeet::Ends | FaceMeet::Short) => return Ok(None),
+        Err(e) if halted(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let faces: Vec<usize> = met.iter().map(|(k, _)| *k).collect();
+    if cut_regions(x, &split, &tool)?.1 < 2 || !crosses_where_met(x, &split, &tool, sheet, &faces)? {
         return Ok(None);
     }
     keep_cut(x, &split, &tool, TrimKeep::Regions(keep.points())).map(Some)
+}
+
+/// Whether `tool` (the surface of one of the faces `faces` of `sheet`) crosses `x` along every line
+/// it cut it along (`split`; edges that share a vertex are one line), a piece on either side of the
+/// tool at each edge, and those faces come to each of the lines.
+fn crosses_where_met(x: &Body, split: &Body, tool: &SplitTool, sheet: &Body, faces: &[usize]) -> Result<bool> {
+    let touch = touch_of(x);
+    let sides = face_sides(split, &ToolSide::of(tool, x)?)?;
+    let on_cut = on_the_cut(x, split, tool)?;
+    let mut lines: Vec<(Vec<usize>, Vec<u32>)> = Vec::new();
+    for (k, e) in split.record().edges.iter().enumerate().filter(|(k, _)| on_cut.get(*k) == Some(&true)) {
+        let beside = |beyond: fn(f64, f64) -> bool| e.uses.iter().any(|u| sides.get(u.face as usize).is_some_and(|s| beyond(*s, touch)));
+        if !(beside(|s, t| s > t) && beside(|s, t| s < -t)) {
+            return Ok(false);
+        }
+        let (mut edges, mut ends) = (vec![k], e.vertices.to_vec());
+        lines.retain(|(line, at)| {
+            let joined = at.iter().any(|v| ends.contains(v));
+            if joined {
+                edges.extend(line);
+                ends.extend(at);
+            }
+            !joined
+        });
+        lines.push((edges, ends));
+    }
+    for (line, _) in &lines {
+        let reach = crate::distance::edges_closest(split, line, sheet, crate::distance::Members::Faces(faces))?.ok_or_else(unmeasured)?;
+        if reach.distance > touch {
+            return Ok(false);
+        }
+    }
+    Ok(!lines.is_empty())
 }
 
 /// Whether face `face` of `sheet`, which touches `x` (at `on_x`, its exact closest point on `x`),
@@ -5245,6 +5293,58 @@ mod tests {
         let through = wall_at(10.0, -8.0, 48.0, -12.0, 12.0);
         let e = mutual_trim(&pocketed, &through, ks, TrimKeep::Side(Vec3::new(10.0, 30.0, 6.0)), false).unwrap_err().to_string();
         assert!(e.contains("meets the second surface only inside it and does not cut it through"), "{e}");
+    }
+
+    /// The square with the pocket of [`a_flat_sheet_with_a_pocket_beside_the_cut_trims_a_wider_wall`],
+    /// moved 20 to the left (x -20…20, the hole x -15…-5), and a channel open downward over it, y
+    /// -8…48: its near leg x = 0 from z = -10 to the roof z = 10, its far leg x = 30, which the square
+    /// ends 10 short of. Where the far leg comes down to z = -10 too, the square's plane would take 10 ×
+    /// 56 of it where no part of the sheet is: refused. Where it ends at z = 4, above that plane, only
+    /// the near leg is cut: the roof 30 × 56, 10 × 56 of the near leg and the far one's 6 × 56 stay,
+    /// 2576, and left of the near leg 20 × 40 - 100 + 160 + 100 = 960 of the sheet.
+    #[test]
+    fn a_stitched_sheet_cuts_no_part_of_a_wider_surface_it_does_not_come_to() {
+        let outer = ring(&corners(-20.0, 0.0, 20.0, 40.0));
+        let square = patch_region(&Plane::XY, &Region2 { outer, holes: vec![ring(&corners(-15.0, 10.0, -5.0, 20.0))] }).unwrap();
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+        let round = vec![
+            line([-15.0, 10.0], [-5.0, 10.0]),
+            line([-5.0, 10.0], [-5.0, 20.0]),
+            line([-5.0, 20.0], [-15.0, 20.0]),
+            line([-15.0, 20.0], [-15.0, 10.0]),
+        ];
+        let walls = extrude_sheet(&Plane::XY, &[round], -4.0, 0.0).unwrap();
+        let low = Plane::new(Vec3::new(0.0, 0.0, -4.0), Vec3::X, Vec3::Y).unwrap();
+        let sheet = stitch(&[&square, &walls, &rect(&low, -15.0, 10.0, -5.0, 20.0)], 0.0).unwrap();
+        // Swept along -Y from y = 48.
+        let xz = Plane::new(Vec3::new(0.0, 48.0, 0.0), Vec3::X, Vec3::Z).unwrap();
+        let channel = |foot: f64| {
+            let chain = vec![line([0.0, -10.0], [0.0, 10.0]), line([0.0, 10.0], [30.0, 10.0]), line([30.0, 10.0], [30.0, foot])];
+            extrude_sheet(&xz, &[chain], 0.0, 56.0).unwrap()
+        };
+        let (ks, kc) = (TrimKeep::Side(Vec3::new(-18.0, 2.0, 0.0)), TrimKeep::Side(Vec3::new(15.0, 20.0, 10.0)));
+        let long = channel(-10.0);
+        assert!(long.face_count() == 3 && rel(area(&long), 70.0 * 56.0) < 1e-9, "{}", area(&long));
+        let e = mutual_trim(&sheet, &long, ks, kc, false).unwrap_err().to_string();
+        assert!(e.contains("meets the second surface only inside it and does not cut it through"), "{e}");
+        let (ts, tc) = mutual_trim(&sheet, &channel(4.0), ks, kc, false).unwrap();
+        assert!(rel(area(&ts), 960.0) < 1e-9 && rel(area(&tc), 2576.0) < 1e-9, "{} {}", area(&ts), area(&tc));
+    }
+
+    /// A bowl of two faces that only touches the square of 1600: the trough of
+    /// [`a_spline_tool_face_that_only_touches_the_sheet_leaves_all_of_it`], x 5…35, so its touch line y
+    /// = 20 ends inside the square at both ends, and a slanted wall on from its rim, 10 and more above.
+    /// The touch cuts nothing off: refused, not half of the square taken away.
+    #[test]
+    fn a_sheet_of_two_faces_that_only_touches_a_surface_cuts_nothing_off() {
+        let low = -10.0 / 3.0;
+        let cubic = Seg2::Cubic { p0: Vec2::new(5.0, 10.0), p1: Vec2::new(15.0, low), p2: Vec2::new(25.0, low), p3: Vec2::new(35.0, 10.0) };
+        let on = Seg2::Line { a: Vec2::new(35.0, 10.0), b: Vec2::new(45.0, 15.0) };
+        let bowl = extrude_sheet(&Plane::YZ, &[vec![cubic, on]], 5.0, 35.0).unwrap();
+        assert_eq!(bowl.face_count(), 2);
+        let (ks, kb) = (TrimKeep::Side(Vec3::new(5.0, 5.0, 0.0)), TrimKeep::Side(Vec3::new(20.0, 40.0, 12.5)));
+        let e = mutual_trim(&holed(&[]), &bowl, ks, kb, false).unwrap_err().to_string();
+        assert!(e.contains("meets the first surface only inside it and does not cut it through"), "{e}");
     }
 
     /// A wall that ends on the rim where its cut parts nothing is still continued. In the square with a
