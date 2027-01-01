@@ -13016,8 +13016,9 @@ impl Document {
             if let Some(v) = number(&exprs.width_factor, Kind::Unitless, "text width factor")? {
                 style.width_factor = v;
             }
-            if exprs.width_factor.is_some() && !(style.width_factor.is_finite() && style.width_factor > 0.0) {
-                return Err(DocError::Invalid("a text's width factor must be a positive factor".into()));
+            let (least, most) = solidcraft_sketch::WIDTH_FACTOR_RANGE;
+            if exprs.width_factor.is_some() && !(least..=most).contains(&style.width_factor) {
+                return Err(DocError::Invalid(format!("a text's width factor must be between {least} and {most}")));
             }
             if let Some(e) = &exprs.text {
                 let words = self.eval_words(e, vals).map_err(|error| DocError::Expr(format!("text: {error}")))?;

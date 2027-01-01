@@ -355,6 +355,7 @@ pub use text::TextAlign;
 pub use text::TextMetrics;
 pub use text::TextStyle;
 pub use text::TextVerticalAlign;
+pub use text::WIDTH_FACTOR_RANGE;
 pub use text::missing_glyph_warning;
 pub use text::saved_text_geometry;
 pub use text::sketch_text_font_note;

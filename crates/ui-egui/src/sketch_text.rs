@@ -590,7 +590,7 @@ pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), Strin
     for v in at {
         value_of_definition(v);
     }
-    for key in ["height", "angle"] {
+    for key in ["height", "angle", "letter_spacing", "line_spacing", "width_factor"] {
         if let Some(v) = live.get_mut(key) {
             value_of_definition(v);
         }
@@ -1622,6 +1622,22 @@ mod tests {
         ok(&mut h);
         assert_eq!(exprs_of(&h, &link).width_factor, None);
         assert_eq!(style_of(&h, &link).width_factor, 0.8);
+    }
+
+    /// A definition typed into the field waits for OK, however often the preview runs first.
+    #[test]
+    fn a_width_factor_definition_is_made_once_by_ok() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Width Factor", "wide = 1");
+        h.frames(3);
+        replace(&mut h, "dialog:Width Factor", "wide = 1.5");
+        h.frames(3);
+        ok(&mut h);
+        assert!(!editing(&h.app), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(exprs_of(&h, &link).width_factor.as_deref(), Some("wide"));
+        assert_eq!(style_of(&h, &link).width_factor, 1.5);
     }
 
     /// #21814: Letter Spacing and Line Spacing take parameters like Height: OK keeps the

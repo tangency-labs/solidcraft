@@ -785,4 +785,16 @@ fn a_texts_width_factor_scales_its_cut_and_follows_its_parameter() {
         assert!(s.execute("sketch.edit_text", &json!({"link": link, "width_factor": bad})).is_err(), "{bad}");
     }
     assert_eq!(s.doc.to_json(), before);
+
+    // A parameter carried out of range is refused too, and the design stays as it was.
+    run(&mut s, "sketch.edit_text", json!({"link": link, "width_factor": "wide"}));
+    run(&mut s, "sketch.finish", json!({}));
+    for bad in ["101", "0.005"] {
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": bad}));
+        let said: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref())).map(|e| format!("{e:?}")).collect();
+        assert!(said.iter().any(|e| e.contains("width factor must be between")), "{bad}: {said:?}");
+        run(&mut s, "parameters.change", json!({"name": "wide", "expression": "1.5"}));
+        no_trouble(&s);
+        assert!((cut(&mut s) - 1.5 * one).abs() < 1e-6, "{} against {one}", cut(&mut s));
+    }
 }

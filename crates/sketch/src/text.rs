@@ -335,7 +335,7 @@ pub(crate) const SLANT_DEG: f64 = 12.0;
 const MAX_LETTER_SPACING: f64 = 1e5;
 const LINE_SPACING_RANGE: (f64, f64) = (0.05, 100.0);
 /// The width factors accepted.
-const WIDTH_FACTOR_RANGE: (f64, f64) = (0.01, 100.0);
+pub const WIDTH_FACTOR_RANGE: (f64, f64) = (0.01, 100.0);
 
 /// A capital height (mm) text can be set at: finite, above a micrometre and below a kilometre.
 pub(crate) fn check_height(height: f64) -> Result<()> {

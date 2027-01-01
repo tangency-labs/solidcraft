@@ -3,5 +3,10 @@
   "de": { "Width Factor": "Breitenfaktor" },
   "es": { "Width Factor": "Factor de anchura" },
   "fr": { "Width Factor": "Facteur de largeur" },
-  "ja": { "Width Factor": "幅係数" }
+  "ja": { "Width Factor": "幅係数" },
+  "ar": { "Width Factor": "معامل العرض" },
+  "he": { "Width Factor": "מקדם רוחב" },
+  "ko": { "Width Factor": "너비 비율" },
+  "vi": { "Width Factor": "Hệ số chiều rộng" },
+  "zh": { "Width Factor": "宽度因子" }
 }
