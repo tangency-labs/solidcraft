@@ -755,7 +755,7 @@ fn a_copied_amalgamate_follows_the_copied_saved_origin() {
     source.assembly.origins[0].id = 71;
     destination.assembly.origins.clear();
     let kind = serde_json::from_value(serde_json::json!({
-        "type": "amalgamate", "tool": {"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []},
+        "type": "amalgamate", "tool": {"source": {"path": "tool.sc", "revision": "content-v1:0"}, "tag": "Tool", "records": {"bodies": []}, "roles": []},
         "seeds": [{"type": "saved_origin", "origin": 71}]
     }))
     .unwrap();

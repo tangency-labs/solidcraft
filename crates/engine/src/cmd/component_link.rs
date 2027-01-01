@@ -2505,13 +2505,31 @@ fn configuration_id(bytes: &[u8], key: Option<RowKey<'_>>, expected: Option<Opti
 }
 
 /// Open a tool through the same bounded source and configuration evaluation as Insert Design.
-pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) -> Result<(Session, solidcraft_doc::amalgam::AmalgamSource)> {
+/// With `placed`, the revision an Amalgamate was placed from, any other file is refused: the path
+/// only says where to look.
+pub(super) fn open_amalgam_tool(
+    s: &Session,
+    p: &Value,
+    given: &str,
+    placed: Option<&str>,
+    cmd: &str,
+) -> Result<(Session, solidcraft_doc::amalgam::AmalgamSource)> {
     let selection = configuration_key(p, None, cmd)?;
     let values = link_parameters(p, &std::collections::BTreeMap::new(), cmd)?;
     let expected = expected_configuration_identity(p, cmd)?;
     link_refused(s.path.as_deref(), given).map_err(|e| bad(cmd, e.to_string()))?;
     let file = absolute(Path::new(given));
     let bytes = read_link(&file, s.path.as_deref(), false)?;
+    let revision = content_fingerprint(&bytes);
+    if placed.is_some_and(|placed| revision.as_deref() != Some(placed)) {
+        return Err(bad(
+            cmd,
+            format!(
+                "{} has changed since this tool was placed, or is another design, so the placed tool stays as it is; place the tool again to use this file",
+                file.display()
+            ),
+        ));
+    }
     if !check_link_candidate(&file, s.path.as_deref(), &bytes)? {
         return Err(bad(cmd, "the tool link graph exceeds the cycle-check limits; simplify its links before placing it"));
     }
@@ -2519,6 +2537,8 @@ pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) 
     let configuration = with_parameters(configuration, &values);
     let source = Source::File(file.clone());
     let (doc, saved) = parse_design_bytes(&source, &bytes)?;
+    // A file that isn't a design is refused above, with the reader's own reason.
+    let revision = revision.ok_or_else(|| bad(cmd, format!("{} can't be read as a design", file.display())))?;
     let restrictions: Vec<(String, String)> = doc
         .configs
         .rules
@@ -2554,7 +2574,7 @@ pub(super) fn open_amalgam_tool(s: &Session, p: &Value, given: &str, cmd: &str) 
             path: file.to_string_lossy().into_owned(),
             configuration: configuration.and_then(|c| c.row),
             configuration_identity: configuration.and_then(|c| c.identity),
-            file_sha256: Some(DesignLink::file_digest(&bytes)),
+            revision,
             parameters: parameters_map(configuration),
         },
     ))

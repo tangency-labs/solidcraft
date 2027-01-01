@@ -825,36 +825,64 @@ fn amalgamate_parameter_errors_name_the_value_and_leave_the_design_unchanged() {
     }
 }
 
-/// Editing values reads the source again. First the 7 x 5 cutter removes 7*5*4=140 mm³,
-/// then 7*5*5=175. Making its source 9 mm wide does not change that placement on rebuild;
-/// the next edit takes the new footprint, removing 9*5*6=270 mm³. Stored-map and dotted
-/// edits also read the source, taking 180 and 90 mm³ at depths 4 and 2 respectively.
+/// Editing values reads the source again. The 7 x 5 cutter removes 7*5*4=140 mm³, then
+/// 7*5*5=175. Stored-map and dotted edits read it too, taking 140 and 70 mm³ at depths 4 and 2.
 #[test]
 fn editing_amalgamate_parameters_rereads_the_tool_and_refuses_a_missing_file() {
     let dir = crate::tests::Folder::new("amalgamate-edit-size");
     let file = dir.path("tool.sc");
-    let mut tool = sized_amalgam_tool(&file);
+    sized_amalgam_tool(&file);
     let mut s = target();
     let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
     assert!((volume(&s, "Plate") - (100_000.0 - 140.0)).abs() < 1e-6);
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"parameters": {"Depth": "5 mm"}}}));
     assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
-    run(&mut tool, "timeline.edit", json!({"feature": "Cutter blank", "set": {"length": "9 mm"}}));
-    run(&mut tool, "file.save", json!({"path": file}));
-    s.refresh();
-    assert!((volume(&s, "Plate") - (100_000.0 - 175.0)).abs() < 1e-6);
-    run(&mut s, "timeline.edit", json!({"feature": id, "set": {"parameters": {"Depth": "6 mm"}}}));
-    assert!((volume(&s, "Plate") - (100_000.0 - 270.0)).abs() < 1e-6);
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tool": {"source": {"parameters": {"Depth": "4 mm"}}}}}));
-    assert!((volume(&s, "Plate") - (100_000.0 - 180.0)).abs() < 1e-6);
+    assert!((volume(&s, "Plate") - (100_000.0 - 140.0)).abs() < 1e-6);
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"tool.source.parameters.Depth": "2 mm"}}));
-    assert!((volume(&s, "Plate") - (100_000.0 - 90.0)).abs() < 1e-6);
+    assert!((volume(&s, "Plate") - (100_000.0 - 70.0)).abs() < 1e-6);
     drop(dir);
     let before = s.doc.to_json();
     let error = s.execute("timeline.edit", &json!({"feature": id, "set": {"parameters": {"Depth": "3 mm"}}})).unwrap_err().to_string();
     assert!(!error.is_empty() && error.contains("tool.sc"), "{error}");
     assert_eq!(s.doc.to_json(), before);
-    assert!((volume(&s, "Plate") - (100_000.0 - 90.0)).abs() < 1e-6);
+    assert!((volume(&s, "Plate") - (100_000.0 - 70.0)).abs() < 1e-6);
+}
+
+/// The path only says where to look. A 7 x 5 cutter placed 4 mm deep removes 7*5*4=140 mm³ and
+/// keeps doing so when its size is changed while the file holds the tool made 9 mm wide, or another
+/// design with a tag and a parameter of the same names. With the tool as it was placed back in the
+/// file, saved again, the size changes: 7*5*6=210 mm³.
+#[test]
+fn changing_a_placed_tools_size_never_reads_another_revision_or_another_design() {
+    let dir = crate::tests::Folder::new("amalgamate-other-revision");
+    let file = dir.path("tool.sc");
+    let mut tool = sized_amalgam_tool(&file);
+    let mut s = target();
+    let id = run(&mut s, "solid.amalgamate", json!({"path": file, "parameters": {"Depth": "4 mm"}, "seeds": [seed("a")], "remove_from": "Plate"}))["feature"].as_u64().unwrap();
+    let before = s.doc.to_json();
+    let deeper = json!({"feature": id, "set": {"parameters": {"Depth": "6 mm"}}});
+    let kept = |s: &mut Session| {
+        let error = s.execute("timeline.edit", &deeper).unwrap_err().to_string();
+        assert!(error.contains("tool.sc") && error.contains("has changed since this tool was placed, or is another design"), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+        assert!((volume(s, "Plate") - (100_000.0 - 140.0)).abs() < 1e-6);
+    };
+    run(&mut tool, "timeline.edit", json!({"feature": "Cutter blank", "set": {"length": "9 mm"}}));
+    run(&mut tool, "file.save", json!({"path": file}));
+    kept(&mut s);
+
+    let mut other = Session::default();
+    run(&mut other, "parameters.add", json!({"name": "Depth", "expression": "3 mm"}));
+    run(&mut other, "solid.cylinder", json!({"base": [0, 0, "-Depth"], "radius": 8, "height": "Depth", "body_name": "Cutter"}));
+    run(&mut other, "solid.amalgam_tag", json!({"remove": "Cutter", "name": "Sized cutter"}));
+    run(&mut other, "file.save", json!({"path": file}));
+    kept(&mut s);
+
+    run(&mut tool, "edit.undo", json!({}));
+    run(&mut tool, "file.save", json!({"path": file}));
+    run(&mut s, "timeline.edit", deeper);
+    assert!((volume(&s, "Plate") - (100_000.0 - 210.0)).abs() < 1e-6);
 }
 
 /// Taking a parameter out of the map gives the tool's own value back, also where the map is

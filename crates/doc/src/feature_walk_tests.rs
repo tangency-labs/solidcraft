@@ -593,7 +593,7 @@ fn amalgamate_saved_and_inline_origins_report_their_sketch_dependencies() {
         export_frame: false,
         origin: JointOrigin::new(0, Snap::SketchPoint { sketch, point: "p1".into(), x: None }),
     });
-    let tool = serde_json::json!({"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
+    let tool = serde_json::json!({"source": {"path": "tool.sc", "revision": "content-v1:0"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
     let saved: FeatureKind = serde_json::from_value(serde_json::json!({
         "type": "amalgamate", "tool": tool, "seeds": [{"type": "saved_origin", "origin": 73}]
     }))
@@ -617,7 +617,7 @@ fn amalgamate_saved_and_inline_origins_report_their_sketch_dependencies() {
 /// the features after it know them by.
 #[test]
 fn an_amalgamates_faces_keep_their_names_when_its_sketch_takes_another_id() {
-    let tool = serde_json::json!({"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
+    let tool = serde_json::json!({"source": {"path": "tool.sc", "revision": "content-v1:0"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
     let mut kind: FeatureKind = serde_json::from_value(serde_json::json!({
         "type": "amalgamate", "tool": tool, "seeds": [{"type": "frame", "frame": {"type": "sketch_point", "sketch": 4, "point": "b"}}]
     }))

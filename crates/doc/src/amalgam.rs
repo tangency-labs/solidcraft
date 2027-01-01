@@ -113,9 +113,9 @@ pub struct AmalgamSource {
     /// The row's creation identity, so a replaced row is never taken for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration_identity: Option<u64>,
-    /// SHA-256 of the tool design's bytes as last read, to tell when the file changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_sha256: Option<String>,
+    /// Which revision of the tool design this is: the fingerprint of its content that a linked
+    /// design keeps too. A file with another one is never read in its place.
+    pub revision: String,
     /// Tool-design values applied on top of the selected configuration row.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub parameters: std::collections::BTreeMap<String, String>,

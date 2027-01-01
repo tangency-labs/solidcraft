@@ -244,4 +244,5 @@ with Join's limits in the flat pattern. Unselected sheets are left alone.
 Amalgamate also takes `parameters: {name: expression | number}` on top of its configuration
 row, subject to the tool design's parameter rules. Values and embedded geometry are saved
 per feature. `timeline.edit {feature, set: {parameters: {...}}}` reads the tool file again;
-a missing or invalid file refuses the edit atomically. An ordinary rebuild stays frozen.
+a missing or invalid file, one changed since the tool was placed, or another design at that path
+refuses the edit atomically (place the tool again to use it). An ordinary rebuild stays frozen.

@@ -533,7 +533,7 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ),
         (
             "amalgamate",
-            json!({"type": "amalgamate", "tool": {"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []},
+            json!({"type": "amalgamate", "tool": {"source": {"path": "tool.sc", "revision": "content-v1:0"}, "tag": "Tool", "records": {"bodies": []}, "roles": []},
                 "seeds": [{"type": "frame", "frame": {"type": "sketch_point", "sketch": 1, "point": "p"}}], "turns": 1, "flip": true, "remove_from": ["B"], "add_to": ["B"]}),
         ),
     ]

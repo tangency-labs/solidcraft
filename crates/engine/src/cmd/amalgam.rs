@@ -87,7 +87,7 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
             solidcraft_doc::amalgam::check_target(body).map_err(|e| bad(cmd, e.to_string()))?;
         }
     }
-    let tool = read_tool(s, p, given, args.tag.as_deref(), cmd)?;
+    let tool = read_tool(s, p, given, args.tag.as_deref(), None, cmd)?;
     // The seeds, each found on this design now and named by what it is found by.
     let mut seeds = Vec::with_capacity(args.seeds.len());
     let mut keys: Vec<String> = Vec::with_capacity(args.seeds.len());
@@ -118,9 +118,9 @@ fn amalgamate(s: &mut Session, p: &Value) -> Result<Value> {
 /// The tool the tag `tag` (default: the last one) labels in the design at `given`, as the
 /// design's configuration row in `p` builds it: the tagged bodies at the end of its timeline,
 /// moved so the tag's seat is the origin, as B-rep records, with the design's names for their
-/// faces.
-fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) -> Result<AmalgamTool> {
-    let (part, source) = super::component_link::open_amalgam_tool(s, p, given, cmd)?;
+/// faces. `placed`: the only revision of the design it may be read from.
+fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, placed: Option<&str>, cmd: &str) -> Result<AmalgamTool> {
+    let (part, source) = super::component_link::open_amalgam_tool(s, p, given, placed, cmd)?;
     let shown = given;
     let tags: Vec<&solidcraft_doc::Feature> = part
         .doc
@@ -200,7 +200,8 @@ fn read_tool(s: &Session, p: &Value, given: &str, tag: Option<&str>, cmd: &str) 
     Ok(AmalgamTool { source, tag: feature.name.clone(), records: records.into(), roles, faces })
 }
 
-/// Parameter edits re-read the source atomically. An ordinary rebuild never does.
+/// Parameter edits re-read the source atomically, and only the revision that was placed: another
+/// one, or another design at the same path, is refused. An ordinary rebuild never reads it.
 pub(super) fn edit_parameters(s: &Session, feature: &solidcraft_doc::Feature, set: &mut Value, cmd: &str) -> Result<bool> {
     let FeatureKind::Amalgamate { tool, .. } = &feature.kind else { return Ok(false) };
     let Some(fields) = set.as_object_mut() else { return Ok(false) };
@@ -267,7 +268,7 @@ pub(super) fn edit_parameters(s: &Session, feature: &solidcraft_doc::Feature, se
         params["configuration_identity"] = serde_json::json!(tool.source.configuration_identity);
     }
     let file = super::design_link::resolve(s.path.as_deref(), &tool.source.path);
-    let next = read_tool(s, &params, &file.to_string_lossy(), Some(&tool.tag), cmd)?;
+    let next = read_tool(s, &params, &file.to_string_lossy(), Some(&tool.tag), Some(&tool.source.revision), cmd)?;
     fields.insert("tool".into(), serde_json::to_value(next).map_err(|e| bad(cmd, e.to_string()))?);
     Ok(true)
 }
