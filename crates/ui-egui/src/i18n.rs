@@ -823,6 +823,10 @@ impl LocaleNames for Locale {
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
+
+        if let Some(told) = crate::dialogs_weld::refused(text, self) {
+            return told;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -970,6 +974,7 @@ impl LocaleNames for Locale {
             "diagnostic.blend_open_rim",
             "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
+            "diagnostic.shaft_spline_foot_step",
             "diagnostic.step_pmi_zero_length",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",

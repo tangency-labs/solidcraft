@@ -3122,6 +3122,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
 }
 
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
+}
+
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of
 /// 12,000 mm³ with 6 faces and 12 edges. A Ø5 hole through its 10 mm takes π·2.5²·10 mm³ away
 /// and adds one cylindrical wall and three edges: the two circles where it meets the top and the
@@ -9459,6 +9479,48 @@ fn batch_dry_run_works_on_bridged_app_with_and_without_engine_batch_and_reports_
     assert!(body["note"].as_str().unwrap().contains("STILL HOLD"), "{body}");
 }
 
+/// A dry run that names no `document` is pinned to the tab it started on, so bringing another tab
+/// to the front meanwhile cannot make the way back restore the wrong design (#42039).
+struct TabbedRecorder(Recorder);
+
+impl crate::backend::Backend for TabbedRecorder {
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.0.call(method, params)
+    }
+    fn has_ui(&self) -> bool {
+        true
+    }
+    fn describe(&self) -> String {
+        "tabbed recorder".into()
+    }
+    fn design_state(&mut self) -> Option<crate::DesignState> {
+        Some(crate::DesignState { document_id: "doc-a".into(), revision: 1, structure: None })
+    }
+}
+
+#[test]
+fn a_dry_run_without_a_document_names_the_tab_it_started_on_when_going_back() {
+    solidcraft_engine_app::install();
+    let mut b = TabbedRecorder(Recorder { calls: Vec::new(), batch: Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})) });
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+    assert_ne!(r["isError"], true, "{r}");
+    let restore = b.0.calls.iter().find(|(_, p)| p["command"] == "edit.restore_checkpoint").expect("the dry run went back");
+    assert_eq!(restore.1["document"], "doc-a", "{:?}", b.0.calls);
+}
+
+/// A dry run that starts a new design on its way still goes back to the design it started from.
+#[test]
+fn a_dry_run_that_starts_a_new_design_goes_back() {
+    use crate::Backend;
+    let mut b = Headless::new(app_session());
+    let sides = json!({"length": 7, "width": 7, "height": 7, "body_name": "Mine"});
+    b.call("engine.execute", json!({"command": "solid.box", "params": sides})).unwrap();
+    let steps = json!([{"command": "file.new"}, {"command": "solid.box", "params": {"length": 5, "width": 5, "height": 5}}]);
+    let r = crate::tools::call_tool(&mut b, "batch", &json!({"dry_run": true, "commands": steps}));
+    let names: Vec<String> = b.session.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names, ["Mine"], "{r}");
+}
+
 /// A bridged dry run that reads nothing of the simulated design afterwards asks the app to run
 /// its batch on a copy (`discard: true`). An app that did so (`discarded: true`) never changed the
 /// design: the checkpoint is dropped, not restored, whether the batch went through or failed. An
@@ -13644,8 +13706,16 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
                 || crate::tools::dry_run_refusal(id, Some(&with_path)).is_some()
         })
         .collect();
-    for id in ["drawing.export", "drawing.print", "drawing.template.save", "drawing.save_file", "frame.export_cope_dxf", "render.start", "file.save"]
-    {
+    for id in [
+        "drawing.export",
+        "drawing.print",
+        "drawing.template.save",
+        "drawing.save_file",
+        "frame.export_cope_dxf",
+        "render.start",
+        "file.save",
+        "weld.library.delete",
+    ] {
         assert!(writers.contains(&id), "{id} is not seen as writing a file");
     }
     let mut s = server();

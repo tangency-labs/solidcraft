@@ -1,7 +1,7 @@
 //! Reading the selection (`selection.get`): what is selected, resolved to what an agent or a
 //! script needs to act on it, without changing the design, the selection or the undo history.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use cad_values::{Vec2, Vec3};
 use serde_json::{Map, Value, json};
@@ -57,6 +57,62 @@ fn selection_get(s: &mut Session, p: &Value) -> Result<Value> {
     let detail_limit = (detail && s.selection.len() > MAX_DETAIL).then_some(MAX_DETAIL);
     let reply = SelectionGetResult { count: s.selected_count()?, all_bodies: scoped, items, detail_limit, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// An edge pick as `follow_edge_picks` knows it again: body, number and point.
+type EdgeKey = (String, usize, [u64; 3]);
+
+fn edge_key(body: &str, index: usize, point: Vec3) -> EdgeKey {
+    (body.to_string(), index, [point.x.to_bits(), point.y.to_bits(), point.z.to_bits()])
+}
+
+/// The selected edges as they are now, for [`follow_edge_picks`].
+pub(crate) fn edge_picks(s: &Session) -> HashSet<EdgeKey> {
+    s.selection.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some(edge_key(body, *index, *point)) } else { None }).collect()
+}
+
+/// A command changed the model from `before`: an edge's number is its place among its body's
+/// edges, so each edge of `picked` still selected takes the number its name has now, and a point
+/// on that edge where its old point is off it. One whose edge is gone, or whose name several edges
+/// have, is left as it was. A pick the command itself set is not in `picked`.
+pub(crate) fn follow_edge_picks(s: &mut Session, before: &solidcraft_doc::ModelState, picked: &HashSet<EdgeKey>) {
+    let Ok(after) = s.world_state() else { return };
+    // Each changed body's edge names before and after, and its edges' lines now, worked out once.
+    let mut bodies: BTreeMap<String, Option<(Vec<String>, Vec<String>, Vec<Vec<Vec3>>)>> = BTreeMap::new();
+    for sel in &mut s.selection {
+        let Sel::Edge { body, index, point } = sel else { continue };
+        if !picked.contains(&edge_key(body, *index, *point)) {
+            continue;
+        }
+        let known = bodies.entry(body.clone()).or_insert_with(|| {
+            let (old, new) = (before.body(body)?, after.body(body)?);
+            if old.body.same_shape(&new.body) {
+                return None;
+            }
+            let lines = new.body.edge_polylines(super::edit::edge_chord(new)).ok()?;
+            Some((solidcraft_doc::naming::edge_names(old), solidcraft_doc::naming::edge_names(new), lines))
+        });
+        let (Some((old, new, lines)), Some(b)) = (known, after.body(body)) else { continue };
+        let Some(name) = old.get(*index).filter(|n| !n.is_empty()) else { continue };
+        let now = if new.get(*index) == Some(name) {
+            *index
+        } else {
+            let mut named = new.iter().enumerate().filter(|(_, n)| *n == name);
+            let (Some((now, _)), None) = (named.next(), named.next()) else { continue };
+            now
+        };
+        *index = now;
+        // An edge line is within its chord of the exact curve.
+        let near = super::edit::edge_chord(b);
+        let on = lines.get(now).is_some_and(|line| line.windows(2).any(|w| matches!(w, [a, z] if point.dist_to_segment(*a, *z) <= near)));
+        if !on
+            && let Ok(edges) = b.body.edges(super::edit::edge_chord(b))
+            && let Some(edge) = edges.into_iter().find(|e| e.index == now)
+            && edge.mid.is_finite()
+        {
+            *point = edge.mid;
+        }
+    }
 }
 
 /// The selection item as `select.set` takes it, with `kind` naming what it is.

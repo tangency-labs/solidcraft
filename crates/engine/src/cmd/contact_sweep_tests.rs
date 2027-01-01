@@ -4378,3 +4378,34 @@ fn a_direction_first_needed_by_a_later_step_is_read_at_that_step() {
     assert_eq!(read(false), [2, 2, 4, 4, 4, 4, 4]);
     assert_eq!(read(true), [6; 7]);
 }
+
+/// Drives of a design that shares its reserved body names with the ones it was copied from go as those of a design
+/// that has its own, copied and compared one by one.
+#[test]
+fn drives_of_designs_that_share_their_reserved_names_are_as_without() {
+    same_drives_through_changes(|s| {
+        let apart = s.doc.reserved_body_names.iter().cloned().collect();
+        s.doc_mut().reserved_body_names = apart;
+    });
+}
+
+/// The steps of a drag hold one set of reserved body names between them, the design's as before the first, and so
+/// does what is undone. One name more makes a set of its own.
+#[test]
+fn the_steps_of_a_drag_share_the_reserved_names_of_the_design() {
+    let mut s = a_slider_past_a_row_of_posts(4);
+    s.doc_mut().reserved_body_names.extend((100..130).map(|k| format!("Body{k}")));
+    let names = |d: &solidcraft_doc::Document| d.reserved_body_names.iter().map(|n| n.as_ptr()).collect::<Vec<_>>();
+    let first = s.doc.clone();
+    let from = s.undo.len();
+    for value in [12, 30, 5, 41] {
+        drive(&mut s, json!(value));
+        assert_eq!(names(&s.doc), names(&first), "{value}");
+    }
+    assert!(s.undo.len() > from);
+    assert!(s.undo[from..].iter().all(|step| names(&step.doc) == names(&first)));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s.doc), names(&first));
+    s.doc_mut().reserved_body_names.insert("Body130".into());
+    assert_eq!((s.doc.reserved_body_names.len(), first.reserved_body_names.len()), (first.reserved_body_names.len() + 1, names(&first).len()));
+}

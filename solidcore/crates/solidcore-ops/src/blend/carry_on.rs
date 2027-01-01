@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 
 use cad_geom::Aabb3;
-use solidcore::blend::carried_face::BehindOther;
+use solidcore::blend::carried_face::{BehindOther, EndRound};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use super::{CarriedFace, FillPastRim, Raised, RimBound};
@@ -318,6 +318,71 @@ fn region_overlaps_fill(c: &CarriedFace, fill_bounds: &Aabb3, region: &Region2) 
 /// A body with a blend's material joined to it, that material where it was taken on its own, and
 /// whether the body's history runs through the steps.
 type Joined<B, E> = Result<(B, Option<B>, bool), StepFailure<E>>;
+
+/// The `round` whose ball rolls on the sharp edge a face ends in, joined to `body`
+/// ([`super::past_sharp_ends_ordered`]). The kernel gives it only where its section and both its ends
+/// are certain, so it is swept as it is and nothing is cut from it. What it adds is then held to its
+/// own volume: less means that part of it was filled already, by a pin or a block that stands in its
+/// way, and it is not the round. `None` there, and where it can't be swept as one solid.
+///
+/// # Errors
+/// The step that failed.
+pub fn roll_on_end<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    round: &EndRound,
+) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
+    let plane = Plane {
+        origin: v(round.origin.to_array()),
+        x: v(round.x.to_array()),
+        y: v(round.y.to_array()),
+    };
+    let edge = Vec2::new(0.0, 0.0);
+    let contact = Vec2::new(round.contact, 0.0);
+    let end = Vec2::new(round.end[0], round.end[1]);
+    let [start, sweep] = round.arc();
+    let ball = Seg2::Arc {
+        center: Vec2::new(round.contact, round.radius),
+        radius: round.radius,
+        start,
+        sweep,
+    };
+    let section = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: edge,
+                    b: contact,
+                },
+                ball,
+                Seg2::Line { a: end, b: edge },
+            ],
+        },
+        holes: vec![],
+    };
+    let [from, to] = round.run;
+    let swept = ops
+        .extrude(&plane, &[section], from, to)
+        .map_err(failed("sweeping the round on the face's end"))?;
+    let [fill] = swept.as_slice() else {
+        return Ok(None);
+    };
+    let what = "joining the round on the face's end";
+    let joined = ops
+        .boolean(body, fill, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let joined = ops
+        .closed(joined)
+        .map_err(failed("checking the round on the face's end"))?;
+    let what = "measuring the round on the face's end";
+    let before = ops.volume(body).map_err(failed(what))?;
+    let after = ops.volume(&joined).map_err(failed(what))?;
+    Ok(round.is_added(before, after).then_some(Carried {
+        body: joined,
+        history: true,
+    }))
+}
 
 /// The union or the intersection of `a` and `b`, asked the other way round where the kernel refuses
 /// it this way: neither depends on which body is named first, but the order the kernel meets their

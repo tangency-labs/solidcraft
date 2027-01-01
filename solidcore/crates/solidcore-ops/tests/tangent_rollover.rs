@@ -40,6 +40,7 @@ use solidcore_ops::{
     CarryOnBool, CarryOnOps, CheckLevel, Contract, EdgeOverflow, Error, FitKind, Lids, PastTurn,
     Raised, RoomReason,
 };
+use solidcore_ops::{make_cone, make_wedge};
 use solidcore_record::brep::Surface as RecordSurface;
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
@@ -1115,17 +1116,36 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
     }
 }
 
-/// #38792: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot that rolls
-/// on over the rim of a strip longer than the wall. A pin 20 high was gone, with no message. A chamfer
-/// leaves what stands out of it (#43467): it adds its section less what it buries of the pin, and a round
-/// isn't built. The chamfer's front is flat between the ball's two contacts, `foot` from the corner on the
-/// wall and `deep` below the strip's flat, `high` along it, so 3 from the corner, over the pin's middle, it
-/// buries `(foot - 3) / (foot + deep) * high` of it. A pin 1 high lies wholly under the blend and goes
-/// under it: the blend adds its section less the pin.
+/// #38792, #38756: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot
+/// that rolls on over the rim of a strip longer than the wall. A pin 20 high was gone, with no message.
+/// Both kinds leave what stands out of them: a chamfer (#43467), and a round, built round it. Each adds
+/// its section less what it buries of the pin. The chamfer's front is flat between the ball's two
+/// contacts, `foot` from the corner on the wall and `deep` below the strip's flat, `high` along it, so 3
+/// from the corner, over the pin's middle, it buries `(foot - 3) / (foot + deep) * high` of it. A pin 1
+/// high lies wholly under the chamfer, and partly under the round.
 #[test]
-fn a_blend_past_the_flat_takes_no_tall_pin_away() {
+fn a_blend_past_the_flat_keeps_the_pins_in_its_way() {
     fixes();
     let (w, r1, r) = (8.0_f64, 3.0_f64, 5.75_f64);
+    // The round's ball touches the wall and the rim's round, whose axis is 3 under the strip and
+    // `w - r1` from the wall: its centre is `c` up the wall, and between the foot and there the
+    // round stands `r - sqrt(r^2 - (y - c)^2)` off the wall at `y`.
+    let c = det::sqrt((r + r1) * (r + r1) - (r - (w - r1)) * (r - (w - r1))) - r1;
+    // What of a pin `height` high lies in the round: the lesser of the two over its foot, a circle
+    // of radius `half` or a square 2 `half` wide about y = 3, by the midpoint rule in `t` for
+    // y = 3 + half sin t.
+    let in_the_round = |half: f64, square: bool, height: f64| {
+        let n = 4000;
+        let step = PI / f64::from(n);
+        let slices = (0..n).map(|k| {
+            let t = (f64::from(k) + 0.5) * step - PI / 2.0;
+            let y = 3.0 + half * det::sin(t);
+            let off = r - det::sqrt(r * r - (y - c) * (y - c));
+            let wide = 2.0 * half * if square { 1.0 } else { det::cos(t) };
+            off.min(height) * wide * half * det::cos(t) * step
+        });
+        slices.sum::<f64>()
+    };
     let foot = [0.0, 0.0, LENGTH / 2.0];
     let pin = |radius: f64, height: f64| {
         let plane = Plane {
@@ -1144,16 +1164,37 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
     let turn = ((r - (w - r1)) / (r + r1)).asin();
     let (deep, high) = (r1 - r1 * turn.cos(), w - r1 + r1 * turn.sin());
     let under = (foot_at - 3.0) / (foot_at + deep) * high;
-    for (what, stands, buried, tall) in [
-        ("a pin", pin(1.0, 20.0), PI * under, true),
-        ("a thin pin", pin(0.3, 20.0), 0.09 * PI * under, true),
-        ("a block", block(), 4.0 * under, true),
-        ("a low pin", pin(1.0, 1.0), PI, false),
+    // each with what of it lies in the chamfer, and in the round
+    for (what, stands, in_chamfer, in_round) in [
+        (
+            "a pin",
+            pin(1.0, 20.0),
+            PI * under,
+            in_the_round(1.0, false, 20.0),
+        ),
+        (
+            "a thin pin",
+            pin(0.3, 20.0),
+            0.09 * PI * under,
+            in_the_round(0.3, false, 20.0),
+        ),
+        (
+            "a block",
+            block(),
+            4.0 * under,
+            in_the_round(1.0, true, 20.0),
+        ),
+        (
+            "a low pin",
+            pin(1.0, 1.0),
+            PI,
+            in_the_round(1.0, false, 1.0),
+        ),
     ] {
         let b = longer_strip(w, r1, [3.0, 3.0]);
         let b = boolean(b, stands, BooleanOp::Union).unwrap().unwrap();
         let before = b.volume(1e-9).unwrap();
-        for kind in [Blend::Chamfer, Blend::Round] {
+        for (kind, buried) in [(Blend::Chamfer, in_chamfer), (Blend::Round, in_round)] {
             let build = |b: &Body| {
                 let b = b.copy()?;
                 let e = edge_at(&b, foot);
@@ -1163,18 +1204,16 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
             match carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build) {
                 Ok(Some(made)) => {
+                    let report = made.body.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{kind:?} over {what}: {report}");
                     let added = made.body.volume(1e-9).unwrap() - before;
-                    assert!(
-                        kind == Blend::Chamfer || !tall,
-                        "{kind:?}: built over {what}, adding {added}"
-                    );
                     let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;
                     assert!(
                         (added - expected).abs() < 1e-4,
                         "{kind:?} over {what}: adds {added}, expected {expected}"
                     );
                 }
-                _ => assert_eq!(kind, Blend::Round, "refused over {what}"),
+                _ => panic!("{kind:?}: refused over {what}"),
             }
         }
     }
@@ -1520,6 +1559,183 @@ fn a_blend_at_a_boss_s_foot_runs_on_across_a_seam_in_its_wall() {
             (v - expected).abs() < 1e-6,
             "{what} {size}: {v}, expected {expected}"
         );
+    }
+}
+
+/// The volume a round `r` adds at the foot of a post of radius 25, standing `h` above a shelf
+/// between the planes y = -`w` and y = `w`, its top edge rounded `r1`: the ball's section (its
+/// contact on the wall, or on the top edge's round once `r` is past the wall's flat height
+/// `h - r1`) turned about the post's axis and cut off by the shelf's two sides. A point `p` from
+/// the axis turns through `2 asin(w / p)` between them, so a height's area is
+/// `p^2 asin(w / p) + w sqrt(p^2 - w^2)` from the wall out to the ball, summed over the height by
+/// Simpson's rule in a variable that softens the arcs' upright ends.
+fn round_at_a_posts_foot(h: f64, r1: f64, w: f64, r: f64) -> f64 {
+    let radius = 25.0;
+    let a = h - r1;
+    let (centre, top) = if r <= a {
+        (radius + r, r)
+    } else {
+        let out = (det::powi(r + r1, 2) - det::powi(r - a, 2)).sqrt();
+        (radius - r1 + out, a + r1 * (r - a) / (r + r1))
+    };
+    let wall = |z: f64| {
+        if z <= a {
+            radius
+        } else {
+            radius - r1 + (r1 * r1 - (z - a) * (z - a)).max(0.0).sqrt()
+        }
+    };
+    let ball = |z: f64| centre - (r * r - (z - r) * (z - r)).max(0.0).sqrt();
+    let within = |p: f64| p * p * det::asin(w / p) + w * (p * p - w * w).sqrt();
+    let n = 2000;
+    let mut total = 0.0;
+    for (low, high) in [(0.0, a.min(top)), (a.min(top), top)] {
+        for i in 0..=n {
+            let s = f64::from(i) / f64::from(n);
+            let z = low + (high - low) * s * s * (3.0 - 2.0 * s);
+            let weight = match i {
+                _ if i == 0 || i == n => 1.0,
+                _ if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            let area = within(ball(z)) - within(wall(z));
+            total += weight * area * (high - low) * 6.0 * s * (1.0 - s) / (3.0 * f64::from(n));
+        }
+    }
+    total
+}
+
+/// #17221: the foot of a round post with a rounded top edge, beside a shelf that ends in the open
+/// on both sides. Past the wall's flat height the round rolls onto the top edge's round, as it
+/// does against a straight wall, and at the shelf's sides it is closed off across both the wall
+/// and that round: the edge between them is a circle, where the cap was only split at a straight
+/// one. Every rolled size was refused there; the first case, on the wall alone, built. Built
+/// valid, each with the volume of its ball's section.
+#[test]
+fn a_round_at_a_post_s_foot_beside_a_shelf_rolls_onto_the_post_s_rounded_top() {
+    fixes();
+    for (h, r1, w, r) in [
+        (4.5, 2.0, 9.0, 2.0),
+        (2.5, 2.0, 9.0, 0.6),
+        (2.5, 2.0, 9.0, 2.0),
+        (3.5, 2.0, 15.0, 2.0),
+        (2.1, 2.0, 3.0, 2.0),
+        (12.0, 10.0, 9.0, 5.0),
+    ] {
+        let at = format!("{h} high, top {r1}, shelf {w}, r {r}");
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 20.0 + h).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let top = edge_at(&b, [-25.0, 0.0, h]);
+        blend(&b, Blend::Round, &[top], &[r1], &[], Corners::Filled).unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, [25.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{at}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{at}: {report}");
+        let added = b.volume(1e-9).unwrap() - before;
+        let expected = round_at_a_posts_foot(h, r1, w, r);
+        assert!(
+            (added - expected).abs() < 1e-6,
+            "{at}: {added}, expected {expected}"
+        );
+    }
+}
+
+/// The post and shelf of the test before, its top left sharp and its wall cut in two by the plane
+/// z = 1, one cylinder, and the foot's ends off that cylinder by `off`, more than the body's
+/// tolerance but within their own, as an imported body may have them. The round, larger than the
+/// lower band, runs on across the bent seam between the bands, and its cap is split there as at
+/// the edge of a rounded top. Unsplit, the trim leaks: every case but the last was refused.
+/// Built valid, with the volume of the round at an uncut wall.
+#[test]
+fn a_round_at_a_post_s_foot_beside_a_shelf_runs_on_across_a_bent_seam_in_the_wall() {
+    fixes();
+    let (w, r) = (9.0, 2.0);
+    for off in [0.0, 5e-6, 5e-5] {
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 32.0).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let (_, order) = b.to_record().unwrap();
+        let wall = b.face_at(&order, [0.0, 25.0, 6.0], 1e-6).unwrap().unwrap();
+        let tool = Tool {
+            surface: RecordSurface::Plane {
+                origin: [0.0, 0.0, 1.0],
+                u_axis: [1.0, 0.0, 0.0],
+                v_axis: [0.0, 1.0, 0.0],
+            },
+            domain: [[-40.0, 40.0], [-40.0, 40.0]],
+        };
+        let (b, _) = split_faces(&b, &order, &[wall], &[tool]).unwrap().unwrap();
+        let (mut record, _) = b.to_record().unwrap();
+        let x = (25.0_f64 * 25.0 - w * w).sqrt();
+        let mut moved = 0;
+        for v in &mut record.vertices {
+            let [px, py, pz] = v.point;
+            if (px - x).abs() < 1e-6 && (py.abs() - w).abs() < 1e-6 && pz.abs() < 1e-6 {
+                v.point[0] += off;
+                v.tolerance = v.tolerance.max(2.0 * off);
+                moved += 1;
+            }
+        }
+        assert_eq!(moved, 2, "the foot's two ends");
+        let (b, _) = Body::from_record(&record, false).unwrap();
+        let before = b.volume(1e-9).unwrap();
+        let foot = edge_at(&b, [25.0, 0.0, 0.0]);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("off by {off}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "off by {off}: {report}");
+        let added = b.volume(1e-9).unwrap() - before;
+        let expected = round_at_a_posts_foot(12.0, 2.0, w, r);
+        assert!(
+            (added - expected).abs() < 1e-6,
+            "off by {off}: {added}, expected {expected}"
+        );
+    }
+}
+
+/// The post and shelf of the rounded top with a slot cut through both, between the planes
+/// y = -`s` and y = `s` (#17221, the reporter's part): each foot runs from the shelf's side to the
+/// slot's wall, which does not stand across the foot there. The round ends flush on that wall, on
+/// the wall's edge with the post's rounded top. Both feet are rounded, one after the other, each
+/// with the volume of its half of the shelf less the slot's. Every rolled size was refused.
+#[test]
+fn a_round_at_a_post_s_foot_ends_on_a_slot_cut_through_the_post_s_rounded_top() {
+    fixes();
+    for (h, r1, w, s, r) in [
+        (2.5, 2.0, 9.0, 1.0, 0.6),
+        (2.5, 2.0, 9.0, 1.0, 2.0),
+        (2.5, 2.0, 15.0, 4.0, 2.0),
+        (12.0, 10.0, 9.0, 1.0, 5.0),
+    ] {
+        let at = format!("{h} high, top {r1}, shelf {w}, slot {s}, r {r}");
+        let post = make_cylinder([0.0, 0.0, -20.0], 25.0, 20.0 + h).unwrap();
+        let shelf = make_box([10.0, -w, -15.0], [40.0, 2.0 * w, 15.0]).unwrap();
+        let b = boolean(shelf, post, BooleanOp::Union).unwrap().unwrap();
+        let top = edge_at(&b, [-25.0, 0.0, h]);
+        blend(&b, Blend::Round, &[top], &[r1], &[], Corners::Filled).unwrap();
+        let slot = make_box([0.0, -s, -40.0], [60.0, 2.0 * s, 80.0]).unwrap();
+        let b = boolean(b, slot, BooleanOp::Subtract).unwrap().unwrap();
+        let half = 0.5 * (round_at_a_posts_foot(h, r1, w, r) - round_at_a_posts_foot(h, r1, s, r));
+        let mut before = b.volume(1e-9).unwrap();
+        for side in [1.0, -1.0] {
+            let angle = 0.5 * (det::asin(s / 25.0) + det::asin(w / 25.0));
+            let middle = [25.0 * det::cos(angle), side * 25.0 * det::sin(angle), 0.0];
+            let foot = edge_at(&b, middle);
+            blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{at}, side {side}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{at}, side {side}: {report}");
+            let after = b.volume(1e-9).unwrap();
+            assert!(
+                (after - before - half).abs() < 1e-6,
+                "{at}, side {side}: {}, expected {half}",
+                after - before
+            );
+            before = after;
+        }
     }
 }
 
@@ -15257,6 +15473,105 @@ mod round_consumes_small_arc {
                     + arc(r, y, r, t, PI))
             };
             check(&b, want);
+        }
+    }
+}
+
+/// The height of [`drafted_corner`], and the radius of its corner at the foot.
+const DRAFTED: (f64, f64) = (30.0, 12.0);
+
+/// A block whose side and corner lean `draft` degrees inward: the side is the plane
+/// x = 12 - z tan(draft) over y in -30..0, and the corner a cone about the z axis, 12 wide at the
+/// foot, that runs on from the side tangentially along its generator at y = 0. A notch is cut into
+/// the side from x = 4 out, over y in -20..-`gap` and z in `z`, so the notch's upright edge
+/// x = 12 - z tan(draft), y = -`gap` is `gap` from the cone, all along.
+fn drafted_corner(draft: f64, gap: f64, z: [f64; 2]) -> Body {
+    let (h, r) = DRAFTED;
+    let lean = h * det::tan(draft.to_radians());
+    let corner = make_cone([0.0; 3], r, r - lean, h).unwrap();
+    let side = make_wedge(
+        [-20.0, 0.0, 0.0],
+        [20.0 + r, h, 30.0],
+        [0.0, 20.0 + r - lean],
+        [0.0, 30.0],
+    )
+    .unwrap();
+    // the wedge narrows along its y: stand it up, (x, y, z) to (x, -z, y)
+    side.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let body = boolean(side, corner, BooleanOp::Union).unwrap().unwrap();
+    let notch = make_box([4.0, -20.0, z[0]], [16.0, 20.0 - gap, z[1] - z[0]]).unwrap();
+    boolean(body, notch, BooleanOp::Subtract).unwrap().unwrap()
+}
+
+/// `body` with its notch's upright edge by the corner rounded `r`, checked.
+fn drafted_edge_rounded(body: Body, draft: f64, gap: f64, z: f64, r: f64) -> Result<Body, Error> {
+    let x = DRAFTED.1 - z * det::tan(draft.to_radians());
+    let e = edge_at(&body, [x, -gap, z]);
+    blend(&body, Blend::Round, &[e], &[r], &[], Corners::Filled)?;
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "draft {draft} gap {gap} r {r}: {report}");
+    Ok(body)
+}
+
+/// The volume of `body` between the heights `z`.
+fn volume_between(body: Body, z: [f64; 2]) -> f64 {
+    let slab = make_box([-100.0, -100.0, z[0]], [200.0, 200.0, z[1] - z[0]]).unwrap();
+    let part = boolean(body, slab, BooleanOp::Intersect).unwrap().unwrap();
+    part.volume(1e-9).unwrap()
+}
+
+/// A round on the edge of a notch in a drafted side, close enough to the drafted corner that its
+/// ball rolls off the side onto the corner's cone, where the edge ends inside the side (the
+/// notch's floor or roof). The cap that closes the round there lies on the floor's plane and
+/// crosses from the cone to the side at their common generator, where it is split. The split
+/// asked whether the cone holds the edge's end and got no answer for a cone, only for a plane or
+/// a cylinder, so the cap was not split and the round was refused (status 1001, the corner's
+/// edges). With upright walls the corner is a cylinder and the same round was built.
+///
+/// The expected volume is that of the same edge rounded where the notch runs the whole height,
+/// which has no such end, cut to the notch's heights: at each height the two rounds have the same
+/// section.
+#[test]
+fn a_round_rolled_onto_a_drafted_corner_ends_inside_the_side() {
+    fixes();
+    let full = [0.0, DRAFTED.0];
+    for &(draft, gap, r) in &[
+        (1.0, 0.5, 0.51),
+        (1.0, 0.2, 1.0),
+        (0.1, 0.5, 1.0),
+        (5.0, 0.5, 2.0),
+    ] {
+        for z in [[10.0, 20.0], [0.0, 20.0], [10.0, DRAFTED.0]] {
+            let mid = (z[0] + z[1]) / 2.0;
+            // the notch reaches past an open end
+            let cut = |z: [f64; 2]| {
+                [
+                    if z[0] > 0.0 { z[0] } else { -1.0 },
+                    if z[1] < DRAFTED.0 {
+                        z[1]
+                    } else {
+                        DRAFTED.0 + 1.0
+                    },
+                ]
+            };
+            let through = drafted_corner(draft, gap, cut(full));
+            let through = drafted_edge_rounded(through, draft, gap, mid, r).unwrap();
+            let expected = volume_between(through, z);
+            let body = drafted_corner(draft, gap, cut(z));
+            let body = drafted_edge_rounded(body, draft, gap, mid, r)
+                .unwrap_or_else(|err| panic!("draft {draft} gap {gap} r {r} z {z:?}: {err:?}"));
+            let v = volume_between(body, z);
+            // each body is within its tolerance of the exact one: 1e-5 over a surface under 7000
+            assert!(
+                (v - expected).abs() < 1e-5 * 7000.0,
+                "draft {draft} gap {gap} r {r} z {z:?}: {v}, expected {expected}"
+            );
         }
     }
 }
