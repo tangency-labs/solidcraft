@@ -257,6 +257,45 @@ fn two_components_with_the_same_mesh_share_one_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A leg of 3 kg with its centre and inertia given, mirrored as opposite hand: each robot export
+/// writes the same mass, the centre 5 mm from the other end of the 40 mm block, xy and xz with the
+/// other sign, and the sphere it collides as (#44912). It weighed the drawn block and collided as
+/// its mesh.
+#[test]
+fn a_mirrored_part_has_its_mass_override_in_every_robot_export() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Leg"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Leg"}));
+    run(&mut s, "body.collision", json!({"body": "Leg", "shape": "sphere"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let given = json!({"component": "Leg", "mass": 3, "com": [5, 6, 7], "inertia": [0.02, 0.03, 0.04, 0.001, 0.002, 0.003]});
+    run(&mut s, "component.physical_override", given);
+    let plane = json!({"origin": [-50, 0, 0], "normal": [1, 0, 0]});
+    run(&mut s, "component.mirror", json!({"components": ["Leg:1"], "plane": plane, "as": "opposite_hand"}));
+    let d = temp("mirrored-mass");
+    let mut export = |command: &str, to: &str, written: &str| -> String {
+        run(&mut s, command, json!({"path": d.join(to).to_string_lossy()}));
+        std::fs::read_to_string(d.join(written)).unwrap()
+    };
+    let mjcf = export("file.export_mjcf", "legs.xml", "legs.xml");
+    assert!(mjcf.contains(r#"<inertial pos="0.035 0.006 0.007" mass="3" fullinertia="0.02 0.03 0.04 -0.001 -0.002 0.003"/>"#), "{mjcf}");
+    assert_eq!(mjcf.matches(r#"<geom type="sphere" size="0.02" pos="0.02 0.01 0.005""#).count(), 2, "{mjcf}");
+    let urdf = export("file.export_urdf", "legs.urdf", "legs.urdf");
+    assert_eq!(urdf.matches(r#"<mass value="3"/>"#).count(), 2, "{urdf}");
+    for line in
+        [r#"<origin xyz="0.035 0.006 0.007" rpy="0 0 0"/>"#, r#"<inertia ixx="0.02" ixy="-0.001" ixz="-0.002" iyy="0.03" iyz="0.003" izz="0.04"/>"#]
+    {
+        assert!(urdf.contains(line), "{line}: {urdf}");
+    }
+    run(&mut s, "file.export_sdf", json!({"path": d.join("Legs").to_string_lossy(), "kinematics": true}));
+    let sdf = std::fs::read_to_string(d.join("Legs/model.sdf")).unwrap();
+    let link = sdf.split("<link name=\"Leg__mirror_\">").nth(1).and_then(|l| l.split("</link>").next()).unwrap_or_default();
+    for line in ["<pose>0.035 0.006 0.007 0 0 0</pose>", "<mass>3</mass>", "<ixy>-0.001</ixy>", "<ixz>-0.002</ixz>", "<iyz>0.003</iyz>", "<sphere>"] {
+        assert!(link.contains(line), "{line}: {sdf}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Simple collision shapes (#35273): a rod of radius 5 and 40 mm along x, its collision shape left
 /// Automatic, collides as a cylinder of its radius and length centred 20 mm along it; a plate given
 /// a sphere by hand keeps its sphere. Left off, the default, the rod collides as its mesh. No

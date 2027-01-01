@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Arrastrar co botón central orbita, Shift+botón central desprázase, Ctrl+botón central arrastrando en vertical fai zoom (cara abaixo para achegar); xira a roda do rato para facer zoom",
-  "nav.free_orbit.snap_help": "O rato e o rato 3D xiran a vista a través dos dous polos e conservan o xiro sobre a vista. Mantén Shift durante un arrastre de órbita para axustar a dirección da vista e o xiro.",
+  "nav.free_orbit.snap_help": "O rato xira a vista a través dos dous polos e conserva o xiro sobre a vista. O rato 3D segue este axuste, agás que escollas outro estilo de órbita na súa propia páxina. Mantén Shift durante un arrastre de órbita para axustar a dirección da vista e o xiro.",
   "nav.free_orbit_upright.help": "Os arrastres laterais do rato fan xirar o modelo arredor do eixe vertical do mundo; os arrastres cara arriba e cara abaixo inclínano por riba sen límite.",
   "nav.free_orbit_upright.label": "Xirar arredor do eixe vertical",
   "nav.right_drag_orbits.label": "Arrastrar co botón dereito orbita",

@@ -259,6 +259,41 @@ fn a_tube_ending_on_a_box_keeps_its_rim_beside_the_crossing() {
     }
 }
 
+/// #43348: a tube of radius 28 centred at (10, 0) on a 60 x 60 x 10 box reaches past
+/// the box's side at x = 30. Both pick orders give the same arcs at z = 0 and z = 10,
+/// and the two upright lines at x = 30.
+#[test]
+fn a_tube_reaching_past_a_box_side_keeps_its_rim_in_either_order() {
+    use cad_geom::det::DetMath;
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use std::f64::consts::TAU;
+
+    let block = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 10.0)).unwrap();
+    let round = Seg2::Arc { center: Vec2::new(10.0, 0.0), radius: 28.0, start: 0.0, sweep: TAU };
+    let tube = crate::extrude_sheet(&Plane::XY, &[vec![round]], 0.0, 20.0).unwrap();
+    let arc = 28.0 * (TAU - 2.0 * (20.0_f64 / 28.0).det_acos());
+    let mut expected = vec![10.0, 10.0, arc, arc];
+    expected.sort_by(f64::total_cmp);
+    for (tube_first, a, b) in [(true, &tube, &block), (false, &block, &tube)] {
+        let case = if tube_first { "tube first" } else { "box first" };
+        let edges = crate::intersection::meeting_edges(a, None, b, None, 1e-2).unwrap();
+        assert_eq!(edges.len(), 4, "{case}: {edges:?}");
+        let mut lengths: Vec<f64> = edges.iter().map(|e| solidcore_ops::curve::arc_length(&e.curve, Some(e.interval)).unwrap()).collect();
+        lengths.sort_by(f64::total_cmp);
+        for (got, want) in lengths.iter().zip(&expected) {
+            assert!((got - want).abs() < 1e-7, "{case}: {lengths:?} against {expected:?}");
+        }
+        for z in [0.0, 10.0] {
+            let edge =
+                edges.iter().find(|e| e.points.iter().all(|p| (p.z - z).abs() < 1e-8)).unwrap_or_else(|| panic!("{case}: missing arc at z = {z}"));
+            assert_eq!(edge.on_own_edge, tube_first && z == 0.0, "{case}, z = {z}");
+        }
+        let lines: Vec<_> = edges.iter().filter(|e| (e.points[0].z).abs() < 1e-8 && (e.points.last().unwrap().z - 10.0).abs() < 1e-8).collect();
+        assert_eq!(lines.len(), 2, "{case}: {edges:?}");
+        assert!(lines.iter().all(|e| (e.points[0].x - 30.0).abs() < 1e-8 && (e.points.last().unwrap().x - 30.0).abs() < 1e-8), "{case}");
+    }
+}
+
 /// The wall lies inside all four sides, so its foot and its crossing each run
 /// along the whole spline, from (-18, 2) to (18, -2) in the xy plane.
 #[test]

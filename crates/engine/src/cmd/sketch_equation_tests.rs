@@ -529,6 +529,78 @@ fn helix(s: &mut Session, r: &str) -> String {
     made["curve"].as_str().unwrap().to_string()
 }
 
+/// A curve in spherical coordinates (#35574): its points are on the ball its formulas describe,
+/// it follows a parameter, and a saved design keeps it under a tag an older build leaves unread.
+#[test]
+fn a_curve_in_spherical_coordinates_follows_its_parameter_and_is_saved_apart() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "20 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let spherical = json!({"coordinates": "spherical", "x": "a", "y": "t / 2", "z": "4 * t", "start": 0, "end": 360});
+    let id = run(&mut s, "sketch.equation_curve", spherical)["curve"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    let on_ball = |s: &Session, r: f64| {
+        let points = wire_points(s, &id);
+        assert!(points.iter().all(|p| (p.dist(Vec3::ZERO) - r).abs() < 1e-9), "{points:?}");
+        let (first, last) = (points.first().unwrap(), points.last().unwrap());
+        assert!((first.z - r).abs() < 1e-9 && (last.z + r).abs() < 1e-9, "from the top to the bottom: {first:?} {last:?}");
+    };
+    on_ball(&s, 20.0);
+    run(&mut s, "parameters.change", json!({"name": "a", "expression": "30 mm"}));
+    no_trouble(&s);
+    on_ball(&s, 30.0);
+    let saved: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn records<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a serde_json::Value>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                out.extend(m.get("equations").and_then(|e| e.as_array()).into_iter().flatten());
+                m.values().for_each(|v| records(v, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| records(v, out)),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    records(&saved, &mut found);
+    assert!(!found.is_empty() && found.iter().all(|r| r["polar"]["coordinates"] == "spherical" && r.get("x").is_none()), "{found:?}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    no_trouble(&reopened);
+    on_ball(&reopened, 30.0);
+}
+
+/// An edit keeps the coordinates it doesn't name; the explicit form, y = f(x), has none of its own.
+#[test]
+fn an_edit_keeps_an_equation_curves_coordinates() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let id = run(&mut s, "sketch.equation_curve", json!({"coordinates": "cylindrical", "x": 10, "y": "t", "start": 0, "end": 360}))["curve"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end =
+        |s: &Session| (*curve_points(s, &id).last().unwrap(), s.doc.sketch(s.active_sketch.unwrap()).unwrap().equation_of(&id).unwrap().clone());
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "x": 20, "end": 90}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(0.0, 20.0)).len() < 1e-9 && eq.coordinates == solidcraft_sketch::Coordinates::Cylindrical, "{at:?} {eq:?}");
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "coordinates": "cartesian"}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(20.0, 90.0)).len() < 1e-9 && eq.coordinates.is_cartesian(), "{at:?} {eq:?}");
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "coordinates": "cylindrical"}));
+    run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "explicit": true, "y": "x"}));
+    let (at, eq) = end(&s);
+    assert!((at - Vec2::new(90.0, 90.0)).len() < 1e-9 && eq.coordinates.is_cartesian(), "{at:?} {eq:?}");
+    for params in [
+        json!({"curve": id, "coordinates": "cylindrical"}),
+        json!({"curve": id, "coordinates": "spherical", "explicit": false, "x": 1, "y": "x"}),
+        json!({"curve": id, "coordinates": "polar"}),
+    ] {
+        assert!(s.execute("sketch.equation_curve.edit", &params).is_err(), "{params}");
+    }
+    assert_eq!(end(&s).1, eq, "a refused edit changes nothing");
+}
+
 /// A radius changed by its parameter so far that the curve's points no longer keep it within
 /// its tolerance: the curve is fitted again, to the curve a new design of that radius has
 /// (#29376).
@@ -586,6 +658,89 @@ fn a_3d_curve_a_constraint_names_keeps_its_points() {
         before.iter().zip(&after).all(|(a, b)| (b.x - a.x * 20.0).abs() < 1e-6 && (b.y - a.y * 20.0).abs() < 1e-6 && (b.z - a.z).abs() < 1e-6),
         "{after:?}"
     );
+}
+
+/// The formulas define a 3D equation curve completely, so a sketch that holds only it is fully
+/// constrained, as one that holds only a plane equation curve is (#45530).
+#[test]
+fn a_3d_curve_from_a_formula_is_fully_constrained_as_a_plane_one_is() {
+    for z in [None, Some("t")] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let mut curve = json!({"x": "10*cos(t*1 rad)", "y": "10*sin(t*1 rad)", "start": 0, "end": 3});
+        if let Some(z) = z {
+            curve["z"] = json!(z);
+        }
+        run(&mut s, "sketch.equation_curve", curve);
+        let state = run(&mut s, "sketch.inspect", json!({}));
+        assert_eq!((&state["dof"], &state["fully_constrained"]), (&json!(0), &json!(true)), "z = {z:?}: {state}");
+    }
+}
+
+/// A line drawn before a 3D equation curve and joined to its start goes to where the formulas put
+/// it, and follows them; the curve was pulled to the line (#45530). The curve does not move by
+/// hand: the refusals name its equation.
+#[test]
+fn a_3d_curve_a_line_is_joined_to_stays_on_its_formulas() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [35, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let made = run(&mut s, "sketch.equation_curve", json!({"x": "r * cos(360 * t)", "y": "r * sin(360 * t)", "z": "4 * t", "start": 0, "end": 2}));
+    let id = made["curve"].as_str().unwrap().to_string();
+    let drawn = wire_points(&s, &id);
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{line}.start"), "b": format!("{id}.start")}));
+    let joined = |s: &Session, r: f64| {
+        let (curve, line) = (wire_points(s, &id), wire_points(s, &line));
+        assert!(curve[0].dist(Vec3::new(r, 0.0, 0.0)) < 1e-9 && line[0].dist(curve[0]) < 1e-9, "{:?} {line:?}", curve[0]);
+        assert!(line[1].dist(Vec3::new(35.0, 0.0, 0.0)) < 1e-9, "{line:?}");
+    };
+    joined(&s, 10.0);
+    assert_eq!(wire_points(&s, &id), drawn);
+    let state = run(&mut s, "sketch.inspect", json!({}));
+    assert_eq!(state["dof"], 3, "the line's free end: {state}");
+    for (cmd, params) in [
+        ("sketch.move3d", json!({"wire": id, "index": 0, "to": [15, 0, 0]})),
+        ("sketch.move", json!({"entities": [id], "translate": [5, 0]})),
+        ("sketch.move", json!({"entities": [id], "angle": 90})),
+    ] {
+        let why = s.execute(cmd, &params).unwrap_err().to_string();
+        assert!(why.contains(&id) && why.contains("placed by its equation"), "{cmd}: {why}");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    no_trouble(&s);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    no_trouble(&s);
+    joined(&s, 12.0);
+}
+
+/// A 3D equation curve's points are fixed by its formulas, so Fix adds nothing to them and Unfix is
+/// refused, as on a plane equation curve (#45530). A line's end joined to the curve is fixed there,
+/// and the refusal to move it says how to free it: with the coincident constraint gone it moves.
+#[test]
+fn fix_adds_nothing_to_a_3d_equation_curve_and_a_joined_end_says_how_to_free_it() {
+    let mut s = Session::default();
+    let id = helix(&mut s, "10 mm");
+    run(&mut s, "sketch.edit", json!({"sketch": "S"}));
+    let r = run(&mut s, "sketch.constraint.fix", json!({"entity": id, "fixed": true}));
+    assert_eq!((&r["result"]["fixed"], &r["result"]["changed"]), (&json!(true), &json!(0)), "{r}");
+    assert!(solved(&s).wire_constraints.is_empty());
+    // Without `fixed` the command turns over what is there: all fixed, so it would release them.
+    for params in [json!({"entity": id, "fixed": false}), json!({"entity": format!("{id}.start")})] {
+        let why = s.execute("sketch.constraint.fix", &params).unwrap_err().to_string();
+        assert!(why.contains("placed by its equation") && why.contains("cannot be released"), "{why}");
+    }
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[30, 0, 0], [40, 0, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    let joint = run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{id}.start"), "b": format!("{line}.start")}));
+    let away = json!({"wire": line, "index": 0, "to": [30, 5, 0]});
+    let why = s.execute("sketch.move3d", &away).unwrap_err().to_string();
+    assert!(why.contains("equation curve") && why.contains("delete its coincident constraint"), "{why}");
+    run(&mut s, "sketch.delete", json!({"entities": [joint["constraint"]]}));
+    run(&mut s, "sketch.move3d", away);
+    assert!(wire_points(&s, &line)[0].dist(Vec3::new(30.0, 5.0, 0.0)) < 1e-9);
+    assert!(wire_points(&s, &id)[0].dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9);
 }
 
 /// A construction point on a 3D equation curve's fit point, named by its index (`curve:index`),
