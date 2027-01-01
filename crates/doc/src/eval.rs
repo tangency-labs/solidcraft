@@ -27284,10 +27284,23 @@ fn centered_extrude(
     cap_roles: CapRoles,
     one_sided_direction: Option<crate::Direction>,
 ) -> Result<Vec<Traced>> {
+    centered_extrude_prepared(plane, region, [start, end], sketch, thin, cap_roles, one_sided_direction, None)
+}
+
+fn centered_extrude_prepared(
+    plane: &Plane,
+    region: &Region2,
+    [start, end]: [f64; 2],
+    sketch: Option<&SolvedSketch>,
+    thin: Option<&crate::lineage::ThinWallRoles>,
+    cap_roles: CapRoles,
+    one_sided_direction: Option<crate::Direction>,
+    prepared: Option<&parallel::PreparedSolid>,
+) -> Result<Vec<Traced>> {
     // The faces' roles: the sketch curve under each side, the caps by where they lie.
     let (lo, hi) = if start <= end { (start, end) } else { (end, start) };
     let (caps, cap_synonyms) = extrude_cap_names(cap_roles, lo, hi, one_sided_direction);
-    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin })
+    named_extrude(plane, region, start, end, crate::lineage::ProfileRoles { sketch, region: Some(region), caps, cap_synonyms, thin }, prepared)
 }
 
 /// The region `r` of `ss` swept along `segs`. With `whole_curves` each run of spans of one spline
@@ -27307,7 +27320,14 @@ fn swept_region(ss: &SolvedSketch, r: &Region2, segs: &[kernel::PathSeg], ctl: &
 
 /// [`centered_extrude`] with its faces named by `roles`: `region` extruded straight from `start`
 /// to `end` along `plane`'s normal.
-fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: crate::lineage::ProfileRoles<'_>) -> Result<Vec<Traced>> {
+fn named_extrude(
+    plane: &Plane,
+    region: &Region2,
+    start: f64,
+    end: f64,
+    roles: crate::lineage::ProfileRoles<'_>,
+    prepared: Option<&parallel::PreparedSolid>,
+) -> Result<Vec<Traced>> {
     if !plane.origin.is_finite()
         || !plane.x.is_finite()
         || !plane.y.is_finite()
@@ -27336,7 +27356,13 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
     let one_curve = |s: &cad_values::Seg2, t: &cad_values::Seg2| {
         free_form(s).is_some_and(|id| free_form(t).is_some_and(|other| other == id)) || offset_of(s).is_some_and(|o| offset_of(t) == Some(o))
     };
-    let bodies = kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?;
+    // Keep the real placement and lineage. The worker's grouping rule was
+    // always false, which is exact here only without thin or free-form sides.
+    let ready = prepared.filter(|_| thin.is_none() && !curves.as_ref().is_some_and(|c| c.has_free_form()));
+    let bodies = match ready.and_then(|p| p.take_extrusion(region, start, end)) {
+        Some(body) => vec![body],
+        None => kernel::extrude_whole_sides(&Plane::XY, std::slice::from_ref(region), start, end, &one_curve)?,
+    };
     if *plane == Plane::XY {
         return Ok(bodies.into_iter().map(|body| roles.extruded(body, None)).collect());
     }
@@ -27991,6 +28017,22 @@ fn feature_tools_with_constructor(
     warning: &mut Option<String>,
     pack_disjoint: bool,
 ) -> Result<Vec<Traced>> {
+    feature_tools_prepared(doc, vals, f, st, constructor, trim_operand, to_body, warning, pack_disjoint, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn feature_tools_prepared(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    f: &Feature,
+    st: &ModelState,
+    constructor: &mut Option<ExtrudeConstructor>,
+    trim_operand: fn(&ModelBody) -> Traced,
+    to_body: &mut Vec<String>,
+    warning: &mut Option<String>,
+    pack_disjoint: bool,
+    prepared: Option<&parallel::PreparedSolid>,
+) -> Result<Vec<Traced>> {
     to_body.clear();
     let unnamed = |bodies: Vec<Body>| -> Vec<Traced> { bodies.into_iter().map(Traced::unnamed).collect() };
     match &f.kind {
@@ -28598,7 +28640,7 @@ fn feature_tools_with_constructor(
                                     cap_synonyms: [s0, s1],
                                     thin: thin_roles.as_ref(),
                                 };
-                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles)?);
+                                out.extend(named_extrude(&ss.plane, r, base + reach.min(0.0), base + reach.max(0.0), roles, None)?);
                             } else {
                                 let roles = crate::lineage::ProfileRoles {
                                     sketch: Some(&ss),
@@ -28968,15 +29010,15 @@ fn feature_tools_with_constructor(
                     tools = closed_thin_walls(&ss, &regions, span, inside + outside, closed, thin_roles.as_ref(), cap_roles, one_sided, certified)?;
                 } else {
                     for r in &regions {
-                        tools.extend(centered_extrude(
+                        tools.extend(centered_extrude_prepared(
                             &ss.plane,
                             r,
-                            run_lo + off,
-                            run_hi + off,
+                            [run_lo + off, run_hi + off],
                             Some(&ss),
                             thin_roles.as_ref(),
                             cap_roles,
                             one_sided,
+                            prepared.filter(|_| regions.len() == 1),
                         )?);
                     }
                 }
@@ -41030,6 +41072,8 @@ mod ancestry;
 pub mod cell_grid;
 #[path = "eval_edit_face.rs"]
 mod edit_face;
+#[path = "eval_extrude_inputs.rs"]
+mod extrude_inputs;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -44634,7 +44678,11 @@ fn eval_feature_kind(
             refuse_ambiguous_targets(doc, st, f, targets)?;
             let mut constructor = None;
             let mut to_body = Vec::new();
-            let tools = match feature_tools_with_constructor(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true) {
+            let prepared = match (prepared_import, &f.kind) {
+                (Some(parallel::Prepared::Solid(solid)), FeatureKind::Extrude { operation: Operation::NewBody, thin: None, .. }) => Some(solid),
+                _ => None,
+            };
+            let tools = match feature_tools_prepared(doc, vals, f, st, &mut constructor, ModelBody::traced, &mut to_body, warning, true, prepared) {
                 Ok(tools) => tools,
                 Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
                     Some(tools) => tools?,

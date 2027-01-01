@@ -113,7 +113,7 @@ impl Primitive {
     ) -> kernel::Result<(kernel::Body, Option<&'a PreparedCut>)> {
         if let Some(Prepared::Solid(p)) = ready
             && let Some(pair) = &p.pair
-            && self.matches(p.input)
+            && matches!(&p.input, Input::Primitive(args) if self.matches(*args))
             && !cancelled()
         {
             match pair {
@@ -138,7 +138,7 @@ impl Primitive {
     pub(super) fn take_or_build(self, ready: Option<Prepared<'_>>) -> kernel::Result<kernel::Body> {
         if let Some(Prepared::Solid(p)) = ready
             && p.pair.is_none()
-            && self.matches(p.input)
+            && matches!(&p.input, Input::Primitive(args) if self.matches(*args))
             && let Some(body) = p.take_body()
         {
             #[cfg(test)]
@@ -152,7 +152,28 @@ impl Primitive {
 #[cfg(test)]
 thread_local! {
     static CUTS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static EXTRUSIONS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOLIDS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Primitive(Primitive),
+    Extrusion,
+}
+
+enum Input {
+    Primitive(Primitive),
+    Extrusion(Box<super::extrude_inputs::Input>),
+}
+
+impl Input {
+    fn build(&self) -> kernel::Result<Option<kernel::Body>> {
+        match self {
+            Self::Primitive(p) => p.build().map(Some),
+            Self::Extrusion(e) => e.build(),
+        }
+    }
 }
 
 enum Pair {
@@ -208,7 +229,7 @@ impl PreparedCut {
 
 pub(super) struct PreparedSolid {
     pair: Option<Pair>,
-    input: Primitive,
+    input: Input,
     body: Mutex<Option<kernel::Body>>,
     used: kernel::result_versions::Used,
     pub(super) deferred: bool,
@@ -254,6 +275,17 @@ impl PreparedSolid {
         Some(body)
     }
 
+    pub(super) fn take_extrusion(&self, region: &super::Region2, start: f64, end: f64) -> Option<kernel::Body> {
+        let Input::Extrusion(input) = &self.input else { return None };
+        if cancelled() || !input.matches(region, start, end) {
+            return None;
+        }
+        let body = self.take_body()?;
+        #[cfg(test)]
+        EXTRUSIONS_TAKEN.with(|c| c.set(c.get() + 1));
+        Some(body)
+    }
+
     pub(super) fn taken(&self) -> bool {
         self.body.lock().is_ok_and(|slot| slot.is_none())
     }
@@ -296,7 +328,11 @@ impl PrimitiveWave {
                 .get(i..self.through)?
                 .iter()
                 .enumerate()
-                .filter_map(|(j, f)| Primitive::independent(f, vals).map(|p| (i + j, p)))
+                .filter_map(|(j, f)| {
+                    let job =
+                        if super::extrude_inputs::candidate(doc, i + j) { Job::Extrusion } else { Job::Primitive(Primitive::independent(f, vals)?) };
+                    Some((i + j, job))
+                })
                 .collect();
             if jobs.len() < 2 {
                 return None;
@@ -305,12 +341,27 @@ impl PrimitiveWave {
             let end = self.through;
             let scope = crate::worker_scope::capture();
             let progress = crate::progress::current();
-            let built = kernel::map_on_threads(&jobs, self.workers.min(jobs.len()), |&(index, input)| {
+            let built = kernel::map_on_threads(&jobs, self.workers.min(jobs.len()), |&(index, job)| {
                 crate::worker_scope::within(&scope, || {
                     crate::progress::watch_nested(progress.clone(), || {
                         if kernel::watch::cancelled() || crate::progress::cancelled() {
                             return None;
                         }
+                        let input = match job {
+                            Job::Primitive(p) => Input::Primitive(p),
+                            Job::Extrusion => {
+                                if cancelled() {
+                                    return None;
+                                }
+                                let input = super::extrude_inputs::prepare(doc, vals, index)?;
+                                if cancelled() {
+                                    return None;
+                                }
+                                Input::Extrusion(Box::new(input))
+                            }
+                        };
+                        // Only the raw call belongs to the feature. The real sketch
+                        // records its own results and warnings on the timeline.
                         kernel::failure::clear();
                         let _ = kernel::result_versions::take_used();
                         let started = now();
@@ -323,9 +374,10 @@ impl PrimitiveWave {
                             return None;
                         }
 
-                        let mut body = body.ok()?;
+                        let mut body = body.ok()??;
                         let ms = super::ms_since(started);
-                        let next = if matches!(input, Primitive::Cylinder(..)) { Self::pair(doc, vals, index, end, &mut body) } else { None };
+                        let next =
+                            if matches!(job, Job::Primitive(Primitive::Cylinder(..))) { Self::pair(doc, vals, index, end, &mut body) } else { None };
                         let pair = next.as_ref().map(|(id, _)| Pair::Source(*id));
                         let here = PreparedSolid { input, pair, body: Mutex::new(Some(body)), used, deferred, ms };
                         Some((index, here, next.map(|(_, solid)| solid)))
@@ -428,7 +480,17 @@ impl PrimitiveWave {
             deferred: cut_deferred,
             ms: super::ms_since(started),
         };
-        Some((source.id, PreparedSolid { pair: Some(Pair::Tool(Box::new(prepared))), input: tool, body: Mutex::new(Some(body)), used, deferred, ms }))
+        Some((
+            source.id,
+            PreparedSolid {
+                pair: Some(Pair::Tool(Box::new(prepared))),
+                input: Input::Primitive(tool),
+                body: Mutex::new(Some(body)),
+                used,
+                deferred,
+                ms,
+            },
+        ))
     }
 }
 
@@ -1610,6 +1672,70 @@ mod tests {
         overlap::with_checks_refused(1, &[Rigor::Certified, Rigor::Fast], || {
             let rejected = compare(&doc, 0);
             assert!(rejected.results[0].error.is_some());
+        });
+    }
+
+    #[test]
+    fn prepared_extrusions_keep_placement_certificates_and_feature_checks() {
+        use crate::PlaneRef;
+        use cad_values::Vec2;
+        use kernel::Validation::EachFeature;
+        let mut doc = Document::new("Two washers");
+        let dest = doc.add_component(Some("Other"), 0).unwrap();
+        let xy = PlaneRef::Origin { name: "XY".into() };
+        let mut ids = Vec::new();
+        for (i, plane) in [xy.clone(), PlaneRef::Offset { base: Box::new(xy), distance: "20".into() }].into_iter().enumerate() {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            sketch.add_circle(Vec2::ZERO, 4.0, None, Some("outer")).unwrap();
+            sketch.add_circle(Vec2::ZERO, 2.0, None, Some("inner")).unwrap();
+            let source = doc.add_feature(FeatureKind::Sketch { plane, sketch }, None).unwrap();
+            let step = serde_json::json!({"type": "extrude", "sketch": source, "profiles": {"type": "curves", "loops":[["outer"]]},
+                "extent": {"distance": "3", "direction":"positive"}, "operation": "new_body"});
+            let id = doc.add_feature(serde_json::from_value(step).unwrap(), None).unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![format!("Ring {i}")];
+            ids.push((id, source));
+        }
+        doc.add_feature_in(
+            FeatureKind::BodyTransfer { bodies: vec![BodyName("Ring 0".into())], from: 0, to: dest, transform: crate::IDENTITY },
+            None,
+            dest,
+        )
+        .unwrap();
+        let run = |doc: &Document, cores, validation| {
+            let mut model = Model::new();
+            model.set_validation(validation);
+            EXTRUSIONS_TAKEN.with(|c| c.set(0));
+            with_cores(cores, || model.evaluate(doc));
+            (model, EXTRUSIONS_TAKEN.with(|c| c.get()))
+        };
+        let (serial, inline) = run(&doc, 1, EachFeature);
+        let (mut parallel, taken) = run(&doc, 4, EachFeature);
+        assert_eq!((inline, taken), (0, 2));
+        assert!(serial.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(eval_snapshot(&serial), eval_snapshot(&parallel));
+        for (s, p) in serial.results.iter().zip(&parallel.results) {
+            assert_eq!(s.result_tag(), p.result_tag());
+        }
+        for (i, (id, source)) in ids.into_iter().enumerate() {
+            let a = &serial.results[2 * i + 1].state.bodies[i].body;
+            let b = &parallel.results[2 * i + 1].state.bodies[i].body;
+            assert_eq!(a.face_sources(), b.face_sources());
+            assert!(b.face_sources().unwrap().iter().any(|s| matches!(s,
+                Some(kernel::FaceSource::CertifiedExtrudeCap { producer, sketch, .. }) if *producer == id && *sketch == source)));
+        }
+        assert_eq!(run(&doc, 4, kernel::Validation::EachStep).1, 0);
+        EXTRUSIONS_TAKEN.with(|c| c.set(0));
+        with_cores(4, || parallel.evaluate(&doc));
+        assert_eq!(EXTRUSIONS_TAKEN.with(|c| c.get()), 0);
+        assert_eq!(parallel.last_recomputed, 0);
+        kernel::rigor::following_designs(|| {
+            doc.certify_geometry = true;
+            let reject = |cores| overlap::with_detached_refusal(4, 1, || run(&doc, cores, EachFeature));
+            let (serial, _) = reject(1);
+            let (parallel, taken) = reject(4);
+            assert!(taken > 0);
+            assert!(parallel.results[1].error.is_some());
+            assert_eq!(eval_snapshot(&serial), eval_snapshot(&parallel));
         });
     }
 
