@@ -3559,6 +3559,51 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// A fillet saved before the round beside it was named after the pieces of its chamfer (#45384), its
+/// saved point off the edge since: the editor shows the edge the fillet rounds, not a nearer one, and
+/// OK without a change rounds the same.
+#[test]
+fn blend_editor_shows_the_edge_beside_a_round_named_after_pieces_since() {
+    use solidcraft_engine::doc::{FeatureKind, naming};
+    let mut h = Harness::new();
+    for (id, params) in [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "Block"})),
+        ("solid.chamfer", json!({"edges": [[20, 0, 40]], "distance": 10})),
+        ("solid.box", json!({"length": 4, "width": 16, "height": 16, "corner": [18, -1, 25], "operation": "cut"})),
+        ("solid.fillet", json!({"edges": [[31, 10, 40]], "radius": 1})),
+    ] {
+        h.app.run(id, params).unwrap();
+    }
+    // The arc where that round ends on the side.
+    let id = h.app.run("solid.fillet", json!({"edges": [[40, 10.03153013, 39.923879533]], "radius": 0.2})).unwrap()["feature"].as_u64().unwrap();
+    let away = Vec3::new(39., 13., 39.);
+    let f = h.app.session.doc_mut().feature_mut(id).unwrap();
+    let now = f.edge_names[0].to_string();
+    let (start, rest) = now.split_once("#[").unwrap();
+    f.edge_names[0] = format!("{start}{}", rest.split_once(']').unwrap().1);
+    let FeatureKind::Fillet { edges, .. } = &mut f.kind else { panic!("a fillet") };
+    edges[0].0 = away;
+
+    h.app.edit_feature(id);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.missing_edges.is_empty(), "{:?}", d.missing_edges);
+    let body = h.app.session.model.state().bodies.first().unwrap().clone();
+    let edge = naming::edge_names(&body).iter().position(|n| *n == now).unwrap();
+    let Some(Sel::Edge { index: nearest, .. }) = edge_sel(&h.app.session, away) else { panic!("an edge") };
+    assert_ne!(nearest, edge, "another edge is nearer to the saved point");
+    let [Sel::Edge { index, .. }] = d.inputs[0].items.as_slice() else { panic!("{:?}", d.inputs[0].items) };
+    assert_eq!(*index, edge);
+
+    let commands = apply_commands(&h.app, d).unwrap();
+    crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+    for (command, params) in commands {
+        h.app.run(&command, params).unwrap();
+    }
+    let round = format!("F{id}:blend({now})");
+    let state = h.app.session.model.state();
+    assert!(naming::face_names(state.bodies.first().unwrap()).contains(&round), "{round}");
+}
+
 /// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
 /// on the solid under the same point.
 #[test]
