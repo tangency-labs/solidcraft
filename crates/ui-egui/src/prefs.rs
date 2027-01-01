@@ -21,7 +21,7 @@ pub const STORAGE_KEY: &str = "solidcraft.prefs";
 
 /// Keys inside `preferences` that hold personal libraries merged entry-by-entry across
 /// concurrent writes from two tabs (#33554).
-pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes"];
+pub const PERSONAL_LIBRARY_KEYS: &[&str] = &["hole_presets", "personal_sheet_rules", "thread_sizes", "weld_presets"];
 
 /// Most entries kept when merging a personal library array across concurrent writes.
 pub const MAX_MERGED_LIBRARY_ENTRIES: usize = 64;
@@ -1196,6 +1196,23 @@ impl SpaceMouseMotion {
     pub const ALL: [Self; 2] = [Self::Object, Self::TargetCamera];
 }
 
+/// How the 3D mouse orbits (Preferences: "Orbit style" on the 3D mouse page).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceMouseOrbit {
+    /// As the mouse does: free or turntable, whichever `free_orbit` says. How it has always been.
+    #[default]
+    SameAsMouse,
+    /// About the screen's axes, on through the top and bottom views.
+    Free,
+    /// Upright, stopping at the top and bottom views.
+    Turntable,
+}
+
+impl SpaceMouseOrbit {
+    pub const ALL: [Self; 3] = [Self::SameAsMouse, Self::Free, Self::Turntable];
+}
+
 impl SpaceMouseDriver {
     pub const ALL: [Self; 4] = [Self::Automatic, Self::Spacenavd, Self::Direct, Self::Smed];
 
@@ -2026,9 +2043,9 @@ pub fn dialog_open(app: &SolveApp) -> bool {
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
 /// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
-/// alone edits. It goes into the live settings and, while Preferences is open, into what its
-/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
-/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// alone edits, or the layout Save As Mesh remembers for its next file. It goes into the live
+/// settings and, while Preferences is open, into what its Cancel puts back as well: Cancel keeps it
+/// and a save while the dialog is open writes it, while an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
 /// the one of them a policy can recommend, goes through [`remember_send_slicer`].
 pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
     set(&mut app.preferences);
@@ -3543,6 +3560,7 @@ pub fn restore_space_mouse_defaults(app: &mut SolveApp) {
     p.space_mouse_motion = d.space_mouse_motion;
     p.space_mouse_sketch_orbit = d.space_mouse_sketch_orbit;
     p.space_mouse_horizon_lock = d.space_mouse_horizon_lock;
+    p.space_mouse_orbit_style = d.space_mouse_orbit_style;
 }
 
 /// The device's picture with the coordinate circles under it, and a box with a small model that
@@ -7500,6 +7518,7 @@ mod tests {
         p.space_mouse_motion = SpaceMouseMotion::TargetCamera;
         p.space_mouse_sketch_orbit = true;
         p.space_mouse_horizon_lock = true;
+        p.space_mouse_orbit_style = SpaceMouseOrbit::Free;
         let before = h.app.preferences.clone();
         let camera = h.app.cam;
         restore_space_mouse_defaults(&mut h.app);
@@ -7514,6 +7533,7 @@ mod tests {
         assert_eq!((p.space_mouse_model_pivot, p.space_mouse_sketch_orbit), (d.space_mouse_model_pivot, d.space_mouse_sketch_orbit));
         assert_eq!(p.space_mouse_horizon_lock, d.space_mouse_horizon_lock);
         assert_eq!(p.space_mouse_motion, d.space_mouse_motion);
+        assert_eq!(p.space_mouse_orbit_style, d.space_mouse_orbit_style);
         // Kept: the calibration (dead zone too), the buttons, the offered and adopted sets, never, enabled, the rest of the page.
         assert_eq!(p.space_mouse_calibrations, before.space_mouse_calibrations);
         assert_eq!(p.space_mouse_buttons, before.space_mouse_buttons);
@@ -7538,6 +7558,69 @@ mod tests {
         assert_eq!(h.app.preferences.space_mouse_motion, SpaceMouseMotion::Object, "object again");
         let saved = serde_json::to_value(Prefs { space_mouse_motion: SpaceMouseMotion::TargetCamera, ..Default::default() }).unwrap_or_default();
         assert_eq!(saved["space_mouse_motion"], "target_camera", "saved by a stable name");
+    }
+
+    /// The 3D mouse's orbit style is a choice of three beside the mouse's own, which it leaves alone.
+    #[test]
+    fn the_3d_mouse_orbit_style_is_its_own_choice() {
+        let mut h = changed_3d_mouse_settings(None);
+        assert_eq!(h.app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse, "as the mouse is the default");
+        for (target, style) in [
+            ("prefs:3d_mouse_orbit_style_free", SpaceMouseOrbit::Free),
+            ("prefs:3d_mouse_orbit_style_turntable", SpaceMouseOrbit::Turntable),
+            ("prefs:3d_mouse_orbit_style_same_as_mouse", SpaceMouseOrbit::SameAsMouse),
+        ] {
+            scroll_to_and_click(&mut h, target);
+            assert_eq!(h.app.preferences.space_mouse_orbit_style, style);
+            assert!(!h.app.preferences.navigation.free_orbit, "{style:?}: the mouse's orbit is unchanged");
+        }
+    }
+
+    #[test]
+    fn the_3d_mouse_orbit_style_is_saved_and_older_preferences_follow_the_mouse() {
+        for free_orbit in [false, true] {
+            let old = lenient(&json!({"free_orbit": free_orbit}));
+            assert_eq!((old.space_mouse_orbit_style, old.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+            let unknown = lenient(&json!({"free_orbit": free_orbit, "space_mouse_orbit_style": "sideways"}));
+            assert_eq!((unknown.space_mouse_orbit_style, unknown.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+        }
+        for (name, style) in ["same_as_mouse", "free", "turntable"].into_iter().zip(SpaceMouseOrbit::ALL) {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            let reply = control(&mut app, &json!({"open": "3D mouse", "space_mouse_orbit_style": name})).unwrap();
+            assert_eq!(reply["space_mouse_orbit_style"], name);
+            control(&mut app, &json!({"button": "apply"})).unwrap();
+            let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            other.load_prefs(&app.prefs());
+            assert_eq!(other.preferences.space_mouse_orbit_style, style, "{name} is saved");
+            control(&mut app, &json!({"open": "Navigation", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, style, "Navigation defaults leave 3D mouse settings alone");
+            control(&mut app, &json!({"open": "3D mouse", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse);
+        }
+    }
+
+    /// The test model beside the 3D mouse's settings turns as the view will.
+    #[test]
+    fn the_3d_mouse_test_model_follows_its_orbit_style() {
+        for (style, mouse_free, over) in [
+            (SpaceMouseOrbit::SameAsMouse, false, false),
+            (SpaceMouseOrbit::SameAsMouse, true, true),
+            (SpaceMouseOrbit::Free, false, true),
+            (SpaceMouseOrbit::Turntable, true, false),
+        ] {
+            let mut h = changed_3d_mouse_settings(Some("hid 046d:c62b"));
+            h.app.preferences.space_mouse_orbit_style = style;
+            h.app.preferences.navigation.free_orbit = mouse_free;
+            let mut boat = h.app.space_mouse.boat.expect("the test model is drawn");
+            boat.cam = solidcraft_viewport::Camera { yaw: 0.0, pitch: 1.5, roll: 0.0, ..boat.cam };
+            h.app.space_mouse.boat = Some(boat);
+            let motion = crate::space_mouse::Motion { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0] };
+            h.app.space_mouse.motion = Some(crate::space_mouse::DeviceMotion { motion, seconds: 0.25 });
+            h.frames(1);
+            let cam = h.app.space_mouse.boat.expect("still drawn").cam;
+            assert_ne!(cam, boat.cam, "{style:?}, mouse free {mouse_free}: the model turned");
+            assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, over, "{style:?}, mouse free {mouse_free}: {cam:?}");
+        }
     }
 
     /// The 3D mouse's orbit is a choice of two: Classic turns around the view's centre, Traced
@@ -8817,6 +8900,34 @@ mod tests {
         assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Note);
     }
 
+    /// #23906: Insert Design, STEP and Mesh ask for their own folder, each for its dialog only.
+    #[test]
+    fn insert_commands_open_their_dialogs_in_their_own_folder() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let (one, many) = (asked.clone(), asked.clone());
+        let (folder, folder_many) = (h.app.services.open_dialog_folder.clone(), h.app.services.open_dialog_folder.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.borrow_mut().push(folder.borrow().clone());
+            Box::pin(async { None })
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.borrow_mut().push(folder_many.borrow().clone());
+            Box::pin(async { Vec::new() })
+        }));
+        let ask = |h: &mut crate::scenario::Harness| {
+            for command in ["component.insert_design", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "doc.open"] {
+                h.app.start(command);
+                h.frames(2);
+            }
+            std::mem::take(&mut *asked.borrow_mut())
+        };
+        assert_eq!(ask(&mut h), [""; 5], "no folder set: the dialogs open where they did");
+        h.call("ui.prefs", json!({"insert_design_folder":"/parts/designs","insert_step_folder":" /parts/step ","insert_mesh_folder":"/parts/mesh"}));
+        assert_eq!(ask(&mut h), ["/parts/designs", "/parts/step", "/parts/mesh", "", ""], "Open and other inserts stay as they are");
+    }
+
     /// #5522: Browse… fills a folder setting with the folder chosen, starting in the one it
     /// names; Clear empties it; Defaults empties both; a host without folders shows neither.
     #[test]
@@ -8857,6 +8968,22 @@ mod tests {
         assert_eq!(h.app.preferences.designs_folder, "/home/sam/Designs", "scripts set it by name");
         h.call("ui.prefs", json!({"button":"defaults"}));
         assert_eq!((h.app.preferences.designs_folder.as_str(), h.app.preferences.exports_folder.as_str()), ("", ""));
+
+        // Insert Design, STEP and Mesh have one each, as #23906 asks; Defaults empties them too.
+        for name in ["insert_design_folder", "insert_step_folder", "insert_mesh_folder"] {
+            h.app.prefs_window.shell.filter = "Insert".into();
+            h.frames(5);
+            super::reveal_preference(&mut h, &format!("prefs:{name}:browse"));
+            h.step(&json!({"click":{"handle":format!("prefs:{name}:browse")}})).unwrap();
+            h.frames(3);
+        }
+        let inserts = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            [&p.insert_design_folder, &p.insert_step_folder, &p.insert_mesh_folder].map(|folder| folder.clone())
+        };
+        assert_eq!(inserts(&h), ["/home/sam/Picked"; 3]);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert_eq!(inserts(&h), [""; 3]);
 
         // The web app has no folders: no rows to show.
         h.app.services.pick_folder = None;
@@ -8966,6 +9093,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
             ("viewport_analysis_status", json!(false), PAGE_GRAPHICS),
@@ -9710,6 +9838,15 @@ mod tests {
         let names: Vec<&str> = merged["preferences"]["hole_presets"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
         assert_eq!(names, ["Keep", "B", "A"], "{merged}");
         assert_eq!(merged["dark"], false, "tab B's scalar change is kept");
+
+        // Every personal library is merged so: each tab's weld preset is kept too.
+        for library in super::PERSONAL_LIBRARY_KEYS {
+            let tab = |name: &str| json!({"preferences": {*library: [{"name": name}]}}).to_string();
+            let none = json!({"preferences": {*library: []}}).to_string();
+            let merged: Value = serde_json::from_str(&super::merge_concurrent_prefs(Some(&none), &tab("B"), Some(&tab("A")))).unwrap();
+            assert_eq!(merged["preferences"][*library], json!([{"name": "B"}, {"name": "A"}]), "{library}");
+        }
+        assert!(super::PERSONAL_LIBRARY_KEYS.contains(&"weld_presets"));
 
         // Deleting a record in one tab respects the deletion unless the other tab replaced it.
         let base2 = json!({"preferences": {"hole_presets": [{"name": "Old", "v": 1}, {"name": "Gone", "v": 1}]}}).to_string();
@@ -16884,7 +17021,8 @@ mod ambient_occlusion_tests {
     }
 }
 
-/// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
+/// Manual edits are preserved and shown as Custom rather than claiming to match a preset. The looks of weld beads
+/// a preset also sets do not count.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
         (true, "normal", 1.0, _) => "default",
@@ -17224,6 +17362,25 @@ mod graphics_preset_tests {
             }
             assert_eq!(h.app.preferences.perspective_fov, 0.6);
         }
+    }
+
+    /// W66: choosing Performance draws weld beads plainly and Quality in full. A new user keeps both looks, and one
+    /// switched on again by hand stays on.
+    #[test]
+    fn the_performance_preset_draws_weld_beads_plainly() {
+        let mut h = crate::scenario::Harness::new();
+        let shown = |h: &crate::scenario::Harness| {
+            let p = &h.app.preferences;
+            (graphics_preset(p), p.weld_section_lines, p.process_textures)
+        };
+        assert_eq!(shown(&h), ("default", true, true), "the defaults keep both looks");
+        for (preset, on) in [("performance", false), ("quality", true), ("performance", false)] {
+            h.call("engine.execute", json!({"command":"view.graphics_preset","params":{"preset":preset}}));
+            assert_eq!(shown(&h), (preset, on, on));
+        }
+        h.app.preferences.process_textures = true;
+        h.frames(2);
+        assert_eq!(shown(&h), ("performance", false, true));
     }
 
     #[test]

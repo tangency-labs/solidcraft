@@ -209,6 +209,23 @@ construction line takes its place, and points held on the line stay held on it, 
 would stop the sketch from solving or move its geometry. The message names the kinds of constraint
 that were removed with the line.
 
+Set **Continuity** to **Curvature (G2)** in the Fillet window for a corner that flows out of its
+lines instead of an arc that starts at once. The curvature climbs gradually from each line to the
+middle, where the round touches the arc of the same **Radius**. In a square or sharper corner that is
+its one peak; in a more open corner the curvature dips a little in the middle. That needs room: the
+round starts 1.91 times as far along the lines as the arc would, so a 10 mm radius reaches 19.1 mm
+along each side of a square corner. The radius is an ordinary dimension: change it, or the angle of
+the corner, and the round follows. Equal, Mirror and patterns take the round as they take an arc. It
+works between two straight lines on the sketch plane, and each line has to keep a part of its
+length. **Lead-in** makes the round start closer in where a line has no room for that: at 0.5 it
+starts 1.46 times as far out as the arc, at 0.2 it starts 1.18 times as far. For an arc, a conic or a
+spline side, use an arc, or join the two curves with **Blend Curve** at Curvature (G2). Scripts pass
+`type: "curvature"` and `lead_in` to `sketch.fillet`.
+
+Scripts can change a round that is already in the sketch with `sketch.fillet.edit`: from an arc to a
+curvature-continuous round and back, or to another lead-in. The round keeps its radius dimension and
+whatever is built from it, and the lines beside it get longer or shorter to meet it.
+
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
 Line tool stays on, and the next click starts a new chain. To draw one separate line with a press, a drag and the release instead, turn on
@@ -407,6 +424,13 @@ SolidCraft closes. To place several, choose **Apply** instead of **Done**: the t
 stays open with its settings, and the next click in the sketch places another text with the words
 selected, ready to be typed over. **Esc** ends the run and keeps the texts already applied.
 
+To lay a text out in a box, press and drag with the **Text** tool instead of clicking. The first line
+goes at the top of the box, the lines break between words to fit its width, and **Left**, **Center** and
+**Right** under **Alignment** set them inside it. A word wider than the box stays whole and sticks out.
+**Width** in **Edit Text** changes the box, or gives one to a text that has none; it takes expressions,
+and `0` takes the box away. The text takes as many lines as it needs, so the box has no height of its own.
+A text on a path has no box. In scripts it is the `width` of `sketch.text` and `sketch.edit_text`.
+
 To work on the letters' shapes themselves, right-click the text and choose **Explode Text**
 (`sketch.break_link` with the text's `link`). Its outlines stay where they are as ordinary
 lines, arcs and curves that can be picked, trimmed, dimensioned and extruded one by one; the
@@ -584,6 +608,12 @@ Other chains of lines and arcs, such as an L with a small fillet in its inside c
 open chain, get a sharp corner too where the offset uses up a fillet. There the arc is left
 out for good: the corner follows a new distance, but a distance that would leave the arc
 room again is refused, and the offset has to be deleted and made again.
+
+**Ends** closes an offset of an open chain, with straight lines (**Line**) or half circles
+(**Arc**) at both ends. A one-sided offset is joined to the curves you picked, a symmetric or
+two-sided one to its other side. The new curves are ordinary sketch geometry and follow the
+distance. **Open** leaves the ends as they are. With **Free endpoints**, a half circle keeps
+the two ends it joins straight across from each other; a line lets them slide.
 
 An offset's distance dimension can be made driven, as any other dimension
 (`sketch.toggle_driven`). The offset curves then stay one offset of their sources, at one
@@ -1058,6 +1088,16 @@ until the Measure dialog closes. To hide these extra lines and labels, turn off
 Drag the distance or an X, Y or Z label to move it away from the part; a moved label keeps a
 line to what it measures. Double-click a label to put it back. Measuring other items starts the
 labels in their own places again.
+
+### Mirroring while you draw
+
+Select a straight line or a sketch axis, then turn on **Mirror while drawing** under **More** in
+the Sketch Palette. Every curve and point you draw next also appears on the other side of that
+line, tied to the original by symmetry as Mirror ties it, and one undo takes both away. Lines
+drawn one after another join up on the other side too. A curve that is its own mirror image, such
+as a circle on the line, is not doubled. Text, projected edges and 3D lines and points are not
+mirrored. Turn the option off to draw on one side only. It ends when you finish the sketch, delete the
+line or go to another design, and is off in every sketch until you turn it on.
 
 ### Reviewing mirror, pattern, and offset results
 

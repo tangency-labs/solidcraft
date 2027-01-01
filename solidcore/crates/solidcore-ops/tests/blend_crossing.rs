@@ -1079,43 +1079,32 @@ fn rounds_either_side_of_a_notch_in_one_chamfered_edge_build() {
 /// SolidCraft #25137: the lower edge of the notch's -X side chamfer in [`chamfered_notch`]
 /// (gap 4.8, so the notch is 2.4 deep), at x = -2.4, z = 23, y from 17.6 to 20, rounded alone.
 ///
-/// At the notch's inner corner (y = 17.6) the top face's corner is reflex: the side and back
-/// chamfers meet on a diagonal mitre, so the side chamfer runs 2.4 along the edge at every
-/// height. The round ends there along the back chamfer's plane, y = 17.6 - 2 (z - 23), carried
-/// on below the edge across the wall; at the outer end along the outer chamfer, y = 20 - 2 (z -
-/// 23), above the edge and the block's side, y = 20, below it. In the section (`w = z - 23`,
-/// the ball's centre at depth `c = r (sqrt 5 - 1) / 2` below the edge, `r` in from the wall)
-/// the round keeps the edge's 2.4 at `w > 0`, and `2.4 - 2 |w|` at `w < 0`. So it takes off
-/// its section over 2.4, less `D = 2 int_0^c (c - s) (r - sqrt(r^2 - s^2)) ds` (`s = w + c`):
-/// `D = 2 (r c^2 / 2 - c (c q / 2 + r^2 asin(c / r) / 2) - (q^3 - r^3) / 3)`, `q = sqrt(r^2 -
-/// c^2)`. At R1.8 that is 0.4272955 (0.0739426 short of the full section), at R1 0.1420243,
-/// at R0.5 0.0370909.
+/// At the notch's inner corner (y = 17.6) the side runs into the notch's back: above the edge
+/// into the back chamfer, y = 17.6 - 2 (z - 23), and below it into the back wall, y = 17.6,
+/// square to the edge. The round ends on both, each on its own side of the edge, as the side
+/// it is taken from does. At the outer end it ends on the outer chamfer, y = 20 - 2 (z - 23),
+/// above the edge and on the block's side, y = 20, below it. So with `w = z - 23` the round is
+/// `(20 - 2 w) - (17.6 - 2 w) = 2.4` long at every height `w > 0` and `20 - 17.6 = 2.4` at
+/// every `w < 0`: it takes off its whole section, `r^2 (tan(phi / 2) - phi / 2)` with
+/// `phi = atan 2`, over 2.4. That is 0.0386758 at R0.5, 0.1547031 at R1 and 0.5012381 at R1.8.
 ///
-/// The wall's rail keeps `2.4 - 2c` of the edge, none from r = 2.4 / (sqrt 5 - 1) = 1.9416408
-/// on: past that the corners take the whole edge, and R2 and R2.1 are refused by name
-/// (`RoomReason::CornersTakeWholeEdge`) with the largest radius that fits, just under 1.9416408
-/// (the fit margin off, 1000 times the edge's tolerance: 0.04 here), which builds. (They failed
-/// before with "Unable to Trim Rail Curve".)
+/// (It was closed on the back chamfer's plane alone before, carried on below the edge across
+/// the wall, which left a wedge standing in the corner, 0.0739426 at R1.8. That plane cut the
+/// wall's rail back by `r (sqrt 5 - 1)`, all of it from R1.9416408 on, so R1.95, R2 and R2.1
+/// were refused. The back wall doesn't cut it back, and they build.)
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
-fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds_or_names_the_largest_radius() {
+fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_ends_on_the_notchs_back() {
     all_fixes();
     let part = chamfered_notch(4.8);
     let before = volume(&part);
     let edge = edge_at(&part, [-2.4, 18.8, 23.0]);
-    let s5 = 5.0_f64.sqrt();
     let takes = |r: f64| {
-        let section = round_off_chamfer_lower_edge(r, 2.0) - round_off_chamfer_lower_edge(r, 1.0);
-        let c = r * (s5 - 1.0) / 2.0;
-        let q = (r * r - c * c).sqrt();
-        let d = 2.0
-            * (r * c * c / 2.0
-                - (c * (c * q / 2.0 + r * r * det::asin(c / r) / 2.0)
-                    + (det::powi(q, 3) - det::powi(r, 3)) / 3.0));
-        2.4 * section - d
+        let half = (5.0_f64.sqrt() - 1.0) / 2.0; // tan(atan(2) / 2)
+        2.4 * r * r * (half - det::atan(2.0) / 2.0)
     };
-    assert!((takes(1.8) - 0.427_295_455).abs() < 1e-8, "{}", takes(1.8));
-    for r in [0.5, 1.0, 1.8] {
+    assert!((takes(1.8) - 0.501_238_082).abs() < 1e-8, "{}", takes(1.8));
+    for r in [0.5, 1.0, 1.8, 1.95, 2.0, 2.1] {
         let c = part.copy().unwrap();
         blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("R{r}: {e:?}"));
@@ -1125,36 +1114,6 @@ fn a_round_on_a_notch_sides_chamfered_lower_edge_alone_builds_or_names_the_large
             (took - takes(r)).abs() < 1e-6,
             "R{r}: took {took}, want {}",
             takes(r)
-        );
-    }
-    let limit = 2.4 / (s5 - 1.0);
-    for r in [2.0, 2.1] {
-        let c = part.copy().unwrap();
-        let refused = blend(&c, Blend::Round, &[edge], &[r], &[], Corners::Filled);
-        let Err(Error::TooLarge {
-            size,
-            kind: FitKind::Radius,
-            why: Some(RoomReason::CornersTakeWholeEdge),
-            ..
-        }) = refused
-        else {
-            panic!("R{r}: {refused:?}");
-        };
-        assert!(
-            size < limit && size > limit - 0.05,
-            "R{r}: {size} vs {limit}"
-        );
-        assert!(rel(volume(&c), before) < 1e-12, "R{r}: the part changed");
-        // the size named builds
-        let fits = part.copy().unwrap();
-        blend(&fits, Blend::Round, &[edge], &[size], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("R{size}: {e:?}"));
-        assert!(fits.check(CheckLevel::All).unwrap().is_valid(), "R{size}");
-        let took = before - volume(&fits);
-        assert!(
-            (took - takes(size)).abs() < 1e-6,
-            "R{size}: took {took}, want {}",
-            takes(size)
         );
     }
 }
@@ -3537,4 +3496,163 @@ fn two_ribs_feet_start_on_the_edges_their_top_rounds_leave() {
         // the kernel may refuse the feet: SolidCraft then rounds them one after the other
         right_or_refused(&part, &edges, &[r], want, &format!("length={length}"));
     }
+}
+
+/// SolidCraft #45474: a prismatic hole through a leaning wall continues straight along its own
+/// walls through a concave round or chamfer at the wall's foot (matching cutting the hole after
+/// the blend in both volume and face count) rather than bending square to the leaning wall.
+#[test]
+fn a_hole_through_a_leaning_wall_continues_straight_through_its_foot_blend() {
+    all_fixes();
+    let wall_part = |top_y: f64| {
+        let pts = [
+            [0.0, 0.0, 0.0],
+            [0.0, 30.0, 0.0],
+            [0.0, 30.0, 18.0],
+            [0.0, top_y, 18.0],
+            [0.0, 15.0, 10.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let profile: Vec<Curve> = pts
+            .iter()
+            .zip(pts.iter().cycle().skip(1))
+            .map(|(&start, &end)| Curve::Line { start, end })
+            .collect();
+        extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            30.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let round_hole = || {
+        let cyl = make_cylinder([0.0; 3], 1.0, 60.0).unwrap();
+        cyl.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        cyl.transform(&translation([15.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        cyl
+    };
+    let square_hole = || make_box([14.0, -20.0, 11.0], [2.0, 60.0, 2.0]).unwrap();
+    let slot_hole = || {
+        let mid = make_box([14.0, -20.0, 11.2], [2.0, 60.0, 1.6]).unwrap();
+        let left = make_cylinder([0.0; 3], 0.8, 60.0).unwrap();
+        left.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        left.transform(&translation([14.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        let right = make_cylinder([0.0; 3], 0.8, 60.0).unwrap();
+        right
+            .transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], -std::f64::consts::FRAC_PI_2).unwrap())
+            .unwrap();
+        right
+            .transform(&translation([16.0, -20.0, 12.0]).unwrap())
+            .unwrap();
+        let u = boolean(mid, left, BooleanOp::Union).unwrap().unwrap();
+        boolean(u, right, BooleanOp::Union).unwrap().unwrap()
+    };
+
+    let check_case = |label: &str,
+                      top_y: f64,
+                      kind: Blend,
+                      size: f64,
+                      hole: &dyn Fn() -> Body,
+                      expect_vol: Option<f64>| {
+        // Hole first, then blend:
+        let holed = boolean(wall_part(top_y), hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let e1 = edge_at(&holed, [28.0, 15.0, 10.0]);
+        solidcore::blend::fillet_executive::session::with_features_kept_in_fills(|| {
+            blend(&holed, kind, &[e1], &[size], &[], Corners::Filled)
+        })
+        .unwrap_or_else(|err| panic!("{label} (hole first): {err:?}"));
+        assert!(
+            holed.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: hole-first invalid"
+        );
+
+        // Blend first, then hole (ground truth):
+        let blended = wall_part(top_y);
+        let e2 = edge_at(&blended, [28.0, 15.0, 10.0]);
+        blend(&blended, kind, &[e2], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{label} (blend first): {err:?}"));
+        let truth = boolean(blended, hole(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        assert!(
+            truth.check(CheckLevel::All).unwrap().is_valid(),
+            "{label}: truth invalid"
+        );
+
+        let got = volume(&holed);
+        let want = volume(&truth);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "{label}: hole-first volume {got:.6} vs truth {want:.6} (diff {:+.6})",
+            got - want
+        );
+        if let Some(exact) = expect_vol {
+            assert!(
+                (got - exact).abs() < 2e-3,
+                "{label}: {got:.6} vs expected {exact:.6}"
+            );
+        }
+    };
+
+    // Report case: wall leaning 14° over floor (top_y = 13), round hole r=1, fillet r=5 -> 13,064.832 mm³, 10 faces
+    check_case(
+        "14deg-over-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &round_hole,
+        Some(13_064.832),
+    );
+    // Smaller fillets on the same 14° leaning wall
+    check_case("14deg-over-r4", 13.0, Blend::Round, 4.0, &round_hole, None);
+    check_case("14deg-over-r3", 13.0, Blend::Round, 3.0, &round_hole, None);
+    // Square 2x2 hole and obround slot hole on the 14° leaning wall
+    check_case(
+        "14deg-over-square-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &square_hole,
+        None,
+    );
+    check_case(
+        "14deg-over-slot-r5",
+        13.0,
+        Blend::Round,
+        5.0,
+        &slot_hole,
+        None,
+    );
+    // 4 mm chamfer in place of the fillet
+    check_case(
+        "14deg-over-chamfer4",
+        13.0,
+        Blend::Chamfer,
+        4.0,
+        &round_hole,
+        None,
+    );
+    // Other lean angles: 7° over, 27° over, upright, 7° away, 14° away, 27° away
+    check_case("7deg-over-r5", 14.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("27deg-over-r5", 11.0, Blend::Round, 5.0, &round_hole, None);
+    check_case(
+        "upright-r5",
+        15.0,
+        Blend::Round,
+        5.0,
+        &round_hole,
+        Some(12_710.528),
+    );
+    check_case("7deg-away-r5", 16.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("14deg-away-r5", 17.0, Blend::Round, 5.0, &round_hole, None);
+    check_case("27deg-away-r5", 19.0, Blend::Round, 5.0, &round_hole, None);
 }

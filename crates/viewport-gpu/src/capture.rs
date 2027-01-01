@@ -1269,6 +1269,59 @@ mod tests {
         assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
     }
 
+    /// Screen-space stripes (a section's hatch, a draft face's) keep their spacing in the
+    /// picture's own pixels when it is drawn larger and filtered down: at 2x they came twice as
+    /// dense.
+    #[test]
+    fn supersampling_keeps_the_spacing_of_screen_stripes() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        // A square at height `z` filling the middle of a top view, facing up or down.
+        let square = |z: f64, up: bool| {
+            let corners = [(-4.0, -4.0), (4.0, -4.0), (4.0, 4.0), (-4.0, 4.0)].map(|(x, y)| Vec3::new(x, y, z));
+            Arc::new(Mesh {
+                positions: corners.to_vec(),
+                normals: vec![Vec3::new(0.0, 0.0, if up { 1.0 } else { -1.0 }); 4],
+                triangles: if up { vec![[0, 1, 2], [0, 2, 3]] } else { vec![[0, 2, 1], [0, 3, 2]] },
+                tri_face: vec![0, 0],
+                ..Default::default()
+            })
+        };
+        let mut cam = Camera { distance: 20.0, ..Camera::default() };
+        cam.set_view(solidcraft_viewport::StandardView::Top);
+        // The far wall of a body seen through its cut, and a face that fails a draft analysis.
+        let cap = Scene {
+            meshes: vec![SceneMesh::solid(square(-1.0, false), Rgb(150, 160, 175))],
+            radius: 8.0,
+            clip: vec![(Vec3::new(0.0, 0.0, 1.0), 0.0)],
+            ..Default::default()
+        };
+        let mut colors = solidcraft_color::AnalysisColors::DEFAULT;
+        colors.hatch = true;
+        let draft = Scene {
+            meshes: vec![SceneMesh::solid(square(0.0, true), Rgb(150, 160, 175))],
+            radius: 8.0,
+            analysis: Some(solidcraft_viewport::SceneAnalysis { mode: AnalysisMode::Draft { pull: Vec3::new(0.0, 0.0, -1.0), angle: 3.0 }, colors }),
+            ..Default::default()
+        };
+        for (name, mut scene) in [("section", cap), ("draft", draft)] {
+            // How often the middle row turns from light to dark and back.
+            let mut turns = |factor: u32| {
+                scene.supersample = Some(factor);
+                let rgba = capturer.rgba(&scene, &cam, 96, 96).unwrap();
+                let row: Vec<u32> = (32..64).map(|x| rgba[(48 * 96 + x) * 4..][..3].iter().map(|v| u32::from(*v)).sum()).collect();
+                let (lo, hi) = (*row.iter().min().unwrap(), *row.iter().max().unwrap());
+                assert!(hi - lo > 40, "{name} at {factor}x shows stripes: {lo}..{hi}");
+                row.windows(2).filter(|w| (w[0] * 2 < lo + hi) != (w[1] * 2 < lo + hi)).count()
+            };
+            let (one, two) = (turns(1), turns(2));
+            assert!(one.abs_diff(two) <= 2, "{name}: {one} light-dark turns at 1x, {two} at 2x");
+        }
+    }
+
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
     /// Radeon Direct3D 12 drivers an uncleared one read back black or as garbage, so `ui.render`
     /// and the MCP screenshot came back black while the window showed the model (#10140). Each
@@ -1406,6 +1459,68 @@ mod tests {
             let lifted = sample(&picture(face, &cam, level - 0.25), &cam, cam.target);
             assert!(unchanged(resting), "the face at bed height {level}: {resting:?}");
             assert!(warning(lifted), "the face 0.25 mm above bed height {level}: {lifted:?}");
+        }
+    }
+
+    /// A flat face lit by the studio and seen square on, from the top or from below, shows a smooth
+    /// gradient: on circles round the middle of the view, where its reflection points at a pole of
+    /// the studio's maps, the light evens out as they shrink. It used to differ as much right beside
+    /// the middle as far from it, a point with rays (#40301). The finishes read every specular mip.
+    #[test]
+    fn a_flat_face_seen_square_on_has_no_rays_in_the_middle_of_the_view() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            assert!(crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter"));
+            return;
+        };
+        let size = [800u32, 600u32];
+        // The largest difference of a channel on the circle of `radius` pixels round the middle.
+        let ring = |rgba: &[u8], radius: f64| {
+            let pixels = (0..720).map(|i| {
+                let (sin, cos) = (f64::from(i) * std::f64::consts::PI / 360.0).sin_cos();
+                let (x, y) = ((399.5 + radius * cos).round() as usize, (299.5 + radius * sin).round() as usize);
+                let at = 4 * (y * size[0] as usize + x);
+                [rgba[at], rgba[at + 1], rgba[at + 2]]
+            });
+            let (mut lo, mut hi) = ([u8::MAX; 3], [0u8; 3]);
+            for p in pixels {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+            (0..3).map(|c| hi[c] - lo[c]).max().unwrap_or(0)
+        };
+        // Half metal takes no brushing; roughness 0.1 to 0.9 reads halfway between each two mips.
+        let finish = |roughness| OpaqueSurface::new(Vec3::new(0.35, 0.37, 0.4), 0.5, roughness, 1.5).unwrap();
+        let finishes = std::iter::once(None).chain([0.1, 0.3, 0.5, 0.7, 0.9].map(|r| Some(finish(r))));
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut key = 0;
+        for finish in finishes {
+            for side in [1.0, -1.0] {
+                let corner = |x: f64, y: f64| Vec3::new(100.0 * x, 100.0 * y * side, 0.0);
+                let face = Mesh {
+                    positions: vec![corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)],
+                    normals: vec![Vec3::new(0.0, 0.0, side); 4],
+                    triangles: vec![[0, 1, 2], [0, 2, 3]],
+                    tri_face: vec![0, 0],
+                    ..Default::default()
+                };
+                let scene =
+                    Scene { meshes: vec![SceneMesh { finish, ..SceneMesh::solid(Arc::new(face), Rgb(160, 165, 172)) }], ..Default::default() };
+                for fov in [0.0, 0.6] {
+                    let cam = Camera { yaw: 0.0, pitch: side * std::f64::consts::FRAC_PI_2, distance: 80.0, fov, ..Camera::default() };
+                    key += 1;
+                    let mut f = frame(&scene, &cam, size, key, None);
+                    f.sky[3] = 2.0;
+                    let rgba = capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0;
+                    let rings = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].map(|r| (r, ring(&rgba, r)));
+                    let far = f64::from(rings[6].1);
+                    for (r, got) in rings {
+                        // In step with the radius, and one level of rounding.
+                        assert!(f64::from(got) <= 1.5 * far * r / 64.0 + 1.0, "{finish:?} from side {side}, fov {fov}, {r} px: {got}, 64 px: {far}");
+                    }
+                }
+            }
         }
     }
 

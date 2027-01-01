@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/twin-rim-joined-0.79.0.sc` | SolidCraft | made for the test, not from anyone's model: two rimmed blocks built in one place, one moved aside, joined by a box and chamfered (#44164), saved with SolidCraft 0.79.0 | MIT OR Apache-2.0 |
