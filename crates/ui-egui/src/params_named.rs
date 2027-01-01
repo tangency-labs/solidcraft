@@ -123,6 +123,8 @@ pub(super) fn listed(app: &mut SolveApp, d: &mut ParamsDialog) -> Arc<Vec<Row>> 
             row.readers.extend(readers.remove(&row.name).unwrap_or_default());
             row.readers.sort();
             row.readers.dedup();
+            row.used_by =
+                row.readers.iter().map(|reader| if reader.starts_with("Drawing:") { reader_drawings(app, &row.name, reader).len() } else { 1 }).sum();
             row.reader_features = row
                 .readers
                 .iter()
@@ -661,7 +663,7 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
 /// instead, to follow a chain of parameters; Select All selects every reader's feature at once;
 /// uses the list cannot select are named under Other uses (#20879).
 pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) -> egui::Response {
-    let response = ui_kit::text(ui, &r.readers.len().to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
+    let response = ui_kit::text(ui, &r.used_by.to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("parameters.redesign.used_by")));
     let key = response.id.with(("readers", app.session.revision));
     if response.clicked()
@@ -674,7 +676,7 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         return response;
     }
     let users = ui.ctx().data(|data| data.get_temp::<Value>(key)).unwrap_or_default();
-    let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.readers.len().to_string());
+    let title = tr!("parameters.redesign.used_title", name = &r.name, count = &r.used_by.to_string());
     let mut items = vec![ui_kit::Item::heading(&title)];
     let mut drawings = Vec::new();
     for (index, reader) in r.readers.iter().enumerate() {

@@ -2616,11 +2616,13 @@ fn a_sheet_sketch_names_its_parameters_beside_an_odd_constraint() {
     let line = sketch.curves.iter().position(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })).unwrap();
     let mut odd = sketch.constraints.iter().find(|c| c.param.as_deref() == Some("Width")).unwrap().clone();
     odd.id = "odd".into();
+    odd.param = Some("Angle".into());
     odd.kind = solidcraft_sketch::ConstraintKind::Horizontal { l: line };
     sketch.constraints.push(odd);
     let drawing = read(&file(&record)).unwrap();
     assert!(drawing.sketches[0].sketch.constraints.iter().any(|c| c.id == "odd"), "the file opens with it");
-    assert!(drawing.sketches[0].parameters().contains("Width"));
+    let named = drawing.sketches[0].parameters();
+    assert!(["Width", "Inset"].iter().all(|name| named.contains(*name)), "{named:?}");
 }
 
 #[test]
