@@ -505,6 +505,11 @@ pub(crate) fn remembered_only(kind: &mut crate::dialogs::Kind) -> Vec<&mut Strin
         D::Dome { height, .. } => vec![height],
         D::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
         D::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
+        D::Section { thickness, .. } => vec![thickness],
+        D::Sheet(Sm::Path { radius }) => vec![radius],
+        D::Sheet(Sm::Flange { then, .. }) => then.iter_mut().map(|bend| &mut bend.1).collect(),
+        D::CellGrid(c) => vec![&mut c.corner_radius],
+        D::TabSlot(t) => vec![&mut t.thickness_clearance, &mut t.width_jitter],
         D::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
         D::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
         D::Frame(m) => {

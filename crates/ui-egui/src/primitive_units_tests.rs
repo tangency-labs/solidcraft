@@ -2241,7 +2241,8 @@ fn the_last_fillet_radius_typed_without_a_unit_keeps_its_size_in_an_inch_design(
 }
 
 /// The dialogs whose lengths only a remembered value carries to another design's unit (Dome,
-/// Perforate, End Cap, Helix, Offset Curve and Frame Member).
+/// Perforate, End Cap, Helix, Offset Curve, Frame Member, Section, Path Flange, Cell Grid, Tab and
+/// Slot and a Flange's further bends).
 #[test]
 fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
     use crate::dialogs::Dialog;
@@ -2252,6 +2253,16 @@ fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
         match kind {
             Kind::Dome { height, .. } => vec![height],
             Kind::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
+            Kind::Section { thickness, .. } => vec![thickness],
+            Kind::Sheet(Sm::Path { radius }) => vec![radius],
+            Kind::Sheet(Sm::Flange { then, .. }) => {
+                if then.is_empty() {
+                    then.push((String::new(), String::new(), false));
+                }
+                then.iter_mut().map(|bend| &mut bend.1).collect()
+            }
+            Kind::CellGrid(c) => vec![&mut c.corner_radius],
+            Kind::TabSlot(t) => vec![&mut t.thickness_clearance, &mut t.width_jitter],
             Kind::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
             Kind::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
             Kind::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
@@ -2263,7 +2274,19 @@ fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
             other => panic!("unexpected dialog {other:?}"),
         }
     }
-    let commands = ["solid.dome", "sheet.perforate", "frame.end_cap", "sketch.helix", "surface.offset_curve", "frame.member"];
+    let commands = [
+        "solid.dome",
+        "sheet.perforate",
+        "frame.end_cap",
+        "sketch.helix",
+        "surface.offset_curve",
+        "frame.member",
+        "inspect.section",
+        "sheet.path_flange",
+        "sheet.flange",
+        "solid.cell_grid",
+        "solid.tab_slot",
+    ];
     let mut h = design("mm");
     h.app.preferences.remember_dialog_values = true;
     for id in commands {
