@@ -33,6 +33,11 @@ fn face_points_and_saved_picks_do_not_need_display_triangles() {
             assert_eq!(crate::appearance::face_index_at(&without_triangles, after.point), Some(face));
             assert_eq!(crate::appearance::face_index_at(&without_triangles, before.point), Some(face));
         }
+        // The point of a whole round wall is half-way up it: 4.5 of the cylinder's 9 mm, 2.5 of the bore's 5.
+        for spot in before.iter().flatten().filter(|spot| matches!(spot.surface, Some(solidcraft_kernel::FaceSurface::Cylinder { .. }))) {
+            let height = original.body.exact_bounds().unwrap().max.z;
+            assert!((spot.point.z - height / 2.0).abs() < 0.01 * height, "{} of {height}", spot.point.z);
+        }
         // Losing just one face's triangles must neither move a face's point
         // nor truncate the canonical face list when its last face has no triangles.
         for missing in [0, original.body.face_count() - 1] {

@@ -2456,7 +2456,7 @@ pub fn face_spots(b: &ModelBody) -> Vec<Option<FaceSpot>> {
 /// trimmed face, never one of the display mesh. Of the points the kernel gives it is the one that picks
 /// the face most surely ([`Picks`]), the first of equals:
 /// - the centroid of a plane, cylinder, cone, sphere or torus face, taken onto it (it can lie in a hole
-///   of the face, or on a cylinder's axis);
+///   of the face), and where it lies on the axis of a whole wall, onto the side of the point inside it;
 /// - the kernel's point inside the face;
 /// - where the face isn't alone at either, one of the kernel's points over it ([`points_over`]).
 ///
@@ -2499,13 +2499,20 @@ fn picking_points(b: &ModelBody, faces: &[usize], surfaces: &[Option<solidcraft_
         faces.iter().copied().filter(|face| best.get(face).is_none_or(|(picks, _)| *picks < Picks::Alone)).collect()
     };
     // (a free-form face's centroid can take seconds, and the point inside it does as well)
-    let centre = |(&face, surface): (&usize, &Option<solidcraft_kernel::FaceSurface>)| {
-        let on = surface.as_ref()?;
-        Some((face, on.nearest(b.body.face_centroid(face).ok()??.1)?))
-    };
-    let centres: Vec<(usize, Vec3)> = faces.iter().zip(surfaces).filter_map(centre).collect();
+    let centroid =
+        |(&face, surface): (&usize, &Option<solidcraft_kernel::FaceSurface>)| Some((face, ((*surface)?, b.body.face_centroid(face).ok()??.1)));
+    let centroids: HashMap<usize, (solidcraft_kernel::FaceSurface, Vec3)> = faces.iter().zip(surfaces).filter_map(centroid).collect();
+    let centre = |&face: &usize| centroids.get(&face).and_then(|(on, centroid)| Some((face, on.nearest(*centroid)?)));
+    let centres: Vec<(usize, Vec3)> = faces.iter().filter_map(centre).collect();
     offer(&mut best, &centres);
     let inside = points_inside(b, &open(&best));
+    // On the axis of a whole wall every place round it is as near: a hundredth of the way to the point
+    // inside the face gives the side, at the centroid's height but for as much.
+    let beside = |&(face, point): &(usize, Vec3)| {
+        let (on, centroid) = centroids.get(&face)?;
+        if on.nearest(*centroid).is_some() { None } else { Some((face, on.nearest(*centroid + (point - *centroid) * 0.01)?)) }
+    };
+    offer(&mut best, &inside.iter().filter_map(beside).collect::<Vec<_>>());
     offer(&mut best, &inside);
     let shared = open(&best);
     let over = if shared.is_empty() { Vec::new() } else { points_over(b) };
