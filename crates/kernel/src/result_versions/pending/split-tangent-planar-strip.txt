@@ -1,1 +1,0 @@
-split: a split whose clean-up meets a narrow flat strip beside a tangent round keeps the strip as a face instead of merging it into the round (#15669)

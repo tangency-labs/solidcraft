@@ -169,6 +169,8 @@ pub enum RunOutSection {
 /// Call the planner again when the selection or the body changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunOut {
+    /// Original selection index for a cut from [`plan_overlapping_rounds`].
+    pub round_pick: Option<usize>,
     /// The section's plane's origin: the edge's start.
     pub origin: Point3,
     /// The section's x direction: into the first face, square to the edge.
@@ -508,6 +510,18 @@ pub struct BandFace {
 }
 
 impl RunOut {
+    /// A convex cut from the original part has both ends of its picked
+    /// edge among its corners. Even the point halfway to the arc can lie
+    /// outside the material when the section runs far past a narrow side.
+    #[must_use]
+    pub fn holds_pick(&self, points: &[Point3]) -> bool {
+        let along = self.x.cross(self.y);
+        self.picks.into_iter().all(|d| {
+            let end = self.origin + along * d;
+            points.iter().any(|p| (*p - end).length() <= self.tolerance)
+        })
+    }
+
     /// Whether the material with its corners at `points` lies between the faces the picks of
     /// this run-out end on, as far as the longer of two. Past them it is another part's of the
     /// prism's line: a blend ends with its edge, or runs on to the wall of the round hole the edge
@@ -1375,15 +1389,9 @@ fn plan_swallowed(
                 return Ok(None);
             }
         }
-        for f in w.faces {
-            let mut all_picked = true;
-            for other in face_edges(b, f)? {
-                all_picked = all_picked && edges.contains(&other);
-            }
-            if all_picked {
-                return Ok(None);
-            }
-        }
+    }
+    if whole_face_picked(b, &wedges, edges)? {
+        return Ok(None);
     }
     let chain = chains(&wedges);
     for (i, ((a, pa), &da)) in wedges.iter().zip(&plans).zip(each).enumerate() {
@@ -1430,6 +1438,262 @@ fn plan_swallowed(
             }
         }
     }
+    Ok(Some(plans))
+}
+
+/// A face picked all the way round can shrink to a point where its
+/// rails meet. The blend executives size and close that polygon even
+/// when the opposite rails run off the faces beside it.
+fn whole_face_picked(b: &Brep, wedges: &[StraightWedge], edges: &[EdgeId]) -> Result<bool> {
+    let mut seen = std::collections::BTreeSet::new();
+    for f in wedges.iter().flat_map(|w| w.faces) {
+        if seen.insert(f) && face_edges(b, f)?.iter().all(|e| edges.contains(e)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A round of [`plan_overlapping_rounds`]: its edge's length and ends, how
+/// far its rails lie from the edge, and whether it runs off an end face by
+/// more than a taken-up edge's length may be off.
+struct CornerRound {
+    length: f64,
+    vertices: [VertexId; 2],
+    reach: f64,
+    missed: bool,
+    radius: f64,
+}
+
+/// How far a round may leave its flat side, in mm, over the strip it leaves
+/// of the edge beside it for that strip to be a hair. Rounds built on such a
+/// strip came out wrong up to 1e-5 on blocks from 2 to 400 mm.
+const HAIR_SAG: f64 = 2e-5;
+
+/// Whether two rounds `at` one vertex meet there so that one takes up the
+/// other's edge and the corner still rounds smoothly, so that it is no
+/// overlap to cut. The round that takes it up ends at its far end within
+/// `within`, where no other pick is: the edge can be rounded first and what is
+/// left of the other after it. Two picks that take up each other are none:
+/// whichever is rounded first leaves nothing of the other. Nor is a pick whose
+/// own round leaves only a hair of the pick beside it: the second round would
+/// have to be built on that strip. `picks_at` counts the picks at a vertex.
+fn taken_up_smoothly(
+    rounds: &[CornerRound],
+    at: &[usize],
+    [tolerance, within]: [f64; 2],
+    picks_at: impl Fn(VertexId) -> usize,
+) -> bool {
+    let &[a, c] = at else {
+        return false;
+    };
+    let (Some(a), Some(c)) = (rounds.get(a), rounds.get(c)) else {
+        return false;
+    };
+    let uses_up = |r: &CornerRound, p: &CornerRound| r.reach + tolerance >= p.length;
+    let (p, r) = match (uses_up(c, a), uses_up(a, c)) {
+        (true, false) => (a, c),
+        (false, true) => (c, a),
+        _ => return false,
+    };
+    // Over a strip `w` wide a round leaves its flat side by w^2 / 2r.
+    let left = r.length - p.reach;
+    !a.missed
+        && !c.missed
+        && (r.reach - p.length).abs() <= within
+        && left * left > 2.0 * p.radius * HAIR_SAG
+        && p.vertices.iter().any(|&v| picks_at(v) == 1)
+}
+
+/// Whether all the other rounds at a corner of three or more picks end at the
+/// far end of one of them, within `within`. They then roll on round that
+/// pick's own round. Cut together they would meet in a crease there, so the
+/// blend executives make that corner or refuse it. Past that end the crease is
+/// the corner's shape.
+fn rolls_round_a_pick(rounds: &[CornerRound], at: &[usize], within: f64) -> bool {
+    at.len() > 2
+        && at.iter().any(|&c| {
+            rounds.get(c).is_some_and(|p| {
+                at.iter().filter(|&&i| i != c).all(|&i| {
+                    rounds
+                        .get(i)
+                        .is_some_and(|r| (r.reach - p.length).abs() <= within)
+                })
+            })
+        })
+}
+
+/// Convex rounds whose original sections must be cut together. Building
+/// an overflowing round first can move the other round onto its cylinder
+/// or consume the other pick entirely.
+///
+/// The section lies inside the triangle from the edge to its two contacts.
+/// With square ends its reach therefore bounds the distance of the cut
+/// from the picked segment. Two disjoint segments can be within the sum
+/// of those reaches even if no edge connects them. At a shared vertex a
+/// rail can also reach the far end of the other pick, or run past it.
+/// Where it lands on that end and the corner still rounds smoothly
+/// ([`taken_up_smoothly`]), it is not cut here.
+///
+/// Without overflow the band check still owns the full round and its
+/// size limit. Equal rounds at a three-edge corner need a corner ball, and
+/// where two of them roll on round the third nothing is cut here either
+/// ([`rolls_round_a_pick`]).
+///
+/// # Errors
+/// The kernel's errors from the wedges, the topology walks and the bounding box.
+pub fn plan_overlapping_rounds(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    // These cuts intersect prisms with the original material. On a sheet
+    // even a straight seam can end at an edge with no material side.
+    if edges.len() < 2
+        || edges.len() != each.len()
+        || !crate::topology::brep::p2::is_manifold_solid(b)?
+    {
+        return Ok(None);
+    }
+    let Some((wedges, mut plans, tolerance)) =
+        straight_sections(k, b, edges, RunOutKind::Round, each)?
+    else {
+        return Ok(None);
+    };
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
+    // Each end of an edge may lie the body's tolerance off, so its length twice that.
+    let within = zone.max(2.0 * zone.clamp(1e-6, 5e-5));
+    let mut ends = std::collections::BTreeMap::<VertexId, Vec<usize>>::new();
+    let mut rounds = Vec::new();
+    for (idx, ((w, p), &r)) in wedges.iter().zip(&plans).zip(each).enumerate() {
+        for v in w.vertices {
+            // No face ends the edge where it is only cut in two. A round run past that end
+            // would take the next piece of the edge with it, whatever was asked there.
+            if vertex::faces(b, v)?.iter().all(|f| w.faces.contains(f)) {
+                return Ok(None);
+            }
+            ends.entry(v).or_default().push(idx);
+        }
+        let Some(missed) = ends_square(k, b, w, p.reach, [tolerance, zone, within])? else {
+            return Ok(None);
+        };
+        rounds.push((w, p.reach, missed, r));
+    }
+    let corner: Vec<CornerRound> = rounds
+        .iter()
+        .map(|&(w, reach, missed, radius)| CornerRound {
+            length: (w.end - w.start).length(),
+            vertices: w.vertices,
+            reach,
+            missed: missed == EndMiss::Off,
+            radius,
+        })
+        .collect();
+    if ends
+        .values()
+        .any(|at| rolls_round_a_pick(&corner, at, within))
+    {
+        return Ok(None);
+    }
+    let smooth: std::collections::BTreeSet<VertexId> = ends
+        .iter()
+        .filter(|(_, at)| {
+            // Beside a round that runs off elsewhere the steps have no way on.
+            let others_fit = corner
+                .iter()
+                .enumerate()
+                .all(|(i, r)| at.contains(&i) || !r.missed);
+            others_fit
+                && taken_up_smoothly(&corner, at, [tolerance, within], |v| {
+                    ends.get(&v).map_or(0, Vec::len)
+                })
+        })
+        .map(|(&v, _)| v)
+        .collect();
+    // A round that ends on a pick it takes up does not run off the face there.
+    let rounds: Vec<_> = rounds
+        .into_iter()
+        .map(|(w, reach, missed, r)| {
+            let missed = match missed {
+                EndMiss::Held => false,
+                EndMiss::Barely => !w.vertices.iter().any(|v| smooth.contains(v)),
+                EndMiss::Off => true,
+            };
+            (w, reach, missed, r)
+        })
+        .collect();
+    // A common ball must be clipped as a sphere, even when it extends
+    // beyond an end face. Intersecting cylinders would leave a sharp tip.
+    // An ordinary unequal three-edge corner whose own rounds still fit must
+    // also keep its certified setback fill instead of being cut as prisms
+    // just because a distant edge overflows.
+    for at in ends.values() {
+        match at.as_slice() {
+            [] | [_] | [_, _] => {}
+            [i, j, l] => {
+                let (Some(&(_, _, _, ri)), Some(&(_, _, _, rj)), Some(&(_, _, _, rl))) =
+                    (rounds.get(*i), rounds.get(*j), rounds.get(*l))
+                else {
+                    return Ok(None);
+                };
+                let equal = (ri - rj).abs() <= tolerance && (ri - rl).abs() <= tolerance;
+                let swallows = at.iter().any(|&a| {
+                    rounds.get(a).is_some_and(|&(_, ra, missed, _)| {
+                        missed
+                            || at.iter().any(|&c| {
+                                c != a
+                                    && rounds.get(c).is_some_and(|&(wc, _, _, _)| {
+                                        ra + tolerance >= (wc.end - wc.start).length()
+                                    })
+                            })
+                    })
+                });
+                if equal || !swallows {
+                    return Ok(None);
+                }
+            }
+            _ => return Ok(None),
+        }
+    }
+    let mut overlap = false;
+    for (i, &(a, ra, first, _)) in rounds.iter().enumerate() {
+        k.check_cancelled("blend::run_out::plan_overlapping_rounds")?;
+        for &(c, rc, second, _) in rounds.iter().skip(i + 1) {
+            if let Some(v) = a.vertices.iter().find(|v| c.vertices.contains(v)) {
+                // At a mitre the original edges already meet. A rail that
+                // reaches the far end leaves no edge for the second pass.
+                overlap |= first
+                    || second
+                    || (!smooth.contains(v)
+                        && (ra + tolerance >= (c.end - c.start).length()
+                            || rc + tolerance >= (a.end - a.start).length()));
+            } else if first || second {
+                let closest = crate::geom::geom_utility::p2::segment_segment_closest_point(
+                    a.start, a.end, c.start, c.end, tolerance,
+                )?;
+                let [gap, _] = closest.distances;
+                overlap |= ra + rc > gap + tolerance;
+            }
+            // A ball rolling off a strip onto the faces beyond it is
+            // planned separately, as a single round of their corner.
+            if swallowed_strip([a, c], ra + rc, tolerance).is_some() {
+                return Ok(None);
+            }
+        }
+    }
+    if !overlap || whole_face_picked(b, &wedges, edges)? {
+        return Ok(None);
+    }
+    for (i, p) in plans.iter_mut().enumerate() {
+        if !convex_within(k, b, p, tolerance)? {
+            return Ok(None);
+        }
+        p.cut_together = true;
+        p.round_pick = Some(i);
+    }
+    // Make the shorter cuts before the longer ones can take their edges.
+    plans.sort_by(|a, b| a.reach.total_cmp(&b.reach));
     Ok(Some(plans))
 }
 
@@ -1818,6 +2082,25 @@ pub fn bars(
     kind: RunOutKind,
     each: &[f64],
 ) -> Result<Option<Vec<RunOut>>> {
+    let Some((_, mut plans, _)) = straight_sections(k, b, edges, kind, each)? else {
+        return Ok(None);
+    };
+    for p in &mut plans {
+        p.cut_together = true;
+    }
+    Ok(Some(plans))
+}
+
+/// Straight convex wedges, their sections and the tolerance used to read them.
+type Sections = (Vec<StraightWedge>, Vec<RunOut>, f64);
+
+fn straight_sections(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Sections>> {
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
         .length();
@@ -1825,18 +2108,19 @@ pub fn bars(
         return Ok(None);
     }
     let tolerance = (size * 1e-9).max(1e-9);
-    let mut bars = Vec::new();
+    let mut wedges = Vec::new();
+    let mut plans = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
         };
-        let (false, Some(mut p)) = (w.concave, one(&w, kind, d, size, tolerance)) else {
+        let (false, Some(p)) = (w.concave, one(&w, kind, d, size, tolerance)) else {
             return Ok(None);
         };
-        p.cut_together = true;
-        bars.push(p);
+        wedges.push(w);
+        plans.push(p);
     }
-    Ok(Some(bars))
+    Ok(Some((wedges, plans, tolerance)))
 }
 
 /// Whether two parts' volumes are one, within [`SAME_VOLUME`] of them.
@@ -4618,6 +4902,7 @@ pub fn plan_sized_chamfer_cut(
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
+        round_pick: None,
         picks: [0., length],
         run: [0., length],
         shared: false,
@@ -4895,8 +5180,8 @@ fn between_square_ends(
         if depth.is_nan() || depth <= zone || p.reach <= zone {
             return Ok(None);
         }
-        match ends_square(k, b, &w, p.reach, [tolerance, zone])? {
-            Some(misses) => missed |= misses,
+        match ends_square(k, b, &w, p.reach, [tolerance, zone, zone])? {
+            Some(misses) => missed |= misses != EndMiss::Held,
             None => return Ok(None),
         }
         if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])? {
@@ -4917,9 +5202,20 @@ fn between_square_ends(
     Ok(Some((plans, missed)))
 }
 
+/// Whether the faces at an edge's ends hold the contact points of its blend ([`ends_square`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndMiss {
+    /// They hold each of them.
+    Held,
+    /// They miss one, each by less than `within`.
+    Barely,
+    /// They miss one by more.
+    Off,
+}
+
 /// Whether every face at `w`'s ends but its own two is flat and square to it, to the tolerance
 /// over the blend's `reach`, and then whether at either end such faces miss a contact point,
-/// `reach` in from the edge along one of its faces. `None` where a face there is not so, or where
+/// `reach` in from the edge along one of its faces, and if so by more than `within`. `None` where a face there is not so, or where
 /// such a point lies off those faces by less than `zone`: the face's side then runs a hair from
 /// the round's, and the strip between them is too thin to hold. `None` too where a face that turns
 /// towards a concave edge, a wall across its end, misses such a point: the blend goes on past it.
@@ -4931,9 +5227,9 @@ fn ends_square(
     b: &mut Brep,
     w: &StraightWedge,
     reach: f64,
-    [tolerance, zone]: [f64; 2],
-) -> Result<Option<bool>> {
-    let mut missed = false;
+    [tolerance, zone, within]: [f64; 3],
+) -> Result<Option<EndMiss>> {
+    let mut missed = EndMiss::Held;
     let ways_out = [w.along * -1.0, w.along];
     for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
         let mut ends = vertex::faces(b, v)?;
@@ -4954,16 +5250,23 @@ fn ends_square(
             }
         }
         for into in w.into {
-            let (mut held, mut near) = (false, false);
+            let (mut held, mut near, mut barely) = (false, false, false);
             for &f in &ends {
                 let contact = at + into * reach;
                 held = held || point_on_face(k, b, f, contact, tolerance)?.is_some();
                 near = near || point_on_face(k, b, f, contact, zone)?.is_some();
+                barely = barely || point_on_face(k, b, f, contact, within)?.is_some();
             }
             if (near || walled) && !held {
                 return Ok(None);
             }
-            missed |= !held;
+            if !held && missed != EndMiss::Off {
+                missed = if barely {
+                    EndMiss::Barely
+                } else {
+                    EndMiss::Off
+                };
+            }
         }
     }
     Ok(Some(missed))
@@ -5064,15 +5367,18 @@ fn clear_of_each_other(
     true
 }
 
-/// A chamfer's triangle carried along its edge's line without end: the three planes round it,
-/// each by its outward normal and a point on it.
+/// The three planes bounding a section's triangular prism, each given by
+/// its outward normal and a point on it.
 struct Trough([(Vec3, Point3); 3]);
 
 impl Trough {
-    /// The prism of `p`; `None` for a section that is no triangle, or one of no area.
+    /// The triangle up to the chord encloses the cut on the material side
+    /// of both faces, since the circular arc bows towards the edge.
     fn of(p: &RunOut) -> Option<Self> {
-        let RunOutSection::Triangle([a, b, c]) = p.section else {
-            return None;
+        let [a, b, c] = match p.section {
+            RunOutSection::Triangle(points) => points,
+            RunOutSection::Round { t0, t1, .. } => [[0.0; 2], t0, t1],
+            _ => return None,
         };
         // counterclockwise: outward is to the right of each side
         let side = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| {
@@ -5971,6 +6277,7 @@ pub(crate) fn one(
         stops: [None, None],
         strip_stops: None,
         loose_stops: None,
+        round_pick: None,
         picks: [0., length],
         run: [0., length],
         shared: false,

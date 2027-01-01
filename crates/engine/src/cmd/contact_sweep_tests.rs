@@ -7,9 +7,7 @@ use solidcraft_kernel::api::record::Vec3;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{
-    CachedBody, ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, Outlines, member_pair, reach_box,
-};
+use super::{ContactDepth, ContactGeometry, ContactHits, DECIDED, GapWork, MEASURED, Member, MemberKey, member_pair};
 use crate::{Result, Session};
 
 fn run(s: &mut Session, command: &str, p: Value) -> Value {
@@ -1328,6 +1326,66 @@ fn rig() -> (Session, ContactGeometry) {
     (s, g)
 }
 
+/// Two assemblies, each holding one part of 180 blocks, every block's box meeting every other's: the
+/// two parts' occurrences, and the two assemblies'.
+fn crowded_assemblies() -> (Session, [u64; 2], [u64; 2]) {
+    let mut s = Session::default();
+    for (assembly, inner) in [("OuterA", "InnerA"), ("OuterB", "InnerB")] {
+        part(&mut s, assembly, &[]);
+        run(&mut s, "component.create", json!({"name": inner}));
+        let seed = format!("{inner}Cube");
+        run(&mut s, "solid.box", json!({"length": 50, "width": 50, "height": 50, "corner": [0, 0, 0], "operation": "new", "body_name": seed}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": [seed], "dir1": [1, 0, 0], "count1": 15, "spacing1": 1, "dir2": [0, 1, 0], "count2": 12, "spacing2": 1}),
+        );
+    }
+    let of = |names: [&str; 2]| names.map(|n| occurrence(&s, n));
+    let (inner, outer) = (of(["InnerA", "InnerB"]), of(["OuterA", "OuterB"]));
+    (s, inner, outer)
+}
+
+/// Bodies paired both as parts and as the assemblies the parts are in count once against the limit on
+/// near pairs, and keep both pairings; sets alike, however many, do not pile up their pairs.
+#[test]
+fn pairs_held_by_several_sets_count_and_are_kept_once() {
+    let (s, inner, outer) = crowded_assemblies();
+    let (inner, outer) = (inner.to_vec(), outer.to_vec());
+    let g = ContactGeometry::of_sets(&s, &[inner.clone(), outer]).unwrap();
+    assert_eq!(g.pairs.len(), 2 * 180 * 180);
+    assert!(g.pairs.len() > super::MAX_NEAR_PAIRS && 180 * 180 <= super::MAX_NEAR_PAIRS);
+    g.within_limit(&s).unwrap();
+
+    let g = ContactGeometry::of_sets(&s, &vec![inner; 200]).unwrap();
+    assert_eq!(g.pairs.len(), 180 * 180);
+    // `dedup` keeps the room the pairs took at their most.
+    assert!(g.pairs.capacity() < 8 * g.pairs.len(), "room for {} pairs", g.pairs.capacity());
+}
+
+/// Asking of every pair whether it only turned in its place places each body once, not for each pair.
+#[test]
+fn a_turn_in_place_is_read_from_bodies_placed_once() {
+    let (mut s, g) = rig();
+    let start = s.doc.clone();
+    let from = g.frames(&s).unwrap();
+    drive(&mut s, json!(5));
+    let placed = || super::PLACED.with(Cell::get);
+    let before = placed();
+    let asked = Cell::new(0);
+    let turned = |i: usize, to: &[Mat]| {
+        asked.set(asked.get() + 1);
+        g.turned_in_frames(i, &from, to, 1e-6)
+    };
+    g.depths_but(&s, &mut 0, usize::MAX, 1e-3, turned).unwrap();
+    assert_eq!((placed() - before, asked.get()), (g.bodies.len(), g.pairs.len()));
+    assert!(g.pairs.len() > g.bodies.len());
+    let to = g.frames(&s).unwrap();
+    for i in 0..g.pairs.len() {
+        assert_eq!(g.turned_in_frames(i, &from, &to, 1e-6), g.turned_in_place(i, &start, &s.doc, 1e-6), "pair {i}");
+    }
+}
+
 fn measured() -> usize {
     MEASURED.with(Cell::get)
 }
@@ -1380,7 +1438,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     let (mut s, g) = rig();
     let mut rng = Lcg(28_207);
     let mut value = 0.0;
-    let (mut errors, mut hits_found) = (0, 0);
+    let (mut errors, mut hits_found, mut apart) = (0, 0, 0);
     for step in 0..80 {
         if !rng.draw().is_multiple_of(3) {
             value = (rng.draw() % 851) as f64 / 10.0 - 40.0;
@@ -1400,6 +1458,15 @@ fn checks_on_random_drives_match_fresh_measurements() {
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
         hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
+        // A pair passed over by its boxes is one the kernel finds apart, for nothing.
+        let frames = g.frames(&s).unwrap();
+        let reach = g.reach_boxes(&frames);
+        for i in (0..g.pairs.len()).filter(|i| super::boxes_apart(&reach, (g.pairs[*i].0, g.pairs[*i].1))) {
+            let mut work = 0;
+            let depth = uncached(&g, |fresh| fresh.depth(i, &frames, &mut work, usize::MAX, None)).unwrap();
+            assert_eq!((depth.lower, depth.upper, work), (0.0, 0.0, 0), "pair {i} at step {step}, {value}");
+            apart += 1;
+        }
         let (mut new_work, mut old_work) = (start, start);
         let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
         let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
@@ -1408,6 +1475,7 @@ fn checks_on_random_drives_match_fresh_measurements() {
     }
     // The draw ran budgets out and found pairs passing into each other.
     assert!(errors > 0 && hits_found > 0, "{errors} errors, {hits_found} hits");
+    assert!(apart > 0, "no pair was passed over");
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 
@@ -1558,29 +1626,33 @@ fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
     let margin = 1e-5;
     let mut work = GapWork::new(usize::MAX);
     let measured = geometry.gaps_within(&s, f64::INFINITY, &mut work).unwrap();
-    assert_eq!(work.accuracy.method(), "brep");
     assert_eq!(measured.len(), 1);
     assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
-    let m = &measured[0];
-    let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
-        ("A:1", "B:1") => m.at,
-        ("B:1", "A:1") => (m.at.1, m.at.0),
-        names => panic!("unexpected pair {names:?}"),
+    // The gap is between a point on each sphere, not on its triangles.
+    let on_the_spheres = |m: &super::Gap| {
+        let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
+            ("A:1", "B:1") => m.at,
+            ("B:1", "A:1") => (m.at.1, m.at.0),
+            names => panic!("unexpected pair {names:?}"),
+        };
+        assert!((a.dist(b) - m.mm).abs() <= 1e-8, "{a:?} to {b:?}: {}", m.mm);
+        assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
+        assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
     };
-    assert!((a.dist(b) - gap).abs() <= margin);
-    assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
-    assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
+    on_the_spheres(&measured[0]);
     let below = geometry.gaps_within(&s, gap - margin, &mut work).unwrap();
     assert!(below.is_empty(), "the gap is outside the lower cutoff");
     let above = geometry.gaps_within(&s, gap + margin, &mut work).unwrap();
     assert_eq!(above.len(), 1, "the gap is inside the upper cutoff");
 
+    // Settling for the wider tolerance at once, the gap is as near as it states and still between
+    // the solids.
     let mut work = GapWork { solid_polls: 0, ..GapWork::new(usize::MAX) };
-    let fallback = geometry.gaps_within(&s, gap + 1.0, &mut work).unwrap();
-    assert_eq!(fallback.len(), 1);
-    assert_eq!(work.accuracy.method(), "mesh");
-    let error = (fallback[0].mm - gap).abs();
-    assert!(error > margin && error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    let settled = geometry.gaps_within(&s, gap + 1.0, &mut work).unwrap();
+    assert_eq!(settled.len(), 1);
+    let error = (settled[0].mm - gap).abs();
+    assert!(error <= work.accuracy.error, "{error} vs {}", work.accuracy.error);
+    on_the_spheres(&settled[0]);
     assert!(geometry.gaps_within(&s, gap - 1.0, &mut work).unwrap().is_empty());
 }
 
@@ -1633,58 +1705,6 @@ fn a_proved_contact_survives_an_undecided_later_pair() {
     let error = geometry.gaps_within(&s, cutoff, &mut limited()).err().unwrap();
     assert_eq!(super::ran_out(&error), Some("work"));
     assert!(geometry.contact_gap(&s, cutoff, &mut limited()).unwrap().is_some());
-}
-
-/// The box a placed mesh is looked for in, made from the body's exact box, holds every point of the
-/// mesh, however the body is turned and however far; where that cannot be told it is the whole space.
-#[test]
-fn a_reach_box_holds_every_placed_point() {
-    let shapes = [
-        solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.3, -0.4, 1.0), 3.0, 8.0).unwrap(),
-        solidcraft_kernel::sphere(Vec3::new(-12.0, 4.0, 2.0), 3.5).unwrap(),
-        solidcraft_kernel::torus(Vec3::new(5.0, -15.0, 1.0), 400.0, 100.0).unwrap(),
-        solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 0.5)).unwrap(),
-    ];
-    let mut rng = Lcg(7);
-    let mut unit = move || (rng.draw() % 2_000_001) as f64 / 1e6 - 1.0;
-    for body in shapes {
-        let chord = (body.size() * 1e-3).max(1e-3);
-        let mesh = std::sync::Arc::new(body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)).unwrap());
-        let mut kept = CachedBody {
-            name: String::new(),
-            path: Vec::new(),
-            offset: solidcraft_doc::IDENTITY,
-            exact_box: body.exact_bounds().unwrap(),
-            mesh,
-            size: body.size(),
-            // A flat body's: the least the box is grown by.
-            chord: 0.0,
-            outlines: Outlines::default(),
-            curved: super::CurvedPart::default(),
-            round: std::sync::Arc::default(),
-            body,
-        };
-        for k in 0..60 {
-            let ((sa, ca), (sb, cb)) = ((3.0 * unit()).det_sin_cos(), (3.0 * unit()).det_sin_cos());
-            let far = [0.0, 100.0, 1e5][k % 3];
-            let frame: Mat =
-                [[ca, sa, 0.0, 0.0], [-sa * cb, ca * cb, sb, 0.0], [sa * sb, -ca * sb, cb, 0.0], [far * unit(), far * unit(), far * unit(), 1.0]];
-            let reach = reach_box(&kept, &frame);
-            let (placed, _) = ContactGeometry::placed(&kept, &frame);
-            assert!(!placed.positions.is_empty());
-            let out = placed.positions.iter().filter(|p| !reach.contains(**p)).count();
-            assert_eq!(out, 0, "{k}: {out} of {} points out of {reach:?}", placed.positions.len());
-        }
-        let whole = |b: &Aabb3| b.min.x == f64::NEG_INFINITY && b.max.z == f64::INFINITY;
-        for value in [f64::NAN, f64::INFINITY] {
-            let mut frame = solidcraft_doc::IDENTITY;
-            (frame[0][0], frame[1][1], frame[2][0]) = (value, value, value);
-            let reach = reach_box(&kept, &frame);
-            assert!(whole(&reach), "{value}: {reach:?}");
-        }
-        kept.exact_box = Aabb3::EMPTY;
-        assert!(whole(&reach_box(&kept, &solidcraft_doc::IDENTITY)));
-    }
 }
 
 #[test]

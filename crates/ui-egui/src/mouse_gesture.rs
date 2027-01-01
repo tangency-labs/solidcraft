@@ -229,7 +229,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
         "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
-        "undo" => Some(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty())),
+        "undo" => Some(cmd(app, "edit.undo", "Undo").on(crate::toolbar::undo_redo_available(app).0)),
         _ if crate::render_workspace::active(app)
             && matches!(id, "appearance.assign" | "render.settings.set" | "render.camera.fit" | "render.compare") =>
         {
@@ -905,7 +905,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(path) = path {
                 match solidcraft_engine::io::vfs::write(&path, text.as_bytes()) {
                     Ok(()) => app.set_status(tr!(app, "ui.mouse_gestures_exported"), false),
-                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_invalid_file")), true),
+                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_export_failed")), true),
                 }
             }
         });
