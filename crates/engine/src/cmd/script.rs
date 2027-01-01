@@ -706,7 +706,7 @@ script_fields! {
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials, measurements,
+        bend_notes, plugin_screens, file_materials, measurements, placed_after,
     ],
     other: [
         // File, load, naming and allocation state.
@@ -774,6 +774,7 @@ fn timeline_steps(
             "Browser folders and order",
         ),
         (doc.timeline_groups.is_empty(), "timeline folders"),
+        (doc.placed_after.is_empty(), "which components stay in place when an earlier Capture Position entry is deleted"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
         (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
