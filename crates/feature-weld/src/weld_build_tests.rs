@@ -17436,6 +17436,53 @@ fn a_straight_beads_lengths_are_the_ones_cut_out_of_it_w203lengths() {
     }
 }
 
+/// A tube of radius `r`, its wall 4, leaning `degrees` through the top of a plate at the origin, its foot cut off there: the parts,
+/// and the pick of its outer edge at the plate's top on the side y = r.
+fn lean_tube_w211(degrees: f64, r: f64) -> ([Body; 2], WeldPick) {
+    let a = degrees.to_radians();
+    let (d, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+    let round = |r: f64| solidcraft_kernel::cylinder(from.into(), d.into(), r, 260.0).unwrap();
+    let tube = solidcraft_kernel::boolean(&round(r), &round(r - 4.0), BoolOp::Cut).unwrap().unwrap();
+    let tube = solidcraft_kernel::boolean(&tube, &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]), BoolOp::Cut).unwrap().unwrap();
+    let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+    let rim = [0.0, r, 8.0];
+    let edge = tube.nearest_edge(rim.into(), 0.1).unwrap().unwrap().0;
+    ([plate, tube], edge_pick("T", edge, rim))
+}
+
+/// A flat fillet with a throat of 2.5 on `pick`, all round, in the lengths `spans`.
+fn lengths_w211(pick: &WeldPick, spans: WeldSpans) -> WeldSettings {
+    saved("fillet", &[("a", 2.5)], vec![("line", vec![pick.clone()])], move |s| {
+        (s.face, s.all_around) = ("flat".into(), true);
+        s.spans = Some(spans);
+    })
+}
+
+/// W211: four lengths on a tube leaning 45 degrees are cut from their bead with all the knives that come near no other at once. They
+/// are the beads the cuts one by one gave (the volumes below, built before the change), and in their order, because they are numbered
+/// by it: with room between them, 1 mm apart, and 0.05 mm apart, where the kernel refuses the knives together and the cuts are made
+/// one by one, from the whole bead. How often the kernel asks whether to stop counts its work (not a time, which a loaded machine
+/// stretches): over 760 000 times for each of them one by one.
+#[test]
+fn lengths_on_a_leaning_tube_are_cut_together_and_keep_their_order_w211() {
+    let (parts, pick) = lean_tube_w211(45.0, 30.0);
+    let parts = [("Plate", &parts[0]), ("T", &parts[1])];
+    for (length_mm, pitch_mm, most, wanted) in [
+        (30.0, 51.8, Some(100_000), [157.775858, 183.766214, 139.616805, 187.045048]),
+        (50.8, 51.8, Some(300_000), [285.319780, 292.649520, 255.065593, 310.688973]),
+        (30.0, 30.05, None, [177.331899, 157.775858, 185.526150, 142.756897]),
+    ] {
+        let s = lengths_w211(&pick, WeldSpans { count: 4, length_mm, pitch_mm });
+        let (got, stopped) = solidcraft_kernel::within_polls(most.unwrap_or(u64::MAX), || build_weld(&s, &parts));
+        assert!(!stopped, "{length_mm} at {pitch_mm}: more than {most:?} polls");
+        let volumes: Vec<f64> = got.unwrap().bodies.iter().map(|b| b.volume_at(1e-9).unwrap()).collect();
+        assert_eq!(volumes.len(), 4, "{length_mm} at {pitch_mm}: {volumes:?}");
+        for (v, want) in volumes.iter().zip(wanted) {
+            assert!((v - want).abs() < 1e-5 * want, "{length_mm} at {pitch_mm}: {volumes:?}, one by one {wanted:?}");
+        }
+    }
+}
+
 /// W203: the least and the farthest distance between two parts, found from the points that decide,
 /// are the ones over every point: two blocks 2 apart, the far one 60 long, 2 and 62; as many points
 /// as make it search (each block's edges' ends many times over).
