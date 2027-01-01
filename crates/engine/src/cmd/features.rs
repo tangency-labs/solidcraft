@@ -2018,6 +2018,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // A picked sheet of a Midsurface keeps the walls it is between (#39192).
     let sheet_walls = solidcraft_doc::sheet_walls(&s.doc, &s.model.state(), &kind, &face_names, s.active_component);
     let lacks_rim_anchors = s.model.lacks_rim_anchors();
+    let edited_fill = s.redefining.and_then(|id| s.doc.feature(id)).filter(|f| matches!(f.kind, FeatureKind::BoundaryFill { .. })).cloned();
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     if let Some(f) = s.doc_mut().feature_mut(id) {
@@ -2050,6 +2051,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         && let Some(plane) = s.doc.later_face_plane(f.kind.referenced_features(), id)
     {
         return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
+    }
+    if let Some(cells) = super::features_more::picked_fill_cells(s, &s.doc, &before, id, edited_fill.as_ref()) {
+        super::features_more::keep_fill_cells(s.doc_mut().feature_mut(id), cells);
     }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
