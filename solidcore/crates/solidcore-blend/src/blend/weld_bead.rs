@@ -2289,6 +2289,7 @@ fn beads_together(
     if !built.is_empty() {
         crate::profile::profile_scope!(k, "weld::bead::together_close");
         for ((body, (_, blend, _)), (made, weld)) in alone.iter_mut().zip(&built).zip(&defined) {
+            k.check_cancelled(OP)?;
             close_bead_body(k, body, tol)?;
             blend.define_faces(body, made, weld)?;
         }
@@ -2332,7 +2333,7 @@ fn beads_together(
 ///
 /// # Errors
 ///
-/// Those of the copies and of the tolerance.
+/// Those of the copies and of the tolerance; [`SolidError::Cancelled`].
 fn beside_each_other(k: &mut Kernel, beads: Vec<Brep>) -> Result<Option<Brep>> {
     let widest = beads.iter().map(Brep::tolerance).fold(0.0, f64::max);
     let mut beads = beads.into_iter();
@@ -2343,6 +2344,7 @@ fn beside_each_other(k: &mut Kernel, beads: Vec<Brep>) -> Result<Option<Brep>> {
         return Ok(Some(all));
     }
     for bead in beads {
+        k.check_cancelled(OP)?;
         crate::boolean::merge::p3::combine_brep(k, &mut all, &bead, None, None, false)?;
     }
     crate::topology::brep::p2::set_tolerance(k, &mut all, widest, true, true)?;

@@ -623,6 +623,10 @@ impl AsSaved {
     }
 }
 
+/// How far the boxes of two beads that count as the same may lie apart on any side, in mm: far more than [`difference`]
+/// lets a corner slide.
+const ONE_PLACE_MM: f64 = 0.1;
+
 /// How `built`, a weld's beads as this build makes them, differ from its `saved` ones; none where they are the same,
 /// in whatever order.
 fn beads_differ(saved: &[ModelBody], built: &Result<Vec<ModelBody>, String>) -> Option<String> {
@@ -630,14 +634,32 @@ fn beads_differ(saved: &[ModelBody], built: &Result<Vec<ModelBody>, String>) -> 
         Err(why) => Some(format!("it is no longer built: {}", why.trim_end_matches('.'))),
         Ok(built) if built.len() != saved.len() => Some(format!("beads: {} saved, {} rebuilt", saved.len(), built.len())),
         Ok(built) => {
-            let told = saved.iter().zip(built).find_map(|(saved, built)| difference(saved, Some(built)))?;
-            // (each saved one is taken by one rebuilt one that is the same)
-            let mut left: Vec<&ModelBody> = built.iter().collect();
-            let paired = saved.iter().all(|saved| {
-                let same = left.iter().position(|built| difference(saved, Some(built)).is_none());
-                same.map(|k| left.swap_remove(k)).is_some()
-            });
-            (!paired).then_some(told)
+            let boxed = |b: &ModelBody| b.body.exact_bounds().ok();
+            // (beads with no box read are compared as if they lay together)
+            let off = |a: &Option<Aabb3>, b: &Option<Aabb3>| match (a, b) {
+                (Some(a), Some(b)) => [(a.min, b.min), (a.max, b.max)]
+                    .into_iter()
+                    .flat_map(|(a, b)| [a.x - b.x, a.y - b.y, a.z - b.z])
+                    .fold(0.0, |most: f64, by| most.max(by.abs())),
+                _ => 0.0,
+            };
+            // each saved one takes one rebuilt one that is the same; only those in one place are compared
+            let mut left: Vec<(&ModelBody, Option<Aabb3>)> = built.iter().map(|b| (b, boxed(b))).collect();
+            let mut lost = Vec::new();
+            for saved in saved {
+                let at = boxed(saved);
+                let same = left.iter().position(|(built, its)| off(&at, its) <= ONE_PLACE_MM && difference(saved, Some(built)).is_none());
+                match same {
+                    Some(k) => drop(left.remove(k)),
+                    None => lost.push((saved, at)),
+                }
+            }
+            // what is left over is told against the nearest
+            lost.into_iter().find_map(|(saved, at)| {
+                let (k, _) = left.iter().enumerate().min_by(|(_, (_, a)), (_, (_, b))| off(&at, a).total_cmp(&off(&at, b)))?;
+                let (built, _) = left.remove(k);
+                difference(saved, Some(built))
+            })
         }
     }
 }
@@ -4740,7 +4762,11 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
     let (three, four) = (saved[0].clone(), older.weld_beads.lock().unwrap().built[&older.doc.welds[0].id].beads.clone().unwrap().remove(0));
     let both = [three.clone(), four.clone()];
     assert_eq!(beads_differ(&both, &Ok(vec![four, three.clone()])), None);
-    assert!(beads_differ(&both, &Ok(vec![three.clone(), three])).is_some());
+    assert!(beads_differ(&both, &Ok(vec![three.clone(), three.clone()])).is_some());
+    // where one differs, it is the one told of, not the one that now has its place in the list
+    let five = edited.weld_beads.lock().unwrap().built[&id].beads.clone().unwrap().remove(0);
+    let told = beads_differ(&both, &Ok(vec![both[1].clone(), five])).unwrap();
+    assert!(told.contains("360.000 mm³ saved, 1000.000 mm³ rebuilt"), "{told}");
     assert_eq!(beads_differ(&saved, &Err("no joint.".into())).as_deref(), Some("it is no longer built: no joint"));
     assert_eq!(beads_differ(&saved, &Ok(Vec::new())).as_deref(), Some("beads: 1 saved, 0 rebuilt"));
 }
