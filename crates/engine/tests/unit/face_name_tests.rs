@@ -1475,6 +1475,40 @@ fn a_lost_fillet_edge_names_its_source_faces_after_an_upstream_edit() {
     }
 }
 
+/// A failed fillet says how many of its edges are gone and describes each, not the first alone, and
+/// its editor lists the same edges. A fillet over the edges of two bodies looks each edge up on
+/// both, and still lists every one that is gone.
+#[test]
+fn a_fillet_lists_every_edge_an_upstream_edit_removed() {
+    for on_two_bodies in [false, true] {
+        let mut s = crate::session();
+        if on_two_bodies {
+            run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S1"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Extrude3", "operation": "new"}));
+        // The top and bottom edges of the side y = 0, and the top edge of the side y = 20.
+        let mut edges = vec![[20, 0, 10], [20, 20, 10], [20, 0, 0]];
+        if on_two_bodies {
+            edges.push([205, 0, 10]);
+        }
+        let total = edges.len();
+        let id = run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "name": "Fillet1"}))["feature"].as_u64().unwrap();
+        assert_eq!(shell_error(&s, id), None);
+        run(&mut s, "sketch.edit", json!({"sketch": "S1"}));
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 6], [40, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let error = shell_error(&s, id).expect("two edges are gone");
+        let lost = solidcraft_doc::reselect_lost(&error).and_then(solidcraft_doc::lost_edge::LostEdges::read).expect("the message lists them");
+        assert_eq!((lost.lost, lost.total, lost.more()), (2, total, 0), "on two bodies {on_two_bodies}: {error}");
+        let f = s.doc.feature(id).unwrap();
+        assert_eq!(solidcraft_doc::lost_blend_picks(&s.doc, &s.model.state_before(id), f).unwrap(), [0, 2], "on two bodies {on_two_bodies}");
+    }
+}
+
 /// Regression for #42312: on a sheet-metal part with tear-relief edge flanges, fillet A is
 /// absorbed onto the sheet and geometric naming falls back for the tear-slit walls, which lie
 /// back-to-back with opposite-facing bend end faces. Breaking near-ties by face normal keeps

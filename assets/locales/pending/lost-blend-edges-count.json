@@ -1,0 +1,34 @@
+{
+  "en": {
+    "diagnostic.lost_edges": "{feature} is missing {count} of its {total} edges: {edges}. Edit it to remove them or select other edges",
+    "diagnostic.lost_edges_more": "{feature} is missing {count} of its {total} edges: {edges}; and {more} more. Edit it to remove them or select other edges"
+  },
+  "ar": {
+    "diagnostic.lost_edges": "{feature}: الحواف المفقودة {count} من {total}: {edges}. حرّر الميزة لإزالتها أو تحديد حواف أخرى",
+    "diagnostic.lost_edges_more": "{feature}: الحواف المفقودة {count} من {total}: {edges}؛ و{more} أخرى. حرّر الميزة لإزالتها أو تحديد حواف أخرى"
+  },
+  "de": {
+    "diagnostic.lost_edges": "{feature}: Fehlende Kanten: {count} von {total}: {edges}. Bearbeiten Sie das Feature, um sie zu entfernen oder andere Kanten auszuwählen",
+    "diagnostic.lost_edges_more": "{feature}: Fehlende Kanten: {count} von {total}: {edges}; und {more} weitere. Bearbeiten Sie das Feature, um sie zu entfernen oder andere Kanten auszuwählen"
+  },
+  "he": {
+    "diagnostic.lost_edges": "{feature}: מקצועות חסרים: {count} מתוך {total}: {edges}. יש לערוך את התכונה כדי להסיר אותם או לבחור מקצועות אחרים",
+    "diagnostic.lost_edges_more": "{feature}: מקצועות חסרים: {count} מתוך {total}: {edges}; ועוד {more}. יש לערוך את התכונה כדי להסיר אותם או לבחור מקצועות אחרים"
+  },
+  "ja": {
+    "diagnostic.lost_edges": "{feature}: エッジ {total} 本のうち {count} 本が見つかりません: {edges}。フィーチャを編集して、それらを削除するか別のエッジを選択してください",
+    "diagnostic.lost_edges_more": "{feature}: エッジ {total} 本のうち {count} 本が見つかりません: {edges}、ほか {more} 本。フィーチャを編集して、それらを削除するか別のエッジを選択してください"
+  },
+  "ko": {
+    "diagnostic.lost_edges": "{feature}: 모서리 {total}개 중 {count}개가 누락되었습니다: {edges}. 피처를 편집하여 제거하거나 다른 모서리를 선택하세요",
+    "diagnostic.lost_edges_more": "{feature}: 모서리 {total}개 중 {count}개가 누락되었습니다: {edges}; 외 {more}개. 피처를 편집하여 제거하거나 다른 모서리를 선택하세요"
+  },
+  "vi": {
+    "diagnostic.lost_edges": "{feature} bị thiếu {count} trong số {total} cạnh: {edges}. Hãy chỉnh sửa đối tượng để xóa chúng hoặc chọn cạnh khác",
+    "diagnostic.lost_edges_more": "{feature} bị thiếu {count} trong số {total} cạnh: {edges}; và {more} cạnh khác. Hãy chỉnh sửa đối tượng để xóa chúng hoặc chọn cạnh khác"
+  },
+  "zh": {
+    "diagnostic.lost_edges": "{feature}：{total} 条边中缺少 {count} 条：{edges}。请编辑该特征以移除它们或选择其他边",
+    "diagnostic.lost_edges_more": "{feature}：{total} 条边中缺少 {count} 条：{edges}；另有 {more} 条。请编辑该特征以移除它们或选择其他边"
+  }
+}

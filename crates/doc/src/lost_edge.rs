@@ -58,25 +58,118 @@ impl LostEdge {
     /// The description read back from the reference of a reselect message
     /// ([`crate::reselect_lost`]); `None` for any other text.
     pub fn read(reference: &str) -> Option<Self> {
-        match reference {
-            DELETED => return Some(LostEdge::DeletedSource),
-            PICKED => return Some(LostEdge::Picked),
-            _ => {}
+        Self::read_first(reference).filter(|(_, rest)| rest.is_empty()).map(|(edge, _)| edge)
+    }
+
+    /// The description `text` starts with, and what follows it.
+    fn read_first(text: &str) -> Option<(Self, &str)> {
+        if let Some(rest) = text.strip_prefix(DELETED) {
+            return Some((LostEdge::DeletedSource, rest));
         }
-        if let Some(rest) = reference.strip_prefix(BETWEEN) {
+        if let Some(rest) = text.strip_prefix(PICKED) {
+            return Some((LostEdge::Picked, rest));
+        }
+        if let Some(rest) = text.strip_prefix(BETWEEN) {
             let (first, rest) = face(rest)?;
             let (second, rest) = face(rest.strip_prefix(MEETS)?)?;
-            return rest.is_empty().then_some(LostEdge::Between(first, second));
+            return Some((LostEdge::Between(first, second), rest));
         }
-        let mut rest = reference.strip_prefix(MADE_BY)?;
-        let mut features = Vec::new();
-        loop {
-            let (name, after) = unquote(rest)?;
+        let (name, mut rest) = unquote(text.strip_prefix(MADE_BY)?)?;
+        let mut features = vec![name];
+        while let Some(next) = rest.strip_prefix(AND) {
+            let (name, after) = unquote(next)?;
             features.push(name);
-            if after.is_empty() {
-                return Some(LostEdge::MadeBy(features));
+            rest = after;
+        }
+        Some((LostEdge::MadeBy(features), rest))
+    }
+}
+
+/// The edges a blend of several lost, as its [`crate::DocError::Reselect`] message lists them:
+/// `2 of 3 edges: 2 x edge where …; a picked edge`. Edges described alike are listed once, with
+/// how many they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostEdges {
+    /// How many of the picked edges are gone.
+    pub lost: usize,
+    /// How many edges the blend was given.
+    pub total: usize,
+    /// The first few descriptions, each with the number of edges it stands for.
+    pub listed: Vec<(LostEdge, usize)>,
+}
+
+const OF: &str = " of ";
+const EDGES: &str = " edges: ";
+const TIMES: &str = " x ";
+const NEXT: &str = "; ";
+const MORE: &str = " more";
+
+impl LostEdges {
+    /// How many descriptions are listed.
+    const SHOWN: usize = 4;
+
+    pub fn new(edges: impl IntoIterator<Item = LostEdge>, total: usize) -> Self {
+        let (mut lost, mut listed) = (0, Vec::<(LostEdge, usize)>::new());
+        for edge in edges {
+            lost += 1;
+            if let Some((_, n)) = listed.iter_mut().find(|(e, _)| *e == edge) {
+                *n += 1;
+            } else if listed.len() < Self::SHOWN {
+                listed.push((edge, 1));
             }
-            rest = after.strip_prefix(AND)?;
+        }
+        Self { lost, total, listed }
+    }
+
+    /// How many of the edges that are gone no description stands for.
+    pub fn more(&self) -> usize {
+        self.lost.saturating_sub(self.listed.iter().fold(0, |sum, (_, n)| sum.saturating_add(*n)))
+    }
+
+    /// The list read back from what a reselect message says is gone ([`crate::reselect_lost`]);
+    /// `None` for any other text, a single edge's description included.
+    pub fn read(text: &str) -> Option<Self> {
+        let (lost, rest) = text.split_once(OF)?;
+        let (total, mut rest) = rest.split_once(EDGES)?;
+        let (lost, total) = (lost.parse().ok()?, total.parse().ok()?);
+        let mut read = Self { lost, total, listed: Vec::new() };
+        loop {
+            let (count, edge) = match rest.split_once(TIMES).and_then(|(n, edge)| Some((n.parse().ok()?, edge))) {
+                Some(counted) => counted,
+                None => (1, rest),
+            };
+            let (edge, after) = LostEdge::read_first(edge)?;
+            // No message lists more: a longer text is not one.
+            if read.listed.len() == Self::SHOWN {
+                return None;
+            }
+            read.listed.push((edge, count));
+            if after.is_empty() {
+                return (read.more() == 0).then_some(read);
+            }
+            rest = after.strip_prefix(NEXT)?;
+            if rest.strip_suffix(MORE).and_then(|n| n.parse().ok()) == Some(read.more()) {
+                return Some(read);
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for LostEdges {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{OF}{}{EDGES}", self.lost, self.total)?;
+        for (i, (edge, count)) in self.listed.iter().enumerate() {
+            if i > 0 {
+                f.write_str(NEXT)?;
+            }
+            if *count > 1 {
+                write!(f, "{count}{TIMES}")?;
+            }
+            write!(f, "{edge}")?;
+        }
+        match self.more() {
+            0 => Ok(()),
+            more => write!(f, "{NEXT}{more}{MORE}"),
         }
     }
 }

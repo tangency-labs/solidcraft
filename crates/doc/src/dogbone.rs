@@ -190,6 +190,9 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         let placed = crate::eval::bodies_placed_before(doc, f, &mb);
         let sole_solid = st.bodies.iter().filter(|b| !b.body.is_mesh()).count() == 1;
         let res = crate::eval::blend_edges_on(doc, &mb, f, edges, &all, placed, sole_solid, false)?;
+        if res.lost_name {
+            return Err(crate::eval::lost_blend_edges(doc, f, &res.lost, edges.len()));
+        }
         notes.extend(res.warning);
         if res.suppressed_count > 0 {
             let list = res.suppressed_makers.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
