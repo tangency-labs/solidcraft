@@ -112,7 +112,8 @@ fn feature_on(kind: &FeatureKind, hit: Hit<'_>) -> bool {
         FeatureKind::Align { from_frame, to_frame, .. } => from_frame.iter().chain(to_frame).any(|frame| match frame {
             AlignFrame::Origin { origin } => origin_on(origin, hit),
             AlignFrame::SketchPoint { sketch, point } => hit(PickOn::SketchPoint { sketch: sketch.0, point }),
-            AlignFrame::SketchCurve { .. } => false,
+            // A construction point is a feature of its own, which names the sketch point it stands on.
+            AlignFrame::SketchCurve { .. } | AlignFrame::ConstructionPoint { .. } => false,
         }),
         FeatureKind::Combine { placement, .. } => placement.iter().any(|rule| origin_on(&rule.target, hit) || origin_on(&rule.tool, hit)),
         FeatureKind::Sketch { sketch, .. } => projects(sketch, hit),

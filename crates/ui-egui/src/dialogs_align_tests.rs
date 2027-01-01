@@ -323,6 +323,15 @@ fn cumulative_snap_requires_a_stationary_construction_target() {
     let copy = h.app.run("occurrence.copy", json!({"component":comp,"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
     h.app.session.selection.clear();
     h.app.start("occurrence.align");
+    h.frames(2);
+    // Turned on and off again, it leaves From and To the points they took before (#39319).
+    let takes = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs[1..].iter().map(|i| i.accept).collect::<Vec<_>>();
+    let before = takes(&h);
+    assert!(before.iter().all(|a| a & crate::selection::CONSTRUCTION_POINTS != 0));
+    align_click(&mut h, "Cumulative snap");
+    assert_ne!(takes(&h), before);
+    align_click(&mut h, "Cumulative snap");
+    assert_eq!(takes(&h), before);
     align_click(&mut h, "Cumulative snap");
     let pair = |h: &mut Harness, x: f64, feature| {
         let st = crate::open_meshing::session_world(&h.app.session);
@@ -1262,5 +1271,267 @@ fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
         assert!(v(m[3]).dist(at) < 1e-9, "{pick:?}: {:?}", m[3]);
         assert!(v(m[2]).dist(z) < 1e-9 && v(m[0]).dist(Vec3::new(1., 0., 0.)) < 1e-9, "{pick:?}: {m:?}");
         assert_eq!(crate::pick_frame::owner(s, &pick), path, "{pick:?}");
+    }
+}
+
+/// Component `name` (a box of the size `dims`, and a second one, 2 x 2 x 2 at (20, 0, 0)) with the
+/// sketch point `p` at (3, 4) and a construction point at (3, 4, 5). Gives its placement and what
+/// the pointer finds on the sketch point and on the construction point.
+fn part_with_points(h: &mut Harness, name: &str, dims: [f64; 3]) -> (u64, [Hit; 2]) {
+    h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+    let [length, width, height] = dims;
+    h.app.run("solid.box", json!({"length": length, "width": width, "height": height, "body_name": name})).unwrap();
+    let pin = json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": format!("{name} pin")});
+    h.app.run("solid.box", pin).unwrap();
+    let hits = points_on(h, name);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    (h.app.session.doc.occurrences.last().unwrap().id, hits)
+}
+
+/// The sketch point `p` at (3, 4) and the construction point `<name> point` at (3, 4, 5) in the
+/// active component, as the pointer finds them.
+fn points_on(h: &mut Harness, name: &str) -> [Hit; 2] {
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [3, 4], "id": "p"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let point = json!({"point": {"point": [3, 4, 5]}, "name": format!("{name} point")});
+    let feature = h.app.run("construct.point.vertex", point).unwrap()["feature"].as_u64();
+    [Hit::SketchPoint { sketch, id: "p".into(), at: cad_values::Vec2::ZERO }, Hit::ConstructionPoint { name: format!("{name} point"), feature }]
+}
+
+/// Turns placement `id` a quarter about X and moves it by (50, 20, 10): it carries (x, y, z) to
+/// (x, -z, y) plus that move, so its sketch point (3, 4, 0) is at (53, 20, 14) and its
+/// construction point (3, 4, 5) at (53, 15, 14).
+fn turn_and_move(h: &mut Harness, id: u64) -> [Vec3; 2] {
+    h.app.run("occurrence.move", json!({"occurrence": id, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": id, "translate": [50, 20, 10]})).unwrap();
+    [Vec3::new(53.0, 20.0, 14.0), Vec3::new(53.0, 15.0, 14.0)]
+}
+
+/// Hands `hit` to input `input`, as a click in the view does.
+fn pick_hit(h: &mut Harness, input: usize, hit: &Hit) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = input;
+    let sel = d.candidate(&h.app.session, hit).unwrap_or_else(|| panic!("input {input} takes {hit:?}"));
+    d.pick(&h.app.session, sel);
+}
+
+/// Bodies land on a sketch point or a construction point where its part shows it. Bodies of the
+/// part follow the point itself (#6257, #39319). Another part's point, and one of a part placed
+/// more than once, has no frame to follow and counts as the place.
+#[test]
+fn bodies_align_onto_a_point_where_its_placed_part_shows_it() {
+    let mut h = Harness::new();
+    let (arm, hits) = part_with_points(&mut h, "Arm", [10.0, 8.0, 6.0]);
+    let shown = turn_and_move(&mut h, arm);
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"})).unwrap();
+    h.settle();
+    for (hit, at) in hits.iter().zip(shown) {
+        h.app.start("solid.align");
+        h.frames(2);
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Vertex { body: "Block".into(), point: Vec3::new(100.0, 0.0, 0.0) }];
+        pick_hit(&mut h, 2, hit);
+        let (p, [min, _]) = apply_and_bound(&mut h, "Block");
+        assert!(p.get("to_frame").is_none() && min.dist(at) < 1e-9, "{hit:?}: {min:?} {p}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        // The part's own second box, (20, 0, 0) to (22, 2, 2) in it: its corner comes to the point,
+        // and it stays turned with the part. The box is 2 along X, -Y and Z from there.
+        h.app.start("solid.align");
+        h.frames(2);
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Vertex { body: "Arm pin".into(), point: Vec3::new(70.0, 20.0, 10.0) }];
+        pick_hit(&mut h, 2, hit);
+        let (p, [min, max]) = apply_and_bound(&mut h, "Arm pin");
+        let frame = match hit {
+            Hit::SketchPoint { sketch, .. } => json!({"sketch": sketch, "point": "p"}),
+            Hit::ConstructionPoint { feature, .. } => json!({"construct_point": feature.unwrap().to_string()}),
+            other => panic!("not a point: {other:?}"),
+        };
+        assert_eq!(p["to_frame"], frame, "{p}");
+        assert!(min.dist(at - Vec3::new(0.0, 2.0, 0.0)) < 1e-9 && max.dist(at + Vec3::new(2.0, 0.0, 2.0)) < 1e-9, "{hit:?}: {min:?} {max:?}");
+        // Match frames keeps the pick, and the bodies still follow the point.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.start("solid.align");
+        h.frames(2);
+        let d = h.app.dialog.as_mut().unwrap();
+        crate::dialogs_align::frames::configure(d, true);
+        d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+        d.inputs[1].items = vec![Sel::Vertex { body: "Arm pin".into(), point: Vec3::new(70.0, 20.0, 10.0) }];
+        pick_hit(&mut h, 2, hit);
+        let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+        assert_eq!(p["to_frame"], frame, "{p}");
+    }
+    // Placed twice, at the origin and 40 further along X, the part's points are at (3, 4, 0) and
+    // (3, 4, 5), and the copy's sketch point at (43, 4, 0).
+    let mut h = Harness::new();
+    let (post, [sketch, construction]) = part_with_points(&mut h, "Post", [10.0, 10.0, 60.0]);
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": post, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [100, 0, 0], "body_name": "Block"})).unwrap();
+    h.settle();
+    let Hit::SketchPoint { sketch: id, .. } = sketch else { panic!("a sketch point") };
+    let placed = Hit::PlacedSketchPoint { sketch: id, id: "p".into(), path: vec![copy], at: Vec3::ZERO };
+    for (hit, at) in [(sketch, Vec3::new(3.0, 4.0, 0.0)), (construction, Vec3::new(3.0, 4.0, 5.0)), (placed, Vec3::new(43.0, 4.0, 0.0))] {
+        h.app.start("solid.align");
+        h.frames(2);
+        h.app.dialog.as_mut().unwrap().inputs[1].items = vec![Sel::Vertex { body: "Block".into(), point: Vec3::new(100.0, 0.0, 0.0) }];
+        pick_hit(&mut h, 2, &hit);
+        let (_, [min, _]) = apply_and_bound(&mut h, "Block");
+        assert!(min.dist(at) < 1e-9, "{hit:?}: {min:?}");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// Components take sketch points and construction points too, from the model and in the Assemble
+/// Mode tab, which still leaves out the snap points (#39319). With no component picked, the part
+/// the From point belongs to moves, and it is no target for itself.
+#[test]
+fn components_align_by_sketch_and_construction_points() {
+    for command in ["solid.align", "occurrence.align"] {
+        let mut h = Harness::new();
+        let (arm, targets) = part_with_points(&mut h, "Arm", [10.0, 8.0, 6.0]);
+        let shown = turn_and_move(&mut h, arm);
+        // Foot stands 30 higher: its construction point is at (3, 4, 35), its sketch point at
+        // (3, 4, 30).
+        let (foot, sources) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
+        h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [0, 0, 30]})).unwrap();
+        h.settle();
+        for ((from, start), (to, end)) in sources.iter().zip([Vec3::new(3.0, 4.0, 30.0), Vec3::new(3.0, 4.0, 35.0)]).zip(targets.iter().zip(shown)) {
+            h.app.session.selection = if command == "solid.align" { vec![Sel::Occurrence { path: vec![foot] }] } else { Vec::new() };
+            h.app.start(command);
+            h.frames(2);
+            let d = h.app.dialog.as_mut().unwrap();
+            // Match frames takes every kind a frame can be, again but for the tab's snap points,
+            // and leaves the plain kinds as they were when it is switched off.
+            let left_out = if command == "solid.align" { 0 } else { crate::selection::SNAP_POINTS };
+            let plain = d.inputs[1].accept;
+            assert_eq!(plain & crate::selection::POINT_PICKS, crate::selection::POINT_PICKS & !left_out, "{command}");
+            crate::dialogs_align::frames::configure(d, true);
+            assert_eq!([1, 2].map(|i| d.inputs[i].accept), [crate::selection::FRAME_PICKS & !left_out; 2], "{command}");
+            crate::dialogs_align::frames::configure(d, false);
+            assert_eq!([1, 2].map(|i| d.inputs[i].accept), [plain; 2], "{command}");
+            pick_hit(&mut h, 1, from);
+            pick_hit(&mut h, 2, to);
+            let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+            assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[foot]])), "{p}");
+            h.app.run(&cmd, p.clone()).unwrap();
+            // Two points turn nothing: Foot's box, 4 x 4 x 4 from (0, 0, 30), moves by their offset.
+            let min = crate::open_meshing::session_world(&h.app.session).body("Foot").unwrap().mesh().bounds().min;
+            assert!(min.dist(Vec3::new(0.0, 0.0, 30.0) + end - start) < 1e-9, "{from:?} {to:?}: {min:?} {p}");
+            h.app.run("edit.undo", json!({})).unwrap();
+            pick_hit(&mut h, 2, from);
+            let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+            assert_eq!(refused, solidcraft_ui_text::tr_by_id("ui.align_faces_same_part"));
+        }
+    }
+}
+
+/// A sketch point selected before Align opens is its From pick, on the part itself and on a copy of
+/// it, as a click on it in the field is, and a second one is the To pick. So also on the Assemble
+/// Mode tab, whose fields take no snap points (#39319).
+#[test]
+fn align_starts_with_the_sketch_points_selected_before_it() {
+    let mut h = Harness::new();
+    // The part stands at the origin and its copy 40 further along X, and so do their points.
+    let (foot, [point, _]) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
+    let copy = h.app.run("occurrence.copy", json!({"occurrence": foot, "translate": [40, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.settle();
+    let Hit::SketchPoint { sketch, .. } = point else { panic!("a sketch point") };
+    let placed = Hit::PlacedSketchPoint { sketch, id: "p".into(), path: vec![copy], at: Vec3::ZERO };
+    for command in ["solid.align", "occurrence.align"] {
+        for (from, to, moves, at) in [(&placed, &point, copy, 0.0), (&point, &placed, foot, 40.0)] {
+            let [first, second] = [from, to].map(|hit| crate::viewport::candidate(&h.app, std::slice::from_ref(hit)).unwrap().1);
+            h.app.session.selection = vec![first.clone()];
+            h.app.start(command);
+            h.frames(2);
+            let d = h.app.dialog.as_ref().unwrap();
+            assert_eq!(d.active, 2, "{command} {from:?}: To is next");
+            assert!(d.inputs[0].items.is_empty() && d.inputs[2].items.is_empty(), "{command} {from:?}");
+            let opened = d.inputs[1].items.clone();
+            pick_hit(&mut h, 1, from);
+            assert_eq!(opened, h.app.dialog.as_ref().unwrap().inputs[1].items, "{command} {from:?}: as a click there");
+            h.app.dialog = None;
+            if command == "solid.align" {
+                continue;
+            }
+            h.app.session.selection = vec![first, second];
+            h.app.start(command);
+            h.frames(2);
+            let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+            assert_eq!((cmd.as_str(), &p["paths"]), ("occurrence.align", &json!([[moves]])), "{p}");
+            h.app.dialog = None;
+            h.app.run(&cmd, p).unwrap();
+            assert!((h.app.session.occurrence_placement(&[moves]).unwrap().world[3][0] - at).abs() < 1e-9, "{from:?}");
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+    }
+}
+
+/// A subassembly's own sketch point or construction point moves the subassembly, though its only
+/// bodies are in the part inside it: from the model, and in Assemble mode under every Drag choice,
+/// where a point of the part itself moves what a face of it moves (#39319). With the subassembly
+/// active its own points are on nothing that can move from the model, as a face of a body of its own
+/// is. Assemble mode does not go by the active component.
+#[test]
+fn a_subassemblys_own_point_moves_it_and_not_the_part_inside() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name": "Unit", "grounded": false})).unwrap();
+    let [component, unit] = ["component", "occurrence"].map(|key| made[key].as_u64().unwrap());
+    let own = points_on(&mut h, "Unit");
+    let (arm, inside) = part_with_points(&mut h, "Arm", [10.0, 8.0, 6.0]);
+    let (foot, [_, target]) = part_with_points(&mut h, "Foot", [4.0, 4.0, 4.0]);
+    // Unit stands 30 higher, its points and Arm's at (3, 4, 30) and (3, 4, 35), and Foot 50 along
+    // X, its construction point at (53, 4, 5).
+    h.app.run("occurrence.move", json!({"occurrence": unit, "translate": [0, 0, 30]})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": foot, "translate": [50, 0, 0]})).unwrap();
+    assert_eq!(h.app.session.doc.first_placed_path(h.app.session.doc.occurrences.iter().find(|o| o.id == arm).unwrap().component), [unit, arm]);
+    h.settle();
+    let align = |h: &mut Harness, from: &Hit, cumulative: bool| {
+        h.app.session.selection.clear();
+        h.app.start("occurrence.align");
+        h.frames(2);
+        if cumulative {
+            align_click(h, "Cumulative snap");
+        }
+        pick_hit(h, 1, from);
+        pick_hit(h, 2, &target);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+        h.app.dialog = None;
+        commands.map(|mut commands| commands.remove(0))
+    };
+    let at = |h: &Harness, path: &[u64]| {
+        let [x, y, z, _] = h.app.session.occurrence_placement(path).unwrap().world[3];
+        Vec3::new(x, y, z)
+    };
+    for scope in [None, Some("assembly"), Some("subassembly"), Some("joint")] {
+        if let Some(scope) = scope {
+            if !h.app.session.assembling() {
+                h.app.run("assemble.begin", json!({})).unwrap();
+            }
+            h.app.run("assembly.drag_scope", json!({"scope": scope})).unwrap();
+        }
+        let part_alone = matches!(scope, Some("subassembly" | "joint"));
+        for (hits, path) in [(&own, vec![unit]), (&inside, if part_alone { vec![unit, arm] } else { vec![unit] })] {
+            for (from, end) in hits.iter().zip([Vec3::new(50.0, 0.0, 5.0), Vec3::new(50.0, 0.0, 0.0)]) {
+                // Cumulative snap moves the same placement to the same place, by its matrix.
+                for (cumulative, command) in [(false, "occurrence.align"), (true, "occurrence.move")] {
+                    let (cmd, p) = align(&mut h, from, cumulative).unwrap();
+                    let moved = if cumulative { json!([p["path"]]) } else { p["paths"].clone() };
+                    assert_eq!((cmd.as_str(), moved), (command, json!([path])), "{scope:?} {from:?}: {p}");
+                    h.app.run(&cmd, p).unwrap();
+                    assert!(at(&h, &[unit, arm]).dist(end) < 1e-9, "{scope:?} {from:?} {cmd}: {:?}", at(&h, &[unit, arm]));
+                    let stands = if path.len() == 1 { end } else { Vec3::new(0.0, 0.0, 30.0) };
+                    assert!(at(&h, &[unit]).dist(stands) < 1e-9, "{scope:?} {from:?} {cmd}: {:?}", at(&h, &[unit]));
+                    h.app.run("edit.undo", json!({})).unwrap();
+                }
+            }
+        }
+        h.app.run("component.activate", json!({"component": component, "occurrence": unit, "path": [unit]})).unwrap();
+        for from in &own {
+            let p = align(&mut h, from, false).map(|(_, p)| p);
+            match scope {
+                None => assert_eq!(p.unwrap_err(), solidcraft_ui_text::tr_by_id("ui.align_faces_not_a_part"), "{from:?}"),
+                Some(_) => assert_eq!(p.unwrap()["paths"], json!([[unit]]), "{scope:?} {from:?}"),
+            }
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
     }
 }

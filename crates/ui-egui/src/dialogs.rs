@@ -287,9 +287,9 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// gives for it.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES | PLANES | AXES;
 const RIB_AXIS_PICKS: Accept = AXES | EDGES | selection::SKETCH_LINES;
-/// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
-/// circles (a frame the bodies follow, #6257).
-const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
+/// What Align's From and To pick: faces, edges, planes and the points of the model (#39319). The
+/// snap points come on top, except in the Assemble Mode tab.
+const ALIGN_PICKS: Accept = FACES | EDGES | PLANES | (selection::POINT_PICKS & !selection::SNAP_POINTS);
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
@@ -2036,8 +2036,8 @@ impl Dialog {
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
                 let objects_tip = crate::dialogs_align::objects_tip(components);
-                // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // Bodies also take sketch circles: a frame the bodies follow (#6257).
+                let picks = if components { ALIGN_PICKS } else { ALIGN_PICKS | CURVES };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
                 // so a click on a face takes the face (flush and facing), not a snap point near it.
                 let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
@@ -2482,6 +2482,17 @@ impl Dialog {
             if matches!(d.kind, Kind::Align { .. }) && matches!(sel, Sel::Face { .. } | Sel::Edge { .. } | Sel::Vertex { .. }) {
                 if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, sel)) {
                     inp.items.push(sel.clone());
+                }
+                continue;
+            }
+            // A sketch point selected in the view goes there as a click on it does, on a copy of its
+            // part too: From and To take sketch points on the Assemble tab, which has no snap points.
+            if matches!(d.kind, Kind::Align { .. })
+                && let Sel::ExternalSketchPoint { sketch, id } | Sel::PlacedSketchPoint { sketch, id, .. } = sel
+            {
+                let point = Sel::SketchPoint { id: format!("{sketch}:{id}") };
+                if let Some(inp) = d.inputs.iter_mut().skip(1).find(|i| i.items.is_empty() && fits(i.accept, &point)) {
+                    inp.items.push(if matches!(sel, Sel::PlacedSketchPoint { .. }) { sel.clone() } else { point });
                 }
                 continue;
             }
@@ -6770,26 +6781,36 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
     let matching = crate::dialogs_align::frames::enabled(d);
-    if matching
-        && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(s, pick))
-        && !path.is_empty()
-    {
-        paths.push(path);
-    }
+    // The placement of a pick on no body: a frame's, or a sketch or construction point's.
+    let owner = |i: usize| {
+        let pick = sels(d, i).first()?;
+        let point = matches!(pick, Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { feature: Some(_), .. });
+        crate::pick_frame::owner(s, pick).filter(|_| matching || point)
+    };
     if paths.is_empty() {
-        let body = body_of(1).ok_or("select components first")?;
-        // In Assemble mode the placement a drag on it moves, under the Drag choice: on
-        // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
-        let path = if s.assembling() {
-            crate::occurrence_drag::scoped_placement_of(app, &body).ok().map(|(path, _)| path)
+        let placed = owner(1).filter(|path| !path.is_empty());
+        let path = if matching && placed.is_some() {
+            placed
         } else {
-            crate::occurrence_drag::placement_of(app, &body)
+            // A point moves what a face of its own part moves. A subassembly's own point is on the
+            // subassembly, also when only the parts inside it have bodies.
+            let own = match body_of(1) {
+                Some(body) => crate::occurrence_drag::own_path(s, &body),
+                None => placed.ok_or("select components first")?,
+            };
+            // In Assemble mode the placement a drag on it moves, under the Drag choice: on
+            // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
+            if s.assembling() {
+                crate::occurrence_drag::scoped_placement_on(app, &own).map(|(path, _)| path)
+            } else {
+                crate::occurrence_drag::placement_on(app, &own)
+            }
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
-    if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(s, pick))
+    // Cumulative snap refuses a To point on what moves in its own words.
+    if d.align_matches.is_none()
+        && let Some(path) = owner(2)
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -8939,7 +8960,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),

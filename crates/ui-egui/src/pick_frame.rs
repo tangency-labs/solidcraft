@@ -39,6 +39,9 @@ pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
         Sel::ConstructionPoint { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::Plane { feature: Some(id), .. } => {
             Some(s.feature_path(s.doc.feature(*id)?.component))
         }
+        Sel::PlacedSketchPoint { path, .. } => Some(path.clone()),
+        // Picked across sketches as "<sketch id>:<point id>".
+        Sel::SketchPoint { id } => Some(s.feature_path(s.doc.feature(id.split_once(':')?.0.parse().ok()?)?.component)),
         _ => None,
     }
 }
