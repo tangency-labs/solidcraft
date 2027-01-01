@@ -366,12 +366,12 @@ impl Under {
                 // (how far a place lies from the centre grows towards an end of each straight line: a flat or round face is
                 // farthest on its edges here too)
                 FaceSurface::Sphere { center, radius } => {
-                    let (at, long) = (arr(center), |v: P3| dot(v, v).sqrt());
+                    let at = arr(center);
                     let face = |s: &FaceSurface| match *s {
-                        FaceSurface::Sphere { center, radius: r } => long(vsub(arr(center), at)) + r <= radius + SLACK,
+                        FaceSurface::Sphere { center, radius: r } => cad_geom::ball_touch::farthest(&[arr(center)], at) + r <= radius + SLACK,
                         _ => false,
                     };
-                    let edge = |rim: &Rim| rim.points.iter().map(|&p| long(vsub(p, at))).fold(0.0, f64::max) + rim.off <= radius + SLACK;
+                    let edge = |rim: &Rim| cad_geom::ball_touch::farthest(&rim.points, at) + rim.off <= radius + SLACK;
                     if held(&face, &edge) {
                         balls.push((at, radius));
                     }
@@ -420,11 +420,8 @@ impl Under {
                 line.towards(&cell, 2.0 * slack).is_some_and(|out| cell.iter().all(|&p| dot(line.across(p), out) >= radius - slack))
             })
             || self.balls.iter().any(|&(at, radius)| {
-                let cell: Vec<P3> = cell.iter().map(|p| vsub(arr(*p), at)).collect();
-                let off = |p: P3| dot(p, p).sqrt();
-                let nearest = cell.iter().map(|&p| off(p)).fold(f64::INFINITY, f64::min);
-                let close = cell.iter().filter(|&&p| off(p) <= nearest + 2.0 * slack).filter_map(|&p| vunit(p));
-                vunit(close.fold([0.0; 3], vadd)).is_some_and(|out| cell.iter().all(|&p| dot(p, out) >= radius - slack))
+                let cell: Vec<P3> = cell.iter().map(|p| arr(*p)).collect();
+                cad_geom::ball_touch::beyond_ball(&cell, at, radius, 2.0 * slack, slack)
             })
     }
 }

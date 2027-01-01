@@ -176,6 +176,7 @@ pub mod ring_section;
 pub mod rolling_circle;
 pub mod round_corner;
 pub mod round_dome;
+pub mod round_foot;
 pub mod round_form;
 pub mod round_reach;
 pub mod round_step;

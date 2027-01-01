@@ -167,7 +167,7 @@ fn a_from_to_past_the_end_of_a_ring_is_refused_not_built_whole() {
 }
 
 /// W208: a fillet round a cone standing square on a flat plate is one exact section turned round the axis
-/// (`cone_fillet`), with faces of 0.5 mm, against the same section by hand. Cones of foot radius 20, 15 mm tall, narrowing up at 10 and 40 degrees and widening up at 10 degrees,
+/// (`round_fillet`), with faces of 0.5 mm, against the same section by hand. Cones of foot radius 20, 15 mm tall, narrowing up at 10 and 40 degrees and widening up at 10 degrees,
 /// legs 3 along the plate. Flat face by hand: the wedge's cosine is grow / sqrt(1 + grow^2) (grow: the cone's radius per mm
 /// up), the cone leg rises 3 sin(wedge), the section is a triangle of area 3 x (3 sin(wedge)) / 2 with its centroid at
 /// (20 + 23 + (20 + grow x 3 sin(wedge))) / 3 from the axis, and Pappus gives 2 pi times that. The section has three faces.
@@ -207,7 +207,7 @@ fn a_fillet_round_a_cone_is_turned_by_hand_w208() {
         let wedge = 1.0f64.det_atan2(grow);
         let up = legs * wedge.det_sin();
         for face in faces {
-            let bead = super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), face, None, None)
+            let bead = super::round_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), face, None, None)
                 .unwrap_or_else(|| panic!("{name}, {face:?}: the arm refused a whole ring"));
             assert_eq!(bead.face_count(), 3, "{name}, {face:?}: faces");
             let v = bead.volume_at(1e-9).unwrap();
@@ -228,16 +228,16 @@ fn a_fillet_round_a_cone_is_turned_by_hand_w208() {
         // a convex face 1 mm high is past the kernel's bound at a widening cone's toes (the kernel draws it 0.9 high): not this arm
         if grow > 0.0 {
             assert!(
-                super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Convex { height: 1.0 }, None, None).is_none(),
+                super::round_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Convex { height: 1.0 }, None, None).is_none(),
                 "{name}: a convex face past its bound"
             );
         }
         // no run out, and a plate too small for the toe: this arm does not build them
-        assert!(super::cone_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, Some(2.0), None).is_none());
+        assert!(super::round_fillet(pair, on, &parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, Some(2.0), None).is_none());
         let small_parts = [("plate", &small), ("cone", &part)];
         let (pair_s, on_s) = super::joint_faces(&FilletPick::Faces(pair), &small_parts).unwrap_or_else(|| panic!("{name}: no small joint"));
         assert!(
-            super::cone_fillet(pair_s, on_s, &small_parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, None, None).is_none(),
+            super::round_fillet(pair_s, on_s, &small_parts, FilletSize::Legs([legs, legs]), FilletFace::Flat, None, None).is_none(),
             "{name}: small plate"
         );
     }
@@ -284,7 +284,7 @@ fn arc_between(c: [f64; 2], radius: f64, from: [f64; 2], to: [f64; 2], via: [f64
         .collect()
 }
 
-/// W208: a fillet round a sphere standing on a flat plate is one exact section turned round the axis (`sphere_fillet`):
+/// W208: a fillet round a sphere standing on a flat plate is one exact section turned round the axis (`round_fillet`):
 /// its wall an arc of the sphere, its leg on the sphere a chord from the foot, its face flat, convex or concave. By
 /// hand: the toe on the sphere is the point a chord `L` from the foot F, found by bisection on the sphere
 /// (`T(t) = (d + R cos t, R sin t)`, `|T - F| = L`), the face an arc of sagitta `h`, and `turned_by_hand` gives the
@@ -340,13 +340,13 @@ fn a_fillet_round_a_sphere_is_turned_by_hand_w208() {
         let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap_or_else(|| panic!("{name}: no joint"));
         for (face, sag) in [(FilletFace::Flat, 0.0), (FilletFace::Convex { height: 0.5 }, 0.5), (FilletFace::Concave { depth: 0.5 }, -0.5)] {
             let want = hand(r, rise, rho, leg, leg, sag);
-            let bead = super::sphere_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), face, None, None)
+            let bead = super::round_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), face, None, None)
                 .unwrap_or_else(|| panic!("{name}, {face:?}: the arm refused a whole ring"));
             assert_eq!(bead.face_count(), 3, "{name}, {face:?}: faces");
             let v = bead.volume_at(1e-9).unwrap();
             assert!((v - want).abs() < 1e-5 * want, "{name}, {face:?}: {v} for {want} by hand");
         }
-        assert!(super::sphere_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, Some(2.0), None).is_none());
+        assert!(super::round_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, Some(2.0), None).is_none());
     }
     // the flat top: the same bead as the full sphere's
     let top = {
@@ -354,7 +354,7 @@ fn a_fillet_round_a_sphere_is_turned_by_hand_w208() {
         let parts = [("plate", &plate), ("sphere", &part)];
         let pair = [[71.0, 0.0, 8.0], [(70.0f64 * 70.0 - 1.0).sqrt(), 0.0, 9.0]];
         let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap();
-        super::sphere_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, None, None).unwrap().volume_at(1e-9).unwrap()
+        super::round_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, None, None).unwrap().volume_at(1e-9).unwrap()
     };
     assert!((top - hand(70.0, 0.0, 70.0, leg, leg, 0.0)).abs() < 1e-5 * top, "flat top: {top}");
     // the plate too small for the toe
@@ -362,7 +362,7 @@ fn a_fillet_round_a_sphere_is_turned_by_hand_w208() {
     let parts = [("plate", &small), ("sphere", &part)];
     let pair = [[71.0, 0.0, 8.0], [(70.0f64 * 70.0 - 1.0).sqrt(), 0.0, 9.0]];
     let (pair, on) = super::joint_faces(&FilletPick::Faces(pair), &parts).unwrap();
-    assert!(super::sphere_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, None, None).is_none(), "a small plate");
+    assert!(super::round_fillet(pair, on, &parts, FilletSize::Legs([leg, leg]), FilletFace::Flat, None, None).is_none(), "a small plate");
 }
 
 /// W208: a half sphere of 70 mm picked by its foot edge, as the program's picks are, is built by the sphere's arm: one bead
