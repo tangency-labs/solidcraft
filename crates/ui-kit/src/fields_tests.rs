@@ -2757,6 +2757,68 @@ fn a_second_click_in_a_compact_field_keeps_its_digits() {
     assert_eq!(value.to_string().replacen('7', "", 1), "10.123456");
 }
 
+/// The text a field shows for `value` without the keyboard, with its unit.
+fn number_text(ctx: &egui::Context, value: f64, add: &dyn Fn(&mut Ui, &mut f64) -> egui::Response) -> String {
+    let mut value = value;
+    let output = frame_output(ctx, vec![], |ui| {
+        row(ui, "Value", |ui| add(ui, &mut value));
+    });
+    let field = registry::rect_of("dialog:widget:Value").unwrap();
+    let mut texts: Vec<_> = text_shapes(&output).filter(|text| field.contains(text.galley.rect.translate(text.pos.to_vec2()).center())).collect();
+    texts.sort_by(|a, b| a.pos.x.total_cmp(&b.pos.x));
+    texts.iter().map(|text| text.galley.text()).collect()
+}
+
+/// #46405: a length field of a design in millimetres looks as the number field with " mm" behind it.
+#[test]
+fn a_length_in_millimetres_looks_as_a_number_with_mm_behind_it() {
+    let mm = LengthUnit { name: "mm", decimals: 2 };
+    let cases: [(&str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 3] = [
+        ("number", &|ui, v| number_length_field(ui, v, -1e9..=1e9, 0.1, mm), &|ui, v| number_field(ui, v, -1e9..=1e9, 0.1, " mm")),
+        ("preserving", &|ui, v| number_length_field_preserving(ui, v, 0.0..=5.0, 0.01, mm), &|ui, v| {
+            number_field_preserving(ui, v, 0.0..=5.0, 0.01, " mm")
+        }),
+        ("compact", &|ui, v| compact_length_field(ui, v, -1e9..=1e9, 0.1, mm), &|ui, v| compact_number_field(ui, v, -1e9..=1e9, 0.1, " mm")),
+    ];
+    for (name, length, number) in cases {
+        for value in [0.0, 0.1, 0.0001, 10.0, 10.123456, -1234.5, 1234567.891] {
+            let plain = number_text(&context(), value, number);
+            assert!(plain.ends_with(" mm"), "{name}: {plain}");
+            assert_eq!(number_text(&units_context(1.0, "mm"), value, length), plain, "{name} {value}");
+            assert_eq!(number_text(&context(), value, length), plain, "{name} {value} without a host");
+        }
+    }
+}
+
+/// #46405: in a design in inches the field shows and takes inches, and its value stays millimetres.
+#[test]
+fn a_length_kept_in_millimetres_is_shown_and_typed_in_the_designs_unit() {
+    let inch = LengthUnit { name: "in", decimals: 4 };
+    let cases: [(&str, &dyn Fn(&mut Ui, &mut f64) -> egui::Response); 3] = [
+        ("number", &|ui, v| number_length_field(ui, v, -1e6..=1e6, 0.1, inch)),
+        ("preserving", &|ui, v| number_length_field_preserving(ui, v, -1e6..=1e6, 0.1, inch)),
+        ("compact", &|ui, v| compact_length_field(ui, v, -1e6..=1e6, 0.1, inch)),
+    ];
+    for (name, add) in cases {
+        let ctx = || units_context(1.0 / 25.4, "in");
+        assert_eq!(number_text(&ctx(), 10.0, add), "0.3937 in", "{name}");
+        let run = |edit: &[&str]| edit_number_in(ctx(), 10.0, add, "dialog:widget:Value", edit);
+        assert_eq!(run(&[]), (10.0, false), "{name}: select and leave");
+        let (typed, changed) = run(&["0.5"]);
+        assert!((typed - 12.7).abs() < 1e-9 && changed, "{name}: {typed}");
+    }
+}
+
+/// A caustic of 3.5 mm in a design in metres with two decimals is not 0.00 m.
+#[test]
+fn a_length_too_small_for_the_designs_decimals_keeps_three_digits() {
+    let metre = LengthUnit { name: "m", decimals: 2 };
+    let text = |mm: f64| number_text(&units_context(0.001, "m"), mm, &|ui, v| number_length_field(ui, v, 0.0..=1e6, 0.1, metre));
+    assert_eq!(text(3.5), "0.0035 m");
+    assert_eq!(text(0.0), "0.00 m");
+    assert_eq!(text(1250.0), "1.25 m");
+}
+
 /// An arrow-key step is kept when the field is left, even where its text is the text the field
 /// showed when it was selected (0.123456789 shows as 0.12; up then down is 0.12 exactly).
 #[test]

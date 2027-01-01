@@ -367,6 +367,9 @@ pub const ELEMENTS: &[Element] = &[
     element!("vector3_field", |ui, _| {
         row(ui, "Origin", |ui| vector3_field(ui, &mut [0.0; 3], -1e6..=1e6, " mm"));
     }),
+    element!("vector3_length_field", |ui, _| {
+        row(ui, "Origin", |ui| vector3_length_field(ui, &mut [0.0; 3], -1e6..=1e6, LengthUnit { name: "in", decimals: 2 }));
+    }),
     element!("pending_section", |ui, _| {
         pending_section(ui, "upcoming", "Textures", "Soon");
     }),
@@ -1616,6 +1619,15 @@ pub const ELEMENTS: &[Element] = &[
     }),
     element!("number_field_preserving", |ui, _| {
         number_field_preserving(ui, &mut 256_u32, 1..=64, 1.0, "");
+    }),
+    element!("number_length_field", |ui, _| {
+        number_length_field(ui, &mut 12.7, 0.0..=25.4, 0.1, LengthUnit { name: "in", decimals: 2 });
+    }),
+    element!("number_length_field_preserving", |ui, _| {
+        number_length_field_preserving(ui, &mut 30.0, 0.0..=25.4, 0.1, LengthUnit { name: "in", decimals: 2 });
+    }),
+    element!("compact_length_field", |ui, _| {
+        compact_length_field(ui, &mut 2.54e9, -1e12..=1e12, 0.1, LengthUnit { name: "in", decimals: 2 });
     }),
     element!("number_fields", |ui, _| {
         row(ui, "Target", |ui| {

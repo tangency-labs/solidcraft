@@ -133,7 +133,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 
 **Selected layer**
 
-- Enabled · strength · coverage · pattern scale mm · seed
+- Enabled · strength · coverage · pattern scale in the design's unit · seed
 - Layer colour (sRGB) · layer roughness · layer metallic fraction · upward-facing deposition
 - Surface class: all opaque, metallic only, nonmetallic only
 
@@ -168,7 +168,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 
 **Ground and stage**
 
-- Fit ground: extent margin · clearance gap mm · diffuse reflectance (linear RGB) · replace existing stage (consent)
+- Fit ground: extent margin · clearance gap in the design's unit · diffuse reflectance (linear RGB) · replace existing stage (consent)
 - Physical floor and wall · Polygonal cyclorama (both fit to the product)
 - Saved panels n · Remove stage
 
@@ -217,7 +217,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 
 **Shape  (area)**
 
-- Full side U and V in mm · radiance (linear RGB)
+- Full side U and V in the design's unit · radiance (linear RGB)
 
 **Falloff  (point)**
 

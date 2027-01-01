@@ -1876,6 +1876,35 @@ mod studio_browser_tests {
         (h, view)
     }
 
+    /// #46405: the repeats of an imported image are shown and typed in the design's unit.
+    #[test]
+    fn the_repeats_of_an_imported_image_follow_the_designs_unit() {
+        let (mut h, mut view) = image_import_fixture();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        view.imported.reveal = true;
+        let target = format!("dialog:widget:{}", h.app.tr_by_id("render.surface_import.repeat_u"));
+        let mut frame = |events: Vec<egui::Event>| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 3000.0));
+            let mut output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                surface_import::controls(&mut h.app, ui, &mut view)
+            });
+            output.textures_delta.clear();
+            crate::test_support::text_shapes(&output).map(|text| text.galley.text().to_owned()).collect::<Vec<_>>()
+        };
+        for _ in 0..30 {
+            frame(vec![]);
+        }
+        let texts = frame(vec![]);
+        assert!(texts.iter().any(|text| text.starts_with("0.7874")), "20 mm is 0.7874 in: {texts:?}");
+        let at = crate::scenario::rect_of(&target).unwrap().center();
+        frame(crate::test_support::pointer(at, true));
+        frame(crate::test_support::pointer(at, false));
+        frame(vec![]);
+        frame(vec![egui::Event::Text("1".into())]);
+        assert!((view.imported.repeat_mm[0] - 25.4).abs() < 1e-9, "{:?}", view.imported.repeat_mm);
+        assert_eq!(view.imported.repeat_mm[1], 40.0);
+    }
+
     fn prepared_image_import(h: &mut Harness, view: View) -> surface_import::Pending {
         let request = surface_import::request(&mut h.app, &view).unwrap();
         let prepared = h.app.session.scratch().compute_commands(&[("render.surface.import".into(), request)], None).unwrap();

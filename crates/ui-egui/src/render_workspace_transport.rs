@@ -107,6 +107,7 @@ fn caustics_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     if response.inner.changed() {
         app.render_workspace.view.studio.caustics = enabled.then(solidcraft_engine::render::job::CausticOptions::default);
     }
+    let unit = crate::length_input::number_unit(app);
     if let Some(options) = &mut app.render_workspace.view.studio.caustics {
         let area_lights = tr!("render.caustics_area_lights");
         let response = ui_kit::checkbox(ui, area_lights, &mut options.area_lights);
@@ -122,7 +123,7 @@ fn caustics_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
         });
         let radius = tr!("render.caustics_radius");
         ui_kit::row(ui, radius, |ui| {
-            let field = ui_kit::number_field_preserving(ui, &mut options.radius_mm, 1e-6..=1e6, 0.1, " mm");
+            let field = ui_kit::number_length_field_preserving(ui, &mut options.radius_mm, 1e-6..=1e6, 0.1, unit);
             crate::scenario::publish_target("render:caustics:radius", field.rect);
             field
         });

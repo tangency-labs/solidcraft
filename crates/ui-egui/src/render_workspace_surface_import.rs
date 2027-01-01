@@ -257,9 +257,10 @@ pub(super) fn controls(app: &mut SolveApp, ui: &mut egui::Ui, view: &mut super::
         ui_kit::row(ui, tr!(app, "render.stage_panels.plane"), |ui| {
             ui_kit::segmented(ui, &mut view.mapping_plane, &["xy", "yz", "zx"], ui_kit::Segments { compact: true, ..Default::default() });
         });
+        let unit = crate::length_input::number_unit(app);
         for (key, value) in ["render.surface_import.repeat_u", "render.surface_import.repeat_v"].into_iter().zip(&mut view.imported.repeat_mm) {
             ui_kit::row(ui, app.tr_by_id(key), |ui| {
-                ui_kit::number_field(ui, value, 0.001..=1e6, 1.0, " mm");
+                ui_kit::number_length_field(ui, value, 0.001..=1e6, 1.0, unit);
             });
         }
         ui_kit::row(ui, tr!(app, "render.stage_panels.grain_angle"), |ui| {
