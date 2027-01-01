@@ -3239,7 +3239,14 @@ impl<'t> Assembly<'t> {
         let poles = SurfaceEval::new(&surface).ok();
         let at_pole = |uv: [f64; 2], reach: f64| -> R<bool> {
             Ok(match &poles {
-                Some(e) => e.pole_if_certified(uv, reach)?.iter().any(|p| *p),
+                Some(e) => match e.pole_if_certified(uv, reach) {
+                    Ok(p) => p.iter().any(|p| *p),
+                    // A use's end past the knot range by more than the certificate covers is
+                    // not shown to be at a pole: the loop is held to the stricter test below,
+                    // without one, instead of losing its face (#43650).
+                    Err(why) if why.contains("OffRangeBeyondReach") => false,
+                    Err(why) => return Err(why),
+                },
                 None => false,
             })
         };

@@ -31016,3 +31016,168 @@ fn a_flange_is_cut_off_by_a_ring_a_hair_off_its_wall() {
         }
     }
 }
+
+/// #31840: Viviani's window must retain a regular intersection curve when translated.
+/// Integrating the sphere inside the tangent half-radius cylinder gives
+/// R^3 * (2*pi/3 - 8/9), hence pi/1500 - 1/1125 for R = 0.1.
+#[test]
+fn viviani_window_small_far_from_origin() {
+    all_fixes();
+    let expected = PI / 1500.0 - 1.0 / 1125.0;
+    let mut failures = Vec::new();
+    for center in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let a = make_sphere(center, 0.1).unwrap();
+        // Match solid.cylinder's full-circle seam and the issue's base coordinates.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center: [center[0] + 0.05, center[1], center[2] - 0.15],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 0.05,
+            start: seam,
+            end: seam + TAU,
+        };
+        let b = extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            0.3,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap();
+        // The application imports operand records before the boolean and validates
+        // the decoded result afterwards. Exercise both sides of that conversion.
+        let (ra, _) = a.to_record().unwrap();
+        let (rb, _) = b.to_record().unwrap();
+        let (a, _) = Body::from_record(&ra, true).unwrap();
+        let (b, _) = Body::from_record(&rb, true).unwrap();
+        let result = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(result.is_manifold_solid().unwrap(), "center={center:?}");
+        let actual = volume(&result);
+        // Allow 1e-8 relative integration error, including world-coordinate
+        // rounding at the distant placement.
+        assert!(
+            (actual - expected).abs() < expected * 1e-8,
+            "center={center:?}: volume={actual:.16e}, expected={expected:.16e}"
+        );
+        let native = result.check(CheckLevel::All).unwrap();
+        let (record, _) = result.to_record().unwrap();
+        let (decoded, _) = Body::from_record(&record, true).unwrap();
+        let check = decoded.check(CheckLevel::All).unwrap();
+        eprintln!(
+            "center={center:?} volume={actual:.16e} native={} decoded={}",
+            native.text, check.text
+        );
+        if !native.is_valid() || !check.is_valid() {
+            failures.push(format!(
+                "center={center:?}: native={} decoded={}",
+                native.text, check.text
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// SolidCraft #45200: a block with a tilted front wall (`y = 10 + z / 3.5`) and a rounded
+/// block whose `R = 5` bottom fillet runs along `y` and ends at `y = 10 + dy` (`dy` a few
+/// picometres past the tilted wall's floor edge). Their intersection curve along the fillet is
+/// `sqrt(2 * R * 3.5 * dy)` long (~1.13e-5 mm at `dy = 3.64e-12`, between the 1e-5 vertex
+/// tolerance and the 2e-5 edge-curve intersection tolerance) and stays within picometres of
+/// both boundary edges. Both `A ∩ B` and `B ∩ A` must build the same closed manifold solid.
+///
+/// Closed-form volume of `A ∩ B` over `x ∈ [0, 15], y ∈ [0, 10], z ∈ [0, 10]` less the `R = 5`
+/// quarter-round corner at `(0, 0)`: `10 * (15 * 10 - (25 - 25 * pi / 4)) = 1250 + 62.5 * pi`.
+/// Counts by hand: 7 faces (floor, top, back, front, left, right, fillet cylinder), 15 edges,
+/// 10 vertices.
+#[test]
+fn a_rounded_block_intersected_with_a_tilted_wall_builds_in_both_orders() {
+    all_fixes();
+    let want = 10.0 * (15.0 * 10.0 - (25.0 - 6.25 * PI));
+    let tilted = || {
+        let profile = [
+            Curve::Line {
+                start: [-10.0, 0.0, 0.0],
+                end: [-10.0, 10.0, 0.0],
+            },
+            Curve::Line {
+                start: [-10.0, 10.0, 0.0],
+                end: [-10.0, 10.0 + 10.0 / 3.5, 10.0],
+            },
+            Curve::Line {
+                start: [-10.0, 10.0 + 10.0 / 3.5, 10.0],
+                end: [-10.0, 0.0, 10.0],
+            },
+            Curve::Line {
+                start: [-10.0, 0.0, 10.0],
+                end: [-10.0, 0.0, 0.0],
+            },
+        ];
+        extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            25.0,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap()
+    };
+    let rounded = |dy: f64| {
+        let profile = [
+            Curve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [20.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [20.0, 0.0, 0.0],
+                end: [20.0, 0.0, 10.0],
+            },
+            Curve::Line {
+                start: [20.0, 0.0, 10.0],
+                end: [0.0, 0.0, 10.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 10.0],
+                end: [0.0, 0.0, 5.0],
+            },
+            Curve::Arc {
+                center: [5.0, 0.0, 5.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [-1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: 0.0,
+                end: 0.5 * PI,
+            },
+        ];
+        extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            10.0 + dy,
+            0.0,
+            DraftCorner::Round,
+            true,
+        )
+        .unwrap()
+    };
+    for dy in [0.0, 1e-12, 3.64e-12, 4e-12, 5e-12, 1e-11, 3e-11] {
+        let ab = boolean(tilted(), rounded(dy), BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("dy={dy:e} A∩B: {e}"))
+            .unwrap_or_else(|| panic!("dy={dy:e} A∩B empty"));
+        let ba = boolean(rounded(dy), tilted(), BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("dy={dy:e} B∩A: {e}"))
+            .unwrap_or_else(|| panic!("dy={dy:e} B∩A empty"));
+        for (tag, body) in [("A∩B", &ab), ("B∩A", &ba)] {
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "dy={dy:e} {tag}: {}", report.text);
+            assert_eq!(body.solid_count().unwrap(), 1, "dy={dy:e} {tag}");
+            assert_eq!(body.counts().unwrap(), [7, 15, 10], "dy={dy:e} {tag}");
+            let v = volume(body);
+            assert!(
+                (v - want).abs() < 1e-5,
+                "dy={dy:e} {tag}: got {v}, want {want}"
+            );
+        }
+    }
+}
