@@ -1,1 +1,0 @@
-blend: a short trim span near a face boundary is flattened as in 0.70.0; the tangent-keeping rule is taken out (#35013)

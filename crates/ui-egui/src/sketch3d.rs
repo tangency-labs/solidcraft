@@ -132,6 +132,24 @@ impl DrawPlane {
     }
 }
 
+/// Whether the sketch being edited is a 3D sketch nobody chose a plane for: the plane it is stored
+/// on is only where it rests, so nothing should be named after it or aimed along it.
+pub(crate) fn no_plane_chosen(app: &SolveApp) -> bool {
+    let Some(sketch) = app.session.active_sketch else { return false };
+    let st = crate::open_meshing::session_world(&app.session);
+    st.sketch(sketch).is_some_and(|ss| ss.sketch.view.three_d && ss.sketch.view.no_plane_chosen)
+}
+
+/// The command whose tool `id` runs as. A sketch started by 3D Sketch opens with 3D Line in it, so
+/// Line there, from the ribbon, a menu or a key, is that tool again, with its drawing plane (#37399).
+/// A sketch on a picked plane keeps Line as it is, also with 3D Sketch on.
+pub(crate) fn tool_command<'a>(app: &SolveApp, id: &'a str) -> &'a str {
+    if id != "sketch.line" {
+        return id;
+    }
+    if no_plane_chosen(app) { LINE3D } else { id }
+}
+
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
 /// choice, or else the one the sketch plane is parallel to. None for every tool but 3D Line, and
 /// for a tilted sketch plane until Tab is pressed: clicks then land parallel to the sketch plane.
@@ -631,6 +649,8 @@ fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     let first = first_end(app);
     let hover = BLEND_HOVER.with(|h| h.borrow().clone());
     for end in first.iter().chain(&hover) {
@@ -641,7 +661,7 @@ fn blend_preview(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     if let (Some(a), Some(b)) = (&first, &hover) {
         let curve: Vec<Pos2> = blend_polyline(app, a, b).into_iter().filter_map(|p| proj.to_screen(p)).collect();
         if curve.len() >= 2 {
-            painter.add(Shape::line(curve, stroke));
+            painter.add(Shape::line(curve, drawn));
         }
     }
 }
@@ -723,7 +743,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
         "sketch.line" => {
             if let Some(a) = chain().last().copied() {
                 let r = match (on_plane(app, a), on_plane(app, p)) {
-                    (Some(qa), Some(qb)) => app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": true})),
+                    (Some(qa), Some(qb)) => {
+                        let infer = app.preferences.sketch_infer_constraints;
+                        app.run("sketch.line", json!({"points": [[qa.x, qa.y], [qb.x, qb.y]], "infer": infer}))
+                    }
                     _ => app.run("sketch.line3d", json!({"points": [[a.x, a.y, a.z], [p.x, p.y, p.z]]})),
                 };
                 report(app, r);
@@ -912,6 +935,8 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
     // Drawn straight onto the view: its side's colours (#4146).
     let tk = Tokens::view();
     let stroke = Stroke::new(1.5, tk.sketch_accent);
+    // What is being drawn is as thick as the sketch's curves (#12374).
+    let drawn = Stroke::new(crate::prefs::sketch_line_width(&app.preferences, 1.5), tk.sketch_accent);
     let pts = if lifts(t.cmd) && !lifted(t.cmd) {
         plane_points(app, t)
     } else if CHAIN.with(|c| c.borrow().0) == Some(t.cmd) {
@@ -944,21 +969,15 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         // Beside the cursor: what the point snapped to, or the plane a dedicated 3D tool draws in.
         let shown = if label == "Plane" { drawing_plane(app, t.cmd, proj).map(|(_, name)| name) } else { Some(label) };
         if let Some(label) = shown.filter(|label| *label != "Plane") {
-            painter.text(
-                s + vec2(10.0, -14.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro),
-                tk.text,
-            );
+            let galley = painter.layout_no_wrap(label.to_owned(), egui::FontId::proportional(solidcraft_theme::Tokens::get().font_micro), tk.text);
+            let hint = egui::Align2::LEFT_BOTTOM.anchor_size(s + vec2(10.0, -14.0), galley.size());
+            let hint = crate::tool_cursor::clear_of_badge(app, painter, proj.rect, hint);
+            painter.galley(hint.min, galley, tk.text);
+            crate::scenario::publish_rect("viewport:snap_hint", hint);
         }
-        painter.text(
-            crate::tool_cursor::readout_at(painter, proj.rect, s),
-            egui::Align2::LEFT_TOP,
-            format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1)),
-            egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-            tk.text_dim,
-        );
+        let start = crate::tool_cursor::readout_at(painter, proj.rect, s);
+        let xyz = format!("{}, {}, {}", crate::prefs::show_mm(app, h.x, 1), crate::prefs::show_mm(app, h.y, 1), crate::prefs::show_mm(app, h.z, 1));
+        crate::sketch_cursor_readout::paint(painter, start, xyz);
     }
     if matches!(t.cmd, "sketch.arc.three_point" | "sketch.arc3d") && pts.len() == 2 {
         // The arc the third click would finish: from the first point to the second, through the cursor.
@@ -970,7 +989,7 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             None => vec![pts[0], pts[1]],
         };
         let screen: Vec<Pos2> = poly.into_iter().filter_map(|p| proj.to_screen(p)).collect();
-        painter.add(Shape::line(screen, stroke));
+        painter.add(Shape::line(screen, drawn));
     } else if control_tool(t.cmd) && all.len() >= 2 {
         // The control polygon through the points clicked and the cursor, dashed, and the curve
         // they shape (two points: the polygon's one leg is the curve).
@@ -981,9 +1000,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         let poly: Vec<Pos2> = solidcraft_engine::sketch::control_polyline(&w, CONTROL_DEGREE).into_iter().filter_map(|p| proj.to_screen(p)).collect();
         if poly.len() >= 2 && w.len() >= 3 {
             painter.extend(crate::ui_kit::dashed_line(&all, painter.clip_rect(), Stroke::new(1.0, tk.rubber_band), 4.0, 3.0));
-            painter.add(Shape::line(poly, stroke));
+            painter.add(Shape::line(poly, drawn));
         } else {
-            painter.add(Shape::line(all, stroke));
+            painter.add(Shape::line(all, drawn));
         }
     } else if matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline3d") && all.len() >= 2 {
         let mut w: Vec<Vec3> = pts.clone();
@@ -991,9 +1010,9 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
             w.push(h);
         }
         let poly: Vec<Pos2> = solidcraft_engine::sketch::fit_polyline(&w).into_iter().filter_map(|p| proj.to_screen(p)).collect();
-        painter.add(Shape::line(poly, stroke));
+        painter.add(Shape::line(poly, drawn));
     } else {
-        painter.add(Shape::line(all, stroke));
+        painter.add(Shape::line(all, drawn));
     }
     true
 }
@@ -1075,17 +1094,13 @@ pub fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2) -> bool {
     let hit = if active(app) { drawn_at(app, proj, pos) } else { None };
     pick(app, hit.as_ref().map(|(w, i, _)| (w.clone(), *i)));
     let Some((w, _, p)) = hit else { return false };
-    let how = if app.preferences.sketch_move_classic {
-        "drag an arrow (X, Y, Z) or the square (in the sketch plane)"
+    let [x, y, z] = [p.x, p.y, p.z].map(|v| crate::prefs::show_mm(app, v, 1));
+    let hint = if app.preferences.sketch_move_classic {
+        tr!(app, "sketch.point_3d_hint_arrows", name = &w, x = &x, y = &y, z = &z)
     } else {
-        "drag it to move it in the plane of the view, or use Move/Copy to move it along X, Y or Z"
+        tr!(app, "sketch.point_3d_hint", name = &w, x = &x, y = &y, z = &z)
     };
-    app.set_tool_hint(format!(
-        "{w} at {}, {}, {}: {how}; Delete removes it",
-        crate::prefs::show_mm(app, p.x, 1),
-        crate::prefs::show_mm(app, p.y, 1),
-        crate::prefs::show_mm(app, p.z, 1)
-    ));
+    app.set_tool_hint(hint);
     true
 }
 

@@ -90,7 +90,7 @@ pub static MODES: &[Row] = &[
     Row {
         mode: Mode::Form,
         name: "Form",
-        begin: &["form.prototype.create", "form.edit", "form.extrude", "form.pipe", "form.surface"],
+        begin: &["form.prototype.create", "form.edit", "form.extrude", "form.pipe", "form.revolve", "form.surface"],
         finish: "form.prototype.commit",
         cancel: "form.prototype.close",
         open: |s| s.forms_prototype.is_some(),
@@ -254,8 +254,10 @@ pub(crate) fn fold(s: &mut Session, label: &str) -> usize {
         // A Section Analysis turned on or off in the mode keeps its undo: the folded step puts
         // back the section from before the first change to it.
         let section = s.undo.get(start..).and_then(|since| since.iter().find_map(|step| step.section.clone()));
+        let owner = s.undo.get(start..).and_then(Snapshot::shared_owner);
         s.undo.truncate(start + 1);
         if let Some(step) = s.undo.get_mut(start) {
+            step.plugin_owner = owner;
             step.label = label.to_string();
             if step.section.is_none() {
                 step.section = section;

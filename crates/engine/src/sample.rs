@@ -51,11 +51,14 @@ pub fn samples() -> Vec<Sample> {
     ]
 }
 
+/// The base's two corners by the hem are cut back 8 along the side flanges and 6 along the hem, so
+/// that the hem ends clear of their bends, which start 4 mm (radius and thickness) from the edge.
 fn bracket() -> Value {
+    let base = [[8, 0], [120, 0], [120, 60], [8, 60], [8, 54], [0, 54], [0, 6], [8, 6]];
     json!({"commands": [
         {"command": "sheet.manage_rules", "params": {"name": "Steel 2mm", "thickness": "2 mm", "bend_radius": "Thickness", "active": true}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
-        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [120, 60]}},
+        {"command": "sketch.line", "params": {"points": base, "closed": true}},
         {"command": "sketch.finish", "params": {}},
         {"command": "sheet.flange", "params": {"sketch": "Base"}},
         {"command": "sheet.flange", "params": {"edges": [[60, 0, 2], [60, 60, 2]], "height": 30}},
@@ -112,11 +115,11 @@ fn flange() -> Value {
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bore"}},
         {"command": "sketch.circle.center", "params": {"center": [0, 0], "diameter": 24}},
         {"command": "sketch.finish", "params": {}},
-        {"command": "solid.extrude", "params": {"distance": 26, "operation": "cut", "name": "Bore"}},
+        {"command": "solid.extrude", "params": {"through_all": true, "operation": "cut", "name": "Bore"}},
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Bolt"}},
         {"command": "sketch.circle.center", "params": {"center": [35, 0], "diameter": 9}},
         {"command": "sketch.finish", "params": {}},
-        {"command": "solid.extrude", "params": {"distance": 10, "operation": "cut", "name": "BoltHole"}},
+        {"command": "solid.extrude", "params": {"through_all": true, "operation": "cut", "name": "BoltHole"}},
         {"command": "solid.pattern.circular", "params": {"features": ["BoltHole"], "axis": "Z", "count": "bolts"}},
     ]})
 }
@@ -131,7 +134,7 @@ fn vents() -> Value {
         {"command": "sketch.create", "params": {"plane": "XY", "name": "Slot"}},
         {"command": "sketch.rectangle.two_point", "params": {"p0": [18, 12], "p1": [24, 26]}},
         {"command": "sketch.finish", "params": {}},
-        {"command": "solid.extrude", "params": {"distance": 4, "operation": "cut", "name": "Vent"}},
+        {"command": "solid.extrude", "params": {"through_all": true, "operation": "cut", "name": "Vent"}},
         {"command": "solid.pattern.rectangular", "params": {"features": ["Vent"], "dir1": [1, 0, 0], "count1": "cols", "spacing1": "pitch",
             "dir2": [0, 1, 0], "count2": "rows", "spacing2": "22 mm"}},
     ]})
@@ -326,5 +329,41 @@ mod tests {
         }
         std::panic::set_hook(prev);
         assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// The bracket's hem used to run on beside the bends of both side flanges (#36248).
+    #[test]
+    fn the_sheet_metal_bracket_opens_without_a_warning() {
+        let bracket = super::samples().into_iter().find(|s| s.name == "Sheet Metal Bracket").unwrap();
+        let mut session = crate::Session::default();
+        session.run_script(&(bracket.script)()).unwrap();
+        for r in &session.model.results {
+            assert!(r.error.is_none() && r.warning.is_none(), "{r:?}");
+        }
+    }
+
+    /// The Vent Plate's slots and the Bolted Flange's bore and bolt holes are cut right
+    /// through, however thick the part is made.
+    #[test]
+    fn sample_cuts_stay_through_when_thickened() {
+        // (sample, the feature and input that set a thickness, the new value, body, points that lie in a slot or hole)
+        let cases = [
+            (super::vents(), "Box1", "Height", 12, "Plate", vec![[21.0, 19.0, 11.0], [101.0, 63.0, 11.0]]),
+            (super::flange(), "Disc", "Distance", 20, "Flange", vec![[35.0, 0.0, 19.0], [0.0, 0.0, 29.0]]),
+            (super::flange(), "Hub", "Distance", 30, "Flange", vec![[0.0, 0.0, 39.0]]),
+        ];
+        for (script, feature, input, thickness, body, points) in cases {
+            let mut session = crate::Session::default();
+            session.run_script(&script).unwrap();
+            let list = session.execute("parameters.list", &serde_json::json!({})).unwrap();
+            let parameter = list["parameters"].as_array().unwrap().iter().find(|p| p["feature"] == feature && p["input"] == input).unwrap();
+            session.execute("parameters.change", &serde_json::json!({"name": parameter["name"], "expression": format!("{thickness} mm")})).unwrap();
+            assert!(session.model.results.iter().all(|result| result.error.is_none()), "{body} {feature}");
+            let world = session.world_state().unwrap();
+            let mesh = world.body(body).unwrap().mesh();
+            for [x, y, z] in points {
+                assert!(!mesh.contains(solidcraft_kernel::api::record::Vec3::new(x, y, z)), "{body} {feature}: material at {x}, {y}, {z}");
+            }
+        }
     }
 }

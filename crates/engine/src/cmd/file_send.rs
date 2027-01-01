@@ -10,8 +10,9 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies};
+use super::easyprint::{Exported, export_bodies_as};
 use super::export_laid_to;
+use super::print_face::ForPrint;
 use crate::apps;
 use crate::params::bad;
 use crate::schema::save_mesh::SlicerDelivery;
@@ -65,10 +66,15 @@ pub(super) struct Send<'a> {
     pub bodies: Vec<String>,
     /// 3MF objects with parts (`objects: "component"`, #8139). Only for [`Dest::Path`].
     pub parts: Vec<(String, Vec<String>)>,
+    /// A 3MF sent to the slicer folder: each body an object of its own (`objects: "body"`,
+    /// #35939), not the bodies of one placed component as one object (#27495).
+    pub separate: bool,
     pub format: Format,
     /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
     pub quality: solidcraft_io::MeshOptions,
     pub dest: Dest<'a>,
+    /// Only for [`Dest::Path`]: the parts laid out beside each other (`side_by_side`).
+    pub side_by_side: bool,
     /// Only for [`Dest::Folder`]: the file's name without extension, already checked with
     /// `slicer_files::check_name`. `None` keeps the name made from the design and the bodies.
     pub name: Option<&'a str>,
@@ -99,7 +105,10 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
     let mut out = match r.dest {
-        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality)?,
+        Dest::Path(path) => {
+            let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
+            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how)?
+        }
         Dest::Folder => write_in_folder(s, &r)?,
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -175,28 +184,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    if r.format == Format::STEP {
-        let mut bodies = r.bodies.clone();
-        if bodies.is_empty() {
-            bodies = s.selected_items()?.into_iter().filter_map(|x| if let crate::Sel::Body { name } = x { Some(name) } else { None }).collect();
-        }
-        if bodies.is_empty() {
-            return Err(bad(r.cmd, "select the bodies to send, or give `bodies`"));
-        }
-        let doc = s.doc.painted(&*s.world_state()?);
-        let (bytes, _) = solidcraft_io::export_with_parts_noted(
-            &doc,
-            &bodies,
-            &[],
-            Format::STEP,
-            &s.doc.name,
-            &s.doc.metadata,
-            solidcraft_io::MeshQuality::Standard,
-            None,
-        )?;
-        return Ok(Exported { bytes, ext: "step", fell_back: false, bodies, laid: Default::default() });
-    }
-    export_bodies(s, r.cmd, &r.bodies, r.format)
+    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -388,6 +376,49 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Send Block as STEP into `dir`, and read the file back: the reply, then the box and the
+    /// centre of mass of the body in it. No program is started.
+    fn step_sent(s: &mut Session, dir: &std::path::Path) -> (Value, solidcraft_geom::Aabb3, cad_values::Vec3) {
+        let mut request = design_send(Some(Copy { dir: dir.to_path_buf(), overwrite: false }));
+        (request.design, request.format, request.bodies) = (false, Format::STEP, vec!["Block".into()]);
+        let out = write_in_folder(s, &request).unwrap();
+        let mut read = Session::default();
+        read.execute("file.insert_step", &json!({"path": out["path"], "up": "z", "link": false})).unwrap();
+        let state = read.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let m = solidcraft_kernel::measure_mass(&state.bodies[0].body).unwrap();
+        (out, m.bbox, m.centroid)
+    }
+
+    #[test]
+    fn a_step_send_is_laid_on_the_print_face_and_turns_with_it() {
+        // Block is 20 x 10 x 5 from the origin.
+        let dir = std::env::temp_dir().join(format!("solidcraft-send-step-face-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+
+        // The +X end face down: the 20 mm length stands up from Z = 0 on a 10 x 5 foot, and the
+        // centre of mass is half way up, over the origin.
+        s.execute("body.print_face", &json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+        let (out, bbox, c) = step_sent(&mut s, &dir);
+        assert_eq!((&out["format"], &out["print_faces"]), (&json!("step"), &json!(["Block"])), "{out}");
+        assert!(out.get("warnings").is_none(), "{out}");
+        assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 20.), "{bbox:?}");
+        assert!(near((bbox.max.x - bbox.min.x) * (bbox.max.y - bbox.min.y), 50.), "{bbox:?}");
+        assert!(near(c.x, 0.) && near(c.y, 0.) && near(c.z, 10.), "{c:?}");
+
+        // Another face, the top: the next send is turned over, 5 mm high on a 20 x 10 foot.
+        s.execute("body.print_face", &json!({"body": "Block", "point": [10, 5, 5]})).unwrap();
+        let (out, bbox, c) = step_sent(&mut s, &dir);
+        assert_eq!(out["print_faces"], json!(["Block"]), "{out}");
+        assert!(near(bbox.min.z, 0.) && near(bbox.max.z, 5.), "{bbox:?}");
+        assert!(near(bbox.max.x - bbox.min.x, 20.) && near(bbox.max.y - bbox.min.y, 10.), "{bbox:?}");
+        assert!(near(c.x, 0.) && near(c.y, 0.) && near(c.z, 2.5), "{c:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn design_send<'a>(copy: Option<Copy>) -> Send<'a> {
         Send {
             cmd: "file.send_to_app",
@@ -398,9 +429,11 @@ mod tests {
             format: Format::THREE_MF,
             quality: Default::default(),
             dest: Dest::Folder,
+            side_by_side: false,
             name: None,
             copy,
             single_instance: false,
+            separate: false,
             wait: Wait::No,
             design: true,
             wait_ms: 0,

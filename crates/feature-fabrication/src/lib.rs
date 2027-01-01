@@ -1,4 +1,4 @@
-//! SolidCraft fabrication: tab and slot, finger joints, plate contact, dogbones and machinability.
+//! SolidCraft fabrication: tab and slot, finger joints, plate contact, dogbones, machinability and undercuts.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
@@ -14,6 +14,7 @@ pub mod overhang;
 pub mod plate_contact;
 pub mod tab_slot;
 pub mod tab_slot_body;
+pub mod undercut;
 
 use solidcraft_kernel::KernelError;
 

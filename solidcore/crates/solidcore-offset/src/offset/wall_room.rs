@@ -22,6 +22,7 @@
 use crate::error::native_failure;
 use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::object::Shape;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
@@ -29,16 +30,19 @@ use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_executive::narrow_ledge::narrow_ledge_sides;
 use crate::offset::offset_executive::reach::smooth_openings;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv, face_closest_point_in_shape};
 use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::{
     face_distance_lower_bound, measurable, plane_distance_lower_bound,
-    plane_side_distance_lower_bound, sphere_distance_lower_bound, BezierPatches,
+    plane_side_distance_lower_bound, sphere_distance_lower_bound,
+    trimmed_planar_face_distance_lower_bound, BezierPatches,
 };
 use crate::query::edge::closest_point;
+use crate::query::face::p1::linear_face_surface_box;
 use crate::surface::implicit::AnalyticSupport;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
@@ -46,10 +50,11 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::{
     p1::certified_uv_trim_domain,
-    p2::{interior_line_samples, outer_faceuse},
+    p2::{calculate_an_internal_point, interior_line_samples, outer_faceuse},
 };
+use crate::topology::topology_traverser::face_edges;
 use crate::topology::trimming_tools::create_uv_trim_curves;
-use crate::topology::{edge, loopuse, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId};
 use crate::{Result, SolidError};
 use solidcore_kernel::{count_apart, Beside};
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,7 +129,26 @@ impl Margin {
     }
 }
 
-/// Faces with their loose bounding boxes, for nearest-face queries.
+/// The box of face `f`'s surface where its edges need not hold it: a face linear in one direction
+/// can bulge between its edges at a knot inside that direction ([`linear_face_surface_box`]; its
+/// loose box takes that in too since #40382). `None` where the loose box holds the face: one linear in neither
+/// direction, whose loose box is its surface's, and a plane, a cone or cylinder and an extruded
+/// surface, each straight from edge to edge.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the surface's box.
+fn bulge_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    match b.face(f)?.surface.as_ref().map(Surface::kind) {
+        None
+        | Some(SurfaceKind::Plane(_) | SurfaceKind::Cone(_) | SurfaceKind::SurfOfExtrusion(_)) => {
+            Ok(None)
+        }
+        Some(_) => linear_face_surface_box(k, b, f),
+    }
+}
+
+/// Faces with boxes that hold them, for nearest-face queries.
 struct FaceSet {
     faces: Vec<FaceId>,
     boxes: Vec<(Point3, Point3)>,
@@ -156,7 +180,19 @@ impl FaceSet {
             Err(e) => return Err(e),
         };
         self.faces.push(f);
-        self.boxes.push((bx.min(), bx.max()));
+        self.boxes.push(match bulge_box(k, b, f) {
+            Ok(None) => (bx.min(), bx.max()),
+            Ok(Some(bulge)) => {
+                let bx = bx.union(&bulge);
+                (bx.min(), bx.max())
+            }
+            // (no box known to hold the face: it is solved for every point)
+            Err(e) if e.is_operation_failure() => {
+                let far = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+                (-far, far)
+            }
+            Err(e) => return Err(e),
+        });
         self.shapes.push(shape);
         Ok(true)
     }
@@ -288,6 +324,55 @@ impl FaceSet {
         let (r, _) = self.nearest(k, live, p)?;
         Ok(r.is_finite() && r >= h)
     }
+
+    /// The faces nearer to `p` than `h`, each with its nearest point. A face whose solve ends in
+    /// an operation failure is skipped, as in `nearest`.
+    fn nearer_than(
+        &self,
+        k: &Kernel,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+    ) -> Result<Vec<(FaceId, Point3)>> {
+        let mut found = Vec::new();
+        for ((&f, shape), bx) in self.faces.iter().zip(&self.shapes).zip(&self.boxes) {
+            if box_distance(bx, p) >= h {
+                continue;
+            }
+            match face_closest_point_in_shape(k, shape, live, (ONE, f), p) {
+                Ok(c) if c.distance < h => found.push((f, c.point)),
+                Err(e) if !e.is_operation_failure() => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether faces of this set, walls of `b`, are nearer to `p` than `h`, and every one of them
+    /// only at an edge past which the hollow opens square, one of `rims` ([`square_rims`]).
+    #[allow(clippy::too_many_arguments)]
+    fn thin_out(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        live: &LiveBrepObjects<'_, '_>,
+        p: Point3,
+        h: f64,
+        rims: &[(FaceId, EdgeId)],
+        within: f64,
+    ) -> Result<bool> {
+        let near = self.nearer_than(k, live, p, h)?;
+        for &(f, foot) in &near {
+            let mut on_rim = false;
+            for &(_, e) in rims.iter().filter(|rim| rim.0 == f) {
+                on_rim |= closest_point(k, b, e, foot)?.is_some_and(|c| c.distance <= within);
+            }
+            if !on_rim {
+                return Ok(false);
+            }
+        }
+        Ok(!near.is_empty())
+    }
 }
 
 /// The distance from `p` to the box `(lo, hi)`: 0 inside it.
@@ -415,6 +500,18 @@ pub(crate) fn feature_wall_room(
 /// between two or three square faces its sharp corner reaches 1.42 or 1.74 walls.
 const CLEAR_OF_WALLS: f64 = 2.0;
 
+/// At how many points of an open face's edge the wall beside it is measured ([`rims`]).
+const RIM_STATIONS: u32 = 17;
+
+/// [`CLEAR_OF_WALLS`] of a point of a plane with only planes near it ([`opening_partly_lost`]).
+/// There the wall reaches past its thickness only in the corners [`sharp_corners`] works out,
+/// each of which is asked on its own.
+const CLEAR_OF_PLANES: f64 = 1.05;
+
+/// Where in each stretch of a line across an open face [`opening_partly_lost`] looks. A stretch
+/// can cross more than one piece of the hollow, and its middle can lie between two.
+const LINE_PARTS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+
 /// How much farther than worked out a wall's sharp corner is taken to reach ([`SharpCorner`]).
 const CORNER_MARGIN: f64 = 1.05;
 
@@ -461,6 +558,11 @@ fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTr
 /// insets of the two faces meet sharply: at the angle `a` between the faces it reaches
 /// `1 / sin(a / 2)` walls from the edge, and farther where the edge ends on a leaning face. It
 /// ends a wall past a face that closes the notch off inside the body.
+///
+/// Also the part of an open face a leaning wall covers: at the angle `a` between the two it
+/// reaches `1 / sin a` walls from their edge ([`rims`], and for a plane that leans away under a
+/// flat open face [`sharp_corners`] itself, with the corner where a third face joins, which lies
+/// in the angle between the two planes or behind both).
 struct SharpCorner {
     /// The edge, for a corner all along it; else the corner is about `at`.
     edge: Option<EdgeId>,
@@ -468,8 +570,8 @@ struct SharpCorner {
     at: Point3,
     /// How far it reaches, [`CORNER_MARGIN`] included.
     reach: f64,
-    /// The two faces, where both are planes, and the planes closing the notch off: a point on
-    /// each and the direction into the body square to it.
+    /// The two faces, where both are planes, and the planes closing the notch off, or the one
+    /// face beside an open one: a point on each and the direction into the body square to it.
     planes: Vec<(Point3, Vec3)>,
 }
 
@@ -505,35 +607,82 @@ fn corner_reach(m: [Vec3; 3], open: bool) -> Option<f64> {
     Some((b.cross(c) + c.cross(a) + along * third).length() / det.abs())
 }
 
+/// Where a wall that leans over an open face, or away under it, covers more of it than
+/// [`CLEAR_OF_WALLS`] ([`SharpCorner`]): meeting the face at the angle `a`, its inner side comes
+/// out `1 / sin a` walls in. A loft to a circle moved sideways leans on one side only, so each
+/// point of the edge `e` is told by itself: `wall_use` and `open_use` are its uses by the two
+/// faces, and `wall` is how thick the wall is.
+///
+/// # Errors
+/// Those of evaluating the faces at the edge.
+fn rims(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    [wall_use, open_use]: [EdgeuseId; 2],
+    wall: f64,
+) -> Result<Vec<SharpCorner>> {
+    let ivl = b.edge(e)?.interval;
+    let mut found = Vec::new();
+    for i in 0..RIM_STATIONS {
+        let t = ivl.evaluate(f64::from(i) / f64::from(RIM_STATIONS - 1));
+        let (Some((at, inward, _)), Some((_, _, into))) =
+            (side_at(k, b, wall_use, t)?, side_at(k, b, open_use, t)?)
+        else {
+            continue;
+        };
+        let lean = inward.dot(into);
+        if lean > EFF_ZERO_SQRT && CORNER_MARGIN >= CLEAR_OF_WALLS * lean {
+            found.push(SharpCorner {
+                edge: Some(e),
+                at,
+                reach: CORNER_MARGIN * wall / lean,
+                planes: vec![(at, inward)],
+            });
+        }
+    }
+    Ok(found)
+}
+
+/// A face at a point of one of its edges: the point, the direction into the body square to the
+/// face, and the one into the face square to the edge.
+type SideAt = (Point3, Vec3, Vec3);
+
+/// The face of the edge use `eu` at `t` of its edge ([`SideAt`]).
+fn side_at(k: &Kernel, b: &mut Brep, eu: EdgeuseId, t: f64) -> Result<Option<SideAt>> {
+    let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
+    let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
+    Ok(unit(r.face_normal)
+        .zip(unit(r.binormal))
+        .map(|(n, into)| (r.point, -n, into)))
+}
+
 /// The corners of the solid `b`, shelled `wall` with the faces `open` left out, that reach
-/// [`CLEAR_OF_WALLS`] or farther ([`SharpCorner`]).
+/// `least` walls or farther ([`SharpCorner`]), and the [`rims`] of any wall that reach
+/// [`CLEAR_OF_WALLS`].
 ///
 /// # Errors
 /// Those of the topology and of evaluating the faces at their edges.
-fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<SharpCorner>> {
-    /// A face at a point of one of its edges: the point, the direction into the body square to
-    /// the face, and the one into the face square to the edge.
-    type At = (Point3, Vec3, Vec3);
+fn sharp_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+    least: f64,
+) -> Result<Vec<SharpCorner>> {
     /// An inside edge, whether both its faces are planes, and the two at points along it.
-    type Inside = (EdgeId, bool, Vec<(At, At)>);
-    let at = |b: &mut Brep, eu: EdgeuseId, t: f64| -> Result<Option<At>> {
-        let r = evaluate_binormal(k, b, eu, t, false, &BinormalOptions::default())?;
-        let unit = |v: Vec3| v.length_and_unit().map(|(_, u)| u);
-        Ok(unit(r.face_normal)
-            .zip(unit(r.binormal))
-            .map(|(n, into)| (r.point, -n, into)))
-    };
-    let plane = |b: &Brep, f: FaceId| -> Result<bool> {
-        let surface = b.face(f)?.surface.as_ref();
-        Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
-    };
+    type Inside = (EdgeId, bool, Vec<(SideAt, SideAt)>);
+    /// The edge of a plane that leans away under an open one, and the two at points along it.
+    type Leaning = (EdgeId, Vec<(SideAt, SideAt)>);
     // every face at the ends of its edges, whether it is open and whether it is a plane
     let mut ends: Vec<(Point3, Vec3, bool, bool)> = Vec::new();
     let mut inside: Vec<Inside> = Vec::new();
+    let mut leaning: Vec<Leaning> = Vec::new();
+    let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     for f in brep_p1::faces(b, None)? {
         k.check_cancelled(OP)?;
-        let (is_open, is_plane) = (open.contains(&f), plane(b, f)?);
+        let (is_open, is_plane) = (open.contains(&f), is_on_a_plane(b, f)?);
         let Some(fu) = outer_faceuse(b, f)? else {
             continue;
         };
@@ -545,7 +694,7 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                 let ivl = b.edge(e)?.interval;
                 let stations = [0.0, 0.5, 1.0].map(|s| ivl.evaluate(s));
                 for t in [stations[0], stations[2]] {
-                    if let Some((p, m, _)) = at(b, eu, t)? {
+                    if let Some((p, m, _)) = side_at(k, b, eu, t)? {
                         ends.push((p, m, is_open, is_plane));
                     }
                 }
@@ -555,25 +704,55 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
                 let Some(g) = eu1::face(b, other)? else {
                     continue;
                 };
-                if is_open || g == f || open.contains(&g) || !seen.insert(e) {
+                if is_open || g == f {
+                    continue;
+                }
+                if open.contains(&g) {
+                    found.extend(rims(k, b, e, [eu, other], wall)?);
+                    if is_plane && is_on_a_plane(b, g)? {
+                        let mut pairs = Vec::new();
+                        for t in stations {
+                            let (one, two) = (side_at(k, b, eu, t)?, side_at(k, b, other, t)?);
+                            // the open face runs on over material the plane leans away under
+                            pairs.extend(one.zip(two).filter(|(one, two)| {
+                                one.1.dot(two.2) > EFF_ZERO_SQRT
+                                    && two.1.dot(one.2) > EFF_ZERO_SQRT
+                                    && one.2.dot(two.2) < -EFF_ZERO_SQRT
+                            }));
+                        }
+                        leaning.push((e, pairs));
+                    }
+                    continue;
+                }
+                if !seen.insert(e) {
                     continue;
                 }
                 let mut pairs = Vec::new();
                 for t in stations {
-                    let (one, two) = (at(b, eu, t)?, at(b, other, t)?);
+                    let (one, two) = (side_at(k, b, eu, t)?, side_at(k, b, other, t)?);
                     pairs.extend(one.zip(two).filter(|(one, two)| {
                         // each face runs on outside the other: an inside edge
                         one.1.dot(two.2) < -EFF_ZERO_SQRT && two.1.dot(one.2) < -EFF_ZERO_SQRT
                     }));
                 }
                 if !pairs.is_empty() {
-                    inside.push((e, is_plane && plane(b, g)?, pairs));
+                    inside.push((e, is_plane && is_on_a_plane(b, g)?, pairs));
                 }
             }
         }
     }
     let near = 10.0 * b.tolerance();
-    let mut found = Vec::new();
+    let mut keep = |edge, at: Point3, reach: f64, planes: &[(Point3, Vec3)]| {
+        let reach = CORNER_MARGIN * reach;
+        if reach >= least {
+            found.push(SharpCorner {
+                edge,
+                at,
+                reach: reach * wall,
+                planes: planes.to_vec(),
+            });
+        }
+    };
     for (e, flat, pairs) in &inside {
         k.check_cancelled(OP)?;
         let mut planes = Vec::new();
@@ -583,32 +762,48 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
         // a plane at an end of the edge that the edge runs away from on the outside of the body
         for (one, _) in pairs {
             for &(at, m, _, _) in ends.iter().filter(|end| !end.2 && end.3) {
-                let before = |(other, _): &(At, At)| m.dot(other.0 - at) < -near;
+                let before = |(other, _): &(SideAt, SideAt)| m.dot(other.0 - at) < -near;
                 if (at - one.0).length() <= near && pairs.iter().any(before) {
                     planes.push((at, m));
                 }
             }
         }
-        let mut keep = |edge, at: Point3, reach: f64| {
-            let reach = CORNER_MARGIN * reach;
-            if reach >= CLEAR_OF_WALLS {
-                found.push(SharpCorner {
-                    edge,
-                    at,
-                    reach: reach * wall,
-                    planes: planes.clone(),
-                });
-            }
-        };
         for (one, two) in pairs {
             // the directions into the faces, at the angle `a`, end `2 sin(a / 2)` apart
-            keep(Some(*e), one.0, 2.0 / (one.2 - two.2).length());
+            keep(Some(*e), one.0, 2.0 / (one.2 - two.2).length(), &planes);
             for &(at, m, open, _) in &ends {
                 if (at - one.0).length() <= near {
                     if let Some(reach) = corner_reach([one.1, two.1, m], open) {
-                        keep(None, one.0, reach);
+                        keep(None, one.0, reach, &planes);
                     }
                 }
+            }
+        }
+    }
+    for (e, pairs) in &leaning {
+        k.check_cancelled(OP)?;
+        for (one, two) in pairs {
+            let plane = [(one.0, one.1)];
+            keep(Some(*e), one.0, 1.0 / one.1.dot(two.2), &plane);
+            // where it meets the inset of a third face, on the open one
+            for &(at, m, is_open, flat) in &ends {
+                if is_open || (at - one.0).length() > near {
+                    continue;
+                }
+                let Some(reach) = corner_reach([one.1, m, two.1], true) else {
+                    continue;
+                };
+                // The corner can reach far where the two run nearly along each other, and is
+                // narrow then. Where the edge runs on outside the third plane, it is the part
+                // less than a wall behind both; else it lies in the angle between the two.
+                let mut planes = plane.to_vec();
+                if flat && pairs.iter().any(|(other, _)| m.dot(other.0 - at) < -near) {
+                    planes.push((at, m));
+                } else if flat {
+                    let not_outside = |n: Vec3| (at + n * (CORNER_MARGIN * wall - near), -n);
+                    planes.extend([not_outside(one.1), not_outside(m)]);
+                }
+                keep(None, one.0, reach, &planes);
             }
         }
     }
@@ -619,10 +814,16 @@ fn sharp_corners(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result
 /// the faces `open` closed where the wall leaves room for an opening: the face has points
 /// [`CLEAR_OF_WALLS`] walls or more from every offset face, and each of them sampled still lies on
 /// `made`. The hollow behind that face was lost on the way, though what is left is a sound solid.
-/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall show
-/// nothing.
+/// Faces [`under_a_wide_rim`] are not judged, and points in a [`SharpCorner`] of the wall, or
+/// under the rim of one that leans ([`rims`]), show nothing. Nor are those of `staying`, which the
+/// hollow is proved not to reach (`closed_short`).
 ///
-/// Samples as [`shell_wall_room`]'s. `false` is no claim that the hollow is whole.
+/// One sample off `made` is enough to count a face as opened, so a hollow only partly lost
+/// behind it is not seen ([`opening_partly_lost`]).
+///
+/// Samples as [`shell_wall_room`]'s, over the face's parameter domain. The domain can be far
+/// wider than the outline of a face on a plane: where none of them is clear of the walls, lines
+/// across the outline are asked. `false` is no claim that the hollow is whole.
 ///
 /// # Errors
 /// Those of the classifications, evaluations and closest-point solves but operation failures,
@@ -632,14 +833,78 @@ pub(crate) fn opening_lost(
     b: &Brep,
     made: &Brep,
     open: &[FaceId],
+    staying: &[FaceId],
     wall: f64,
+) -> Result<bool> {
+    closed_over(k, b, made, [open, staying], wall, false)
+}
+
+/// (not upstream, solidcraft#38534) [`opening_lost`], of any part of an open face: whether one of
+/// the samples that lies over the hollow is still on `made`. It sees one piece of a hollow lost
+/// where another piece opens the same face.
+///
+/// Every line across the outline of a face on a plane is asked too, in more than one place
+/// ([`LINE_PARTS`]), and [`CLEAR_OF_PLANES`] walls are enough where no curved face is near. A
+/// piece the wall leaves no such point over, or that lies between the lines, is not seen.
+///
+/// # Errors
+/// Those of [`opening_lost`].
+pub(crate) fn opening_partly_lost(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    staying: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    closed_over(k, b, made, [open, staying], wall, true)
+}
+
+/// Whether face `f` lies on a plane.
+fn is_on_a_plane(b: &Brep, f: FaceId) -> Result<bool> {
+    let surface = b.face(f)?.surface.as_ref();
+    Ok(surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))))
+}
+
+/// Points of the open face `f`, on a plane, inside its trims: at `parts` of every stretch of
+/// lines across its outline's box. None where the lines cannot be classified.
+fn across_its_outline(k: &Kernel, b: &Brep, f: FaceId, parts: &[f64]) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    let domain = b.face(f)?.uv_domain;
+    if !narrow_to_outline(k, &mut probe, f, domain)? {
+        return Ok(points);
+    }
+    for &part in parts {
+        k.check_cancelled(OP)?;
+        points.extend(
+            native_failure(interior_line_samples(k, &mut probe, f, part))?
+                .into_iter()
+                .flatten(),
+        );
+    }
+    points.truncate(MAX_SAMPLES);
+    Ok(points)
+}
+
+/// [`opening_lost`], or with `partly` [`opening_partly_lost`].
+fn closed_over(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    [open, staying]: [&[FaceId]; 2],
+    wall: f64,
+    partly: bool,
 ) -> Result<bool> {
     if open.is_empty() || !is_manifold_solid(b)? {
         return Ok(false);
     }
-    let mut walls = FaceSet::new();
+    let (mut walls, mut curved) = (FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
-        if !open.contains(&f) && !walls.add(k, b, f)? {
+        if open.contains(&f) {
+            continue;
+        }
+        if !walls.add(k, b, f)? || partly && !is_on_a_plane(b, f)? && !curved.add(k, b, f)? {
             return Ok(false);
         }
     }
@@ -665,6 +930,9 @@ pub(crate) fn opening_lost(
     let result_query = BrepQuery::of_brep(&result);
     let result_identity = result_query.effective_identity();
     let on = 10.0 * made.tolerance().max(b.tolerance());
+    let clear = CLEAR_OF_WALLS * wall;
+    // (off the walls' insets by more than a point on `made` can be off it)
+    let clear_of_planes = (CLEAR_OF_PLANES * wall).max(wall + 2.0 * on);
     let mut near = Vec::new();
     for f in brep_p1::faces(made, None)? {
         let bx = match face_bounding_box(k, made, f, false) {
@@ -676,15 +944,35 @@ pub(crate) fn opening_lost(
     }
     let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
     let mut corners: Option<Vec<SharpCorner>> = None;
-    for (i, face) in open.iter().enumerate() {
-        if wide.contains(face) {
+    for (i, &face) in open.iter().enumerate() {
+        if wide.contains(&face) || staying.contains(&face) {
             continue;
         }
+        let flat = is_on_a_plane(b, face)?;
         let mut closed = Vec::new();
         let mut opened = false;
-        for &(p, _, _) in samples.iter().filter(|s| s.2 == i) {
+        let mut points: Vec<Point3> = samples.iter().filter(|s| s.2 == i).map(|s| s.0).collect();
+        if flat && partly {
+            points.extend(across_its_outline(k, b, face, &LINE_PARTS)?);
+        } else if flat {
+            let mut any = false;
+            for &p in &points {
+                any = any || walls.clear_of(k, &objects, p, clear, usize::MAX)?;
+            }
+            if !any {
+                points = across_its_outline(k, b, face, &[0.5])?;
+            }
+        }
+        for p in points {
             k.check_cancelled(OP)?;
-            if !walls.clear_of(k, &objects, p, CLEAR_OF_WALLS * wall, usize::MAX)? {
+            let mut judged = walls.clear_of(k, &objects, p, clear, usize::MAX)?;
+            if !judged && partly && flat {
+                // (an empty set answers no point as clear)
+                judged = walls.clear_of(k, &objects, p, clear_of_planes, usize::MAX)?
+                    && (curved.faces.is_empty()
+                        || curved.clear_of(k, &objects, p, clear, usize::MAX)?);
+            }
+            if !judged {
                 continue;
             }
             let mut touches = false;
@@ -708,18 +996,26 @@ pub(crate) fn opening_lost(
                     Err(e) => return Err(e),
                 }
             }
-            if !touches {
-                opened = true;
+            if touches {
+                closed.push(p);
+                continue;
+            }
+            opened = true;
+            if !partly {
                 break;
             }
-            closed.push(p);
         }
-        if closed.is_empty() || opened {
+        if closed.is_empty() || opened && !partly {
             continue;
         }
         if corners.is_none() {
             let mut read = b.clone_standing_for_self_keeping_definitions()?;
-            corners = match sharp_corners(k, &mut read, open, wall) {
+            let least = if partly {
+                CLEAR_OF_PLANES
+            } else {
+                CLEAR_OF_WALLS
+            };
+            corners = match sharp_corners(k, &mut read, open, wall, least) {
                 Ok(found) => Some(found),
                 Err(e) if e.is_operation_failure() => return Ok(false),
                 Err(e) => return Err(e),
@@ -743,6 +1039,305 @@ pub(crate) fn opening_lost(
         }
     }
     Ok(false)
+}
+
+/// (not upstream, solidcraft#13704) Whether the hollow `cavity` of the inset by `wall` of `b` has
+/// the point `end` on its boundary, where the inset of the faces `round` ends; or whether another
+/// face of `b` that is not in `open` is as near to that point as the wall, and may end the hollow
+/// before it. `false` where the faces cannot be measured.
+///
+/// # Errors
+/// Those of the closest-point solves but operation failures.
+pub(super) fn hollow_ends_at(
+    k: &mut Kernel,
+    b: &Brep,
+    cavity: &Brep,
+    [open, round]: [&[FaceId]; 2],
+    end: Point3,
+    wall: f64,
+) -> Result<bool> {
+    let on = RESOLUTION * cavity.tolerance().max(b.tolerance());
+    let mut clear = |b: &Brep, leave: [&[FaceId]; 2], h: f64| -> Result<Option<bool>> {
+        let mut set = FaceSet::new();
+        for f in brep_p1::faces(b, None)? {
+            k.check_cancelled(OP)?;
+            if !leave.iter().any(|l| l.contains(&f)) && !set.add(k, b, f)? {
+                return Ok(None);
+            }
+        }
+        if set.faces.is_empty() {
+            return Ok(Some(true));
+        }
+        let mut read = b.clone_standing_for_self_keeping_definitions()?;
+        let query = BrepQuery::of_brep(&read);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+        set.clear_of(k, &objects, end, h, usize::MAX).map(Some)
+    };
+    Ok(match clear(b, [open, round], wall + on)? {
+        None => false,
+        Some(false) => true,
+        Some(true) => clear(cavity, [&[], &[]], on)? == Some(false),
+    })
+}
+
+/// (not upstream, solidcraft#37233) Whether the inward shell `made` of the solid `b`, the faces
+/// `open` open, has a hollow, and one that nowhere comes nearer than `wall` to a face of `b` that
+/// is not open. A hollow has sharp corners, so each of its points is the wall or more from all
+/// of them. Where a wall of it is cut in the wrong place, the piece too many ends nearer.
+///
+/// Where a wall runs smoothly into an open face, as a round into an open side, or turns outward
+/// from it, as the floor of a slot whose end is open, the hollow ends square to the open face along
+/// their common edge ([`square_rims`]). So a point of the hollow whose nearest point on a wall is
+/// on such an edge may be nearer.
+///
+/// Tested from both sides at the ends, the middle and the quarters of the edges: of every face
+/// of `made` that is not on `b` (and at a point inside it) to the faces of `b`, and of those to
+/// the hollow's. The point inside a face on a plane is looked for over its outline's box: a
+/// sliver of a wide parameter domain lies between the lines across the domain. `false` where one
+/// of them cannot be measured.
+///
+/// # Errors
+/// Those of the evaluations and closest-point solves but operation failures.
+pub(crate) fn wall_kept(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
+    for f in brep_p1::faces(b, None)? {
+        if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(false);
+        }
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let mut rims = match square_rims(k, &mut read, open) {
+        Ok(found) => found,
+        Err(e) if e.is_operation_failure() => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // (solidcraft#41714) Past a ledge narrower than the wall the hollow opens over the ledge's
+    // whole width, so it is as near as that to the side that turns down there, at its edge
+    for ledge in rims.iter().map(|rim| rim.0).collect::<BTreeSet<_>>() {
+        let sides = match narrow_ledge_sides(k, &mut read, ledge, open, wall) {
+            Ok(sides) => sides,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for (side, e) in sides {
+            rims.push((side, e));
+            // a wall that meets that edge at an end of it is as near there as the side is
+            let ends = [edge::start_vertex(&read, e)?, edge::end_vertex(&read, e)?];
+            for v in ends.into_iter().flatten() {
+                rims.extend(vertex::faces(&read, v)?.into_iter().map(|f| (f, e)));
+            }
+        }
+    }
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    let mut result = made.clone_standing_for_self_keeping_definitions()?;
+    // (a copy of its own: the closest points below are solved on the whole domains)
+    let mut narrowed = made.clone_standing_for_self_keeping_definitions()?;
+    let on = RESOLUTION * made.tolerance().max(b.tolerance());
+    let mut hollow = FaceSet::new();
+    for f in brep_p1::faces(made, None)? {
+        k.check_cancelled(OP)?;
+        if is_on_a_plane(made, f)? {
+            let domain = made.face(f)?.uv_domain;
+            narrow_to_outline(k, &mut narrowed, f, domain)?;
+        }
+        let inside = match calculate_an_internal_point(k, &mut narrowed, f) {
+            Ok(p) => p,
+            Err(e) if e.is_operation_failure() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !all.clear_of(k, &objects, inside, on, usize::MAX)? {
+            continue;
+        }
+        let mut points = edge_points(k, made, f)?;
+        points.push(inside);
+        for p in points {
+            if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            if !walls.thin_out(k, b, &objects, p, wall - on, &rims, on)? {
+                return Ok(false);
+            }
+        }
+        if !hollow.add(k, made, f)? {
+            return Ok(false);
+        }
+    }
+    if hollow.faces.is_empty() {
+        return Ok(false);
+    }
+    let result_query = BrepQuery::of_brep(&result);
+    let result_identity = result_query.effective_identity();
+    let result_objects = LiveBrepObjects::new(&mut result, &result_identity, None)?;
+    for &f in &walls.faces {
+        for p in edge_points(k, b, f)? {
+            k.check_cancelled(OP)?;
+            // (a point of an edge the opening shares is a point of the wall like any other)
+            if hollow.clear_of(k, &result_objects, p, wall - on, usize::MAX)? {
+                continue;
+            }
+            let near = hollow.nearer_than(k, &result_objects, p, wall - on)?;
+            if near.is_empty() {
+                return Ok(false);
+            }
+            for (_, q) in near {
+                if !walls.thin_out(k, b, &objects, q, wall - on, &rims, on)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The sine of the turn up to which [`square_rims`] takes a wall as running smoothly into an open
+/// face, 0.1 degrees.
+const SMOOTH_RIM: f64 = 1.745e-3;
+
+/// The edges a wall of the solid `b` shares with one of the faces `open` without running to the
+/// inner side of it: past them the inset of the wall has nothing to meet, and the hollow opens
+/// square to the open face. Each edge with its wall.
+///
+/// # Errors
+/// Those of the topology and of evaluating the faces at their edges.
+fn square_rims(k: &Kernel, b: &mut Brep, open: &[FaceId]) -> Result<Vec<(FaceId, EdgeId)>> {
+    let mut found = Vec::new();
+    for e in brep_p1::edges(b, None)? {
+        k.check_cancelled(OP)?;
+        // the uses of the edge on the outer sides of its faces
+        let (mut of_walls, mut of_open) = (Vec::new(), Vec::new());
+        for u in edge::edgeuses(b, e, None, None)? {
+            let (Some(f), on) = (eu1::face(b, u)?, eu1::faceuse(b, u)?) else {
+                continue;
+            };
+            if on.is_some() && on == outer_faceuse(b, f)? {
+                if open.contains(&f) {
+                    of_open.push(u);
+                } else {
+                    of_walls.push((f, u));
+                }
+            }
+        }
+        let ivl = b.edge(e)?.interval;
+        for &(f, wall_use) in &of_walls {
+            for &open_use in &of_open {
+                let mut square = true;
+                for part in [0.05, 0.5, 0.95] {
+                    let t = ivl.evaluate(part);
+                    square &= match (side_at(k, b, wall_use, t)?, side_at(k, b, open_use, t)?) {
+                        (Some((_, _, along_wall)), Some((_, inward, _))) => {
+                            along_wall.dot(inward) <= SMOOTH_RIM
+                        }
+                        _ => false,
+                    };
+                }
+                if square {
+                    found.push((f, e));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The ends, the middle and the quarters of every edge of face `f` that has a curve.
+fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let mut points = Vec::new();
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            points.push(curve.evaluate_point(k, span.evaluate(part))?);
+        }
+    }
+    Ok(points)
+}
+
+/// How far, in walls, [`behind_dropped_pieces`] steps off a dropped piece into the hollow it bounded.
+const INTO_THE_HOLLOW: f64 = 0.01;
+
+/// Points of face `f` of a merged inset, for [`behind_dropped_pieces`]: one inside it, and those
+/// halfway from it to the middles of its edges. On a plane these lie on the face's plane, though
+/// not always in the face. Empty where the face gives none.
+///
+/// # Errors
+/// Those of the evaluations but operation failures.
+pub(crate) fn piece_points(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Vec<Point3>> {
+    let inside = match calculate_an_internal_point(k, b, f) {
+        Ok(p) => p,
+        Err(e) if e.is_operation_failure() => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut points = vec![inside];
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let middle = curve.evaluate_point(k, edge::interval(b, e)?.evaluate(0.5))?;
+        points.push(inside + (middle - inside) * 0.5);
+    }
+    Ok(points)
+}
+
+/// (not upstream, solidcraft#32440) Points of the solid `b` just behind the `dropped` ones, the
+/// points of faces a merged inset by `wall` made and did not keep: of those that lie the wall from
+/// the nearest face but the `open` ones, with room for the hollow behind them. Such a piece can
+/// have bounded a pocket of the hollow that did not close and was left solid. The caller proves
+/// it (`cavity::solid_where_hollow`): these are only the places to
+/// look at.
+///
+/// # Errors
+/// Those of the closest-point solves and the cancel token.
+pub(crate) fn behind_dropped_pieces(
+    k: &mut Kernel,
+    b: &Brep,
+    dropped: &[Point3],
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<Point3>> {
+    let mut found = Vec::new();
+    let mut walls = FaceSet::new();
+    for f in brep_p1::faces(b, None)? {
+        if dropped.is_empty() || !open.contains(&f) && !walls.add(k, b, f)? {
+            return Ok(found);
+        }
+    }
+    let on = RESOLUTION * b.tolerance();
+    let into = INTO_THE_HOLLOW * wall;
+    if walls.faces.is_empty() || into <= 2.0 * on {
+        return Ok(found);
+    }
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
+    for &p in dropped {
+        k.check_cancelled(OP)?;
+        if !walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
+            continue;
+        }
+        let (away, Some(foot)) = walls.nearest(k, &objects, p)? else {
+            continue;
+        };
+        if away > wall + on {
+            continue;
+        }
+        let behind = p + (p - foot) * (into / away);
+        if walls.clear_of(k, &objects, behind, wall + into - on, usize::MAX)? {
+            found.push(behind);
+        }
+    }
+    Ok(found)
 }
 
 /// A wall a shell left thicker than asked, under a feature it kept solid
@@ -769,7 +1364,16 @@ pub struct ThickWall {
 /// hollow of `base` there. "Farther" is by the larger of [`RESOLUTION`] tolerances and a
 /// thousandth of the wall, as in [`feature_wall_room`]. The points are samples of the caps,
 /// each moved along its cap away from the nearest of those faces, and the thickest place met
-/// is the one given. A search, not a proof: `None` is no claim, and the wall can be thicker
+/// is the one given.
+///
+/// The faces `open` of a shell are no outside of its walls: the hollow goes on through them, so
+/// neither distance is measured to one (solidcraft#43217: a tank's floor was left as high above its
+/// straight side as the wall is thick, with no message, where the opening was near). Where one is
+/// nearer to the cap than the wall, the point under the cap can lie past it, outside the body. The
+/// opening's nearest point is asked instead: `base` leaves it solid, as it is nearer to the cap than
+/// the wall.
+///
+/// A search, not a proof: `None` is no claim, and the wall can be thicker
 /// still elsewhere.
 ///
 /// # Errors
@@ -781,14 +1385,17 @@ pub(crate) fn thicker_under_a_cap(
     feature: &[FaceId],
     base: &Brep,
     caps: &[FaceId],
+    open: &[FaceId],
     wall: f64,
 ) -> Result<Option<ThickWall>> {
     let tol = b.tolerance();
     let past = Margin::wall_fraction(wall, tol).found;
-    let (mut own, mut rest) = (FaceSet::new(), FaceSet::new());
+    let (mut own, mut rest, mut openings) = (FaceSet::new(), FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
         let set = if feature.contains(&f) {
             &mut own
+        } else if open.contains(&f) {
+            &mut openings
         } else {
             &mut rest
         };
@@ -828,7 +1435,10 @@ pub(crate) fn thicker_under_a_cap(
         let mut stride = 0.9;
         for _ in 0..STEPS {
             if d >= past {
-                let under = at + inward * wall;
+                let under = match openings.nearest(k, &objects, at)? {
+                    (away, Some(on_opening)) if away < wall => on_opening,
+                    _ => at + inward * wall,
+                };
                 let (up, outside) = own.nearest(k, &objects, under)?;
                 let thickness = up.min(rest.nearest(k, &objects, under)?.0);
                 let thickest = found.map_or(past, |w| w.thickness);
@@ -1026,11 +1636,8 @@ fn wall_room(
     let mut certify = |s: Point3, chain: &[Point3]| -> Result<Option<WallRoom>> {
         let room = objects.with_brep(|b| {
             if let Some(face) = planar_face_offset {
-                let Some(SurfaceKind::Plane(plane)) = b
-                    .face(face)?
-                    .surface
-                    .as_ref()
-                    .map(crate::surface::surface::Surface::kind)
+                let Some(SurfaceKind::Plane(plane)) =
+                    b.face(face)?.surface.as_ref().map(Surface::kind)
                 else {
                     return Ok(None);
                 };
@@ -1347,6 +1954,19 @@ fn planar_climb_direction(inward: Vec3, away: Vec3, remaining: f64) -> Vec3 {
         .map_or(inward, |(_, dir)| dir)
 }
 
+/// A point inside the trim of face `f` of `b`, the middle one of [`sample_wall`]'s; `None` where
+/// its finest grid has none.
+///
+/// # Errors
+/// Those of the classifications and evaluations but operation failures, whose samples are
+/// skipped.
+pub(super) fn point_inside(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<Option<Point3>> {
+    let domain = b.face(f)?.uv_domain;
+    let mut samples = Vec::new();
+    sample_wall(k, b, f, domain, 1.0, 0, &mut samples)?;
+    Ok(samples.get(samples.len() / 2).map(|&(at, ..)| at))
+}
+
 /// Sample the grid on one wall, refining it when no point lands inside the trim.
 fn sample_wall(
     k: &Kernel,
@@ -1398,6 +2018,23 @@ fn sample_wall(
     Ok(())
 }
 
+/// Set the parameter domain of face `f` of the scratch copy `probe` to the part of `dom` its
+/// outline takes up. `false`, the domain left as it is, where the outline's box is not known.
+/// The UV trims this makes can adjust the tolerances of the copy's edges.
+fn narrow_to_outline(k: &Kernel, probe: &mut Brep, f: FaceId, dom: Extent2d) -> Result<bool> {
+    if native_failure(create_uv_trim_curves(k, probe, f))?.is_none() {
+        return Ok(false);
+    }
+    let domain = native_failure(certified_uv_trim_domain(k, probe, f))?
+        .flatten()
+        .and_then(|trim| dom.intersect(&trim).ok());
+    let Some(domain) = domain else {
+        return Ok(false);
+    };
+    probe.face_mut(f)?.uv_domain = domain;
+    Ok(true)
+}
+
 /// A cap can occupy a small portion of its plane's chart or have arms shorter across than
 /// the grid spacing even in its trim box. Classify whole isoparameter lines across the box
 /// and choose the midpoints of their interior intervals. Only candidate points leave the
@@ -1413,17 +2050,11 @@ fn sample_planar_trim(
 ) -> Result<()> {
     k.check_cancelled(OP)?;
     let mut probe = b.clone_standing_for_self_keeping_definitions()?;
-    if native_failure(create_uv_trim_curves(k, &mut probe, f))?.is_none() {
+    if !narrow_to_outline(k, &mut probe, f, dom)? {
         return Ok(());
     }
-    let domain = native_failure(certified_uv_trim_domain(k, &probe, f))?
-        .flatten()
-        .and_then(|trim| dom.intersect(&trim).ok());
-    let Some(domain) = domain else {
-        return Ok(());
-    };
-    let face = probe.face_mut(f)?;
-    face.uv_domain = domain;
+    let face = probe.face(f)?;
+    let domain = face.uv_domain;
     let Some(surf) = face.surface.as_ref() else {
         return Ok(());
     };
@@ -1514,6 +2145,10 @@ fn face_least(
     p: Point3,
     want: f64,
 ) -> Result<f64> {
+    let is_plane = matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    );
     let exact = match b.face(f)?.surface.as_ref() {
         Some(s) => match (s.kind(), AnalyticSupport::of(s)) {
             (SurfaceKind::Plane(plane), _) => plane_distance_lower_bound(plane, p),
@@ -1524,10 +2159,16 @@ fn face_least(
         },
         None => None,
     };
-    Ok(match exact {
-        Some(lo) if lo >= want => lo,
+    let mut lo = match exact {
+        Some(lo) if lo >= want => return Ok(lo),
         lo => patches.bound(k, b, f, p, want)?.max(lo.unwrap_or(0.0)),
-    })
+    };
+    if is_plane && lo < want {
+        if let Some(trimmed) = trimmed_planar_face_distance_lower_bound(k, b, f, p, want)? {
+            lo = lo.max(trimmed);
+        }
+    }
+    Ok(lo)
 }
 
 /// The witness at the end of `chain`, reached from the sample `s`, certified: each ball's
@@ -1715,6 +2356,75 @@ mod tests {
         }
     }
 
+    /// A face quadratic in U and linear in V with a knot at 0.5 there, its 3 x 3 net flat at
+    /// `z = 0` but for the middle point at `z = 2`, reaches `z = 1` at (0.5, 0.5) (the quadratic
+    /// weights 1/4, 1/2, 1/4 of 0, 2, 0) while its edges stay at `z = 0`. Beside a flat face at
+    /// `z = 1.25` it is the nearest to a point 0.05 above that top: its edges' box is 1 away and
+    /// the flat face 0.2, so a search stopped by that box took the flat face.
+    #[test]
+    fn a_face_that_bulges_between_its_edges_is_still_the_nearest() {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut set = FaceSet::new();
+        for (height, middle) in [(1.25, 1.25), (0.0, 2.0)] {
+            let rows: Vec<Vec<CPoint>> = (0..3u32)
+                .map(|i| {
+                    (0..3u32)
+                        .map(|j| {
+                            let z = if i == 1 && j == 1 { middle } else { height };
+                            CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0)
+                        })
+                        .collect()
+                })
+                .collect();
+            let net = NlSurface::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut state = ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = Marks::default();
+            let keys = |f| arena_identity(CacheObject::Face(f));
+            let mut face_env = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &keys,
+            };
+            let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+            let f = create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut face_env)
+                .unwrap();
+            assert!(set.add(&mut k, &b, f).unwrap());
+        }
+        let loose = face_bounding_box(&k, &b, set.faces[1], false).unwrap();
+        assert!(
+            loose.max().z >= 1.0,
+            "it holds the bulge (#40382): {loose:?}"
+        );
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let live = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        let above = Point3::new(0.5, 0.5, 1.05);
+        let (distance, _) = set.nearest(&k, &live, above).unwrap();
+        // (0.05 straight down; the crease of the top slopes, so the nearest point can be nearer)
+        assert!(distance <= 0.05 + 1e-9, "{distance}");
+        assert!(!set.clear_of(&k, &live, above, 0.1, 0).unwrap());
+    }
+
     /// The 20 mm block's top face (`z = 20`).
     fn top(k: &Kernel, b: &Brep) -> FaceId {
         brep_p1::faces(b, None)
@@ -1725,6 +2435,39 @@ mod tests {
                 (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
             })
             .unwrap()
+    }
+
+    /// A 44.3 x 5.9 x 20 block with a slot across it (20.6 <= x <= 23.4, up to y = 4.7) shelled
+    /// 2.1 with the top open. The hollow is two pits from z = 2.1 up, 2.1 <= x <= 18.5 and
+    /// 25.5 <= x <= 42.2, both 2.1 <= y <= 3.8. The middle of the top lies 2.95, or 1.41 walls, from
+    /// the long sides, so no point of it is two walls clear. With both pits cut nothing is lost, and with one of them
+    /// left solid a part of the opening is, though the other pit opens the same face.
+    #[test]
+    fn a_low_pit_left_solid_beside_an_open_one_is_a_partly_lost_opening() {
+        use crate::boolean::api_brep::boolean_difference;
+        let mut k = Kernel::default();
+        let block = |k: &mut Kernel, at: [f64; 3], size: [f64; 3]| {
+            create_box(
+                k,
+                Point3::new(at[0], at[1], at[2]),
+                size[0],
+                size[1],
+                size[2],
+            )
+            .unwrap()
+        };
+        let whole = block(&mut k, [0.0; 3], [44.3, 5.9, 20.0]);
+        let slot = block(&mut k, [20.6, -1.0, -1.0], [2.8, 5.7, 21.7]);
+        let part = boolean_difference(&mut k, whole, slot).unwrap();
+        let open = [top(&k, &part)];
+        let copy = |b: &Brep| b.clone_standing_for_self_keeping_definitions().unwrap();
+        let one = block(&mut k, [2.1, 2.1, 2.1], [16.4, 1.7, 18.6]);
+        let one = boolean_difference(&mut k, copy(&part), one).unwrap();
+        let other = block(&mut k, [25.5, 2.1, 2.1], [16.7, 1.7, 18.6]);
+        let both = boolean_difference(&mut k, copy(&one), other).unwrap();
+        assert!(!opening_partly_lost(&mut k, &part, &both, &open, &[], 2.1).unwrap());
+        assert!(opening_partly_lost(&mut k, &part, &one, &open, &[], 2.1).unwrap());
+        assert!(wall_kept(&mut k, &part, &both, &open, 2.1).unwrap());
     }
 
     #[test]
@@ -2010,7 +2753,7 @@ mod tests {
         let base = b.face(f).unwrap().surface.clone().unwrap();
         let off =
             crate::surface::offset_surface::OffsetSurface::new(&k, 0.0, base, true, 0).unwrap();
-        b.face_mut(f).unwrap().surface = Some(crate::surface::surface::Surface::from(off));
+        b.face_mut(f).unwrap().surface = Some(Surface::from(off));
         assert_eq!(
             shell_wall_room(&mut k, &mut b, &[], 5.0).unwrap(),
             WallRoom::Unmeasurable { face: f }
@@ -2170,5 +2913,70 @@ mod tests {
         let g = gap_of(1.0, 1.0);
         assert!(g > 0.0, "{g}");
         assert_eq!(gap_of(1.0, 2.0), 0.0);
+    }
+
+    /// #41650: a raised pad on a plate moved down level with the plate when a hole goes through
+    /// the pad or the pad runs along the plate's edge.
+    #[test]
+    fn a_pad_moved_flush_with_the_plate_has_room_through_the_plate() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::offset::offset_faces::OffsetFacesExecutive;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let top_at = |k: &Kernel, b: &Brep, z: f64| -> FaceId {
+            brep_p1::faces(b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    let bx = face_bounding_box(k, b, f, true).unwrap();
+                    (bx.min().z - z).abs() < 1e-6 && (bx.max().z - z).abs() < 1e-6
+                })
+                .unwrap()
+        };
+
+        // Case 1: 30x40x5 plate + 8x10x3 pad at [10..18]x[15..25] + r=1.5 hole at (14, 20).
+        let mut k = Kernel::default();
+        let plate = create_box(&mut k, Point3::ZERO, 30.0, 40.0, 5.0).unwrap();
+        let pad = create_box(&mut k, Point3::new(10.0, 15.0, 5.0), 8.0, 10.0, 3.0).unwrap();
+        let joined = boolean_union(&mut k, plate, pad).unwrap();
+        let hole = create_cylinder(&mut k, Point3::new(14.0, 20.0, -1.0), 1.5, 10.0).unwrap();
+        let mut b1 = boolean_difference(&mut k, joined, hole).unwrap();
+        let f1 = top_at(&k, &b1, 8.0);
+        let r1 = face_offset_room_of_proved(&mut k, &mut b1, &[f1], 3.0).unwrap();
+        assert!(matches!(r1, WallRoom::Room { .. }), "case 1: {r1:?}");
+        OffsetFacesExecutive::new()
+            .offset_faces(&mut k, &mut b1, &[f1], -3.0)
+            .unwrap();
+        assert_eq!(brep_p1::faces(&b1, None).unwrap().len(), 7);
+        let vol1 =
+            crate::mass::integrator::properties::brep_volume_default(&k, &mut b1, 1e-4).unwrap();
+        let want1 = 30.0 * 40.0 * 5.0 - std::f64::consts::PI * 1.5 * 1.5 * 5.0;
+        assert!((vol1 - want1).abs() < 1e-2, "case 1 vol {vol1} vs {want1}");
+
+        // Case 2: 30x40x5 plate + 30x6x3 pad along [0..30]x[0..6], with plate top's uv_domain
+        // spanning the full untrimmed plate (matching an extruded plate top).
+        let plate2 = create_box(&mut k, Point3::ZERO, 30.0, 40.0, 5.0).unwrap();
+        let pad2 = create_box(&mut k, Point3::new(0.0, 0.0, 5.0), 30.0, 6.0, 3.0).unwrap();
+        let mut b2 = boolean_union(&mut k, plate2, pad2).unwrap();
+        let plate2_top = top_at(&k, &b2, 5.0);
+        let full2 = b2
+            .face(plate2_top)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .natural_uv_domain_with_nurb(&k)
+            .unwrap();
+        b2.face_mut(plate2_top).unwrap().uv_domain = full2;
+        let f2 = top_at(&k, &b2, 8.0);
+        let r2 = face_offset_room_of_proved(&mut k, &mut b2, &[f2], 3.0).unwrap();
+        assert!(matches!(r2, WallRoom::Room { .. }), "case 2: {r2:?}");
+        OffsetFacesExecutive::new()
+            .offset_faces(&mut k, &mut b2, &[f2], -3.0)
+            .unwrap();
+        assert_eq!(brep_p1::faces(&b2, None).unwrap().len(), 6);
+        let vol2 =
+            crate::mass::integrator::properties::brep_volume_default(&k, &mut b2, 1e-4).unwrap();
+        assert!((vol2 - 6000.0).abs() < 1e-2, "case 2 vol {vol2} vs 6000.0");
     }
 }
