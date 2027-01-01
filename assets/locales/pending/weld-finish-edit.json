@@ -1,0 +1,23 @@
+{
+  "en": {
+    "ui.edit_in_place_after_weld": "The edit finishes once the weld is worked out"
+  },
+  "de": {
+    "ui.edit_in_place_after_weld": "Die Bearbeitung endet, sobald die Schweißnaht berechnet ist"
+  },
+  "ar": {
+    "ui.edit_in_place_after_weld": "ينتهي التحرير عند اكتمال حساب اللحام"
+  },
+  "he": {
+    "ui.edit_in_place_after_weld": "העריכה תסתיים כשחישוב הריתוך יושלם"
+  },
+  "ja": {
+    "ui.edit_in_place_after_weld": "溶接の計算が完了すると編集が終了します"
+  },
+  "vi": {
+    "ui.edit_in_place_after_weld": "Việc chỉnh sửa kết thúc khi mối hàn được tính xong"
+  },
+  "zh": {
+    "ui.edit_in_place_after_weld": "焊缝计算完成后编辑即结束"
+  }
+}

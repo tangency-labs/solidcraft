@@ -730,9 +730,9 @@ impl crate::Document {
 
     /// Place the points of the sketch's equation curves where their formulas put them now (in
     /// place), with the number of points each has; a 3D curve those points no longer keep within
-    /// its tolerance is fitted again. Their points are fixed, so the solve keeps
-    /// them there; a 3D curve's fit points are the drawn 3D curve's, which the solve does not
-    /// touch. A curve that is gone or is no longer of the kind it was made as is left as it is.
+    /// its tolerance is fitted again. Their points are fixed, a plane curve's and a 3D curve's
+    /// fit points alike, so the solve keeps them there. A curve that is gone or is no longer of
+    /// the kind it was made as is left as it is.
     pub fn apply_equation_values(&self, vals: &BTreeMap<String, Value>, sk: &mut Sketch) -> Result<()> {
         for k in 0..sk.equations.len() {
             let Some(eq) = sk.equations.get(k).cloned() else { continue };

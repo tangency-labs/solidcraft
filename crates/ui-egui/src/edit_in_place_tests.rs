@@ -152,6 +152,62 @@ fn a_selected_configuration_opens_on_its_row_and_restores_the_saved_row_on_finis
     assert!((component_volume(&f.app.session, saved_link) - 7000.0).abs() < 1e-6);
 }
 
+/// W966: the row the edit asks for is put on once the part's weld beads are there, and the edit starts by itself.
+#[test]
+fn an_edit_starts_after_the_weld_beads_w966() {
+    let mut f = assembly("start-after-weld");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    f.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+    let held = crate::weld_wait::hold();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file) && f.app.edit_in_place.pending.is_some() && f.app.edit_in_place.active.is_none());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Short"));
+    assert!(!f.app.home.open && f.app.status.as_ref().is_some_and(|(_, _, error)| !*error), "the part is open: no failed open (H15)");
+    drop(held);
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.pending.is_none() && f.app.edit_in_place.active.is_some());
+    assert_eq!(f.app.session.doc.configs.active.as_deref(), Some("Long"));
+}
+
+/// W960: putting the saved row back may move a part a weld holds. Finish Edit waits for the bead with nothing changed,
+/// goes on by itself, and is dropped where the part was edited since.
+#[test]
+fn finish_edit_waits_for_the_weld_beads_w960() {
+    let mut f = assembly("finish-after-weld");
+    save_configured_plate(&f.plate_file, "Short");
+    f.app.run("component.relink", json!({"component": f.plate, "path": f.plate_file, "configuration": "Long"})).unwrap();
+    f.app.run("file.save", json!({})).unwrap();
+    double_click_component(&mut f.app, json!({"component": f.plate}));
+    settle(&mut f.app);
+    let small = |x: i32| json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "operation": "new"});
+    f.app.run("solid.box", small(40)).unwrap();
+    f.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+
+    let held = crate::weld_wait::hold();
+    let steps = f.app.session.undo.len();
+    finish(&mut f.app);
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.finish_after_weld.is_some() && f.app.edit_in_place.finish_after_save.is_none());
+    assert_eq!((f.app.session.doc.configs.active.as_deref(), f.app.session.undo.len()), (Some("Long"), steps));
+    // (edited on: the finish asked for before is dropped)
+    f.app.session.execute("solid.box", &small(60)).unwrap();
+    tick(&mut f.app);
+    assert!(f.app.edit_in_place.finish_after_weld.is_none() && f.app.edit_in_place.active.is_some());
+
+    finish(&mut f.app);
+    drop(held);
+    settle(&mut f.app);
+    assert!(f.app.edit_in_place.active.is_none() && showing(&f.app, &f.folder.join("case.solidcraft")));
+    let mut reopened = solidcraft_engine_app::session();
+    reopened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    assert_eq!(reopened.doc.configs.active.as_deref(), Some("Short"));
+    // Short 10x20x30 and two boxes of 1000.
+    assert!((volume_of(&reopened, "") - 8000.0).abs() < 1e-6, "{}", volume_of(&reopened, ""));
+}
+
 #[test]
 fn a_selected_configuration_matching_the_saved_row_edits_and_finishes_cleanly() {
     let mut f = assembly("config-matching-saved");

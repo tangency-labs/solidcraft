@@ -1,0 +1,30 @@
+{
+  "de": {
+    "bom.welds.building": "Die Schweißnähte werden noch aufgebaut…",
+    "bom.welds.filler": "Schweißzusatz",
+    "bom.welds.in_parts": "{welds}: jetzt Körper, mit den Teilen gewogen",
+    "bom.welds.length": "Länge",
+    "bom.welds.mass": "Masse",
+    "bom.welds.masses": "Teile {parts}, Schweißgut {welds}, gesamt {total}",
+    "bom.welds.quality": "Bewertungsgruppe",
+    "bom.welds.show": "Schweißnähte anzeigen",
+    "bom.welds.size": "Größe",
+    "bom.welds.weld": "Schweißnaht",
+    "bom.welds.without_mass": "Keine Masse für {welds}: keine Dichte angegeben oder nicht aufgebaut",
+    "weld_export.table": "Schweißnahttabelle…"
+  },
+  "ko": {
+    "bom.welds.building": "용접을 아직 만드는 중…",
+    "bom.welds.filler": "용가재",
+    "bom.welds.in_parts": "{welds}: 이제 바디이며 부품 질량에 포함됨",
+    "bom.welds.length": "길이",
+    "bom.welds.mass": "질량",
+    "bom.welds.masses": "부품 {parts}, 용접 금속 {welds}, 합계 {total}",
+    "bom.welds.quality": "품질 수준",
+    "bom.welds.show": "용접 표시",
+    "bom.welds.size": "크기",
+    "bom.welds.weld": "용접",
+    "bom.welds.without_mass": "{welds}의 질량 없음: 밀도가 없거나 생성되지 않음",
+    "weld_export.table": "용접 표…"
+  }
+}

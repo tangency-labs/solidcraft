@@ -222,6 +222,129 @@ fn three_box_corners_give_their_plane() {
     assert!(p.normal.dot(v(0.0, 30.0, 0.0) - p.origin).abs() < 1e-12);
 }
 
+/// Four corners of a 10 mm square, each 0.1 mm off its plane by turns: the plane is the square's,
+/// every distance is 0.1.
+#[test]
+fn points_off_a_square_by_turns_give_the_squares_plane() {
+    let tol = tol();
+    let points = [
+        v(0.0, 0.0, 5.1),
+        v(10.0, 0.0, 4.9),
+        v(10.0, 10.0, 5.1),
+        v(0.0, 10.0, 4.9),
+    ];
+    let fit = plane_nearest_points(&points, &tol).expect("four corners");
+    assert_close(fit.plane.origin, v(5.0, 5.0, 5.0), 1e-12);
+    assert_close(fit.plane.normal, Z, 1e-12);
+    assert_close(fit.plane.x, X, 1e-12);
+    assert!((fit.rms - 0.1).abs() < 1e-12, "rms {}", fit.rms);
+    assert!((fit.largest - 0.1).abs() < 1e-12, "largest {}", fit.largest);
+}
+
+/// Three points: the plane through them as it always was, at the first, x towards the second,
+/// facing by their order, with nothing off it.
+#[test]
+fn three_points_are_fitted_by_the_plane_through_them() {
+    let tol = tol();
+    let [a, b, c] = [v(1.0, 2.0, 3.0), v(1.0, 9.0, 3.0), v(8.0, 2.0, 3.0)];
+    let fit = plane_nearest_points(&[a, b, c], &tol).expect("three points");
+    assert_eq!(
+        fit,
+        FittedPlane {
+            plane: plane_through_points(a, b, c, &tol).expect("three points"),
+            rms: 0.0,
+            largest: 0.0
+        }
+    );
+    assert_close(fit.plane.origin, a, 0.0);
+    assert_close(fit.plane.x, Y, 1e-15);
+    assert_close(fit.plane.normal, v(0.0, 0.0, -1.0), 1e-15);
+}
+
+/// The order of four or more points gives the side and the direction, as that of three does; the
+/// second point, a hair from the first, gives neither.
+#[test]
+fn a_fitted_plane_faces_by_the_order_of_the_points() {
+    let tol = tol();
+    let a = v(3.0, 0.0, 0.0);
+    let near = v(3.0, 0.0, 0.01);
+    let [b, c, d] = [v(3.0, 8.0, 0.0), v(3.0, 8.0, 6.0), v(3.0, 0.0, 6.0)];
+    for (points, x, normal) in [
+        ([a, near, b, c, d], Y, X),
+        ([a, near, d, c, b], Z, v(-1.0, 0.0, 0.0)),
+    ] {
+        let fit = plane_nearest_points(&points, &tol).expect("a wall");
+        assert_close(fit.plane.x, x, 1e-12);
+        assert_close(fit.plane.normal, normal, 1e-12);
+        assert!(fit.largest < 1e-12);
+    }
+}
+
+/// A second point straight above the first is on the plane's normal: the direction comes from the
+/// next one.
+#[test]
+fn a_fitted_plane_takes_no_direction_from_a_point_above_the_first() {
+    let points = [
+        ORIGIN,
+        v(0.0, 0.0, 2.0),
+        v(4.0, 0.0, 1.0),
+        v(-4.0, 0.0, 1.0),
+        v(0.0, 4.0, 1.0),
+        v(0.0, -4.0, 1.0),
+    ];
+    let fit = plane_nearest_points(&points, &tol()).expect("a flat cross");
+    assert_close(fit.plane.origin, Z, 1e-12);
+    assert_close(fit.plane.normal, Z, 1e-12);
+    assert_close(fit.plane.x, X, 1e-12);
+    assert!((fit.largest - 1.0).abs() < 1e-12);
+}
+
+/// Points turned and moved together take the whole frame with them, whichever way it then faces.
+#[test]
+fn a_fitted_plane_turns_with_its_points() {
+    let tol = tol();
+    // Two of these are as far off the line from the first to the second, on either side of it.
+    let points = [
+        v(0.0, 0.0, 5.1),
+        v(10.0, 10.0, 5.1),
+        v(0.0, 10.0, 4.9),
+        v(10.0, 0.0, 4.9),
+        v(5.0, 5.0, 5.0),
+    ];
+    let before = plane_nearest_points(&points, &tol).expect("before").plane;
+    for degrees in (0..360).step_by(15) {
+        let (sin, cos) = det::sin_cos(f64::from(degrees).to_radians());
+        // About x, then about z.
+        let turn = |p: Vec3| {
+            let q = v(p.x, p.y * cos - p.z * sin, p.y * sin + p.z * cos);
+            v(q.x * cos - q.y * sin, q.x * sin + q.y * cos, q.z)
+        };
+        let shift = v(7.0, -20.0, 100.0);
+        let moved = points.map(|p| turn(p) + shift);
+        let after = plane_nearest_points(&moved, &tol).expect("after").plane;
+        assert_close(after.origin, turn(before.origin) + shift, 1e-9);
+        assert_close(after.normal, turn(before.normal), 1e-9);
+        assert_close(after.x, turn(before.x), 1e-9);
+    }
+}
+
+#[test]
+fn a_fitted_plane_refuses_a_line_a_spot_and_two_points() {
+    let tol = tol();
+    let line = [1.0, 2.0, 5.0, 9.0].map(|t| v(t, t, t));
+    for points in [&line[..], &line[..3], &[X, X, X, X]] {
+        assert_refuses(
+            plane_nearest_points(points, &tol),
+            DatumFailure::CollinearPoints,
+        );
+    }
+    assert_refuses(
+        plane_nearest_points(&[X, X, X], &tol),
+        DatumFailure::CoincidentPoints,
+    );
+    assert!(plane_nearest_points(&[X, Y], &tol).is_err());
+}
+
 #[test]
 fn collinear_points_refuse() {
     let tol = tol();

@@ -1128,6 +1128,49 @@ fn consecutive_selection_is_one_rounded_painted_block_without_internal_rules_or_
     }
 }
 
+/// A note is one cell across the table, belongs to its row without a rule between the two, and the
+/// two are one block when selected.
+#[test]
+fn a_note_spans_the_columns_and_belongs_to_its_row() {
+    for ppp in [1.0, 1.25, 2.0] {
+        let ctx = crate::test_support::context();
+        ctx.set_pixels_per_point(ppp);
+        let widths = std::cell::Cell::new([0.0; 2]);
+        let frame = |selected: bool| {
+            painted_frame(&ctx, vec![], |ui| {
+                table_custom(ui, "notes", &[Column::new("Pair", 1.5).flex(), Column::new("Value", 1.0).flex()], "Empty", |ui, table| {
+                    table.headers(ui, |_, _| false);
+                    for (key, selected) in [("a", selected), ("b", false)] {
+                        table.row(ui, key, selected, |row| {
+                            let first = row.cell(|ui| ui.available_width());
+                            let second = row.cell(|ui| ui.available_width());
+                            widths.set([first + second, 0.0]);
+                        });
+                        table.note(ui, &format!("{key}:note"), selected, |row| {
+                            let note = row.span(|ui| ui.available_width());
+                            widths.set([widths.get()[0], note]);
+                        });
+                    }
+                });
+            })
+        };
+        let ruled = |output: &egui::FullOutput, y: f32| {
+            output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::LineSegment { points, .. } if points[0].y == y && points[1].y == y))
+        };
+        let rect = |key: &str| registry::rect_of(&format!("dialog:table:notes:{key}")).unwrap();
+        frame(false);
+        let output = frame(false);
+        let [cells, note] = widths.get();
+        assert!((note - cells - Tokens::get().space_8).abs() < 1.0, "the note takes the gap between the columns too at {ppp}: {note}, {cells}");
+        assert_eq!(rect("a").bottom(), rect("a:note").top());
+        assert!(!ruled(&output, rect("a").bottom()), "no rule between a row and its note at {ppp}");
+        assert!(ruled(&output, rect("a:note").bottom()), "the next row is apart at {ppp}");
+        let output = frame(true);
+        let fills: Vec<_> = rects(&output).filter(|r| r.fill == crate::CardSurface(Tokens::get()).selection_fill()).collect();
+        assert_eq!(fills.iter().map(|r| r.rect).collect::<Vec<_>>(), [rect("a").union(rect("a:note"))]);
+    }
+}
+
 #[test]
 fn section_counts_are_filled_round_pills_in_both_themes() {
     for dark in [false, true] {

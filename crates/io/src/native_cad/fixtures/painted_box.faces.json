@@ -1,0 +1,29 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. The box's top (z = 10) is orange and its x = 30 face black, in each instance on the same face of the part; black is a colour the file sets, not a missing one.",
+  "bodies": [
+    {"volume": 6000, "by_hand": "30·20·10", "faces": [
+      {"surface": "plane", "normal": [0, 0, -1], "area": 600, "centre": [15.0, 10.0, 0.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 600, "centre": [15.0, 10.0, 10.0], "colour": [255, 51, 0]},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 200, "centre": [0.0, 10.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 200, "centre": [30.0, 10.0, 5.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [15.0, 0.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [15.0, 20.0, 5.0], "colour": [0, 102, 204]}
+    ]},
+    {"volume": 6000, "by_hand": "30·20·10", "faces": [
+      {"surface": "plane", "normal": [0, 0, -1], "area": 600, "centre": [65.0, 10.0, 0.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 600, "centre": [65.0, 10.0, 10.0], "colour": [255, 51, 0]},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 200, "centre": [50.0, 10.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 200, "centre": [80.0, 10.0, 5.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 300, "centre": [65.0, 0.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 300, "centre": [65.0, 20.0, 5.0], "colour": [0, 102, 204]}
+    ]},
+    {"volume": 6000, "by_hand": "30·20·10", "faces": [
+      {"surface": "plane", "normal": [0, 0, -1], "area": 600, "centre": [-10.0, 55.0, 0.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 600, "centre": [-10.0, 55.0, 10.0], "colour": [255, 51, 0]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 200, "centre": [-10.0, 40.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 200, "centre": [-10.0, 70.0, 5.0], "colour": [0, 0, 0]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 300, "centre": [0.0, 55.0, 5.0], "colour": [0, 102, 204]},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 300, "centre": [-20.0, 55.0, 5.0], "colour": [0, 102, 204]}
+    ]}
+  ]
+}
