@@ -174,7 +174,7 @@ fn off_thread<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(runs_on: Run
     #[cfg(not(test))]
     {
         let (h, s, run) = (held.clone(), slot.clone(), run.clone());
-        if std::thread::Builder::new().name("weld-preview".into()).spawn(move || run(&h, &s)).is_ok() {
+        if solidcraft_engine::kernel::kernel_thread("weld-preview").spawn(move || run(&h, &s)).is_ok() {
             return slot;
         }
     }
