@@ -1029,7 +1029,7 @@ fn read_at_joined<'a>(
         skipped |= any;
         shells.push(faces);
         if let Ok((listed, _)) = shell_faces(ex, s) {
-            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+            expected.extend(listed.into_iter().map(|f| (f, face_entity(ex, f, 0))));
         }
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
@@ -1121,13 +1121,18 @@ pub struct FaceRead {
     /// The face's edges the file writes as an arc's chord, read as the arc, each its EDGE_CURVE,
     /// for [`chords_note`].
     pub chords: Vec<u64>,
+    /// How many more times the solid's shells list the face (a shell listed again lists its
+    /// faces again): it is read once.
+    pub again: usize,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
 /// shown of a solid that cannot be read whole, or whose body the kernel refuses. A face is read
 /// as [`read_solid_with`] reads it, with its own edges and vertices (so its tolerances cover its
 /// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
-/// cannot be read on its own says why and the others are still read.
+/// cannot be read on its own says why and the others are still read. A face the shells list more
+/// than once is read once, at its first use ([`FaceRead::again`]), so the work follows the faces the
+/// file has, not how often they are listed.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
@@ -1136,12 +1141,28 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let edge_partners = EdgePartners::new();
     let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
     let arcs = std::sync::Arc::new(arcs);
+    let mut read_at: HashMap<u64, usize> = HashMap::new();
+    let mut listed = 0usize;
     for s in shells {
+        if solidcore_ops::cancel::is_cancelled() {
+            return Err("STEP import cancelled".into());
+        }
         let (faces, flip) = shell_faces(ex, s)?;
+        listed = listed.saturating_add(faces.len());
+        if listed > MAX_FILE_FACES {
+            return Err(format!("shells that list more than {MAX_FILE_FACES} faces"));
+        }
         for f in faces {
+            let entity = face_entity(ex, f, 0).unwrap_or(f);
+            if let Some(first) = read_at.get(&entity).and_then(|&at| out.get_mut(at)) {
+                let first: &mut FaceRead = first;
+                first.again += 1;
+                continue;
+            }
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
+            read_at.insert(entity, out.len());
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             b.chords = std::sync::Arc::clone(&arcs);
             let made = b.face(f, 0);
@@ -1149,8 +1170,8 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
             let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords, again: 0 },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new(), again: 0 },
             });
         }
     }
@@ -2201,7 +2222,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
-            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f, 0)?)) {
+            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&face_entity(self.ex, f, 0)?)) {
                 skipped = true;
                 continue;
             }
@@ -2210,18 +2231,18 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         Ok((out, skipped))
     }
+}
 
-    /// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
-    fn face_entity(&self, id: u64, depth: usize) -> R<u64> {
-        if depth > MAX_NESTING {
-            return Err("oriented faces nested too deeply".into());
-        }
-        let e = entity(self.ex, id)?;
-        if e.name() == "ORIENTED_FACE" {
-            return self.face_entity(rid(e.params().get(2), "oriented face element")?, depth + 1);
-        }
-        Ok(id)
+/// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
+fn face_entity(ex: &Exchange, id: u64, depth: usize) -> R<u64> {
+    if depth > MAX_NESTING {
+        return Err("oriented faces nested too deeply".into());
     }
+    let e = entity(ex, id)?;
+    if e.name() == "ORIENTED_FACE" {
+        return face_entity(ex, rid(e.params().get(2), "oriented face element")?, depth + 1);
+    }
+    Ok(id)
 }
 
 fn frame(p: &Placement) -> Frame {
