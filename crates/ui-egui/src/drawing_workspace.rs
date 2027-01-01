@@ -4894,8 +4894,9 @@ mod tests {
         let border = |h: &Harness, sheet: usize| h.app.session.drawing("test").unwrap().sheets[sheet].border.expect("it has a border");
         // Only GOST forms bring their standard's border. ISO forms stay border-neutral so an
         // existing ISO frame keeps its custom margins and filing flag.
-        let wants_gost_border =
-            |block: BuiltInBlock| matches!(block, BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2a);
+        let wants_gost_border = |block: BuiltInBlock| {
+            matches!(block, BuiltInBlock::GostForm1 | BuiltInBlock::GostForm1Assembly | BuiltInBlock::GostForm2 | BuiltInBlock::GostForm2a)
+        };
         // The list beside its label, by the block it shows now: the sheet's row in the browser and the panel's
         // heading say Title block too.
         let pick = |h: &mut Harness, now: &str, row: &str| {
@@ -4910,6 +4911,7 @@ mod tests {
             (BuiltInBlock::Standard, tr!("ui.drawing_panel.built_in")),
             (BuiltInBlock::GostForm1, tr!("ui.drawing_panel.gost_form_1")),
             (BuiltInBlock::GostForm1Assembly, tr!("ui.drawing_panel.gost_form_1_assembly")),
+            (BuiltInBlock::GostForm2, tr!("ui.drawing_panel.gost_form_2")),
             (BuiltInBlock::GostForm2a, tr!("ui.drawing_panel.gost_form_2a")),
         ];
         toggle_sheet_settings(&mut h.app);
@@ -4936,7 +4938,8 @@ mod tests {
             (1, BuiltInBlock::Standard),
             (4, BuiltInBlock::GostForm1),
             (5, BuiltInBlock::GostForm1Assembly),
-            (6, BuiltInBlock::GostForm2a),
+            (6, BuiltInBlock::GostForm2),
+            (7, BuiltInBlock::GostForm2a),
         ]
         .into_iter()
         .enumerate()
@@ -6763,6 +6766,7 @@ mod tests {
     fn the_title_block_menus_name_the_gost_blocks() {
         use solidcraft_engine::doc::drawing::{gost, template};
         assert_eq!(panels::block_label(Some(&gost::form_1(true))), tr!("ui.drawing_panel.gost_form_1_assembly"));
+        assert_eq!(panels::block_label(Some(&gost::form_2())), tr!("ui.drawing_panel.gost_form_2"));
         assert_eq!(panels::block_label(Some(&gost::form_2a())), tr!("ui.drawing_panel.gost_form_2a"));
         assert_eq!(panels::block_label(None), tr!("ui.drawing_panel.none"));
         let mut own = gost::form_1(false);

@@ -571,12 +571,12 @@ fn made(
 }
 
 /// The names [`named_block`] knows, in the order the title block menus list them.
-pub const BLOCK_NAMES: [&str; 6] = ["built-in", "iso-7200", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2a"];
+pub const BLOCK_NAMES: [&str; 7] = ["built-in", "iso-7200", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2", "gost-form-2a"];
 
 /// The title block a sheet takes by name (`drawing.sheet.add` and `drawing.sheet.set`): `built-in`,
 /// `iso-7200` (every ISO 7200 cell), `compact` (its 49 mm form), `gost-form-1` (GOST 2.104's Form 1,
-/// a part's), `gost-form-1-assembly` (an assembly's, without the material) or `gost-form-2a`; none
-/// for another name.
+/// a part's), `gost-form-1-assembly` (an assembly's, without the material), `gost-form-2` (Form 2,
+/// for a text document's first sheet) or `gost-form-2a`; none for another name.
 pub fn named_block(name: &str) -> Option<TitleBlock> {
     match name {
         "built-in" => Some(title_block::default_block()),
@@ -584,6 +584,7 @@ pub fn named_block(name: &str) -> Option<TitleBlock> {
         "compact" => Some(title_block::compact_block()),
         "gost-form-1" => Some(gost::form_1(false)),
         "gost-form-1-assembly" => Some(gost::form_1(true)),
+        "gost-form-2" => Some(gost::form_2()),
         "gost-form-2a" => Some(gost::form_2a()),
         _ => None,
     }

@@ -158,6 +158,7 @@ fn a_logo_leaves_a_built_in_block_recognizable() {
     for (mut block, name) in [
         (gost::form_1(false), BuiltInBlock::GostForm1),
         (gost::form_1(true), BuiltInBlock::GostForm1Assembly),
+        (gost::form_2(), BuiltInBlock::GostForm2),
         (gost::form_2a(), BuiltInBlock::GostForm2a),
     ] {
         let cell = block.cells.iter_mut().find(|cell| cell.name == "identification_number").unwrap();
@@ -2207,6 +2208,32 @@ fn a_gost_drawing_sets_its_russian_captions() {
     assert_eq!(noted.len(), 1, "{noted:?}");
     assert_eq!(noted[0].0, json!("change_number_heading"), "{noted:?}");
     assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("clipped"), "{noted:?}");
+}
+
+/// A GOST Form 2 drawing (#20015) sets its Russian captions, reads the sheet and its count from the
+/// sheet, and fits every cell at its own size; a later sheet added after it takes Form 2a.
+#[test]
+fn a_gost_form_2_sets_its_russian_captions() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({"template": "gost-a3-part"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "gost-form-2"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawn = runs(&s, sheet);
+    for caption in ["Изм.", "Лист", "№ докум.", "Подп.", "Дата", "Разраб.", "Пров.", "Н.контр.", "Утв.", "Лит.", "Листов"]
+    {
+        find(&drawn, caption);
+    }
+    let cells = cells(&mut s);
+    let noted: Vec<(&Value, &Value)> = cells.iter().filter(|cell| !cell["notes"].is_null()).map(|cell| (&cell["name"], &cell["notes"])).collect();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert_eq!(noted[0].0, &json!("change_number_heading"), "{noted:?}");
+    assert!(noted[0].1.to_string().contains("width") && !noted[0].1.to_string().contains("too_long"), "{noted:?}");
+    let text = |name: &str| cells.iter().find(|cell| cell["name"] == name).unwrap()["text"].clone();
+    assert_eq!((text("sheet"), text("sheet_count")), (json!("1"), json!("1")));
+    run(&mut s, "drawing.sheet.add", json!({}));
+    assert_eq!(s.drawing("test").unwrap().sheets[1].title_block, Some(solidcraft_doc::drawing::gost::form_2a()));
 }
 
 /// Fit notes on a GOST frame value reach `drawing.inspect` and `drawing.check`: a text too tall

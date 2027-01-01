@@ -459,6 +459,8 @@ fn a_sheets_title_block_by_command() {
     let second_name = sheets(&s)[2].name.clone();
     run(&mut s, "drawing.sheet.set", json!({"sheet": second_name, "title_block": "gost-form-1-assembly"}));
     assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_1(true)));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second_name, "title_block": "gost-form-2"}));
+    assert_eq!(sheets(&s)[2].title_block, Some(solidcraft_doc::drawing::gost::form_2()));
     unchanged(&mut s, json!({"sheet": "Sheet 1", "title_block": "gost-form-3"}), "`title_block`");
 }
 

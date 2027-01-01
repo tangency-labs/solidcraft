@@ -61,8 +61,8 @@ pub struct DrawingCreateParams {
     #[schemars(with = "String")]
     pub first_sheet_border: Option<String>,
     /// The first sheet's title block: a definition, a named block such as `"built-in"`,
-    /// `"iso-7200"`, `"compact"`, `"gost-form-1"`, `"gost-form-1-assembly"` or `"gost-form-2a"`, or
-    /// `null` for none (the template's when not given).
+    /// `"iso-7200"`, `"compact"`, `"gost-form-1"`, `"gost-form-1-assembly"`, `"gost-form-2"` or
+    /// `"gost-form-2a"`, or `null` for none (the template's when not given).
     #[serde(default, deserialize_with = "first_sheet_title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub first_sheet_title_block: Option<Value>,

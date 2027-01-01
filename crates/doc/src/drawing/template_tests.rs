@@ -512,11 +512,12 @@ fn words(block: &TitleBlock, name: &str) -> String {
     text.content.0.iter().map(|part| if let Part::Text(text) = part { text.as_str() } else { "" }).collect()
 }
 
-/// GOST 2.104-2006's Form 1 (185 x 55 mm) and Form 2a (185 x 15 mm), cell for cell as its figures give them: the
-/// change table and the signatures in 5 mm rows on the left, graphs 1 to 9 on the right. The cells tile each block,
-/// so every line of the figure is drawn. Their outlines are 0.5 mm and their inner lines 0.25 mm, GOST 2.303's
-/// thinnest main line and its half: then a 2.5 mm caption fits a 5 mm row on the outline by the cell text rule, as it
-/// wouldn't in ISO's 0.7 and 0.35 mm lines. Each block fits the frame of every GOST size, an upright A4's exactly.
+/// GOST 2.104-2006's Forms 1 (185 x 55 mm), 2 (185 x 40 mm) and 2a (185 x 15 mm), cell for cell as
+/// its figures give them: the change table and the signatures in 5 mm rows on the left, graphs 1 to
+/// 9 on the right. The cells tile each block, so every line of the figure is drawn. Their outlines
+/// are 0.5 mm and their inner lines 0.25 mm, GOST 2.303's thinnest main line and its half: then a
+/// 2.5 mm caption fits a 5 mm row on the outline by the cell text rule, as it wouldn't in ISO's 0.7
+/// and 0.35 mm lines. Each block fits the frame of every GOST size, an upright A4's exactly.
 #[test]
 fn gost_forms_are_cell_for_cell_its_figures() {
     use solidcraft_kernel::api::Vec2;
@@ -586,6 +587,61 @@ fn gost_forms_are_cell_for_cell_its_figures() {
         let CellKind::Text(mass) = &form.cells.iter().find(|cell| cell.name == "mass").unwrap().kind else { panic!("mass shows text") };
         assert_eq!(mass.cap_mm, 3.5, "the mass value is as high as the scale beside it");
     }
+    let form = gost::form_2();
+    form.validate().unwrap();
+    assert_eq!((form.size_mm, form.outline_line_mm, form.cell_line_mm, form.cells.len()), (Vec2::new(185.0, 40.0), 0.5, 0.25, 46));
+    assert_eq!(tiled(&form), 185.0 * 40.0, "no gap and no overlap");
+    for (name, rect) in [
+        ("change_2_number", [-185.0, 35.0, -178.0, 40.0]),
+        ("change_1_date", [-130.0, 30.0, -120.0, 35.0]),
+        ("change_number_heading", [-185.0, 25.0, -178.0, 30.0]),
+        ("change_sheet_heading", [-178.0, 25.0, -168.0, 30.0]),
+        ("change_document_heading", [-168.0, 25.0, -145.0, 30.0]),
+        ("change_signature_heading", [-145.0, 25.0, -130.0, 30.0]),
+        ("change_date_heading", [-130.0, 25.0, -120.0, 30.0]),
+        ("developed_role", [-185.0, 20.0, -168.0, 25.0]),
+        ("developed_name", [-168.0, 20.0, -145.0, 25.0]),
+        ("developed_signature", [-145.0, 20.0, -130.0, 25.0]),
+        ("developed_date", [-130.0, 20.0, -120.0, 25.0]),
+        ("spare_role", [-185.0, 10.0, -168.0, 15.0]),
+        ("standards_check_role", [-185.0, 5.0, -168.0, 10.0]),
+        ("approved_role", [-185.0, 0.0, -168.0, 5.0]),
+        ("identification_number", [-120.0, 25.0, 0.0, 40.0]),
+        ("title", [-120.0, 0.0, -50.0, 25.0]),
+        ("letter_heading", [-50.0, 20.0, -35.0, 25.0]),
+        ("sheet_heading", [-35.0, 20.0, -20.0, 25.0]),
+        ("sheet_count_heading", [-20.0, 20.0, 0.0, 25.0]),
+        ("letter_1", [-50.0, 15.0, -45.0, 20.0]),
+        ("letter_2", [-45.0, 15.0, -40.0, 20.0]),
+        ("letter_3", [-40.0, 15.0, -35.0, 20.0]),
+        ("sheet", [-35.0, 15.0, -20.0, 20.0]),
+        ("sheet_count", [-20.0, 15.0, 0.0, 20.0]),
+        ("legal_owner", [-50.0, 0.0, 0.0, 15.0]),
+    ] {
+        assert_eq!(cell_at(&form, name), rect, "{name}");
+    }
+    for (name, caption) in [
+        ("change_number_heading", "Изм."),
+        ("change_sheet_heading", "Лист"),
+        ("change_document_heading", "№ докум."),
+        ("change_signature_heading", "Подп."),
+        ("change_date_heading", "Дата"),
+        ("developed_role", "Разраб."),
+        ("checked_role", "Пров."),
+        ("spare_role", ""),
+        ("standards_check_role", "Н.контр."),
+        ("approved_role", "Утв."),
+        ("letter_heading", "Лит."),
+        ("sheet_heading", "Лист"),
+        ("sheet_count_heading", "Листов"),
+    ] {
+        assert_eq!(words(&form, name), caption, "{name}");
+    }
+    for name in ["title", "legal_owner"] {
+        let CellKind::Text(text) = &form.cells.iter().find(|cell| cell.name == name).unwrap().kind else { panic!("{name} shows text") };
+        assert!(text.fit.wrap && text.fit.middle, "{name} is wrapped and centred up and down");
+    }
+    assert!(!form.cells.iter().any(|cell| cell.name == "material"), "Form 2 has no material cell");
     let form = gost::form_2a();
     form.validate().unwrap();
     assert_eq!((form.size_mm, form.outline_line_mm, form.cell_line_mm, form.cells.len()), (Vec2::new(185.0, 15.0), 0.5, 0.25, 18));
@@ -611,7 +667,7 @@ fn gost_forms_are_cell_for_cell_its_figures() {
         .chain([PaperSize::A3, PaperSize::A2, PaperSize::A1, PaperSize::A0].map(|size| (size, Orientation::Landscape)));
     for (size, orientation) in papers {
         let frame = gost::border().layout(&drawing_sheet::Sheet::standard(size, orientation)).unwrap();
-        for block in [gost::form_1(false), gost::form_2a()] {
+        for block in [gost::form_1(false), gost::form_2(), gost::form_2a()] {
             let placed = block.layout(&frame).unwrap();
             if size == PaperSize::A4 {
                 assert_eq!(placed.outline.min.x, frame.drawing_border.min.x, "A4: the block is as wide as the frame");
@@ -677,7 +733,7 @@ fn the_gost_frame_is_20_mm_on_the_left_and_5_elsewhere() {
 }
 
 /// A sheet's title block by name (`drawing.sheet.add` and `drawing.sheet.set`): the built-in, ISO 7200 and compact
-/// ISO blocks and GOST's Form 1 (a part's and an assembly's) and Form 2a. `BLOCK_NAMES` lists each name once.
+/// ISO blocks and GOST's Forms 1 (a part's and an assembly's), 2 and 2a. `BLOCK_NAMES` lists each name once.
 /// Another name is none.
 #[test]
 fn a_title_block_by_name() {
@@ -686,11 +742,12 @@ fn a_title_block_by_name() {
     assert_eq!(named_block("compact"), Some(title_block::compact_block()));
     assert_eq!(named_block("gost-form-1"), Some(gost::form_1(false)));
     assert_eq!(named_block("gost-form-1-assembly"), Some(gost::form_1(true)));
+    assert_eq!(named_block("gost-form-2"), Some(gost::form_2()));
     assert_eq!(named_block("gost-form-2a"), Some(gost::form_2a()));
-    for name in ["gost-form-2", "gost-form-1a", "GOST-form-1", "builtin", ""] {
+    for name in ["gost-form-2b", "gost-form-1a", "GOST-form-1", "builtin", ""] {
         assert_eq!(named_block(name), None, "{name}");
     }
-    assert_eq!(BLOCK_NAMES, ["built-in", "iso-7200", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2a"]);
+    assert_eq!(BLOCK_NAMES, ["built-in", "iso-7200", "compact", "gost-form-1", "gost-form-1-assembly", "gost-form-2", "gost-form-2a"]);
 }
 
 /// Every block a built-in template places can be named, so a panel shows its name, not Custom.

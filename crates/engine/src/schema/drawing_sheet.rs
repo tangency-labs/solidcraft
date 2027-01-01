@@ -206,8 +206,9 @@ pub struct SheetSettings {
     /// sits on the drawing border's lower-right corner and must fit inside it, `"built-in"` for the
     /// built-in block (170 x 45 mm), `"iso-7200"` for the 180 x 61 mm one with every ISO 7200 cell,
     /// `"compact"` for its lower 49 mm alone, `"gost-form-1"` for GOST 2.104's Form 1 (a part's),
-    /// `"gost-form-1-assembly"` for an assembly's Form 1 (without the material), `"gost-form-2a"` for
-    /// its Form 2a, or `null` for none.
+    /// `"gost-form-1-assembly"` for an assembly's Form 1 (without the material), `"gost-form-2"` for
+    /// its Form 2 (a text document's first sheet), `"gost-form-2a"` for its Form 2a, or `null` for
+    /// none.
     #[serde(default, deserialize_with = "title_block", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
     pub title_block: Option<Value>,

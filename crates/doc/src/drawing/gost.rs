@@ -1,12 +1,13 @@
-//! GOST (ESKD) sheet formats (#20015): GOST 2.104-2006's frame and its two drawing title blocks,
-//! Form 1 for a drawing's first sheet and Form 2a for its later ones, as values of geom's border and
-//! title block types. The GOST built-in templates ([`super::template::BUILT_INS`]) are made from them.
+//! GOST (ESKD) sheet formats (#20015): GOST 2.104-2006's frame and its title blocks, Form 1 for a
+//! drawing's first sheet, Form 2 for a text document's first sheet and Form 2a for their later
+//! sheets, as values of geom's border and title block types. The GOST built-in templates
+//! ([`super::template::BUILT_INS`]) are made from them.
 //!
 //! Every size is from the standard's figures (its text gives none): the frame 20 mm from the sheet's
-//! edge on the left, for binding, and 5 mm elsewhere; Form 1 185 x 55 mm and Form 2a 185 x 15 mm, so
-//! both are as wide as an upright A4's frame. The lines are GOST 2.303's: the outline and the frame a
-//! 0.5 mm main line, the thinnest it allows, and the lines inside a thin line half as wide. Only then
-//! does a 2.5 mm caption fit a 5 mm row on the outline by the cell text rule.
+//! edge on the left, for binding, and 5 mm elsewhere; Form 1 185 x 55 mm, Form 2 185 x 40 mm and Form
+//! 2a 185 x 15 mm, so all are as wide as an upright A4's frame. The lines are GOST 2.303's: the
+//! outline and the frame a 0.5 mm main line, the thinnest it allows, and the lines inside a thin line
+//! half as wide. Only then does a 2.5 mm caption fit a 5 mm row on the outline by the cell text rule.
 //!
 //! The figures draw some inner lines as main lines; a block has one inner width, so here they are all
 //! thin. The captions are written in Russian in the form's cells, set at GOST 2.304's sizes: 2.5 mm,
@@ -52,6 +53,9 @@ const SIGNATORIES: [(&str, &str); 6] = [
 ];
 /// A row of the left part.
 const ROW_MM: f64 = 5.0;
+/// Form 2's signatory rows, top to bottom, by name and graph 10's caption.
+const FORM_2_SIGNATORIES: [(&str, &str); 5] =
+    [("developed", "Разраб."), ("checked", "Пров."), ("spare", ""), ("standards_check", "Н.контр."), ("approved", "Утв.")];
 
 /// The built-in message of a caption cell of GOST 2.104's built-in forms, or none for a value,
 /// an empty cell or a caption the drawing types itself. The renderer prints that message in the
@@ -60,6 +64,7 @@ pub fn caption_message(cell: &str) -> Option<&'static str> {
     Some(match cell {
         "change_number_heading" => "drawing.paper.gost.change.number",
         "change_sheet_heading" | "sheet_heading" => "drawing.paper.cell.sheet",
+        "sheet_count_heading" => "drawing.paper.gost.sheets",
         "change_document_heading" => "drawing.paper.gost.change.document",
         "change_signature_heading" => "drawing.paper.gost.change.signature",
         "change_date_heading" => "drawing.paper.gost.date",
@@ -113,12 +118,19 @@ pub fn border() -> DrawingBorderProfile {
 
 /// Whether `block` is one of GOST 2.104's built-in forms.
 pub fn is_gost_block(block: Option<&TitleBlock>) -> bool {
-    block.is_some_and(|block| same_form(block, &form_1(false)) || same_form(block, &form_1(true)) || same_form(block, &form_2a()))
+    block.is_some_and(|block| {
+        same_form(block, &form_1(false)) || same_form(block, &form_1(true)) || same_form(block, &form_2()) || same_form(block, &form_2a())
+    })
 }
 
 /// Whether `block` is GOST 2.104's Form 1, a part's or an assembly's.
 pub fn is_form_1(block: &TitleBlock) -> bool {
     same_form(block, &form_1(false)) || same_form(block, &form_1(true))
+}
+
+/// Whether `block` is GOST 2.104's Form 2, for a text document's first or title sheet.
+pub fn is_form_2(block: &TitleBlock) -> bool {
+    same_form(block, &form_2())
 }
 
 /// A built-in form with cell contents, positions, labels and kinds unchanged: a logo or other
@@ -147,12 +159,12 @@ fn same_form(block: &TitleBlock, built: &TitleBlock) -> bool {
 }
 
 /// The title block a sheet added after `after` takes when no block is given: GOST 2.104's Form 2a
-/// for the later sheets of a GOST drawing whose first sheet has Form 1 on the GOST frame; none to
-/// keep the inherited block.
+/// for the later sheets of a GOST drawing or text document whose first sheet has Form 1 or Form 2 on
+/// the GOST frame; none to keep the inherited block.
 pub fn following_block(after: &Sheet) -> Option<TitleBlock> {
     let first = after.title_block.as_ref()?;
     let on_gost = after.border.as_ref().is_some_and(|profile| profile.gost_2_104);
-    (on_gost && is_form_1(first)).then(form_2a)
+    (on_gost && (is_form_1(first) || is_form_2(first))).then(form_2a)
 }
 
 fn field(source: Source, key: &str) -> Part {
@@ -263,6 +275,50 @@ pub fn form_1(assembly: bool) -> TitleBlock {
     TitleBlock { size_mm: Vec2::new(185.0, 55.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }
 }
 
+/// GOST 2.104's Form 2, for the first or title sheet of a text document: on the left the change table
+/// (two rows and its heading) over five signatory rows, each a role, a name, a signature and a date;
+/// on the right graphs 2 (the designation, the drawing's number), 1 (the name, the component's), 4
+/// (the letter, three cells), 7 and 8 (the sheet and the count, each under its caption) and 9 (the
+/// organisation). It has no material cell. The developer's name and date and the checker's name come
+/// from the newest revision; the other entries start empty, to be typed.
+pub fn form_2() -> TitleBlock {
+    use HAlign::{Centre, Left};
+    use Source::{Component, Drawing, Revision, Sheet};
+    let mut cells = change_table(2, 30.0);
+    let reads = |row: &str, column: &str| match (row, column) {
+        ("developed", "name") => vec![field(Revision, "designer")],
+        ("developed", "date") => vec![field(Revision, "date")],
+        ("checked", "name") => vec![field(Revision, "checker")],
+        _ => Vec::new(),
+    };
+    for (at, (row, role)) in FORM_2_SIGNATORIES.into_iter().enumerate() {
+        let y1 = 25.0 - at as f64 * ROW_MM;
+        let (y0, x) = (y1 - ROW_MM, COLUMNS);
+        cells.push(cell(format!("{row}_role"), [x[0], y0, x[2], y1], SMALL_MM, Left, Fit::default(), typed(role)));
+        for (column, x0, x1) in [("name", x[2], x[3]), ("signature", x[3], x[4]), ("date", x[4], x[5])] {
+            cells.push(cell(format!("{row}_{column}"), [x0, y0, x1, y1], SMALL_MM, Left, Fit::default(), reads(row, column)));
+        }
+    }
+    let centred = Fit { wrap: true, middle: true, ..Fit::default() };
+    let mut right = vec![
+        cell("identification_number".into(), [-120.0, 25.0, 0.0, 40.0], 5.0, Centre, Fit::default(), vec![field(Drawing, "number")]),
+        cell("title".into(), [-120.0, 0.0, -50.0, 25.0], 5.0, Centre, centred, vec![field(Component, "name")]),
+        caption("letter_heading".into(), [-50.0, 20.0, -35.0, 25.0], SMALL_MM, "Лит."),
+        caption("sheet_heading".into(), [-35.0, 20.0, -20.0, 25.0], SMALL_MM, "Лист"),
+        caption("sheet_count_heading".into(), [-20.0, 20.0, 0.0, 25.0], SMALL_MM, "Листов"),
+    ];
+    for (letter, x0) in [(1, -50.0), (2, -45.0), (3, -40.0)] {
+        right.push(caption(format!("letter_{letter}"), [x0, 15.0, x0 + 5.0, 20.0], SMALL_MM, ""));
+    }
+    right.extend([
+        cell("sheet".into(), [-35.0, 15.0, -20.0, 20.0], SMALL_MM, Centre, Fit::default(), vec![field(Sheet, "number")]),
+        cell("sheet_count".into(), [-20.0, 15.0, 0.0, 20.0], SMALL_MM, Centre, Fit::default(), vec![field(Sheet, "count")]),
+        cell("legal_owner".into(), [-50.0, 0.0, 0.0, 15.0], 3.5, Centre, centred, vec![field(Drawing, "organization")]),
+    ]);
+    cells.extend(right);
+    TitleBlock { size_mm: Vec2::new(185.0, 40.0), outline_line_mm: MAIN_LINE_MM, cell_line_mm: THIN_LINE_MM, cells }
+}
+
 /// GOST 2.104's Form 2a, for a drawing's later sheets: the change table (two rows and its heading) on
 /// the left, graph 2 (the designation, the drawing's number) and graph 7 (the sheet, under its
 /// caption) on the right.
@@ -297,6 +353,11 @@ mod tests {
         let mut sheet = (*template.sheets[0]).clone();
         sheet.title_block = Some(form1);
         assert_eq!(following_block(&sheet), Some(form_2a()), "a later sheet still follows a logo-bearing Form 1");
+        let form2 = with_logo(form_2());
+        assert!(is_form_2(&form2));
+        assert!(is_gost_block(Some(&form2)));
+        sheet.title_block = Some(form2);
+        assert_eq!(following_block(&sheet), Some(form_2a()), "a later sheet still follows a logo-bearing Form 2");
         assert!(is_gost_block(Some(&with_logo(form_2a()))));
 
         // A structural customization is still not mistaken for a built-in form.

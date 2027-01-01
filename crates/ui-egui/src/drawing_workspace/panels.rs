@@ -1503,6 +1503,7 @@ pub(super) fn named_label(name: &str) -> &'static str {
         "compact" => tr!("ui.drawing_panel.block_180x49"),
         "gost-form-1" => tr!("ui.drawing_panel.gost_form_1"),
         "gost-form-1-assembly" => tr!("ui.drawing_panel.gost_form_1_assembly"),
+        "gost-form-2" => tr!("ui.drawing_panel.gost_form_2"),
         "gost-form-2a" => tr!("ui.drawing_panel.gost_form_2a"),
         _ => tr!("ui.graphics_custom"),
     }
@@ -1518,6 +1519,7 @@ fn label_if_named(block: &TitleBlock) -> Option<&'static str> {
         BuiltInBlock::Compact => named_label("compact"),
         BuiltInBlock::GostForm1 => named_label("gost-form-1"),
         BuiltInBlock::GostForm1Assembly => named_label("gost-form-1-assembly"),
+        BuiltInBlock::GostForm2 => named_label("gost-form-2"),
         BuiltInBlock::GostForm2a => named_label("gost-form-2a"),
     })
 }
