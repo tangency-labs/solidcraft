@@ -19,7 +19,12 @@
 //! extreme inside a tolerance is found as well as one at its ends. The division stops at a
 //! documented amount of work, and what is not proved by then is reported as not proved.
 //!
+//! [`Chain::project`] gives the signed linear equation near a working position, in terms of
+//! the physical inputs that drive the chain. It gives no bound on the nonlinear remainder.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
+
+pub mod projection;
 
 use std::collections::BinaryHeap;
 
@@ -30,6 +35,8 @@ use crate::interval::{Ivl, cmax, cmin, round_up, sin_cos_certified};
 use crate::path::rotate_about;
 use crate::rigid::Rigid3;
 use crate::values::UnitVec3;
+
+pub mod round_pin;
 
 /// The most links a chain may have.
 pub const MAX_LINKS: usize = 256;
@@ -750,12 +757,143 @@ impl Chain {
 
 #[cfg(test)]
 mod tests {
+    use super::projection::{Coordinate, ProjectionError, Unit};
     use super::*;
     use std::f64::consts::{FRAC_PI_2, PI};
 
     const X: UnitVec3 = UnitVec3::X;
     const Y: UnitVec3 = UnitVec3::Y;
     const Z: UnitVec3 = UnitVec3::Z;
+
+    #[test]
+    fn round_pin_seating_selects_a_position_without_narrowing_the_travel() {
+        use round_pin::{Location, Seating, locate};
+
+        let limits = Ivl::new(-0.05, 0.05);
+        for (rule, expected) in [
+            (Seating::Free, None),
+            (Seating::Centered, Some(0.0)),
+            (Seating::PositiveStop, Some(0.1)),
+            (Seating::NegativeStop, Some(-0.1)),
+        ] {
+            let Location::Fits { travel, seated } = locate(9.8, 10.0, rule, limits).unwrap() else {
+                panic!("the pin fits with 0.2 mm diametral clearance");
+            };
+            // Half a rounding step of the 9.8 mm input is less than 1e-15 mm.
+            assert!((travel.range.lo + 0.1).abs() < 1e-15);
+            assert!((travel.range.hi - 0.1).abs() < 1e-15);
+            assert!(!travel.within_limits);
+            match expected {
+                None => assert_eq!(seated, None),
+                Some(x) => {
+                    let at = seated.expect("the rule selects a position");
+                    assert!((at.range.lo - x).abs() < 1e-15 && (at.range.hi - x).abs() < 1e-15);
+                    assert_eq!(at.within_limits, rule == Seating::Centered);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_pin_offsets_feed_the_same_shift_in_a_placement_chain() {
+        use round_pin::{Location, Seating, locate};
+
+        // A feature 20 mm from the pin must lie at least 20 mm from the bore centre.
+        let limits = Ivl::new(0.0, f64::INFINITY);
+        let Location::Fits {
+            travel,
+            seated: Some(stop),
+        } = locate(9.75, 10.0, Seating::PositiveStop, limits).unwrap()
+        else {
+            panic!("the pin can reach its positive stop");
+        };
+        assert!(stop.within_limits && !travel.within_limits);
+        let feature = chain(&[shift(X, 0), shift(X, 1)], 2);
+        let check = |offset| {
+            feature.verdict(
+                Measure::Along(X),
+                &[offset, Ivl::from(20.0)],
+                Ivl::new(20.0, f64::INFINITY),
+                Search::default(),
+            )
+        };
+        assert!(matches!(check(stop.range), Ok(Verdict::Within(_))));
+        assert!(matches!(check(travel.range), Ok(Verdict::Outside { .. })));
+    }
+
+    #[test]
+    fn round_pin_distinguishes_zero_clearance_from_interference_and_bad_input() {
+        use round_pin::{Location, Offset, Refusal, Seating, locate};
+
+        let zero = Ivl::from(0.0);
+        let fixed = Offset {
+            range: zero,
+            within_limits: true,
+        };
+        assert_eq!(
+            locate(10.0, 10.0, Seating::PositiveStop, zero),
+            Ok(Location::Fits {
+                travel: fixed,
+                seated: Some(fixed)
+            })
+        );
+        assert_eq!(
+            locate(10.1, 10.0, Seating::Centered, zero),
+            Ok(Location::Interference)
+        );
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                locate(bad, 10.0, Seating::Free, zero),
+                Err(Refusal::Diameter)
+            );
+            assert_eq!(
+                locate(9.8, bad, Seating::Free, zero),
+                Err(Refusal::Diameter)
+            );
+        }
+        for bad in [Ivl::new(1.0, 0.0), Ivl::from(f64::NAN)] {
+            assert_eq!(locate(9.8, 10.0, Seating::Free, bad), Err(Refusal::Limits));
+        }
+    }
+
+    #[test]
+    fn round_pin_checks_inclusive_limits_without_rounding_away_clearance() {
+        use round_pin::{Location, Seating, locate};
+
+        let limits = Ivl::new(-0.125, 0.125);
+        let Location::Fits { travel, .. } = locate(9.75, 10.0, Seating::Free, limits).unwrap()
+        else {
+            panic!("both stops are on the limits");
+        };
+        assert_eq!(travel.range, limits);
+        assert!(travel.within_limits);
+
+        // 1 - 2^-55 rounds to 1. The positive stop falls just short of 0.5 mm.
+        let Location::Fits {
+            seated: Some(at), ..
+        } = locate(
+            f64::EPSILON / 8.0,
+            1.0,
+            Seating::PositiveStop,
+            Ivl::from(0.5),
+        )
+        .unwrap()
+        else {
+            panic!("the pin can reach its positive stop");
+        };
+        assert_eq!(at.range, Ivl::new(crate::interval::next_down(0.5), 0.5));
+        assert!(!at.within_limits);
+
+        // The smallest positive diametral clearance halves to less than one f64 step.
+        let step = f64::from_bits(1);
+        let Location::Fits { travel, .. } =
+            locate(step, 2.0 * step, Seating::Free, Ivl::from(0.0)).unwrap()
+        else {
+            panic!("a smaller pin fits");
+        };
+        assert_eq!(travel.range, Ivl::new(-step, step));
+        assert!(!travel.within_limits);
+    }
 
     fn shift(axis: UnitVec3, input: usize) -> Link {
         Link::Shift { axis, input }
@@ -817,6 +955,177 @@ mod tests {
         for (effect, exact) in along_x.by_input.iter().zip([1.0, -4.0, 0.0]) {
             assert!((effect.mid() - exact).abs() < 1e-14, "{effect:?}: {exact}");
         }
+    }
+
+    fn coordinate(id: &str, unit: Unit, value: f64) -> Coordinate<&str> {
+        Coordinate {
+            id,
+            unit,
+            value,
+            scale: 1.0,
+        }
+    }
+
+    #[test]
+    fn projection_keeps_the_two_arms_and_the_turn_in_their_own_units() {
+        let arms = two_arms();
+        let at = [
+            coordinate("first", Unit::Millimetre, 3.0),
+            coordinate("knee", Unit::Radian, FRAC_PI_2),
+            coordinate("second", Unit::Millimetre, 4.0),
+        ];
+        let line = arms.project(Measure::Distance, &at).unwrap();
+        let reading = arms
+            .effects(Measure::Distance, &at.map(|c| c.value))
+            .unwrap();
+        assert_eq!(line.value, reading.value);
+        assert_holds(line.value, 5.0, 1e-13);
+        // 5 - (0.6 × 3 + 0.8 × 4 - 2.4 × π/2) = 1.2π mm.
+        assert_holds(line.constant, 1.2 * PI, 1e-12);
+        assert_eq!(line.terms.len(), 3);
+        let mut sum = line.constant;
+        for ((term, input), slope) in line.terms.iter().zip(at).zip([0.6, -2.4, 0.8]) {
+            assert_eq!(
+                (term.id, term.unit, term.at),
+                (input.id, input.unit, input.value)
+            );
+            assert_holds(term.coefficient, slope, 1e-13);
+            sum = sum.add_ulp(term.coefficient.mul_ulp(Ivl::from(term.at)));
+        }
+        assert_holds(sum, 5.0, 1e-12);
+        let evaluate = |angle: f64| {
+            line.evaluate(|&id, unit| match (id, unit) {
+                ("second", Unit::Millimetre) => Some(4.0),
+                ("knee", Unit::Radian) => Some(angle.to_radians()),
+                ("first", Unit::Millimetre) => Some(3.0),
+                _ => None,
+            })
+        };
+        assert_eq!(evaluate(90.0), Some(reading.value));
+        assert_holds(evaluate(91.0).unwrap(), 5.0 - 2.4 * PI / 180.0, 1e-12);
+    }
+
+    #[test]
+    fn projection_counts_a_shared_input_once_and_keeps_the_reference_offset() {
+        let wall = Link::Fixed(Rigid3 {
+            shift: Vec3::X * 7.0,
+            ..Rigid3::IDENTITY
+        });
+        let path = chain(
+            &[wall, shift(X, 0), shift(-X, 0), shift(X, 1), shift(X, 2)],
+            3,
+        );
+        let inside = coordinate("inside", Unit::Millimetre, 12.0);
+        let width = coordinate("width", Unit::Millimetre, 12.0);
+        // The shared interior dimension cancels. The same width drives two
+        // coordinates, one to the far wall and one back to the midplane.
+        let at = [
+            inside,
+            width,
+            Coordinate {
+                scale: -0.5,
+                ..width
+            },
+        ];
+        for (axis, sign) in [(X, 1.0), (-X, -1.0)] {
+            let measure = Measure::Along(axis);
+            let line = path.project(measure, &at).unwrap();
+            assert_eq!(line.terms.len(), 2);
+            assert_eq!(line.terms[0].id, "inside");
+            assert_holds(line.terms[0].coefficient, 0.0, 1e-13);
+            assert_eq!(line.terms[1].id, "width");
+            assert_holds(line.terms[1].coefficient, 0.5 * sign, 1e-13);
+            assert_holds(line.constant, 7.0 * sign, 1e-12);
+            for w in [12.0, 12.2] {
+                let original = path.effects(measure, &[12.0, w, -w / 2.0]).unwrap();
+                let projected = line
+                    .evaluate(|&id, _| match id {
+                        "width" => Some(w),
+                        "inside" => Some(12.0),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_holds(original.value, sign * (7.0 + w / 2.0), 1e-12);
+                assert_holds(projected, sign * (7.0 + w / 2.0), 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn projection_follows_the_working_position_of_a_tilting_arm() {
+        // A right-handed turn about Y carries X towards -Z.
+        let arm = chain(&[turn(Y, 0), shift(X, 1)], 2);
+        for (angle, slope, height) in [(0.0, -100.0, 0.0), (FRAC_PI_2, 0.0, -100.0)] {
+            let at = [
+                coordinate("pitch", Unit::Radian, angle),
+                coordinate("arm", Unit::Millimetre, 100.0),
+            ];
+            let measure = Measure::Along(Z);
+            let values = [angle, 100.0];
+            let line = arm.project(measure, &at).expect("projection");
+            let original = arm.effects(measure, &values).expect("effects");
+            let end = arm.placements(&values).expect("placements")[1].shift;
+            let projected = line
+                .evaluate(|&id, _| match id {
+                    "pitch" => Some(angle),
+                    "arm" => Some(100.0),
+                    _ => None,
+                })
+                .expect("both physical inputs");
+            // At the working position the projection must preserve both original bounds.
+            assert_eq!(projected, original.value);
+            assert!(projected.lo <= end.z && end.z <= projected.hi);
+            assert!((end.z - height).abs() < 1e-12);
+            assert!((line.terms[0].coefficient.mid() - slope).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn projection_refuses_an_undefined_direction_and_inconsistent_inputs() {
+        let size = coordinate("size", Unit::Millimetre, 2.0);
+        let path = chain(&[shift(X, 0), shift(-X, 1)], 2);
+        assert_eq!(
+            path.project(Measure::Distance, &[size, size]),
+            Err(ProjectionError::Chain(ChainError::NoDirection))
+        );
+        let along = Measure::Along(X);
+        let line = path.project(along, &[size, size]).unwrap();
+        assert_eq!(line.terms.len(), 1);
+        assert_holds(line.terms[0].coefficient, 0.0, 1e-13);
+        assert_eq!(line.evaluate(|_, _| None), None);
+        assert_eq!(line.evaluate(|_, _| Some(f64::NAN)), None);
+        assert_eq!(
+            path.project(along, &[size, Coordinate { value: 3.0, ..size }]),
+            Err(ProjectionError::ConflictingInput(1))
+        );
+        let mixed = chain(&[shift(X, 0), turn(Z, 0)], 1);
+        assert_eq!(
+            mixed.project(along, &[size]),
+            Err(ProjectionError::WrongUnit(0))
+        );
+        assert!(matches!(
+            path.project(along, &[size]),
+            Err(ProjectionError::Chain(ChainError::InputCount { .. }))
+        ));
+        let bad = Coordinate {
+            scale: f64::INFINITY,
+            ..size
+        };
+        assert_eq!(
+            path.project(along, &[size, bad]),
+            Err(ProjectionError::Chain(ChainError::BadInput(1)))
+        );
+        // Both coordinates are finite at zero, but their summed slope overflows.
+        let twice = chain(&[shift(X, 0), shift(X, 1)], 2);
+        let scaled = Coordinate {
+            value: 0.0,
+            scale: f64::MAX,
+            ..size
+        };
+        assert_eq!(
+            twice.project(along, &[scaled, scaled]),
+            Err(ProjectionError::Chain(ChainError::NotFinite))
+        );
     }
 
     /// 100 cos a over ±1°: the highest is 100 at a = 0, inside; the lowest is 100 cos 1° at an end.

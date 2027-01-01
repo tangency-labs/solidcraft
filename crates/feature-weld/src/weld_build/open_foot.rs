@@ -6,7 +6,7 @@
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::Vec3;
 
-use super::{FilletPick, TOUCH, around_foot, dot, joint_faces, on_face, side_joint, vadd, vscale, vsub, vunit};
+use super::{FilletPick, OFF_JOINT, TOUCH, around_foot, distance_within, dot, joint_faces, on_face, side_joint, vadd, vscale, vsub, vunit};
 
 type P3 = [f64; 3];
 
@@ -67,6 +67,53 @@ pub(super) fn level_edges(body: &Body, m: P3, floor: P3) -> Vec<LevelEdge> {
         .collect()
 }
 
+/// Whether the straight edge `edge` of `body`, on a flat foot, is the wall of an opening through a rounded side
+/// of it (a cable hole in a tube, B35-10): the part goes on over the opening there, and at the other end of the
+/// rounded side too. A wall with nothing over it, the end of a half shell, is a side of the foot.
+pub(super) fn opens_round_side(body: &Body, edge: usize) -> bool {
+    let edges = body.edge_faces_and_points();
+    let ends = |e: usize| edges.get(e).and_then(|(_, pts)| Some([*pts.first()?, *pts.last()?].map(|p| [p.x, p.y, p.z])));
+    let straight = |e: usize| edges.get(e).is_some_and(|(_, pts)| pts.len() == 2);
+    let on = |e: usize, foot: u32| edges.get(e).is_some_and(|(fs, _)| fs.contains(&foot));
+    let covered = |e: usize, foot: u32, down: P3| {
+        let wall = edges.get(e).and_then(|(fs, _)| fs.iter().copied().find(|&f| f != foot));
+        let (Some(wall), Some([a, b])) = (wall, ends(e)) else { return false };
+        let mid = vscale(vadd(a, b), 0.5);
+        let Some((_, n)) = on_face(body, wall as usize, mid, TOUCH) else { return false };
+        let Some(off) = vunit(vsub(n, vscale(down, dot(n, down)))) else { return false };
+        let from = vadd(mid, vscale(vsub(off, down), TOUCH));
+        body.face_hits_by_ray(from, vscale(down, -1.0)).is_ok_and(|hits| !hits.is_empty())
+    };
+    let (true, Some(own), Some((feet, _))) = (straight(edge), ends(edge), edges.get(edge)) else { return false };
+    feet.iter().any(|&foot| {
+        let Some(down) = body.face_plane_normal(foot as usize).ok().flatten().map(|n| n.value) else { return false };
+        // where the rounded sides that start at this wall end (one may be stored in several arcs)
+        let arcs: Vec<[P3; 2]> = (0..edges.len()).filter(|&k| !straight(k) && on(k, foot)).filter_map(&ends).collect();
+        let mut far = own.to_vec();
+        let mut i = 0;
+        while let Some(&p) = far.get(i) {
+            for &[a, b] in &arcs {
+                let next = if near(a, p) {
+                    b
+                } else if near(b, p) {
+                    a
+                } else {
+                    continue;
+                };
+                if !far.iter().any(|&q| near(q, next)) {
+                    far.push(next);
+                }
+            }
+            i += 1;
+        }
+        let opening = |q: P3| {
+            (0..edges.len())
+                .any(|k| k != edge && straight(k) && on(k, foot) && ends(k).is_some_and(|e| e.iter().any(|&p| near(p, q))) && covered(k, foot, down))
+        };
+        covered(edge, foot, down) && far.into_iter().skip(2).any(opening)
+    })
+}
+
 /// Whether edge `k` of a foot's `edges` (each its side face and its ends) is the wall of an opening
 /// through a side of the foot: it runs into the part from where an edge of that side stops, and the side
 /// has another edge further on in line, past the opening it stands over.
@@ -92,21 +139,81 @@ pub(super) fn crosses(body: &Body, edges: &[(usize, [P3; 2])], k: usize) -> bool
     })
 }
 
-/// The joints all around the foot at joint `pick`, one for each of its sides, and, where the weld
-/// cannot close round it, how many of its sides have no corner. `None` where the joint has no foot, or
-/// no two of its sides left meet at a corner (a bead a side, laid by the caller).
-pub(super) fn round(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64) -> Option<(Vec<FilletPick>, Option<usize>)> {
-    let closed = around_foot(pick, parts);
-    match left(pick, parts, reach, closed.is_some()) {
-        Some((picks, bare)) => Some((picks, Some(bare))),
-        None => closed.map(|picks| (picks, None)),
-    }
+/// The joints all around a foot.
+pub(super) struct Round {
+    /// One for each of its sides, or for each side left.
+    pub(super) picks: Vec<FilletPick>,
+    /// Where the weld cannot close round it, how many of its sides have no corner or no room for one.
+    pub(super) bare: Option<usize>,
+    /// Of those, the ones with no room at a corner alone: each may have a bead of its own.
+    pub(super) short: Vec<FilletPick>,
 }
 
-/// The joints of the sides left of a foot that is not closed, and how many sides have none. `closes`:
-/// its edges close a loop, each with a joint. `None` for such a foot with no opening, and where another
-/// foot of the part ends within `reach` of this one (walls apart at a notched corner under one lid, WS6).
-fn left(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64, closes: bool) -> Option<(Vec<FilletPick>, usize)> {
+/// The joints all around the foot at joint `pick`, for legs of `reach`. `None` where the joint has no foot,
+/// or no two of its sides left meet at a corner (a bead a side, laid by the caller).
+pub(super) fn round(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64) -> Option<Round> {
+    let closed = around_foot(pick, parts);
+    left(pick, parts, reach, closed.is_some()).or_else(|| closed.map(|picks| Round { picks, bare: None, short: Vec::new() }))
+}
+
+/// The joint at the side of part `part` rising from `edge` of its foot, on a floor of normal `m`: looked for
+/// at its middle, then along it (over a hole in the floor, or where the side runs off it).
+pub(super) fn joint_at(parts: &[(&str, &Body)], part: usize, edge: &LevelEdge, m: P3) -> Option<FilletPick> {
+    let (_, side, [a, b], mid, pts) = edge;
+    let place = |t: f64| if pts.len() == 2 { vadd(*a, vscale(vsub(*b, *a), t)) } else { pts[(t * (pts.len() - 1) as f64) as usize] };
+    std::iter::once(*mid).chain(PLACES.map(place)).find_map(|p| side_joint(parts, part, *side, p, m))
+}
+
+/// Which of the sides `taken` of a foot of part `part` have no room for a leg at one of their corners, though
+/// the foot stands on its floor all round: the floor's edge runs past at a slant, or is notched there. The
+/// kernel's ring takes the size that fits its narrowest corner, a tenth of a millimetre there. A floor's edge
+/// nearer than `OFF_JOINT` counts as flush, as it does all along a side ([`side_joint`]); the next side
+/// goes with it where the slant cuts off the end of its bead.
+fn short(parts: &[(&str, &Body)], part: usize, edges: &[LevelEdge], taken: &[usize], m: P3, leg: f64) -> Vec<usize> {
+    let off_floor = |p: P3| !parts.iter().enumerate().any(|(i, (_, other))| i != part && distance_within(other, p, TOUCH) <= TOUCH);
+    // (a rounded side has its corners on it: they are the kernel's)
+    let out = |k: usize| {
+        let (_, side, _, mid, pts) = &edges[k];
+        let (_, n) = on_face(parts[part].1, *side, *mid, TOUCH).filter(|_| pts.len() == 2)?;
+        vunit(vsub(n, vscale(m, dot(n, m))))
+    };
+    let outs: Vec<(usize, P3)> = taken.iter().filter_map(|&k| Some((k, out(k)?))).collect();
+    // no floor `by` out from side `k` at its end `c`, `inward` along it from there
+    let bare = |&(k, out): &(usize, P3), c: P3, by: f64, inward: f64| {
+        let half = vsub(edges[k].3, c);
+        let share = (inward / dot(half, half).sqrt().max(SAME)).min(1.0);
+        off_floor(vadd(vadd(c, vscale(half, share)), vscale(out, by)))
+    };
+    let mut found = Vec::new();
+    for side in &outs {
+        for c in edges[side.0].2 {
+            if !bare(side, c, OFF_JOINT, 0.0) {
+                continue;
+            }
+            let next = outs.iter().find(|next| next.0 != side.0 && edges[next.0].2.iter().any(|&p| near(p, c)));
+            // (the floor's edge crosses the other side of the corner: that bead ends there, as past any edge)
+            // (a corner on the floor whose two sides are alike, the floor clipped evenly there: one gives way,
+            // or each would leave it to the other)
+            let gives_way = |next: &(usize, P3)| {
+                let (own, other) = (bare(side, c, leg, leg), bare(next, c, leg, leg));
+                if own == other && !off_floor(c) { side.0 > next.0 } else { other || !own }
+            };
+            if next.is_some_and(|next| bare(next, c, OFF_JOINT, 0.0) && gives_way(next)) {
+                continue;
+            }
+            found.push(side.0);
+            found.extend(next.filter(|next| bare(next, c, leg, 0.0)).map(|next| next.0));
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// The joints of the sides left of a foot that is not closed. `closes`: its edges close a loop, each with a
+/// joint. `None` for such a foot with no opening and room at every corner, and where another foot of the
+/// part ends within `reach` of this one (walls apart at a notched corner under one lid, WS6).
+fn left(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64, closes: bool) -> Option<Round> {
     let (pair, on) = joint_faces(pick, parts)?;
     for wall in [0, 1] {
         let ((part, side, _), m) = (on[wall], on[1 - wall].2);
@@ -115,7 +222,7 @@ fn left(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64, closes: bool) ->
         let Some(start) = edges.iter().position(|e| e.1 == side) else { continue };
         let lines: Vec<(usize, [P3; 2])> = edges.iter().map(|e| (e.1, e.2)).collect();
         let opening: Vec<bool> = (0..edges.len()).map(|k| crosses(body, &lines, k)).collect();
-        if opening[start] || (closes && !opening.contains(&true)) {
+        if opening[start] {
             return None;
         }
         let ends_near = |j: usize, k: usize, by: f64| edges[j].2.iter().any(|&p| edges[k].2.iter().any(|&q| dot(vsub(p, q), vsub(p, q)) <= by * by));
@@ -132,19 +239,16 @@ fn left(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64, closes: bool) ->
             }
             i += 1;
         }
-        if closes && !(0..edges.len()).any(|j| opening[j] && taken.iter().any(|&k| meet(j, k))) {
+        let short = if closes { short(parts, part, &edges, &taken, m, reach) } else { Vec::new() };
+        if closes && short.is_empty() && !(0..edges.len()).any(|j| opening[j] && taken.iter().any(|&k| meet(j, k))) {
             return None;
         }
         let other_foot = |j: usize| !taken.iter().any(|&k| edges[k].0 == edges[j].0);
         if (0..edges.len()).any(|j| other_foot(j) && taken.iter().any(|&k| ends_near(j, k, reach))) {
             return None;
         }
-        let joint = |k: usize| {
-            let (_, side, [a, b], mid, pts) = &edges[k];
-            let place = |t: f64| if pts.len() == 2 { vadd(*a, vscale(vsub(*b, *a), t)) } else { pts[(t * (pts.len() - 1) as f64) as usize] };
-            std::iter::once(*mid).chain(PLACES.map(place)).find_map(|p| side_joint(parts, part, *side, p, m))
-        };
-        let joints: Vec<(usize, Option<FilletPick>)> = taken.iter().map(|&k| (k, joint(k))).collect();
+        let joint = |k: usize| joint_at(parts, part, &edges[k], m);
+        let joints: Vec<(usize, Option<FilletPick>)> = taken.iter().map(|&k| (k, joint(k).filter(|_| !short.contains(&k)))).collect();
         let laid: Vec<usize> = joints.iter().filter(|(_, joint)| joint.is_some()).map(|(k, _)| *k).collect();
         if !laid.iter().any(|&j| laid.iter().any(|&k| j != k && edges[j].1 != edges[k].1 && meet(j, k))) {
             return None;
@@ -163,7 +267,8 @@ fn left(pick: &FilletPick, parts: &[(&str, &Body)], reach: f64, closes: bool) ->
                 None => bare.push(edges[k].1),
             }
         }
-        return Some((picks, bare.len()));
+        let short = short.into_iter().filter_map(joint).collect();
+        return Some(Round { picks, bare: Some(bare.len()), short });
     }
     None
 }

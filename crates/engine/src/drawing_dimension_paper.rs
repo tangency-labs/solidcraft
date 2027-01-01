@@ -24,6 +24,7 @@ use solidcraft_doc::drawing::dimension::{
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
+use solidcraft_feature_drawing::round_gap;
 use solidcraft_geom::drawing_break::BreakMap;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::annotate::{ArrowShape, DOT_PER_LINE_WIDTH, EndStyle, Terminator};
@@ -131,17 +132,26 @@ pub struct ViewShape<'a> {
 
 /// Whether a dimension of `kind` is laid out from its view's lines ([`ViewShape::lines`]): an ordinate
 /// set's leaders keep clear of them, and a linear, length, flat length, chain or baseline dimension's extension
-/// lines start past a visible edge in line with them ([`Edges`]). What a dimension laid out alone reads
+/// lines start past a visible edge in line with them ([`Edges`]), and theirs, a face's, a silhouette's
+/// or a cylinder's past the round there ([`passes_rounds`]). What a dimension laid out alone reads
 /// its view for, so it is laid out as its sheet lays it out.
 pub(crate) fn reads_view_lines(kind: &DimensionKind) -> bool {
+    matches!(kind, DimensionKind::Ordinate { .. }) || passes_rounds(kind)
+}
+
+/// Whether the extension lines of a dimension of `kind` start past the round of a rounded corner
+/// ([`Edges::past_rounds`]).
+fn passes_rounds(kind: &DimensionKind) -> bool {
     matches!(
         kind,
-        DimensionKind::Ordinate { .. }
-            | DimensionKind::Linear { .. }
+        DimensionKind::Linear { .. }
             | DimensionKind::Length { .. }
             | DimensionKind::FlatLength { .. }
             | DimensionKind::Chain { .. }
             | DimensionKind::Baseline { .. }
+            | DimensionKind::Faces { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Cylinder { .. }
     )
 }
 
@@ -178,13 +188,41 @@ impl<'a> Edges<'a> {
     /// past the end of them nearer its dimension line, so it is never drawn over an edge. None where
     /// no visible edge is in line, or the view's lines aren't known.
     fn reach(self, p: Vec2, across: Vec2) -> Option<(Vec2, Vec2)> {
+        let (a, b) = in_line_reach(self.turn.on(p), self.turn.on(across), &self.strokes()?)?;
+        Some((self.turn.back(a), self.turn.back(b)))
+    }
+
+    /// The visible edges' strokes, as drawn on paper.
+    fn strokes(self) -> Option<impl Iterator<Item = &'a Seg2> + Clone> {
         let visible = move |item: &'a Item| match item {
             Item::Stroke { path, width_mm, pattern: None, .. } if self.is_edge(*width_mm) => Some(path),
             _ => None,
         };
-        let strokes = self.lines?.items.iter().filter_map(visible).flatten();
-        let (a, b) = in_line_reach(self.turn.on(p), self.turn.on(across), &strokes)?;
-        Some((self.turn.back(a), self.turn.back(b)))
+        Some(self.lines?.items.iter().filter_map(visible).flatten())
+    }
+
+    /// `piece` with each extension line starting past the round its edge runs into, where the outline
+    /// has moved a gap of `sizes` aside (#44296). An end is as it was where the dimension line runs beside
+    /// its round, which would leave no extension line there.
+    fn past_rounds(self, piece: Piece, sizes: &DimSizes) -> Piece {
+        let DimFrame::Linear { p0, p1, dir } = piece.frame else { return piece };
+        let Some(strokes) = self.strokes() else { return piece };
+        let across = self.turn.on(dir.perp());
+        let [first, second] = piece.reach;
+        let [past_first, past_second] = [(p0, first), (p1, second)].map(|(p, reach)| {
+            let (a, b) = reach.unwrap_or((p, p));
+            round_gap::past_rounds((self.turn.on(a), self.turn.on(b)), across, &strokes, sizes.gap)
+                .map(|(a, b)| (self.turn.back(a), self.turn.back(b)))
+                .or(reach)
+        });
+        let lines = |reach| dim_layout_sized(&piece.frame, piece.at, sizes, piece.text.half, reach).extensions;
+        let before = lines(piece.reach);
+        // Each end tried with the other as it was: one that would lose its line doesn't hold the other back.
+        let reach = [
+            if lines([past_first, second]) < before { first } else { past_first },
+            if lines([first, past_second]) < before { second } else { past_second },
+        ];
+        Piece { reach, ..piece }
     }
 }
 
@@ -489,7 +527,9 @@ pub(crate) fn laid_out(
         } else {
             Vec::new()
         };
+        let rounds = passes_rounds(&dimension.kind) && !dimension.extension_beside_round;
         for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &set, text, text_height_mm)? {
+            let piece = if rounds { edges.past_rounds(piece, &sizes) } else { piece };
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let swapped = piece.swapped;
             let half = piece.text.half;

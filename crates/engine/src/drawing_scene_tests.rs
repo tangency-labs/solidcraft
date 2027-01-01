@@ -267,6 +267,7 @@ fn labels(record: &Sheet) -> Set {
             show_units: false,
             alternate_unit: None,
             number: Default::default(),
+            marker: solidcraft_doc::display_units::DecimalMarker::Point,
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
@@ -4370,6 +4371,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 first_end: None,
                 second_end: None,
                 extension_from_point: false,
+                extension_beside_round: false,
                 text_height: None,
                 text_direction: None,
                 length_format: None,
@@ -9961,8 +9963,9 @@ fn sheet_fill_provider_failed_source_is_cached_and_draws_no_retained_fill() {
     assert_eq!(before.fills[0].status, FillStatus::Drawn);
     assert!(before.scene.groups.iter().any(|group| group.kind == ObjectKind::Fill && group.object == fill));
     let retained = s.doc.drawing(drawing).unwrap().fills[0].last_region.clone();
-    assert!(s.doc.param_users("MissingFillSource").is_empty(), "sheet expressions are resolved from declared source definitions");
-    s.doc_mut().remove_param("MissingFillSource").unwrap();
+    assert!(!s.doc.param_users("MissingFillSource").is_empty(), "a sheet sketch uses the parameters it names");
+    assert!(s.doc_mut().remove_param("MissingFillSource").is_err());
+    s.doc_mut().params.retain(|p| p.name != "MissingFillSource");
     assert!(s.doc.param("MissingFillSource").is_none());
     let doc = s.doc.clone();
     let evaluations = s.evaluations;

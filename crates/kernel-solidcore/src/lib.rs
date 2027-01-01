@@ -19,6 +19,7 @@ pub use lip_refusal::LipRefusal;
 pub mod adopt;
 pub mod assemble;
 pub mod backend;
+mod bar_ends;
 pub mod bead;
 mod blend;
 mod blend_corner;
@@ -108,6 +109,8 @@ mod fair;
 mod fill;
 #[cfg(test)]
 mod fillet_hole_corner_tests;
+#[cfg(test)]
+mod fillet_left_out_tests;
 #[cfg(test)]
 mod fillet_setback_tests;
 mod form_cell;
@@ -424,7 +427,10 @@ pub use bridge::curve_chain_of_edges;
 pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
+pub use bridge::plain_blend;
 pub use bridge::sample_grid;
+pub use bridge::sew_blend;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
@@ -477,6 +483,7 @@ pub use curvature_comb::iso_comb;
 pub use delete_face::{Grown, Growth, delete_faces, delete_faces_grown, knowing_earlier_bodies};
 pub use distance::BodyDistance;
 pub use distance::DistanceShape;
+pub use distance::GapSolid;
 pub use distance::Members;
 pub use distance::WHOLE_BODY_PROBE_FACES;
 pub use distance::body_distance;
@@ -692,8 +699,8 @@ pub use repair::RefusedFace;
 pub use repair::RepairOptions;
 pub use repair::RepairRefusal;
 pub use repair::RepairReport;
-pub use repair::SewnGap;
 pub use repair::repair;
+pub use repair::{LooseFaces, SewnGap};
 pub use sew::EdgeSpec;
 pub use sew::FaceSpec;
 pub use sew::MAX_CHAIN_POINTS;
@@ -1098,7 +1105,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
-        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopsCross { .. } | Why::Unsound { what: Unsoundness::LoopCrossesItself } => Cause::LoopsCross,
         Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,

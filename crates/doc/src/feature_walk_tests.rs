@@ -541,3 +541,39 @@ fn move_features_keeps_draft_and_split_planes_with_their_owners() {
         }
     }
 }
+
+/// #40202, #36313: a match's mirror plane given by its place is on the sheet with the picked faces:
+/// it goes with the sheet, whether the feature or the target moves or not. The quarter turn about X
+/// followed by (5,6,7) puts (1,2,3) at (6,3,9) and turns the normal +Y to +Z.
+#[test]
+fn move_features_keeps_a_matchs_mirror_plane_on_the_sheet() {
+    use solidcraft_geom::{PlaneGeom as _, Vec3Geom as _};
+
+    let sheet_delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let other_delta = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [40.0, 0.0, 0.0, 1.0]];
+    let doc = crate::Document::default();
+    let vals = doc.evaluation_values();
+    let near = |a: cad_values::Vec3, b: [f64; 3]| a.dist(cad_values::Vec3::from(b)) < 1e-12;
+    for plane in [
+        serde_json::json!({"type": "placed", "origin": ["1", "2", "3"], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}),
+        serde_json::json!({"type": "custom", "plane": {"origin": [1, 2, 3], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}}),
+    ] {
+        let value = serde_json::json!({"type": "surface_match", "body": "B", "faces": [[1, 2, 3]], "target": "T", "edges": [[1, 2, 3]],
+            "order": "g1", "mirror": {"plane": plane}, "turned_side": true, "keep_other_faces": true});
+        for (feature_moves, sheet_moves, target_moves) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+            let mut kind: FeatureKind = serde_json::from_value(value.clone()).unwrap();
+            kind.transform_geometry_with_bodies(if feature_moves { &other_delta } else { &crate::IDENTITY }, &|body: &str| match body {
+                "B" if sheet_moves => Some(sheet_delta),
+                "T" if target_moves => Some(other_delta),
+                _ => None,
+            });
+            let FeatureKind::SurfaceMatch { faces, edges, mirror, .. } = &kind else { panic!("not a match") };
+            let (at, normal) = if sheet_moves { ([6.0, 3.0, 9.0], [0.0, 0.0, 1.0]) } else { ([1.0, 2.0, 3.0], [0.0, 1.0, 0.0]) };
+            let side = mirror.as_ref().and_then(|side| side.plane.as_ref()).unwrap();
+            let resolved = doc.resolve_plane_in(&vals, side, 0, 0, None).unwrap();
+            assert!(near(resolved.origin, at) && near(resolved.normal(), normal), "{kind:?}");
+            assert!(near(faces[0].0, at), "{kind:?}");
+            assert!(near(edges[0].0, if target_moves { [41.0, 2.0, 3.0] } else { [1.0, 2.0, 3.0] }), "{kind:?}");
+        }
+    }
+}

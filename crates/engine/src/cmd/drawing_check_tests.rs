@@ -327,6 +327,28 @@ fn a_section_line_the_part_has_left_is_listed() {
     assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
 }
 
+/// A cutting line can cross a round part's box and miss the part: that is listed too.
+#[test]
+fn a_section_line_beside_a_round_part_is_listed() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "R", "expression": "20 mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "R", "height": 10, "body_name": "Disc"}));
+    let sheet = run(&mut s, "drawing.create", json!({"omit_first_sheet_title_block": true}))["sheets"][0]["id"].clone();
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 100]}));
+    let line = json!({"kind": "full", "points": [[-15, 30], [30, -15]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [300.0, 200.0]}}))["view"].clone();
+    let listed = |s: &mut Session| of_kind(&checked(s, json!({})), "failed");
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "R", "expression": "10 mm"}));
+    });
+    assert_eq!(listed(&mut s), [named("view", &section)]);
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "R", "expression": "20 mm"}));
+    });
+    assert!(listed(&mut s).is_empty(), "{}", checked(&mut s, json!({})));
+}
+
 /// A 100 x 60 x 10 mm plate, with length L, and front and left views separated by the default
 /// 20 mm gap. Both views fit on A3 even after their scale doubles.
 fn plate_views() -> (Session, Value, Value) {

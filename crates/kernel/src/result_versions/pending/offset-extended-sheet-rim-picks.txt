@@ -1,1 +1,0 @@
-offset: a sheet extended by Surface Extend names its sides by their place around the rim, for the next extension (#40636)
