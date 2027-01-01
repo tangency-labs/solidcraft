@@ -472,13 +472,24 @@ impl Shell {
     /// The face here that face `f` of `of` lies in: on the same surface, and round all of it.
     #[must_use]
     pub fn holder(&self, of: &Shell, f: usize, tol: &Tolerance) -> Option<usize> {
-        let face = of.faces.get(f)?;
+        match self.holders(of, f, tol).as_slice() {
+            [g] => Some(*g),
+            _ => None,
+        }
+    }
+
+    /// The face here that face `f` of `of` lies in, or those that go on into each other on its
+    /// surface and have it together.
+    fn holders(&self, of: &Shell, f: usize, tol: &Tolerance) -> Vec<usize> {
+        let Some(face) = of.faces.get(f) else {
+            return Vec::new();
+        };
         let step = (face.rim.len() / 24).max(1);
         let points: Vec<Vec3> = face.rim.iter().step_by(step).copied().collect();
         let near = 4.0 * tol.length + 0.02;
-        let share = |g: usize| {
-            points.iter().filter(|p| self.holds(g, **p, near)).count() as f64
-                / points.len().max(1) as f64
+        let share = |on: &[usize]| {
+            let held = |p: &&Vec3| on.iter().any(|g| self.holds(*g, **p, near));
+            points.iter().filter(held).count() as f64 / points.len().max(1) as f64
         };
         let same = |g: &usize| match face.shape {
             Shape::Other => {
@@ -490,14 +501,60 @@ impl Shell {
             }
             shape => self.shape(*g).same_as(&shape, tol),
         };
-        let mut best: Option<(usize, f64)> = None;
-        for g in (0..self.faces.len()).filter(same) {
-            let on = share(g);
-            if on >= 0.9 && best.is_none_or(|(_, most)| on > most) {
-                best = Some((g, on));
+        let all: Vec<usize> = (0..self.faces.len()).filter(same).collect();
+        let best = |of: Vec<Vec<usize>>| {
+            let mut best: Option<(Vec<usize>, f64)> = None;
+            for one in of {
+                let on = share(&one);
+                if on >= 0.9 && best.as_ref().is_none_or(|(_, most)| on > *most) {
+                    best = Some((one, on));
+                }
+            }
+            best.map(|(one, _)| one)
+        };
+        let whole = best(all.iter().map(|g| vec![*g]).collect());
+        whole.unwrap_or_else(|| {
+            let patch = |g: &usize| Some(self.patch(*g, tol)).filter(|p| p.len() > 1);
+            let parts = best(all.iter().filter_map(patch).collect()).unwrap_or_default();
+            parts.into_iter().filter(|g| share(&[*g]) > 0.0).collect()
+        })
+    }
+
+    /// For each face here those of `faces` of `of` that lie in it, with the ones that lie in none.
+    /// Where a surface goes on into a face that none of them reaches, that face has its neighbour's.
+    #[must_use]
+    pub fn holding(
+        &self,
+        of: &Shell,
+        faces: &[usize],
+        tol: &Tolerance,
+    ) -> (Vec<Vec<usize>>, Vec<usize>) {
+        let mut out = vec![Vec::new(); self.faces.len()];
+        let mut lost = Vec::new();
+        for &f in faces {
+            let on = self.holders(of, f, tol);
+            if on.is_empty() {
+                lost.push(f);
+            }
+            for g in on {
+                if let Some(own) = out.get_mut(g) {
+                    own.push(f);
+                }
             }
         }
-        best.map(|(g, _)| g)
+        for g in 0..out.len() {
+            if out.get(g).is_some_and(Vec::is_empty) {
+                let patch = self.patch(g, tol);
+                let known = patch
+                    .iter()
+                    .filter_map(|n| out.get(*n))
+                    .find(|o| !o.is_empty());
+                if let (Some(known), Some(own)) = (known.cloned(), out.get_mut(g)) {
+                    *own = known;
+                }
+            }
+        }
+        (out, lost)
     }
 
     /// The faces of each without a counterpart in the other: on the same surface, of the same area
@@ -810,13 +867,34 @@ impl Shell {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Region {
     /// The triangles, by index.
-    pub triangles: Vec<usize>,
+    pub(crate) triangles: Vec<usize>,
     /// How far their corners are from the face: the root mean square.
     pub rms: f64,
     /// The most.
     pub most: f64,
     /// How far the middles of the triangles' sides are from it at most: how coarse they are.
     pub sag: f64,
+}
+
+impl Region {
+    /// How many triangles lie on it.
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.triangles.len()
+    }
+
+    /// The triangles' numbers in runs of one after the other, each as its first and last.
+    #[must_use]
+    pub fn runs(&self) -> Vec<[usize; 2]> {
+        let mut out: Vec<[usize; 2]> = Vec::new();
+        for &i in &self.triangles {
+            match out.last_mut() {
+                Some([_, to]) if *to + 1 == i => *to = i,
+                _ => out.push([i, i]),
+            }
+        }
+        out
+    }
 }
 
 /// The point where three planes meet, each by its normal and a point on it.

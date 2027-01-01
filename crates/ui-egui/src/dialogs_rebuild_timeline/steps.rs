@@ -159,6 +159,9 @@ impl Card {
             StepKind::Hole => "hole",
             StepKind::Fillet => "fillet",
             StepKind::Chamfer => "chamfer",
+            StepKind::Mirror => "mirror",
+            StepKind::Pattern if step.commands.iter().any(|c| c.command == "solid.pattern.circular") => "pattern_circ",
+            StepKind::Pattern => "pattern_rect",
             StepKind::Base | StepKind::Other => "component",
             StepKind::Stock | StepKind::Pocket | StepKind::Step | StepKind::Opening | StepKind::Boss => "extrude",
         };
@@ -178,7 +181,8 @@ impl Card {
             let field = Field::choice(from, tr!("rebuild_timeline.cut_from"), &mut self.side, &sides);
             children.push(field.with_help(tr!("rebuild_timeline.cut_from_help")));
         }
-        if step.status == StepStatus::Inferred && step.kind != StepKind::Stock {
+        // What a pattern or mirror makes is there or not with that choice.
+        if step.status == StepStatus::Inferred && !matches!(step.kind, StepKind::Stock | StepKind::Pattern | StepKind::Mirror) {
             children.push(Field::toggle(early, tr!("rebuild_timeline.early"), &mut self.early).with_help(tr!("rebuild_timeline.early_help")));
             children.push(Field::toggle(leave, tr!("rebuild_timeline.leave"), &mut self.leave).with_help(tr!("rebuild_timeline.leave_help")));
         }

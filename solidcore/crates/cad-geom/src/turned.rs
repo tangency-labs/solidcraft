@@ -42,7 +42,7 @@ impl Axis {
 
     /// Whether the line through `origin` along unit `direction` is this axis: parallel within
     /// `angle` (radians), and within `tol` of it at `origin`.
-    fn holds(&self, origin: Vec3, direction: Vec3, tol: f64, angle: f64) -> bool {
+    pub(crate) fn holds(&self, origin: Vec3, direction: Vec3, tol: f64, angle: f64) -> bool {
         self.direction.cross(direction).len() <= angle && self.section_point(origin).x <= tol
     }
 }

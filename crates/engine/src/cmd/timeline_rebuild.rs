@@ -18,10 +18,10 @@ mod straight;
 
 use std::collections::BTreeMap;
 
+use cad_geom::blank::cone_to;
 use cad_geom::prism::{Part, Side};
 use cad_geom::shell::Shell;
 use cad_geom::turned::{self, Axis, Edge, Face, HalfSection, Only, Shape, Size, Suggested, Tolerance, Triangles, Why};
-use cad_geom::vec_geom::Vec3Geom;
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{Document, ModelBody};
@@ -434,12 +434,7 @@ fn faces_of(body: &Body, cmd: &str) -> std::result::Result<Vec<Face>, String> {
 /// nothing: it is a body of its own.
 fn curved(body: &Body, f: usize, surface: FaceSurface, rim: &[Vec3]) -> Option<Shape> {
     let shape = match surface {
-        FaceSurface::Cone { apex, axis, half_angle } => {
-            let axis: Vec3 = axis.into();
-            // Into the cone: to where its edges are.
-            let ahead: f64 = rim.iter().map(|p| (*p - apex).dot(axis)).sum();
-            Shape::Cone { apex, axis: if ahead < 0.0 { axis * -1.0 } else { axis }, half_angle: half_angle.abs(), outward: true }
-        }
+        FaceSurface::Cone { apex, axis, half_angle } => cone_to(apex, axis.into(), half_angle, rim),
         FaceSurface::Sphere { center, radius } => Shape::Sphere { centre: center, radius, outward: true },
         FaceSurface::Torus { center, axis, major, minor } => Shape::Torus { centre: center, axis: axis.into(), major, minor, outward: true },
         FaceSurface::Plane { normal, point } => Shape::Plane { point, normal: normal.into() },

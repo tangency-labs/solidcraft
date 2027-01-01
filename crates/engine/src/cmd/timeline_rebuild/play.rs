@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cad_geom::shell::{Gauge, Place, Shell};
+use cad_geom::shell::{Gauge, Place, Region, Shell};
 use cad_geom::turned::{self, Axis, Face, Tolerance, Triangles};
 use cad_values::{Plane, Vec3};
 use serde_json::{Value, json};
@@ -348,16 +348,16 @@ impl Steps {
     /// How well a mesh shows each round.
     fn support(&self, mesh: &Triangles, reply: &ProposedTimeline) -> MeshSupport {
         let regions = self.shell.regions(mesh, self.tol.length);
-        let mut enough = regions.iter().map(|r| r.triangles.len()).sum::<usize>() == mesh.count();
+        let mut enough = regions.iter().map(Region::count).sum::<usize>() == mesh.count();
         let mut lands = Vec::new();
         for (f, r) in regions.iter().enumerate() {
-            enough &= !r.triangles.is_empty();
+            enough &= r.count() > 0;
             let Some(radius) = self.shell.measure(&Gauge::Radius(f), &self.tol) else { continue };
             // The angle a facet's side spans, by how far its middle is inside.
             let gap = 2.0 * (1.0 - (r.sag / radius).min(1.0)).acos();
             enough &= r.sag <= FACET_SAG * radius + self.tol.length;
             let dimension = reply.dimensions.iter().find(|d| d.faces.contains(&f)).map(|d| d.id.clone()).unwrap_or_default();
-            lands.push(MeshLand { dimension, directions: r.triangles.len(), largest_gap_deg: gap.to_degrees(), rms_mm: r.rms, max_mm: r.most });
+            lands.push(MeshLand { dimension, directions: r.count(), largest_gap_deg: gap.to_degrees(), rms_mm: r.rms, max_mm: r.most });
         }
         MeshSupport { triangle_count: mesh.count(), lands, cuts: Vec::new(), enough }
     }

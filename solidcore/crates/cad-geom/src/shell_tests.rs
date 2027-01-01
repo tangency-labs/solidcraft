@@ -140,45 +140,44 @@ pub(crate) fn block(
 
 pub(crate) const PLATE: [[f64; 2]; 4] = [[0.0, 0.0], [40.0, 0.0], [40.0, 24.0], [0.0, 24.0]];
 
-/// The plate with a bore of `d` at `x`, `y` in two halves, as files have it.
-pub(crate) fn bored(x: f64, y: f64, d: f64) -> Shell {
+/// The plate with bores through it at these places, each in two halves.
+pub(crate) fn holed(at: &[(f64, f64)], d: f64) -> Shell {
     let r = d / 2.0;
-    let half = |z: f64, from: f64, on: f64| {
-        arc(
-            p(x, y, z),
-            p(1.0, 0.0, 0.0),
-            p(0.0, 1.0, 0.0),
-            r,
-            [from, on],
-        )
+    let half = |(x, y): (f64, f64), z: f64, from: f64| {
+        let (right, up) = (p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0));
+        arc(p(x, y, z), right, up, r, [from, 180.0])
     };
-    let rim = |z: f64, turn: f64| {
-        let halves = vec![half(z, 0.0, 180.0), half(z, 180.0, 180.0)];
-        if turn > 0.0 { halves } else { back(halves) }
-    };
+    let rim = |at: (f64, f64), z: f64| vec![half(at, z, 0.0), half(at, z, 180.0)];
     let mut made = block(
         &PLATE,
         [0.0, 10.0],
-        vec![rim(0.0, 1.0)],
-        vec![rim(10.0, -1.0)],
+        at.iter().map(|p| rim(*p, 0.0)).collect(),
+        at.iter().map(|p| back(rim(*p, 10.0))).collect(),
     );
-    let wall = Shape::Cylinder {
-        origin: p(x, y, 3.0),
-        axis: p(0.0, 0.0, 1.0),
-        radius: r,
-        outward: false,
-    };
-    for from in [0.0, 180.0] {
-        let (low, high) = (half(0.0, from, 180.0), half(10.0, from, 180.0));
-        let up = |k: usize| vec![low[k], low[k].lerp(high[k], 0.5), high[k]];
-        let edges = vec![low.clone(), up(48), high.iter().rev().copied().collect(), {
-            let mut down = up(0);
-            down.reverse();
-            down
-        }];
-        made.round(wall, TAU * r * 10.0 / 2.0, vec![edges]);
+    for &(x, y) in at {
+        let wall = Shape::Cylinder {
+            origin: p(x, y, 3.0),
+            axis: p(0.0, 0.0, 1.0),
+            radius: r,
+            outward: false,
+        };
+        for from in [0.0, 180.0] {
+            let (low, high) = (half((x, y), 0.0, from), half((x, y), 10.0, from));
+            let up = |k: usize| vec![low[k], low[k].lerp(high[k], 0.5), high[k]];
+            let edges = vec![low.clone(), up(48), high.iter().rev().copied().collect(), {
+                let mut down = up(0);
+                down.reverse();
+                down
+            }];
+            made.round(wall, TAU * r * 10.0 / 2.0, vec![edges]);
+        }
     }
     made.shell()
+}
+
+/// The plate with one bore through it.
+pub(crate) fn bored(x: f64, y: f64, d: f64) -> Shell {
+    holed(&[(x, y)], d)
 }
 
 /// No face without a counterpart.
@@ -343,9 +342,35 @@ fn the_triangles_of_a_mesh_lie_on_their_faces() {
     sides.push([32, 33, 34]);
     let found = s.regions(&Triangles { corners, sides }, 1e-3);
     assert_eq!(found[1].triangles, [32]);
+    assert_eq!((found[1].count(), found[1].runs()), (1, vec![[32, 32]]));
     assert_eq!(found[6].triangles.len() + found[7].triangles.len(), 32);
     assert!(found[6].most < 1e-9);
     // 3 mm less its cosine at half a sixteenth of a turn.
     let sag = 3.0 * (1.0 - (TAU / 32.0).det_cos());
     assert!((found[6].sag - sag).abs() < 1e-9, "{}", found[6].sag);
+}
+
+/// A face that comes back in two parts, or runs on into one more, is found in both.
+#[test]
+fn a_wall_split_in_two_still_has_its_face() {
+    let split = bored(12.0, 12.0, 6.0);
+    // The same wall as one face, and only as far as half the height.
+    let mut whole = split.clone();
+    let rim: Vec<Vec3> = [6, 7]
+        .iter()
+        .flat_map(|f| split.faces[*f].rim.clone())
+        .collect();
+    whole.faces[6].rim.clone_from(&rim);
+    whole.faces[6].area *= 2.0;
+    assert_eq!(split.holder(&whole, 6, &TOL), None);
+    let (of, lost) = split.holding(&whole, &[0, 1, 2, 3, 4, 5, 6], &TOL);
+    assert!(
+        lost.is_empty() && of[6] == [6] && of[7] == [6],
+        "{of:?} {lost:?}"
+    );
+    // Of one half only, the other goes on from it.
+    let (of, _) = split.holding(&split, &[6], &TOL);
+    assert!(of[6] == [6] && of[7] == [6] && of[0].is_empty(), "{of:?}");
+    let (_, lost) = split.holding(&bored(13.0, 12.0, 6.0), &[2, 6], &TOL);
+    assert_eq!(lost, [6]);
 }

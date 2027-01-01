@@ -98,7 +98,13 @@ fn near(s: &mut Session, want: f64) {
 fn tried(s: &mut Session, set: Value, keep: Value) -> Value {
     let check = check(s, json!({"trials": [{"set": set, "keep": keep}]}));
     assert_eq!(check["status"], "matches", "{check}");
-    check["tried"][0].clone()
+    check["trials"][0].clone()
+}
+
+/// The same with a choice made.
+fn tried_with(s: &mut Session, mut p: Value, set: Value) -> Value {
+    p["trials"] = json!([{"set": set}]);
+    check(s, p)["trials"][0].clone()
 }
 
 fn after(tried: &Value) -> f64 {
@@ -265,7 +271,7 @@ fn a_round_and_a_bore_are_changed_and_left_out_each_on_its_own() {
     // Where the bore moves, the round and the box stay.
     let moved = {
         let params = json!({"kinds": ["features"], "trials": [{"set": {"hole_1_x": 13}, "keep": ["envelope", "fillet_1", "hole_1"]}]});
-        check(&mut s, params)["tried"][0].clone()
+        check(&mut s, params)["trials"][0].clone()
     };
     assert!((after(&moved) - plate_volume(3.0, 6.0)).abs() < 1e-3 && moved["broken"] == json!([]), "{moved}");
     assert!(moved["moved"].as_array().unwrap().iter().all(|m| m["step"] == "hole_1"), "{moved}");
@@ -460,6 +466,74 @@ fn a_flange_has_its_bore_in_the_section_and_its_holes_on_a_circle() {
     let commands = step(&found, "hole_1")["commands"].as_array().unwrap().clone();
     let pattern = commands.iter().find(|c| c["command"] == "solid.pattern.circular").unwrap_or_else(|| panic!("{commands:?}"));
     assert_eq!(pattern["params"]["count"], 6);
+}
+
+/// Two pockets on both sides of the plate's middle, one a mirror of the other when that is chosen:
+/// deeper, both are, and a wider plate keeps them on both sides.
+#[test]
+fn alike_cuts_on_both_sides_of_the_middle_can_be_a_mirror() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut made = plate();
+    for x in [4.0, 30.0] {
+        block(&mut made, [x, 8.0, 6.0], [6.0, 8.0, 4.0], "cut");
+    }
+    block(&mut made, [18.0, 4.0, 0.0], [4.0, 4.0, 10.0], "cut");
+    let whole = 9600.0 - 2.0 * 192.0 - 160.0;
+    let mut s = as_step(&mut made, dir.path());
+    let found = check(&mut s, json!({"kinds": ["features"]}));
+    assert_eq!(steps("separate", &found, whole).len(), 4);
+    assert!(ids(&found["proposal"]["plan"]).iter().any(|i| step(&found, i)["repeats"] == json!(["separate", "pattern"])), "{found}");
+    let mirrored = json!({"kinds": ["features"], "choices": {"repeats": "pattern"}});
+    let found = check(&mut s, mirrored.clone());
+    let all = steps("mirrored", &found, whole);
+    assert!(all.len() == 4 && ["pocket_1", "opening_1", "mirror_1"].iter().all(|i| all.iter().any(|a| a == i)), "{all:?}");
+    let own = step(&found, "mirror_1");
+    assert_eq!((&own["kind"], &own["needs"]), (&json!("mirror"), &json!(["pocket_1"])));
+    assert_eq!(own["faces"].as_array().unwrap().len(), 5, "{own}");
+    let (_, mut opened) = rebuild(&mut s, dir.path(), mirrored);
+    change(&mut opened, "pocket_1_depth", "5 mm");
+    near(&mut opened, whole - 2.0 * 48.0);
+    change(&mut opened, "width", "44 mm");
+    near(&mut opened, whole - 2.0 * 48.0 + 960.0);
+    let found = check(&mut opened, json!({"kinds": ["features"], "choices": {"repeats": "pattern"}}));
+    assert_eq!(found["status"], "matches", "{found}");
+    assert!(ids(&found["proposal"]["plan"]).contains(&"mirror_1".to_owned()), "both moved: {found}");
+}
+
+/// Six notches round a disc are one and a circular pattern about what the disc turns about; four
+/// pockets in a row are one and a rectangular one, whose spacing moves the others.
+#[test]
+fn alike_cuts_all_round_or_in_a_row_can_be_a_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let chosen = json!({"choices": {"repeats": "pattern"}});
+    let mut made = Session::default();
+    run(&mut made, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 10, "operation": "new"}));
+    for k in 0..6 {
+        let turn = f64::from(k) * PI / 3.0;
+        bore(&mut made, [16.0 * turn.cos(), 16.0 * turn.sin(), 6.0], [0.0, 0.0, 1.0], 5.0, 4.0);
+    }
+    // One wider place among them: no pattern makes that.
+    let even = as_step(&mut made, dir.path());
+    bore(&mut made, [16.0, 0.0, 6.0], [0.0, 0.0, 1.0], 6.0, 4.0);
+    let odd = as_step(&mut made, dir.path());
+    for (mut s, want) in [(even, true), (odd, false)] {
+        let found = check(&mut s, chosen.clone());
+        assert_eq!(found["status"], "matches", "{found}");
+        assert_eq!(found["proposal"]["plan"]["steps"].to_string().contains("\"count\":6"), want, "{found}");
+    }
+
+    let mut made = Session::default();
+    block(&mut made, [0.0; 3], [60.0, 24.0, 10.0], "new");
+    for x in [4.0, 16.0, 28.0, 40.0] {
+        block(&mut made, [x, 8.0, 6.0], [6.0, 8.0, 4.0], "cut");
+    }
+    let whole = 14400.0 - 4.0 * 192.0;
+    let mut s = as_step(&mut made, dir.path());
+    let found = check(&mut s, chosen.clone());
+    assert_eq!(steps("row", &found, whole), ["stock", "pocket_1", "pattern_1"]);
+    assert_eq!(step(&found, "pattern_1")["faces"].as_array().unwrap().len(), 15);
+    let tried = tried_with(&mut s, chosen, json!({"pattern_1_spacing": 14}));
+    assert!((after(&tried) - whole).abs() < 1e-3 && tried["moved"].to_string().contains("pattern_1"), "{tried}");
 }
 
 /// Two blocks on a plate, one on the other's top with a bore in it, are joined to it; as a box the

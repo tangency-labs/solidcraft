@@ -44,13 +44,14 @@ pub enum TimelineEnd {
     Distance,
 }
 
-/// Whether holes that repeat are one feature.
+/// Whether what repeats is one feature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TimelineRepeats {
     /// Each at a place of its own.
     Separate,
-    /// Evenly spaced ones in rows or on a circle as one with a pattern.
+    /// Evenly spaced ones in rows or all round an axis as one with a pattern, and those on both
+    /// sides of the middle with a mirror.
     Pattern,
 }
 
@@ -92,7 +93,8 @@ pub struct TimelineChoices {
     /// Steps to make as early as what they stand on allows, in this order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Vec<usize>>,
-    /// Whether evenly spaced holes become a pattern. Default: separate places in one Hole.
+    /// Whether what is alike and evenly spaced, or on both sides of the middle, becomes a pattern
+    /// or a mirror. Default: each of its own, holes on one face as places of one Hole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repeats: Option<TimelineRepeats>,
 }
@@ -114,7 +116,10 @@ pub enum StepKind {
     /// What stands on a face.
     Boss,
     Hole,
+    /// Others like an earlier step's, in rows or all round an axis.
     Pattern,
+    /// Others across the middle of the part from earlier steps'.
+    Mirror,
     Fillet,
     Chamfer,
     /// Any other, as a plan from elsewhere may have.
@@ -233,7 +238,8 @@ pub struct PlanStep {
     /// The other sides it may have been cut from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub directions: Vec<[f64; 3]>,
-    /// How its places repeat, and how else they may: alike holes evenly spaced can be a pattern.
+    /// How it repeats, and how else it may: what is alike and evenly spaced can be a pattern, and
+    /// what is on both sides of the middle a mirror.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repeats: Vec<TimelineRepeats>,
 }

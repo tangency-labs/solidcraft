@@ -39,18 +39,6 @@ pub(super) fn digest(shell: &Shell, mesh: Option<&Triangles>) -> String {
     of.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect()
 }
 
-/// Runs of numbers one after the other, as from and to.
-fn runs(of: &[usize]) -> Vec<[usize; 2]> {
-    let mut out: Vec<[usize; 2]> = Vec::new();
-    for &i in of {
-        match out.last_mut() {
-            Some([_, to]) if *to + 1 == i => *to = i,
-            _ => out.push([i, i]),
-        }
-    }
-    out
-}
-
 /// The body in its design.
 pub(super) fn record(s: &Session, body: &ModelBody, shell: &Shell, mesh: Option<&Triangles>, tol: f64) -> SourceRecord {
     let doc = &s.doc;
@@ -69,7 +57,7 @@ pub(super) fn record(s: &Session, body: &ModelBody, shell: &Shell, mesh: Option<
         at = c.parent;
     }
     let regions = mesh.map(|m| shell.regions(m, tol)).unwrap_or_default();
-    let one = |(face, r): (usize, &cad_geom::shell::Region)| MeshRegion { face, triangles: runs(&r.triangles), rms_mm: r.rms, max_mm: r.most };
+    let one = |(face, r): (usize, &cad_geom::shell::Region)| MeshRegion { face, triangles: r.runs(), rms_mm: r.rms, max_mm: r.most };
     SourceRecord {
         design: doc.name.clone(),
         file,
