@@ -265,6 +265,8 @@ impl DevelopFailure {
 }
 
 impl core::fmt::Display for DevelopFailure {
+    #[cold]
+    #[inline(never)]
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::NotDevelopable { curvature } => write!(
@@ -387,6 +389,8 @@ impl core::fmt::Display for DevelopFailure {
 impl crate::SolidError {
     /// [`crate::SolidError::Failed`] for a development that refuses with `failure`.
     #[must_use]
+    #[cold]
+    #[inline(never)]
     pub fn develop(operation: &'static str, failure: DevelopFailure) -> Self {
         Failure::new(operation, failure).into_error()
     }

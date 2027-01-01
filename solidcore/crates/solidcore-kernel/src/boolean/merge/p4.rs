@@ -77,11 +77,12 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
+use crate::boolean::band_pieces::{piece_region, Operand};
 use crate::boolean::wall_strips::{
     is_cylinder_wall, outside_sliver, strip_witness, touching_strip,
 };
 use crate::error::boolean::{BooleanFailure, BooleanStage};
-use crate::error::{Failure, Result, SolidError};
+use crate::error::{ignored, Failure, Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::geom::attribute::{
     ids, Attribute, AttributeStore, Behavior, MergeRegionData, ObjectKey,
@@ -111,6 +112,9 @@ mod kernel_adapter;
 mod notification_keys;
 pub(crate) use kernel_adapter::MatedRegions;
 pub use kernel_adapter::{adopt_namespace_owners, entity_of_notification_key, notification_key};
+pub(crate) use kernel_adapter::{
+    adopt_namespace_owners_preserving, snapshot_caller_namespace_keys,
+};
 pub use kernel_adapter::{KernelManifoldIntersector, ManifoldKernelAdapter};
 pub use notification_keys::ManifoldNotificationKeys;
 
@@ -566,14 +570,6 @@ fn operand(slot: &mut Option<Brep>) -> Result<&mut Brep> {
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))
 }
 
-fn ignored<T>(result: Result<T>) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(error) if error.is_unported_or_cancelled() => Err(error),
-        Err(_) => Ok(None),
-    }
-}
-
 fn pairs<A>(a: &[A], b: &[A]) -> Result<()> {
     if a.len() != b.len() {
         return Err(SolidError::invalid_input(
@@ -632,6 +628,23 @@ fn coincident_keep(
         BooleanOperation::Merge | BooleanOperation::PartialMerge => Some(true),
         _ => None,
     }
+}
+
+/// Whether two coincident faces, their face uses pointing the same way, are kept by
+/// [`coincident_keep`] though the regions of `primary` and of `other` on the two sides differ:
+/// where only one of the two faces is a sheet's. Upstream asks for equal regions on the first
+/// side, so whether a union kept the wall a solid stands on depended on which way the sheet
+/// faced: extruded from its own front, a sheet joined to the solid lost that wall and left the
+/// body open (solidcraft#11296). A sheet bounds no material whichever way it faces, so a union
+/// keeps the solid's wall on both sides of it. The other operations ask as upstream does.
+fn one_is_sheet(operation: BooleanOperation, primary: (i32, i32), other: (i32, i32)) -> bool {
+    let (first_equal, second_equal) = (primary.0 == other.0, primary.1 == other.1);
+    let sheet = |(a, b): (i32, i32)| a != 0 && b != 0;
+    let facing_away = operation == BooleanOperation::Union
+        && second_equal
+        && !first_equal
+        && sheet(primary) != sheet(other);
+    (first_equal && !second_equal) || facing_away
 }
 
 fn region_keep(
@@ -2052,6 +2065,7 @@ fn classify_edge_faces(
                 other,
                 source_face,
                 primary,
+                [&state.other_edges, &state.edges],
             )?
         } else {
             strip_region(
@@ -2060,6 +2074,7 @@ fn classify_edge_faces(
                 primary,
                 source_face,
                 other,
+                [&state.edges, &state.other_edges],
             )?
         };
         if let Some(r) = strip {
@@ -2249,10 +2264,10 @@ fn classify_edge_faces(
                 of,
                 intersector.approx_tol_3d(),
             )?;
-            let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
-            let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
-            let same_side = first_equal && second_equal;
-            let non_solid = first_equal && !second_equal;
+            let pf_voids = (void(primary, pf_regions.0)?, void(primary, pf_regions.1)?);
+            let of_voids = (void(other, of_regions.0)?, void(other, of_regions.1)?);
+            let same_side = pf_voids == of_voids;
+            let non_solid = one_is_sheet(operation, pf_voids, of_voids);
             // the coincident faceuses point the same way (FindRadialSector): when the
             // primary face bounds material, its faceuse faces it if its region is solid
             let slice_same = if operation == BooleanOperation::Slice {
@@ -3345,7 +3360,7 @@ fn witness(
         let Some(q) = on_face? else {
             continue;
         };
-        let Some(located) = ignored(p1::classify_point_editing_disabled(
+        let Some(located) = ignored(p1::classify_point_unedited(
             opposite_k,
             &query,
             opposite,
@@ -3378,26 +3393,39 @@ fn witness(
 /// the region of the point just inside that wall, read from the wall's face where the proof names
 /// it, else classified with the boundary solve. `None`
 /// where `f` is no such strip, or the point finds no region. A band between the two circles two
-/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750).
+/// coaxial surfaces of revolution cross in is read the same way (#29896, #34750), and so is
+/// a piece of one, split by a wall's own seam circle or by the walls' seams ([`piece_region`],
+/// #31836); `common` is the common edges of `source` and of `opposite`.
 ///
 /// # Errors
 ///
-/// Those of [`strip_witness`]; a cancellation or an unported step of the classification.
+/// Those of [`strip_witness`] and [`piece_region`]; a cancellation or an unported step of the
+/// classification.
 fn strip_region(
     source_k: &Kernel,
     opposite_k: &Kernel,
     source: &Brep,
     f: FaceId,
     opposite: &mut Brep,
+    common: [&[EdgeId]; 2],
 ) -> Result<Option<RegionId>> {
     let Some(witness) = strip_witness(source_k, source, f, opposite)? else {
-        return Ok(None);
+        let [own, others] = common;
+        let source = Operand {
+            brep: source,
+            common: own,
+        };
+        let opposite = Operand {
+            brep: opposite,
+            common: others,
+        };
+        return piece_region(source_k, source, f, opposite);
     };
     if witness.region.is_some() {
         return Ok(witness.region);
     }
     let query = BrepQuery::of_brep(opposite);
-    let located = ignored(p1::classify_point_editing_disabled(
+    let located = ignored(p1::classify_point_unedited(
         opposite_k,
         &query,
         opposite,
@@ -3800,10 +3828,10 @@ fn on_boundary_pair_deleted(
             return Ok(false);
         };
         let of_regions = region_pair(opposite, opposite_fu)?;
-        let first_equal = void(source, pf_regions.0)? == void(opposite, of_regions.0)?;
-        let second_equal = void(source, pf_regions.1)? == void(opposite, of_regions.1)?;
-        let same_side = first_equal && second_equal;
-        let non_solid = first_equal && !second_equal;
+        let pf_voids = (void(source, pf_regions.0)?, void(source, pf_regions.1)?);
+        let of_voids = (void(opposite, of_regions.0)?, void(opposite, of_regions.1)?);
+        let same_side = pf_voids == of_voids;
+        let non_solid = one_is_sheet(operation, pf_voids, of_voids);
         if coincident_keep(operation, same_side, non_solid, None) != Some(false) {
             return Ok(false);
         }
@@ -3822,7 +3850,7 @@ fn classify_remaining(
 ) -> Result<[Vec<FaceId>; 2]> {
     let mut candidates: [Vec<FaceId>; 2] = Default::default();
     for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
-        let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
+        let (source, opposite, source_marks, source_k, opposite_k, mark, common) = if reverse {
             (
                 &*other,
                 &mut *primary,
@@ -3830,6 +3858,7 @@ fn classify_remaining(
                 kernels.other(),
                 &*kernels.primary,
                 marks.1,
+                [&state.other_edges[..], &state.edges[..]],
             )
         } else {
             (
@@ -3839,6 +3868,7 @@ fn classify_remaining(
                 &*kernels.primary,
                 kernels.other(),
                 marks.0,
+                [&state.edges[..], &state.other_edges[..]],
             )
         };
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
@@ -3892,7 +3922,7 @@ fn classify_remaining(
             // `opposite`'s boundary, which says nothing of its side; where its distance from
             // that wall is proved within the tolerance it takes the class of the material just
             // inside the wall (`strip_region`), before any edge point is tried.
-            let mut region = strip_region(source_k, opposite_k, source, f, opposite)?;
+            let mut region = strip_region(source_k, opposite_k, source, f, opposite, common)?;
             for &edge_id in &edges {
                 if region.is_some() {
                     break;
@@ -3914,7 +3944,7 @@ fn classify_remaining(
                 // says nothing about the side the face lies on, and a ray fired from it
                 // along an edge of that boundary (lying in its coplanar faces) can miss its
                 // start and report the region beyond.
-                let located = ignored(p1::classify_point_editing_disabled(
+                let located = ignored(p1::classify_point_unedited(
                     opposite_k,
                     &query,
                     opposite,
@@ -5760,6 +5790,13 @@ fn manifold_boolean_transformed(
                 .other
                 .as_deref()
                 .map(|k| k.caches.origin_shift_scale.replace(shift_scale));
+            // (#40674) and where that frame's origin lies in the model
+            let back = inverse_shift.map_or([0.0; 3], |xfm| xfm.origin().to_array());
+            let back_primary = kernels.primary.caches.origin_shift_back.replace(back);
+            let back_other = kernels
+                .other
+                .as_deref()
+                .map(|k| k.caches.origin_shift_back.replace(back));
             let out = manifold_boolean_translated(
                 kernels,
                 primary,
@@ -5775,6 +5812,10 @@ fn manifold_boolean_transformed(
             kernels.primary.caches.origin_shift_scale.set(prev_primary);
             if let (Some(k), Some(prev)) = (kernels.other.as_deref(), prev_other) {
                 k.caches.origin_shift_scale.set(prev);
+            }
+            kernels.primary.caches.origin_shift_back.set(back_primary);
+            if let (Some(k), Some(back)) = (kernels.other.as_deref(), back_other) {
+                k.caches.origin_shift_back.set(back);
             }
             out
         },

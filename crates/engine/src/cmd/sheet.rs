@@ -1611,8 +1611,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let p = named.as_ref().unwrap_or(p);
     let (body, bends): (BodyName, Vec<Position>) = (BodyName(body), bends.into_iter().map(Position).collect());
     let kind = match picked.split_first() {
-        Some((face, faces)) => FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body },
-        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body },
+        Some((face, faces)) => {
+            FeatureKind::SheetConvert { body, face: *face, faces: faces.to_vec(), rule, bends, engrave, direction, keep_body, panel_clearance: true }
+        }
+        None => FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance: true },
     };
     add_feature(s, p, kind)
 }
@@ -2923,7 +2925,7 @@ fn cut_at_boundary(text: &str, max: usize) -> &str {
 /// body's file already has (in any case, or in another Unicode form of the same letters, as a
 /// disk that ignores both sees it) gets `_2`, `_3`…. A body's name is cut only where the whole file
 /// name would pass [`FILE_NAME_BYTES`]; `None` when `path`'s own name leaves no room for one.
-fn body_paths(path: &str, bodies: &[String]) -> Option<Vec<String>> {
+pub fn body_paths(path: &str, bodies: &[String]) -> Option<Vec<String>> {
     let p = std::path::Path::new(path);
     let stem = p.file_stem().map_or_else(|| "flat".to_string(), |s| s.to_string_lossy().to_string());
     let ext = p.extension().map_or_else(|| "dxf".to_string(), |e| e.to_string_lossy().to_string());

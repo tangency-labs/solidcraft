@@ -217,13 +217,15 @@ fn model_point_pick_schema(generator: &mut SchemaGenerator) -> Value {
 }
 
 /// A model edge `{edge: [x, y, z], body?}`, vertex `{vertex: [x, y, z], body?}`, another sketch's
-/// `{sketch, curve}` or `{sketch, point}`, or an origin axis `{axis: X|Y|Z}`, which
+/// `{sketch, curve}` or `{sketch, point}`, an origin axis `{axis: X|Y|Z}`, or a plane
+/// `{plane: name or id}` for the line where it cuts the sketch (#7705), which
 /// `project_operands` projects into the sketch before the handler reads its operands.
 pub(super) fn model_pick(v: &Value) -> bool {
     v.get("edge").is_some()
         || model_point_pick(v)
         || (v.get("sketch").is_some() && v.get("curve").is_some())
         || v.get("axis").and_then(Value::as_str).is_some_and(|a| matches!(a, "X" | "Y" | "Z"))
+        || v.get("plane").is_some_and(Value::is_string)
 }
 
 pub(super) fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
@@ -238,14 +240,16 @@ pub(super) fn model_pick_schema(generator: &mut SchemaGenerator) -> Value {
             "sketch": sketch,
             "curve": {"type": "string"},
             "point": {"type": "string"},
-            "axis": {"type": "string", "enum": ["X", "Y", "Z"]}
+            "axis": {"type": "string", "enum": ["X", "Y", "Z"]},
+            "plane": {"type": "string", "description": "An origin plane's name, or a construction plane's name or id: the line where it cuts the sketch."}
         },
         "anyOf": [
             {"required": ["edge"]},
             {"required": ["vertex"]},
             {"required": ["sketch", "curve"]},
             {"required": ["sketch", "point"]},
-            {"required": ["axis"]}
+            {"required": ["axis"]},
+            {"required": ["plane"]}
         ]
     })
 }
@@ -300,7 +304,7 @@ impl JsonSchema for ParallelOperand {
         let model = model_pick_schema(generator);
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
+            "description": "A sketch line by its id, or a model edge {\"edge\": [x, y, z], \"body\"?} or vertex {\"vertex\": [x, y, z], \"body\"?}, projected into the sketch first. In a 3D sketch also an origin axis {\"axis\": \"X\"}, or a plane: xy, yz or xz, a construction plane's name, or a planar model face {\"face\": [x, y, z], \"body\"?}.",
             "anyOf": [
                 {"type": "string"},
                 model,
@@ -822,8 +826,8 @@ two_operands! {
     what: "a curve id"
 }
 
-/// Make two curves equal (two lines the same length, two circles or arcs the same radius, two
-/// ellipses the same size), or each of a list of curves equal to the first, in one undo step.
+/// Match lengths for two lines or a 2D line and circular arc, radii for circles and arcs,
+/// or both half-axes for ellipses. A list matches each curve to the first in one undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = equal_required)]
 pub struct EqualParams {
@@ -831,13 +835,15 @@ pub struct EqualParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
-    /// The other line, circle, arc or ellipse, of the same kind as `a` (a circle and an arc go
-    /// together). Read when `curves` is not given.
+    /// A curve of the same kind as `a`, a circle paired with an arc, or a line paired with
+    /// a circular arc in a 2D sketch. The line matches the length along the arc in either
+    /// pick order. Read when `curves` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub b: Option<Operand>,
     /// 2 to 200 lines, circles or arcs, or ellipses (ids or external edges/curves projected into
-    /// the sketch first), each made equal to the first. When the key is given (`null` too), `a` and
+    /// the sketch first), each made equal to the first. A pair can also be a 2D line and
+    /// circular arc. When the key is given (`null` too), `a` and
     /// `b` are ignored, and so is `if_redundant`.
     #[serde(default)]
     pub curves: Option<EqualCurves>,

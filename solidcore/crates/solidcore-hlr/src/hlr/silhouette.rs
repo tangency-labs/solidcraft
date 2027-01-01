@@ -26,7 +26,7 @@
 use super::curve::C3;
 use super::surface::{Analytic, S3};
 use super::trim::Trim;
-use super::vec::V3;
+use super::vec::{self, V3};
 use super::CurveAccuracy;
 use crate::math::det;
 use crate::math::Vec3;
@@ -41,6 +41,8 @@ pub(crate) struct Sil {
     /// Parameters of `curve` where it passes from in front to behind on its own surface (see
     /// [`S3::rev_silhouette`]): its visibility can change there with no crossing to cut it at.
     pub turns: Vec<f64>,
+    /// Those of its `turns` where it certainly does, turning back on itself on screen there.
+    pub cusps: Vec<f64>,
 }
 
 /// A strip of a plane where a straight silhouette is suppressed, for example where a cut
@@ -196,7 +198,7 @@ pub(crate) fn silhouettes(
     let Some(&(s, trim)) = parts.first() else {
         return;
     };
-    let mut push = |curve: C3, acc: CurveAccuracy, turns: Vec<f64>| {
+    let mut push = |curve: C3, acc: CurveAccuracy, [turns, cusps]: [Vec<f64>; 2]| {
         // A traced curve's chords stand up to their deviation off the surface.
         let slack = match acc {
             CurveAccuracy::Sampled {
@@ -226,6 +228,7 @@ pub(crate) fn silhouettes(
                 acc,
                 ranges: merged,
                 turns,
+                cusps,
             });
         }
     };
@@ -247,7 +250,7 @@ pub(crate) fn silhouettes(
                         b: base + a * t1,
                     },
                     CurveAccuracy::Analytic,
-                    Vec::new(),
+                    [Vec::new(), Vec::new()],
                 );
             }
         }
@@ -279,7 +282,7 @@ pub(crate) fn silhouettes(
                         b: apex + g * t1,
                     },
                     CurveAccuracy::Analytic,
-                    Vec::new(),
+                    [Vec::new(), Vec::new()],
                 );
             }
         }
@@ -295,7 +298,7 @@ pub(crate) fn silhouettes(
                     range: [0., TAU],
                 },
                 CurveAccuracy::Analytic,
-                Vec::new(),
+                [Vec::new(), Vec::new()],
             );
         }
         Analytic::Torus { .. } | Analytic::Other => {
@@ -308,13 +311,11 @@ pub(crate) fn silhouettes(
                 None
             };
             let s = whole.as_ref().unwrap_or(s);
-            let traced = if matches!(s, S3::Rev(_)) {
+            let revolved = matches!(s, S3::Rev(_));
+            let traced = if revolved {
                 s.rev_silhouette(d)
             } else {
                 contour(s, trim, d)
-                    .into_iter()
-                    .map(|(curve, dev)| (curve, dev, Vec::new()))
-                    .collect()
             };
             for (curve, dev, turns) in traced {
                 // An exact curve: a circle, or a revolution's profile turned onto its outline.
@@ -327,7 +328,8 @@ pub(crate) fn silhouettes(
                         max_sample_deviation_mm: dev,
                     }
                 };
-                push(curve, acc, turns);
+                let cusps = if revolved { Vec::new() } else { turns.clone() };
+                push(curve, acc, [turns, cusps]);
             }
         }
     }
@@ -619,7 +621,9 @@ pub(crate) fn closest_param(c: &C3, p: Vec3) -> Option<f64> {
 }
 
 /// Zero set of `normal . d` on a chart grid over the face's chart box.
-fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
+///
+/// Each curve comes with how far its chords stand off the outline, and its turns ([`Sil::turns`]).
+fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64, Vec<f64>)> {
     let Some((lo, hi)) = trim.uv_bounds() else {
         return Vec::new();
     };
@@ -742,6 +746,15 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             .iter()
             .filter_map(|id| points.get(id).copied())
             .collect();
+        let onto = |a: [f64; 2], b: [f64; 2]| {
+            let m = [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
+            let n = [-(b[1] - a[1]), b[0] - a[0]];
+            let (x, y) = ([m[0] - n[0], m[1] - n[1]], [m[0] + n[0], m[1] + n[1]]);
+            let (fx, fy) = (f(x), f(y));
+            let clear = !fx.is_nan() && !fy.is_nan();
+            (clear && (fx > 0.) != (fy > 0.)).then(|| zero(x, y, fx))
+        };
+        let (uvs, turns) = with_cusps(s, &uvs, d, &f, &onto);
         let pts: Vec<Vec3> = uvs.iter().map(|p| s.point(*p)).collect();
         // Deviation: refine each chord's midpoint onto the curve across the chord.
         let mut dev = 0f64;
@@ -760,7 +773,96 @@ fn contour(s: &S3, trim: &Trim, d: Vec3) -> Vec<(C3, f64)> {
             let exact = s.point(zero(x, y, fx));
             dev = dev.max(exact.dist_to_segment(*pa, *pb));
         }
-        out.push((C3::Polyline(pts), dev));
+        out.push((C3::Polyline(pts), dev, turns));
     }
     out
+}
+
+/// The points `uvs` along an outline of `s` seen along `d`, with the points added where it turns
+/// back on itself on screen, and the places of those in the list. The outline runs straight along
+/// `d` there and passes from in front to behind on its own surface. No other line has to cross it
+/// there, and the points of a grid only come near it. `f` is `normal . d`, and `onto` takes the
+/// middle between two points of the outline onto it.
+fn with_cusps(
+    s: &S3,
+    uvs: &[[f64; 2]],
+    d: Vec3,
+    f: &dyn Fn([f64; 2]) -> f64,
+    onto: &dyn Fn([f64; 2], [f64; 2]) -> Option<[f64; 2]>,
+) -> (Vec<[f64; 2]>, Vec<f64>) {
+    let across = |v: Vec3| v - d * v.dot(d);
+    // The outline's direction at `at`, going from `a` to `b`.
+    let direction = |at: [f64; 2], [a, b]: [[f64; 2]; 2]| -> Vec3 {
+        let h = [0, 1].map(|k| 0.03 * (vec::at(b, k) - vec::at(a, k)).abs());
+        let h = h[0].max(h[1]);
+        let step = |k: usize, by: f64| {
+            let mut p = at;
+            vec::set(&mut p, k, vec::at(at, k) + by);
+            p
+        };
+        let slope = |k: usize| (f(step(k, h)) - f(step(k, -h))) / (2. * h);
+        let run = |k: usize| (s.point(step(k, h)) - s.point(step(k, -h))) * (0.5 / h);
+        let along = [-slope(1), slope(0)];
+        let forward = along[0] * (b[0] - a[0]) + along[1] * (b[1] - a[1]);
+        (run(0) * along[0] + run(1) * along[1]) * forward.signum()
+    };
+    let cusp = |a: [f64; 2], m: [f64; 2], b: [f64; 2]| -> Option<[f64; 2]> {
+        let [pa, pm, pb] = [a, m, b].map(|uv| s.point(uv));
+        let (into, away) = (pm - pa, pb - pm);
+        let ahead = across(into).normalized()?;
+        // Back on screen, and still on in depth.
+        if across(away).dot(ahead) >= 0. || into.dot(d) * away.dot(d) <= 0. {
+            return None;
+        }
+        let ends = [a, b];
+        let sign = |at: [f64; 2]| {
+            let onward = across(direction(at, ends)).dot(ahead);
+            onward.is_finite().then_some(onward > 0.)
+        };
+        if sign(a)? == sign(b)? {
+            return None;
+        }
+        let first = sign(a)?;
+        let (mut lo, mut hi) = if sign(m)? == first { (m, b) } else { (a, m) };
+        for _ in 0..52 {
+            let Some(mid) = onto(lo, hi) else {
+                break;
+            };
+            if sign(mid)? == first {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        // In a cusp the outline runs straight along the view. A tight turn, however tight, goes on
+        // across it there: 1e-5 is what the differences above leave.
+        let found = [0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1])];
+        let there = direction(found, ends);
+        (across(there).len() <= 1e-5 * there.len()).then_some(found)
+    };
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    let mut turns = Vec::new();
+    let mut held: Option<[f64; 2]> = None;
+    for (i, &uv) in uvs.iter().enumerate() {
+        // A cusp found past the last point goes before this one.
+        if let Some(c) = held.take() {
+            turns.push(out.len() as f64);
+            out.push(c);
+        }
+        let (before, after) = (i.checked_sub(1).and_then(|i| uvs.get(i)), uvs.get(i + 1));
+        let found = before
+            .zip(after)
+            .and_then(|(&a, &b)| Some((a, cusp(a, uv, b)?)));
+        if let Some((a, c)) = found {
+            let (into, on) = ([uv[0] - a[0], uv[1] - a[1]], [c[0] - uv[0], c[1] - uv[1]]);
+            if into[0] * on[0] + into[1] * on[1] > 0. {
+                held = Some(c);
+            } else {
+                turns.push(out.len() as f64);
+                out.push(c);
+            }
+        }
+        out.push(uv);
+    }
+    (out, turns)
 }

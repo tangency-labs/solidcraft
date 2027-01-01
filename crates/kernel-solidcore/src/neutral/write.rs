@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 
 use solidcore_record::brep::blend::BlendDefinition;
-use solidcore_record::brep::{Brep, Curve, Edge, Face, Loop, Region, Shell, Surface};
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Loop, Region, Shell, Surface};
 use solidcore_step::geom;
 use solidcore_step::write::topology::{
     Layout, Map, as_form, curve as step_curve, layout, outer_loop, pcurve as step_pcurve, surface as step_surface,
@@ -22,6 +22,8 @@ use solidcraft_kernel_api::neutral as model;
 use solidcraft_kernel_api::{DefinitionKind, Item, NeutralBody, NotKept, NotKeptReason};
 use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
+use super::define::{Made, defined};
+use super::rebuild::as_written;
 use super::{P3, along, cross, dot, sub, unit};
 use crate::body::Body;
 use crate::{KernelError, Result};
@@ -66,6 +68,7 @@ pub fn to_neutral(body: &Body) -> Result<NeutralBody> {
         vertices: vec![false; b.vertices.len()],
         edges: vec![None; b.edges.len()],
         faces: vec![false; b.faces.len()],
+        unproved: body.unchecked_faces().into_iter().collect(),
         not_kept: Vec::new(),
     };
     let layout = faces_layout(b)?;
@@ -145,8 +148,8 @@ fn edge_id(e: usize) -> String {
 }
 
 /// What a face held by its definition is, and how far its net may stand from that definition
-/// where the record states it: the faces whose definition the model has no carrier for. A carrier
-/// the model gains is written in [`Writer::carrier`], and its kind leaves this list.
+/// where the record states it: the one place that recognises a face held by its definition.
+/// [`super::define`] states each as the model has it, or says why it can't be.
 pub(super) fn definition(surface: &Surface) -> Option<(DefinitionKind, f64)> {
     match surface {
         Surface::Blend { definition } => Some(match definition.as_ref() {
@@ -197,6 +200,8 @@ struct Carrier {
     keeps: bool,
     /// The record's (u, v) as the carrier's, where the pcurves are on it.
     chart: Option<Map>,
+    /// What the surface is, beside its net.
+    defined: Option<model::Defined>,
 }
 
 struct Writer<'b> {
@@ -205,6 +210,8 @@ struct Writer<'b> {
     vertices: Vec<bool>,
     edges: Vec<Option<Along>>,
     faces: Vec<bool>,
+    /// The faces the kernel built without proving their nets.
+    unproved: HashSet<usize>,
     not_kept: Vec<NotKept>,
 }
 
@@ -301,7 +308,10 @@ impl Writer<'_> {
             }
             _ => model::FaceLoops::Unspecified(loops),
         };
-        let carried = self.surface_carrier(f, carrier.surface)?;
+        let carried = match carrier.defined {
+            Some(defined) => model::SurfaceCarrier::Defined(Box::new(defined)),
+            None => self.surface_carrier(f, carrier.surface)?,
+        };
         self.model.surfaces.push(model::Surface { id: surface.clone(), carrier: carried });
         let bound = definition(&face.surface).map_or(0.0, |(_, bound)| bound);
         self.model.faces.push(model::Face {
@@ -315,8 +325,9 @@ impl Writer<'_> {
         Ok(())
     }
 
-    /// The surface face `f` is written on. A face held by a definition is on its net, and so is
-    /// one whose surface can't be stated or its side not told; each is listed as not kept.
+    /// The surface face `f` is written on. A face held by a definition is on its net with the
+    /// definition beside it. One whose definition or surface can't be stated, or its side not
+    /// told, is on its net alone, and listed as not kept.
     fn carrier(&mut self, f: u32, face: &Face) -> Result<Carrier> {
         let item = Item::Face(u64::from(f));
         let tolerance = self.b.tolerance;
@@ -324,14 +335,33 @@ impl Writer<'_> {
         let net = |kind, reason, w: &mut Self| -> Result<Carrier> {
             w.lost(item, kind, reason);
             let (surface, map) = step_surface(face.parameters(), tolerance).map_err(plain).map_err(of)?;
-            Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map) })
+            Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: None })
         };
         if let Some((kind, _)) = definition(&face.surface) {
-            return net(kind, NotKeptReason::NotCarried, self);
+            let mut made = Made::default();
+            let unproved = self.unproved.contains(&(f as usize));
+            let stated = face.nurbs.as_deref().ok_or_else(|| "it has no net".to_owned());
+            let whole = match stated {
+                Ok(net) => as_written(&face.surface, net)?.map(|long| (long, net)),
+                Err(why) => Err(why),
+            };
+            let stated = whole.and_then(|(long, net)| defined(&format!("d{f}"), long.as_ref().unwrap_or(&face.surface), net, unproved, &mut made));
+            return match stated {
+                Err(why) => net(kind, NotKeptReason::Other(why), self),
+                Ok(defined) => {
+                    if let Some(why) = made.lost {
+                        self.lost(item, kind, NotKeptReason::Other(why));
+                    }
+                    self.model.surfaces.append(&mut made.surfaces);
+                    self.model.curves.append(&mut made.curves);
+                    let (surface, map) = step_surface(face.parameters(), tolerance).map_err(plain).map_err(of)?;
+                    Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: Some(defined) })
+                }
+            };
         }
         let Some(form) = &face.nurbs else {
             let (surface, map) = step_surface(&face.surface, tolerance).map_err(plain).map_err(of)?;
-            return Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map) });
+            return Ok(Carrier { surface, keeps: map.keeps_normal(), chart: Some(map), defined: None });
         };
         // STEP keeps a revolution on its net too, since its angles need not be the net's parameters nor
         // its normal the net's. Here it has no pcurves, and its side is told below.
@@ -355,7 +385,7 @@ impl Writer<'_> {
             _ => solidcore_ops::label::form_turns(face).map(|turns| turns != map.keeps_normal()),
         };
         match (keeps, kind) {
-            (Some(keeps), _) => Ok(Carrier { surface, keeps, chart: None }),
+            (Some(keeps), _) => Ok(Carrier { surface, keeps, chart: None, defined: None }),
             (None, Some(kind)) => net(kind, NotKeptReason::Other("which side of it the face is on could not be told".into()), self),
             (None, None) => Err(refused(format!("face {f}: which side of its surface it is on could not be told"))),
         }
@@ -492,6 +522,7 @@ impl Writer<'_> {
             return Ok(None);
         }
         match self.edges.get(u.edge as usize).and_then(Option::as_ref) {
+            Some(Along::Record(param)) if matches!(on.surface, geom::Surface::BSpline(_)) => net_pcurve(&u.pcurve, *param).map(Some),
             Some(Along::Record(param)) => {
                 let geom::Curve::BSpline(c) = step_pcurve(&u.pcurve, map).map_err(plain)? else {
                     return Err(refused("a pcurve that is no spline"));
@@ -511,6 +542,22 @@ impl Writer<'_> {
             None => Err(refused("a use of an edge not written")),
         }
     }
+}
+
+/// A pcurve on a net, whose chart is the record's own: its control points as the record holds
+/// them, its parameter through `param`.
+fn net_pcurve(c: &Curve2, param: Affine) -> Result<model::Pcurve> {
+    let of = |knots: &[f64], points: Vec<[f64; 2]>, weights| -> Result<model::NurbsPcurve> {
+        let degree = knots.len().checked_sub(points.len() + 1).ok_or_else(|| refused("a pcurve whose knots do not fit its points"))?;
+        Ok(model::NurbsPcurve { degree: self::degree(degree)?, knots: knots.iter().map(|t| param.at(*t)).collect(), points, weights })
+    };
+    Ok(match c {
+        Curve2::Spline { knots, points } => model::Pcurve::Nurbs(of(knots, points.clone(), None)?),
+        Curve2::RationalSpline { knots, homogeneous } => {
+            let points = homogeneous.iter().map(|h| [h[0], h[1]]).collect();
+            model::Pcurve::NurbsWeighted(of(knots, points, Some(homogeneous.iter().map(|h| h[2]).collect()))?)
+        }
+    })
 }
 
 fn sense(forward: bool) -> model::Sense {

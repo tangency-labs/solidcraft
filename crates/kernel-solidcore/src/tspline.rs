@@ -34,6 +34,10 @@ use crate::body::Body;
 use crate::surfaces::{PATCH_TOLERANCE, Parts, spline_curve, spline_surface, surface_body, tolerance_of, uv_line};
 use crate::{KernelError, Result};
 
+/// The surface the sheets here are made of, under a name the router can use: it names no spline crate.
+#[doc(hidden)]
+pub use solidcraft_geom::bspline::NurbsSurface as TensorSurface;
+
 /// A T-spline as a surface body (an open shell of NURBS faces whose normals follow
 /// `∂S/∂s × ∂S/∂t`): one tensor face without T-junctions, else its Bézier elements.
 pub fn tspline_sheet(ts: &TSpline) -> Result<Body> {

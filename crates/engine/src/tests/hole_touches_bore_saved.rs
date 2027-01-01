@@ -70,7 +70,8 @@ fn a_hole_that_touches_a_bore_a_hair_before_its_wall_ends_is_cut() {
 
 /// `hole-touches-bore-refused-0.74.0.sc`: the part above at 0.0125, whose hole 0.74.0 refused; saved so
 /// (`solidcraft-cli run --save --allow-errors`), without the hole. It opens as saved; the hole is now
-/// cut, which is said, with the saved body kept beside the timeline, and Undo shows the cut one.
+/// cut and shown so, naming the Drill that builds now; Undo gives the saved body, kept beside the
+/// timeline, and Redo the cut one again.
 #[test]
 fn a_hole_refused_by_0_74_0_is_cut_when_opened_and_keeps_the_saved_body() {
     let error = |s: &Session| {
@@ -90,11 +91,12 @@ fn a_hole_refused_by_0_74_0_is_cut_when_opened_and_keeps_the_saved_body() {
     assert!(refused.as_deref().is_some_and(|e| e.contains("keeps faces that bound no material")), "0.74.0 refused it: {refused:?}");
     holds(&mut s, without, WHOLE);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("B came out differently"), "{said}");
-    assert!(s.doc.find_feature("B Saved Model").is_some(), "{said}");
     assert_eq!(error(&s), None, "the hole is cut now");
+    holds(&mut s, 80_150.573_578, CUT);
+    crate::tests::rebuilt_then_undone(&mut s, &said, "B");
+    assert!(s.doc.find_feature("B Saved Model").is_some(), "{said}");
     holds(&mut s, without, WHOLE);
-    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
     assert_eq!(error(&s), None);
     holds(&mut s, 80_150.573_578, CUT);
 }

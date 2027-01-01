@@ -782,7 +782,9 @@ fn uv_line(a: [f64; 2], b: [f64; 2], t0: f64, t1: f64) -> Result<Curve> {
             w: 1.0,
         },
     ];
-    Ok(Curve::from(bspline(&points, 1, &[t0, t0, t1, t1])?))
+    let mut line = bspline(&points, 1, &[t0, t0, t1, t1])?;
+    line.convert_to_2d()?;
+    Ok(Curve::from(line))
 }
 
 /// One face of the cap, made from explicit loop uses: a run's pieces along `v = 0`, the meridian
@@ -839,7 +841,8 @@ fn cap_face(
         surface,
         &bx,
         OrientType::Same,
-        None,
+        // the face keeps these UV curves, each its edge's own: dropped, the sew fits them again
+        Some(true),
         &this_face,
         &mut env,
     )?;
@@ -1045,6 +1048,35 @@ mod tests {
                     err.is_err(),
                     "bad_w={bad_w} must be rejected by join_pieces"
                 );
+            }
+        }
+    }
+
+    /// A line from (1, -1) to (1, 0), then the quarter circle on to (0, 1), its weights 1, cos 45, 1
+    /// all halved: the same arc. Joined it has to take the line's end weight of 1 again, so its last two
+    /// control points are (1, 1) with weight cos 45, as (x w, y w, w) (cos 45, cos 45, cos 45), and
+    /// (0, 1) with weight 1. Left halved after a first point of weight 1 it would be no circle.
+    #[test]
+    fn a_piece_joins_with_the_weight_the_one_before_ends_with() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let point = |x: f64, y: f64, w: f64| CPoint { x, y, z: 0.0, w };
+        let line = [point(1.0, -1.0, 1.0), point(1.0, 0.0, 1.0)];
+        let arc = [
+            point(0.5, 0.0, 0.5),
+            point(0.5 * half, 0.5 * half, 0.5 * half),
+            point(0.0, 0.5, 0.5),
+        ];
+        let pieces = vec![
+            bspline(&line, 1, &[0.0, 0.0, 1.0, 1.0]).unwrap(),
+            bspline(&arc, 2, &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap(),
+        ];
+        let (joined, _) = join_pieces(pieces).unwrap();
+        let points = joined.control_points().unwrap();
+        assert_eq!(points.len(), 5);
+        let wanted = [[half; 3], [0.0, 1.0, 1.0]];
+        for (got, want) in points[3..].iter().map(rational).zip(wanted) {
+            for (g, w) in [got.x, got.y, got.w].into_iter().zip(want) {
+                assert!((g - w).abs() < 1e-12, "{got:?} is not {want:?}");
             }
         }
     }

@@ -105,7 +105,7 @@
 //!   upstream's.
 
 use crate::error::surface::SurfaceFailure;
-use crate::error::{Result, SolidError};
+use crate::error::{ignored, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
 use crate::geom::tree::{
@@ -621,7 +621,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 // multiplicity) fail before it writes, so the children keep their
                 // zero-filled block memory (sized like the parent by
                 // `sm_InitNurbSurfaceMemory`)
-                if let Some(children) = ignore(split_srf(&parent_bezier, split_param, dir))? {
+                if let Some(children) = ignored(split_srf(&parent_bezier, split_param, dir))? {
                     children
                 } else {
                     // (not upstream, #27545) zero-filled children's boxes hold nothing of the
@@ -638,14 +638,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 let d1 = self.aux(node1)?.uv_domain;
                 let d2 = self.aux(node2)?.uv_domain;
                 let (surface, mut memo) = self.surface_and_pole_memo();
-                ignore(compute_bezier_approximation_memo(
+                ignored(compute_bezier_approximation_memo(
                     k,
                     surface,
                     &d1,
                     &mut b1,
                     memo.as_deref_mut(),
                 ))?;
-                ignore(compute_bezier_approximation_memo(
+                ignored(compute_bezier_approximation_memo(
                     k, surface, &d2, &mut b2, memo,
                 ))?;
                 (b1, b2)
@@ -758,7 +758,7 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 half_box(k, half, &domain)
             };
             let bbox = if direction == SurfParamType::U {
-                ignore(r)?
+                ignored(r)?
             } else {
                 Some(r?)
             };
@@ -792,14 +792,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             // for every edge use in the parent node, last first
             while let Some(eu) = self.aux_mut(node)?.edgeuse_list.last().copied() {
                 // implant the edge use in both children without subsequent subdivision
-                ignore(self.implant_edgeuse_in(eu, node1))?;
-                ignore(self.implant_edgeuse_in(eu, node2))?;
+                ignored(self.implant_edgeuse_in(eu, node1))?;
+                ignored(self.implant_edgeuse_in(eu, node2))?;
                 self.aux_mut(node)?.edgeuse_list.pop();
             }
         } else {
             for pe in poly_edges {
-                ignore(self.implant_poly_edge(pe, node1))?;
-                ignore(self.implant_poly_edge(pe, node2))?;
+                ignored(self.implant_poly_edge(pe, node1))?;
+                ignored(self.implant_poly_edge(pe, node2))?;
             }
         }
         Ok(())
@@ -1332,15 +1332,6 @@ fn zeroed_like(like: &NurbSurface) -> Result<NurbSurface> {
         knu.last_index(),
         knv.last_index(),
     )
-}
-
-/// Ignores the status of a call, except [`SolidError::Unported`].
-fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 /// `sm_DefinitionBound` (the fork's 729f893): how far a surface may be off its net, a blend

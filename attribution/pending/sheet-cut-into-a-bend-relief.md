@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/cut-into-bend-relief-0.72.0.sc | SolidCraft contributors | Original synthetic sheet with flanges on both long sides and an end cut off through a bend relief, saved by the SolidCraft 0.72.0 release CLI; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
