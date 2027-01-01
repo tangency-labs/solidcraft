@@ -7109,12 +7109,12 @@ mod tests {
                                 0 => {
                                     let o = sk.add_point(Vec2::ZERO, None).unwrap();
                                     let m = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
-                                    drop(sk.add_curve(CurveKind::Ellipse { c: o, m, r: 4.0 }, None).unwrap());
+                                    let _ = sk.add_curve(CurveKind::Ellipse { c: o, m, r: 4.0 }, None).unwrap();
                                 }
                                 1 => drop(sk.add_circle(touch + out * 3.3, 3.3, None, None).unwrap()),
                                 _ => {
                                     let [a, b] = [at - way, at + way].map(|p| sk.add_point(p, None).unwrap());
-                                    drop(sk.add_line_pts(a, b, None).unwrap());
+                                    let _ = sk.add_line_pts(a, b, None).unwrap();
                                 }
                             }
                         }
