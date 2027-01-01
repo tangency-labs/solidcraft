@@ -1686,6 +1686,17 @@ pub(crate) fn has_surviving_facets(positions: &[Vec3], triangles: &[[u32; 3]], a
     triangles.iter().any(|t| matches!((bits(t[0]), bits(t[1]), bits(t[2])), (Some(a), Some(b), Some(c)) if a != b && b != c && c != a))
 }
 
+/// What an export says of the welded mesh of body `name`: the defect `note` tells of, if any. A body
+/// with no facet left in the file is told as skipped, as one that could not be meshed is, so that
+/// the replies count it among the bodies left out.
+fn welded_note(name: &str, note: Option<String>, positions: &[Vec3], triangles: &[[u32; 3]], as_f32: bool) -> Option<String> {
+    if has_surviving_facets(positions, triangles, as_f32) {
+        return note.map(|note| format!("{name}: {note}"));
+    }
+    let why = note.unwrap_or_else(|| "its mesh has no triangle to write".into());
+    Some(format!("{name}: skipped: {why}"))
+}
+
 /// Triangle count stored in the 4-byte binary STL header field (0 if shorter than 84 bytes).
 pub(crate) fn stl_binary_facet_count(bytes: &[u8]) -> u32 {
     bytes.get(80..84).and_then(|s| s.try_into().ok()).map_or(0, u32::from_le_bytes)
@@ -1903,9 +1914,7 @@ pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: im
         let source: Vec<u32> = (0..count).collect();
         let (positions, triangles, origin, _, _, note) =
             weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), false);
-        if let Some(note) = note {
-            n.push(format!("{}: {note}", b.name));
-        }
+        n.extend(welded_note(&b.name, note, &positions, &triangles, false));
         let faces: Vec<u32> = origin.iter().map(|t| m.tri_face.get(*t as usize).copied().unwrap_or(0)).collect();
         Ok(((Mesh { positions, triangles, ..Mesh::default() }, faces), n))
     })?;
@@ -3263,9 +3272,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
     let source: Vec<u32> = (0..n).collect();
     let (positions, triangles, origin, _, _, note) =
         weld_closed_lines(&m.positions, &m.triangles, &source, &[], weld_eps(&b.body), topology_check(&b.body), !tagged);
-    if let Some(note) = note {
-        notes.push(format!("{}: {note}", b.name));
-    }
+    notes.extend(welded_note(&b.name, note, &positions, &triangles, !tagged));
     Ok((positions, triangles, origin))
 }
 
@@ -5017,6 +5024,24 @@ mod tests {
         let text: &[u8] = b"#1=A('it''s',/* a 'note' */'x');'open";
         let pieces: Vec<&[u8]> = step_pieces(text).collect();
         assert_eq!(pieces, [&b"#1=A("[..], b"'it''s'", b",", b"/* a 'note' */", b"'x'", b");", b"'open"]);
+    }
+
+    /// (#36380 review) With a solid per face too, a body whose triangles all go when they are welded (two
+    /// that lie on each other, facing apart) is told as skipped, as in the plain STL: the reply counts it
+    /// among the bodies left out and not in what the row takes. Before, only the weld's own note was told.
+    #[test]
+    fn a_body_left_without_triangles_is_told_as_skipped_with_a_solid_per_face() {
+        let (_, m) = model();
+        let mut state = (*m.state()).clone();
+        let corners = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)];
+        let mut folded = state.bodies[0].clone();
+        folded.name = "Folded".into();
+        folded.body = solidcraft_kernel::mesh_body(&corners, &[[0, 1, 2], [0, 2, 1]]).unwrap();
+        state.bodies.push(folded);
+        let (bytes, notes) = export_stl_face_solids(&state, &[], MeshQuality::Standard).unwrap();
+        assert!(notes.iter().any(|n| n.starts_with("Folded: skipped: ")), "{notes:?}");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("solid ") && !text.contains("solid Folded"), "the other body alone is written");
     }
 
     /// A mesh body beside a solid (#24825): STEP and IGES write the solid and leave the mesh out

@@ -377,8 +377,7 @@ fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>,
     }
     NAMING.with(|naming| {
         let mut naming = naming.borrow_mut();
-        *naming = std::thread::Builder::new()
-            .name("pick-names".into())
+        *naming = solidcraft_engine::kernel::kernel_thread("pick-names")
             .spawn(move || {
                 for b in bodies.iter().filter_map(|name| world.body(name)) {
                     let _ = solidcraft_engine::doc::naming::face_names(b);
@@ -474,7 +473,7 @@ fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
     match item {
         Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
-        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => true,
         _ => false,
     }
 }

@@ -719,7 +719,7 @@ impl SolveApp {
             let checks = commands.clone();
             let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
             let watching = progress.clone();
-            let spawned = std::thread::Builder::new().name("delete check".into()).spawn(move || {
+            let spawned = solidcraft_engine::kernel::kernel_thread("delete check").spawn(move || {
                 let replies = solidcraft_engine::doc::progress::watch(watching, || ahead.replies(&checks));
                 let _ = tx.send(replies.into_iter().map(|r| r.map_err(|e| e.to_string())).collect());
             });
@@ -1000,7 +1000,7 @@ impl SolveApp {
         // cannot find the work already in where the command should still be computing.
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let spawned = std::thread::Builder::new().name("history".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let cancelled = watching.clone();
             let evaluated = solidcraft_engine::doc::progress::watch(watching, || ahead.evaluate(&commands).ok());
             #[cfg(test)]
@@ -1070,12 +1070,9 @@ impl SolveApp {
         let window = wake.clone();
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let worker = std::thread::Builder::new().name("history".into());
         // It evaluates and meshes a design as OK's worker does (`dialogs::start_applying`), which
-        // the default Windows stack is too small for.
-        #[cfg(target_os = "windows")]
-        let worker = worker.stack_size(8 * 1024 * 1024);
-        let spawned = worker.spawn(move || {
+        // a thread's default stack is too small for.
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let since = std::time::Instant::now();
             let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 files.run(|| {

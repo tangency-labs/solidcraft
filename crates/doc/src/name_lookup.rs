@@ -358,7 +358,7 @@ fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) ->
     let then = |f: u32| {
         let f = f as usize;
         let info = faces.info.get(f)?;
-        info.edge_former.as_deref().or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+        info.edge_former.as_deref().or(info.lent.as_deref()).or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
     };
     let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
     let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
@@ -5255,8 +5255,8 @@ impl<'a> FaceNameLookup<'a> {
             }
 
             if let Some(info) = names.info.get(i) {
-                if let Some(former) = info.former.as_deref() {
-                    push_unique(by_exact.entry(Cow::Borrowed(former)).or_default(), i);
+                for then in info.former.iter().chain(&info.lent) {
+                    push_unique(by_exact.entry(Cow::Borrowed(then.as_str())).or_default(), i);
                 }
                 for synonym in &info.synonyms {
                     push_unique(by_exact.entry(Cow::Borrowed(synonym.as_str())).or_default(), i);
@@ -5470,11 +5470,12 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
 }
 
 /// Whether `body` is, as it stands, the new body of the feature that made the face named `stem`
-/// (`F8:side:s1`): a box, an extrusion or a solid loft (#25084: along three or more rails a
-/// loft made one wall per span of a drawn curve, and makes one per curve now), with nothing
-/// built on it since. Then a piece that feature numbered once is part of that face. A changed
-/// body may keep the same face name while the face absorbs a smaller piece: projecting that
-/// larger face could silently grow a downstream feature's material.
+/// (`F8:side:s1`): a box, an extrusion, a revolve (#6870: each wall of a full turn was three
+/// pieces) or a solid loft (#25084: along three or more rails a loft made one wall per span of a
+/// drawn curve, and makes one per curve now), with nothing built on it since. Then a piece that
+/// feature numbered once is part of that face. A changed body may keep the same face name while
+/// the face absorbs a smaller piece: projecting that larger face could silently grow a downstream
+/// feature's material.
 fn built_whole_by_its_maker(body: &ModelBody, stem: &str) -> bool {
     let Some(producer) = stem.strip_prefix('F').and_then(|s| s.split_once(':')).and_then(|(n, _)| n.parse::<u64>().ok()) else {
         return false;

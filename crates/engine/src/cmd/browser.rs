@@ -3551,6 +3551,21 @@ fn replace_body_names(v: &mut Value, renames: &BTreeMap<String, String>, names_b
     }
 }
 
+/// The names [`replace_body_names`] would look at in `v`, added to `names`.
+fn collect_body_names(v: Value, names_body: bool, depth: usize, names: &mut BTreeSet<String>) {
+    if depth > 64 {
+        return;
+    }
+    match v {
+        Value::String(s) if names_body => {
+            names.insert(s);
+        }
+        Value::Array(a) => a.into_iter().for_each(|x| collect_body_names(x, names_body, depth + 1, names)),
+        Value::Object(o) => o.into_iter().for_each(|(k, x)| collect_body_names(x, BODY_KEYS.contains(&k.as_str()), depth + 1, names)),
+        _ => {}
+    }
+}
+
 /// Like [`replace_body_names`], but compares against the pre-remap JSON `orig` and only updates
 /// strings that `remap_bodies` / anchor remapping left untouched (`orig == curr`). Prevents chained
 /// batch renames (`A -> X`, `B -> A`) from applying a second rename pass to already-remapped refs.
@@ -5113,16 +5128,19 @@ pub(super) fn rename_made_bodies(s: &mut Session, fid: u64, pairs: &[(String, St
     true
 }
 
-/// Whether a step after feature `fid` names body `name`.
-pub(super) fn later_steps_name(s: &Session, fid: u64, name: &str) -> bool {
-    let Some(at) = s.doc.feature_index(fid) else { return false };
-    let renames = BTreeMap::from([(name.to_string(), String::new())]);
-    s.doc.features.iter().skip(at + 1).any(|f| {
-        f.participants.iter().any(|b| b.as_str() == name)
-            // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
-            || f.kind.input_bodies().iter().any(|b| b == name)
-            || serde_json::to_value(&f.kind).is_ok_and(|mut kind| replace_body_names(&mut kind, &renames, false, 0))
-    })
+/// The body names that the steps after feature `fid` use.
+pub(super) fn names_later_steps_use(s: &Session, fid: u64) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let Some(at) = s.doc.feature_index(fid) else { return names };
+    for f in s.doc.features.iter().skip(at + 1) {
+        names.extend(f.participants.iter().cloned());
+        // Those outside `BODY_KEYS` too, such as the body whose edges a pipe runs along (`path_body`).
+        names.extend(f.kind.input_bodies());
+        if let Ok(kind) = serde_json::to_value(&f.kind) {
+            collect_body_names(kind, false, 0, &mut names);
+        }
+    }
+    names
 }
 
 /// Drop what is kept under `names`, of bodies that are gone and whose names new bodies take.

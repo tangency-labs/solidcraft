@@ -673,10 +673,12 @@ select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
+select.region                     the selection; crates/engine/src/cmd/edit_tests.rs::select_region_takes_the_inside_or_the_outside_of_a_shell
 select.same_look                  the selection
 select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
+select.tangent_faces              the selection; crates/engine/src/cmd/edit_tests.rs::select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges
 selection.delete                  deletes what is selected through the commands that own each kind
 selection.get                     reads the selection, read only; crates/engine/src/cmd/edit_tests.rs
 settings.profile.apply            settings profiles: preferences saved, applied and shared
@@ -762,6 +764,7 @@ sketch.export_dxf                 2D sketch only (the sketch solver and engine t
 sketch.export_svg                 writes a 2D sketch as SVG (the export_svg tests in crates/engine); no kernel operation
 sketch.extend                     2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.fillet                     2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.fillet.edit                2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.finish_auto_constrain      2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.freeze_link                projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 sketch.glyphs                     2D sketch only (the sketch solver and engine tests); no kernel operation

@@ -19,6 +19,7 @@ pub use lip_refusal::LipRefusal;
 pub mod adopt;
 pub mod assemble;
 pub mod backend;
+mod bar_ends;
 pub mod bead;
 mod blend;
 mod blend_corner;
@@ -425,6 +426,7 @@ pub use bridge::frames;
 pub use bridge::frames_across;
 pub use bridge::open_loop_of_edge;
 pub use bridge::sample_grid;
+pub use bridge::tangent_face_chain_and_undecided;
 pub use bridge::tangent_face_chain_of_faces;
 pub use build::BUILD_PARAMETER_LIMIT;
 pub use build::PathSeg;
@@ -1098,7 +1100,7 @@ fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api:
     Some(match why {
         Why::FaceCloses { .. } => Cause::FaceCloses,
         Why::EdgeVanishes { .. } => Cause::EdgeVanishes,
-        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopsCross { .. } | Why::Unsound { what: Unsoundness::LoopCrossesItself } => Cause::LoopsCross,
         Why::LoopGapUncertified | Why::LoopGapOpen { .. } => Cause::LoopGap,
         Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
         Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,

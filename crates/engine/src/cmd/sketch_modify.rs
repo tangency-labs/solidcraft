@@ -2,6 +2,7 @@
 //! rectangular patterns, move/copy and scale.
 
 use cad_geom::det::DetMath;
+use cad_geom::mirror_image::{ImageOrder, across, image_orders, opposite, same_place};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -24,14 +25,16 @@ use crate::params::{
 };
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
-    ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS, MAX_OFFSET_CURVES, MAX_PATH_POINTS,
-    MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult,
-    RectangularPatternParams, ScaleParams, ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams,
-    TrimPathResult, TrimResult, UsedUpLine,
+    ExtendResult, FilletEditParams, FilletEditResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_OFFSET_CHAINS,
+    MAX_OFFSET_CURVES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams, MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams,
+    OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams, ScaleResult, SketchFilletType, SpatialMoveParams,
+    TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult, UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+#[path = "sketch_fillet_edit.rs"]
+mod fillet_edit;
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
@@ -44,6 +47,7 @@ const TRIM_PATH_CONTRACT: TypedContract<TrimPathParams> = TypedContract::new();
 const BREAK_CONTRACT: TypedContract<BreakParams> = TypedContract::new();
 const EXTEND_CONTRACT: TypedContract<ExtendParams> = TypedContract::new();
 const FILLET_CONTRACT: TypedContract<FilletParams> = TypedContract::new();
+const FILLET_EDIT_CONTRACT: TypedContract<FilletEditParams> = TypedContract::new();
 const CHAMFER_EQUAL_CONTRACT: TypedContract<ChamferEqualParams> = TypedContract::new();
 const CHAMFER_TWO_CONTRACT: TypedContract<ChamferTwoParams> = TypedContract::new();
 const CHAMFER_DISTANCE_ANGLE_CONTRACT: TypedContract<ChamferDistanceAngleParams> = TypedContract::new();
@@ -64,7 +68,18 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("sketch_fillet")
         .enabled(in_sketch)
-        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A radius that needs a line's whole length removes the line (`used_up_lines`: each with the `construction` line left in its place, if any, which now holds the points held on the line unless that would stop the sketch from solving or move it; `released`: the constraints that went with it, as {id, kind}; `warning`), and a smaller radius later does not bring it back. A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter, and an outer end whose point another curve shares stays straight across from its source's end, held by the line between the two or else by a new construction line (except at the corner being cut, and the ends of an offset made with `free_ends`) (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
+        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel); type?: constant (default, an arc) or curvature (alias g2): a curvature-continuous round between two straight lines, for a corner that flows out of its lines: it touches the arc of `radius` in its middle, its curvature climbs from none at either line towards the middle, and it starts 1.91 times as far along the lines as the arc. It is an exact spline that the solver keeps in that shape, sized by the same radius dimension, and its corner stays held on both lines; lead_in?: with type curvature, how long the lead-in is over the usual one, 0.2 to 3 (default 1; a number or a unitless expression, kept as the number it is now): below 1 the round starts nearer the corner, for lines without room for more; it starts 1 + 0.91 x lead_in times as far along the lines as the arc (sketch.fillet.edit changes it later). Refused for a side that is an arc, circle, conic or spline, for 3D lines, for parallel lines, and for a radius that needs a line's whole length. An arc's radius that needs a line's whole length removes the line (`used_up_lines`: each with the `construction` line left in its place, if any, which now holds the points held on the line unless that would stop the sketch from solving or move it; `released`: the constraints that went with it, as {id, kind}; `warning`), and a smaller radius later does not bring it back. A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter, and an outer end whose point another curve shares stays straight across from its source's end, held by the line between the two or else by a new construction line (except at the corner being cut, and the ends of an offset made with `free_ends`) (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
+    CommandSpec::new("sketch.fillet.edit", "Edit Fillet", crate::checked!("sketch.fillet.edit", fillet_edit::edit_fillet))
+        .contract(&FILLET_EDIT_CONTRACT)
+        .output(output_schema_for::<FilletEditResult>)
+        .icon("sketch_fillet")
+        .enabled(in_sketch)
+        .params(concat!(
+            "curves: [ids]: rounds of corners of two straight lines, each tangent to both; type?: constant (an arc) or curvature (alias g2), as in sketch.fillet; lead_in?: as in sketch.fillet, for rounds that are or become curvature-continuous. Give `type`, `lead_in` or both. \
+             Each round keeps its id, its radius and its radius dimension (or its equal one), and the lines beside it get longer or shorter to its new ends; its mirror image changes with it. An arc that becomes a curvature-continuous round takes the usual lead-in (1) unless `lead_in` says otherwise; one that is so already keeps its own. \
+             Refused, the sketch left as it was: a line without room for the new round (`lead_in` below 1 needs less), a fixed end, a constraint on an arc's centre or on what the other shape does not have, and a round that a pattern or an offset copies. Returns curves, released (constraints that went with the old shape's own points)",
+            sketch_target_doc!(),
+        )),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
         .in_sketch_part()
         .contract(&CHAMFER_EQUAL_CONTRACT)
@@ -189,7 +204,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "PATTERN")
         .icon("sketch_mirror")
         .enabled(in_sketch)
-        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added)", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [curve/point ids], line: straight curve id, x / y for a sketch axis, or {axis: X|Y|Z} for an origin axis (the mirror line is the axis's projection into the sketch plane; an axis perpendicular to the plane is refused) (symmetry constraints are added); join?: bool (default false), for curves mirrored one after another across one line: a point already tied to its copy across it keeps that copy, so the copies meet as their sources do, and a curve whose mirror image is already in the sketch is tied to it, not copied again", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.pattern.circular", "Circular Pattern", crate::checked!("sketch.pattern.circular", pattern_circular))
         .contract(&CIRCULAR_PATTERN_CONTRACT)
         .output(output_schema_for::<PatternResult>)
@@ -4520,6 +4535,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.fillet";
     let r_expr = req_expr(cmd, p, "radius")?;
     let corners = corner_list(p, cmd)?;
+    let curvature = SketchFilletType::read(p).map_err(|e| bad(cmd, e))? == Some(SketchFilletType::Curvature);
+    let on_sheet = s.sheet_sketching();
+    let lead_in = fillet_edit::reach_asked(&s.doc, p, curvature, on_sheet, cmd)?;
     // For two parallel lines: which end of line `a` the half circle joins.
     let far_end = match str_(p, "end") {
         None | Some("start") => false,
@@ -4527,10 +4545,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`end` must be \"start\" or \"end\"")),
     };
     // Corners of two drawn 3D lines are rounded with 3D arcs (#21319).
-    if let Some(rounded) = super::sketch_3d::fillet_3d(s, p, cmd, &r_expr, &corners)? {
+    if let Some(rounded) = super::sketch_3d::fillet_3d(s, p, cmd, &r_expr, &corners, curvature)? {
         return reply(cmd, rounded);
     }
-    let on_sheet = s.sheet_sketching();
     // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     // The values the edit's own solve takes, for the trials of `release_holds_that_block`.
@@ -4553,6 +4570,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let drawn = drawn_ids(sk);
         // Two parallel lines are joined by a half circle, whose radius their spacing fixes (#16238).
         if let [q] = &corners[..]
+            && !curvature
             && let Some((la, lb)) = parallel_pair(sk, q, cmd)?
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
@@ -4583,7 +4601,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             check_corner_curves(sk, q, cmd)?;
             // What this corner uses up, apart from what the other corners do.
             let drawn = drawn_ids(sk);
-            let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
+            let (arc, mut c, k) = fillet_corner(doc, sk, q, r, lead_in, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
             match arcs.first().and_then(|first| sk.curve_index(first)) {
@@ -4945,13 +4963,61 @@ fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> R
     Ok(Some((circle, ccw)))
 }
 
-/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
-/// the arc, the tangent constraints and what became of the corner point.
+/// The first side of a corner (`point` or `a`, `b`) that is not a straight line.
+fn curved_side(sk: &Sketch, p: &Value) -> Option<String> {
+    let sides = match str_(p, "point") {
+        Some(r) => corner_sides(sk, sk.resolve_point(r)?),
+        None => ["a", "b"].iter().filter_map(|k| sk.curve_index(str_(p, k)?)).collect(),
+    };
+    sides.into_iter().filter_map(|i| sk.curves.get(i)).find(|c| !matches!(c.kind, CurveKind::Line { .. })).map(|c| c.id.clone())
+}
+
+/// Round the corner `c` of lines `la` and `lb`, whose far ends are `fa` and `fb` and which open by
+/// twice `half`, with the lead-in round of radius `r` that starts `reach` times as far out as an arc:
+/// the round, the constraints that hold its corner on both lines and what became of the corner
+/// point, which it keeps.
+fn lead_in_corner(
+    doc: &solidcraft_doc::Document,
+    sk: &mut Sketch,
+    [la, lb, c, fa, fb]: [usize; 5],
+    [r, reach]: [f64; 2],
+    half: f64,
+    cmd: &str,
+) -> Result<(usize, Vec<String>, CornerKept)> {
+    let shape = cad_geom::lead_in::LeadIn::opening(half, reach).ok_or_else(|| bad(cmd, "the lines are parallel"))?;
+    let at = |i: usize| sk.point(i).unwrap_or_default();
+    let start = shape.start(r);
+    let room = at(fa).dist(at(c)).min(at(fb).dist(at(c)));
+    // It ends in a line on both sides: nothing of a line it needs whole is left to end in.
+    if start + solidcraft_sketch::ENDPOINT_JOIN_TOL >= room {
+        let largest = shape.radius(room);
+        let shorter =
+            fillet_edit::lead_in_that_fits(reach, start, room).map(|lead_in| format!(", or `lead_in` {lead_in} or less")).unwrap_or_default();
+        return Err(bad(
+            cmd,
+            format!(
+                "the radius is too large for a curvature-continuous round of that corner (it needs {} of each line and has to leave a part of both; the radius must be below {}{shorter})",
+                length_shown(doc, start, || format!("{start:.3} mm")),
+                length_shown(doc, largest, || format!("{} mm", plain_millimetres(largest)))
+            ),
+        ));
+    }
+    let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, start, start, true, cmd)?;
+    let round = sk.add_lead_in(c, ta, tb, reach)?;
+    let holds = |k: &ConstraintKind| matches!(k, ConstraintKind::PointOnCurve { p, c: on } if *p == c && (*on == la || *on == lb));
+    let cons = sk.constraints.iter().filter(|k| holds(&k.kind)).map(|k| k.id.clone()).collect();
+    Ok((round, cons, kept))
+}
+
+/// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves, or
+/// with the round of that radius whose lead-in reaches `lead_in` (between two lines only): the round, the
+/// constraints that hold it and what became of the corner point.
 fn fillet_corner(
     doc: &solidcraft_doc::Document,
     sk: &mut Sketch,
     p: &Value,
     r: f64,
+    lead_in: Option<f64>,
     far_end: bool,
     cmd: &str,
 ) -> Result<(usize, Vec<String>, CornerKept)> {
@@ -5025,6 +5091,11 @@ fn fillet_corner(
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
         Ok(x) => x,
+        Err(e) if lead_in.is_some() => {
+            return Err(curved_side(sk, p).map_or(e, |side| {
+                bad(cmd, format!("not supported yet: `{side}` is not a straight line, and a curvature-continuous round needs two; use `type` constant, or a Blend Curve (sketch.blend_curve) with `continuity` g2"))
+            }));
+        }
         // Not two lines: a corner with a conic or a control point spline (#9178), or with an arc.
         // The free-form corner goes first: it leaves out construction curves that end there too.
         Err(e) => {
@@ -5050,6 +5121,11 @@ fn fillet_corner(
     let half = 0.5 * u.cross(v).det_atan2(u.dot(v)).abs();
     if !(1e-6..=std::f64::consts::FRAC_PI_2 - 1e-9).contains(&half) {
         return Err(bad(cmd, "the lines are parallel"));
+    }
+    if let Some(reach) = lead_in {
+        let (round, cons, mut kept) = lead_in_corner(doc, sk, [la, lb, c, fa, fb], [r, reach], half, cmd)?;
+        kept.moved.extend(split_moved);
+        return Ok((round, cons, kept));
     }
     let d = r / half.det_tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
@@ -7515,6 +7591,20 @@ fn copy_through(
     keep: &dyn Fn(Vec2) -> bool,
     scale_r: f64,
 ) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
+    copy_onto(sk, cs, ps, f, flip, &|q, pos| keep(pos).then_some(q), scale_r)
+}
+
+/// [`copy_through`], with the point that stands for a copy chosen by index: `stand_in(q, pos)`
+/// is the existing point the copy of point `q` at `pos` uses, or `None` for a new one.
+fn copy_onto(
+    sk: &mut Sketch,
+    cs: &[usize],
+    ps: &[usize],
+    f: &dyn Fn(Vec2) -> Vec2,
+    flip: bool,
+    stand_in: &dyn Fn(usize, Vec2) -> Option<usize>,
+    scale_r: f64,
+) -> Result<(Vec<usize>, Vec<(usize, usize)>)> {
     let mut sources = cs.to_vec();
     let spline_ids: std::collections::BTreeSet<String> = cs
         .iter()
@@ -7549,7 +7639,10 @@ fn copy_through(
     let mut copy_of: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for q in &pts {
         let pos = batch.sketch().point(*q).unwrap_or_default();
-        let n = if keep(pos) { *q } else { batch.add_point(f(pos), None)? };
+        let n = match stand_in(*q, pos) {
+            Some(point) => point,
+            None => batch.add_point(f(pos), None)?,
+        };
         map.push((*q, n));
         copy_of.entry(*q).or_insert(n);
     }
@@ -7615,8 +7708,86 @@ fn copy_through(
     Ok((made, map))
 }
 
+/// The curve that already is the mirror image of curve `c` through `f` (`c` itself, such as a circle
+/// on the mirror line, before another one), with the points of `c` beside the points that lie on
+/// their images. `None` when it is still to be drawn. A spline with its own knots counts as new.
+fn drawn_image(sk: &Sketch, c: usize, f: &dyn Fn(Vec2) -> Vec2) -> Option<(usize, Vec<(usize, usize)>)> {
+    const NEAR: f64 = TOL * 10.0;
+    let at = |q: &usize| sk.point(*q).unwrap_or_default();
+    let images = |points: &[usize]| points.iter().map(|q| f(at(q))).collect::<Vec<Vec2>>();
+    let places = |points: &[usize]| points.iter().map(at).collect::<Vec<Vec2>>();
+    let alike = |r: f64, s: f64| (r - s).abs() < NEAR;
+    let on = |p: &usize, q: &usize| same_place(f(at(p)), at(q), NEAR);
+    // Which points of a curve run through `from` lie on which of one run through `to`.
+    let run = |from: &[usize], to: &[usize], closed: bool, keep: &dyn Fn(ImageOrder) -> bool| {
+        let order = image_orders(&images(from), &places(to), closed, NEAR).find(|order| keep(*order))?;
+        from.iter().enumerate().map(|(i, p)| Some((*p, *to.get(order.point(i, to.len()))?))).collect::<Option<Vec<_>>>()
+    };
+    let source = sk.curves.get(c).filter(|curve| curve.spline_guide_owner().is_none())?;
+    std::iter::once(c).chain((0..sk.curves.len()).filter(|other| *other != c)).find_map(|index| {
+        let other = sk.curves.get(index)?;
+        let pairs = match (&source.kind, &other.kind) {
+            (CurveKind::Line { a, b }, CurveKind::Line { a: p, b: q }) if source.infinite == other.infinite => {
+                run(&[*a, *b], &[*p, *q], false, &|_| true)?
+            }
+            (CurveKind::Circle { c, r }, CurveKind::Circle { c: d, r: s }) if on(c, d) && alike(*r, *s) => vec![(*c, *d)],
+            // A mirrored arc runs the other way round.
+            (CurveKind::Arc { c, a, b }, CurveKind::Arc { c: d, a: p, b: q }) if on(c, d) => {
+                let mut pairs = run(&[*a, *b], &[*p, *q], false, &|order| order.reversed)?;
+                pairs.push((*c, *d));
+                pairs
+            }
+            (CurveKind::Ellipse { c, m, r }, CurveKind::Ellipse { c: d, m: n, r: s }) if on(c, d) && alike(*r, *s) => {
+                if on(m, n) {
+                    vec![(*c, *d), (*m, *n)]
+                } else if same_place(opposite(f(at(m)), at(d)), at(n), NEAR) {
+                    // The other end of the major axis draws the same ellipse.
+                    vec![(*c, *d)]
+                } else {
+                    return None;
+                }
+            }
+            (CurveKind::Conic { a, b, apex, rho }, CurveKind::Conic { a: p, b: q, apex: top, rho: s }) if on(apex, top) && (rho - s).abs() < TOL => {
+                let mut pairs = run(&[*a, *b], &[*p, *q], false, &|_| true)?;
+                pairs.push((*apex, *top));
+                pairs
+            }
+            (
+                CurveKind::Spline { pts, control, degree, periodic, nurbs: None, handles },
+                CurveKind::Spline { pts: to, control: k, degree: d, periodic: loops, nurbs: None, handles: held },
+            ) if (control, degree, periodic, handles.len()) == (k, d, loops, held.len()) => {
+                // A handle stands ahead of its point, so where the curves run opposite ways the
+                // image of the one stands across the point from the other.
+                run(pts, to, *periodic, &|order| {
+                    handles.iter().enumerate().all(|(i, handle)| {
+                        let i = order.point(i, to.len());
+                        let (Some(point), Some(other)) = (to.get(i), held.get(i)) else { return false };
+                        let ahead = if order.reversed { opposite(at(other), at(point)) } else { at(other) };
+                        same_place(f(at(handle)), ahead, NEAR)
+                    })
+                })?
+            }
+            _ => return None,
+        };
+        Some((index, pairs))
+    })
+}
+
+/// Add `kind` when it takes a freedom away: one the sketch's other constraints already hold, such as
+/// the symmetry of a rectangle's second pair of corners, would only stand there as redundant.
+fn add_if_free(sk: &mut Sketch, kind: ConstraintKind, cons: &mut Vec<String>) -> Result<()> {
+    let mut tied = sk.clone();
+    let id = add_c(&mut tied, kind)?;
+    if dof_now(&tied) < dof_now(sk) {
+        *sk = tied;
+        cons.push(id);
+    }
+    Ok(())
+}
+
 fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.mirror";
+    let join = bool_(p, "join").unwrap_or(false);
     let origin_axis =
         p.get("line").filter(|line| line.is_object()).map(|line| super::sketch_project::origin_axis_line(s, p, line, cmd)).transpose()?;
     let (out, info) = edit(s, p, cmd, false, |sk, _| {
@@ -7646,20 +7817,60 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "the mirror must be a straight curve of this sketch or an origin axis in its plane"));
         };
         let u = (b - a).normalized().ok_or_else(|| bad(cmd, "degenerate mirror line"))?;
-        let refl = move |q: Vec2| {
-            let foot = a + u * (q - a).dot(u);
-            foot * 2.0 - q
-        };
+        let refl = move |q: Vec2| across(q, a, u);
         let on_line = move |q: Vec2| u.cross(q - a).abs() < TOL * 10.0;
         // Each curve once: the copies come one per curve, in this order, and each is tied to its
         // source by position below (#24228).
         let mut listed = std::collections::BTreeSet::new();
-        let cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
-        let (made, map) = copy_through(sk, &cs, &ps, &refl, true, &on_line, 1.0)?;
+        let mut cs: Vec<usize> = cs.into_iter().filter(|c| *c != l && listed.insert(*c)).collect();
+        // With `join`, a point an earlier mirror across this line tied to its copy keeps that
+        // copy, so curves mirrored one after another meet there as their sources do (#15341).
+        let mut copies = std::collections::BTreeMap::new();
         let mut cons = Vec::new();
+        if join {
+            for constraint in &sk.constraints {
+                if let ConstraintKind::Symmetric { p, q, l: line } = constraint.kind
+                    && line == l
+                {
+                    copies.entry(p).or_insert(q);
+                    copies.entry(q).or_insert(p);
+                }
+            }
+            // A curve whose image is drawn already is not copied; the two are tied instead. So are
+            // the ones the curves to copy start from, a line across the mirror line for one, so
+            // that the copies start from their points.
+            let touched = involved_points(sk, &cs, &ps);
+            let meets = |c: &usize| *c != l && sk.curves.get(*c).is_some_and(|curve| touched.iter().any(|q| curve.kind.uses(*q)));
+            let drawn: Vec<_> = (0..sk.curves.len()).filter(meets).filter_map(|c| Some((c, drawn_image(sk, c, &refl)?))).collect();
+            cs.retain(|c| !drawn.iter().any(|(source, _)| source == c));
+            for (source, (image, pairs)) in drawn {
+                for (p, q) in pairs {
+                    if p == q {
+                        let on_it = ConstraintKind::PointOnCurve { p, c: l };
+                        if !sk.curves.get(l).is_some_and(|line| line.kind.uses(p)) && !sk.constraints.iter().any(|x| x.kind == on_it) {
+                            add_if_free(sk, on_it, &mut cons)?;
+                        }
+                    } else if !copies.contains_key(&p) && !copies.contains_key(&q) {
+                        copies.insert(p, q);
+                        copies.insert(q, p);
+                        add_if_free(sk, ConstraintKind::Symmetric { p, q, l }, &mut cons)?;
+                    }
+                }
+                if image != source && matches!(sk.curves.get(source).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
+                    add_if_free(sk, ConstraintKind::Equal { a: source, b: image }, &mut cons)?;
+                }
+            }
+        }
+        // A point tied to its copy keeps it on the line too: both have come to lie there.
+        let stand_in = |q: usize, pos: Vec2| copies.get(&q).copied().or_else(|| on_line(pos).then_some(q));
+        let (made, map) = copy_onto(sk, &cs, &ps, &refl, true, &stand_in, 1.0)?;
         for (o, n) in &map {
-            if o != n {
+            if copies.get(o) == Some(n) {
+                // They are tied already.
+            } else if o != n {
                 cons.push(add_c(sk, ConstraintKind::Symmetric { p: *o, q: *n, l })?);
+            } else if join && sk.constraints.iter().any(|x| matches!(x.kind, ConstraintKind::PointOnCurve { p, c } if p == *o && c == l)) {
+                // Drawn onto the line, or mirrored with an earlier curve: it is held there.
             } else if !sk.curves.get(l).is_some_and(|curve| curve.kind.point_ids().contains(o)) {
                 // A shared endpoint must stay on the mirror line as the source changes.
                 cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: *o, c: l })?);

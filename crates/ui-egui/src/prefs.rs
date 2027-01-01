@@ -1196,6 +1196,23 @@ impl SpaceMouseMotion {
     pub const ALL: [Self; 2] = [Self::Object, Self::TargetCamera];
 }
 
+/// How the 3D mouse orbits (Preferences: "Orbit style" on the 3D mouse page).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpaceMouseOrbit {
+    /// As the mouse does: free or turntable, whichever `free_orbit` says. How it has always been.
+    #[default]
+    SameAsMouse,
+    /// About the screen's axes, on through the top and bottom views.
+    Free,
+    /// Upright, stopping at the top and bottom views.
+    Turntable,
+}
+
+impl SpaceMouseOrbit {
+    pub const ALL: [Self; 3] = [Self::SameAsMouse, Self::Free, Self::Turntable];
+}
+
 impl SpaceMouseDriver {
     pub const ALL: [Self; 4] = [Self::Automatic, Self::Spacenavd, Self::Direct, Self::Smed];
 
@@ -2026,9 +2043,9 @@ pub fn dialog_open(app: &SolveApp) -> bool {
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
 /// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
-/// alone edits. It goes into the live settings and, while Preferences is open, into what its
-/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
-/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// alone edits, or the layout Save As Mesh remembers for its next file. It goes into the live
+/// settings and, while Preferences is open, into what its Cancel puts back as well: Cancel keeps it
+/// and a save while the dialog is open writes it, while an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
 /// the one of them a policy can recommend, goes through [`remember_send_slicer`].
 pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
     set(&mut app.preferences);
@@ -3543,6 +3560,7 @@ pub fn restore_space_mouse_defaults(app: &mut SolveApp) {
     p.space_mouse_motion = d.space_mouse_motion;
     p.space_mouse_sketch_orbit = d.space_mouse_sketch_orbit;
     p.space_mouse_horizon_lock = d.space_mouse_horizon_lock;
+    p.space_mouse_orbit_style = d.space_mouse_orbit_style;
 }
 
 /// The device's picture with the coordinate circles under it, and a box with a small model that
@@ -7500,6 +7518,7 @@ mod tests {
         p.space_mouse_motion = SpaceMouseMotion::TargetCamera;
         p.space_mouse_sketch_orbit = true;
         p.space_mouse_horizon_lock = true;
+        p.space_mouse_orbit_style = SpaceMouseOrbit::Free;
         let before = h.app.preferences.clone();
         let camera = h.app.cam;
         restore_space_mouse_defaults(&mut h.app);
@@ -7514,6 +7533,7 @@ mod tests {
         assert_eq!((p.space_mouse_model_pivot, p.space_mouse_sketch_orbit), (d.space_mouse_model_pivot, d.space_mouse_sketch_orbit));
         assert_eq!(p.space_mouse_horizon_lock, d.space_mouse_horizon_lock);
         assert_eq!(p.space_mouse_motion, d.space_mouse_motion);
+        assert_eq!(p.space_mouse_orbit_style, d.space_mouse_orbit_style);
         // Kept: the calibration (dead zone too), the buttons, the offered and adopted sets, never, enabled, the rest of the page.
         assert_eq!(p.space_mouse_calibrations, before.space_mouse_calibrations);
         assert_eq!(p.space_mouse_buttons, before.space_mouse_buttons);
@@ -7538,6 +7558,69 @@ mod tests {
         assert_eq!(h.app.preferences.space_mouse_motion, SpaceMouseMotion::Object, "object again");
         let saved = serde_json::to_value(Prefs { space_mouse_motion: SpaceMouseMotion::TargetCamera, ..Default::default() }).unwrap_or_default();
         assert_eq!(saved["space_mouse_motion"], "target_camera", "saved by a stable name");
+    }
+
+    /// The 3D mouse's orbit style is a choice of three beside the mouse's own, which it leaves alone.
+    #[test]
+    fn the_3d_mouse_orbit_style_is_its_own_choice() {
+        let mut h = changed_3d_mouse_settings(None);
+        assert_eq!(h.app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse, "as the mouse is the default");
+        for (target, style) in [
+            ("prefs:3d_mouse_orbit_style_free", SpaceMouseOrbit::Free),
+            ("prefs:3d_mouse_orbit_style_turntable", SpaceMouseOrbit::Turntable),
+            ("prefs:3d_mouse_orbit_style_same_as_mouse", SpaceMouseOrbit::SameAsMouse),
+        ] {
+            scroll_to_and_click(&mut h, target);
+            assert_eq!(h.app.preferences.space_mouse_orbit_style, style);
+            assert!(!h.app.preferences.navigation.free_orbit, "{style:?}: the mouse's orbit is unchanged");
+        }
+    }
+
+    #[test]
+    fn the_3d_mouse_orbit_style_is_saved_and_older_preferences_follow_the_mouse() {
+        for free_orbit in [false, true] {
+            let old = lenient(&json!({"free_orbit": free_orbit}));
+            assert_eq!((old.space_mouse_orbit_style, old.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+            let unknown = lenient(&json!({"free_orbit": free_orbit, "space_mouse_orbit_style": "sideways"}));
+            assert_eq!((unknown.space_mouse_orbit_style, unknown.navigation.free_orbit), (SpaceMouseOrbit::SameAsMouse, free_orbit));
+        }
+        for (name, style) in ["same_as_mouse", "free", "turntable"].into_iter().zip(SpaceMouseOrbit::ALL) {
+            let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            let reply = control(&mut app, &json!({"open": "3D mouse", "space_mouse_orbit_style": name})).unwrap();
+            assert_eq!(reply["space_mouse_orbit_style"], name);
+            control(&mut app, &json!({"button": "apply"})).unwrap();
+            let mut other = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            other.load_prefs(&app.prefs());
+            assert_eq!(other.preferences.space_mouse_orbit_style, style, "{name} is saved");
+            control(&mut app, &json!({"open": "Navigation", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, style, "Navigation defaults leave 3D mouse settings alone");
+            control(&mut app, &json!({"open": "3D mouse", "button": "defaults"})).unwrap();
+            assert_eq!(app.preferences.space_mouse_orbit_style, SpaceMouseOrbit::SameAsMouse);
+        }
+    }
+
+    /// The test model beside the 3D mouse's settings turns as the view will.
+    #[test]
+    fn the_3d_mouse_test_model_follows_its_orbit_style() {
+        for (style, mouse_free, over) in [
+            (SpaceMouseOrbit::SameAsMouse, false, false),
+            (SpaceMouseOrbit::SameAsMouse, true, true),
+            (SpaceMouseOrbit::Free, false, true),
+            (SpaceMouseOrbit::Turntable, true, false),
+        ] {
+            let mut h = changed_3d_mouse_settings(Some("hid 046d:c62b"));
+            h.app.preferences.space_mouse_orbit_style = style;
+            h.app.preferences.navigation.free_orbit = mouse_free;
+            let mut boat = h.app.space_mouse.boat.expect("the test model is drawn");
+            boat.cam = solidcraft_viewport::Camera { yaw: 0.0, pitch: 1.5, roll: 0.0, ..boat.cam };
+            h.app.space_mouse.boat = Some(boat);
+            let motion = crate::space_mouse::Motion { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0] };
+            h.app.space_mouse.motion = Some(crate::space_mouse::DeviceMotion { motion, seconds: 0.25 });
+            h.frames(1);
+            let cam = h.app.space_mouse.boat.expect("still drawn").cam;
+            assert_ne!(cam, boat.cam, "{style:?}, mouse free {mouse_free}: the model turned");
+            assert_eq!(cam.basis().1.dot(cam.up_dir()) < 0.0, over, "{style:?}, mouse free {mouse_free}: {cam:?}");
+        }
     }
 
     /// The 3D mouse's orbit is a choice of two: Classic turns around the view's centre, Traced

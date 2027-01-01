@@ -309,6 +309,19 @@ impl AppState {
         }
     }
 
+    /// Forget what was kept about the package of plugin `id` once it is replaced or removed: its
+    /// last failed run, its listeners' failures and what they returned. None of it is true of what
+    /// is installed afterwards.
+    pub fn forget_package_results(&mut self, id: &str) {
+        self.run_failures.clear(id);
+        self.listener_failures.remove(id);
+        self.listener_entry_failures.remove(id);
+        let of_it = |key: &str| key.split_once('.').is_some_and(|(plugin, _)| plugin == id);
+        if self.listener_data.keys().any(|key| of_it(key)) {
+            std::sync::Arc::make_mut(&mut self.listener_data).retain(|key, _| !of_it(key));
+        }
+    }
+
     /// Discovery must not replace a package path explicitly selected by inspection.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn register_discovered(&mut self, id: String, path: String) {

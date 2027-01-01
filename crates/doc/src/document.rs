@@ -2156,6 +2156,10 @@ pub enum FeatureKind {
     /// Alternating rectangular cuts in the intersection of two crossing rectangular blocks.
     FingerJoint {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        features_first: bool,
         count: usize,
         #[walk(length = "Clearance")]
         clearance: Expr,
@@ -4207,6 +4211,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Convert a body to sheet metal (#6748): every face of the body, a solid's or a surface
     /// body's, less the faces at `skip`, each a panel of the rule's thickness, however thin the
@@ -4238,6 +4247,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Recognize sheet metal (#6748): a body that is sheet metal already (a shell, a plate, an
     /// imported part) becomes the rule's sheet. Its surface is the side of the face at `face`, or
@@ -5046,6 +5060,10 @@ pub enum FeatureKind {
         edges: Vec<Position>,
         #[serde(default = "match_order")]
         order: Continuity,
+        /// The picked edges lie in a mirror plane, which the rebuilt face leaves square in place of
+        /// repeating the target's shape (#40202); `order` is then G1, and `target` may be `body`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<MirrorSide>,
         /// The rebuilt face takes the side of a target turned over by Reverse Normal (#42459).
         /// Designs saved before have none, and keep the side of the target's surface.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -6031,8 +6049,9 @@ pub struct BlendSide {
 /// sketch's `curves` (planar or 3D, meeting end to end), a chain of `body`'s edges picked by points
 /// on them (`edges`), or a side collapsed to the point `point` (the apex of a three-sided patch).
 /// A chain of a surface's open edges may carry `continuity` with the face beside it (G0, the
-/// default, G1 or G2), and with G1 or G2 a tangent `strength`: a unit-less expression, a factor
-/// on the length of the surface's tangent across the curve (none: 1, the kernel's own length).
+/// default, G1 or G2). Any curve but a point may instead lie in a `mirror` plane, which the surface
+/// leaves square to it. With either, a tangent `strength`: a unit-less expression, a factor on the
+/// length of the surface's tangent across the curve (none: 1, the kernel's own length).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6050,6 +6069,30 @@ pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(unitless = "Tangent strength")]
     pub strength: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorSide>,
+}
+
+/// The mirror plane an edge of a surface lies in, which the surface leaves square to it, so that
+/// its mirror image carries on from it smoothly (#40202): `plane`, or with none the plane the edge
+/// lies in itself, found again on each evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct MirrorSide {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<PlaneRef>,
+}
+
+impl crate::FeatureKind {
+    /// The mirror planes picked for this surface's edges (#40202).
+    pub fn mirror_planes(&self) -> Vec<&PlaneRef> {
+        let sides: Vec<&MirrorSide> = match self {
+            crate::FeatureKind::Patch { continuity, .. } => continuity.edges.iter().filter_map(|e| e.mirror.as_ref()).collect(),
+            crate::FeatureKind::SurfaceNetwork { u, v, .. } => u.iter().chain(v).filter_map(|c| c.mirror.as_ref()).collect(),
+            crate::FeatureKind::SurfaceMatch { mirror, .. } => mirror.iter().collect(),
+            _ => Vec::new(),
+        };
+        sides.into_iter().filter_map(|side| side.plane.as_ref()).collect()
+    }
 }
 
 /// How a patch on a loop of edges meets the faces beside the loop: every edge with `all`, but the
@@ -6062,11 +6105,14 @@ pub struct PatchContinuity {
     pub edges: Vec<EdgeContinuity>,
 }
 
-/// One edge of a patch's loop (a point on it) and how the patch meets the face beside it.
+/// One edge of a patch's loop (a point on it) and how the patch meets the face beside it, or with
+/// `mirror` the mirror plane the edge lies in (`g` is then G0: the face beside it asks nothing).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct EdgeContinuity {
     pub edge: Position,
     pub g: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorSide>,
 }
 
 impl Default for PatchContinuity {
@@ -6078,7 +6124,7 @@ impl Default for PatchContinuity {
 impl PatchContinuity {
     /// G0 everywhere: the patch only meets its edges.
     pub fn is_g0(&self) -> bool {
-        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
+        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0 && e.mirror.is_none())
     }
 }
 
@@ -7728,7 +7774,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => !body_features.is_empty(),
             FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
             FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => !tab_plate_features.is_empty() || !slot_plate_features.is_empty(),
             FeatureKind::Extrude { target_features, .. }
@@ -7775,7 +7822,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => body_features.clone(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => body_features.clone(),
             FeatureKind::Thicken { body_features, target_features, .. } => {
                 let mut ids = body_features.clone();
                 for id in target_features {
@@ -9177,6 +9225,12 @@ pub struct Document {
     /// Saved only while that is still to be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rounds_named_before: bool,
+    /// IDs of Unstitch features without explicit face picks read from a format before
+    /// `unstitch-piece-order`, whose piece names have not yet been settled against the saved model
+    /// (#42831). Settled active Unstitches are removed on open; suppressed or post-marker ones
+    /// stay listed until brought back; ignored by equality.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unstitch_names_unsettled: Vec<u64>,
     /// The names that gave them, for a copy of the design edited meanwhile. Never saved; ignored by
     /// equality.
     #[serde(skip)]
@@ -10138,6 +10192,7 @@ impl Document {
             faces_renumbered: false,
             pieces_named_before: false,
             rounds_named_before: false,
+            unstitch_names_unsettled: Vec::new(),
             renamed_faces: Vec::new(),
             pieces_never_asked: false,
             threads_as_symbols: false,
@@ -10692,6 +10747,7 @@ impl Document {
             faces_renumbered: _,
             pieces_named_before: _,
             rounds_named_before: _,
+            unstitch_names_unsettled: _,
             renamed_faces: _,
             pieces_never_asked: _,
             tangents_estimated: _,
@@ -11134,6 +11190,20 @@ impl Document {
     /// from several seeds takes no seed's mass.
     pub fn propagate_copy_masses(&mut self, changed: &[(&str, MassChoice)]) -> Vec<String> {
         self.propagate_to_copies(changed, Self::mass_choice, Self::set_mass_choice, |_| MassChoice::default())
+    }
+
+    /// [`Self::propagate_copy_masses`] for the collision shape (`(body_name, previous_shape)`).
+    pub fn propagate_copy_collision_shapes(&mut self, changed: &[(&str, CollisionShape)]) -> Vec<String> {
+        self.propagate_to_copies(changed, Self::collision_shape, Self::set_collision_shape, |_| CollisionShape::Auto)
+    }
+
+    /// Set what [`Self::collision_shape`] reads.
+    pub fn set_collision_shape(&mut self, body: &str, shape: CollisionShape) {
+        if shape == CollisionShape::Auto {
+            self.collision_shapes.remove(body);
+        } else {
+            self.collision_shapes.insert(body.to_string(), shape);
+        }
     }
 
     /// Passes a changed property of the bodies `changed` (with its previous value) on to their

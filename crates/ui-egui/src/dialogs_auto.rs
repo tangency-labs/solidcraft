@@ -302,8 +302,10 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
         d.attachment = Some(form);
         d.inputs.extend(was.inputs.into_iter().skip(support));
     }
-    // The same window, chosen again: its drags and picks still go back with Undo.
+    // The same window, chosen again: its drags and picks still go back with Undo, and its form
+    // stays where it was scrolled to.
     d.drag_undo = undo;
+    d.reset_scroll = was.reset_scroll;
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.

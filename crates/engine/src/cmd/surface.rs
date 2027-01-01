@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4|mirror, plane?}] (those edges so, the rest g0; mirror: the edge lies in a mirror plane, plane: \"XY\"|\"XZ\"|\"YZ\"|construction plane|{origin, normal}, and the patch leaves the plane at a right angle, so its mirror image carries on from it with no visible line; without plane, the plane the edge lies in, so a straight edge needs one; an edge that meets the plane at another angle is refused, naming the corner) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.patch";
     let crown = crown_param(p, cmd)?;
-    let continuity = patch_continuity(p, cmd)?;
+    let continuity = patch_continuity(s, p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
     let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
@@ -211,6 +211,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             points,
             shown_pick: false,
         };
+        super::surface_mirror::keep_positions(s, &kind)?;
         add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {
@@ -314,7 +315,7 @@ fn patch_order(v: Option<&Value>, cmd: &str) -> Result<Continuity> {
 
 /// The patch's `continuity`: one word for every edge, a list of `{edge, g}` for some edges (the
 /// rest g0), or `{all, edges}`.
-fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
+fn patch_continuity(s: &Session, p: &Value, cmd: &str) -> Result<PatchContinuity> {
     let edges = |list: &Value| -> Result<Vec<EdgeContinuity>> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`continuity` edges must be a list of {edge: [x,y,z], g}"))?;
         if list.len() > 10_000 {
@@ -323,7 +324,9 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
         list.iter()
             .map(|e| {
                 let edge = e.get("edge").and_then(vec3).ok_or_else(|| bad(cmd, "a `continuity` entry's `edge` must be a point [x,y,z]"))?;
-                Ok(EdgeContinuity { edge: Position(edge), g: patch_order(e.get("g"), cmd)? })
+                let mirror = super::surface_mirror::mirror_side(s, e, "g", "a `continuity` entry", cmd)?;
+                let g = if mirror.is_some() { Continuity::G0 } else { patch_order(e.get("g"), cmd)? };
+                Ok(EdgeContinuity { edge: Position(edge), g, mirror })
             })
             .collect()
     };
@@ -7273,10 +7276,23 @@ mod tests {
             assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
         }
 
+        // The square leaves x = 20 square to it and the slot x = 40, each by an edge of its own: both
+        // stay flat, with the areas above.
+        let mirrored = |edge: serde_json::Value, x: f64| json!({"edge": edge, "g": "mirror", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let sides = json!([mirrored(json!([20, 15, 0]), 20.0), mirrored(json!([40, 12, 0]), 40.0)]);
+        run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "continuity": sides, "body_names": ["Square 2", "Slot 2", "Round 2"]}));
+        for ((name, got), (want, area)) in
+            areas(&mut s).into_iter().skip(3).zip([("Square 2", 80.0), ("Slot 2", 48.0), ("Round 2", 25.0 * std::f64::consts::PI)])
+        {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-6 * area, "{name}: {got}, not {area}");
+        }
+        assert_eq!(areas(&mut s).len(), 6);
+
         edges.as_array_mut().unwrap().pop();
         let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
         assert!(said.contains("do not form a closed loop"), "{said}");
-        assert_eq!(areas(&mut s).len(), 3);
+        assert_eq!(areas(&mut s).len(), 6);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
@@ -9588,6 +9604,290 @@ mod tests {
         for (k, want) in [400.0, 600.0].into_iter().enumerate() {
             assert!((a[k] - want).abs() < 1e-9 && (b[k] - want).abs() < 1e-9, "{a:?} {b:?}");
         }
+    }
+
+    /// #42831: Unstitch orders its pieces by each piece itself (non-fallback face name, or exact
+    /// bounding-box geometry when faces have only fallback index names), so neither a small edit
+    /// nor reversed input face storage order swaps `Body1` and `Body2`.
+    #[test]
+    fn unstitch_pieces_keep_their_order_across_edits_and_input_face_order() {
+        let build_wall = |height: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(
+                &mut s,
+                "sketch.spline.control_point",
+                json!({"points": [[0.0, 0.0], [51.9148, -43.4005], [143.7941, 86.2854], [219.4809, -17.9564]]}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[219.4809, -17.9564], [454.7778, -90.34]], "ids": ["c1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "c1"], "distance": height, "body_name": "P"}));
+            run(
+                &mut s,
+                "surface.trim",
+                json!({
+                    "body": "P",
+                    "plane": {"origin": [0, 0, 109.566], "normal": [0.0235, 0, 1]},
+                    "keep": [[89.24610712500001, 9.470153137500002, 53.73435824128125], [325.364505, -50.52902, 50.95996706625]]
+                }),
+            );
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [[325.364505, -50.52902, 101.9199341325]], "up_to": "bounds"}));
+            run(
+                &mut s,
+                "surface.extend",
+                json!({"body": "P", "edges": [[89.24610712500001, 9.470153137500002, 107.4687164825625]], "up_to": "bounds"}),
+            );
+            run(&mut s, "surface.stitch", json!({"bodies": ["P"]}));
+            run(&mut s, "surface.unstitch", json!({"body": "P"}));
+            run(&mut s, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 0.2, "body_name": "T"}));
+            s
+        };
+        let areas_and_vol = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+            let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+            let vt = solidcraft_kernel::measure(&st.body("T").unwrap().body).unwrap().volume;
+            (a1, a2, vt)
+        };
+        // Across all four heights from #42831, `Body1` stays on the `c1` face (`F2:side:c1`, ~25,703 mm²)
+        // and `Body2` stays on the `s1` face (`F2:side:s1`, ~45,380 mm²), so `T` stays on `s1`.
+        for h in [187.906, 188.0, 188.906, 190.0] {
+            let s = build_wall(h);
+            let (a1, a2, vt) = areas_and_vol(&s);
+            assert!(a1 < 30_000.0 && a2 > 40_000.0, "h={h}: Body1={a1}, Body2={a2}");
+            assert!((vt - a2 * 0.2).abs() < 2.0, "h={h}: T={vt} vs Body2*0.2={}", a2 * 0.2);
+        }
+
+        // Reversed input face storage order into Stitch -> Unstitch, both with history names and
+        // with legacy geometry_face_names = true (fallback index names only): Body1 and Body2 must
+        // keep the exact same geometric piece regardless of Stitch's operand order.
+        for geom_only in [false, true] {
+            let mut order_results = Vec::new();
+            for stitch_order in [["A", "B"], ["B", "A"]] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+                run(&mut s, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+                run(&mut s, "surface.stitch", json!({"bodies": stitch_order}));
+                if geom_only {
+                    let mut doc = (*s.doc).clone();
+                    doc.features.last_mut().unwrap().geometry_face_names = true;
+                    s.set_doc(doc);
+                    s.refresh();
+                }
+                let stitched_name = s.world_state().unwrap().bodies[0].name.clone();
+                run(&mut s, "surface.unstitch", json!({"body": stitched_name}));
+                let st = s.world_state().unwrap();
+                let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+                let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+                order_results.push((a1, a2));
+            }
+            assert!((order_results[0].0 - order_results[1].0).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
+            assert!((order_results[0].1 - order_results[1].1).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
+        }
+    }
+
+    /// #42831: opening a design saved before deterministic Unstitch ordering whose saved `Body1`
+    /// and `Body2` are in the opposite order keeps later steps (`Thicken` on `Body2`) on the exact
+    /// piece they were made on, with no stale-body warning, and keeps following subsequent edits.
+    #[test]
+    fn unstitch_saved_design_keeps_later_steps_on_their_piece_when_order_differs() {
+        // Build a two-face stitched wall (`A` area 100 at x in [0, 10], `B` area 250 at x in [10, 35]),
+        // unstitched with reversed body_names `["Body2", "Body1"]` so that in the saved 0.75.0-style
+        // model `Body1` is the 250 mm² piece (`B`) and `Body2` is the 100 mm² piece (`A`), and `T`
+        // thickens `Body2` (`A`, volume 200 mm³).
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        run(&mut s, "surface.unstitch", json!({"body": "A"}));
+        // Force the saved model to have Body1 = B (250 mm²) and Body2 = A (100 mm²), opposite to
+        // our new deterministic order (A first, B second).
+        let unstitch_id = s.doc.features.last().unwrap().id;
+        {
+            let mut doc = (*s.doc).clone();
+            doc.feature_mut(unstitch_id).unwrap().body_names = vec!["Body2".into(), "Body1".into()];
+            s.set_doc(doc);
+            s.refresh();
+        }
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 2, "body_name": "T"}));
+        let t_saved = solidcraft_kernel::measure(&s.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
+        assert!((t_saved - 200.0).abs() < 1e-6, "saved T should thicken 100 mm² face A by 2 mm: {t_saved}");
+
+        // Now save the model, then simulate an older (format 105 / 0.75.0) file where the Unstitch
+        // feature stored `body_names: ["Body1", "Body2"]` (the old build's reversed face order).
+        let saved_model = s.model.saved(&s.doc).unwrap();
+        let mut legacy_json: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        legacy_json["format"] = json!("solidcraft/105");
+        legacy_json.as_object_mut().unwrap().remove("format_pending");
+        let unstitch_entry = legacy_json["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "unstitch").unwrap();
+        unstitch_entry["body_names"] = json!(["Body1", "Body2"]);
+
+        let legacy_doc = solidcraft_doc::format::read(&legacy_json.to_string()).unwrap();
+        assert_eq!(legacy_doc.unstitch_names_unsettled, vec![unstitch_id], "format 105 Unstitch must record its ID");
+        let mut opened = Session::opened(legacy_doc, None);
+        let said = crate::cmd::piece_names::settle(&mut opened, Some(&saved_model));
+        assert!(said.is_empty(), "expected clean settlement without warnings: {said:?}");
+        assert!(opened.doc.unstitch_names_unsettled.is_empty());
+        assert!(!opened.is_dirty() && opened.undo.is_empty());
+
+        // `Body1`, `Body2`, and `T` must match the saved model cleanly (T stays on face A: 200 mm³).
+        let st = opened.world_state().unwrap();
+        let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+        let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+        let vt = solidcraft_kernel::measure(&st.body("T").unwrap().body).unwrap().volume;
+        assert!((a1 - 250.0).abs() < 1e-6, "Body1 must stay on B (250 mm²): {a1}");
+        assert!((a2 - 100.0).abs() < 1e-6, "Body2 must stay on A (100 mm²): {a2}");
+        assert!((vt - 200.0).abs() < 1e-6, "T must stay on A (200 mm³): {vt}");
+
+        // Editing Extrude1's distance from 10 to 15 must update T live on face A (300 mm³), not B!
+        let extrude_a = opened.doc.features.iter().find(|f| f.name == "SurfaceExtrude1").unwrap().name.clone();
+        run(&mut opened, "timeline.edit", json!({"feature": extrude_a, "set": {"extent.distance": 15}}));
+        let vt_after = solidcraft_kernel::measure(&opened.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
+        assert!((vt_after - 300.0).abs() < 1e-6, "T must follow edits on face A (300 mm³): {vt_after}");
+
+        // Translation invariance for fallback-named Unstitch pieces whose X centres straddle a
+        // 1e-4 mm grid line: shifting the whole model by -1e-5 mm keeps Body1 and Body2 in the
+        // exact same order.
+        let mut trans_areas = Vec::new();
+        for dx in [0.0_f64, -0.00001_f64] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            // Two stitched strips whose X centres sit at 10.000049 and 10.000051 (straddling
+            // 10.00005), with Y centres at +5 (length 4) and -5 (length 10) respectively.
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000049 + dx, 7.0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000051 + dx, -10.0], [10.000051 + dx, 0.0]], "ids": ["l2"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000051 + dx, 0.0]], "ids": ["l3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "C"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "C"]}));
+            {
+                let mut doc = (*s.doc).clone();
+                doc.features.last_mut().unwrap().geometry_face_names = true;
+                s.set_doc(doc);
+                s.refresh();
+            }
+            run(&mut s, "surface.unstitch", json!({"body": "A"}));
+            let st = s.world_state().unwrap();
+            let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+            let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+            let a3 = solidcraft_kernel::measure(&st.body("Body3").unwrap().body).unwrap().area;
+            trans_areas.push((a1, a2, a3));
+        }
+        assert!((trans_areas[0].0 - trans_areas[1].0).abs() < 1e-6, "translation swapped Body1: {trans_areas:?}");
+        assert!((trans_areas[0].1 - trans_areas[1].1).abs() < 1e-6, "translation swapped Body2: {trans_areas:?}");
+        assert!((trans_areas[0].2 - trans_areas[1].2).abs() < 1e-6, "translation swapped Body3: {trans_areas:?}");
+
+        // Older design whose Unstitch is suppressed or behind the history marker on open: settling
+        // keeps that ID in `unstitch_names_unsettled`, and bringing the Unstitch back
+        // (unsuppressing or rolling the marker forward) emits a check warning for the dependent
+        // Thicken and clears its ID.
+        for rolled_back in [false, true] {
+            let mut deferred_json = legacy_json.clone();
+            let unstitch_at = deferred_json["features"].as_array().unwrap().iter().position(|f| f["type"] == "unstitch").unwrap();
+            if rolled_back {
+                deferred_json["marker"] = json!(unstitch_at);
+            } else {
+                deferred_json["features"][unstitch_at]["suppressed"] = json!(true);
+            }
+            let deferred_doc = solidcraft_doc::format::read(&deferred_json.to_string()).unwrap();
+            let mut deferred_s = Session::opened(deferred_doc, None);
+            let said = crate::cmd::piece_names::settle(&mut deferred_s, None);
+            assert!(said.is_empty(), "rolled_back={rolled_back}: deferred Unstitch should not warn on open: {said:?}");
+            assert_eq!(
+                deferred_s.doc.unstitch_names_unsettled,
+                vec![unstitch_id],
+                "rolled_back={rolled_back}: deferred Unstitch must keep its pending ID"
+            );
+            let reply = if rolled_back {
+                deferred_s.execute("timeline.rollback", &json!({"position": "end"})).unwrap()
+            } else {
+                let unstitch_name =
+                    deferred_s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })).unwrap().name.clone();
+                deferred_s.execute("timeline.suppress", &json!({"feature": unstitch_name, "suppressed": false})).unwrap()
+            };
+            let warnings = reply["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            assert!(
+                warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
+                "rolled_back={rolled_back}: bringing back deferred Unstitch must warn about dependent Thicken: {reply}"
+            );
+            assert!(deferred_s.doc.unstitch_names_unsettled.is_empty(), "rolled_back={rolled_back}: ID clears once brought back");
+        }
+
+        // Older design with TWO Unstitches — one active (with Thicken `T1`) and one suppressed
+        // (with Thicken `T2`): opening settles the active one once and keeps only the suppressed ID;
+        // saving and reopening emits no warning and adopts the saved model with no second rebuild;
+        // toggling the already-settled first Unstitch emits no warning; unsuppressing the second
+        // warns only for it and clears its ID.
+        let mut two = Session::default();
+        run(&mut two, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l3"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 20], [35, 20]], "ids": ["l4"]}));
+        run(&mut two, "sketch.finish", json!({}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B1"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A1", "B1"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A1"}));
+        let u1_id = two.doc.features.last().unwrap().id;
+        let u1_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 2, "body_name": "T1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "A2"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l4"], "distance": 10, "body_name": "B2"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A2", "B2"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A2"}));
+        let u2_id = two.doc.features.last().unwrap().id;
+        let u2_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body4"], "thickness": 2, "body_name": "T2"}));
+        run(&mut two, "timeline.suppress", json!({"feature": u2_name, "suppressed": true}));
+
+        let saved_two = two.model.saved(&two.doc).unwrap();
+        let mut old_two_json: serde_json::Value = serde_json::from_str(&two.doc.to_json()).unwrap();
+        old_two_json["format"] = json!("solidcraft/105");
+        old_two_json.as_object_mut().unwrap().remove("format_pending");
+        let old_two_doc = solidcraft_doc::format::read(&old_two_json.to_string()).unwrap();
+        assert_eq!(old_two_doc.unstitch_names_unsettled, vec![u1_id, u2_id]);
+
+        let mut s_two = Session::opened(old_two_doc, None);
+        let said1 = crate::cmd::piece_names::settle(&mut s_two, Some(&saved_two));
+        assert!(said1.is_empty(), "first open must settle U1 cleanly: {said1:?}");
+        assert_eq!(s_two.doc.unstitch_names_unsettled, vec![u2_id], "only suppressed U2 remains unsettled");
+        assert!(!crate::cmd::piece_names::unsettled(&s_two.doc), "no active Unstitch remains unsettled");
+
+        let dir = tempfile::tempdir().unwrap();
+        let resaved_path = dir.path().join("two-unstitches-saved.sc");
+        let save_reply = run(&mut s_two, "file.save_as", json!({"path": resaved_path}));
+        assert!(!save_reply.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "save must not warn: {save_reply}");
+
+        let mut s_reopen = Session::default();
+        let open2 = run(&mut s_reopen, "doc.open", json!({"path": resaved_path}));
+        assert!(!open2.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "second open must not warn: {open2}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+        assert!(!s_reopen.doc.has_names_to_settle(), "reopened design has no active names to settle");
+        assert!(!s_reopen.model.state().has_face_history(), "reopened design adopts saved model without a second rebuild");
+
+        // Toggling already-settled U1 emits no warning.
+        let _ = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": true}));
+        let toggle_u1 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": false}));
+        assert!(!toggle_u1.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "already-settled U1 must not warn: {toggle_u1}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+
+        // Unsuppressing deferred U2 warns only for U2's dependent Thicken and clears U2's ID.
+        let unsup_u2 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u2_name, "suppressed": false}));
+        assert!(unsup_u2["warnings"].to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "unsuppressing U2 must warn: {unsup_u2}");
+        assert!(unsup_u2["warnings"].to_string().contains(&u2_name), "warning should name U2: {unsup_u2}");
+        assert!(!unsup_u2["warnings"].to_string().contains(&u1_name), "warning must not name settled U1: {unsup_u2}");
+        assert!(s_reopen.doc.unstitch_names_unsettled.is_empty());
     }
 
     #[cfg(feature = "solidcore")]
@@ -22805,10 +23105,128 @@ mod tests {
         assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
     }
 
+    /// Checks 25 points along every edge of `body`'s only face: each must lie on the face's surface
+    /// itself, within `tolerance`.
+    #[cfg(feature = "solidcore")]
+    fn assert_edges_on_surface(body: &solidcraft_kernel::Body, tolerance: f64) {
+        let face = solidcraft_kernel::face_geometry(body, 0).unwrap();
+        for (li, edges) in face.loops.iter().enumerate() {
+            for edge in edges {
+                for k in 0..=24 {
+                    let (point, _) = edge.at(f64::from(k) / 24.0).unwrap();
+                    assert!(face.parameters(point, None, tolerance).is_ok(), "loop {li}, point {k}, tolerance {tolerance}");
+                }
+            }
+        }
+    }
+
+    /// The reported 30 x 30 sheet `S`, wavy along X, with a round hole for each `(x, radius)` of
+    /// `holes`, all at mid height.
+    #[cfg(feature = "solidcore")]
+    fn wavy_sheet(holes: &[(i32, i32)]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 3], [10, -2], [15, 4], [20, -1], [25, 3], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SS", "distance": 30, "body_name": "S", "curves": ["s1"]}));
+        run(
+            &mut s,
+            "surface.rebuild",
+            json!({"body": "S", "faces": [[0, 0, 15]], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 6}, "tolerance": 0.5}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        for &(x, radius) in holes {
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": [0, 0, 1]}));
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_the_wavy_sheet_keeps_its_round_hole_on_the_finished_surface() {
+        // A cubic point uses only the controls whose knot supports contain its parameters.
+        // Holding those along the trim makes its expected movement exactly zero; the finished
+        // body's own tolerance bounds its edge/face gap.
+        for holes in [vec![(15, 5)], vec![(15, 14)], vec![(8, 3), (22, 3)]] {
+            let mut s = wavy_sheet(&holes);
+            let before = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let reply = run(&mut s, "surface.fair", json!({"body": "S", "strength": 1, "iterations": 20, "tolerance": 1}));
+            let after = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let check = |body: &solidcraft_kernel::Body| {
+                let loops = solidcraft_kernel::face_geometry(body, 0).unwrap().loops.len();
+                assert_eq!(loops, 1 + holes.len(), "the outer boundary and round holes are retained");
+                assert_edges_on_surface(body, body.record().tolerance);
+            };
+            check(&before);
+            check(&after);
+            let edge_points = |body: &solidcraft_kernel::Body| body.edges(0.01).unwrap().into_iter().map(|e| e.points).collect::<Vec<_>>();
+            assert_eq!(edge_points(&before), edge_points(&after));
+            assert!(reply["warning"].as_str().unwrap().contains("faired 1 face(s)"), "{reply}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&cold.world_state().unwrap().body("S").unwrap().body);
+        }
+    }
+
+    /// The sheet's waves run from its lower side to its upper one, and between those sides and a hole of
+    /// 2 mm radius in the middle it has control points that no edge hangs on: the sides hold two rows
+    /// each, the hole the five columns and five rows round it, of 11 by 9. A surface held only at its
+    /// edges flattens between them, so the energy falls strictly and the area changes, while the
+    /// edges stay on the surface. Undo, redo, and a cold reopen keep it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_a_wavy_sheet_lowers_its_energy_and_moves_it_between_its_edges() {
+        let mut s = wavy_sheet(&[(15, 2)]);
+        let area_before = area(&s, "S");
+        let reply = run(&mut s, "surface.fair", json!({"body": "S", "tolerance": 1.0, "iterations": 3}));
+        let (energy_before, energy_after) = energies(&reply);
+        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
+        let area_after = area(&s, "S");
+        assert!((area_after - area_before).abs() > 1e-3, "the fairing did not move the face: {area_before} → {area_after}");
+        let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+        assert_edges_on_surface(&body, body.record().tolerance);
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "S") - area_before).abs() < 1e-9, "undo did not take the fairing back");
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "S") - area_after).abs() < 1e-9, "redo did not put the fairing back");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "S") - area_after).abs() < 1e-9, "a cold reopen did not rebuild the same sheet");
+    }
+
+    /// `fair-wavy-sheet-with-a-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
+    /// from the first sheet above. The release moved the surface away under the hole's edge. It opens as
+    /// saved. A sheet with an edge off its surface can't be kept as a body of its own, so the open says
+    /// that it came out differently and shows it rebuilt, with the hole's edge on its surface.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_faired_sheet_with_a_hole_saved_by_0_75_0_is_said_and_made_again() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fair-wavy-sheet-with-a-hole-0.75.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        // Of 25 points along each edge, how many the surface under them no longer reaches.
+        let off = |s: &Session| {
+            let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let face = solidcraft_kernel::face_geometry(&body, 0).unwrap();
+            let tolerance = body.record().tolerance;
+            let points = face.loops.iter().flatten().flat_map(|e| (0..=24).map(|k| e.at(f64::from(k) / 24.0).unwrap().0));
+            points.filter(|&p| face.parameters(p, None, tolerance).is_err()).count()
+        };
+        assert!(off(&opened) > 0, "0.75.0 left the hole's edge off the surface");
+        let saved = area(&opened, "S");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("it is shown as rebuilt"), "{said}");
+        assert_ne!(area(&opened, "S"), saved, "the sheet is rebuilt");
+        assert_eq!(off(&opened), 0, "every edge lies on the surface again");
+    }
+
     /// Surface Fair on the fitted B-spline face of a patch on a rim that is not planar (a box's
-    /// top cut away by a sideways cylinder): the face is smoothed in place, its edges do not move
-    /// at all, the reply carries the energy before and after, undo, redo and a cold reopen keep
-    /// it, and hostile inputs are refused.
+    /// top cut away by a sideways cylinder). The rim runs inside the patch's own surface, and the control
+    /// points it leaves free are already as fair as they get: only a surface that left the rim (by
+    /// up to 0.18 mm in 0.75.0) could lower the energy. So the surface stays on its rim, the area
+    /// stays the same, the edges do not move at all, the reply carries both energies, undo, redo and a
+    /// cold reopen keep it, and hostile inputs are refused.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn fairing_a_b_spline_face_keeps_its_edges_and_reports_its_energy() {
         let mut s = Session::default();
@@ -22827,18 +23245,21 @@ mod tests {
         let before: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert!(!before.is_empty());
         let area_before = area(&s, "Shell");
-        // The fairing reports both energies. The fit is not the fairest surface on its own rim, so
-        // the energy falls strictly and the face moves: its area changes.
+        // The fitted surface starts within 1e-5 mm of its rim. It must still be there afterwards,
+        // measured on the surface, not only on the edges' own points.
+        let on_rim = 1e-4;
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         let reply = run(&mut s, "surface.fair", json!({"body": "Shell", "tolerance": 1.0, "iterations": 3}));
         let (energy_before, energy_after) = energies(&reply);
         let area_after = area(&s, "Shell");
-        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
-        assert_ne!(area_after, area_before, "the fairing did not move the face");
+        assert!(energy_before > 0.0 && energy_after <= energy_before, "{energy_before:e} → {energy_after:e}");
+        assert!((area_after - area_before).abs() < 1e-6, "the surface moved between its rim: {area_before} → {area_after}");
         // The edges do not move: every boundary point of the faired body is where it was, bit for
         // bit, and the sheet is still the one face.
         let st = s.world_state().unwrap();
         let after: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert_eq!(after, before, "fairing must not move the face's edges");
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         assert_eq!(st.body("Shell").unwrap().body.face_count(), 1);
         // Undo takes the fairing back, redo puts it back, and a cold reopen rebuilds the same.
         run(&mut s, "edit.undo", json!({}));

@@ -96,7 +96,7 @@ impl Solve {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Err(e) = std::thread::Builder::new().name("motion study".into()).spawn(work) {
+            if let Err(e) = solidcraft_engine::kernel::kernel_thread("motion study").spawn(work) {
                 // The closure, and the answer's guard in it, went with the error: say why.
                 if let Ok(mut slot) = job.answer.lock() {
                     *slot = Some(Err(format!("could not start solving the step: {e}")));

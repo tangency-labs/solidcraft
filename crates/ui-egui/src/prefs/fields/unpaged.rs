@@ -198,6 +198,9 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
             /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
+            /// window, kept for its next opening; no Preferences page shows it.
+            save_mesh_side_by_side: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).

@@ -7403,8 +7403,14 @@ fn run_shell_offset_closing(
                 .map_or((&attributed, faces), |(b, open)| (b, open.as_slice()));
             super::consumed::regularize(kernel, from, kept, t)?.or(cored)
         };
-        let was_clipped = clipped.is_some();
+        let mut was_clipped = clipped.is_some();
         let (mut source, mut open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        // (not upstream, solidcore#3361) a thread whose teeth the wall consumes: the source
+        // with its teeth filled to the root cylinder
+        if let Some(filled) = super::consumed_thread::regularize(kernel, &source, &open, t)? {
+            source = filled;
+            was_clipped = true;
+        }
         // (not upstream, solidcraft#33991) an open face that ends before a wall's offset meets
         // its surface, at a split from the next open face on that surface
         let joined = splits != OpenSplits::Apart

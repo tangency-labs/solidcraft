@@ -1266,6 +1266,50 @@ fn a_wall_moves_past_the_whole_of_the_wall_beside_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// #41831: a plate with a disc about its corner at the origin, drawn in one outline, its side x = 0
+/// moved in along the disc past the whole of the bevel at its other end. The disc stays whole, and of
+/// the plate what lies past x = d outside it: a quarter of the disc, less its strip up to x = d, is
+/// in both. 0.78.0 refused such moves where the side goes far round the disc. The last two are
+/// built with "Certify geometry" off, the app's default; with it on they are refused, as in 0.77.0.
+#[test]
+fn a_side_moves_along_a_disc_past_the_whole_of_the_bevel_beside_it() {
+    use crate::rigor::{Rigor, with_rigor};
+    let (r, wide, deep, bevel, high) = (14.0f64, 50.0, 44.0, 4.0, 10.0);
+    let corners = [[0.0, -r], [0.0, bevel - deep], [bevel, -deep], [wide, -deep], [wide, 0.0], [r, 0.0]].map(|[x, y]| Vec2::new(x, y));
+    let mut segs = vec![Seg2::Arc { center: Vec2::ZERO, radius: r, start: 0.0, sweep: 1.5 * std::f64::consts::PI }];
+    segs.extend(corners.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }));
+    let b = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], 0.0, high).unwrap().remove(0);
+    let at = Vec3::new(0.0, -27.0, 5.0);
+    let mut wrong = Vec::new();
+    let certified = [4.5, 8.0, 12.0, 12.5, 13.0, 13.5].map(|d| (d, Rigor::Certified));
+    for (d, rigor) in certified.into_iter().chain([(13.9, Rigor::Fast), (13.99, Rigor::Fast)]) {
+        let strip = 0.5 * (d * (r * r - d * d).sqrt() + r * r * (d / r).det_asin());
+        let want = high * (0.75 * std::f64::consts::PI * r * r + strip + (wide - d) * deep);
+        let offset = with_rigor(rigor, || crate::offset_faces(&b, &[at], -d));
+        let shifted = with_rigor(rigor, || crate::transform_face(&b, at, Vec3::X * d, at, Vec3::Z, 0.0));
+        for (how, moved) in [("offset", offset), ("move", shifted)] {
+            match moved {
+                Err(e) => wrong.push(format!("{how} by {d}: {e}")),
+                Ok(moved) => {
+                    let got = volume(&moved);
+                    // the disc's wall, the four sides left, the top and the bottom
+                    if (got - want).abs() > 1e-6 || moved.face_count() != 7 {
+                        wrong.push(format!("{how} by {d}: {got} with {} faces, not {want}", moved.face_count()));
+                    }
+                    moved.history().unwrap().check(&moved, &[&b]).unwrap();
+                    // the wall is round: its far point and two more on it
+                    for turn in [45.0f64, 135.0, 200.0] {
+                        let (sin, cos) = turn.to_radians().det_sin_cos();
+                        let p = Vec3::new(r * cos, r * sin, 3.0);
+                        assert!(moved.face_at_point(p).unwrap().is_some(), "{how} by {d}: no wall at {p:?}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// `n` x `n` cells of 45 x 45, each a 2 thick plate over a 40 x 40 x 4 pad whose four lower edges
 /// are chamfered 2, all one body, with a point on each chamfer; `ball`: a hollow of radius 0.3 in
 /// each pad, 2 in and 2 up from the middle of its front lower edge.

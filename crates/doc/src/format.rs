@@ -701,6 +701,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
         let mut d = typed(s)?;
         d.rounds_named_before |= DESIGN.predates_change(header.version, header.applied.as_deref(), ROUNDS_NAMED);
         mark_piece_names(&mut d, header.version, header.applied.as_deref());
+        mark_unstitch_names(&mut d, header.version, header.applied.as_deref());
         tell_rebuilt_welds(&mut d, header.version, header.applied.as_deref());
         d.tangents_estimated = DESIGN.predates_change(header.version, header.applied.as_deref(), TANGENTS_EXACT);
         keep_mesh_parts_apart(&mut d, header.version, header.applied.as_deref());
@@ -725,6 +726,7 @@ fn read_within(s: &str, shared: usize) -> Result<Document> {
     let mut d = decode(v, version, applied.as_deref(), raw_drawings)?;
     d.rounds_named_before |= DESIGN.predates_change(version, applied.as_deref(), ROUNDS_NAMED);
     mark_piece_names(&mut d, version, applied.as_deref());
+    mark_unstitch_names(&mut d, version, applied.as_deref());
     tell_rebuilt_welds(&mut d, version, applied.as_deref());
     d.tangents_estimated = DESIGN.predates_change(version, applied.as_deref(), TANGENTS_EXACT);
     keep_mesh_parts_apart(&mut d, version, applied.as_deref());
@@ -1212,6 +1214,9 @@ const PIECES_NAMED: &str = "join-piece-names-settled";
 const ROUNDS_NAMED: &str = "round-face-names-settled";
 /// The change since which a join made in a design stores which piece keeps the body's name.
 const PIECES_STORED: &str = "join-largest-piece-keeps-name";
+/// The change since which Unstitch orders its pieces by each piece itself rather than kernel face
+/// order: see [`Document::unstitch_names_unsettled`].
+const UNSTITCH_NAMED: &str = "unstitch-piece-order";
 
 /// Say in `d`, read from a file of format `version`, what an older build may have left open about the
 /// names of the pieces its joins split bodies into.
@@ -1220,6 +1225,19 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     if before(PIECES_NAMED) {
         d.pieces_named_before = true;
         d.pieces_never_asked = !before(PIECES_STORED);
+    }
+}
+
+/// Record in `d`, when read from a format before [`UNSTITCH_NAMED`], the IDs of all Unstitch
+/// features without explicit face picks, so opening settles each active one once against the
+/// saved model and keeps suppressed or post-marker ones pending until brought back (#42831).
+fn mark_unstitch_names(d: &mut Document, version: u32, applied: Option<&[String]>) {
+    if DESIGN.predates_change(version, applied, UNSTITCH_NAMED) {
+        for f in &d.features {
+            if matches!(&f.kind, crate::FeatureKind::Unstitch { faces, .. } if faces.is_empty()) && !d.unstitch_names_unsettled.contains(&f.id) {
+                d.unstitch_names_unsettled.push(f.id);
+            }
+        }
     }
 }
 

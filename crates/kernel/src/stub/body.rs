@@ -373,6 +373,14 @@ impl Body {
         }
     }
 
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors
@@ -2260,6 +2268,14 @@ pub fn iso_comb(_body: &Body, _face: usize, _line: &solidcraft_kernel_api::op_va
 /// # Errors
 /// Always, in the stub build: it reads no face.
 pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) -> Result<Vec<usize>> {
+    refused("a face chain")
+}
+
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
     refused("a face chain")
 }
 

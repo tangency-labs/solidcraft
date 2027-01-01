@@ -4417,7 +4417,7 @@ fn the_window_keeps_drawing_while_a_program_recovers_a_design() {
     let (recovery, id, file) = stopped_app(&dir);
     let params = recover_params(&recovery, &id);
     let mut direct = solidcraft_engine_app::session();
-    let expected = direct.execute("doc.recover", &params).unwrap();
+    let mut expected = direct.execute("doc.recover", &params).unwrap();
     let mut w = blank_window();
     let (blank, tab) = (w.app.session.doc.clone(), w.app.docs.active_tab());
     let (reply, _, release) = ask_to_recover(&mut w, &params, None);
@@ -4428,6 +4428,7 @@ fn the_window_keeps_drawing_while_a_program_recovers_a_design() {
     }
     release.send(()).unwrap();
     let reply = answered(&mut w, &reply);
+    expected["document_id"] = json!(w.app.session.document_id);
     assert_eq!(reply, json!({"ok": true, "result": expected}));
     assert_eq!((w.app.docs.count(), w.app.docs.current_tab()), (1, tab), "in the tab that asked");
     assert_eq!(fingerprint(&w.app.session), fingerprint(&direct));
