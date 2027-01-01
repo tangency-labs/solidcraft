@@ -175,7 +175,14 @@ enum Beside {
 /// a surface body whose history is over `[body]`: an extended face is the face it was (bounded
 /// differently) and its edges the edges they continue.
 pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
-    extend_meeting(body, at, opts, Beside::Stops, &mut Vec::new()).map(|(out, _)| out)
+    extend_meeting(body, at, opts, Beside::Stops, None, &mut Vec::new()).map(|(out, _)| out)
+}
+
+/// [`extend_surface`] up to the surface of a face, for a caller that takes the result only where
+/// it comes down on `sheet`, the other surface as it is: lengths that can't bring it there are not
+/// tried ([`Landing`]). What is built, and what a refusal says, is the same.
+pub(crate) fn extend_surface_onto(body: &Body, at: &[Vec3], opts: &ExtendOptions, sheet: &Body) -> Result<Body> {
+    extend_meeting(body, at, opts, Beside::Misses, Some(sheet), &mut Vec::new()).map(|(out, _)| out)
 }
 
 /// [`extend_surface`], with what the caller may want to say about the extension: an extension by
@@ -193,7 +200,7 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<
 /// the bounds, each other), and say nothing.
 pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
     let mut notes = Vec::new();
-    let (out, stopped) = extend_meeting(body, at, opts, Beside::Stops, &mut notes)?;
+    let (out, stopped) = extend_meeting(body, at, opts, Beside::Stops, None, &mut notes)?;
     if let (ExtendLimit::UpToBody(target), Some(end)) = (opts.limit, &stopped.end) {
         notes.extend(said_of_the_end(|past| ends_past(body, &out, end, target, past))?);
     }
@@ -231,7 +238,7 @@ fn said_of_the_end(look: impl FnOnce(&mut Option<Past>) -> Result<()>) -> Result
 /// to meet: refused where it passes the body beside its border and meets none of its faces, which
 /// is no joint for a mutual trim ([`Beside::Misses`]).
 pub(crate) fn extend_onto_body(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<Body> {
-    extend_meeting(body, at, opts, Beside::Misses, &mut Vec::new()).map(|(out, _)| out)
+    extend_meeting(body, at, opts, Beside::Misses, None, &mut Vec::new()).map(|(out, _)| out)
 }
 
 pub use solidcraft_kernel_api::op_values::TANGENT_FOLLOWS_THE_SURFACE;
@@ -247,7 +254,7 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
     let ExtendLimit::UpToBody(target) = opts.limit else {
         return Err(KernelError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
     };
-    let (out, stopped) = extend_meeting(body, at, opts, Beside::Stops, &mut Vec::new())?;
+    let (out, stopped) = extend_meeting(body, at, opts, Beside::Stops, None, &mut Vec::new())?;
     if stopped.faces.is_empty() {
         return Ok((out, None));
     }
@@ -264,8 +271,15 @@ pub fn extend_surface_growing_target(body: &Body, at: &[Vec3], opts: &ExtendOpti
 /// the ellipse's own start lies away from the tube's seam, and a piece carried on along itself
 /// never meets the other. Tried only after a refusal, so what was built stays as it was. A tangent
 /// or law extension builds a strip off the pieces picked and needs no whole rim.
-fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, beside: Beside, notes: &mut Vec<ExtendNote>) -> Result<(Body, StoppedBy)> {
-    let refused = match extend_picked(body, at, opts, beside, notes) {
+fn extend_meeting(
+    body: &Body,
+    at: &[Vec3],
+    opts: &ExtendOptions,
+    beside: Beside,
+    onto: Option<&Body>,
+    notes: &mut Vec<ExtendNote>,
+) -> Result<(Body, StoppedBy)> {
+    let refused = match extend_picked(body, at, opts, beside, onto, notes) {
         Err(e)
             if matches!(opts.mode, ExtendMode::Natural | ExtendMode::Curvature)
                 && matches!(opts.limit, ExtendLimit::Distance(_) | ExtendLimit::UpTo(_) | ExtendLimit::UpToBody(_))
@@ -277,7 +291,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, beside: Beside
     };
     let Some(whole) = whole_rims(body, at)? else { return Err(refused) };
     notes.clear();
-    let (out, faces) = extend_picked(&whole, at, opts, beside, notes)?;
+    let (out, faces) = extend_picked(&whole, at, opts, beside, onto, notes)?;
     Ok((crate::record::after(out, &whole, &crate::record::counts(&[body])), faces))
 }
 
@@ -322,7 +336,14 @@ fn joints_round_a_rim(r: &brep::Brep, f: usize, e: usize) -> Result<Vec<usize>> 
 /// [`extend_surface`], and the faces of the target body whose surfaces, extended, cut the
 /// extension (up to a whole body smaller than the extension or beside it, [`past_the_body`]; none
 /// otherwise). `beside` says what it does where it meets none of that body's faces.
-fn extend_picked(body: &Body, at: &[Vec3], opts: &ExtendOptions, beside: Beside, notes: &mut Vec<ExtendNote>) -> Result<(Body, StoppedBy)> {
+fn extend_picked(
+    body: &Body,
+    at: &[Vec3],
+    opts: &ExtendOptions,
+    beside: Beside,
+    onto: Option<&Body>,
+    notes: &mut Vec<ExtendNote>,
+) -> Result<(Body, StoppedBy)> {
     body.require_brep("extend")?;
     if at.is_empty() {
         return Err(KernelError::Invalid("pick the edges to extend".into()));
@@ -422,7 +443,7 @@ fn extend_picked(body: &Body, at: &[Vec3], opts: &ExtendOptions, beside: Beside,
                 Ok(alone(out))
             })
         }
-        ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode).map(alone),
+        ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode, onto).map(alone),
         ExtendLimit::UpToBody(target) => up_to_body(body, at, &picked, (target, beside), opts.mode),
         // Taken above.
         ExtendLimit::EachOther => each_other(body, &picked, opts.mode).map(alone),
@@ -474,7 +495,7 @@ fn tangent_run_off(
                 Ok(alone(out))
             })
         }
-        ExtendLimit::UpTo(tool) => up_to(body, at, picked, tool, ExtendMode::Natural).map(alone),
+        ExtendLimit::UpTo(tool) => up_to(body, at, picked, tool, ExtendMode::Natural, None).map(alone),
         _ => Err(KernelError::Invalid(refused.to_owned())),
     };
     if straight_across(record, picked, reach, far_tolerance(body.size(), reach))? {
@@ -2692,8 +2713,11 @@ pub(crate) fn was_stopped(_e: &KernelError) -> bool {
 /// edge picked that length, and any within [`CLOSING`] of it, is taken as too long, and the
 /// search goes on between the longest that missed the target and it. (With more edges picked the
 /// length named is what the others leave open, not where the sheet closes.)
-fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+///
+/// `onto`: the sheet the extension has to come down on, where only that is of use ([`Landing`]).
+fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode, onto: Option<&Body>) -> Result<Body> {
     let longest = body.size().max(1e-6) * REACH;
+    let longest = onto.map_or(Ok(longest), |sheet| Ok::<_, KernelError>(longest.min(past_all_of(body, at, sheet)?)))?;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
     let mut missed = None;
@@ -2702,7 +2726,11 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     // the length at which the extension closes on the sheet itself, once the kernel names it
     let mut closes: Option<f64> = None;
     let mut reached = Vec::new();
+    let mut landing = Landing::default();
     let attempt = |length: f64| -> Attempted<_> {
+        if let Some(refused) = landing.passed_by(length) {
+            return Err(refused);
+        }
         if closes.is_some_and(|turn| length >= turn * (1.0 - CLOSING)) {
             return Err(Refusal::TooFar { at: None, distance: length, why: ExtendRefusal::OverATurn, largest: None });
         }
@@ -2711,7 +2739,11 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             if let (Refusal::TooFar { why: ExtendRefusal::OverATurn, largest: Some(turn), .. }, [_]) = (r, picked) {
                 closes = Some(closes.map_or(*turn, |c| c.min(*turn)));
             }
+            landing.refused(length, r);
         })?;
+        if let Some(sheet) = onto {
+            landing.built(length, far_from(body, &long, &grown, sheet)?);
+        }
         let cut = match cut_back(body, &long, &grown, picked, tool) {
             Ok(CutBack::Cut(cut)) => *cut,
             Ok(CutBack::Crosses(face)) => {
@@ -2764,6 +2796,83 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
     let out = crate::record::after(cut, &long, &crate::record::counts(&[body]));
     crosses_nothing_now(&out, &free)?;
     Ok(out)
+}
+
+/// What an up-to search ([`up_to`]) knows of where an extension of one side can still come down on
+/// a sheet: the longest length built (it missed, or the search had ended there), how far its far
+/// edge is from the sheet, and the shortest length refused as too long.
+///
+/// A longer extension only adds what lies past that far edge, no farther from it than it is
+/// longer. So where the sheet is farther off than the lengths left between the two, none of them
+/// comes down on it, and none is built (#42489: an end running level above the other sheet was
+/// lengthened to its fold, then up to 24 times in between, for a minute).
+#[derive(Default)]
+struct Landing {
+    missed: Option<(f64, f64)>,
+    too_long: Option<(f64, Refusal)>,
+}
+
+/// How much farther a longer extension may lie past the far edge than it is longer: a side
+/// lengthened at a slant runs on by more than the distance across the edge (at 60°, twice it).
+/// And how much longer than straight the way to the sheet may be ([`past_all_of`]).
+const LANDING_ROOM: f64 = 2.0;
+
+impl Landing {
+    /// The extension `length` long was built, its far edge `clear` of the sheet.
+    fn built(&mut self, length: f64, clear: f64) {
+        if self.missed.is_none_or(|(longest, _)| length > longest) {
+            self.missed = Some((length, clear));
+        }
+    }
+
+    /// The one `length` long was refused.
+    fn refused(&mut self, length: f64, r: &Refusal) {
+        if too_long(r) && self.too_long.as_ref().is_none_or(|(shortest, _)| length < *shortest) {
+            self.too_long = Some((length, r.clone()));
+        }
+    }
+
+    /// The refusal of the one `length` long, unbuilt, where no length left comes down on the sheet.
+    fn passed_by(&self, length: f64) -> Option<Refusal> {
+        let ((low, clear), (high, refused)) = (self.missed?, self.too_long.as_ref()?);
+        (low < length && length < *high && LANDING_ROOM * (high - low) < clear).then(|| refused.clone())
+    }
+}
+
+/// The longest extension of `body` at `at` that can still come down on `sheet`: [`LANDING_ROOM`]
+/// times the way from there to the sheet's farthest corner. A bend that turns toward a flat target
+/// meets it within half a turn, a way of at most pi / 2 times the straight one.
+fn past_all_of(body: &Body, at: &[Vec3], sheet: &Body) -> Result<f64> {
+    let Some(form) = sheet.ops_body() else { return Ok(f64::INFINITY) };
+    let (lo, hi) = form.0.bounds().map_err(|e| failed("target bounds", e.to_string()))?;
+    let mut farthest = 0.0_f64;
+    for p in at {
+        let d = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).map_err(|e| failed("target distance", e.to_string()))?;
+        farthest = farthest.max(d);
+    }
+    Ok(LANDING_ROOM * (farthest + body.size()))
+}
+
+/// How far the edges `long` ends on, `body` with its faces `grown` continued, are from `sheet`.
+fn far_from(body: &Body, long: &Body, grown: &GrownPast, sheet: &Body) -> Result<f64> {
+    let (off, r) = (near_the_surface(body), long.record());
+    let mut far = BTreeSet::new();
+    for (f, was) in face_origins(long)?.into_iter().enumerate().filter(|(_, was)| grown.contains_key(was)) {
+        let gained = added_corners(body, r, f, was, off)?;
+        let new = |v: u32| r.vertices.get(v as usize).is_some_and(|v| gained.contains(&Vec3::new(v.point[0], v.point[1], v.point[2])));
+        for l in r.faces.get(f).into_iter().flat_map(|f| &f.loops) {
+            let brep::Loop::Edges { edges } = l else { continue };
+            for u in edges {
+                if record_edge(r, u.edge as usize)?.vertices.into_iter().all(new) {
+                    far.insert(u.edge as usize);
+                }
+            }
+        }
+    }
+    let faces: Vec<usize> = (0..sheet.face_count()).collect();
+    let far: Vec<usize> = far.into_iter().collect();
+    // (no such edge, or none measured: nothing is known, and every length is tried)
+    Ok(crate::distance::edges_closest(long, &far, sheet, crate::distance::Members::Faces(&faces))?.map_or(0.0, |d| d.distance))
 }
 
 /// Why an extension is refused up to a target that crosses the edge it grows past, where that edge
@@ -4286,7 +4395,7 @@ fn grown_target(target: &Body, faces: &[usize], out: &Body, body: &Body, at: &[V
             let gap = || cant("part of the extension's far end crosses a gap or notch in it".into());
             let Some(g) = grown else { return Err(gap()) };
             let met = ExtendOptions { limit: ExtendLimit::UpToBody(&g), ..*opts };
-            let (_, extended) = extend_meeting(body, at, &met, Beside::Stops, &mut Vec::new()).map_err(|e| cant(e.to_string()))?;
+            let (_, extended) = extend_meeting(body, at, &met, Beside::Stops, None, &mut Vec::new()).map_err(|e| cant(e.to_string()))?;
             if !extended.faces.is_empty() {
                 return Err(gap());
             }
@@ -5958,7 +6067,7 @@ mod tests {
             let both = [at[0], Vec3::new(5.0, 0.0, 10.0 - z)];
             let (out, ..) = continued(&tube, &both, &[], 2.0, ExtendMode::Natural, true).unwrap();
             assert!(rel(area(&out), 140.0 * PI) < 1e-7, "both {z}: {}", area(&out));
-            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural).unwrap();
+            let out = up_to(&tube, &at, &[(top, 0)], &tool, ExtendMode::Natural, None).unwrap();
             assert!(rel(area(&out), 150.0 * PI) < 1e-7, "up to {z}: {}", area(&out));
         }
     }
@@ -9867,7 +9976,7 @@ mod tests {
         let wall = patch_region(&plane, &Region2 { outer: rect(-5.0, -5.0, 25.0, 20.0), holes }).unwrap();
         let (s, at) = (square20(), [Vec3::new(20.0, 10.0, 0.0)]);
         let opts = with(ExtendMode::Natural, ExtendLimit::UpToBody(&wall), true);
-        let (out, stopped) = extend_meeting(&s, &at, &opts, Beside::Stops, &mut Vec::new()).unwrap();
+        let (out, stopped) = extend_meeting(&s, &at, &opts, Beside::Stops, None, &mut Vec::new()).unwrap();
         let mut spent = 0;
         let said = said_of_the_end(|past| {
             ends_past(&s, &out, stopped.end.as_ref().unwrap(), &wall, past)?;
@@ -9918,7 +10027,7 @@ mod tests {
             let e = with_border_unmeasured(|| extend_surface(&side, &at, &opts)).unwrap_err();
             assert!(e.to_string().contains("no nearest point of the border"), "{e}");
             // The check of the end alone, with the faces that stop it given.
-            let (_, stopped) = extend_meeting(&side, &at, &opts, Beside::Stops, &mut Vec::new()).unwrap();
+            let (_, stopped) = extend_meeting(&side, &at, &opts, Beside::Stops, None, &mut Vec::new()).unwrap();
             let end = stopped.end.unwrap();
             let tol = on_tolerance(&end.on, &bent);
             assert_eq!(ends_on_the_nearest(&side, (&end.on, &FarPoints::default()), &end, &bent, tol), Ok(true));
@@ -11043,6 +11152,28 @@ mod tests {
         assert_eq!(out.face_count(), 4);
         let apart = out.face_at(Vec3::new(42.0, 26.0, 1.0), 1e-6).unwrap();
         assert!(rel(face_area(&out, apart), 40.0) < 1e-9, "{}", face_area(&out, apart));
+    }
+
+    /// Between a length that missed and one too long, no length is tried once the sheet is farther
+    /// from the far edge than the lengths left can run (#42489: 50 built 30 off, 100 folds, then 75
+    /// built 55 off).
+    #[test]
+    fn a_length_that_cannot_come_down_on_the_sheet_is_not_tried() {
+        let folds = Refusal::TooFar { at: None, distance: 100.0, why: ExtendRefusal::OverATurn, largest: None };
+        let mut landing = Landing::default();
+        landing.built(50.0, 30.0);
+        assert_eq!(landing.passed_by(100.0), None);
+        landing.refused(100.0, &folds);
+        assert_eq!(landing.passed_by(75.0), None);
+        landing.built(75.0, 55.0);
+        assert_eq!(landing.passed_by(87.5), Some(folds.clone()));
+        // what was not between the two is still tried, and a sheet near by always
+        assert_eq!(landing.passed_by(60.0), None);
+        assert_eq!(landing.passed_by(120.0), None);
+        let mut near = Landing::default();
+        near.built(75.0, 0.0);
+        near.refused(100.0, &folds);
+        assert_eq!(near.passed_by(99.0), None);
     }
 
     /// Up to a target that misses the face grown, the extension is refused, not kept at the

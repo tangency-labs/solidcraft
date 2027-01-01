@@ -645,13 +645,15 @@ pub enum FileAction {
 /// Whether Undo and Redo have something to take back and to bring back: the Form's own steps
 /// while a Form is edited, as that is where `edit.undo` and `edit.redo` go, else the design's.
 pub(crate) fn undo_redo_available(app: &SolveApp) -> (bool, bool) {
-    match &app.session.forms_prototype {
+    let (undo, redo) = match &app.session.forms_prototype {
         Some(form) => {
             let (undo, redo) = form.history_available();
             (undo || crate::forms_prototype::can_undo_insert_point(app), redo)
         }
         None => (!app.session.undo.is_empty(), !app.session.redo.is_empty()),
-    }
+    };
+    // A command that waits for a weld's bead is taken back first, and brought back first.
+    (undo || crate::weld_wait::can_take_back(app), redo || crate::weld_wait::can_redo(app))
 }
 
 impl FileAction {
@@ -1082,9 +1084,47 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+    sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
+}
+
+/// Whether `key` begins a two-key shortcut that works here: over the model (`shown`), or on a
+/// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
+/// sheet by itself does so at once.
+fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
+}
+
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+    if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
+        return false;
+    }
+    if let Some(tool) = sheet_tool(app, sheet, both) {
+        app.start(tool);
+        return true;
+    }
+    match crate::keymap::command_for(app, both) {
+        Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
+        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
+        None if !shown => return false,
+        _ => crate::keymap::press(app, both, false),
+    }
+    true
+}
+
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -1128,6 +1168,9 @@ pub(crate) fn provenance_params(app: &SolveApp) -> Value {
 }
 
 pub fn save(app: &mut SolveApp) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE, Value::Null) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1159,6 +1202,9 @@ pub fn save(app: &mut SolveApp) {
 
 /// Save every open tab that is dirty and already has a writable file path.
 pub fn save_all(app: &mut SolveApp) {
+    if crate::weld_wait::save_all_behind(app) {
+        return;
+    }
     crate::save_job::start_all(app);
 }
 
@@ -1224,6 +1270,9 @@ fn save_as_with_extension(app: &mut SolveApp, extension: &str) {
 }
 
 pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
+    if crate::weld_wait::save_behind(app, crate::weld_wait::SAVE_AS, json!([name, extension])) {
+        return;
+    }
     if app.session.forms_prototype.is_some() {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
@@ -1521,8 +1570,10 @@ pub(crate) fn exported_design(app: &mut SolveApp, path: &str, result: &Value, vi
     let listed = |key: &str| -> Vec<String> {
         result.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     };
-    let warnings = listed("warnings");
+    // (a list of a component's welds says which are in no component there)
+    let warnings = [listed("warnings"), listed("param_warnings")].concat();
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+    let warnings: Vec<String> = warnings.iter().map(|told| crate::dialogs_weld::in_words_of(told, language)).collect();
     for warning in &warnings {
         let text = language.diagnostic(warning);
         app.messages.push(&text, false, crate::now_ms());
@@ -1636,7 +1687,12 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
+    (enabled
+        && command.id != COMPONENT_COLORS
+        && command.id != SURFACE_TYPES
+        && command.id != state::WELD_CHECK
+        && persistent_pressed(app, command.id))
+    .then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -3719,7 +3775,18 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
     // closed the dialog.
     let waiting = crate::sketch_text::waiting(app);
+    crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
+    // An Escape that closed something else ends the wait for a second key too.
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
+        crate::keymap::take_first(app);
+    }
     if let Some(tool) = held
         && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
@@ -3841,7 +3908,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
-    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+    if crate::weld_import::cancel_on_escape(app, ctx) || crate::revision_dialog::cancel_on_escape(app, ctx) {
         return;
     }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
@@ -3856,6 +3923,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
+        || crate::dialogs_weld::presets::name_prompt_open(app.dialog.as_ref())
         || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
         || crate::thread_sizes::name_prompt_open(app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
@@ -3893,6 +3961,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     // Undo and Redo take back an open dialog's last handle drag first, also with the keyboard
     // in that dialog's value box (#22838).
     if !popup_owner && !inline_editor && !chat_owner && crate::dialog_drag_undo::keys(app, ctx) {
+        return;
+    }
+    // Dialog Apply's and Dialog OK's own keys too: a click in the view leaves the keyboard there (#24180).
+    if !popup_owner && !inline_editor && !chat_owner && crate::dialogs::confirm_by_key(app, ctx) {
         return;
     }
     // The Browser search is a view filter, not a design editor, and an unlocked sketch dimension
@@ -4009,6 +4081,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
@@ -4021,6 +4095,29 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 ran.push(index);
             }
             continue;
+        }
+        let name = crate::keymap::key_name(k, mods);
+        // The second key of a two-key shortcut (#12190). Escape only ends the wait; a key that
+        // completes no shortcut ends it too, and then does what it does alone.
+        if let Some(first) = crate::keymap::waiting_first(app) {
+            if crate::keymap::is_modifier(k) {
+                continue;
+            }
+            let both = format!("{first} {name}");
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
+                crate::keymap::take_first(app);
+            }
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+                if k == Key::Escape {
+                    app.esc_handled = true;
+                    app.escape_owner = Some(crate::EscapeOwner::Overlay);
+                }
+                app.last_escape = None;
+                ran.push(index);
+                consumed.push(index);
+                continue;
+            }
         }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
@@ -4078,6 +4175,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // The Browser, drawn later in the frame, has the keyboard and takes this key.
         if crate::browser::takes_key(app, ctx, k) {
+            continue;
+        }
+        if !repeat && begins_two_keys(app, shown, drawing_history, &name) {
+            crate::keymap::wait_for_second(app, name, ctx.input(|i| i.time));
+            ran.push(index);
+            consumed.push(index);
             continue;
         }
         if shown
@@ -4373,6 +4476,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
@@ -11649,6 +11753,10 @@ mod persistent_ribbon_tests {
         h.frame();
         assert_paint(&h, "inspect.draft", false);
         assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command("inspect.zebra").unwrap(), false).is_none());
+        // (Weld Check is a view toggle, as Component Colors: its button turns it off, Esc does not, and the tip promises no Esc, W69)
+        h.app.session.set_weld_check(true);
+        assert!(persistent_pressed(&h.app, state::WELD_CHECK));
+        assert!(persistent_hint(&h.app, solidcraft_engine_app::find_command(state::WELD_CHECK).unwrap(), true).is_none());
     }
 
     #[test]

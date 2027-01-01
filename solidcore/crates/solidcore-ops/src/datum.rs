@@ -159,6 +159,8 @@ impl DatumRefusalExt for DatumRefusal {
             kd::DatumFailure::NotAnalytic => Self::NotAnalytic { face: None },
             kd::DatumFailure::PastEnd { fraction } => Self::PastEnd { fraction },
             kd::DatumFailure::ReferenceAlongAxis => Self::ReferenceAlongAxis,
+            kd::DatumFailure::AxesNotParallel => Self::AxesNotParallel,
+            kd::DatumFailure::NoSharedTangent => Self::NoSharedTangent,
             kd::DatumFailure::BehindApex => Self::BehindApex,
             kd::DatumFailure::ArcLengthNotSolved => Self::ArcLengthNotSolved,
             kd::DatumFailure::LengthBelowFloor { asked, floor } => {
@@ -192,6 +194,8 @@ impl DatumRefusalExt for DatumRefusal {
             | Self::PointOnAxis
             | Self::NotCoplanar
             | Self::ReferenceAlongAxis
+            | Self::AxesNotParallel
+            | Self::NoSharedTangent
             | Self::BehindApex
             | Self::ArcLengthNotSolved
             | Self::LengthBelowFloor { .. }
@@ -210,7 +214,9 @@ impl Answer for Plane {}
 impl Answer for Circle {}
 impl Answer for Analytic {}
 impl Answer for Along {}
+impl Answer for (Plane, f64, f64) {}
 impl Answer for (Point, f64) {}
+impl Answer for ([Point; 2], [bool; 2]) {}
 impl Answer for (Point, [f64; 3]) {}
 
 /// Refuses a number that is not finite: a datum is built from finite numbers only.
@@ -520,6 +526,28 @@ pub fn plane_through_points(a: Point, b: Point, c: Point) -> Result<Plane> {
     })
 }
 
+/// The plane nearest three or more points, with the root mean square and the largest of their
+/// distances from it. Three points: [`plane_through_points`], and 0. More: the least-squares
+/// plane, origin their centroid, facing and turned by the order of the points as that of three is,
+/// so its frame turns with them.
+///
+/// # Errors
+/// [`Error::Argument`] for fewer than three points, or a number not finite;
+/// [`DatumRefusal::CollinearPoints`] or [`DatumRefusal::CoincidentPoints`] for points on one line
+/// or in one place.
+pub fn plane_nearest_points(points: &[Point]) -> Result<(Plane, f64, f64)> {
+    if points.len() < 3 {
+        return Err(Error::Argument);
+    }
+    finite(points)?;
+    run("datum::plane_nearest_points", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let pts: Vec<solidcore::Vec3> = points.iter().map(|p| v(*p)).collect();
+        let fit = kd::plane_nearest_points(&pts, &tol)?;
+        Ok((oplane(fit.plane), fit.rms, fit.largest))
+    })
+}
+
 /// The plane through a line and a point: origin on the line, x along it, holding the point.
 ///
 /// # Errors
@@ -730,6 +758,36 @@ pub fn facing_point(s: &Analytic, at: Point, towards: [f64; 3], angle: f64) -> R
             angle,
             &tol,
         )?))
+    })
+}
+
+/// The point on cylinder `a`, at `at_a`'s height, where a plane that touches cylinder `b` as well
+/// touches it: of the up to four such planes, the one nearest the two picks.
+///
+/// # Errors
+/// [`DatumRefusal::AxesNotParallel`] and [`DatumRefusal::NoSharedTangent`], as the kernel gives
+/// them; a surface that is not a cylinder.
+pub fn shared_tangent(
+    a: &Analytic,
+    at_a: Point,
+    b: &Analytic,
+    at_b: Point,
+    sides: Option<[bool; 2]>,
+) -> Result<([Point; 2], [bool; 2])> {
+    analytic_finite(a)?;
+    analytic_finite(b)?;
+    finite(&[at_a, at_b])?;
+    run("datum::shared_tangent", |k| {
+        let tol = kd::Tolerances::of_model(k);
+        let (at, taken) = kd::surface::shared_tangent(
+            &kanalytic(a)?,
+            v(at_a),
+            &kanalytic(b)?,
+            v(at_b),
+            sides,
+            &tol,
+        )?;
+        Ok((at.map(arr), taken))
     })
 }
 

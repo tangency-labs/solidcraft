@@ -208,6 +208,38 @@ fn a_freecad_history_comes_in_as_editable_features() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #42482: a FreeCAD file inserted again after its body was removed: the body made by the rebuilt
+/// history starts clean, as one of the file's solids does.
+#[test]
+fn a_freecad_file_inserted_again_does_not_start_in_the_material_of_its_removed_body() {
+    let (dir, path) = file("again", "bracket.FCStd", BRACKET_FCSTD);
+    let insert = |s: &mut Session| run(s, "file.insert_step", json!({"path": path}))["created_bodies"].clone();
+    let settings = |s: &mut Session, name: &str| {
+        let r = run(s, "inspect.measure", json!({}));
+        let body = r["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("no {name}: {r}"));
+        (body["material"].as_str().unwrap().to_string(), body["mass_g"].as_f64().unwrap() > 0.0)
+    };
+    for stuck in [false, true] {
+        let mut s = Session::default();
+        assert_eq!(insert(&mut s), json!(["Bracket"]));
+        run(&mut s, "material.assign", json!({"bodies": ["Bracket"], "material": "Steel"}));
+        run(&mut s, "body.mass", json!({"body": "Bracket", "include": false}));
+        let taker = run(&mut s, "solid.remove", json!({"bodies": ["Bracket"]}))["feature"].clone();
+        if stuck {
+            // With a feature suppressed the first body can't move aside: the new one is numbered.
+            let other = run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]}))["feature"].clone();
+            run(&mut s, "timeline.suppress", json!({"features": [other], "suppressed": true}));
+        }
+        let (new, old) = if stuck { ("Bracket (2)", "Bracket") } else { ("Bracket", "Bracket (old)") };
+        assert_eq!(insert(&mut s), json!([new]), "stuck {stuck}");
+        assert_eq!(settings(&mut s, new), ("Default".to_string(), true), "stuck {stuck}");
+        run(&mut s, "timeline.delete", json!({"feature": taker}));
+        assert_eq!(settings(&mut s, old), ("Steel".to_string(), false), "stuck {stuck}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "stuck {stuck}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #37556: a FreeCAD file that also holds drawings opens with its history, and says once that the
 /// drawings did not come in, as it does when only its solids are asked for.
 #[test]
@@ -400,6 +432,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         complex_unit_factors: false,
         pattern_names_in_order: false,
         pattern_names_by_place: false,
+        names_by_pick: false,
         copy_places: Vec::new(),
         inactive_pattern_pieces: None,
         made_component: None,
@@ -483,6 +516,37 @@ fn two_boxes_iges() -> Vec<u8> {
         crate::kernel::ExportBody { name: "B".into(), body: &b, color: None },
     ];
     crate::kernel::iges_export_bodies(&bodies, &Default::default()).unwrap().into_bytes()
+}
+
+/// An IGES surface that uses only a part of its B-spline comes in as that part (#39396): half of
+/// a 20 × 20 mm patch is 200 mm², by inserting and by opening the file, and reopening the design
+/// keeps it.
+#[test]
+fn an_iges_surface_that_uses_half_its_spline_is_half_as_large() {
+    let text = [
+        format!("{:<72}S{:>7}", "Test", 1),
+        format!("{:<72}G{:>7}", "1H,,1H;,,,,,,,,,,,1.,2,2HMM,,,,1.E-6;", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 1, 0, 0, 0, 0, 0, 0, "00000000", 1),
+        format!("{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}{:>8}D{:>7}", 128, 0, 0, 3, 0, "", "", "", 0, 2),
+        format!("{:<64}{:>8}P{:>7}", "128,1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,", 1, 1),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.,0.,20.,0.,0.,0.,20.,0.,20.,20.,0.,", 1, 2),
+        format!("{:<64}{:>8}P{:>7}", "0.,0.5,0.,1.;", 1, 3),
+        format!("S{:>7}G{:>7}D{:>7}P{:>7}{:>40}T{:>7}", 1, 1, 2, 3, "", 1),
+    ]
+    .join("\n");
+    let (dir, path) = file("ighf", "half.igs", text.as_bytes());
+    let area = |s: &Session| -> f64 { s.model.state().bodies.iter().map(|b| crate::kernel::measure(&b.body).unwrap().area).sum() };
+    for cmd in ["file.insert_step", "doc.open"] {
+        let mut s = Session::default();
+        run(&mut s, cmd, json!({"path": path}));
+        assert!((area(&s) - 200.0).abs() < 1e-6, "{cmd}: {} mm²", area(&s));
+        let saved = dir.join(format!("{}.sc", cmd.replace('.', "_")));
+        run(&mut s, "file.save_as", json!({"path": saved}));
+        let mut again = Session::default();
+        run(&mut again, "doc.open", json!({"path": saved}));
+        assert!((area(&again) - 200.0).abs() < 1e-6, "{cmd}, reopened: {} mm²", area(&again));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `reader` chooses how an IGES file is read, as for a STEP file: by default (`solidcraft`)

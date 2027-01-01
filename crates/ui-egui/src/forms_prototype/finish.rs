@@ -76,7 +76,7 @@ pub(super) fn command(app: &mut SolveApp, ctx: &egui::Context, id: &'static str,
         let wake = ctx.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let given = params.clone();
-        let spawned = std::thread::Builder::new().name("form-command".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("form-command").spawn(move || {
             let _permit = permit;
             let result = copy.compute_commands(&[(id.into(), given)], None).map_err(|e| e.to_string());
             let _ = tx.send(result);

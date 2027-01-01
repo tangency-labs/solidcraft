@@ -1926,7 +1926,7 @@ fn a_round_foot_over_a_slot_gets_one_bead_up_to_it() {
         let fails: Vec<String> = checked.failures().map(|r| format!("{r:?}")).collect();
         assert!(fails.is_empty(), "{name}: {fails:?}");
         let v = volume(&k, &mut body, 1e-6);
-        assert!((1269.0..=1286.0).contains(&v), "{name}: {v}");
+        assert!((v - 1270.18).abs() <= 0.5, "{name}: {v}");
     }
 }
 
