@@ -6336,6 +6336,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // hole's edge, whether the relief came from the rule or the flange (#40420).
         "sheet-hole-slit-overlap-40420".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::SheetFlange { .. }
+            | FeatureKind::SheetContour { .. }
+            | FeatureKind::SheetHem { .. }
+            | FeatureKind::SheetPath { .. }
+            | FeatureKind::SheetFold { .. }
+            | FeatureKind::SheetJog { .. }
+            | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
+            | FeatureKind::SheetSurfaceConvert { .. }
+    ) {
+        // Saved bends predating reliefs checking for material within their own footprint rebuild
+        // once: a distant tab, or an opening's edge along the start of the bend, no longer cuts a
+        // slot into an edge on the tangent line.
+        "sheet-bend-relief-local-footprint".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetFlange { .. } | FeatureKind::SheetPath { .. }) {
         // Saved edge and path flanges beside a small chamfered corner staying inside the sheet's
         // end (#40695) rebuild once, so a design that comes out differently says so.
