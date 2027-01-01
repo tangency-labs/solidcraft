@@ -366,6 +366,23 @@ mod tests {
         }
     }
 
+    /// Made by a fast run with no certified run after it, as a live preview's, they are not what OK
+    /// would build: OK's certified run comes first. Certified, and where the ordinary way builds the
+    /// shell, they are.
+    #[test]
+    fn a_preview_s_fast_shell_of_parted_bars_is_not_recorded_for_ok() {
+        use crate::rigor::{Rigor, with_rigor};
+        use crate::validation::{Validation, validating_recorded};
+        let sizes = [(13.0, 80.0), (13.0, 80.0)];
+        for (degrees, rigor, apart) in [(17.0, Rigor::Fast, true), (17.0, Rigor::Certified, false), (15.0, Rigor::Fast, false)] {
+            let b = bars(degrees, sizes);
+            let shelled = || with_rigor(rigor, || crate::offset_backend::shell(&b, &flats(degrees, sizes), 2.0));
+            let (made, steps) = validating_recorded(Validation::Off, true, shelled);
+            assert!(made.is_ok(), "{degrees} degrees, {rigor:?}: {:?}", made.err());
+            assert_eq!(steps.diverged, apart, "{degrees} degrees, {rigor:?}");
+        }
+    }
+
     /// What is not told is left to the refusal: a hollow that reaches the edge or has no bar left, one
     /// of the end faces left closed, a block that reaches past an end beside the bars, and one bar with
     /// a slanted cut.
