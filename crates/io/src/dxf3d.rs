@@ -35,8 +35,16 @@ pub fn read_dxf_3d(text: &str) -> Result<Vec<Entity3>> {
 /// [`read_dxf_3d`], and the entities it left out: their DXF type names (`ARC`, `CIRCLE`, `INSERT`,
 /// ...) with how many of each, sorted by name.
 pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, usize)>)> {
+    read_dxf_3d_counting_empty(text).map(|(entities, skipped, _)| (entities, skipped))
+}
+
+/// [`read_dxf_3d_counting`], and the lines, arcs and circles it read but left out because they
+/// have no length or size to draw: a line whose ends are one point, a circle or arc with a radius
+/// of 0 or less, an arc whose ends meet. They are counted by kind (`arc`, `circle`, `line`).
+pub fn read_dxf_3d_counting_empty(text: &str) -> Result<(Vec<Entity3>, Vec<(String, usize)>, std::collections::BTreeMap<&'static str, usize>)> {
     let groups = groups(text);
     let mut skipped: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut empty: std::collections::BTreeMap<&'static str, usize> = std::collections::BTreeMap::new();
     let mut at = 0;
     // Skip to the ENTITIES section.
     let mut found = false;
@@ -49,7 +57,7 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
         at += 1;
     }
     if !found {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), empty));
     }
     let mut out: Vec<Entity3> = Vec::new();
     let push = |out: &mut Vec<Entity3>, g: Entity3| -> Result<()> {
@@ -88,8 +96,13 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
             "LINE" => {
                 let a = Vec3::new(num(body, 10), num(body, 20), num(body, 30));
                 let b = Vec3::new(num(body, 11), num(body, 21), num(body, 31));
-                if finite(a) && finite(b) && !cad_geom::loop_flatten::within(a, b, 1e-12) {
-                    push(&mut out, on(Geom3::Polyline(vec![a, b])))?;
+                if finite(a) && finite(b) {
+                    // A line from a point to itself has no length to draw.
+                    if cad_geom::loop_flatten::within(a, b, 1e-12) {
+                        *empty.entry("line").or_insert(0) += 1;
+                    } else {
+                        push(&mut out, on(Geom3::Polyline(vec![a, b])))?;
+                    }
                 }
                 at = end;
             }
@@ -103,13 +116,20 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
             "ARC" | "CIRCLE" => {
                 let (c, r) = (Vec3::new(num(body, 10), num(body, 20), num(body, 30)), num(body, 40));
                 let extrusion = extrusion_of(body);
-                if finite(c) && r.is_finite() && r > 1e-12 {
-                    // A CIRCLE, and an ARC that turns a full circle, are two half arcs.
-                    let (from, to) = if name == "ARC" { (num(body, 50), num(body, 51)) } else { (0.0, 0.0) };
-                    for arc in cad_geom::placement3::dxf_arc_pieces(c, r, from, to, extrusion) {
-                        if let Some(g) = arc_entity(arc) {
-                            push(&mut out, on(g))?;
+                if finite(c) && r.is_finite() {
+                    let before = out.len();
+                    if r > 1e-12 {
+                        // A CIRCLE, and an ARC that turns a full circle, are two half arcs.
+                        let (from, to) = if name == "ARC" { (num(body, 50), num(body, 51)) } else { (0.0, 0.0) };
+                        for arc in cad_geom::placement3::dxf_arc_pieces(c, r, from, to, extrusion) {
+                            if let Some(g) = arc_entity(arc) {
+                                push(&mut out, on(g))?;
+                            }
                         }
+                    }
+                    // No radius, or ends too close to part, left nothing to draw.
+                    if out.len() == before {
+                        *empty.entry(if name == "ARC" { "arc" } else { "circle" }).or_insert(0) += 1;
                     }
                 }
                 at = end;
@@ -188,7 +208,7 @@ pub fn read_dxf_3d_counting(text: &str) -> Result<(Vec<Entity3>, Vec<(String, us
     if k != 1.0 {
         cad_geom::placement3::scale_points(points_mut(&mut out), k);
     }
-    Ok((out, skipped.into_iter().collect()))
+    Ok((out, skipped.into_iter().collect(), empty))
 }
 
 /// An entity's extrusion direction (groups 210, 220, 230), (0, 0, 1) when it has none.
@@ -433,6 +453,33 @@ mod tests {
         let (read, skipped) = read_dxf_3d_counting(&dxf(e)).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(skipped, vec![("INSERT".to_string(), 1), ("SPLINE".to_string(), 1), ("TEXT".to_string(), 2)]);
+    }
+
+    /// Lines, arcs and circles with no length or size to draw are left out and counted by kind,
+    /// apart from the entity types the reader does not read. What is drawn does not change.
+    #[test]
+    fn lines_arcs_and_circles_with_nothing_to_draw_are_counted_by_kind() {
+        // The line from (0, 0, 0) to (10, 0, 5) is drawn. The rest has nothing to draw: a line from
+        // (3, 3, 3) to itself; a line whose ends are 1.0000000000005 - 1 (about 5.0e-13, under the
+        // reader's 1e-12) apart; circles of radius 0 and -2; an arc of radius -2; an arc of radius 5
+        // from 30 to 30.0000000000001 degrees, whose ends are about 1e-13 degrees, so under 1e-14 at
+        // radius 5, apart. A hidden line from a point to itself is no part of the drawing, and a
+        // SPLINE is not read.
+        let e = "0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n5\n\
+                 0\nLINE\n10\n3\n20\n3\n30\n3\n11\n3\n21\n3\n31\n3\n\
+                 0\nLINE\n10\n1\n20\n1\n30\n1\n11\n1\n21\n1\n31\n1.0000000000005\n\
+                 0\nCIRCLE\n10\n5\n20\n5\n30\n0\n40\n0\n0\nCIRCLE\n10\n5\n20\n5\n30\n0\n40\n-2\n\
+                 0\nARC\n10\n5\n20\n5\n30\n0\n40\n-2\n50\n0\n51\n90\n\
+                 0\nARC\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30.0000000000001\n\
+                 0\nLINE\n60\n1\n10\n7\n20\n7\n30\n7\n11\n7\n21\n7\n31\n7\n0\nSPLINE\n10\n0\n20\n0\n";
+        let (read, skipped, empty) = read_dxf_3d_counting_empty(&dxf(e)).unwrap();
+        assert_eq!(read.iter().map(|e| points_of(&e.geom)).collect::<Vec<_>>(), [vec![(0.0, 0.0, 0.0), (10.0, 0.0, 5.0)]]);
+        assert_eq!(skipped, [("SPLINE".to_string(), 1)]);
+        assert_eq!(empty.into_iter().collect::<Vec<_>>(), [("arc", 2), ("circle", 2), ("line", 2)]);
+        // An arc from an angle to itself is a whole circle, two half arcs, and has something to draw.
+        let (read, _, empty) = read_dxf_3d_counting_empty(&dxf("0\nARC\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30\n")).unwrap();
+        assert_eq!(read.len(), 2);
+        assert!(empty.is_empty(), "{empty:?}");
     }
 
     /// An entity whose group 67 is 1 is in paper space (a title block, a border), not in the model:

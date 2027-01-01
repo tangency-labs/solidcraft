@@ -691,7 +691,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             return Err(bad(cmd, "`simplify` does not apply with `three_d`: every segment comes in as drawn"));
         }
         let text = source_text(p, cmd, false)?;
-        let (mut geom3, mut skipped) = solidcraft_io::read_dxf_3d_counting(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+        let (mut geom3, mut skipped, empty) = solidcraft_io::read_dxf_3d_counting_empty(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
         let fresh = s.active_sketch.is_none();
         // The text goes flat into a sketch of its own. What is read here is not left out.
         let want_text = bool_(p, "text_sketch").unwrap_or(false);
@@ -794,6 +794,8 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         if !skipped.is_empty() {
             notes.push(format!("{} entities are not read in 3D (lines, polylines, points, arcs and circles are)", entity_list(&skipped)));
         }
+        // The lines, arcs and circles with nothing to draw, in the words of a flat import.
+        notes.extend(dropped_notes(&Dropped { empty, ..Dropped::default() }));
         if flattened + left > 0 {
             notes.push(format!(
                 "{flattened} closed loops were snapped onto their best-fit plane (within {flatten} mm); {left} deviate more or do not settle on a plane and stay as measured"
@@ -2021,6 +2023,57 @@ mod tests {
             let err = insert(&text).unwrap_err().to_string();
             assert!(err.contains("no entities SolidCraft reads"), "{err}");
         }
+    }
+
+    /// With `three_d` (Keep Z), a DXF insert names the lines, arcs and circles it leaves out for
+    /// having no length or size to draw, in the words of a flat import, and brings in what it
+    /// brought in before. A drawing with none of them says nothing about them.
+    #[test]
+    fn keep_z_says_which_shapes_have_nothing_to_draw() {
+        // The line from (0, 0, 0) to (10, 0, 5) comes in whatever else the drawing holds.
+        let file =
+            |entities: &str| format!("0\nSECTION\n2\nENTITIES\n0\nLINE\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n5\n{entities}0\nENDSEC\n0\nEOF\n");
+        let insert = |text: &str| Session::default().execute("sketch.insert_dxf", &json!({"text": text, "three_d": true})).unwrap();
+        let words = |r: &serde_json::Value| -> Vec<String> {
+            r.get("warnings")
+                .and_then(|w| w.as_array())
+                .map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        // A line that starts and ends at (3, 3, 3), a circle of radius 0 and an arc of radius -2
+        // have nothing to draw: only the first line comes in, one curve.
+        let none = "0\nLINE\n10\n3\n20\n3\n30\n3\n11\n3\n21\n3\n31\n3\n\
+                    0\nCIRCLE\n10\n5\n20\n5\n30\n0\n40\n0\n\
+                    0\nARC\n10\n5\n20\n5\n30\n0\n40\n-2\n50\n0\n51\n90\n";
+        let r = insert(&file(none));
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(words(&r), ["1 arc(s), 1 circle(s), 1 line(s) with no length or size to draw were left out"], "{r}");
+        // Twice each, beside an entity type the 3D import does not read: that note comes first.
+        let r = insert(&file(&format!("{none}{none}0\nSPLINE\n10\n0\n20\n0\n")));
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(
+            words(&r),
+            [
+                "1 SPLINE entities are not read in 3D (lines, polylines, points, arcs and circles are)",
+                "2 arc(s), 2 circle(s), 2 line(s) with no length or size to draw were left out"
+            ],
+            "{r}"
+        );
+        // An arc of radius 5 from 30 to 30.0000000000001 degrees has its ends about 1e-13 degrees,
+        // under 1e-14, apart: no length. One from 30 to 30 degrees is a whole circle, two half arcs,
+        // as before: three curves with the line.
+        let r =
+            insert(&file("0\nARC\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30.0000000000001\n0\nARC\n10\n0\n20\n0\n30\n0\n40\n5\n50\n30\n51\n30\n"));
+        assert_eq!(r["curves"], 3, "{r}");
+        assert_eq!(words(&r), ["1 arc(s) with no length or size to draw were left out"], "{r}");
+        // A hidden line and a paper-space circle are no part of the drawing, and a polyline whose
+        // points are one is left out without a word, as in a flat import: nothing is said.
+        let r = insert(&file(
+            "0\nLINE\n60\n1\n10\n3\n20\n3\n30\n3\n11\n3\n21\n3\n31\n3\n0\nCIRCLE\n67\n1\n10\n5\n20\n5\n30\n0\n40\n0\n\
+             0\nLWPOLYLINE\n90\n2\n70\n0\n10\n2\n20\n2\n10\n2\n20\n2\n",
+        ));
+        assert_eq!(r["curves"], 1, "{r}");
+        assert!(r.get("warnings").is_none(), "{r}");
     }
 
     /// A `simplify` of 1e9 or more is brought inside its range, as 1000 is, not read as left out:
