@@ -11363,7 +11363,7 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
     assert!(super::ShapeIndex::new(&before_lazy.bodies).contains(&moved_b));
     assert!(!super::ShapeIndex::new(&before_lazy.bodies).contains(&moved_other));
     assert_eq!(counted(|| super::check_kept(&before_lazy, &after_lazy).unwrap()).kept_checks, 0);
-    assert!(checks.detach(&before_lazy, &after_lazy).is_none_or(|v| v.is_empty()));
+    assert!(checks.detach(&before_lazy, &after_lazy).is_none_or(|(checks, inputs)| checks.is_empty() && inputs.is_empty()));
     assert!(super::replaced(&before_lazy, &after_lazy).is_empty());
     assert_eq!(after_lazy.added_bytes(&before_lazy), 0);
     assert!(!moved_a.lazy_move_made() && !moved_b.lazy_move_made(), "shape indexing must not materialize lazy moves");
@@ -11381,7 +11381,7 @@ fn shape_index_matches_same_shape_for_lazy_moved_and_ready_bodies() {
     for (before, after) in [(&state_moved, &state_ready), (&state_ready, &state_moved)] {
         assert!(super::ShapeIndex::new(&before.bodies).contains(&after.bodies[0].body));
         assert_eq!(counted(|| super::check_kept(before, after).unwrap()).kept_checks, 0);
-        assert!(checks.detach(before, after).is_none_or(|v| v.is_empty()));
+        assert!(checks.detach(before, after).is_none_or(|(checks, inputs)| checks.is_empty() && inputs.is_empty()));
         assert!(super::replaced(before, after).is_empty());
         assert_eq!(after.added_bytes(before), 0);
     }

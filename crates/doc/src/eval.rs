@@ -8917,9 +8917,26 @@ thread_local! {
 /// one result is blamed on its own former self or on bodies it consumed, never on another body
 /// the same feature changed beside it.
 fn replaced(before: &ModelState, after: &ModelState) -> Vec<(ModelBody, bool)> {
+    replaced_among(before.bodies.iter(), after)
+}
+
+/// Check every candidate against the whole output, including other slots and
+/// other names. For a single input, one walk avoids building both indexes.
+fn replaced_among<'a>(mut candidates: impl ExactSizeIterator<Item = &'a ModelBody>, after: &ModelState) -> Vec<(ModelBody, bool)> {
+    if candidates.len() <= 1 {
+        let Some(old) = candidates.next() else { return Vec::new() };
+        let mut consumed = true;
+        for b in &after.bodies {
+            if b.body.same_shape(&old.body) {
+                return Vec::new();
+            }
+            consumed &= old.name != b.name;
+        }
+        return vec![(old.clone(), consumed)];
+    }
     let kept = ShapeIndex::new(&after.bodies);
     let after_names: std::collections::HashSet<&str> = after.bodies.iter().map(|b| b.name.as_str()).collect();
-    before.bodies.iter().filter(|old| !kept.contains(&old.body)).map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
+    candidates.filter(|old| !kept.contains(&old.body)).map(|old| (old.clone(), !after_names.contains(old.name.as_str()))).collect()
 }
 
 fn kept_refused_with_faces(name: &str, error: kernel::KernelError, inputs: &[(ModelBody, bool)]) -> kernel::KernelError {
@@ -15204,7 +15221,7 @@ impl Model {
                         }
                     }
                     let next = Arc::new(next);
-                    let detached = if build.deferred { checks.detach(&state, &next).map(|after| (after, replaced(&state, &next))) } else { None };
+                    let detached = if build.deferred { checks.detach(&state, &next) } else { None };
                     let taken = match detached {
                         Some((after, inputs)) => {
                             let saved = overlap::Saved {
@@ -15457,7 +15474,7 @@ impl Model {
                 // A parameter with an error fails the features using it, with that error.
                 let bad_param = param_names(f).into_iter().find_map(|n| perr.get(&n).map(|e| format!("parameter `{n}`: {e}")));
                 // The bodies whose check runs beside the features after this one.
-                let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
+                let mut apart: Option<overlap::Detached> = None;
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
                 // A detached refusal rewinds to the original inputs. Give it the same
@@ -15608,7 +15625,7 @@ impl Model {
                                             && at == first
                                             && let Some(detached) = checks.detach(&state, &next)
                                         {
-                                            apart = Some((detached, replaced(&state, &next)));
+                                            apart = Some(detached);
                                             Ok(())
                                         } else {
                                             // For tests, by the rigor of the run whose bodies these are.

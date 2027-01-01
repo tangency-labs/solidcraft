@@ -292,6 +292,8 @@ impl Drop for Held {
 /// B-rep memory and thrashing the kernel pool by dropping warm `CheckMemo` instances.
 const MAX_OVERLAP_CHECKS: usize = 7;
 
+pub(super) type Detached = (Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>);
+
 impl Checks {
     pub fn new(validation: kernel::Validation) -> Checks {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
@@ -323,17 +325,29 @@ impl Checks {
 
     /// The check of the bodies `after` adds to `before`, detached from them so it can run beside
     /// the features after it ([`kernel::detach_kept`]); `None` when it runs in line.
-    pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Vec<(String, kernel::KeptCheck)>> {
+    pub fn detach(&self, before: &ModelState, after: &ModelState) -> Option<Detached> {
         // The detached checks keep this token, so the window's Cancel and a refusal of a check
         // before them stop them too (and the evaluation's own token still does). One token, not
         // two nested: a token made between them would go with this scope, and with it the link.
         self.on.then(|| {
-            self.cancel.pass().within(|| {
-                let prior = super::ShapeIndex::new(&before.bodies);
+            let mut candidates = Vec::new();
+            let checks = self.cancel.pass().within(|| {
+                let mut slots = before.bodies.iter();
+                let mut prior = None;
                 after
                     .bodies
                     .iter()
-                    .filter(|b| !prior.contains(&b.body))
+                    .filter(|b| {
+                        // A matching slot proves membership in both directions. Otherwise
+                        // look across all slots, as a shape may move or occur twice.
+                        if let Some(old) = slots.next() {
+                            if old.body.same_shape(&b.body) {
+                                return false;
+                            }
+                            candidates.push(old);
+                        }
+                        !prior.get_or_insert_with(|| super::ShapeIndex::new(&before.bodies)).contains(&b.body)
+                    })
                     .filter(|b| {
                         let reused = super::checked_thread_output(&b.body);
                         #[cfg(test)]
@@ -348,7 +362,9 @@ impl Checks {
                         (b.name.clone(), kernel::detach_kept(&b.body))
                     })
                     .collect()
-            })
+            });
+            candidates.extend(before.bodies.iter().skip(after.bodies.len()));
+            (checks, super::replaced_among(candidates.into_iter(), after))
         })
     }
 
@@ -791,6 +807,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn detached_inputs_match_full_shape_and_name_search_in_original_order() {
+        let make = |name: &str, width| {
+            ModelBody::new(name.into(), kernel::box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(width, 2.0, 3.0)).unwrap(), 1)
+        };
+        let before = ModelState { bodies: vec![make("A", 1.0), make("B", 2.0), make("C", 3.0)], ..ModelState::default() };
+        let a = &before.bodies[0];
+        let b = &before.bodies[1];
+        let c = &before.bodies[2];
+        let mut painted = a.clone();
+        painted.body = a.body.clone().with_color(Some([0.3, 0.6, 0.9]));
+        assert!(!painted.body.same(&a.body) && painted.body.same_shape(&a.body));
+        let mut alias = a.clone();
+        alias.name = "D".into();
+        let _scope = super::super::EvalValidationGuard::new(kernel::Validation::EachFeature);
+        for bodies in [
+            vec![painted, b.clone(), c.clone()],
+            vec![a.clone(), b.clone(), c.clone(), make("D", 4.0)],
+            vec![a.clone(), make("B", 5.0), c.clone()],
+            vec![a.clone(), alias.clone(), c.clone()],
+            vec![a.clone(), b.clone()],
+            vec![c.clone(), alias.clone(), b.clone()],
+            vec![make("B", 6.0), alias.clone()],
+            vec![],
+        ] {
+            let after = ModelState { bodies, ..ModelState::default() };
+            let (detached, inputs) = checks().detach(&before, &after).unwrap();
+            let expected: Vec<_> = before
+                .bodies
+                .iter()
+                .filter(|old| !after.bodies.iter().any(|b| b.body.same_shape(&old.body)))
+                .map(|old| (old.name.as_str(), after.bodies.iter().all(|b| b.name != old.name)))
+                .collect();
+            assert_eq!(inputs.iter().map(|(old, consumed)| (old.name.as_str(), *consumed)).collect::<Vec<_>>(), expected);
+            let added: Vec<_> =
+                after.bodies.iter().filter(|b| !before.bodies.iter().any(|old| old.body.same_shape(&b.body))).map(|b| &b.name).collect();
+            assert_eq!(detached.iter().map(|(name, _)| name).collect::<Vec<_>>(), added);
+        }
+    }
+
     /// Only an exact checked shape is excluded before detaching can copy its native form.
     #[test]
     fn checked_thread_outputs_are_excluded_before_the_native_check_is_detached() {
@@ -806,7 +862,7 @@ mod tests {
         remember_checked_thread_output("Checked", &body);
         let mut detached = None;
         let work = cost_tests::counted(|| detached = checks().detach(&ModelState::default(), &after));
-        let detached = detached.unwrap();
+        let (detached, _) = detached.unwrap();
         assert_eq!(work.detached_checks, 1, "only the other native shape is detached");
         assert_eq!(work.reused_checks, 1);
         assert_eq!(detached.len(), 1);
@@ -828,7 +884,7 @@ mod tests {
         let work = cost_tests::counted(|| detached = checks().detach(&ModelState::default(), &after));
         assert_eq!(work.detached_checks, 1);
         assert_eq!(work.reused_checks, 0);
-        assert!(super::super::run_kept(detached.unwrap(), Vec::new(), &Threads::new(0)).is_ok());
+        assert!(super::super::run_kept(detached.unwrap().0, Vec::new(), &Threads::new(0)).is_ok());
     }
 
     /// A check that ends after the evaluation went on, with `r`.
@@ -1212,7 +1268,7 @@ mod tests {
         let mut c = checks();
         assert!(c.start(0, 100, 10, saved(), failure(), later(Err(KernelError::Failed("refused".into())))).is_ok());
         // Feature 1's check, detached while feature 0's runs: it runs once the refusal is settled.
-        let detached = c.detach(&ModelState::default(), &after).unwrap();
+        let (detached, _) = c.detach(&ModelState::default(), &after).unwrap();
         let (go, wait) = std::sync::mpsc::channel::<()>();
         let (found, seen) = std::sync::mpsc::channel();
         let check = move || {
@@ -1230,7 +1286,7 @@ mod tests {
         let stopped = seen.recv().unwrap();
         assert!(stopped.as_ref().is_err_and(|e| e.to_string().contains("cancelled")), "{stopped:?}");
         // The checks started after the refusal run to their end.
-        let again = c.detach(&ModelState::default(), &after).unwrap();
+        let (again, _) = c.detach(&ModelState::default(), &after).unwrap();
         assert!(c.start(1, 101, 11, saved(), failure(), move || super::super::run_kept(again, Vec::new(), &Threads::new(0))).is_ok());
         c.store(1, entry(11), &cache, &kept);
         assert!(c.settle(true, false, &cache, &kept).is_none());
@@ -1249,7 +1305,7 @@ mod tests {
         for by_batch in [true, false] {
             let mut c = checks();
             let evaluation = kernel::Stop::new();
-            let detached = evaluation.within(|| c.detach(&ModelState::default(), &after)).unwrap();
+            let (detached, _) = evaluation.within(|| c.detach(&ModelState::default(), &after)).unwrap();
             let (go, wait) = std::sync::mpsc::channel::<()>();
             let (found, seen) = std::sync::mpsc::channel();
             let check = move || {
