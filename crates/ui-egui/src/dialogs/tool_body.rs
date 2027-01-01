@@ -107,6 +107,11 @@ pub trait ToolBody {
         None
     }
 
+    /// The pointer is on the row that published `target`. A host without a pointer: never.
+    fn pointer_on_row(&self, _target: &str) -> bool {
+        false
+    }
+
     fn separator(&mut self) {}
     fn highlighted<'a>(&mut self, _name: &str, _lit: bool, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
         self.show(fields)
@@ -236,6 +241,14 @@ pub fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) ->
     let can_export = !app.preferences.personal_sheet_rules.is_empty();
     crate::sheet_rule_library::rows(host, d, &app.session.doc, can_export);
     crate::personal_sheet_rules::rows(host, d, &mut app.preferences.personal_sheet_rules, &app.session.doc);
+    if let Some(parts) = crate::dialogs_weld::weld_on_instead(app, d) {
+        app.set_localized_status(tr!("ui.weld.size.stud_tool").to_string(), false);
+        *d = parts;
+    } else if let Some(weld) = crate::dialogs_weld::weld_instead(app, d) {
+        app.set_localized_status(tr!("ui.weld.size.stud_there").to_string(), false);
+        *d = weld;
+    }
+    crate::dialogs_weld::presets::rows(app, d, host);
     if matches!(d.kind, Kind::Weld(_)) {
         with_picks(app, d, host, |app, d, host| crate::dialogs_weld::rows(app, d, host));
         return false;

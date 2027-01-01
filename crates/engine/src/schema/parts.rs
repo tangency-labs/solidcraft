@@ -1,6 +1,7 @@
 //! Contracts and result types for the commands in `cmd/parts.rs`: standard parts (#11003).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use cad_values::Vec3;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
@@ -27,7 +28,9 @@ pub struct PartsLibraryParams {
 #[schemars(deny_unknown_fields)]
 pub struct PartsInsertParams {
     /// The family, as `parts.library` lists it: socket_head_cap_screw, button_head_cap_screw,
-    /// countersunk_socket_screw, pan_head_screw, hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
+    /// countersunk_socket_screw, pan_head_screw, socket_head_cap_screw_hexalobular (Torx, ISO 14579;
+    /// also taken as iso_14579), pan_head_screw_hexalobular (Torx, ISO 14583; also taken as
+    /// iso_14583), countersunk_screw_hexalobular (Torx, ISO 14581; also taken as iso_14581), hex_bolt, hex_nut, hex_nut_thin (ISO 4035; also taken
     /// as iso_4035), coupling_nut (DIN 6334; also taken as din_6334),
     /// hex_nut_flange (ISO 4161; also taken as iso_4161 or flange_nut),
     /// washer, set_screw, dowel_pin, parallel_pin_unhardened (ISO 2338; also taken as iso_2338),
@@ -304,6 +307,9 @@ pub struct PartsResizeParams {
     /// The new size (default: the part's).
     #[serde(default)]
     pub size: Option<String>,
+    /// A weld-on part's dimensions in mm by their keys, as `weld.part.edit` takes them.
+    #[serde(default)]
+    pub typed: Option<BTreeMap<String, f64>>,
     #[serde(default, deserialize_with = "length")]
     #[schemars(schema_with = "length_schema")]
     pub length: Option<f64>,

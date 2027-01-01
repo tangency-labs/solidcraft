@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.offset_ends": "Ends",
+    "ui.offset_ends_tip": "Close both ends of an open offset with straight lines or half circles. A one-sided offset is joined to the curves you picked, a two-sided one to its other side."
+  },
+  "ar": {
+    "ui.offset_ends": "الأطراف",
+    "ui.offset_ends_tip": "أغلق طرفي الإزاحة المفتوحة بخطوط مستقيمة أو أنصاف دوائر. تُوصَل الإزاحة ذات الجهة الواحدة بالمنحنيات التي اخترتها، وذات الجهتين بجهتها الأخرى."
+  },
+  "de": {
+    "ui.offset_ends": "Enden",
+    "ui.offset_ends_tip": "Beide Enden eines offenen Versatzes mit geraden Linien oder Halbkreisen schließen. Ein einseitiger Versatz wird mit den gewählten Kurven verbunden, ein zweiseitiger mit seiner anderen Seite."
+  },
+  "fr": {
+    "ui.offset_ends": "Extrémités",
+    "ui.offset_ends_tip": "Fermer les deux extrémités d'un décalage ouvert par des lignes droites ou des demi-cercles. Un décalage d'un seul côté est relié aux courbes choisies, un décalage des deux côtés à son autre côté."
+  },
+  "he": {
+    "ui.offset_ends": "קצוות",
+    "ui.offset_ends_tip": "סגירת שני הקצוות של היסט פתוח בקווים ישרים או בחצאי עיגול. היסט חד־צדדי מחובר לעקומות שנבחרו, והיסט דו־צדדי מחובר לצדו השני."
+  },
+  "ja": {
+    "ui.offset_ends": "端部",
+    "ui.offset_ends_tip": "開いたオフセットの両端を直線または半円で閉じます。片側のオフセットは選択した曲線に、両側のオフセットは反対側につながります。"
+  },
+  "ko": {
+    "ui.offset_ends": "끝부분",
+    "ui.offset_ends_tip": "열린 오프셋의 양 끝을 직선이나 반원으로 닫습니다. 한쪽 오프셋은 선택한 곡선에, 양쪽 오프셋은 반대쪽에 연결됩니다."
+  },
+  "vi": {
+    "ui.offset_ends": "Hai đầu",
+    "ui.offset_ends_tip": "Đóng hai đầu của đường dời hở bằng đoạn thẳng hoặc nửa đường tròn. Đường dời một phía được nối với các đường đã chọn, đường dời hai phía được nối với phía kia."
+  },
+  "zh": {
+    "ui.offset_ends": "端部",
+    "ui.offset_ends_tip": "用直线或半圆封闭开放偏移的两端。单侧偏移与所选曲线相连，双侧偏移的两侧彼此相连。"
+  }
+}

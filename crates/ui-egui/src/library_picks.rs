@@ -23,9 +23,19 @@ pub(crate) fn sync(session: &mut Session, prefs: &Prefs) {
     }
 }
 
-/// Whether `id`'s reply changes the picks: a star, or a copy of a library entry (its `entry`).
+/// Whether `id`'s reply changes the picks: a star, or a copy of a library entry (its `entry`),
+/// which a Frame Member or Endplate Connector takes too as it is made or edited.
 pub(crate) fn takes(id: &str) -> bool {
-    matches!(id, "library.entry.favorite" | "appearance.favorite" | "material.assign" | "appearance.assign")
+    matches!(
+        id,
+        "library.entry.favorite"
+            | "appearance.favorite"
+            | "material.assign"
+            | "appearance.assign"
+            | "frame.member"
+            | "frame.end_plate"
+            | "timeline.redefine"
+    )
 }
 
 /// The rest of a command [`takes`], after the engine checked it (`v`, its reply): a star is kept
