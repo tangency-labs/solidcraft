@@ -588,7 +588,7 @@ mod tests {
         let block = box_solid(Vec3::ZERO, at(100.0, 75.0, 40.0)).unwrap();
         let cut = less(&block, &box_solid(at(25.0, 20.0, 15.0), at(75.0, 55.0, 45.0)).unwrap());
         let upright = [(25.0, 20.0), (75.0, 20.0), (25.0, 55.0), (75.0, 55.0)].map(|(x, y)| at(x, y, 27.0));
-        let part = less(&fillet(&cut, &upright, r).unwrap(), &bore(12.0, 62.0, 6.0, -1.0, 41.0));
+        let part = less(&fillet(&cut, &upright, r).unwrap(), &bore(13.0, 61.0, 4.0, -1.0, 41.0));
         let wall = at(50.0, 20.0, 27.0);
         let open = [part.face_at(wall, 1e-6).unwrap()];
         let outside = shell_outward(&part, &[wall], t).unwrap().unwrap().0;
