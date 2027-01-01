@@ -341,17 +341,26 @@ fn a_round_beside_an_opened_face_keeps_its_whole_wall() {
 }
 
 /// #42230: one wall of a pocket with rounded corners, opened outward. It moves along with the rounds,
-/// and pushed out of the way it took a strip of the floor's wall with it: refused, and the reason
-/// given is the smooth join. Tangent Chain opens all four walls and the rounds.
+/// and pushed out of the way it took a strip of the floor's wall with it, so it was refused. The walls
+/// end flush with it and the floor keeps its own (#43354; volume by hand as in
+/// [`a_pocket_wall_opened_between_inside_rounds_is_clear`]). Tangent Chain opens all four walls and the rounds.
 #[test]
-fn a_pocket_wall_between_rounds_is_refused_for_the_smooth_join() {
+fn a_pocket_wall_between_rounds_opens_alone_or_with_its_chain() {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 75, "height": 40}));
     run(&mut s, "solid.box", json!({"corner": [25, 20, 15], "length": 50, "width": 35, "height": 30, "operation": "cut"}));
     run(&mut s, "solid.fillet", json!({"edges": [[25, 20, 27.5], [75, 20, 27.5], [25, 55, 27.5], [75, 55, 27.5]], "radius": 7.5}));
     let shell = |chain: bool| json!({"faces": [[75, 37, 27]], "thickness": 5, "direction": "outside", "tangent_chain": chain});
-    let error = s.execute("solid.shell", &shell(false)).unwrap_err().to_string();
-    assert!(error.contains("joins the face beside it smoothly"), "{error}");
+    run(&mut s, "solid.shell", shell(false));
+    assert_eq!(s.model.results.last().unwrap().warning, None);
+    let (quarter, left) = (std::f64::consts::PI / 4.0, 7.5 - 5.0);
+    let (q, rounds) = (1.0 - quarter, 7.5 * 7.5);
+    let pocket = 25.0 * 45.0 - 2.0 * q * left * left - 2.0 * (left * 7.5 - quarter * left * left);
+    let part = 100.0 * 75.0 * 40.0 - (50.0 * 35.0 - 4.0 * q * rounds) * 25.0;
+    check(&s, 110.0 * 85.0 * 50.0 - pocket * 25.0 - part);
+    let strip = [[74.0, 37.0, 17.0], [74.0, 30.0, 17.0], [50.0, 22.0, 17.0], [50.0, 37.0, 19.0]];
+    assert!(is_solid(&s, &strip).iter().all(|solid| *solid));
+    run(&mut s, "edit.undo", json!({}));
     run(&mut s, "solid.shell", shell(true));
     // the floor's wall, up to the opened walls: a loose plate, as they are what held it
     let floor = [[27.0, 37.0, 17.0], [73.0, 37.0, 17.0], [50.0, 22.0, 17.0], [50.0, 37.0, 19.0]];
@@ -479,17 +488,53 @@ fn a_sealed_hollow_keeps_its_wall_beside_an_opened_face() {
     }
 }
 
-/// #42675: where metal is left over the opening, the Shell says so. A pocket with rounded corners, one of its
-/// walls opened, walls outward: the rounds beside it can't be moved out here so that they end flush, and the
-/// walls of 2 mm run on over the opened one. Direction Inside keeps it clear and says nothing.
+/// #43354: one wall of a pocket with rounded upright edges opened, walls outward: the walls end flush
+/// with it, also where the back of the part is further from the opening than the far end of the round.
+/// There the check for missing walls looked for one over the empty pocket, and the right shell was
+/// dropped for one with metal over the opening.
+///
+/// By hand, for a part `l` by `w` by `h` with a pocket `a` by `b` whose opened wall is at `y`, its floor
+/// at `z` and its rounds of radius `r`, walls `t`: the part grown by `t` all round, less the pocket
+/// narrower by `t` but for the opened side, less the part. At each of the two far corners the
+/// pocket lacks `q (r - t)^2`, `q = 1 - pi / 4`; at each of the two beside the opening what lies
+/// under the grown round, whose wall ends in a step `r` from the corner: `(r - t) r - pi / 4 (r - t)^2`.
+#[test]
+fn a_pocket_wall_opened_between_inside_rounds_is_clear() {
+    let quarter = std::f64::consts::PI / 4.0;
+    let parts = [
+        ([100.0, 75.0, 40.0], [25.0, 20.0, 15.0], [50.0, 35.0], 7.5, 5.0),
+        ([120.0, 90.0, 35.0], [30.0, 25.0, 12.0], [60.0, 40.0], 9.0, 4.0),
+        ([80.0, 70.0, 30.0], [20.0, 20.0, 10.0], [40.0, 30.0], 6.0, 3.0),
+        ([40.0, 30.0, 16.0], [10.0, 8.0, 6.0], [20.0, 14.0], 3.0, 2.0),
+    ];
+    for ([l, w, h], [x, y, z], [a, b], r, t) in parts {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h}));
+        run(&mut s, "solid.box", json!({"corner": [x, y, z], "length": a, "width": b, "height": h, "operation": "cut"}));
+        let up = (z + h) / 2.0;
+        let corners = json!([[x, y, up], [x + a, y, up], [x, y + b, up], [x + a, y + b, up]]);
+        run(&mut s, "solid.fillet", json!({"edges": corners, "radius": r}));
+        run(&mut s, "solid.shell", json!({"faces": [[x + a / 2.0, y, up]], "thickness": t, "direction": "outside"}));
+        assert_eq!(s.model.results.last().unwrap().warning, None, "{t} mm");
+        let (q, left) = (1.0 - quarter, r - t);
+        let pocket = (a - 2.0 * t) * (b - t) - 2.0 * q * left * left - 2.0 * (left * r - quarter * left * left);
+        let part = l * w * h - (a * b - 4.0 * q * r * r) * (h - z);
+        check(&s, (l + 2.0 * t) * (w + 2.0 * t) * (h + 2.0 * t) - pocket * (h - z) - part);
+    }
+}
+
+/// #42675: where metal is left over the opening, the Shell says so. A boss with a round at its foot
+/// smaller than the wall, the plate's top beside it opened, walls outward: the round can't be moved out by
+/// 1.5 mm, more than its radius, and the wall runs on over the plate. Direction Inside keeps it clear and
+/// says nothing.
 #[test]
 fn metal_left_over_an_opening_is_said() {
     let said = |direction: &str| {
         let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 16}));
-        run(&mut s, "solid.box", json!({"corner": [10, 8, 6], "length": 20, "width": 14, "height": 12, "operation": "cut"}));
-        run(&mut s, "solid.fillet", json!({"edges": [[10, 8, 11], [30, 8, 11], [10, 22, 11], [30, 22, 11]], "radius": 3}));
-        run(&mut s, "solid.shell", json!({"faces": [[20, 8, 11]], "thickness": 2, "direction": direction}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 22.5, "height": 6}));
+        run(&mut s, "solid.cylinder", json!({"base": [15, 11.25, 6], "radius": 5.25, "height": 9, "axis": [0, 0, 1], "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[20.25, 11.25, 6]], "radius": 1}));
+        run(&mut s, "solid.shell", json!({"faces": [[2, 2, 6]], "thickness": 1.5, "direction": direction}));
         s.model.results.last().unwrap().warning.clone().unwrap_or_default()
     };
     let outside = said("outside");

@@ -261,10 +261,10 @@ fn beyond(b: &Body, j: &Joint, points: &[Vec3], tol: f64) -> crate::Result<Vec<b
     Ok(points.iter().zip(feet).map(|(p, foot)| past(p, foot)).collect())
 }
 
-/// The first of `points`, each on a closed face of `b`, square to which `made`, `b` shelled with
-/// walls `out` outward and `inn` inward, has not the whole wall. A wall ends where the opened
-/// face beside it begins: past the surface of one it meets at an edge, or of a flat one, none is
-/// missed.
+/// The first of `points`, each on the surface of a closed face of `b`, that lies on that face and
+/// square to which `made`, `b` shelled with walls `out` outward and `inn` inward, has not the
+/// whole wall. A wall ends where the opened face beside it begins: past the surface of one it meets
+/// at an edge, or of a flat one, none is missed.
 fn bare(b: &Body, made: &Body, points: &[(usize, Vec3)], joints: &[Joint], (out, inn): (f64, f64)) -> crate::Result<Option<(usize, Vec3)>> {
     let tol = 10.0 * b.tolerance().max(made.tolerance());
     let (mut on, mut tried, mut outward) = (Vec::new(), Vec::new(), Vec::new());
@@ -303,10 +303,18 @@ fn bare(b: &Body, made: &Body, points: &[(usize, Vec3)], joints: &[Joint], (out,
         let to = beyond(b, j, &beside.iter().map(|(.., q)| *q).collect::<Vec<_>>(), tol)?;
         lacks.extend(beside.into_iter().zip(from).zip(to).filter(|((_, from), to)| *from || !*to).map(|((lack, _), _)| lack));
     }
-    Ok(lacks.into_iter().min_by_key(|(place, ..)| *place).map(|(_, face, p, _)| (face, p)))
+    // The way `along` takes across a face can leave it: past a pocket's round, over the pocket (#43354).
+    // No wall is missing there. Asked only of points without one, so a whole shell asks nothing.
+    lacks.sort_unstable_by_key(|(place, ..)| *place);
+    for (_, face, p, _) in lacks {
+        if b.point_lies_on_face(face, p, tol)?.is_some() {
+            return Ok(Some((face, p)));
+        }
+    }
+    Ok(None)
 }
 
-/// Points on the closed faces from each joint across them, closer to it at first.
+/// Points on the closed faces' surfaces from each joint across them, closer to it at first.
 fn along<'a>(b: &Body, joints: impl Iterator<Item = &'a Joint>, wall: f64) -> crate::Result<Vec<(usize, Vec3)>> {
     let mut out = Vec::new();
     for j in joints {
@@ -563,5 +571,39 @@ mod tests {
         let straight = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)];
         assert_eq!(places_along(&straight), [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0)));
         assert!(places_along(&[]).is_empty());
+    }
+
+    /// A wall is missed only on its face, and there wherever it lacks (#43354). One wall of a pocket
+    /// with rounded upright edges is opened; the way from it across the top runs over the pocket,
+    /// where no wall belongs. The kernel's shell is whole, outside and inside. With a piece taken
+    /// out of the wall of a flat side, of the pocket's round, or of the top, which the pocket and a
+    /// bore go through, it is not.
+    #[test]
+    fn a_wall_is_missed_on_its_face_only() {
+        use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, fillet, shell, shell_outward};
+        let at = Vec3::new;
+        let bore = |x: f64, y: f64, radius: f64, from: f64, to: f64| cylinder(at(x, y, from), Vec3::Z, radius, to - from).unwrap();
+        let less = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let (r, t) = (7.5, 3.0);
+        let block = box_solid(Vec3::ZERO, at(100.0, 75.0, 40.0)).unwrap();
+        let cut = less(&block, &box_solid(at(25.0, 20.0, 15.0), at(75.0, 55.0, 45.0)).unwrap());
+        let upright = [(25.0, 20.0), (75.0, 20.0), (25.0, 55.0), (75.0, 55.0)].map(|(x, y)| at(x, y, 27.0));
+        let part = less(&fillet(&cut, &upright, r).unwrap(), &bore(12.0, 62.0, 6.0, -1.0, 41.0));
+        let wall = at(50.0, 20.0, 27.0);
+        let open = [part.face_at(wall, 1e-6).unwrap()];
+        let outside = shell_outward(&part, &[wall], t).unwrap().unwrap().0;
+        let inside = shell(&part, &[wall], t).unwrap();
+        for (name, made, grown) in [("outside", outside, (t, 0.0)), ("inside", inside, (0.0, t))] {
+            assert!(whole_walls(&part, &made, &open, grown).unwrap(), "{name}");
+            let (out, inn) = grown;
+            let pieces = [
+                ("flat side", box_solid(at(100.0 - inn, 30.0, 10.0), at(100.0 + out, 50.0, 30.0)).unwrap()),
+                ("round", bore(25.0 + r, 55.0 - r, r + inn, 20.0, 35.0)),
+                ("top", box_solid(at(4.0, 4.0, 40.0 - inn), at(20.0, 20.0, 40.0 + out)).unwrap()),
+            ];
+            for (place, piece) in pieces {
+                assert!(!whole_walls(&part, &less(&made, &piece), &open, grown).unwrap(), "{name}: no wall at the {place}");
+            }
+        }
     }
 }
