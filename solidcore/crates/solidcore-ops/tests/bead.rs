@@ -2768,3 +2768,106 @@ fn beads_that_run_into_each_other_stay_solids_of_their_own() {
         }
     }
 }
+
+/// The crossing beads above (w = 8, a = 3: 5616) in one weld with others that are joined to them by
+/// a union. Either a bead whose leg of 6 runs on over a round ([`section_over_the_round`], 60 long),
+/// beside a web clear of the ribs, or the two beads that wrap round a corner of a bar: two of 9 x 20
+/// and, round the corner, a quarter cone of pi / 12 of the leg cubed. The union keeps each crossing
+/// bead, whichever joints come first.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn beads_that_cross_are_kept_beside_one_over_a_round_and_two_at_a_corner() {
+    let leg = 3.0 * std::f64::consts::SQRT_2;
+    let cut = |from: [f64; 3], size: [f64; 3], tool: [f64; 3]| {
+        let (whole, notch) = (make_box(from, size), make_box(tool, [8.0, 8.0, 25.0]));
+        let op = solidcore_ops::BooleanOp::Subtract;
+        solidcore_ops::boolean::boolean(whole.unwrap(), notch.unwrap(), op)
+            .unwrap()
+            .unwrap()
+    };
+    let base = make_box([-100.0, -100.0, 0.0], [200.0, 200.0, 10.0]).unwrap();
+    let along_x = cut([-80.0, -4.0, 10.0], [160.0, 8.0, 50.0], [-4.0, -4.0, 35.0]);
+    let along_y = cut([-4.0, -80.0, 10.0], [8.0, 160.0, 50.0], [-4.0, -4.0, 10.0]);
+    let web = make_box([45.0, 20.0, 10.0], [10.0, 60.0, 8.0]).unwrap();
+    let e = edge_at(&web, [45.0, 50.0, 18.0]);
+    solidcore_ops::blend(
+        &web,
+        solidcore_ops::Blend::Round,
+        &[e],
+        &[3.0],
+        &[],
+        solidcore_ops::Corners::Filled,
+    )
+    .unwrap();
+    let bar = make_box([-60.0, -60.0, 10.0], [20.0, 20.0, 20.0]).unwrap();
+    let (top, base_order) = record_face_at(&base, [90.0, 90.0, 10.0]);
+    let orders = [&along_x, &along_y, &web, &bar].map(|b| b.to_record().unwrap().1);
+    let parts = [
+        (&along_x, &orders[0]),
+        (&along_y, &orders[1]),
+        (&web, &orders[2]),
+        (&bar, &orders[3]),
+        (&base, &base_order),
+    ];
+    let between = |part: usize, on: [f64; 3], line: [[f64; 3]; 2], leg: f64| {
+        let (side, _) = record_face_at(parts[part].0, on);
+        Placed::Between(Between {
+            parts: [part, 4],
+            faces: [side, top],
+            line,
+            size: Size::Legs([leg, leg]),
+        })
+    };
+    let mut ribs = Vec::new();
+    for s in [-4.0, 4.0] {
+        let line = [[-80.0, s, 10.0], [80.0, s, 10.0]];
+        ribs.push(between(0, [50.0, s, 20.0], line, leg));
+        for way in [-1.0, 1.0] {
+            let line = [[s, 4.0 * way, 10.0], [s, 80.0 * way, 10.0]];
+            ribs.push(between(1, [s, 50.0, 50.0], line, leg));
+        }
+    }
+    let over_the_round = between(
+        2,
+        [45.0, 50.0, 12.0],
+        [[45.0, 20.0, 10.0], [45.0, 80.0, 10.0]],
+        LEG,
+    );
+    let corner = [-60.0, -60.0, 10.0];
+    let round_the_corner = [
+        ([-50.0, -60.0, 20.0], [-40.0, -60.0, 10.0]),
+        ([-60.0, -50.0, 20.0], [-60.0, -40.0, 10.0]),
+    ]
+    .map(|(on, end)| between(3, on, [corner, end], leg));
+    let quarter = std::f64::consts::PI / 12.0 * leg.powi(3);
+    for (name, more, want) in [
+        (
+            "over a round",
+            vec![over_the_round],
+            60.0 * section_over_the_round(),
+        ),
+        (
+            "at a corner",
+            round_the_corner.to_vec(),
+            2.0 * 9.0 * 20.0 + quarter,
+        ),
+    ] {
+        for first in [false, true] {
+            let order = if first {
+                [more.clone(), ribs.clone()].concat()
+            } else {
+                [ribs.clone(), more.clone()].concat()
+            };
+            let made = weld_among(&parts, &order, 0.0, &[], [End::Square; 2])
+                .unwrap_or_else(|e| panic!("{name}, first {first}: {e:?}"));
+            let v = made.volume(1e-9).unwrap();
+            let solids = made.solid_count().unwrap();
+            assert!(
+                (v - 5616.0 - want).abs() <= 1e-3,
+                "{name}, first {first}: {v} in {solids}, not {}",
+                5616.0 + want
+            );
+            assert_eq!(solids, 7, "{name}, first {first}");
+        }
+    }
+}
