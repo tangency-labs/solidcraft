@@ -4894,16 +4894,15 @@ impl Renderer {
             let rest = pushed(wgpu::CompareFunction::Less, true, FACE_BIAS).map(|d| wgpu::DepthStencilState { stencil: outside, ..d });
             (count, fill, rest, cap)
         });
-        // `Cut::count`, `Cut::fill` and `Cut::rest`; `Cut::cap` has a fragment shader of its own.
-        let marks = |source: TriSource| {
-            cut_states.as_ref().map(|(count, fill, rest, _)| {
-                (
-                    solid_writes("sc_tris_count", "fs_section_count", None, Some(count.clone()), source, false),
-                    solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(fill.clone()), source),
-                    solid("sc_tris_rest", "fs_solid_open", None, rest.clone(), source),
-                )
-            })
+        // Each pass uses a different fragment shader. Build the same pass for every vertex
+        // layout together so the variants share the compiled fragment shader.
+        let count = |source: TriSource| {
+            cut_states.as_ref().map(|(ds, _, _, _)| solid_writes("sc_tris_count", "fs_section_count", None, Some(ds.clone()), source, false))
         };
+        let fill = |source: TriSource| {
+            cut_states.as_ref().map(|(_, ds, _, _)| solid("sc_tris_fill", "fs_section_fill", Some(wgpu::Face::Front), Some(ds.clone()), source))
+        };
+        let rest = |source: TriSource| cut_states.as_ref().map(|(_, _, ds, _)| solid("sc_tris_rest", "fs_solid_open", None, ds.clone(), source));
         // Depth only: every back face behind a cap pixel draws here, so writing colour let the last
         // one drawn paint the cut, other bodies behind it included (their colours and outlines
         // showed through it, #6328).
@@ -4912,9 +4911,8 @@ impl Renderer {
                 .as_ref()
                 .map(|(_, _, _, cap)| solid_writes("sc_tris_cap", "fs_solid_cut", Some(wgpu::Face::Front), Some(cap.clone()), source, false))
         };
-        type Marks = (wgpu::RenderPipeline, wgpu::RenderPipeline, wgpu::RenderPipeline);
-        let cut =
-            |marks: Option<Marks>, cap: Option<wgpu::RenderPipeline>| marks.zip(cap).map(|((count, fill, rest), cap)| Cut { count, fill, cap, rest });
+        type Pass = Option<wgpu::RenderPipeline>;
+        let cut = |count: Pass, fill: Pass, rest: Pass, cap: Pass| Some(Cut { count: count?, fill: fill?, rest: rest?, cap: cap? });
         let access_bind = access_texture(device, None, &access_bgl, 1, &[]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sc_image"),
@@ -4995,31 +4993,34 @@ impl Renderer {
         let oit = || oit::Pipelines::new(device, &module, &layout, t.format, t.depth, t.samples, &slope_bias);
         let resets = || (window.reversed_depth().then(|| depth_reset_pipeline(device, window)).flatten(), stencil_set_pipeline(device, t));
         let opaque = || pushed(wgpu::CompareFunction::Less, true, FACE_BIAS);
-        // One job per fragment shader, the costly part: wgpu compiles a shader for the first
-        // pipeline that uses it and reuses it for the next, so each is still compiled once. A
-        // vertex shader two jobs share may be compiled by both; those are small.
+        // Keep the variants of one fragment shader together where possible. The section
+        // passes, the flat triangles and the plain ones use different fragment entry points.
         let tris = || {
             (
                 solid("sc_tris", "fs_solid", None, opaque(), TriSource::Built),
-                marks(TriSource::Built),
                 solid("sc_tris_planned", "fs_solid", None, opaque(), TriSource::Planned),
-                marks(TriSource::Planned),
                 solid("sc_tris_instanced", "fs_solid", None, opaque(), TriSource::Instanced),
-                marks(TriSource::Instanced),
-                solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
             )
         };
+        // The preview uses a different depth state. Some drivers spend as long compiling
+        // this variant as the first solid pipeline even though they share a fragment shader.
+        let preview = || solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built);
+        let sources = [TriSource::Built, TriSource::Planned, TriSource::Instanced, TriSource::InstancedFlat];
+        let counts = || sources.map(count);
+        let fills = || sources.map(fill);
+        let rests = || (rest(TriSource::Built), rest(TriSource::Planned), rest(TriSource::Instanced));
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
-        let flat = || (solid("sc_tris_instanced_flat", "fs_solid", None, opaque(), TriSource::InstancedFlat), marks(TriSource::InstancedFlat));
+        let flat = || solid("sc_tris_instanced_flat", "fs_solid", None, opaque(), TriSource::InstancedFlat);
+        let flat_rest = || rest(TriSource::InstancedFlat);
         let flat_cap = || cap(TriSource::InstancedFlat);
         let wholes = || {
-            [
+            (
                 solid("sc_tris_whole", "fs_solid_whole", None, opaque(), TriSource::Built),
                 solid("sc_tris_planned_whole", "fs_solid_whole", None, opaque(), TriSource::Planned),
                 solid("sc_tris_instanced_whole", "fs_solid_whole", None, opaque(), TriSource::Instanced),
-                solid("sc_tris_instanced_flat_whole", "fs_solid_whole", None, opaque(), TriSource::InstancedFlat),
-            ]
+            )
         };
+        let whole_flat = || solid("sc_tris_instanced_flat_whole", "fs_solid_whole", None, opaque(), TriSource::InstancedFlat);
         let hover = || {
             (
                 solid("sc_tris_hl_hover", "fs_hl_hover", None, highlight_depth(t.depth), TriSource::Planned),
@@ -5121,49 +5122,8 @@ impl Renderer {
         };
         let cloud_pipes = || clouds::CloudPipes::new(device, &module, &bgl, t, depth(wgpu::CompareFunction::Less, true));
         let guide_trans = || pipeline("sc_guide_trans", "vs_tri", "fs_tri_all", tri_layout(), depth(wgpu::CompareFunction::LessEqual, false), alpha);
-        // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
-        // as its pipeline is made, which took seconds one after another (#4860).
-        let mut renderer = crate::concurrent::scope(device, |jobs| {
-            let tris = jobs.spawn(tris);
-            let caps = jobs.spawn(caps);
-            let flat = jobs.spawn(flat);
-            let flat_cap = jobs.spawn(flat_cap);
-            let wholes = jobs.spawn(wholes);
-            let hover = jobs.spawn(hover);
-            let selected = jobs.spawn(selected);
-            let see_through_tris = jobs.spawn(see_through_tris);
-            let see_through_flat = jobs.spawn(see_through_flat);
-            let pbr = jobs.spawn(pbr);
-            let lines = jobs.spawn(lines);
-            let lines_all = jobs.spawn(lines_all);
-            let guide_trans = jobs.spawn(guide_trans);
-            let cloud_pipes = jobs.spawn(cloud_pipes);
-            let image = jobs.spawn(image);
-            let ao = jobs.spawn(ao);
-            let ground_ao = jobs.spawn(ground_ao);
-            let oit = jobs.spawn(oit);
-            let blits = jobs.spawn(blits);
-            let resets = jobs.spawn(resets);
-            let studio = jobs.spawn(crate::environment::tables);
-            let (tri, tri_marks, tri_planned, planned_marks, tri_instanced, instanced_marks, preview_over) = tris.join();
-            let (tri_cap, planned_cap, instanced_cap) = caps.join();
-            let (tri_instanced_flat, flat_marks) = flat.join();
-            let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
-            let (tri_hl_selected, tri_hl_selected_built) = selected.join();
-            let (
-                tri_hl,
-                trans,
-                faded,
-                glass_far,
-                glass_near,
-                ghost,
-                xray,
-                (glass_far_smooth, glass_near_smooth, trans_smooth),
-                tri_hl_instanced,
-                tri_hl_planned,
-            ) = see_through_tris.join();
-            let ((glass_far_flat, glass_near_flat, trans_flat), tri_hl_instanced_flat) = see_through_flat.join();
-            let (line, line_hidden, line_lit, line_lit_hidden, line_depth) = lines.join();
+        // This module and its six pipelines need none of the other jobs' results.
+        let instanced_edges = || {
             // Instanced edges: their own module (the viewport's shaders and the edge shaders,
             // which read a storage buffer in the vertex stage), only where the device can.
             let edge_layout = edges::supported(device).then(|| edges::bind_layout(device));
@@ -5217,6 +5177,65 @@ impl Renderer {
                     lit_hidden: pipe("sc_edges_inst_lit_hidden", "vs_edge_inst_lit_a", wgpu::CompareFunction::Greater),
                 }
             });
+            (edge_layout, edge_pipes)
+        };
+        // Each job on a thread of its own where the device allows it: D3D12 compiles every shader
+        // as its pipeline is made, which took seconds one after another (#4860).
+        let mut renderer = crate::concurrent::scope(device, |jobs| {
+            let tris = jobs.spawn(tris);
+            let preview = jobs.spawn(preview);
+            let counts = jobs.spawn(counts);
+            let fills = jobs.spawn(fills);
+            let rests = jobs.spawn(rests);
+            let whole_flat = jobs.spawn(whole_flat);
+            let flat_rest = jobs.spawn(flat_rest);
+            let instanced_edges = jobs.spawn(instanced_edges);
+            let caps = jobs.spawn(caps);
+            let flat = jobs.spawn(flat);
+            let flat_cap = jobs.spawn(flat_cap);
+            let wholes = jobs.spawn(wholes);
+            let hover = jobs.spawn(hover);
+            let selected = jobs.spawn(selected);
+            let see_through_tris = jobs.spawn(see_through_tris);
+            let see_through_flat = jobs.spawn(see_through_flat);
+            let pbr = jobs.spawn(pbr);
+            let lines = jobs.spawn(lines);
+            let lines_all = jobs.spawn(lines_all);
+            let guide_trans = jobs.spawn(guide_trans);
+            let cloud_pipes = jobs.spawn(cloud_pipes);
+            let image = jobs.spawn(image);
+            let ao = jobs.spawn(ao);
+            let ground_ao = jobs.spawn(ground_ao);
+            let oit = jobs.spawn(oit);
+            let blits = jobs.spawn(blits);
+            let resets = jobs.spawn(resets);
+            let studio = jobs.spawn(crate::environment::tables);
+            let (tri, tri_planned, tri_instanced) = tris.join();
+            let [tri_count, planned_count, instanced_count, flat_count] = counts.join();
+            let [tri_fill, planned_fill, instanced_fill, flat_fill] = fills.join();
+            let (tri_rest, planned_rest, instanced_rest) = rests.join();
+            let preview_over = preview.join();
+            let (whole, whole_planned, whole_instanced) = wholes.join();
+            let (tri_cap, planned_cap, instanced_cap) = caps.join();
+            let tri_instanced_flat = flat.join();
+            let flat_rest = flat_rest.join();
+            let (tri_hl_hover, tri_hl_hover_built, tri_hl_hover_instanced, tri_hl_hover_instanced_flat) = hover.join();
+            let (tri_hl_selected, tri_hl_selected_built) = selected.join();
+            let (
+                tri_hl,
+                trans,
+                faded,
+                glass_far,
+                glass_near,
+                ghost,
+                xray,
+                (glass_far_smooth, glass_near_smooth, trans_smooth),
+                tri_hl_instanced,
+                tri_hl_planned,
+            ) = see_through_tris.join();
+            let ((glass_far_flat, glass_near_flat, trans_flat), tri_hl_instanced_flat) = see_through_flat.join();
+            let (line, line_hidden, line_lit, line_lit_hidden, line_depth) = lines.join();
+            let (edge_layout, edge_pipes) = instanced_edges.join();
             let (ink, ink_fractional, overlay, guide_line) = lines_all.join();
             let (ss_blit, copy_blit, ss_filter) = blits.join();
             let (depth_reset, section_stencil) = resets.join();
@@ -5265,14 +5284,14 @@ impl Renderer {
                 cloud_pipes: cloud_pipes.join(),
                 clouds: Default::default(),
                 tri,
-                tri_cut: cut(tri_marks, tri_cap),
+                tri_cut: cut(tri_count, tri_fill, tri_rest, tri_cap),
                 tri_planned,
-                tri_cut_planned: cut(planned_marks, planned_cap),
+                tri_cut_planned: cut(planned_count, planned_fill, planned_rest, planned_cap),
                 tri_instanced,
-                tri_cut_instanced: cut(instanced_marks, instanced_cap),
+                tri_cut_instanced: cut(instanced_count, instanced_fill, instanced_rest, instanced_cap),
                 tri_instanced_flat,
-                tri_cut_instanced_flat: cut(flat_marks, flat_cap.join()),
-                tri_whole: wholes.join(),
+                tri_cut_instanced_flat: cut(flat_count, flat_fill, flat_rest, flat_cap.join()),
+                tri_whole: [whole, whole_planned, whole_instanced, whole_flat.join()],
                 glass_far_instanced: (glass_far_smooth, glass_far_flat),
                 glass_near_instanced: (glass_near_smooth, glass_near_flat),
                 trans_instanced: (trans_smooth, trans_flat),
