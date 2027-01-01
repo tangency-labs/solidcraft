@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/sheet-slot-in-a-cut-frame-lost-0.76.0.sc` | SolidCraft | made for the test, not from anyone's model: a sheet metal plate with a frame and a slot in one cut, saved with SolidCraft 0.76.0 | MIT OR Apache-2.0 |

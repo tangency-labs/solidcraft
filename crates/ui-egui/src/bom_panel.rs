@@ -18,6 +18,9 @@ use crate::ui_kit;
 use crate::ui_kit::BackingTooltipExt as _;
 use solidcraft_theme::Tokens;
 
+/// The welds of the design (`assembly.bom` with `welds`), or why they are not read.
+type Welds = Result<Rc<Value>, String>;
+
 /// The panel's state; the rows come from the engine.
 #[derive(Default)]
 pub struct BomPanel {
@@ -29,6 +32,15 @@ pub struct BomPanel {
     pub by_definition: bool,
     /// A part with a part number keeps its sub-parts (a bolt's washers and nut) in its row.
     pub group_children: bool,
+    /// The welds are listed under the parts, with what both weigh (W56).
+    pub show_welds: bool,
+    /// The welds as last read, and the design revision they are of.
+    welds: Option<(u64, Welds)>,
+    /// Their reading under way beside the window, and the revision it is of ([`BomPanel::welds`]).
+    reading: Option<(u64, crate::motion_study_job::Beside<Value>)>,
+    /// The weld picked in their list, and its name and density as edited (H66).
+    weld: Option<u64>,
+    weld_fields: [String; 2],
     /// The rows for (design revision, view, by_definition, group_children).
     cache: Option<(u64, (View, bool, bool), Rc<Value>)>,
     /// The picked row's index, its fields as edited (one for each of [`edit_keys`]), and what each of
@@ -50,6 +62,7 @@ pub struct BomPanel {
 impl BomPanel {
     /// Pick row `i` (as a click on its item does): what it lists is its target, its fields what it says.
     fn pick_row(&mut self, i: usize, row: &Value) {
+        self.weld = None;
         self.picked = Some(i);
         self.target = Some((row["components"].clone(), row["definition"].clone()));
         self.fields = opened_fields(row);
@@ -85,8 +98,12 @@ impl BomPanel {
     }
 
     fn params(&self) -> Value {
-        json!({"levels": self.view.as_str(), "group_by": [if self.by_definition { "definition" } else { "part_number" }],
-            "group_children": self.group_children})
+        let mut params = json!({"levels": self.view.as_str(),
+            "group_by": [if self.by_definition { "definition" } else { "part_number" }], "group_children": self.group_children});
+        if self.show_welds {
+            params["welds"] = json!(true);
+        }
+        params
     }
 
     /// The bill of materials for the design as it is now (computed again only after a change).
@@ -98,7 +115,10 @@ impl BomPanel {
         {
             return v.clone();
         }
-        let v = match app.session.execute("assembly.bom", &self.params()) {
+        let mut params = self.params();
+        // (the welds are read apart: [`BomPanel::welds`])
+        params["welds"] = json!(false);
+        let v = match app.session.execute("assembly.bom", &params) {
             Ok(v) => v,
             Err(e) => {
                 self.error = Some(e.to_string());
@@ -109,6 +129,67 @@ impl BomPanel {
         self.cache = Some((revision, key, v.clone()));
         v
     }
+
+    /// The welds as last read, and whether that is the design as it is now. They are read beside the window, one reading
+    /// at a time: one with a penetration is laid once more to be weighed (H66). Welds still being built are waited for.
+    fn welds(&mut self, app: &SolveApp) -> (Option<Welds>, bool) {
+        let revision = app.session.revision;
+        let ended = self.reading.as_ref().and_then(|(of, slot)| Some((*of, slot.lock().ok()?.take()?)));
+        if let Some((of, read)) = ended {
+            self.reading = None;
+            self.welds = Some((of, read.map(Rc::new)));
+        }
+        let now = |welds: &Option<(u64, Welds)>| welds.as_ref().is_some_and(|(of, _)| *of == revision);
+        if !now(&self.welds) && self.reading.is_none() && !app.session.weld_beads_building() {
+            let mut copy = app.session.scratch_with_own_beads();
+            let mut read = move || {
+                let bom = copy.execute("assembly.bom", &json!({"welds": true}));
+                bom.map(|mut bom| bom["welds"].take()).map_err(|e| e.to_string())
+            };
+            if crate::weld_wait::may_wait(app) {
+                self.reading = Some((revision, crate::motion_study_job::beside(read)));
+            } else {
+                self.welds = Some((revision, read().map(Rc::new)));
+            }
+        }
+        (self.welds.as_ref().map(|(_, read)| read.clone()), now(&self.welds))
+    }
+
+    /// Pick weld `id` in the list, or let go of it where it is picked.
+    fn pick_weld(&mut self, app: &SolveApp, id: u64) {
+        self.clear_pick();
+        self.weld = (self.weld != Some(id)).then_some(id);
+        self.weld_fields = weld_opened(app, id).unwrap_or_default();
+    }
+}
+
+/// What weld `id` is called, its label or its number, and its density in kg/m³, as the list's fields open with them.
+fn weld_opened(app: &SolveApp, id: u64) -> Option<[String; 2]> {
+    let weld = app.session.doc.welds.iter().find(|w| w.id == id)?;
+    let density = weld.settings.density.map(|density| density.to_string()).unwrap_or_default();
+    Some([weld.label.clone().unwrap_or_else(|| format!("W{}", weld.number)), density])
+}
+
+/// Give weld `id` the name and the density typed, each its own undo step, where they differ from what it has.
+fn apply_weld(app: &mut SolveApp, d: &mut BomPanel, id: u64) {
+    let Some([name, density]) = weld_opened(app, id) else { return };
+    let [typed_name, typed_density] = d.weld_fields.clone();
+    let mut steps = Vec::new();
+    if typed_name != name {
+        steps.push(("weld.rename", json!({"id": id, "name": typed_name})));
+    }
+    if typed_density != density {
+        let value = if typed_density.trim().is_empty() { Value::Null } else { json!(typed_density) };
+        steps.push(("weld.edit", json!({"ids": [id], "set": {"density": value}})));
+    }
+    for (command, params) in steps {
+        if let Err(e) = app.run(command, params) {
+            d.refuse(app.session.revision, e);
+            return;
+        }
+    }
+    (d.error, d.refused) = (None, None);
+    d.weld_fields = weld_opened(app, id).unwrap_or_default();
 }
 
 pub(crate) const TITLE_KEY: &str = "cmd.assembly_bom";
@@ -233,7 +314,7 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
         d.refused = None;
     }
     let top = ui.cursor().top();
-    let selected = d.picked.is_some();
+    let selected = d.picked.is_some() || d.weld.is_some();
     let rows = if selected && ui.available_width() < 290.0 { 2 } else { 1 };
     let footer = crate::ui_kit::Panel::pinned_footer(ui, "bom-actions", rows, |ui| actions(ui, selected));
     let available = ui.available_height().max(1.0);
@@ -243,15 +324,15 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
     let report_extent = scroll.content_size.y;
 
     let mut editor_extent = 0.0;
-    if row.is_some() || d.error.is_some() {
+    if row.is_some() || d.weld.is_some() || d.error.is_some() {
         ui.separator();
         let max = ui.available_height().clamp(1.0, EDITOR_MAX_HEIGHT);
-        let own_finishes = &mut app.preferences.own_finishes;
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt("editor")
-            .min_scrolled_height(0.0)
-            .max_height(max)
-            .show(ui, |ui| details(ui, d, own_finishes, row.is_some()));
+        let scroll = egui::ScrollArea::vertical().id_salt("editor").min_scrolled_height(0.0).max_height(max).show(ui, |ui| {
+            if let Some(id) = d.weld {
+                weld_fields(app, ui, d, id);
+            }
+            details(ui, d, &mut app.preferences.own_finishes, row.is_some());
+        });
         editor_extent = scroll.content_size.y.min(EDITOR_MAX_HEIGHT) + 2.0 * ui.spacing().item_spacing.y;
     }
 
@@ -259,6 +340,8 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) {
         Some(Action::Apply) => {
             if let Some(row) = &row {
                 apply(app, d, row);
+            } else if let Some(id) = d.weld {
+                apply_weld(app, d, id);
             }
         }
         Some(Action::Export(ext)) => export(app, d, ext),
@@ -339,6 +422,10 @@ fn options(ui: &mut egui::Ui, d: &mut BomPanel) {
         let response = crate::ui_kit::checkbox(ui, tr!("bom.group_children"), &mut d.group_children);
         crate::panel_runtime::register_content_focus(ui.ctx(), &response);
     });
+    ui.push_id("bom-show-welds", |ui| {
+        let response = crate::ui_kit::checkbox(ui, tr!("bom.welds.show"), &mut d.show_welds);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+    });
     if was != (d.view, d.by_definition, d.group_children) {
         d.clear_pick();
     }
@@ -356,6 +443,24 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     table(ui, d, rows);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
+    if d.show_welds {
+        ui.separator();
+        // (the list as it was stays while it is read again)
+        let (read, now) = d.welds(app);
+        match read {
+            Some(Ok(welds)) => weld_rows(app, ui, d, &welds),
+            Some(Err(why)) => {
+                ui_kit::text(ui, &why, ui_kit::Text::Note("bom-welds-refused"));
+            }
+            None => {}
+        }
+        if !now {
+            ui_kit::text(ui, tr!("bom.welds.building"), ui_kit::Text::Note("bom-welds-building"));
+            ui.ctx().request_repaint_after(crate::motion_study_job::POLL);
+        }
+    } else {
+        d.weld = None;
+    }
     d.picked.and_then(|i| rows.get(i)).cloned()
 }
 
@@ -379,6 +484,148 @@ fn flattened_children<'a>(row: &'a Value, prefix: &str) -> Vec<(String, &'a Valu
         out.push((key, node));
     }
     out
+}
+
+/// A mass of `grams` in kg: 12.05 kg, 0.0079 kg.
+fn kilograms(grams: &Value) -> String {
+    let Some(kg) = grams.as_f64().map(|g| g / 1000.0) else { return "–".to_owned() };
+    if kg >= 0.1 { format!("{kg:.2} kg") } else { format!("{kg:.4} kg") }
+}
+
+/// The welds under the parts (W56), one row each, lengths in the design's unit; then what the parts, the weld metal and both
+/// weigh, and which welds no mass is known of. A weld is picked by its name ([`weld_fields`]).
+/// Those of a linked design stand under them with its name and how many times it is placed; they are edited in that design.
+fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut BomPanel, welds: &Value) {
+    use solidcraft_engine::doc::expr::{length_unit_or_mm, unit_info};
+    let unit = length_unit_or_mm(&app.session.doc.units);
+    let per = unit_info(unit).map_or(1.0, |(_, mm)| mm);
+    let shown = |mm: f64| ((mm / per * 100.0).round() / 100.0).to_string();
+    let named = |name: &str| {
+        let known = crate::weld_panel::TYPES.iter().find(|t| t.label.strip_prefix("ui.weld.type.") == Some(name));
+        known.map_or_else(|| name.to_owned(), |t| solidcraft_ui_text::tr_by_id(t.label).to_owned())
+    };
+    let sizes = |row: &Value| {
+        let side = |side: &Value| {
+            let one = |(key, mm): (&String, &Value)| {
+                let mm = mm.as_f64().unwrap_or_default();
+                format!("{key} {}", if key == "n" { mm.to_string() } else { shown(mm) })
+            };
+            side.as_object().into_iter().flatten().map(one).collect::<Vec<_>>().join(", ")
+        };
+        row["sizes"].as_array().into_iter().flatten().map(side).collect::<Vec<_>>().join(" / ")
+    };
+    let labels = [tr!("bom.welds.weld"), tr!("ui.weld.section.type"), tr!("bom.welds.size"), tr!("bom.welds.length"), tr!("ui.weld.several.process")];
+    let labels = labels.into_iter().chain([tr!("bom.welds.filler"), tr!("bom.welds.quality"), tr!("bom.welds.mass")]);
+    let own = welds["rows"].as_array().into_iter().flatten().map(|row| (None, row));
+    let linked = welds["linked"].as_array().into_iter().flatten();
+    let linked = linked.flat_map(|part| part["rows"].as_array().into_iter().flatten().map(move |row| (Some(part), row)));
+    let lines: Vec<_> = own
+        .chain(linked)
+        .map(|(of, row)| {
+            let name = if row["label"].is_null() { format!("W{}", row["number"]) } else { text(row, "label") };
+            let name = of.map_or_else(|| name.clone(), |part| format!("{} ▸ {name} ×{}", text(part, "design"), text(part, "quantity")));
+            let length = row["deposited_length_mm"].as_f64().map(|mm| format!("{} {unit}", shown(mm))).unwrap_or_default();
+            let mass = row["mass_kg"].as_f64().map(|kg| kilograms(&json!(kg * 1000.0))).unwrap_or_default();
+            let [process, filler, quality] = ["process", "filler", "quality"].map(|key| text(row, key));
+            (of, row, name, [named(&text(row, "weld_type")), sizes(row), length, process, filler, quality, mass])
+        })
+        .collect();
+    // Every column is as wide as its longest value. Only a filler and the name of a linked design's weld can be longer than there is
+    // room for: they get at most the share a part number has above, and the filler takes what is left over.
+    let available = ui.available_width();
+    let mut widths = [0.0_f32; 8];
+    for (of, _, name, cells) in &lines {
+        let name = if of.is_some() { ui_kit::ContentWidth::label(ui, name) } else { ui_kit::ContentWidth::button(ui, name) };
+        let cells = cells.iter().map(|value| ui_kit::ContentWidth::label(ui, value));
+        for (width, needed) in widths.iter_mut().zip(std::iter::once(name).chain(cells)) {
+            *width = width.max(needed);
+        }
+    }
+    let (weld, filler) = (tr!("bom.welds.weld"), tr!("bom.welds.filler"));
+    let column = |(label, width): (&'static str, f32)| {
+        let limited = width.min(available * 0.3).max(ui_kit::ContentWidth::label(ui, label));
+        if label == filler {
+            ui_kit::Column::new(label, 1.0).flex().min_content_width(limited)
+        } else {
+            ui_kit::Column::new(label, 0.0).min_content_width(if label == weld { limited } else { width })
+        }
+    };
+    let columns: Vec<_> = labels.zip(widths).map(column).collect();
+    let mut clicked = None;
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min((ui.clip_rect().right() - ui.cursor().left() - Tokens::get().space_12 * 2.0).max(0.0)));
+        ui_kit::table_custom(ui, "bom-welds", &columns, tr!("manage.empty"), |ui, table| {
+            table.headers(ui, |_, _| false);
+            for (of, row, name, cells) in &lines {
+                let id = row["id"].as_u64().filter(|_| of.is_none());
+                let picked = id.is_some() && id == d.weld;
+                let key = of.map_or_else(|| text(row, "id"), |part| format!("{}/{}", text(part, "design"), text(row, "id")));
+                table.row(ui, &key, picked, |line| {
+                    line.cell(|ui| {
+                        if of.is_some() {
+                            ui_kit::text(ui, name, ui_kit::Text::Inline);
+                            return;
+                        }
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        let look = if picked { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                        let response = ui_kit::button(ui, RichText::new(name), look).backing_on_hover_text(name);
+                        solidcraft_ui_registry::publish_target(&format!("dialog:weld:{}", text(row, "id")), response.rect);
+                        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+                        if response.clicked() {
+                            clicked = id;
+                        }
+                    });
+                    for value in cells {
+                        line.cell(|ui| {
+                            ui_kit::text(ui, value, ui_kit::Text::Inline);
+                        });
+                    }
+                });
+            }
+        });
+    });
+    if let Some(id) = clicked {
+        d.pick_weld(app, id);
+    }
+    let [parts, metal, total] = ["parts_mass_g", "weld_mass_g", "total_mass_g"].map(|key| kilograms(&welds[key]));
+    ui_kit::text(ui, &tr!("bom.welds.masses", parts = &parts, welds = &metal, total = &total), ui_kit::Text::Note("bom-weld-masses"));
+    let numbers = |key: &str| {
+        let own = welds[key].as_array().into_iter().flatten().map(|n| format!("W{n}"));
+        let linked = welds["linked"].as_array().into_iter().flatten();
+        let linked = linked.flat_map(|part| part[key].as_array().into_iter().flatten().map(move |n| format!("{} W{n}", text(part, "design"))));
+        own.chain(linked).collect::<Vec<_>>().join(", ")
+    };
+    let (without, inside) = (numbers("without_mass"), numbers("in_parts"));
+    if !without.is_empty() {
+        ui_kit::text(ui, &tr!("bom.welds.without_mass", welds = &without), ui_kit::Text::Note("bom-welds-without-mass"));
+    }
+    if !inside.is_empty() {
+        ui_kit::text(ui, &tr!("bom.welds.in_parts", welds = &inside), ui_kit::Text::Note("bom-welds-in-parts"));
+    }
+    for (k, why) in welds["linked_unread"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+        ui_kit::text(ui, &tr!("bom.welds.unread", why = why), ui_kit::Text::Note(&format!("bom-welds-unread:{k}")));
+    }
+}
+
+/// The name and the density of the picked weld `id`, to type. None of a weld that is gone.
+fn weld_fields(app: &SolveApp, ui: &mut egui::Ui, d: &mut BomPanel, id: u64) {
+    if weld_opened(app, id).is_none() {
+        d.weld = None;
+        return;
+    }
+    let density = format!("{} (kg/m³)", solidcraft_ui_text::tr_label("Density"));
+    let labels = [("bom-weld-name", tr!("bom.welds.weld").to_string()), ("bom-weld-density", density)];
+    let mut typed = false;
+    for ((key, label), field) in labels.into_iter().zip(d.weld_fields.iter_mut()) {
+        let name = ui.label(&label);
+        let response = crate::ui_kit::cell_editor(ui, ui.make_persistent_id(key), field, &label, false).labelled_by(name.id);
+        crate::panel_runtime::register_content_focus(ui.ctx(), &response);
+        typed |= response.changed();
+    }
+    // (a refusal is of what was typed then)
+    if typed {
+        (d.error, d.refused) = (None, None);
+    }
 }
 
 fn table(ui: &mut egui::Ui, d: &mut BomPanel, rows: &[Value]) {
@@ -613,6 +860,87 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
         h.frames(2);
         assert!(h.widget("PL-100").is_some(), "the list follows the change");
+    }
+
+    /// W56: Show Welds is off when the report opens. On, the weld stands under the parts, and the three masses under it; one
+    /// with no density is named.
+    #[test]
+    fn the_welds_are_listed_under_the_parts_when_asked_w56() {
+        let mut h = Harness::new();
+        crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        h.settle();
+        open_report(&mut h);
+        let masses = || solidcraft_ui_registry::rect_of("dialog:note:bom-weld-masses").is_some();
+        assert!(!h.app.bom.as_ref().unwrap().show_welds && !masses() && h.widget("Show welds").is_some());
+        h.app.bom.as_mut().unwrap().show_welds = true;
+        h.frames(3);
+        h.settle();
+        h.frames(3);
+        assert!(h.widget("W1").is_some() && masses());
+        assert_eq!(h.app.session.doc.welds[0].settings.density, None);
+        assert!(solidcraft_ui_registry::rect_of("dialog:note:bom-welds-without-mass").is_some());
+
+        // H66: picked by its name, it takes another one and a density, and is weighed then
+        let id = h.app.session.doc.welds[0].id;
+        h.step(&json!({"click": {"handle": format!("dialog:weld:{id}")}})).unwrap();
+        assert_eq!(h.app.bom.as_ref().unwrap().weld, Some(id));
+        h.app.bom.as_mut().unwrap().weld_fields = ["Rib left".into(), "7850".into()];
+        h.frames(2);
+        // (Apply is in the footer: in view however long the list is)
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.settle();
+        h.frames(3);
+        let weld = &h.app.session.doc.welds[0];
+        assert_eq!((weld.label.as_deref(), weld.settings.density), (Some("Rib left"), Some(7850.0)), "{:?}", h.app.bom.as_ref().unwrap().error);
+        assert!(h.widget("Rib left").is_some());
+        let mass = |d: &super::BomPanel| d.welds.as_ref().and_then(|(_, read)| read.as_ref().ok()?["rows"][0]["mass_kg"].as_f64());
+        assert!(h.app.bom.as_ref().and_then(mass).is_some_and(|kg| kg > 0.0));
+
+        // with threads the welds are read beside the window, the frame does not wait
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(3600));
+        let mut d = super::BomPanel { show_welds: true, ..Default::default() };
+        assert!(matches!(d.welds(&h.app), (None, false)) && d.reading.is_some());
+        let began = std::time::Instant::now();
+        while !d.welds(&h.app).1 && began.elapsed() < std::time::Duration::from_secs(60) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(mass(&d).is_some_and(|kg| kg > 0.0));
+    }
+
+    /// H114, H83: a design with one weld linked and placed twice: its weld stands in the list with the design's name and "×2", as text,
+    /// not to be picked, and is named as one with no density. With its file gone a note under the list says so.
+    #[test]
+    fn the_welds_of_a_linked_design_are_listed_with_its_name_and_count_w956e() {
+        let mut h = Harness::new();
+        let frame = h.dir.join("Frame.sc");
+        let id = {
+            let mut made = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+            let id = crate::dialogs_weld::tests::tee_weld(&mut made, 0);
+            made.session.execute("file.save", &json!({"path": frame})).unwrap();
+            id
+        };
+        let link = h.app.run("component.insert_design", json!({"path": frame, "name": "Frame"})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": link["component"], "translate": [200, 0, 0]})).unwrap();
+        h.settle();
+        open_report(&mut h);
+        let shown = |h: &mut Harness| {
+            h.frames(3);
+            h.settle();
+            h.frames(3);
+        };
+        let row = "Frame ▸ W1 ×2";
+        assert!(h.widget(row).is_none());
+        h.app.bom.as_mut().unwrap().show_welds = true;
+        shown(&mut h);
+        assert!(h.widget(row).is_some() && h.widget("W1").is_none());
+        assert!(solidcraft_ui_registry::rect_of(&format!("dialog:weld:{id}")).is_none(), "edited in its own design");
+        let note = |id: &str| solidcraft_ui_registry::rect_of(&format!("dialog:note:{id}")).is_some();
+        assert!(note("bom-weld-masses") && note("bom-welds-without-mass") && !note("bom-welds-unread:0"));
+
+        std::fs::remove_file(&frame).unwrap();
+        h.app.run("occurrence.copy", json!({"component": link["component"], "translate": [400, 0, 0]})).unwrap();
+        shown(&mut h);
+        assert!(note("bom-welds-unread:0") && h.widget("Frame ▸ W1 ×3").is_none());
     }
 
     #[test]
@@ -872,6 +1200,58 @@ mod tests {
             }
             assert!(numbers >= 2, "the item numbers are painted at {width}, and quantities when not scrolled out");
             assert!(truncated_description, "the description is painted at {width}");
+        }
+    }
+
+    /// W221: the list of welds shows each value in full where there is room: two sizes a side, a mass, a linked weld's name. A
+    /// filler and a linked weld's name longer than their share are cut with an ellipsis, at most 30 % of the list wide. In a narrow
+    /// panel the list scrolls sideways.
+    #[test]
+    fn the_welds_values_are_shown_in_full_where_there_is_room_w221() {
+        let h = Harness::new();
+        let row = |id: u64, sizes: serde_json::Value, filler: &str| {
+            json!({"id": id, "number": id, "label": null, "weld_type": "fillet", "sizes": sizes, "deposited_length_mm": 1234.56,
+                "process": "135", "filler": filler, "quality": "ISO 13919-1-B", "mass_kg": 0.0079})
+        };
+        let long = "ISO 14341-A G 42 4 M21 3Si1 ".repeat(5);
+        let welds = json!({
+            "rows": [row(1, json!([{"z1": 5.25, "z2": 8.75}, {"a": 3.5}]), &long), row(2, json!([{"a": 4.0}]), "ER70S-6")],
+            "linked": [
+                {"design": "Base frame left", "quantity": 12, "rows": [row(3, json!([{"a": 4.0}]), "")]},
+                {"design": "Base frame ".repeat(9), "quantity": 2, "rows": [row(4, json!([{"a": 4.0}]), "")]}
+            ],
+            "parts_mass_g": 1000.0, "weld_mass_g": 7.9, "total_mass_g": 1007.9
+        });
+        for width in [1400.0, 420.0, 280.0] {
+            let mut painted = Vec::new();
+            for _ in 0..2 {
+                solidcraft_ui_registry::clear_handles();
+                painted = test_support::raw_frame(&h.ctx, egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    super::weld_rows(&h.app, ui, &mut super::BomPanel::default(), &welds);
+                })
+                .shapes;
+            }
+            let viewport = solidcraft_ui_registry::rect_of("dialog:table:bom-welds:viewport").unwrap();
+            let content = solidcraft_ui_registry::count_of("dialog:table:bom-welds:content_width").unwrap() as f32;
+            assert!(viewport.width() <= width, "the list stays inside the panel: {viewport:?}");
+            assert_eq!(content > viewport.width() + 1.0, width < 1000.0, "it scrolls sideways where it is too narrow: {width}, {content}");
+            let texts: Vec<_> = painted
+                .iter()
+                .filter_map(
+                    |shape| if let egui::Shape::Text(text) = &shape.shape { Some((text.galley.text().to_owned(), text.galley.elided)) } else { None },
+                )
+                .collect();
+            for (value, elided) in &texts {
+                let long = *value == long || value.starts_with("Base frame Base frame");
+                assert!(*elided == long || (width < 1000.0 && value.starts_with("Base frame left")), "{value:?} at {width}");
+            }
+            let column = |name: &str| solidcraft_ui_registry::rect_of(&format!("dialog:column:bom-welds:{name}")).map_or(0.0, |rect| rect.width());
+            assert!(column("Weld") <= (width * 0.3).max(60.0), "{} at {width}", column("Weld"));
+            // (what is scrolled out of a narrow panel is not painted)
+            for value in ["z1 5.25, z2 8.75 / a 3.5", "Base frame left ▸ W3 ×12", "1234.56 mm", "ISO 13919-1-B", "0.0079 kg", "ER70S-6"] {
+                assert!(width < 1000.0 || texts.iter().any(|(text, _)| text == value), "{value} is shown at {width}: {texts:?}");
+            }
         }
     }
 
