@@ -9384,6 +9384,27 @@ fn a_rim_round_past_a_slanted_round_is_scaled_unevenly_with_its_body() {
                 "{scale:?}: a face at {lo:?} to {hi:?}"
             );
         }
+        if z < 1.0 {
+            continue;
+        }
+        // Shelled at 0.4 with its bottom open. The body is convex, so its parallel surfaces lose
+        // area with depth: the wall is less than 0.4 times the outer faces' area and more than
+        // 0.4 times the inner faces'. The bottom is 30 x 30 and its rim that less 29.2 x 29.2.
+        let (_, order) = scaled.to_record().unwrap();
+        let bottom = {
+            let (k, brep) = (Kernel::default(), scaled.kernel());
+            let flat = |&f: &FaceId| face_bounding_box(&k, &brep, f, true).unwrap().max().z < 1e-9;
+            order.faces.iter().position(flat).unwrap()
+        };
+        let outer = scaled.area(1e-8).unwrap() - 900.0;
+        solidcore_ops::offset::shell(&scaled, &order, &[bottom], -0.4).unwrap();
+        scaled.check_solid().unwrap();
+        let inner = scaled.area(1e-8).unwrap() - outer - (900.0 - 29.2 * 29.2);
+        let wall = volume(&scaled);
+        assert!(
+            0.4 * inner < wall && wall < 0.4 * outer,
+            "wall {wall}, faces {inner} and {outer}"
+        );
     }
 }
 
