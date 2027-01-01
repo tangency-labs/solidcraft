@@ -1785,25 +1785,24 @@ mod tests {
     fn uses(b: &Body) -> HashMap<usize, usize> {
         b.record().edges.iter().enumerate().map(|(i, e)| (i, e.uses.len())).collect()
     }
-    /// The edges of `s` that lie along a straight edge of `b` (their middles on it).
+    /// The edges of `s` that lie along a straight edge of `b` (their middles on it). Straight is an
+    /// edge whose curve stays on the line between its ends, in whatever form it is kept: a drafted
+    /// extrusion's straight edges are splines of degree 1.
     fn on_edges_of(s: &Body, b: &Body) -> usize {
-        let on = |p: Vec3| {
-            b.record().edges.iter().any(|e| match e.curve {
-                solidcore_record::brep::Curve::Line { start, end } => {
-                    let (a, z) = (Vec3::new(start[0], start[1], start[2]), Vec3::new(end[0], end[1], end[2]));
-                    p.dist_to_segment(a, z) < 1e-6
-                }
-                _ => false,
-            })
+        let at = |e: &solidcore_record::brep::Edge, f: f64| {
+            let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
+            c.point(e.interval[0] + f * (e.interval[1] - e.interval[0])).unwrap()
         };
-        s.record()
+        let straight: Vec<(Vec3, Vec3)> = b
+            .record()
             .edges
             .iter()
-            .filter(|e| {
-                let c = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).unwrap();
-                on(c.point(0.5 * (e.interval[0] + e.interval[1])).unwrap())
+            .filter_map(|e| {
+                let (a, z) = (at(e, 0.0), at(e, 1.0));
+                (1..8u8).all(|k| at(e, f64::from(k) / 8.0).dist_to_segment(a, z) < 1e-9).then_some((a, z))
             })
-            .count()
+            .collect();
+        s.record().edges.iter().filter(|e| straight.iter().any(|(a, z)| at(e, 0.5).dist_to_segment(*a, *z) < 1e-6)).count()
     }
     fn shared(b: &Body) -> usize {
         uses(b).values().filter(|n| **n == 2).count()
@@ -2002,7 +2001,9 @@ mod tests {
         let rim = [Vec3::new(0.0, -5.0, 5.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(0.0, 5.0, 5.0), Vec3::new(-5.0, 0.0, 5.0)];
         let s = ruled_surface(&stump, &rim, &ruled(RuledMode::Normal, 2.0, Vec3::new(0.0, -7.5, 2.5))).unwrap();
         let bb = measure(&s).unwrap().bbox;
-        assert!((bb.max.z - 5.0 - 2.0 * FRAC_1_SQRT_2).abs() < 1e-6, "{bb:?}");
+        assert!((bb.max.z - 5.0 - 2.0 * FRAC_1_SQRT_2).abs() < 1e-6 && (bb.min.z - 5.0).abs() < 1e-6, "{bb:?}");
+        // 10 long at the edge, and out by 2 · sin 45° there, longer by as much at each mitred end.
+        assert!(rel(area(&s), 4.0 * 2.0 * (10.0 + 2.0 * FRAC_1_SQRT_2)) < 1e-9, "{}", area(&s));
         assert_eq!((s.face_count(), on_edges_of(&s, &stump)), (4, 4));
     }
 
