@@ -39,7 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "key and value, or values: {key: value, …} (all or nothing, one undo step). SolidCraft's keys, the ones document.metadata's \
              properties lists, take text (\"\" or null removes); cache_level takes 1..9, how hard every save of this design \
-             compresses its saved model (1 fastest, 9 smallest; null: the default); also_export takes a list of stl, 3mf and step, the \
+             compresses its saved model (1 fastest, 9 smallest; null: the default); cache_location takes file or local to keep the \
+             evaluated model in the design file or on this computer (null: follow the preference); also_export takes a list of stl, 3mf and step, the \
              files every save of this design also writes beside it with the same name (Also save as, per design; [] or null: none); \
              part_number_expression takes a text \
              expression the part number follows as parameters change (\"'STRIP-' + number(k, 0)\", or a text parameter's name; \
@@ -88,6 +89,9 @@ pub(super) fn setting(cmd: &str, m: &Metadata, p: &Value) -> Result<(Metadata, V
     for (key, value) in entries {
         if PART_ONLY.contains(&key) {
             return Err(bad(cmd, format!("`{key}` is a component's part property: set it with component.metadata.set")));
+        }
+        if key == metadata::CACHE_LOCATION && cmd == "drawing.properties.set" {
+            return Err(bad(cmd, "set the design's `cache_location` with document.metadata.set"));
         }
         if next.set(Owner::Design, key, value.clone()).map_err(|e| bad(cmd, e.to_string()))? {
             changed.push(key.to_string());
@@ -305,6 +309,28 @@ mod tests {
         run(&mut s, "document.metadata.set", json!({"key": "cache_level", "value": null}));
         assert_eq!(s.doc.metadata.cache_level(), None);
         assert_eq!(saved(&mut s, "cleared.sc", json!({})), default, "without a level the design saves at the default");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_design_keeps_its_saved_model_location_across_a_one_time_override() {
+        let dir = scratch("cache-location");
+        let path = dir.join("part.sc");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 2, "width": 3, "height": 4}));
+        run(&mut s, "document.metadata.set", json!({"key": "cache_location", "value": "local"}));
+        run(&mut s, "file.save_as", json!({"path": path, "cache_location": "file"}));
+        let embedded = || solidcraft_io::DesignContainerReader::new(std::fs::File::open(&path).unwrap()).unwrap().has_model_cache();
+        assert!(embedded());
+        let mut back = Session::default();
+        run(&mut back, "doc.open", json!({"path": path}));
+        assert_eq!(back.doc.metadata.cache_location(), Some("local"));
+        run(&mut back, "file.save", json!({}));
+        assert!(!embedded());
+        run(&mut back, "document.metadata.set", json!({"key": "cache_location", "value": null}));
+        assert_eq!(back.doc.metadata.cache_location(), None);
+        run(&mut back, "edit.undo", json!({}));
+        assert_eq!(back.doc.metadata.cache_location(), Some("local"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

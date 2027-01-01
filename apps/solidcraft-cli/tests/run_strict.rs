@@ -498,7 +498,15 @@ fn a_failed_run_names_the_files_its_script_already_wrote() {
 fn allow_errors_writes_anyway_and_a_saved_design_keeps_failing() {
     let dir = Scratch::new();
     let (step, saved) = (dir.0.join("part.step"), dir.0.join("part.solidcraft"));
-    let output = cli().arg("run").arg(dir.broken_script()).arg("--allow-errors").arg("--out").arg(&step).arg("--save").arg(&saved).output().unwrap();
+    let output = cli()
+        .arg("run")
+        .arg(dir.broken_script())
+        .args(["--allow-errors", "--embed-cache", "--out"])
+        .arg(&step)
+        .arg("--save")
+        .arg(&saved)
+        .output()
+        .unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let stderr = String::from_utf8_lossy(&output.stderr);
     // The failing fillet is saved with its error in the model cache: the cache is whole.

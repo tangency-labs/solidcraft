@@ -1074,14 +1074,14 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "save",
             "Save the design",
             "Save the design to `path` or its current file (a design opened as .solidcraft keeps that name). New designs are .sc files. The default is a design container; a .json path selects plain JSON. Set format to container or json to override the path. \
-             For `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
+             For `cache_location`, `cache_level`, `compression`, `linked_bodies` and `preview`, call `execute` with `file.save`. \
              The path can be in any folder the user can write to, unless the user limited the agent to some folders: \
              a path outside them is refused, and the refusal says how the user allows it.",
             object(
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
-                    "cache": {"type": "boolean", "description": "Keep the evaluated model in the file, so the design opens without rebuilding (default true; plain json has no room for it)"},
+                    "cache": {"type": "boolean", "description": "True embeds the model, false skips both the embedded and local copies. Default follows the design's cache_location, otherwise keeps the model locally. Only for containers."},
                     "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
                     "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
@@ -2611,6 +2611,15 @@ fn open_params(a: &Map<String, Value>) -> Value {
     pick(a, &keys)
 }
 
+/// Resolve the design's choice in the engine, after any earlier steps of a batch.
+fn save_params(a: &Map<String, Value>) -> Value {
+    let mut params = pick(a, &["path", "format", "cache", "overwrite", "also_export"]);
+    if !a.get("cache").is_some_and(Value::is_boolean) {
+        params["cache_location"] = json!("auto");
+    }
+    params
+}
+
 fn pick(a: &Map<String, Value>, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| a.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect())
 }
@@ -2924,7 +2933,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
+        "save" => exec(b, "file.save", save_params(a)),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -3291,7 +3300,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "cache", "overwrite", "also_export"])),
+        "save" => mapped("file.save", save_params(a)),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {

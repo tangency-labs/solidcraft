@@ -83,7 +83,7 @@ use the same container reader/writer; JSON export and Save As remain available.
 
 Saves with `preview: true` can include `cache/preview.json` and
 `cache/preview.bin` when the evaluated
-world display meshes are already warm. The window's Save and Save As ask for it, so a file
+world display meshes are already warm. When embedding the model, the window asks for it so a file
 browser can show the model in 3D (Quick Look on macOS, #19328); other engine saves omit this
 redundant display data unless they ask. `cache/preview.bin` is stored Deflate-compressed. It is
 separate from the native B-rep cache below. Saving never triangulates a cold body for this
@@ -126,9 +126,8 @@ geometry, used for measurements, or used to seed evaluated model state. The orig
 design remains intact until the complete rebuilt session is ready. Cancellation or
 any change of active document/revision discards both preview and completion.
 
-Desktop Open takes the evaluation from the model cache when the file keeps one for
-this document and build (see below); otherwise it evaluates the timeline, as
-design reading in the CLI and browser does. The saved picture is not an
+Desktop Open and the CLI can take the evaluation from the file or the local store
+when the model matches the design and build. Otherwise they evaluate the timeline. The saved picture is not an
 interactive viewport.
 
 ## Seekable reader (phase 2, first increment)
@@ -155,11 +154,32 @@ for document validation and loading.
 
 ## Model cache
 
-Engine Save/Save As write the evaluated model with the design by default
-(`cache: true`; `cache: false` leaves it out): `cache/model.json` and
-`cache/bodies.bin`. Plain JSON, recovery/autosave and browser downloads do not
-carry it. Saving never forces placement, evaluation or tessellation: the model is
-the session's own evaluation, and only when it is the evaluation of the document
+Desktop Save, CLI saves and the MCP save tool keep the evaluated model locally by default.
+To record that choice in the design, set `metadata.cache_location` to `local` with
+`document.metadata.set`. Set it to `file` to embed the model, or remove the key with
+`null` to use the desktop preference. A save's own `cache_location` takes precedence.
+An explicit `cache` overrides both choices. True embeds the model and false skips both copies.
+
+SolidCraft keeps local models in `imports/opened-designs` under the system's per-user
+cache folder for SolidCraft (`~/Library/Caches/SolidCraft` on macOS). The
+`SOLIDCRAFT_IMPORT_CACHE_DIR` override still applies. Clearing reused imports also
+clears locally cached designs, including those in the earlier application data folder.
+The cache key uses the same container content and format as Open.
+A self-contained design can reuse this copy in another checkout. Designs with links,
+sketch text or external frame profiles keep a path-specific key. Signed designs always
+rebuild. The local store is disposable and subject to eviction. A missing or damaged
+entry costs a rebuild. The desktop budget starts at 512 MiB and 500 entries. Raising
+the budget allows more entries too. Headless saves use the default budget. Each
+entry still has to fit the design file limit.
+
+The raw `file.save` and `file.save_as` commands still embed the model when neither
+the design nor the caller specifies a location. With `cache_location: "auto"` they
+follow the design and otherwise use local storage. An embedded model uses two entries,
+`cache/model.json` and `cache/bodies.bin`. Plain JSON and recovery files leave
+the model out. Browser hosts retain their own save defaults.
+
+Saving never forces placement, evaluation or tessellation. A save can reuse the
+session's own evaluation only when it matches the document
 being saved (`Model::is_current`). An active sketch, or a timeline in which every
 feature fails, leaves the cache out; the design saves as before. A failing feature
 is kept with its outcome: its error, the code of the kernel call it failed in, its
@@ -447,7 +467,7 @@ run standalone wasm validation on each published code revision.
 
 ## Portable thumbnail
 
-A save (with `cache`, the default) may add `cache/thumbnail.png` and its small
+A save with the model in the file may add `cache/thumbnail.png` and its small
 `cache/thumbnail.json` key. The picture is a 512 x 384 PNG, bounded to 512 KiB,
 keyed by `solidcraft-thumbnail/2`, exact document SHA-256 and PNG SHA-256. The key
 also records the application version, but a reader does not require it: an update

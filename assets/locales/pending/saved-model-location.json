@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "prefs.design_cache_mib": "ذاكرة التخزين المحلية (MiB)",
+    "prefs.design_cache_mib_tip": "أقصى مساحة على القرص للنماذج المحسوبة عند فتح التصميم أو حفظه. تُحذف النسخ الأقدم أولاً.",
+    "prefs.saved_model_location": "مكان حفظ النموذج",
+    "prefs.saved_model_location.file": "في ملف التصميم",
+    "prefs.saved_model_location.local": "على هذا الحاسوب",
+    "prefs.saved_model_location_tip": "احفظ النموذج المحسوب في الملف لفتحه بسرعة على جهاز آخر. حفظه على هذا الحاسوب يُصغّر الملف. يعيد SolidCraft بناء النموذج إن لم يجد نسخة محلية.",
+    "ui.design_properties.location_tip": "ينطبق هذا الخيار على كل من يحفظ التصميم. يستخدم الخيار الافتراضي تفضيلات كل شخص."
+  },
+  "de": {
+    "prefs.design_cache_mib": "Lokaler Cache (MiB)",
+    "prefs.design_cache_mib_tip": "Maximaler Speicherplatz für Modelle, die beim Öffnen oder Speichern von Designs berechnet wurden. Die ältesten Kopien werden zuerst entfernt.",
+    "prefs.saved_model_location": "Modellspeicherort",
+    "prefs.saved_model_location.file": "In der Designdatei",
+    "prefs.saved_model_location.local": "Auf diesem Computer",
+    "prefs.saved_model_location_tip": "Das berechnete Modell in der Datei lässt sich auf anderen Computern schnell öffnen. Eine lokale Kopie hält die Datei klein. Fehlt die Kopie, baut SolidCraft das Modell neu auf.",
+    "ui.design_properties.location_tip": "Diese Wahl gilt für alle, die das Design speichern. Standard verwendet die jeweiligen Einstellungen."
+  },
+  "en": {
+    "prefs.design_cache_mib": "Local cache (MiB)",
+    "prefs.design_cache_mib_tip": "Maximum disk space for models kept when opening or saving designs. SolidCraft removes the oldest copies first.",
+    "prefs.saved_model_location": "Saved model location",
+    "prefs.saved_model_location.file": "In design file",
+    "prefs.saved_model_location.local": "On this computer",
+    "prefs.saved_model_location_tip": "Keep the evaluated model in the file to open it quickly on another computer. Keeping it on this computer makes the file smaller. SolidCraft rebuilds the model if the local copy is missing.",
+    "ui.design_properties.location_tip": "This choice applies to everyone who saves the design. Default follows each person's preferences."
+  },
+  "he": {
+    "prefs.design_cache_mib": "מטמון מקומי (MiB)",
+    "prefs.design_cache_mib_tip": "שטח הדיסק המרבי למודלים שנשמרים בפתיחה או בשמירה של עיצובים. העותקים הישנים ביותר נמחקים תחילה.",
+    "prefs.saved_model_location": "מיקום המודל השמור",
+    "prefs.saved_model_location.file": "בקובץ העיצוב",
+    "prefs.saved_model_location.local": "במחשב הזה",
+    "prefs.saved_model_location_tip": "שמירת המודל המחושב בקובץ מאפשרת פתיחה מהירה במחשב אחר. שמירה במחשב הזה מקטינה את הקובץ. אם אין עותק מקומי, SolidCraft בונה את המודל מחדש.",
+    "ui.design_properties.location_tip": "הבחירה חלה על כל מי ששומר את העיצוב. ברירת המחדל נקבעת לפי ההעדפות של כל אחד."
+  },
+  "ja": {
+    "prefs.design_cache_mib": "ローカルキャッシュ (MiB)",
+    "prefs.design_cache_mib_tip": "デザインを開くときや保存するときに保持するモデルに使うディスク容量の上限です。古いコピーから削除されます。",
+    "prefs.saved_model_location": "モデルの保存先",
+    "prefs.saved_model_location.file": "デザインファイル内",
+    "prefs.saved_model_location.local": "このコンピューター",
+    "prefs.saved_model_location_tip": "計算済みのモデルをファイルに含めると、別のコンピューターでもすぐに開けます。このコンピューターに保存すると、ファイルが小さくなります。ローカルにコピーがない場合、SolidCraft がモデルを再構築します。",
+    "ui.design_properties.location_tip": "この選択は、デザインを保存するすべてのユーザーに適用されます。既定では各ユーザーの設定に従います。"
+  },
+  "ko": {
+    "prefs.design_cache_mib": "로컬 캐시(MiB)",
+    "prefs.design_cache_mib_tip": "디자인을 열거나 저장할 때 보관하는 모델의 최대 디스크 공간입니다. 가장 오래된 복사본부터 삭제합니다.",
+    "prefs.saved_model_location": "모델 저장 위치",
+    "prefs.saved_model_location.file": "디자인 파일에",
+    "prefs.saved_model_location.local": "이 컴퓨터에",
+    "prefs.saved_model_location_tip": "계산된 모델을 파일에 보관하면 다른 컴퓨터에서도 빠르게 열 수 있습니다. 이 컴퓨터에 보관하면 파일 크기가 작아집니다. 로컬 복사본이 없으면 SolidCraft가 모델을 다시 빌드합니다.",
+    "ui.design_properties.location_tip": "디자인을 저장하는 모든 사용자에게 적용됩니다. 기본값은 각 사용자의 환경설정을 따릅니다."
+  },
+  "vi": {
+    "prefs.design_cache_mib": "Bộ nhớ đệm (MiB)",
+    "prefs.design_cache_mib_tip": "Dung lượng đĩa tối đa cho các mô hình được giữ lại khi mở hoặc lưu thiết kế. SolidCraft xóa các bản sao cũ nhất trước.",
+    "prefs.saved_model_location": "Vị trí lưu mô hình",
+    "prefs.saved_model_location.file": "Trong tệp thiết kế",
+    "prefs.saved_model_location.local": "Trên máy tính này",
+    "prefs.saved_model_location_tip": "Giữ mô hình đã tính toán trong tệp để mở nhanh trên máy tính khác. Lưu trên máy tính này giúp tệp nhỏ hơn. Nếu thiếu bản sao cục bộ, SolidCraft sẽ dựng lại mô hình.",
+    "ui.design_properties.location_tip": "Lựa chọn này áp dụng cho mọi người lưu thiết kế. Mặc định dùng tùy chọn của từng người."
+  },
+  "zh": {
+    "prefs.design_cache_mib": "本地缓存 (MiB)",
+    "prefs.design_cache_mib_tip": "打开或保存设计时保留的模型可占用的最大磁盘空间。SolidCraft 会先删除最早的副本。",
+    "prefs.saved_model_location": "模型保存位置",
+    "prefs.saved_model_location.file": "设计文件中",
+    "prefs.saved_model_location.local": "此计算机上",
+    "prefs.saved_model_location_tip": "将计算好的模型保存在文件中，以便在其他计算机上快速打开。保存在此计算机上可减小文件大小。如果本地副本缺失，SolidCraft 会重建模型。",
+    "ui.design_properties.location_tip": "此选择适用于保存该设计的所有人。默认值遵循各自的偏好设置。"
+  }
+}

@@ -29,6 +29,8 @@ macro_rules! general_preferences {
             cadmpeg_import: bool = false, PAGE_GENERAL => check_id_help("settings.cadmpeg_import", "settings.cadmpeg_import_tip");
             /// Check for updates at start and once a day (docs/updates.md).
             check_updates: bool = true, 0;
+            /// Space on this computer for the models of opened and saved designs.
+            design_cache_mib: u32 = 512, PAGE_GENERAL, accept(DESIGN_CACHE_MIB);
             /// With a dialog open, typing the first letter of a button's label presses it: O for OK,
             /// C for Cancel (#9841). Off by default: typing does nothing to the buttons, as before.
             /// A letter that fits two buttons does nothing, and a focused text field keeps the keystroke.
@@ -89,6 +91,8 @@ macro_rules! general_preferences {
             /// How hard a save from the window compresses the saved model (#19988): `fastest`,
             /// `balanced` (the default) or `smallest`. A `cache_level` given to the save wins.
             saved_model_compression: SavedModelCompression = SavedModelCompression::default(), PAGE_GENERAL;
+            /// Keep the evaluated model on this computer when the design has no choice of its own.
+            saved_model_local: bool = cfg!(not(target_arch = "wasm32")), PAGE_GENERAL;
             /// The Discord button at the status bar's right end; the × on it turns it off.
             show_discord_button: bool = true, PAGE_GENERAL => check_id("prefs.show_discord_button");
             /// The Donate button (Ko-fi) at the status bar's right end. The button's × turns it off; the Help

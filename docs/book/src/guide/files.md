@@ -270,7 +270,8 @@ again. Later edits and stand-up rotations are never stored in it, and your remem
 stand-up answer still applies when you reopen. The cache keeps at most 512 MiB and 500 entries,
 removing the oldest first, in SolidCraft's data folder across updates. Preferences › Design ›
 **Reuse imports I've opened before** is on by default; turn it off to import every time,
-or use **Clear** beside it to remove cached imports without forgetting stand-up answers.
+or use **Clear** beside it to remove cached imports and local copies of evaluated designs.
+Your stand-up answers are kept.
 
 Every imported file (STEP, IGES, 3MF, STL, OBJ, glTF or OpenUSD) comes in as a new component named after the
 file, so its bodies never mix with yours. A STEP assembly keeps its structure: its parts and
@@ -634,15 +635,32 @@ Containers favor fast reading and saving by default. Scripts can request
 `"compression": "compact"` when file size matters more than CPU time.
 
 Containers deduplicate identical STEP, mesh and image payloads. Mesh coordinates retain
-their original double precision; this is not a conversion to STL. Geometry still rebuilds
-from the timeline when opening. When a saved display preview is available, desktop Open
-shows it while checking geometry; editing starts after the complete rebuild. Cancelling
-keeps the current design. Previews cannot be edited or measured. Scripts can opt in to a disposable geometry
-cache with `cache: true` on warm saves; saving never rebuilds cold geometry just to
-create one. Ordinary saves and browser downloads default to `cache: false`. An additional display-mesh cache remains opt-in
-with `preview: true`. Unsupported or mismatched caches are ignored. Browser opening
-still rebuilds synchronously.
-A save also includes a picture of the design, from the window, the command line or a script. It
+their original double precision; this is not a conversion to STL. Desktop Save, the CLI and the MCP save tool
+keep the evaluated model on this computer by default. The `.sc` file stays small.
+
+Change the desktop default in **Preferences → General → Files → Saved model location**.
+**Design Properties → Saved model location**
+sets the choice for everyone who saves that design. Choose **In design file** to share a
+copy with its model, or **Default** to follow each person's preference.
+
+A local save keeps the editable timeline and imported data in the design. It omits the
+evaluated model, thumbnail and automatic 3D preview. SolidCraft keeps the model in its
+local store when possible. If the copy is missing or unusable, opening rebuilds the model
+from the timeline. **Local cache (MiB)** sets the desktop store's size, initially 512 MiB.
+To reclaim the space, use **Clear** beside **Reuse imports I've opened before** in
+**Preferences → Design**. This also clears the import cache. Your design files are unchanged.
+
+With `solidcraft-cli run` or `solidcraft-cli exec`, add `--embed-cache` to `--save part.sc`
+to include the model in the file or `--no-cache` to keep it locally for one save.
+Browser saves keep the model in the file because the desktop cache is unavailable.
+The design keeps its location choice for the next desktop save.
+The raw `file.save` and `file.save_as` commands still embed the model for existing scripts
+unless the design says otherwise. Use `"cache_location": "auto"` to follow the design
+and otherwise keep the model locally. Use `"local"` or `"file"` to override the design.
+An explicit `cache: true` embeds the model and `cache: false` skips both copies.
+Scripts can request a display mesh with `preview: true`.
+
+A save with the model in the file also includes a picture of the design. It
 travels with the file, so Home and the parts library can show the design without rebuilding it.
 It shows the model alone from the isometric view. SolidCraft draws a grid under it in your theme's
 3D view colours, and the model lifts off the grid while the pointer is on its card. If your system
@@ -926,6 +944,8 @@ none, and is saved exactly as before:
 
 - **SolidCraft's keys are unprefixed** and hold text. Every other unprefixed key is reserved for
   later SolidCraft versions.
+- **`cache_location`** takes `file` or `local` for the **Saved model location** in Design Properties.
+  Set it to `null` to follow the desktop preference again.
 - **`cache_level`** is the one key that holds a number, 1 to 9: how hard a save of this design
   compresses its saved model (1 is the fastest save, 9 the smallest file), unless that save is
   given a `cache_level` of its own. Without it a save from the window does as Preferences says,
@@ -1008,6 +1028,22 @@ The other window keeps showing the design it opened. Its next save uses the chan
 check described above.
 
 ## Designs in Git
+
+To keep a `.sc` file small for everyone who checks it out, choose **On this computer**
+in **Design Properties → Saved model location**. Other computers rebuild the model the
+first time they open it. Older releases may embed a model on save.
+
+For a design that already contains a model, open it and save it once. Opening alone
+leaves the file unchanged. Commit the `.sc` file and leave the backup and lock file out
+of Git. The first backup can still contain the entire old model. For example, add these
+patterns to `.gitignore` for `.sc` designs.
+
+```text
+*.sc.bak
+.~*.sc.lock
+```
+
+A smaller save reduces the size of future revisions. Earlier commits keep their original files.
 
 A design saved as `.json` is plain text, so Git shows what changed in it with no setup. A design
 saves as the same text each time, with a short list of numbers such as a point `[40.0, 6.0]` on one
