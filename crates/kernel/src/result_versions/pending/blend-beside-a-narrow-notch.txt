@@ -1,0 +1,1 @@
+blend: a round or a chamfer beside the tip of a narrow notch runs on to the notch's other side, so a size that fits there is built where it was refused or taken smaller (#25071)

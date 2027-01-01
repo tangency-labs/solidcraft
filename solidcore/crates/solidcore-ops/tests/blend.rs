@@ -5940,6 +5940,136 @@ fn a_chamfer_ends_where_its_edge_ends_whatever_lies_past_the_end() {
     assert_eq!(counts, [faces + 2, edges + 5, vertices + 3]);
 }
 
+/// A slab 3 thick with a narrow notch from below, `tip` radians wide at its tip: the notch's left
+/// side is three pieces, a kink of a degree and a half in all between them, the last one `last`
+/// long up to the tip. With the picks of the three pieces' top edges, and the tip and the unit
+/// vectors along the last piece and into the slab beside it.
+fn slab_with_a_narrow_notch(
+    last: f64,
+    tip: f64,
+    mirrored: bool,
+) -> (Body, [[f64; 3]; 3], [[f64; 2]; 3]) {
+    let turned = |from: [f64; 2], by: f64, angle: f64| {
+        [
+            from[0] - by * det::sin(angle),
+            from[1] + by * det::cos(angle),
+        ]
+    };
+    let (first, second) = (1.25_f64.to_radians(), 1.6_f64.to_radians());
+    let foot = [0.0, 0.0];
+    let knee = [0.0, 16.0];
+    let hip = turned(knee, 3.2, first);
+    let top = turned(hip, last, second);
+    // the other side runs back down to y = 0
+    let back = second + tip;
+    let far = [top[0] + top[1] * det::tan(back), 0.0];
+    let outline = [
+        [-4.0, 0.0],
+        foot,
+        knee,
+        hip,
+        top,
+        far,
+        [far[0] + 4.0, 0.0],
+        [far[0] + 4.0, 30.0],
+        [-4.0, 30.0],
+    ];
+    let side = if mirrored { -1.0 } else { 1.0 };
+    let at = |p: [f64; 2], z: f64| [side * p[0], p[1], z];
+    let profile: Vec<Curve> = (0..outline.len())
+        .map(|i| Curve::Line {
+            start: at(outline[i], 0.0),
+            end: at(outline[(i + 1) % outline.len()], 0.0),
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let body = extrude(&profile, up, 3.0, 0.0, DraftCorner::default(), true).unwrap();
+    let middle = |a: [f64; 2], b: [f64; 2]| at([0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])], 3.0);
+    let picks = [middle(foot, knee), middle(knee, hip), middle(hip, top)];
+    let along = [-side * det::sin(second), det::cos(second)];
+    let into = [-side * det::cos(second), -det::sin(second)];
+    let tip_at = [side * top[0], top[1]];
+    (body, picks, [tip_at, along, into])
+}
+
+/// A chamfer and a round of one side of a narrow notch end on the notch's other side, past its
+/// tip: carried on there, that side leaves the blended edge's line at the notch's own angle, so a
+/// rail `d` beside the edge meets it `d / tan(tip)` past the tip. However short the edge at the
+/// tip is, the blend runs on that far (tangency-labs/solidcraft#25071: it was traced half an
+/// edge's length past the end, and a size that fits was refused, `length / 2 * tan(tip)` named
+/// as the largest).
+///
+/// The blend takes, at each height, a band `s` wide beside the edges. Its area is `s` times the
+/// edges' length, and `s^2 / 2` times the tip angle's cotangent at the tip and minus the tangent
+/// of half the turn at each kink, where the band's two pieces meet in a mitre. Over the height
+/// `s` integrates to `d^2 / 2` and `s^2` to `d^3 / 3` for a chamfer, and to `(1 - pi / 4) r^2`
+/// and `(5 / 3 - pi / 2) r^3` for a round. At the foot the edge ends on a wall square to it.
+#[test]
+fn a_blend_beside_a_narrow_notch_runs_on_to_the_notchs_other_side() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let (first, second) = (1.25_f64.to_radians(), 1.6_f64.to_radians());
+    for (last, degrees) in [
+        (0.8, 15.5),
+        (1.9, 15.5),
+        (3.0, 15.5),
+        (0.8, 30.0),
+        (1.9, 30.0),
+    ] {
+        let tip = f64::to_radians(degrees);
+        // the largest that half the last edge's length allowed, and half as much again
+        let size = 1.5 * 0.5 * last * det::tan(tip);
+        for (kind, mirrored) in [
+            (Blend::Chamfer, false),
+            (Blend::Chamfer, true),
+            (Blend::Round, false),
+            (Blend::Round, true),
+        ] {
+            let label = format!("{kind:?} {size:.4}, last {last}, tip {degrees}, {mirrored}");
+            let (b, picks, [top, along, into]) = slab_with_a_narrow_notch(last, tip, mirrored);
+            let before = b.volume(1e-12).unwrap();
+            let [faces, ..] = b.counts().unwrap();
+            let edges = picks.map(|p| edge_at(&b, p));
+            blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: {report}");
+            let length = 16.0 + 3.2 + last;
+            let corners =
+                0.5 / det::tan(tip) - det::tan(0.5 * first) - det::tan(0.5 * (second - first));
+            let (one, two) = match kind {
+                Blend::Chamfer => (0.5 * size * size, det::powi(size, 3) / 3.0),
+                Blend::Round => (
+                    (1.0 - 0.25 * PI) * size * size,
+                    (5.0 / 3.0 - 0.5 * PI) * det::powi(size, 3),
+                ),
+                other => panic!("{other:?} is not measured here"),
+            };
+            let (taken, want) = (
+                before - b.volume(1e-12).unwrap(),
+                one * length + two * corners,
+            );
+            assert!(
+                (taken - want).abs() < 1e-6 * want,
+                "{label}: takes {taken} of {want}"
+            );
+            // a new face for each edge, and none at the end: that is the other side's own
+            assert_eq!(b.counts().unwrap()[0], faces + 3, "{label}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+            // Just under the top, a quarter of the size beside the edge's line: taken up to the
+            // other side's plane, solid behind it.
+            let off = 0.25 * size;
+            let run_on = off / det::tan(tip);
+            for (share, class) in [(0.5, Outside), (0.9, Outside), (1.1, Inside)] {
+                let on = share * run_on;
+                let p = [0, 1].map(|i| top[i] + on * along[i] + off * into[i]);
+                let got = b.classify_point([p[0], p[1], 3.0 - 0.01 * size]).unwrap();
+                assert_eq!(got, class, "{label}: {share} of the way");
+            }
+        }
+    }
+}
+
 /// The round of the same edge of [`plate_with_a_post_in_its_corner`] ends there too, in the
 /// plane square to the edge at its end: `(1 - pi / 4) r^2` along the edge's `40 - post`, with
 /// the counts of the chamfer that ends there (the round and its flat end for two more faces).

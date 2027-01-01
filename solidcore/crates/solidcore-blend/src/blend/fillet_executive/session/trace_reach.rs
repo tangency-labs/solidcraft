@@ -18,9 +18,9 @@
 //! (#21908); a station where the law's continuation gives no usable radius
 //! (`RoundRefusal::LawRadiusUnusable`, solidcore's, #2706) sets no reach.
 //! A failed `GetOrCreateUVTrimCurve` skips that surface's across test, as the fork
-//! does, but an `Unported` one propagates. The reach along the edge (`along_edge_reach`)
-//! is not the fork's. There is no recursion and no unbounded loop (7 and 65 fixed samples,
-//! the 65 at most 33 times).
+//! does, but an `Unported` one propagates. The reach along the edge (`along_edge_reach`,
+//! `reflex_end_reach`) is not the fork's. There is no recursion and no unbounded loop (7 and 65
+//! fixed samples, the 65 at most 33 times).
 
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
@@ -44,8 +44,10 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::brep::trim_extend::is_straight;
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
-use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::edgeuse::p3::{
+    evaluate_binormal, get_or_create_uv_trim_curve, BinormalOptions,
+};
+use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::trace_reach::extend_trace_to_its_rails";
 
@@ -333,6 +335,65 @@ fn oblique_end_reach(
     })
 }
 
+/// How far past an end vertex a rail runs before it meets the face its blend ends on, where a
+/// face of `edge_id` turns there by more than half a turn, as it does round the tip of a narrow
+/// notch. That end face stands on the other side of the notch. Carried on past the vertex, it
+/// leaves the edge's line at the notch's angle, so a rail `d_rail` beside the edge meets it only
+/// `d_rail` times that angle's cotangent on. `0.0` where neither end is such a corner, or when
+/// the filleted edge is closed.
+fn reflex_end_reach(
+    k: &Kernel,
+    target: &mut Brep,
+    edge_id: EdgeId,
+    edgeuses: [Option<EdgeuseId>; 2],
+    d_rail: f64,
+) -> Result<f64> {
+    // Past this the two sides of the notch are as good as one line (0.06 degrees), and no end
+    // face is met at any length a blend has.
+    const LEAST_SIN: f64 = 1.0e-3;
+    let (Some(start_v), Some(end_v)) = edge::start_end_vertices(target, edge_id)? else {
+        return Ok(0.0);
+    };
+    if start_v == end_v {
+        return Ok(0.0);
+    }
+    let interval = edge::interval(target, edge_id)?;
+    let mut past = 0.0_f64;
+    for (v, t) in [(start_v, interval.min()), (end_v, interval.max())] {
+        let Some(t_fil) = leaving_tangent(k, target, edge_id, v)? else {
+            continue;
+        };
+        for eu_id in edgeuses.into_iter().flatten() {
+            k.check_cancelled(OP)?;
+            let Some(face) = eu::face(target, eu_id)? else {
+                continue;
+            };
+            let options = BinormalOptions::default();
+            let into = match evaluate_binormal(k, target, eu_id, t, true, &options)
+                .and_then(|at| at.binormal.unitize())
+            {
+                Ok(into) => into,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => continue,
+            };
+            for side in vertex::edges(target, v, Some(face))? {
+                if side == edge_id || edge::is_closed(target, side)? {
+                    continue;
+                }
+                let Some(t_side) = leaving_tangent(k, target, side, v)? else {
+                    continue;
+                };
+                // The side leaves beside the blended edge, but on the side the face is not.
+                let (beside, away) = (t_side.dot(t_fil), -t_side.dot(into));
+                if beside > 0.0 && away > LEAST_SIN {
+                    past = smos_max(past, d_rail * beside / away);
+                }
+            }
+        }
+    }
+    Ok(past)
+}
+
 /// How far past an end vertex a rail can project along a straight concave `edge_id` when a
 /// sharp curved side edge of one of its faces (e.g. a circular bore or barrel rim) bends
 /// backward past the end within `d_rail` of the blended edge's line. Returns `0.0` for
@@ -526,9 +587,10 @@ fn along_edge_reach(
 /// the largest over the trace's whole length (a variable round's law as it runs past
 /// the edge's ends, 65 samples), in the parameter directions that run across the edge
 /// (not mostly along it, by the edge's UV direction at its middle scaled to 3D). Along
-/// the edge they reach as far as the side edges at its ends ask ([`along_edge_reach`]). A
-/// solver the default reach covers is left as it is. `target` holds the solver's edge
-/// uses; their UV trim curves are made when missing.
+/// the edge they reach as far as the side edges at its ends ask ([`along_edge_reach`]), and as
+/// far as the other side of a notch at its tip ([`reflex_end_reach`]). A solver the default
+/// reach covers is left as it is. `target` holds the solver's edge uses; their UV trim curves are
+/// made when missing.
 ///
 /// # Errors
 ///
@@ -646,6 +708,16 @@ pub(crate) fn extend_trace_to_its_rails(
         length,
         run_on,
     )?;
+
+    // A notch's end face may lie farther on than the extension factor takes the trace along a
+    // short edge (#25071). One it does reach leaves the trace as it is.
+    let past_notch =
+        reflex_end_reach(k, target, edge_id, edgeuses, radius / det::tan(angle / 2.0))?;
+    let along_reach = if past_notch > factor * length {
+        smos_max(along_reach, 2.0 * past_notch + radius)
+    } else {
+        along_reach
+    };
 
     // Each base surface's parameter directions that run across or along the edge (by the
     // edge's direction on it in 3D proportions), and whether the default reaches.
