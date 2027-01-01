@@ -317,13 +317,14 @@ impl GestureWheels for Config {
     }
 }
 
-/// Applies the 8-way SolidWorks-style ring preset to the CAD studios while leaving Render untouched.
-fn apply_solidworks_preset(config: &mut Config) {
-    let view: Vec<String> = SOLIDWORKS_VIEW.iter().map(|id| (*id).to_string()).collect();
-    for studio in [Studio::Part, Studio::Surface, Studio::SheetMetal, Studio::Plastic, Studio::Mesh] {
-        config.set_tools(studio, view.clone());
-    }
-    config.set_tools(Studio::Sketch, SOLIDWORKS_SKETCH.iter().map(|id| (*id).to_string()).collect());
+/// Applies the 8-way SolidWorks-style ring preset to `studio` while leaving other studios and Render untouched.
+fn apply_solidworks_preset(config: &mut Config, studio: Studio) {
+    let preset: &[&str] = match studio {
+        Studio::Sketch => &SOLIDWORKS_SKETCH,
+        Studio::Part | Studio::Surface | Studio::SheetMetal | Studio::Plastic | Studio::Mesh => &SOLIDWORKS_VIEW,
+        Studio::Render => return,
+    };
+    config.set_tools(studio, preset.iter().map(|id| (*id).to_string()).collect());
 }
 
 /// Gestures are on and the mouse mode allows them.
@@ -794,8 +795,14 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
                 if crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Import…"), crate::ui_kit::Button::Normal).clicked() {
                     import_clicked = true;
                 }
-                if crate::ui_kit::button(ui, tr!(app, "ui.mouse_gestures_solidworks_preset"), crate::ui_kit::Button::Normal).clicked() {
-                    apply_solidworks_preset(&mut config);
+                if crate::ui_kit::button(
+                    ui,
+                    tr!(app, "ui.mouse_gestures_solidworks_preset"),
+                    crate::ui_kit::Button::Enabled(studio != Studio::Render),
+                )
+                .clicked()
+                {
+                    apply_solidworks_preset(&mut config, studio);
                 }
             });
             ui.separator();
@@ -928,7 +935,7 @@ fn editor(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(path) = path {
                 match solidcraft_engine::io::vfs::write(&path, text.as_bytes()) {
                     Ok(()) => app.set_status(tr!(app, "ui.mouse_gestures_exported"), false),
-                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_invalid_file")), true),
+                    Err(e) => app.set_status(format!("{}: {e}", tr!(app, "ui.mouse_gestures_export_failed")), true),
                 }
             }
         });
@@ -1799,19 +1806,24 @@ mod tests {
     fn solidworks_preset_sets_eight_tools_for_cad_studios() {
         solidcraft_engine_app::install();
         let mut config = Config::default();
-        apply_solidworks_preset(&mut config);
+        let custom_part = vec!["undo".to_string(), "solid.extrude".to_string()];
+        config.set_tools(Studio::Part, custom_part.clone());
+        apply_solidworks_preset(&mut config, Studio::Sketch);
+        let sketch = config.tools(Studio::Sketch);
+        assert_eq!(sketch, SOLIDWORKS_SKETCH.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for id in &sketch {
+            assert!(label_of(id).is_some(), "Sketch: `{id}` is not a tool");
+        }
+        assert_eq!(config.tools(Studio::Part), custom_part, "other studios stay unchanged");
         for studio in [Studio::Part, Studio::Surface, Studio::SheetMetal, Studio::Plastic, Studio::Mesh] {
+            apply_solidworks_preset(&mut config, studio);
             let tools = config.tools(studio);
             assert_eq!(tools, SOLIDWORKS_VIEW.iter().map(|s| s.to_string()).collect::<Vec<_>>(), "{studio:?}");
             for id in &tools {
                 assert!(label_of(id).is_some(), "{studio:?}: `{id}` is not a tool");
             }
         }
-        let sketch = config.tools(Studio::Sketch);
-        assert_eq!(sketch, SOLIDWORKS_SKETCH.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        for id in &sketch {
-            assert!(label_of(id).is_some(), "Sketch: `{id}` is not a tool");
-        }
+        apply_solidworks_preset(&mut config, Studio::Render);
         assert!(!config.is_custom(Studio::Render), "Render ring stays unchanged");
     }
 }
