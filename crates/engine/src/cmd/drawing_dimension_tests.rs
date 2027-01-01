@@ -8461,15 +8461,16 @@ fn a_flat_pattern_view_dimensions_its_flat() {
 /// Dimension tool to light, and the whole of it beside, which a dimension measures. An edge that runs
 /// out of a round region is cut at its circle. A cut-out that leaves a rectangle and comes in again at
 /// each side is four arcs. A cut-out wholly inside is whole. At the region's border a place is found
-/// where it shows, and not by the part of it past the border.
+/// where it shows, and not by the part of it past the border. In a drawing updated on request, a
+/// region changed since still shows what it showed, and that is what is picked.
 #[test]
 fn a_pick_on_a_detail_of_a_flat_view_is_cut_to_its_region() {
     let (mut s, flat, _) = flat_plate("1:1", 0);
     let mut detail = |region: Value, scale: &str, at: [f64; 2]| {
         let p = json!({"parent": ids::encode(flat), "boundary": region, "scale": scale, "place": {"at": at}});
-        run(&mut s, "drawing.view.detail", p);
+        run(&mut s, "drawing.view.detail", p)["view"].clone()
     };
-    detail(json!({"circle": {"centre": [20, 35], "radius": 22}}), "2:1", [340.0, 150.0]);
+    let round_view = detail(json!({"circle": {"centre": [20, 35], "radius": 22}}), "2:1", [340.0, 150.0]);
     detail(json!({"rectangle": {"min": [26, 31], "max": [34, 39]}}), "4:1", [340.0, 250.0]);
     let sheet = s.drawing("test").unwrap().sheets[0].id;
     let mut pick = |x: f64, y: f64| crate::drawing_scene::flat_line_at(&mut s, sheet, Vec2::new(x, y), 1.0, true).unwrap();
@@ -8516,6 +8517,18 @@ fn a_pick_on_a_detail_of_a_flat_view_is_cut_to_its_region() {
     // On the flat pattern view itself nothing is cut.
     let whole = pick(150.0, 170.0).unwrap();
     assert_eq!((whole.place, whole.path), (edge.place, vec![whole.whole]));
+
+    // Made larger, then too small for the edge, while the drawing waits for an update: the sheet still
+    // shows the edge as it did.
+    run(&mut s, "drawing.set", json!({"updates": "deferred"}));
+    let (x, y) = round(0.0, 35.0);
+    for radius in [30, 10] {
+        run(&mut s, "drawing.view.edit", json!({"view": round_view, "set": {"boundary": {"circle": {"centre": [20, 35], "radius": radius}}}}));
+        let held = crate::drawing_scene::flat_line_at(&mut s, sheet, Vec2::new(x + 0.5, y), 1.0, true).unwrap();
+        assert!(held.as_ref().is_some_and(|hit| hit.path == edge.path), "changed to {radius}: {held:?}");
+    }
+    run(&mut s, "drawing.update", json!({}));
+    assert_eq!(crate::drawing_scene::flat_line_at(&mut s, sheet, Vec2::new(x + 0.5, y), 1.0, true).unwrap(), None, "drawn again, without the edge");
 }
 
 /// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is

@@ -2639,8 +2639,8 @@ fn dimension_tool_lights_an_edge_only_in_the_region_of_a_flats_detail() {
     };
     h.step(&json!({"move": on_screen(300.0, 145.0)})).unwrap();
     h.frames(2);
+    assert_eq!(lit(&h, 178.0, 202.0), 0, "nothing is lit past the region");
     assert!(lit(&h, 130.0, 170.0) > 0, "the edge under the pointer is lit");
-    assert_eq!(lit(&h, 178.0, 202.0), 0, "and not past the region");
     click_paper(&mut h, 300.0, 145.0);
     let [Shape::Straight([a, b])] = picked_shapes(&h.app)[..] else { panic!("{:?}", picked_shapes(&h.app)) };
     assert!((a.y.max(b.y) - 200.0).abs() < 1e-6, "it measures by the whole edge: {a:?} {b:?}");
