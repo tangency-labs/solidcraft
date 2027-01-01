@@ -705,6 +705,7 @@ pub(crate) fn placed(
         first_end: new.first_end,
         second_end: new.second_end,
         extension_from_point: false,
+        extension_beside_round: false,
     };
     // Read before it is added: a dimension its view can't measure would show nothing. Its id is the
     // newest, so taking it out again leaves the record as it was.
