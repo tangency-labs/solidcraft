@@ -1933,7 +1933,7 @@ pub fn same_file(a: &str, b: &str) -> bool {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(p);
+        let reachable = |p: &str, other: &str| design_path_refusal(p, Some(other)).is_none() && !leaves_the_scope_by_a_share(std::path::Path::new(p));
         if reachable(a, b)
             && reachable(b, a)
             && let (Ok(a), Ok(b)) = (canonicalize(a).map(system_spelling), canonicalize(b).map(system_spelling))
@@ -1949,8 +1949,8 @@ pub fn same_file(a: &str, b: &str) -> bool {
 /// agent reads or writes, and a file is compared with the open design wherever that is and however
 /// it is spelled, by a short name too. `false` without a scope, and off Windows.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn leaves_the_scope_by_a_share(path: &str) -> bool {
-    let refused = |scope: &PathScope| link_refusal(std::path::Path::new(path), |place| scope.place_refusal(place)).is_some();
+pub fn leaves_the_scope_by_a_share(path: &std::path::Path) -> bool {
+    let refused = |scope: &PathScope| link_refusal(path, |place| scope.place_refusal(place)).is_some();
     cfg!(windows) && SCOPE.with(|s| s.borrow().as_ref().is_some_and(refused))
 }
 

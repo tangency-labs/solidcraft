@@ -151,7 +151,7 @@ pub(super) fn same_link_target(design: Option<&str>, a: &Path, b: &Path) -> bool
 pub(super) fn may_be_asked(file: &Path) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        !solidcraft_io::vfs::leaves_the_scope_by_a_share(&file.to_string_lossy())
+        !solidcraft_io::vfs::leaves_the_scope_by_a_share(file)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -482,11 +482,11 @@ pub(super) fn same_file(a: &Path, b: &Path) -> bool {
     match (a.to_str(), b.to_str()) {
         (Some(a), Some(b)) => solidcraft_io::vfs::same_file(a, b),
         // A name that is not Unicode: judged on its lossy text, which keeps a network or device
-        // prefix, before the disk is asked.
+        // prefix, before the disk is asked ([`real_file`]).
         _ => {
             let (x, y) = (a.to_string_lossy(), b.to_string_lossy());
             let reachable = |p: &str, other: &str| solidcraft_io::vfs::design_path_refusal(p, Some(other)).is_none();
-            reachable(&x, &y) && reachable(&y, &x) && matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+            reachable(&x, &y) && reachable(&y, &x) && matches!((real_file(a), real_file(b)), (Some(x), Some(y)) if x == y)
         }
     }
 }
@@ -1236,6 +1236,32 @@ mod tests {
             assert!(solidcraft_io::vfs::file_calls() > calls, "an allowed path is resolved");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name that is not Unicode is compared like other names.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_not_unicode_is_compared_like_other_names() {
+        use std::os::windows::{ffi::OsStringExt as _, fs::symlink_dir};
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        // Half of a surrogate pair: a name Windows takes and Unicode has no text for.
+        let dir = temp.path().join(std::ffi::OsString::from_wide(&[0x61, 0xD800]));
+        assert!(dir.to_str().is_none());
+        std::fs::create_dir_all(dir.join("parts")).unwrap();
+        let file = dir.join("parts").join("a.sc");
+        std::fs::write(&file, b"{}").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(dir.join("parts"), dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(r"\\files.invalid\cad", dir.join("far")).unwrap();
+        let (near, far) = (dir.join("near").join("a.sc"), dir.join("far").join("a.sc"));
+        assert!(may_be_asked(&far), "no limit");
+        solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([temp.path().to_path_buf()])), || {
+            assert!(may_be_asked(&near) && same_file(&file, &near), "a link that stays on this computer");
+            assert!(!may_be_asked(&far) && real_file(&far).is_none() && !same_file(&file, &far), "a link to a share");
+        });
     }
 
     /// Two links whose names differ only in case are asked of the disk when the design may reach
