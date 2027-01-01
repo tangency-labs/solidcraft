@@ -316,6 +316,7 @@ struct CalcState {
 
 /// The locals of the trace (:2028-2090), set by C3.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)] // upstream's independent locals, and one of ours
 struct TraceLocals {
     /// `sDomain1`, `sDomain2` after `SetupOffsetExtension`.
     domains: [Extent2d; 2],

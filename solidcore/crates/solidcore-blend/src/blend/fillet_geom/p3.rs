@@ -2158,7 +2158,7 @@ fn curve_leaves_surfaces(
         let domain = surface.natural_uv_domain_with_nurb(k)?;
         for i in 0..=32 {
             let p = curve.evaluate_point(k, ivl.evaluate(f64::from(i) / 32.0))?;
-            let on = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+            let on = surface.drop_point::<NoObject>(
                 k,
                 p,
                 &domain,

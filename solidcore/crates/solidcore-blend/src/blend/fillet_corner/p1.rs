@@ -2533,7 +2533,7 @@ impl FilletCorner {
             let apart = p1 - p0;
             if apart.dot(n0).abs() > TOUCHING_FACES_GAP
                 || apart.length() > self.approx_tol_3d
-                || n0.cross(n1).length() > crate::geom::tol::ANG_TOL_DEG * (crate::math::PI / 180.0)
+                || n0.cross(n1).length() > crate::geom::tol::ANG_TOL_DEG * (PI / 180.0)
             {
                 return Ok(None);
             }
