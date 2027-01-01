@@ -54,6 +54,11 @@ again or rebuilding the software.
    change of thickness explicitly. Provide a section of the Klein bottle
    wall and a filled two-lobe Roman surface. These examples inform the
    design of later tools for singular surfaces.
+7. Resolve at least ten complete circular crests on a rectangular block.
+   On a cylinder, reproduce circular membrane mode (3,3) with six
+   alternating lobes per band, three nodal diameters and two internal
+   circles. Keep the same circular mode on a second solid with a square
+   border. Validate the heights in the actual exports.
 
 For each example, test UI creation and Python editing, then reverse the
 roles. Check undo, redo, save, fresh-process reopen and failed-edit rollback.

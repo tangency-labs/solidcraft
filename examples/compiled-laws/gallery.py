@@ -23,9 +23,9 @@ def png(path, pixels):
                      + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
-def draw(path, case, view):
+def draw(path, case, view, *, height_scale=None):
     ring = case.startswith("T")
-    mm = 112 if ring else 76
+    mm = height_scale[0] if height_scale else (112 if ring else 76)
     zoom = SIZE/mm
     az, el = (-math.pi/4, math.asin(1/math.sqrt(3))) if view == "iso" else (0., math.pi/2)
     c, s = math.cos(az), math.sin(az)
@@ -74,6 +74,24 @@ def draw(path, case, view):
                     depths[k] = depth
     if view == "section":
         pixels = section(path, zoom)
+    if height_scale:
+        # A quantitative top view of the exported mesh. Cream is the
+        # reference plane, blue is below it and orange is above it.
+        _, base, amplitude = height_scale
+        for k, z in enumerate(depths):
+            if not math.isfinite(z):
+                continue
+            end = (192, 63, 15) if z > base else (12, 71, 142)
+            fraction = min(1., abs(z-base) / amplitude)
+            pixels[3*k:3*k+3] = bytes(round(a + (b-a)*fraction)
+                                      for a, b in zip((255, 250, 230), end))
+        png(path.with_name(f"{case}.height.png"), pixels)
+        def height(x, y):
+            i, j = round(SIZE/2+zoom*x), round(SIZE/2-zoom*y)
+            if not (0 <= i < SIZE and 0 <= j < SIZE and math.isfinite(depths[j*SIZE+i])):
+                raise ValueError((x, y))
+            return depths[j*SIZE+i]
+        return height
     for j in range(SIZE-32, SIZE-28):
         for i in range(26, 26+round(10*zoom)):
             k = 3*(j*SIZE+i)

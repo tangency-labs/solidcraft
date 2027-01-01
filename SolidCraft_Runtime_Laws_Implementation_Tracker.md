@@ -19,9 +19,18 @@ reusable findings in Learnings. Update these records with each increment.
 | R3 | Optional | Symbolic comparison and bounded derivative display. |
 | R4–R5 | Planned | Fitted runtime torus, verification and exchange. |
 | R6 / P4a | Document and Python passed on changes to `a1a2c48747c` | Versioned polynomial graph in the Surface dialog and generated Python commands. |
-| P4b | Desktop and CLI built, native Python workflows passed | Independent XYZ expressions persist through edits, undo, redo, fresh reopen and downstream Thicken. Focused engine and dialog tests are running. |
+| P4b | Desktop, CLI, headless dialog and native Python workflows passed | Independent XYZ expressions persist through edits, undo, redo, fresh reopen and downstream Thicken. The larger Rust test build ran out of disk space. |
 | Singular examples | Two solid constructions passed | Hollow Klein bottle and filled Roman surface. Both have sound native bodies, STEP and IGES round trips and manifold STL exports. |
 | R7 | Planned | Runtime spherical laws. |
+
+The Rust test executable for the entire command engine failed to
+build when LLVM ran out of disk space (`xyz-app-tests.log`). The
+filtered engine and UI unit suites remain unconfirmed. A small
+standalone test linked the built desktop libraries and ran SolidCraft's
+headless UI harness. Creating a default sheet, editing both equation
+formats and refusing ln(0) while preserving the feature and body
+passed. See `../law-d983-run/law_dialog.rs` and `law_dialog_test.log`.
+Full workspace CI remains outstanding.
 
 ## Authoring a surface from three equations
 
@@ -170,6 +179,54 @@ IGES and STEP imports preserved volume and topology without warnings.
 The STL had 189,554 triangles, one closed shell, Euler characteristic 2
 and 0.0083% relative volume error. The first profile in `ripple-01/`
 had an IGES edge warning. See [Circular ripple](SolidCraft_Runtime_Laws_Learnings.md#circular-ripple).
+
+### Eleven complete crests and membrane mode (3,3)
+
+Use the paths in the reproduction section. Both examples also write
+height maps of the actual STL with `--audit`.
+
+```powershell
+py -B examples/compiled-laws/ripple_box.py "$work/ripple-box-next" --cli $cli --audit
+py -B examples/compiled-laws/membrane_33.py "$work/mode-next" --cli $cli --audit
+py -B examples/compiled-laws/membrane_33.py "$work/mode-box-next" --cli $cli --box --audit
+```
+
+| Result | Rectangular ripple | Circular membrane |
+|---|---|---|
+| Location under `../law-d983-run/` | `ripple-box/RippleBox.sc` | `mode-33/Membrane33.sc` |
+| Roof | 16 joined XYZ patches | One XYZ patch |
+| Maximum reported position bound before trimming | 0.018914 mm rounded up | 0.032899 mm rounded up |
+| Faces / edges / vertices | 21 / 48 / 29 | 3 / 3 / 2 |
+| Volume in mm³ | 10,558.300449 | 2,199.114858 |
+| Independent reference in mm³ | 10,558.295110 | 700π |
+| STL triangles | 247,198 | 134,322 |
+
+Each is one sound shell with no findings. Fresh design, IGES and STEP
+reopens matched the original topology and volume. Each STL had one
+closed, consistently oriented shell with Euler characteristic 2.
+
+The [block](examples/compiled-laws/ripple_box.py) has eleven complete
+crests at the test radii, plus the central peak and clipped corner arcs.
+`Rings.json` records heights on 23 alternating circles sampled at 360
+angles each. The outermost crest was tested at 19.137 mm.
+
+The [membrane](examples/compiled-laws/membrane_33.py) has internal
+nodal radii 4.902085 and 7.499710 mm. The sampled approximation error
+against J₃ was below 0.0001 mm at 10,001 radii before fitting. The
+maximum discrepancy across 18 exported lobe samples was 0.00157 mm.
+Changing A from 4 to 2 reduced area at constant volume. Undo restored
+the original area. A scales the Bessel function and is not the peak
+height. The sidecar definition can also be used with `runtime_surface.py`.
+
+The additional square version lives in `../law-d983-run/mode-33-box/`
+as `Membrane33Box.sc`. The cylinder remains in `mode-33/`. Both use
+byte-identical equation definitions. The square is 22 mm wide, with
+1 mm minimum margin around the 20 mm pattern. The box reopened as
+one sound solid with eight faces, 15 edges, ten vertices and a volume
+of 3,371.015927 mm³. Both CAD imports preserved volume and topology.
+The STL was one closed shell with 93,160 triangles. The flat border
+and all 18 lobe samples passed, with a maximum sampled lobe error of
+0.00248 mm. The amplitude edit and undo checks also passed.
 
 ## First increment checkpoints
 

@@ -500,6 +500,25 @@ trimmed volume with 100π times the integral of z over 0 ≤ s ≤ 1.
 The spline approximates the roof. Check its fit and the volume
 independently.
 
+For the denser ripple keep the same per-face fit budget. Split the
+parameter rectangle into 4 × 4 equal tiles, use the same global equation
+and check that adjoining fits use matching knot subdivisions. Stitch
+the roof and trim a 44 × 40 mm block. Check both crests and troughs at
+360 directions each on the exported top.
+
+For membrane mode (3,3) use a 10 mm radius, 7 mm reference height and
+z = 7 + A J₃(αr/10) cos(3θ), with α the third positive zero of J₃.
+Approximate the radial function using the existing language. Check
+the radial approximation, spline fit, body and exported heights
+separately. Opposite displacements cancel in the disk integral, so
+also check the change in surface area under amplitude edits.
+
+For the box variant, retain the circular domain and the same editable
+equation. Cut a 20 mm through opening in a 22 × 22 × 6.9 mm blank
+and join the surrounding frame to the cylinder. The expected volume
+in mm³ is 700π + 6.9(484 − 100π). Verify the flat margin separately
+from the 18 sampled lobes and write the result to a fresh directory.
+
 The Python example assumes a new document and uses separate timeline
 steps. For a future single native enclosure command, require a bounded
 height check over the actual footprint, unambiguous lower piece selection,

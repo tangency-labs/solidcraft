@@ -129,6 +129,32 @@ gap covered by the edge tolerance. Adding a fourth-power term in the
 exponent and reducing the linear damping preserved the centre waves
 and gave a flatter rim. The unchanged IGES and STEP audits then passed.
 
+## Denser waves and membrane modes
+
+The ripple block uses a shared global phase and independent bounds
+on each tile. The 32 × 32 span limit applies to each face. Check the
+fit count before stitching. The native design has 16 separate amplitude
+values, so regenerate the group together to change the wave height.
+The short half-width of 20 mm spans 23 half-cycles from the centre.
+This gives eleven complete crest circles and a final trough at the
+shorter boundary. Corner arcs and the centre do not count as rings.
+
+For (3,3), use the first three positive zeros of J₃ to factor its radial
+nodes out explicitly. With s = (r/10)², the remaining multiplier after
+removing the leading cubic and these zeros is positive. Interpolate its
+logarithm at six Chebyshev nodes. The expression uses exp of a degree-five
+polynomial in s. The identity r³ cos(3θ) = u(u² − 3v²) keeps it smooth at
+the centre. A direct series for J₃ supplies the radial reference.
+This is a mode shape, with no physical frequency or transient simulation.
+Colour maps are generated from exported STL heights only for verification.
+Orange denotes a rise above the reference plane and blue a depression.
+
+The square version preserves the 10 mm radial limit. Extending the
+fitted expression beyond its third radial zero produces extra lobes
+in the corners. A separate frame avoids this extrapolation. Its top
+is 0.1 mm below the nominal 7 mm circular edge, which leaves more
+clearance than the 0.05 mm position tolerance.
+
 ## Singular surfaces
 
 The ordinary XYZ command requires a regular, injective chart. A
