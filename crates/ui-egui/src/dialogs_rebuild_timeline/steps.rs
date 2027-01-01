@@ -310,14 +310,18 @@ pub(super) fn outcome(host: &mut impl ToolBody, app: &SolveApp, edit: &TriedEdit
     if edit.broken.iter().any(|b| b == ENVELOPE) {
         host.show([Field::warning("rebuild_try_box", tr!("rebuild_timeline.try_box"))]);
     }
+    // One value where the edit leaves it.
+    let to = |before: String, after: String| {
+        if before == after { after } else { tr!("rebuild_timeline.try_change", before = &before, after = &after).into() }
+    };
     if let Some(e) = &edit.envelope {
         let size = |[a, b]: [[f64; 3]; 2]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]].map(|v| length(app, v)).join(" × ");
-        let change = tr!("rebuild_timeline.try_change", before = &size(e.before), after = &size(e.after));
+        let change = to(size(e.before), size(e.after));
         host.show([Field::value("rebuild_try_size", tr!("rebuild_timeline.size"), &change)]);
     }
     if let Some(change) = edit.volume_mm3 {
         let [before, after] = change.map(|v| crate::prefs::show_mm(app, v, 3));
-        let change = tr!("rebuild_timeline.try_change", before = &before, after = &after);
+        let change = to(before, after);
         host.show([Field::value("rebuild_try_volume", tr!("rebuild_timeline.volume"), &change)]);
     }
 }
