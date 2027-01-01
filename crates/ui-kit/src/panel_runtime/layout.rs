@@ -599,6 +599,8 @@ pub struct HostGeometryPolicy {
     pub(super) hidden_header_actions: BTreeMap<InstanceId, BTreeSet<ControlId>>,
     /// Actions that sit at the header's right end, beside the menu, also in a one-row header.
     pub(super) trailing_header_actions: BTreeMap<InstanceId, BTreeSet<ControlId>>,
+    /// Panels whose actions sit centred in the row below the header, when they have one.
+    pub(super) centred_action_rows: BTreeSet<InstanceId>,
     pub(super) header_title_widths: BTreeMap<InstanceId, f32>,
     /// Panels whose content takes the title's place in the header, with the narrowest width
     /// that content takes (`ContentSlot::Title`).
@@ -625,6 +627,7 @@ impl PartialEq for HostGeometryPolicy {
             && self.effective_surfaces == other.effective_surfaces
             && self.hidden_header_actions == other.hidden_header_actions
             && self.trailing_header_actions == other.trailing_header_actions
+            && self.centred_action_rows == other.centred_action_rows
             && self.header_title_widths == other.header_title_widths
             && self.header_content == other.header_content
             && self.tab_title_widths == other.tab_title_widths
@@ -652,6 +655,7 @@ impl Default for HostGeometryPolicy {
             effective_surfaces: BTreeMap::new(),
             hidden_header_actions: BTreeMap::new(),
             trailing_header_actions: BTreeMap::new(),
+            centred_action_rows: BTreeSet::new(),
             header_title_widths: BTreeMap::new(),
             header_content: BTreeMap::new(),
             tab_title_widths: BTreeMap::new(),
@@ -1271,6 +1275,18 @@ fn grip_width(metrics: HostMetrics) -> f32 {
     metrics.control_extent.min(t.space_10 + t.space_8)
 }
 
+/// The end margin and button size of `count` actions in a row `width` wide. Centred actions leave
+/// the same space at both ends; the others keep the header's `edge_margin` at their end.
+fn action_row(width: f32, edge_margin: f32, extent: f32, count: usize, centred: bool) -> (f32, f32) {
+    let count = count.max(1) as f32;
+    if centred {
+        let extent = extent.min(width / count);
+        return (((width - extent * count) / 2.0).max(0.0), extent);
+    }
+    let margin = edge_margin.min(width / 2.0);
+    (margin, extent.min((width - margin) / count))
+}
+
 /// Splits a heading into the grip at its start and the rest, mirrored in RTL.
 fn split_grip(heading: LogicalRect, metrics: HostMetrics, direction: Direction) -> (Option<LogicalRect>, Option<LogicalRect>) {
     let grip = grip_width(metrics).min(heading.size.width);
@@ -1394,8 +1410,8 @@ fn append_section(
         (title, content)
     } else {
         if let Some(row) = action_bar {
-            let margin = edge_margin.min(row.size.width / 2.0);
-            let extent = metrics.control_extent.min(row.size.height).min((row.size.width - margin) / action_count as f32);
+            let centred = policy.centred_action_rows.contains(instance);
+            let (margin, extent) = action_row(row.size.width, edge_margin, metrics.control_extent.min(row.size.height), action_count, centred);
             let mut action_cursor = if out.direction == Direction::Ltr { right(row) - margin } else { row.origin.x + margin };
             for action in visible_actions.filter(not_slot).rev() {
                 actions.push((action.id.clone(), take(&mut action_cursor, row, extent)));
@@ -1799,5 +1815,28 @@ pub(super) fn release_grab(controls: &[HostControl], target: &HostPointerTarget,
         if let Some(index) = regions.iter().position(|rect| *rect == control.bounds) {
             regions.remove(index);
         }
+    }
+}
+
+#[cfg(test)]
+mod action_row_tests {
+    use super::action_row;
+
+    #[test]
+    fn centred_actions_leave_equal_space_at_both_ends() {
+        for width in [120.0_f32, 248.0, 400.0] {
+            for count in [4, 5] {
+                let (margin, extent) = action_row(width, 6.0, 28.0, count, true);
+                let start = width - margin - extent * count as f32;
+                assert!((start - margin).abs() < 0.01, "{width} {count}: {start} before, {margin} after");
+                assert!(margin >= 0.0 && extent > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn other_actions_keep_the_header_margin_at_their_end() {
+        assert_eq!(action_row(248.0, 6.0, 28.0, 5, false), (6.0, 28.0));
+        assert_eq!(action_row(106.0, 6.0, 28.0, 5, false), (6.0, 20.0));
     }
 }

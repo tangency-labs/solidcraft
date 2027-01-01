@@ -157,10 +157,11 @@ impl Brep {
         // copy each of the edge or vertex they share (SMLib's export splits them so): the same
         // curve over the same interval between vertices at the same points, a vertex at the same
         // point. Copies are one edge or vertex here; their owners are listed together.
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
         let point = |v: u32| {
             self.vertices
                 .get(v as usize)
-                .map(|x| x.point.map(f64::to_bits))
+                .map(|x| x.point.map(bits))
                 .ok_or(Invalid("vertex reference"))
         };
         let mut at_point = std::collections::BTreeMap::<[u64; 3], Vec<usize>>::new();
@@ -179,7 +180,7 @@ impl Brep {
             let edge = self.edges.get(e).ok_or(Invalid("edge reference"))?;
             let key = (
                 [point(edge.vertices[0])?, point(edge.vertices[1])?],
-                edge.interval.map(f64::to_bits),
+                edge.interval.map(bits),
             );
             let same = edge_copies.entry(key).or_default();
             match same
@@ -306,6 +307,13 @@ impl Brep {
             .map(|r| (r.shells.clone(), r.void))
             .collect();
         self.renumbered(&regions)
+    }
+
+    /// Shell `shell` alone, as the outer shell of one material region, in canonical order: what
+    /// [`Brep::canonical`] gives for this record with only those two regions, without a copy of
+    /// the rest of it.
+    pub fn shell_alone(&self, shell: u32) -> Result<Part> {
+        self.renumbered(&[(vec![shell], false), (vec![shell], false)])
     }
 
     /// The record of `source_regions` (each the source shells it lists and whether it is a void,

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-under-taller-wall-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a cylinder with a lower arm, a round on the arm's edge and a pin down to it, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |

@@ -67,8 +67,7 @@ fn fitted(room: Aabb2, pixels: [u32; 2]) -> Aabb2 {
 /// none: the scene refuses it.
 fn logos(d: &Drawing, sheet: u64) -> Vec<Logo<'_>> {
     let Some(record) = d.sheets.iter().find(|record| record.id == sheet) else { return Vec::new() };
-    let (Some(block), Some(border)) = (&record.title_block, &record.border) else { return Vec::new() };
-    let Some(layout) = border.layout(&record.sheet).ok().and_then(|on_sheet| block.layout(&on_sheet).ok()) else { return Vec::new() };
+    let (Some(block), Ok(Some(layout))) = (&record.title_block, d.sheet_title_block_layout(record)) else { return Vec::new() };
     let mut taken: BTreeSet<u64> = on_sheet(d, sheet).map(|place| place.id).collect();
     taken.extend(crate::drawing_picture::sources_on(d, sheet));
     let mut sources = (1u64..).filter(|source| !taken.contains(source));
@@ -160,6 +159,22 @@ impl<'a> SheetPictures<'a> {
     pub fn new(s: &'a Session, d: &'a Drawing, sheet: u64) -> Result<SheetPictures<'a>, String> {
         let images = Provider::new(d, sheet)?;
         let views = ViewPictures::new(s, d, sheet).map_err(|e| e.to_string())?;
+        Self::combine(images, views)
+    }
+
+    /// Use the same accepted sheet for both linework and pixels.
+    pub(crate) fn for_scene(
+        s: &'a Session,
+        d: &'a Drawing,
+        sheet: u64,
+        built: &crate::drawing_scene::SheetScene,
+    ) -> Result<SheetPictures<'a>, String> {
+        let images = Provider::new(d, sheet)?;
+        let views = ViewPictures::for_scene(s, d, sheet, built).map_err(|e| e.to_string())?;
+        Self::combine(images, views)
+    }
+
+    fn combine(images: Provider<'a>, views: ViewPictures<'a>) -> Result<SheetPictures<'a>, String> {
         if let Some(id) = images.places.keys().find(|id| views.has(**id)) {
             return Err(format!("image {}: its number is a view's picture's", ids::encode(*id)));
         }

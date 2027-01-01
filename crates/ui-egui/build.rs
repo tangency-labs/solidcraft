@@ -228,12 +228,13 @@ fn scenario_tests() {
 /// `$OUT_DIR/locales/<id>.tbl.z`: each catalog as a table of its texts in the order of the English
 /// catalog's sorted ids (`solidcraft_ui_text::numbered`), for messages named by their place
 /// (`msg!`) and for the catalogs that are embedded without their JSON. A text is stored as it is
-/// shown: a right-to-left catalog's in display order, as `Catalog::shown` gives them.
+/// shown: a right-to-left catalog's in display order, as `Catalog::shown` gives them. Such a
+/// catalog also gets `<id>.reading.tbl.z`, in reading order (`Catalog::with_reading`).
 fn numbered_tables(
     catalogs: &std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
     out: &std::path::Path,
 ) -> Result<(), String> {
-    use solidcraft_ui_text::{bidi, numbered};
+    use solidcraft_ui_text::bidi;
     let english = catalogs.get("en").ok_or("no English catalog")?;
     // In the order of their bytes, as `msg!` counts them.
     let ids: std::collections::BTreeSet<&str> = english.keys().map(String::as_str).collect();
@@ -245,13 +246,20 @@ fn numbered_tables(
             let Some(text) = text.as_str().filter(|_| english.contains_key(id)) else { continue };
             texts.insert(id.as_str(), if right_to_left { bidi::visual_template(text).into_owned() } else { text.to_string() });
         }
-        let bytes =
-            numbered::encode(&ids, |id| texts.get(id).map(String::as_str)).ok_or_else(|| format!("{locale}: the catalog does not fit a table"))?;
-        // Deflated: a run reads one or two of the catalogs, and packed they take a fraction of
-        // the program's size.
-        let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
-        std::io::Write::write_all(&mut packer, &bytes).map_err(|e| e.to_string())?;
-        std::fs::write(out.join(format!("{locale}.tbl.z")), packer.finish().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        write_table(&out.join(format!("{locale}.tbl.z")), &ids, |id| texts.get(id).map(String::as_str))?;
+        if right_to_left {
+            // What a design stores is in reading order, as the catalog holds it.
+            write_table(&out.join(format!("{locale}.reading.tbl.z")), &ids, |id| catalog.get(id).and_then(|text| text.as_str()))?;
+        }
     }
     Ok(())
+}
+
+/// The table of `texts` for `ids` ([`solidcraft_ui_text::numbered::encode`]) at `path`, deflated:
+/// a run reads one or two of the catalogs, and packed they take a fraction of the program's size.
+fn write_table<'a>(path: &std::path::Path, ids: &[&str], texts: impl Fn(&str) -> Option<&'a str>) -> Result<(), String> {
+    let bytes = solidcraft_ui_text::numbered::encode(ids, texts).ok_or_else(|| format!("{}: the catalog does not fit a table", path.display()))?;
+    let mut packer = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    std::io::Write::write_all(&mut packer, &bytes).map_err(|e| e.to_string())?;
+    std::fs::write(path, packer.finish().map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))
 }

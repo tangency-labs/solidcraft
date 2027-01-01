@@ -123,7 +123,9 @@ pub struct ClickPoint(pub solidcraft_kernel::api::record::Vec2);
 
 impl<'de> Deserialize<'de> for ClickPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(ClickPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(ClickPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -326,6 +328,23 @@ pub struct GlyphsParams {
     pub sketch: Option<SketchTarget>,
 }
 
+/// `sketch.snap.next`, `sketch.snap.previous` and `sketch.snap.hold` take no parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SnapStepParams {}
+
+/// What `sketch.snap.next`, `sketch.snap.previous` and `sketch.snap.hold` return. The window moves the snap of the
+/// point being placed `step` places along what lies near the cursor; the design is not changed
+/// and nothing is added to undo.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SnapStep {
+    /// 1: the next element, further from the cursor; -1: the one before; 0: the one it is on.
+    pub step: i8,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What a click at a point in the sketch being edited would snap to or infer, best first: a
 /// point, a line's midpoint, a point on a curve, and horizontal or vertical alignment with the
 /// previous click. Changes nothing.
@@ -416,6 +435,10 @@ pub struct AutoConstrainResult {
     pub added: Vec<String>,
     /// The degrees of freedom left (0: fully constrained).
     pub dof: usize,
+    /// True when it stopped at its limit of solves, with freedom left and some constraints or
+    /// dimensions still untried: run it again to go on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// What the command added to its sketch, `{points, curves, constraints, dimensions}` (lists

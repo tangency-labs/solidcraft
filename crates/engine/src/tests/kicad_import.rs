@@ -577,6 +577,75 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
 }
 
 #[test]
+fn exact_stackup_option_survives_link_updates_and_old_records_default_off() {
+    let path = board_file("stackup-link", 2.0);
+    let board = |d: f64| {
+        format!(
+            r#"(kicad_pcb (general (thickness 2))
+        (setup (stackup (layer F.Cu (thickness 0.035))
+          (layer "dielectric 1" (thickness {d})) (layer B.Cu (thickness 0.035))))
+        (gr_rect (start 0 0) (end 10 10) (layer "Edge.Cuts")))"#
+        )
+    };
+    std::fs::write(&path, board(1.11)).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "stackup": "exact", "components": false, "copper": "none", "silkscreen": false}));
+    assert!((volume(&mut s) - 111.0).abs() < 0.01);
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["stackup"], "exact");
+    std::fs::write(&path, board(1.5)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 150.0).abs() < 0.01);
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("stackup");
+    std::fs::write(&path, board(1.6)).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert!((volume(&mut s) - 200.0).abs() < 0.01);
+    let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "stackup": true})).unwrap_err();
+    assert!(error.to_string().contains("stackup"));
+}
+
+#[test]
+fn update_links_keeps_the_solder_mask_option_and_old_records_mean_none() {
+    let path = board_file("live-link-solder-mask", 2.0);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "solder_mask": "mesh", "copper": "none", "silkscreen": false}));
+    let component = *s.doc.links.keys().next().unwrap();
+    assert_eq!(s.doc.links[&component].importer.as_ref().unwrap().options["solder_mask"], json!("mesh"));
+    let masks = |session: &Session| session.model.state().bodies.iter().filter(|b| b.name.starts_with("Solder mask ")).count();
+    assert_eq!(masks(&s), 2);
+    rewrite_board(&path, 30.5);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 2);
+    // A 30.5×10 mm board, 2 mm substrate, plus two unbroken 0.01 mm coats.
+    let expected = 305.0 * (2.0 + 2.0 * 0.01);
+    let got = volume(&mut s);
+    assert!((got - expected).abs() < 1e-6, "{got} vs {expected}");
+
+    // Links saved before the new option have no key and keep the previous, mask-free result.
+    let removed = s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("solder_mask");
+    assert_eq!(removed, Some(json!("mesh")));
+    rewrite_board(&path, 31.0);
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+    assert_eq!(masks(&s), 0);
+    assert!((volume(&mut s) - 620.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn invalid_solder_mask_options_leave_the_design_unchanged() {
+    let path = board_file("bad-solder-mask", 2.0);
+    for value in [json!("overlay"), json!(true), json!(42)] {
+        let mut s = Session::default();
+        let error = s.execute("doc.open", &json!({"path": path.to_string_lossy(), "solder_mask": value})).unwrap_err();
+        assert!(format!("{error}").contains("solder_mask"), "{error}");
+        assert!(s.doc.features.is_empty());
+    }
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
 fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
     use solidcraft_kernel::api::record::Vec3;
     let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {

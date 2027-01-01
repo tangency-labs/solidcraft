@@ -28,12 +28,12 @@
 //!   `SHAPE_ASPECT_DERIVING_RELATIONSHIP` from a shape aspect of its cylinder face, identified with
 //!   the cylinder's axis, an `AXIS1_PLACEMENT` in a `CONSTRUCTIVE_GEOMETRY_REPRESENTATION` of
 //!   supplemental geometry related to the face's representation (RP 4.1, §5.1.4);
-//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`,
-//!   with its `DATUM` as a datum feature has;
+//! - a size whose feature is also a datum feature is one `DIMENSIONAL_SIZE_WITH_DATUM_FEATURE`
+//!   that applies to itself, with its `DATUM` as a datum feature has;
 //! - a basic (theoretical) or reference (auxiliary) dimension has a `DESCRIPTIVE_REPRESENTATION_ITEM`
 //!   named `dimensional note` with that word in its value's representation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use solidcore_record::brep::Brep;
@@ -66,7 +66,6 @@ trait PmiToleranceKindStep {
     fn entity(self) -> &'static str;
     fn needs_datums(self) -> bool;
     fn takes_no_datums(self) -> bool;
-    fn own_params(self) -> &'static str;
 }
 
 impl PmiToleranceKindStep for PmiToleranceKind {
@@ -109,12 +108,6 @@ impl PmiToleranceKindStep for PmiToleranceKind {
     /// Whether the form tolerance has no datum at all.
     fn takes_no_datums(self) -> bool {
         matches!(self, Self::Straightness | Self::Flatness | Self::Roundness | Self::Cylindricity)
-    }
-
-    /// The entity's own explicit attributes after the inherited ones: the circular runout's
-    /// optional angle, left unset.
-    fn own_params(self) -> &'static str {
-        if self == Self::CircularRunout { "$" } else { "" }
     }
 }
 
@@ -173,11 +166,12 @@ fn refs(ids: &[u64]) -> String {
     format!("({})", ids.iter().map(|id| r(*id)).collect::<Vec<_>>().join(","))
 }
 
-/// What the PMI points at in the export: the part's shape, its length and angle units, the
-/// representation each face is an item of and each representation's context.
+/// What the PMI points at in the export: the part's shape, its length unit with the millimetres in
+/// it, its angle unit, the representation each face is an item of and each representation's context.
 struct Anchors {
     pds: u64,
-    mm: u64,
+    length: u64,
+    mm: f64,
     angle: Option<u64>,
     rep_of_face: BTreeMap<u64, u64>,
     context_of_rep: BTreeMap<u64, u64>,
@@ -185,7 +179,6 @@ struct Anchors {
 
 fn anchors(ex: &Exchange) -> Result<Anchors> {
     let mut pds = Vec::new();
-    let mut mm = None;
     let mut angle = None;
     for (id, e) in &ex.entities {
         if e.name() == "PRODUCT_DEFINITION_SHAPE"
@@ -194,9 +187,6 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
         {
             pds.push(*id);
         }
-        if mm.is_none() && e.has("LENGTH_UNIT") && e.has("SI_UNIT") {
-            mm = Some(*id);
-        }
         if angle.is_none() && e.has("PLANE_ANGLE_UNIT") {
             angle = Some(*id);
         }
@@ -204,7 +194,12 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
     let [pds] = pds.as_slice() else {
         return Err(invalid(format!("the export has {} parts; PMI is written for a single part", pds.len())));
     };
-    let mm = mm.ok_or_else(|| invalid("the export has no length unit"))?;
+    // The unit of the export's own contexts: a file in inches has the millimetre too, which the inch
+    // is converted from, and a density the centimetre. Every context of an export has the same one.
+    let units = ex.entities.values().find_map(|e| e.record("GLOBAL_UNIT_ASSIGNED_CONTEXT")?.first()?.as_list());
+    let length = units.into_iter().flatten().filter_map(Param::as_ref_id).find(|id| ex.get(*id).is_some_and(|e| e.has("LENGTH_UNIT")));
+    let (length, mm) =
+        length.and_then(|id| Some((id, solidcore_step::units::length_mm(ex, id)?))).ok_or_else(|| invalid("the export has no length unit"))?;
     // The faces each B-rep representation holds, through its solids, shells and oriented faces.
     const WALK: &[&str] = &[
         "MANIFOLD_SOLID_BREP",
@@ -239,7 +234,7 @@ fn anchors(ex: &Exchange) -> Result<Anchors> {
             }
         }
     }
-    Ok(Anchors { pds: *pds, mm, angle, rep_of_face, context_of_rep })
+    Ok(Anchors { pds: *pds, length, mm, angle, rep_of_face, context_of_rep })
 }
 
 fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
@@ -250,6 +245,34 @@ fn collect_refs(params: &[Param], out: &mut Vec<u64>) {
             _ => {}
         }
     }
+}
+
+/// The edges `pmi` is on, by body and record edge: those it names, and those ending at a vertex it
+/// names. The export writes each of them even where it is a whole sphere's seam, which it
+/// otherwise leaves out, so the PMI has its EDGE_CURVE or VERTEX_POINT to refer to.
+pub(super) fn edges_named(records: &[&Brep], pmi: &StepPmi) -> BTreeSet<(usize, usize)> {
+    let measured = pmi.dimensions.iter().flat_map(|d| -> Vec<&PmiItem> {
+        match &d.measured {
+            PmiMeasured::Size { items, .. } => items.iter().collect(),
+            PmiMeasured::PatternSize { features, .. } => features.iter().flatten().collect(),
+            PmiMeasured::Distance { from, to } | PmiMeasured::Angle { from, to } => from.iter().chain(to).collect(),
+        }
+    });
+    let items = pmi.datums.iter().flat_map(|d| &d.items).chain(pmi.tolerances.iter().flat_map(|t| &t.items)).chain(measured);
+    let mut out = BTreeSet::new();
+    for item in items {
+        match item {
+            PmiItem::Edge(e) => {
+                out.insert((e.body, e.edge));
+            }
+            PmiItem::Vertex(v) => {
+                let edges = records.get(v.body).map_or(&[][..], |b| &b.edges);
+                out.extend(edges.iter().enumerate().filter(|(_, e)| e.vertices.iter().any(|x| *x as usize == v.vertex)).map(|(i, _)| (v.body, i)));
+            }
+            PmiItem::Face(_) | PmiItem::Centre(_) => {}
+        }
+    }
+    out
 }
 
 /// The STEP text of a single-part export of `records` with `pmi` written into its DATA section
@@ -332,15 +355,15 @@ pub fn write_pmi(
         if !(v.is_finite() && v > 0.0) {
             return Err(invalid(format!("{v} is not a positive length")));
         }
-        Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v), r(at.mm)))
+        Ok(format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})", real(v / at.mm), r(at.length)))
     };
     // A length, or with `angle` a plane angle, as a representation item named `name` (a
     // dimension's value or one of its limits). Records in alphabetical order.
     let measure_item = |v: f64, angle: Option<u64>, name: &str| match angle {
         None => format!(
             "(LENGTH_MEASURE_WITH_UNIT()MEASURE_REPRESENTATION_ITEM()MEASURE_WITH_UNIT(LENGTH_MEASURE({}),{})REPRESENTATION_ITEM({}))",
-            real(v),
-            r(at.mm),
+            real(v / at.mm),
+            r(at.length),
             string(name)
         ),
         Some(unit) => format!(
@@ -376,7 +399,7 @@ pub fn write_pmi(
         let derived = out.add(&format!("CENTRE_OF_SYMMETRY('','',{},.T.)", r(pds)));
         out.add(&format!("SHAPE_ASPECT_DERIVING_RELATIONSHIP('','',{},{})", r(derived), r(source)));
         let d = axis.vec();
-        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x), real(origin.y), real(origin.z)));
+        let point = out.add(&format!("CARTESIAN_POINT('',({},{},{}))", real(origin.x / at.mm), real(origin.y / at.mm), real(origin.z / at.mm)));
         let direction = out.add(&format!("DIRECTION('',({},{},{}))", real(d.x), real(d.y), real(d.z)));
         let line = out.add(&format!("AXIS1_PLACEMENT('axis',{},{})", r(point), r(direction)));
         let supplemental = out.add(&format!("CONSTRUCTIVE_GEOMETRY_REPRESENTATION('supplemental geometry',{},{})", refs(&[line]), r(context)));
@@ -400,14 +423,19 @@ pub fn write_pmi(
                     let (aspect, rep) = aspect(&mut out, items)?;
                     (out.add(&format!("DIMENSIONAL_SIZE({},{})", r(aspect), string(size.name()))), rep)
                 }
-                // One entity is both the datum feature and the size; its `applies_to` is derived
-                // (itself).
+                // One entity is both the datum feature and the size, so its `applies_to` is the
+                // entity itself: an explicit attribute, and from edition 2 on the schema's WR1.
                 Some(label) => {
                     if label.is_empty() || datums.contains_key(label.as_str()) {
                         return Err(invalid(format!("datum `{label}` is empty or repeated")));
                     }
-                    let feature =
-                        out.add(&format!("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,*,{})", string(label), r(pds), string(size.name())));
+                    let itself = r(out.next);
+                    let feature = out.add(&format!(
+                        "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE({},'',{},.T.,{itself},{})",
+                        string(label),
+                        r(pds),
+                        string(size.name())
+                    ));
                     let rep = usages(&mut out, feature, items)?;
                     let datum = out.add(&format!("DATUM({},'',{},.F.,{})", string(label), r(pds), string(label)));
                     out.add(&format!("SHAPE_ASPECT_RELATIONSHIP('','',{},{})", r(feature), r(datum)));
@@ -528,15 +556,15 @@ pub fn write_pmi(
             Some(out.add(&format!("DATUM_SYSTEM('','',{},.F.,{})", r(pds), refs(&compartments))))
         };
         // A simple instance when its records are one supertype chain (the kind and its datum
-        // reference supertype); otherwise a complex instance, records in alphabetical order.
+        // reference supertype); otherwise a complex instance, records in alphabetical order. No
+        // kind has explicit attributes besides the ones it inherits.
         let base = format!("{},'',{},{}", string(&t.name), r(magnitude), r(aspect));
         let datum_ref = system.map(|system| refs(&[system]));
         let tolerance = if t.material.is_none() && (datum_ref.is_none() || t.kind.needs_datums()) {
-            let params: Vec<&str> =
-                [Some(base.as_str()), datum_ref.as_deref(), Some(t.kind.own_params())].into_iter().flatten().filter(|p| !p.is_empty()).collect();
+            let params: Vec<&str> = [Some(base.as_str()), datum_ref.as_deref()].into_iter().flatten().collect();
             out.add(&format!("{}({})", t.kind.entity(), params.join(",")))
         } else {
-            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), t.kind.own_params().to_owned())];
+            let mut records: Vec<(&str, String)> = vec![("GEOMETRIC_TOLERANCE", base), (t.kind.entity(), String::new())];
             if let Some(datum_ref) = datum_ref {
                 records.push(("GEOMETRIC_TOLERANCE_WITH_DATUM_REFERENCE", datum_ref));
             }

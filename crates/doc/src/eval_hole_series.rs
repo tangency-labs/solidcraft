@@ -324,6 +324,7 @@ fn stage_feature(f: &Feature, stage: &crate::HoleSeriesStage) -> Feature {
             to: None,
             to_ref: None,
             clearance: None,
+            allowance: None,
             references: Vec::new(),
             old_surface_start: false,
             mirror_outward: false,
@@ -422,7 +423,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         let short = std::cell::Cell::new(None);
         for (dir, spots) in groups {
             let reaches = vec![reach; spots.len()];
-            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, removed_nothing, None, Some(name), Some(&short))?;
+            let exits = vec![stage.depth.is_none(); spots.len()];
+            hole_threads(doc, vals, st, &synthetic, f.id, spots.into_iter(), dir, &reaches, &exits, removed_nothing, None, Some(name), Some(&short))?;
         }
         warn_short_thread(warning, short.get());
     }

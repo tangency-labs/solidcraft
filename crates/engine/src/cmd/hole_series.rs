@@ -27,8 +27,11 @@ const MAX_STAGES: usize = 64;
 /// The most axes one series follows: sketch points, or round holes.
 const MAX_AXES: usize = 1000;
 
-const HELP: &str = "sketch: id|name + points?: [sketch point ids] (default: every hole point of the sketch) + flip?: bool (one axis at each sketch point, perpendicular to the sketch, drilled into the stage bodies' material; flip drills the other way) | faces: [[x,y,z] | {point: [x,y,z], body?: name}] + flip?: bool (the axes of existing round holes, each picked by a point on its wall (body names the body holding it; none: any body); the series runs from them towards the stage bodies and follows them when they move; a body that holds a picked hole cannot be a stage); \
-stages: [stage] (1 to 64, drilled in this order, each body once; a stage is {body, diameter | thread | clearance, ...}: body: name (the body this stage drills, and the only body it cuts); diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill; a diameter given with it chooses another drill) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); head?: \"ISO 4762\" | \"ISO 7380-1\" | \"ISO 10642\" with clearance (the recess the screw's head sits in) and head_gap?: length; depth?: length (from where the axis enters this body, default through this body: air gaps between bodies change nothing); type?: simple|drilled|counterbore|countersink; tip_angle?; cb_diameter?, cb_depth?, bridge? (counterbore); cs_diameter?, cs_angle? (countersink); thread_depth?; hand?: right|left; thread_class?; modeled?: bool; ease_out?: expr|standard|short, each as solid.hole's); name?. A stage the axes miss, or whose holes remove nothing, is told in the warning and the other stages still cut. Not for mesh or sheet metal bodies";
+const HELP: &str = concat!(
+    "sketch: id|name + points?: [sketch point ids] (default: every hole point of the sketch) + flip?: bool (one axis at each sketch point, perpendicular to the sketch, drilled into the stage bodies' material; flip drills the other way) | faces: [[x,y,z] | {point: [x,y,z], body?: name}] + flip?: bool (the axes of existing round holes, each picked by a point on its wall (body names the body holding it; none: any body); the series runs from them towards the stage bodies and follows them when they move; a body that holds a picked hole cannot be a stage); \
+stages: [stage] (1 to 64, drilled in this order, each body once; a stage is {body, diameter | thread | clearance, ...}: body: name (the body this stage drills, and the only body it cuts); diameter | thread (a tapped hole, drilled with the tap maker's tabulated drill; a diameter given with it chooses another drill) | clearance: \"M6\" with fit?: close|normal|loose (ISO 273); head?: \"ISO 4762\" | \"ISO 7380-1\" | \"ISO 10642\" with clearance (the recess the screw's head sits in) and head_gap?: length; depth?: length (from where the axis enters this body, default through this body: air gaps between bodies change nothing); type?: simple|drilled|counterbore|countersink; tip_angle?; cb_diameter?, cb_depth?, bridge? (counterbore); cs_diameter?, cs_angle? (countersink); thread_depth?; hand?: right|left; thread_class?; modeled?: bool; ease_out?: expr|standard|short, each as solid.hole's). A stage the axes miss, or whose holes remove nothing, is told in the warning and the other stages still cut. Not for mesh or sheet metal bodies",
+    feature_common_doc!(),
+);
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.hole_series", "Hole Series", crate::checked!("solid.hole_series", hole_series))
     .begins_edit()
@@ -203,7 +206,7 @@ fn stage(s: &Session, cmd: &str, n: usize, v: &Value) -> Result<HoleSeriesStage>
         (None, bridge) => return Err(at(format!("`bridge` {}", expr_problem(bridge)))),
     };
     // A counterbore or countersink sized to the screw's head: `head` with `clearance`.
-    let head = head_recess(s, cmd, v)?;
+    let head = head_recess(s, cmd, v, str_(v, "clearance"), None)?;
     let head_type = match &head {
         Some(HeadRecess::Counterbore(..)) => Some("counterbore"),
         Some(HeadRecess::Countersink(_)) => Some("countersink"),

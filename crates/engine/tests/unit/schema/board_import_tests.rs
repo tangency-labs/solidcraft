@@ -27,6 +27,7 @@ fn schemas_and_the_key_check_agree() {
             "representation",
             "set",
             "silkscreen",
+            "solder_mask",
             "thickness",
         ],
     );

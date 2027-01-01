@@ -8,9 +8,12 @@
 
 pub mod a_object;
 pub mod affine_fit;
+pub mod analytic_contact;
+pub mod analytic_sign;
 pub mod assert_array;
 pub mod attribute;
 pub mod axial_section;
+pub mod axial_turn;
 pub mod axis2_placement;
 pub mod certificates;
 pub mod certified;

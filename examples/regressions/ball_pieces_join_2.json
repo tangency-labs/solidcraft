@@ -1,0 +1,21 @@
+{"commands": [
+{"command": "sketch.create", "params": {"name": "PA", "plane": {"origin": [0, 0, 0], "x_dir": [0.09610755632265058, 0.9953709547790153, 0.0], "y_dir": [0, 0, 1]}}},
+{"command": "sketch.arc.three_point", "params": {"start": [0, -120], "end": [0, 120], "through": [120, 0]}},
+{"command": "sketch.line", "params": {"points": [[0, 120], [0, -120]], "infer": false}},
+{"command": "sketch.finish", "params": {}},
+{"command": "solid.revolve", "params": {"sketch": "PA", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "angle": "360 deg", "operation": "new", "body_name": "A"}},
+{"command": "sketch.create", "params": {"name": "WA", "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+{"command": "sketch.line", "params": {"points": [[0, 0], [-2.2043642384652357e-13, -1200.0], [848.5281374238568, -848.5281374238572], [1200.0, -2.9391523179536476e-13], [0, 0]], "infer": false}},
+{"command": "sketch.finish", "params": {}},
+{"command": "solid.extrude", "params": {"sketch": "WA", "distance": 1440, "operation": "cut", "targets": ["A"]}},
+{"command": "sketch.create", "params": {"name": "PB", "plane": {"origin": [0, 0, 0], "x_dir": [0.7071067811865476, 0.565685424949238, -0.42426406871192845], "y_dir": [0, 0.6, 0.8]}}},
+{"command": "sketch.arc.three_point", "params": {"start": [0, -120], "end": [0, 120], "through": [120, 0]}},
+{"command": "sketch.line", "params": {"points": [[0, 120], [0, -120]], "infer": false}},
+{"command": "sketch.finish", "params": {}},
+{"command": "solid.revolve", "params": {"sketch": "PB", "axis": {"origin": [0, 0, 0], "dir": [0, 0.6, 0.8]}, "angle": "360 deg", "operation": "new", "body_name": "B"}},
+{"command": "sketch.create", "params": {"name": "WB", "plane": {"origin": [0, 0, -600], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}},
+{"command": "sketch.line", "params": {"points": [[0, 0], [1039.2304845413264, 599.9999999999999], [-155.22844455086053, 1189.9176988356467], [-1158.3753199123605, 313.31552501900757], [0, 0]], "infer": false}},
+{"command": "sketch.finish", "params": {}},
+{"command": "solid.extrude", "params": {"sketch": "WB", "distance": 1440, "operation": "cut", "targets": ["B"]}},
+{"command": "solid.combine", "params": {"target": "A", "tools": ["B"], "operation": "join"}}
+]}

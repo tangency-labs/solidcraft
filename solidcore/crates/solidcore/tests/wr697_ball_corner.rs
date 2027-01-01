@@ -359,20 +359,44 @@ fn rounds_follow_a_three_degree_crease_in_both_supports() {
         let cos = det::cos(3.0_f64.to_radians());
         let d = 1.0 - cos;
         let u = r * d * d / (1.0 + d + (1.0 + 2.0 * d - d * d).sqrt());
+        // Each crease is a rail-limited bevel pair off any seam: its two ends are the rails'
+        // near crossings with the other round, the crossing the nearest-crossing pick takes
+        // (#14073 review), and the round-to-round edge runs between them.
+        let round = |f: FaceId| {
+            !matches!(
+                face2::surface(&b, f).unwrap().unwrap().kind(),
+                SurfaceKind::Plane(_)
+            )
+        };
         for side in [-1.0, 1.0] {
             let y = side * (0.5 + u / slope);
             for want in [
                 Point3::new(20.0 - u, y, r * cos + u),
                 Point3::new(20.0 - r * cos - u, y, u),
             ] {
-                assert!(
-                    b.vertices().ids().any(|v| {
+                let v = b
+                    .vertices()
+                    .ids()
+                    .find(|&v| {
                         solidcore::topology::vertex::point(&b, v)
                             .unwrap()
                             .distance(want)
                             <= solidcore::topology::vertex::tolerance(&b, v).unwrap()
-                    }),
-                    "reverse {reverse}: missing rail/fillet crossing {want:?}"
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("reverse {reverse}: missing rail/fillet crossing {want:?}")
+                    });
+                let mitres = solidcore::topology::vertex::edges(&b, v, None)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|&e| {
+                        let faces = edge::faces(&b, e, None).unwrap();
+                        faces.len() == 2 && faces.iter().all(|&f| round(f))
+                    })
+                    .count();
+                assert_eq!(
+                    mitres, 1,
+                    "reverse {reverse}: round-to-round edge at {want:?}"
                 );
             }
         }
