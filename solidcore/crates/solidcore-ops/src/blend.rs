@@ -12789,7 +12789,7 @@ fn blend_session(
                     .off_seams()
                     .joining(sides);
                 match crate::attempts::run("ops.session.edge_whole", || run(&mut crossed, &trim)) {
-                    Err(e) if stops(&e) => return Err(e),
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
                     Err(e) => whole = Some(e),
                     made => {
                         *crossing = crossed;
