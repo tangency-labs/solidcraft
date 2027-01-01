@@ -4,7 +4,7 @@ use cad_geom::det::DetMath;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, Result, affine, face_surface};
 use solidcraft_kernel_api::TrimmedFace;
 use solidcraft_math::{Vec3, Vec3Geom};
 
@@ -12,6 +12,8 @@ use solidcraft_math::{Vec3, Vec3Geom};
 const PLATE_TOLERANCE_MM: f64 = 1e-4;
 /// Roundoff at an exact angle limit, separate from the requested allowance.
 const ANGLE_ROUNDOFF: f64 = 32.0 * f64::EPSILON;
+/// The most a cone's rounding is allowed to be (radians): 0.00006°, less than any angle asked for.
+const MAX_CONE_ROUNDOFF: f64 = 1e-6;
 const PANELS: usize = 16;
 /// Initial panel counts along `u` and `v` for trimmed-face overhang integration, dense enough
 /// to resolve multi-ripple textured faces before adaptive refinement.
@@ -70,18 +72,11 @@ pub struct FaceReport {
 /// A mesh body or an invalid build direction, angle, tolerance or plate level.
 pub fn report_body(body: &Body, settings: Settings, plate_level: f64) -> Result<BodyReport> {
     body.require_brep("overhang measurement")?;
-    let Some(direction) = settings.direction.normalized() else {
-        return Err(KernelError::Invalid("overhang requires a finite nonzero build direction".into()));
-    };
-    if !(0.0..=90.0).contains(&settings.angle_deg) || !(0.0..=90.0).contains(&settings.angle_tolerance_deg) || !plate_level.is_finite() {
-        return Err(KernelError::Invalid("overhang requires finite angles in 0…90 degrees and a finite plate level".into()));
-    }
-    let limit = settings.effective_angle_deg().to_radians();
+    let cut = Cut::new(settings, plate_level)?;
     let mut report = BodyReport::default();
-    if limit >= std::f64::consts::FRAC_PI_2 {
+    if cut.limit >= std::f64::consts::FRAC_PI_2 {
         return Ok(report);
     }
-    let cut = Cut { direction, limit, plate_level };
     for face in 0..body.face_count() {
         match report_face(body, face, cut) {
             Ok(Some(row)) => report.faces.push(row),
@@ -100,47 +95,134 @@ struct Cut {
 }
 
 impl Cut {
+    fn new(settings: Settings, plate_level: f64) -> Result<Self> {
+        let Some(direction) = settings.direction.normalized() else {
+            return Err(KernelError::Invalid("overhang requires a finite nonzero build direction".into()));
+        };
+        if !(0.0..=90.0).contains(&settings.angle_deg) || !(0.0..=90.0).contains(&settings.angle_tolerance_deg) || !plate_level.is_finite() {
+            return Err(KernelError::Invalid("overhang requires finite angles in 0…90 degrees and a finite plate level".into()));
+        }
+        let limit = settings.effective_angle_deg().to_radians();
+        Ok(Self { direction, limit, plate_level })
+    }
+
+    fn sample(self, point: [f64; 3], normal: [f64; 3]) -> PointSample {
+        let angle = self.angle(normal);
+        let height = Vec3::new(point[0], point[1], point[2]).dot(self.direction);
+        let angle_margin = angle - (self.limit + ANGLE_ROUNDOFF);
+        let height_margin = (height - self.plate_level) - PLATE_TOLERANCE_MM;
+        PointSample { angle, height, angle_margin, height_margin }
+    }
+
     fn angle(self, normal: [f64; 3]) -> f64 {
         let n = Vec3::new(normal[0], normal[1], normal[2]);
         (-n.dot(self.direction)).det_atan2(n.cross(self.direction).len())
     }
 }
 
-fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
-    let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
-    if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + ANGLE_ROUNDOFF) {
-        return Ok(None);
-    }
-    let plane = body.face_plane_normal(face).ok().flatten();
-    if plane.is_some_and(|normal| cut.angle(normal.value) <= cut.limit + ANGLE_ROUNDOFF) {
-        return Ok(None);
-    }
-    // A full cylinder may have no proved normal cone, yet all its normals are perpendicular
-    // to its axis. The acute tilt of the axis from the build direction bounds the overhang.
-    if plane.is_none()
-        && let Some(FaceSurface::Cylinder { axis, .. }) = face_surface(body, face)
-    {
-        let axis = axis.vec();
-        let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
-        if tilt <= cut.limit + ANGLE_ROUNDOFF {
-            return Ok(None);
-        }
-    }
+/// Roundoff in the angle of a cone's wall, as an angle limit sees it. The angle comes from the rims
+/// the face runs between, whose coordinates are rounded to their own size: over a narrow wall (a
+/// chamfer's) the same rounding turns it further, by the rims' size over the wall's width.
+fn cone_roundoff(body: &Body, face: usize, axis: Vec3, half_angle: f64) -> f64 {
+    let Ok(Some([low, high])) = body.face_boundary_ends(&[face], axis) else { return ANGLE_ROUNDOFF };
+    let width = affine::distance_along(low.into(), axis.into(), high.into()).abs() / half_angle.det_cos();
+    let size = low.len().max(high.len());
+    if width > 0.0 && size.is_finite() { (ANGLE_ROUNDOFF * (1.0 + size / width)).min(MAX_CONE_ROUNDOFF) } else { ANGLE_ROUNDOFF }
+}
 
-    // A downward plane square to the build direction is either on the plate or qualifies
-    // across its whole trim, including small lips with holes.
+struct PointSample {
+    angle: f64,
+    height: f64,
+    angle_margin: f64,
+    height_margin: f64,
+}
+
+/// A surface point, classified with the same angle and plate cutoffs as the area report.
+#[derive(Debug)]
+pub struct PointReading {
+    pub angle_deg: f64,
+    pub on_build_plate: bool,
+    pub overhang: bool,
+}
+
+/// Read a point and its outward unit normal on the given exact face.
+///
+/// # Errors
+/// Invalid build settings, plate level or non-finite point or normal.
+pub fn read_point(body: &Body, face: usize, point: [f64; 3], normal: [f64; 3], settings: Settings, plate_level: f64) -> Result<PointReading> {
+    let cut = Cut::new(settings, plate_level)?;
+    let PointSample { angle, angle_margin, height_margin, .. } = cut.sample(point, normal);
+    if !(angle_margin.is_finite() && height_margin.is_finite()) {
+        return Err(KernelError::Invalid("overhang requires a finite point and normal".into()));
+    }
+    let coverage = face_coverage(body, face, cut);
+    let on_build_plate = height_margin <= 0.0 || matches!(coverage, Coverage::OnPlate);
+    let overhang = !on_build_plate && angle_margin > 0.0 && !matches!(coverage, Coverage::WithinLimit);
+    Ok(PointReading { angle_deg: angle.to_degrees() + 0.0, on_build_plate, overhang })
+}
+
+enum Coverage {
+    WithinLimit,
+    OnPlate,
+    Entire,
+    Sample,
+}
+
+/// A square face can touch the plate within its own tolerance even when the angle
+/// limit rules it out of the area report. Point readings still need that contact.
+fn face_coverage(body: &Body, face: usize, cut: Cut) -> Coverage {
+    let plane = body.face_plane_normal(face).ok().flatten();
     let square = plane
         .filter(|n| {
             let [x, y, z] = n.value;
             Vec3::new(x, y, z).cross(cut.direction).len() <= ANGLE_ROUNDOFF
         })
         .and_then(|_| body.face_square_level(face, cut.direction, Vec3::ZERO).ok().flatten());
-    if let Some(square) = square
-        && square.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(square.tolerance)
-    {
-        return Ok(None);
+    if square.as_ref().is_some_and(|s| s.level - cut.plate_level <= PLATE_TOLERANCE_MM.max(s.tolerance)) {
+        return Coverage::OnPlate;
     }
-    let full_area = square.and_then(|_| body.face_area(face).ok().flatten());
+
+    let surface = face_surface(body, face);
+    // A cone at the limit is at it all over: it is compared once, by its own angle. Its samples
+    // scatter about the limit by the same rounding, so some of them would count (#41974).
+    let roundoff = match surface {
+        Some(FaceSurface::Cone { axis, half_angle, .. }) => cone_roundoff(body, face, axis.vec(), half_angle),
+        _ => ANGLE_ROUNDOFF,
+    };
+    let bounds = body.face_normal_angle_interval_on_rounds(face, cut.direction).ok().flatten();
+    if bounds.is_some_and(|[_, high]| high <= std::f64::consts::FRAC_PI_2 + cut.limit + roundoff) {
+        return Coverage::WithinLimit;
+    }
+    if plane.is_some_and(|normal| cut.angle(normal.value) <= cut.limit + ANGLE_ROUNDOFF) {
+        return Coverage::WithinLimit;
+    }
+    // A full cylinder may have no proved normal cone, yet all its normals are perpendicular
+    // to its axis. The acute tilt of the axis from the build direction bounds the overhang; a
+    // cone's normals lean out of that by its half angle.
+    let wall = match surface {
+        Some(FaceSurface::Cylinder { axis, .. }) => Some((axis.vec(), 0.0)),
+        Some(FaceSurface::Cone { axis, half_angle, .. }) => Some((axis.vec(), half_angle)),
+        _ => None,
+    };
+    if plane.is_none()
+        && let Some((axis, half_angle)) = wall
+    {
+        let tilt = axis.cross(cut.direction).len().det_atan2(axis.dot(cut.direction).abs());
+        if tilt + half_angle <= cut.limit + roundoff {
+            return Coverage::WithinLimit;
+        }
+    }
+
+    // A square plane past the angle limit qualifies across its whole trim.
+    if square.is_some() { Coverage::Entire } else { Coverage::Sample }
+}
+
+fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option<FaceReport>, ()> {
+    let full_area = match face_coverage(body, face, cut) {
+        Coverage::WithinLimit | Coverage::OnPlate => return Ok(None),
+        Coverage::Entire => body.face_area(face).ok().flatten(),
+        Coverage::Sample => None,
+    };
     let measurement = body.with_trimmed_face(face, |surface| {
         let mut samples = Samples::default();
         let area = if let Some(area) = full_area {
@@ -176,8 +258,15 @@ fn report_face(body: &Body, face: usize, cut: Cut) -> std::result::Result<Option
         if full_area.is_none()
             && let Some(boundary) = surface.boundary_samples(PANELS as u16)
         {
-            for uv in boundary {
-                let _ = samples.eval(surface, cut, uv);
+            // Just inside the box too: a trim can end on a pole, where the normal is rounding alone
+            // and can point the wrong way (#41971).
+            let [[u0, u1], [v0, v1]] = surface.uv_bounds();
+            // A point clearly outside the box, as on a trim a whole turn off, is left out.
+            let near = |value: f64, lo: f64, hi: f64| (value.clamp(lo, hi) - value).abs() <= (hi - lo) * 1e-6;
+            for [u, v] in boundary {
+                if near(u, u0, u1) && near(v, v0, v1) {
+                    let _ = samples.eval(surface, cut, [inside(u, u0, u1), inside(v, v0, v1)]);
+                }
             }
         }
         let mut steepest = samples.steepest?;
@@ -226,11 +315,8 @@ struct Eval {
 impl Sample {
     fn qualified(surface: &dyn TrimmedFace, cut: Cut, uv: [f64; 2]) -> Option<(Option<Self>, Eval)> {
         let value = surface.sample(uv)?;
-        let angle = cut.angle(value.normal);
         let p = value.point;
-        let height = Vec3::new(p[0], p[1], p[2]).dot(cut.direction);
-        let angle_margin = angle - (cut.limit + ANGLE_ROUNDOFF);
-        let height_margin = (height - cut.plate_level) - PLATE_TOLERANCE_MM;
+        let PointSample { angle, height, angle_margin, height_margin } = cut.sample(p, value.normal);
         let passes = angle_margin > 0.0 && height_margin > 0.0;
         let margin = angle_margin.min(height_margin);
         if !(value.jacobian.is_finite() && margin.is_finite()) {
@@ -629,7 +715,7 @@ fn find_v_crossing(eval_at: &mut impl FnMut(f64) -> Option<Eval>, mut a: (f64, E
 #[cfg(test)]
 mod tests {
     use cad_geom::det::DetMath;
-    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, transform_matrix};
+    use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder, extrude, fillet, sphere, transform_matrix};
     use solidcraft_math::{Loop2, Plane, Region2, Seg2, Vec2, Vec2Geom};
 
     use super::*;
@@ -645,6 +731,23 @@ mod tests {
             let report = report_body(&body, Settings { angle_tolerance_deg: tolerance, ..DEFAULTS }, 0.0)?;
             assert!(report.unchecked_faces.is_empty(), "{report:?}");
             assert_eq!(report.faces.len(), expected, "slope {slope}, tolerance {tolerance}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn square_face_contact_survives_an_inclusive_angle_limit() -> Result<()> {
+        let plate = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 2.0))?;
+        let lifted = report_body(&plate, DEFAULTS, -1.0)?;
+        assert_eq!(lifted.faces.len(), 1);
+        let underside = lifted.faces[0].face;
+        for (angle_deg, angle_tolerance_deg) in [(45.0, 0.0), (90.0, 0.0), (89.0, 1.0)] {
+            let settings = Settings { angle_deg, angle_tolerance_deg, ..DEFAULTS };
+            // Check the face classification directly: the point's own height band can mask a missed contact.
+            assert!(matches!(face_coverage(&plate, underside, Cut::new(settings, 0.0)?), Coverage::OnPlate));
+            let off = read_point(&plate, underside, [5.0, 5.0, 0.0], [0.0, 0.0, -1.0], settings, -1.0)?;
+            assert!(!off.on_build_plate);
+            assert_eq!(off.overhang, angle_deg + angle_tolerance_deg < 90.0);
         }
         Ok(())
     }
@@ -702,6 +805,49 @@ mod tests {
         assert!(under.unchecked_faces.is_empty(), "{under:?}");
         let [row] = under.faces.as_slice() else { panic!("expected the round alone in {under:?}") };
         assert!((row.area_mm2 - 85.208).abs() < 0.01, "{row:?}");
+        Ok(())
+    }
+
+    /// All faces of `body` are checked, and the steepest point of them all is at `angle` degrees
+    /// and height `z`.
+    fn steepest_is(body: &Body, plate_level: f64, angle: f64, z: f64, what: &str) -> Result<()> {
+        let report = report_body(body, DEFAULTS, plate_level)?;
+        assert!(report.unchecked_faces.is_empty(), "{what}: {report:?}");
+        let row = report.faces.iter().max_by(|a, b| a.steepest_angle_deg.total_cmp(&b.steepest_angle_deg)).expect("an overhang");
+        assert!((row.steepest_angle_deg - angle).abs() < 0.01, "{what}: {row:?}, expected {angle}");
+        assert!((row.steepest_point_mm[2] - z).abs() < 0.01, "{what}: {row:?}, expected z = {z}");
+        Ok(())
+    }
+
+    /// #41971: a ball sunk to its centre in a box, `offset` from the box's side: only what stands
+    /// out of the side below the box's top faces down. Its lowest point is the steepest one, not
+    /// the top of the ball, which faces up.
+    #[test]
+    fn a_ball_standing_out_of_a_boxs_side_is_steepest_at_its_lowest_point() -> Result<()> {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0))?;
+        for (radius, offset) in [(4.0, 1.0), (5.0, 2.0), (6.0, 4.0), (7.0, 3.0), (8.0, 5.0), (8.0, 2.0), (9.0, 1.0), (9.0, 6.0)] {
+            let ball = sphere(Vec3::new(20.0 - offset, 10.0, 10.0), radius)?;
+            let body = boolean(&block, &ball, BoolOp::Union)?.expect("one body");
+            let angle = (offset / radius).det_acos();
+            steepest_is(&body, 0.0, angle.to_degrees(), 10.0 - radius * angle.det_sin(), &format!("radius {radius}, offset {offset}"))?;
+        }
+        Ok(())
+    }
+
+    /// #41971: a ball at the origin with a flat base is steepest at the base's rim. A whole ball
+    /// is still steepest at its bottom, which faces straight down.
+    #[test]
+    fn a_ball_with_a_flat_base_is_steepest_at_the_bases_rim() -> Result<()> {
+        for radius in [4.0, 5.0, 6.0, 7.0, 8.0, 10.0, 12.0, 15.0] {
+            let ball = sphere(Vec3::ZERO, radius)?;
+            for share in [0.75_f64, 0.9] {
+                let base = -share * radius;
+                let below = box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, base))?;
+                let body = boolean(&ball, &below, BoolOp::Cut)?.expect("a ball with a flat base");
+                steepest_is(&body, base, share.det_asin().to_degrees(), base, &format!("radius {radius}, base at {base}"))?;
+            }
+            steepest_is(&ball, -radius - 1.0, 90.0, -radius, &format!("whole ball, radius {radius}"))?;
+        }
         Ok(())
     }
 

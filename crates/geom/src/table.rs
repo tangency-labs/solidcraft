@@ -21,14 +21,15 @@
 //!   cell and keeps the value it replaces; an empty one is a blank cell.
 //! - The outline is drawn `outline_line_mm` wide and the lines between cells `cell_line_mm`, each
 //!   centred on its edge, and a cell's text is padded from the inner edge of its lines, as in a
-//!   title block.
+//!   title block, by the table's own two paddings.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::Aabb2;
-use crate::cell::{self, Content, HAlign, PADDING_MM, Part, Source, Warning, check_text, is_snake_case};
+use crate::cell::{self, CellAlign, Content, HAlign, PADDING_MM, PaperText, Part, Source, Warning, check_text, is_snake_case};
 use crate::paper::{Group, Item, MAX_COORDINATE_MM, MAX_LINE_MM, MAX_SIDE_MM, ObjectKind};
 use cad_values::{Loop2, Seg2, Vec2};
 
@@ -46,6 +47,7 @@ const MAX_KEY_BYTES: usize = 256;
 /// The longest row key: room for a parts list's deepest row, which names 65 members.
 const MAX_ROW_KEY_BYTES: usize = 2048;
 const MAX_ROW_HEIGHT_MM: f64 = 1000.0;
+const MAX_PADDING_MM: f64 = 100.0;
 /// The row field that says how many balloons point at a parts list's row: for its editor alone, so
 /// no printed column reads it.
 pub const BALLOONED: &str = "ballooned";
@@ -60,6 +62,14 @@ pub struct Table {
     /// The least height of a row, the heading's too: a row with more lines grows.
     #[serde(default = "default_row_height")]
     pub row_height_mm: f64,
+    /// Between a cell's text and the lines at its left and right. Saved only when it isn't
+    /// [`PADDING_MM`].
+    #[serde(default = "default_padding", skip_serializing_if = "is_default_padding")]
+    pub padding_horizontal_mm: f64,
+    /// Between a cell's text and the lines above and below it, saved as the horizontal one: a row its
+    /// height leaves less for grows.
+    #[serde(default = "default_padding", skip_serializing_if = "is_default_padding")]
+    pub padding_vertical_mm: f64,
     /// The cap height of its text.
     pub cap_mm: f64,
     pub outline_line_mm: f64,
@@ -74,21 +84,32 @@ fn default_row_height() -> f64 {
     7.0
 }
 
+fn default_padding() -> f64 {
+    PADDING_MM
+}
+
+fn is_default_padding(mm: &f64) -> bool {
+    *mm == PADDING_MM
+}
+
 /// One column: its heading and what each of its cells shows.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Column {
     /// Snake case, and no other column of the table has it: overrides and filters name it.
     pub name: String,
-    pub heading: String,
+    /// Typed, or a built-in message: `drawing.paper.heading.<the column's name>` in a new table.
+    pub heading: PaperText,
     /// Read against each row: its fields (`{"field": {"source": "row", "key": "part_number"}}`) and
     /// text.
     pub content: Content,
     /// None: as wide as its widest line.
     #[serde(default)]
     pub width_mm: Option<f64>,
+    /// Where its heading and its cells sit across their boxes: words at the start side in the
+    /// built-in tables (#22084), numbers at a side of the paper; left when not given.
     #[serde(default)]
-    pub align: HAlign,
+    pub align: CellAlign,
     /// On paper. Saved only when it isn't.
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub printed: bool,
@@ -264,13 +285,15 @@ impl Table {
         let height = self.row_height_mm;
         require(height > 0.0 && height <= MAX_ROW_HEIGHT_MM, "a row's height is above 0 and at most 1000 mm")?;
         require(self.cap_mm > 0.0 && self.cap_mm <= height, "the text's cap height is above 0 and at most a row's height")?;
+        let paddings = [self.padding_horizontal_mm, self.padding_vertical_mm];
+        require(paddings.into_iter().all(|mm| (0.0..=MAX_PADDING_MM).contains(&mm)), "a cell's padding is at least 0 and at most 100 mm")?;
         let lines = [self.outline_line_mm, self.cell_line_mm];
         require(lines.into_iter().all(|line| line > 0.0 && line <= MAX_LINE_MM), "a table's lines are above 0 and at most 10 mm wide")?;
         let mut budget = Budget(0);
         for (i, column) in self.columns.iter().enumerate() {
             require(is_snake_case(&column.name), "a column's name is snake case and at most 64 characters")?;
             require(self.columns.iter().take(i).all(|other| other.name != column.name), "no two columns have the same name")?;
-            cell::check_label(&column.heading).map_err(cell_rule)?;
+            column.heading.check().map_err(cell_rule)?;
             column.content.validate().map_err(cell_rule)?;
             for part in &column.content.0 {
                 match part {
@@ -283,10 +306,10 @@ impl Table {
                     }
                 }
             }
-            budget.add(&column.heading)?;
+            budget.count(column.heading.saved_bytes())?;
             if let Some(width) = column.width_mm {
                 // Wider than its padding and the widest line on its sides, so its text has room.
-                let room = width > 2.0 * PADDING_MM + self.outline_line_mm.max(self.cell_line_mm);
+                let room = width > 2.0 * self.padding_horizontal_mm + self.outline_line_mm.max(self.cell_line_mm);
                 require(room && width <= MAX_SIDE_MM, "a column's width leaves room for its text and is at most 5000 mm")?;
             }
         }
@@ -310,8 +333,30 @@ impl Table {
 
     /// The table with the right end of its heading's outer edge at `corner` (its top right with the
     /// heading at the top, its bottom right with the heading at the bottom), showing the rows the
-    /// filter lets through. `measure(text, cap_mm)` is the width of one line of text.
-    pub fn layout(&self, rows: &[Row], corner: Vec2, measure: &dyn Fn(&str, f64) -> f64) -> Result<TableLayout> {
+    /// filter lets through. `measure(text, cap_mm)` is the width of one line of text, and
+    /// `words(heading)` what a heading prints: a built-in one in the drawing's language. A column
+    /// at its start or end sits at the left, as in a left-to-right drawing: a drawing's own table is
+    /// laid out by [`Table::layout_in`], which knows its direction.
+    pub fn layout(
+        &self,
+        rows: &[Row],
+        corner: Vec2,
+        measure: &dyn Fn(&str, f64) -> f64,
+        words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+    ) -> Result<TableLayout> {
+        self.layout_in(rows, corner, measure, words, false)
+    }
+
+    /// [`Table::layout`] in a drawing whose words run right to left or not (#22084): a column at its
+    /// start or end sits by `right_to_left` ([`CellAlign::on_paper`]).
+    pub fn layout_in(
+        &self,
+        rows: &[Row],
+        corner: Vec2,
+        measure: &dyn Fn(&str, f64) -> f64,
+        words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+        right_to_left: bool,
+    ) -> Result<TableLayout> {
         let mut budget = self.check()?;
         require(rows.len() <= MAX_ROWS, "a table lists at most 10,000 rows")?;
         let on_paper = |p: Vec2| p.x.abs() <= MAX_COORDINATE_MM && p.y.abs() <= MAX_COORDINATE_MM;
@@ -328,6 +373,8 @@ impl Table {
         }
         let shown = self.shown(rows, &mut budget)?;
         let columns: Vec<&Column> = self.columns.iter().filter(|c| c.printed).collect();
+        // What each printed heading prints, worked out once for its width and its lines.
+        let headings: Vec<Cow<'_, str>> = columns.iter().map(|c| words(&c.heading)).collect();
         let width = |text: &str| {
             let w = measure(text, self.cap_mm);
             require(w.is_finite() && w >= 0.0, "a measured text is finite and at least 0 mm wide").map(|()| w)
@@ -341,13 +388,13 @@ impl Table {
             let w = match column.width_mm {
                 Some(w) => w,
                 None => {
-                    let texts =
-                        std::iter::once(column.heading.as_str()).chain(shown.iter().filter_map(|(_, cells)| cells.get(i).map(|c| c.text.as_str())));
+                    let heading = headings.get(i).map(|h| &**h);
+                    let texts = heading.into_iter().chain(shown.iter().filter_map(|(_, cells)| cells.get(i).map(|c| c.text.as_str())));
                     let mut widest = 0.0f64;
                     for line in texts.flat_map(|t| t.split('\n')) {
                         widest = widest.max(width(line)?);
                     }
-                    widest + 2.0 * PADDING_MM + left + right
+                    widest + 2.0 * self.padding_horizontal_mm + left + right
                 }
             };
             edges.push((x, x + w));
@@ -357,13 +404,13 @@ impl Table {
         // Each row's lines, from the heading, wrapped to its column.
         let pitch = self.cap_mm * LINE_PITCH;
         let mut wrapped: Vec<Vec<(Vec<String>, bool)>> = Vec::with_capacity(shown.len() + 1);
-        let heading: Vec<&str> = columns.iter().map(|c| c.heading.as_str()).collect();
+        let heading: Vec<&str> = headings.iter().map(|h| &**h).collect();
         for texts in std::iter::once(heading).chain(shown.iter().map(|(_, cells)| cells.iter().map(|c| c.text.as_str()).collect())) {
             let mut cells = Vec::with_capacity(texts.len());
             for (i, text) in texts.into_iter().enumerate() {
                 let ((x0, x1), (left, right)) = (edges.get(i).copied().unwrap_or_default(), insets.get(i).copied().unwrap_or_default());
                 let fitted = columns.get(i).is_some_and(|c| c.width_mm.is_none());
-                let room = x1 - x0 - left - right - 2.0 * PADDING_MM;
+                let room = x1 - x0 - left - right - 2.0 * self.padding_horizontal_mm;
                 cells.push(if fitted { (lines_of(text), false) } else { wrap(text, room, &width)? });
             }
             wrapped.push(cells);
@@ -378,7 +425,7 @@ impl Table {
         let mut heights = vec![0.0; wrapped.len()];
         for (place, &r) in order.iter().enumerate() {
             let lines = wrapped.get(r).map_or(1, |cells| cells.iter().map(|(l, _)| l.len()).max().unwrap_or(1).max(1));
-            let needed = self.cap_mm + (lines - 1) as f64 * pitch + 2.0 * PADDING_MM + half(place == 0) + half(place == last);
+            let needed = self.cap_mm + (lines - 1) as f64 * pitch + 2.0 * self.padding_vertical_mm + half(place == 0) + half(place == last);
             if let Some(h) = heights.get_mut(r) {
                 *h = self.row_height_mm.max(needed);
             }
@@ -395,21 +442,20 @@ impl Table {
             let (above, below) = (half(place == 0), half(place == last));
             let mut cells = Vec::with_capacity(columns.len());
             for (i, column) in columns.iter().enumerate() {
+                let align = column.align.on_paper(right_to_left);
                 let ((x0, x1), (left, right)) = (edges.get(i).copied().unwrap_or_default(), insets.get(i).copied().unwrap_or_default());
                 let cell_rect = Aabb2 { min: Vec2::new(outline.min.x + x0, rect.min.y), max: Vec2::new(outline.min.x + x1, rect.max.y) };
-                let inside = Aabb2 { min: cell_rect.min + Vec2::new(left, below), max: cell_rect.max - Vec2::new(right, above) };
+                // Inside its lines, then inside its padding. A fitted column with nothing in it is only as wide as
+                // those, and rounding may not turn either box inside out.
+                let inside = cell_rect.inset(Vec2::new(left, below), Vec2::new(right, above));
                 let (texts, too_wide) = wrapped.get_mut(r).and_then(|cells| cells.get_mut(i)).map(std::mem::take).unwrap_or_default();
+                let padding = Vec2::new(self.padding_horizontal_mm, self.padding_vertical_mm);
+                let value_box = inside.inset(padding, padding);
                 let (at, height) =
-                    cell::place_lines(cell::value_box(inside, None), texts.len(), self.cap_mm, pitch, column.align, false).map_err(cell_rule)?;
+                    cell::place_lines_over(value_box, texts.len(), self.cap_mm, pitch, align, false, self.padding_vertical_mm).map_err(cell_rule)?;
                 let lines = texts.into_iter().enumerate().map(|(k, text)| Line { at: at - Vec2::new(0.0, k as f64 * pitch), text }).collect();
                 let replaced = r.checked_sub(1).and_then(|s| shown.get(s)).and_then(|(_, cells)| cells.get(i)).and_then(|c| c.replaced.clone());
-                cells.push(CellLayout {
-                    rect: cell_rect,
-                    lines,
-                    align: column.align,
-                    replaced,
-                    warning: if too_wide { Some(Warning::Width) } else { height },
-                });
+                cells.push(CellLayout { rect: cell_rect, lines, align, replaced, warning: if too_wide { Some(Warning::Width) } else { height } });
             }
             let key = r.checked_sub(1).and_then(|s| shown.get(s)).map(|(row, _)| row.key.clone());
             if let Some(slot) = placed.get_mut(r) {
@@ -420,6 +466,51 @@ impl Table {
         let mut placed = placed.into_iter().flatten();
         let heading = placed.next().ok_or(Invalid("a table has a heading"))?;
         Ok(TableLayout { outline, outline_line_mm: self.outline_line_mm, cell_line_mm: self.cell_line_mm, heading, rows: placed.collect() })
+    }
+
+    /// This table with room for its built-in headings, whose words the drawing's language decides (#22084): what a
+    /// heading's longest word needs more than its column has, the widest column gives, down to half its width and no less
+    /// than its own heading needs, so the table keeps its size as long as it can. Words that fit wrap in the width there
+    /// is. Only a column that still has the width it has in `made`, the table as it was made, grows or gives: one set to
+    /// another width, or with a typed heading, stays as it is.
+    pub fn with_room_for_headings(
+        &self,
+        made: &Table,
+        measure: &dyn Fn(&str, f64) -> f64,
+        words: &dyn Fn(&PaperText) -> Cow<'_, str>,
+    ) -> Cow<'_, Table> {
+        let printed: Vec<usize> = self.columns.iter().enumerate().filter(|(_, c)| c.printed).map(|(i, _)| i).collect();
+        let as_made = |column: &Column| made.columns.iter().any(|own| own.name == column.name && own.width_mm == column.width_mm);
+        // Each printed column that may change: which it is, its width, and what its heading needs. A hair more than
+        // that, so that rounding doesn't make a word too wide for the room it gets.
+        let own: Vec<(usize, f64, f64)> = printed
+            .iter()
+            .zip(self.insets(printed.len()))
+            .filter_map(|(&i, (left, right))| {
+                let column = self.columns.get(i).filter(|column| as_made(column) && column.heading.typed_text().is_none())?;
+                let heading = words(&column.heading);
+                let widest = words_of(&heading).map(|word| measure(word, self.cap_mm)).filter(|w| w.is_finite()).fold(0.0, f64::max);
+                Some((i, column.width_mm?, widest + 2.0 * self.padding_horizontal_mm + left + right + 1e-9))
+            })
+            .collect();
+        let more: f64 = own.iter().map(|(_, width, need)| (need - width).max(0.0)).sum();
+        if more <= 0.0 {
+            return Cow::Borrowed(self);
+        }
+        let mut table = self.clone();
+        let widest = own.iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, ..)| *i);
+        for (i, width, need) in own {
+            let gives = if widest == Some(i) { more.min((width - need.max(width / 2.0)).max(0.0)) } else { 0.0 };
+            if let Some(column) = table.columns.get_mut(i) {
+                column.width_mm = Some(width.max(need) - gives);
+            }
+        }
+        Cow::Owned(table)
+    }
+
+    /// The ones of `rows` the table shows, in order: those its filter lets through.
+    pub fn rows_shown<'r>(&self, rows: &'r [Row]) -> Result<Vec<&'r Row>> {
+        Ok(self.shown(rows, &mut Budget(0))?.into_iter().map(|(row, _)| row).collect())
     }
 
     /// The rows the filter lets through, in order, each with its printed cells' text (the filters
@@ -501,6 +592,11 @@ fn lines_of(text: &str) -> Vec<String> {
     if text.is_empty() { Vec::new() } else { text.split('\n').map(str::to_string).collect() }
 }
 
+/// The pieces of `text` that stay on one line: a line ends only between two of them.
+fn words_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+}
+
 /// `text`'s lines in a box `room` wide, and whether a word is wider than the box (shown whole). A
 /// line that fits is kept as written; one that doesn't is broken between words where the next
 /// word would pass the box's right side, runs of spaces between them kept as one.
@@ -512,7 +608,7 @@ fn wrap(text: &str, room: f64, width: &dyn Fn(&str) -> Result<f64>) -> Result<(V
             continue;
         }
         let mut line = String::new();
-        for word in paragraph.split_whitespace() {
+        for word in words_of(&paragraph) {
             let tried = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
             if line.is_empty() || width(&tried)? <= room {
                 line = tried;

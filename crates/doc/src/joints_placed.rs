@@ -30,7 +30,7 @@
 //! stand in a pose of their own. A rigid occurrence anywhere on the way shows what is below it
 //! as its linked design was saved.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -240,40 +240,109 @@ impl<'a> Worlds<'a> {
 
     /// Does the design have an occurrence `occurrence`?
     pub(crate) fn has(&self, occurrence: u64) -> bool {
-        self.index.at.contains_key(&occurrence)
+        self.index.at(occurrence).is_some()
+    }
+
+    /// The outermost occurrence of `group` that `occurrence` is inside, or `occurrence` itself
+    /// when it is inside none of them.
+    pub(crate) fn outermost(&self, occurrence: u64, group: &[u64]) -> u64 {
+        self.index.chain(occurrence).iter().map(|o| o.id).find(|id| group.contains(id)).unwrap_or(occurrence)
+    }
+}
+
+/// Positions in a list by a key, in order of key and then of position.
+pub(super) fn by_key(keys: impl Iterator<Item = (u64, usize)>) -> Vec<(u64, usize)> {
+    let mut list: Vec<(u64, usize)> = keys.collect();
+    #[cfg(test)]
+    tests::INDEXED.with(|indexed| indexed.set(indexed.get() + list.len()));
+    list.sort_unstable();
+    list
+}
+
+/// The first position `list` ([`by_key`]) has for `key`.
+pub(super) fn first_of(list: &[(u64, usize)], key: u64) -> Option<usize> {
+    let at = list.partition_point(|(k, _)| *k < key);
+    list.get(at).filter(|(k, _)| *k == key).map(|(_, position)| *position)
+}
+
+/// Where a design's occurrences are in its list, by id. A list in order of id, as occurrences are
+/// made, is searched itself: nothing is made for each occurrence.
+pub(super) struct ById {
+    /// For a list in another order.
+    sorted: Option<Vec<(u64, usize)>>,
+}
+
+impl ById {
+    pub(super) fn of(occurrences: &[Occurrence]) -> Self {
+        let in_order = occurrences.is_sorted_by_key(|o| o.id);
+        ById { sorted: (!in_order).then(|| by_key(occurrences.iter().enumerate().map(|(at, o)| (o.id, at)))) }
+    }
+
+    /// The first of `occurrences`, the list this was made of, with the id `id`.
+    pub(super) fn first(&self, occurrences: &[Occurrence], id: u64) -> Option<usize> {
+        match &self.sorted {
+            Some(list) => first_of(list, id),
+            None => {
+                let at = occurrences.partition_point(|o| o.id < id);
+                occurrences.get(at).filter(|o| o.id == id).map(|_| at)
+            }
+        }
+    }
+
+    /// The last of `occurrences`, the list this was made of, with the id `id`.
+    pub(super) fn last(&self, occurrences: &[Occurrence], id: u64) -> Option<usize> {
+        match &self.sorted {
+            Some(list) => {
+                let at = list.partition_point(|(k, _)| *k <= id).checked_sub(1)?;
+                list.get(at).filter(|(k, _)| *k == id).map(|(_, position)| *position)
+            }
+            None => {
+                let at = occurrences.partition_point(|o| o.id <= id).checked_sub(1)?;
+                occurrences.get(at).filter(|o| o.id == id).map(|_| at)
+            }
+        }
     }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
-/// needs looked up, where searching the design for each would cost the design every time.
+/// needs looked up, where searching the design for each would cost the design every time. Where an
+/// id or a component comes more than once in its occurrences, the first one is found: the one
+/// `first_chain`'s own searches find.
 struct Index<'a> {
-    at: HashMap<u64, &'a Occurrence>,
-    first: HashMap<u64, &'a Occurrence>,
+    occurrences: &'a [Occurrence],
+    ids: ById,
+    /// By component, made when a walk first goes up from an occurrence inside another component.
+    components: OnceCell<Vec<(u64, usize)>>,
 }
 
 impl<'a> Index<'a> {
-    /// The lookups for `doc`. Where an id or a component comes more than once in its occurrences,
-    /// the first one is kept: the one `first_chain`'s own searches find.
+    /// The lookups for `doc`.
     fn of(doc: &'a Document) -> Self {
-        let (mut at, mut first) = (HashMap::new(), HashMap::new());
-        for o in &doc.occurrences {
-            at.entry(o.id).or_insert(o);
-            first.entry(o.component).or_insert(o);
-        }
-        Index { at, first }
+        Index { occurrences: &doc.occurrences, ids: ById::of(&doc.occurrences), components: OnceCell::new() }
+    }
+
+    /// The occurrence with the id `id`.
+    fn at(&self, id: u64) -> Option<&'a Occurrence> {
+        self.occurrences.get(self.ids.first(self.occurrences, id)?)
+    }
+
+    /// The first occurrence of `component`.
+    fn first(&self, component: u64) -> Option<&'a Occurrence> {
+        let list = self.components.get_or_init(|| by_key(self.occurrences.iter().enumerate().map(|(at, o)| (o.component, at))));
+        self.occurrences.get(first_of(list, component)?)
     }
 
     /// [`first_chain`], looked up.
     fn chain(&self, occurrence: u64) -> Vec<&'a Occurrence> {
         let mut chain = Vec::new();
-        let mut cur = self.at.get(&occurrence).copied();
+        let mut cur = self.at(occurrence);
         for _ in 0..=MAX_PLACEMENT_DEPTH {
             let Some(o) = cur else { break };
             chain.push(o);
             if o.parent == 0 {
                 break;
             }
-            cur = self.first.get(&o.parent).copied();
+            cur = self.first(o.parent);
         }
         chain.reverse();
         chain
@@ -285,7 +354,7 @@ impl<'a> Index<'a> {
     /// the linked design reaches it. `None` when `inner` is not inside `top`.
     fn way_through(&self, top: &Occurrence, through: &[u64], inner: u64) -> Option<Vec<u64>> {
         let mut way = Vec::new();
-        let mut cur = self.at.get(&inner).copied()?;
+        let mut cur = self.at(inner)?;
         for _ in 0..=MAX_PLACEMENT_DEPTH {
             way.push(cur.id);
             if cur.parent == top.component {
@@ -295,10 +364,10 @@ impl<'a> Index<'a> {
             if cur.parent == 0 {
                 return None;
             }
-            let named = through.iter().filter_map(|id| self.at.get(id).copied()).find(|o| o.component == cur.parent);
+            let named = through.iter().filter_map(|id| self.at(*id)).find(|o| o.component == cur.parent);
             cur = match named {
                 Some(o) => o,
-                None => self.first.get(&cur.parent).copied()?,
+                None => self.first(cur.parent)?,
             };
         }
         None
@@ -310,7 +379,7 @@ impl<'a> Index<'a> {
     /// world shows that copy there.
     fn shown_chain(&self, top: &Occurrence, through: &[u64], inner: u64) -> Option<Vec<&'a Occurrence>> {
         let way = self.way_through(top, through, inner)?;
-        let below = way.iter().map(|id| self.at.get(id).copied()).collect::<Option<Vec<_>>>()?;
+        let below = way.iter().map(|id| self.at(*id)).collect::<Option<Vec<_>>>()?;
         let mut chain = self.chain(top.id);
         chain.extend(below);
         Some(chain)
@@ -321,13 +390,13 @@ impl<'a> Index<'a> {
     /// to the next.
     fn down(&self, poses: Option<&Poses>, top: &Occurrence, inside: &[u64], from: usize) -> Option<Mat> {
         let mut component = match from.checked_sub(1) {
-            Some(i) => self.at.get(inside.get(i)?)?.component,
+            Some(i) => self.at(*inside.get(i)?)?.component,
             None => top.component,
         };
         let mut path: Vec<u64> = std::iter::once(top.id).chain(inside.get(..from)?.iter().copied()).collect();
         let mut m = IDENTITY;
         for id in inside.get(from..)? {
-            let x = self.at.get(id).filter(|x| x.parent == component)?;
+            let x = self.at(*id).filter(|x| x.parent == component)?;
             path.push(*id);
             m = mat_mul(&m, &poses.map_or(x.transform, |p| p.local(&path, x)));
             component = x.component;
@@ -338,7 +407,7 @@ impl<'a> Index<'a> {
     /// [`occurrence_world_as_designed`], looked up: the same walk, so the same product.
     fn designed(&self, occurrence: u64) -> Mat {
         let mut m = IDENTITY;
-        let mut cur = self.at.get(&occurrence).copied();
+        let mut cur = self.at(occurrence);
         #[cfg(test)]
         tests::PROBES.with(|probes| probes.set(probes.get() + 1));
         for _ in 0..1000 {
@@ -347,7 +416,7 @@ impl<'a> Index<'a> {
             if o.parent == 0 {
                 break;
             }
-            cur = self.first.get(&o.parent).copied();
+            cur = self.first(o.parent);
             #[cfg(test)]
             tests::PROBES.with(|probes| probes.set(probes.get() + 1));
         }
@@ -449,7 +518,7 @@ impl Document {
             .poses
             .iter()
             .filter_map(|pose| {
-                let top = index.at.get(&pose.occurrence).copied()?;
+                let top = index.at(pose.occurrence)?;
                 Some(index.shown_chain(top, &pose.through, pose.inner)?.iter().map(|o| o.id).collect())
             })
             .collect()
@@ -463,7 +532,7 @@ impl Document {
         let index = Index::of(self);
         let mut out = Vec::with_capacity(self.assembly.poses.len());
         for pose in &self.assembly.poses {
-            let Some(top) = index.at.get(&pose.occurrence).copied() else { continue };
+            let Some(top) = index.at(pose.occurrence) else { continue };
             let Some(chain) = index.shown_chain(top, &pose.through, pose.inner) else { continue };
             out.push(PlacedCopy { occurrence: pose.occurrence, through: pose.through.clone(), inner: pose.inner, world: poses.along(&chain) });
         }
@@ -494,14 +563,14 @@ impl Document {
             placed
                 .iter()
                 .filter_map(|copy| {
-                    let top = index.at.get(&copy.occurrence).copied()?;
+                    let top = index.at(copy.occurrence)?;
                     let way = index.way_through(top, &copy.through, copy.inner)?;
                     let (_, above) = way.split_last()?;
                     let mut path = vec![top.id];
                     let above = above
                         .iter()
                         .map(|id| {
-                            let x = index.at.get(id).copied()?;
+                            let x = index.at(*id)?;
                             let under: Vec<u64> = path.iter().skip(1).copied().filter(|on_way| copy.through.contains(on_way)).collect();
                             path.push(*id);
                             Some((*id, under, poses.as_ref().map_or(x.transform, |poses| poses.local(&path, x))))
@@ -591,19 +660,41 @@ impl Document {
     /// its own occurrence. `None` for a side whose geometry is gone, and for one on a second
     /// place of what a flexible occurrence's joints move, which no solve can follow.
     pub fn sides_as_solved(&self, st: &ModelState, sides: &[&JointOrigin]) -> Vec<Option<JointOrigin>> {
-        let own = |side: &JointOrigin| Some(JointOrigin::new(side.occurrence, frame_snap(&super::resolve_origin(self, st, side).ok()?)));
+        self.sides_as_solved_with_reason(st, sides)
+            .into_iter()
+            .map(|side| match side {
+                SolvedSide::Resolved(origin) => Some(origin),
+                SolvedSide::Elsewhere | SolvedSide::NotFound => None,
+            })
+            .collect()
+    }
+
+    /// Like [`Self::sides_as_solved`], distinguishing a side on a second place of what a flexible
+    /// occurrence's joints move from a side whose geometry or placement cannot be found.
+    pub fn sides_as_solved_with_reason(&self, st: &ModelState, sides: &[&JointOrigin]) -> Vec<SolvedSide> {
+        let own = |side: &JointOrigin| match super::resolve_origin(self, st, side) {
+            Ok(frame) => SolvedSide::Resolved(JointOrigin::new(side.occurrence, frame_snap(&frame))),
+            Err(_) => SolvedSide::NotFound,
+        };
         let Some(copies) = Copies::of(self, true) else { return sides.iter().map(|side| own(side)).collect() };
         sides
             .iter()
             .map(|side| match copies.on(side) {
                 On::Outside => own(side),
-                On::Elsewhere(_) => None,
+                On::Elsewhere(_) => SolvedSide::Elsewhere,
                 On::Inside { top, body, inside, from } => {
-                    let on_part = resolve_on_part(self, st, side, &|comp| component_bodies(self, st, comp)).ok()?;
+                    let Ok(on_part) = resolve_on_part(self, st, side, &|comp| component_bodies(self, st, comp)) else {
+                        return SolvedSide::NotFound;
+                    };
                     let from = if body == top.id { 0 } else { from };
-                    let carried = copies.index.down(copies.poses.as_ref(), top, &inside, from)?;
+                    let Some(carried) = copies.index.down(copies.poses.as_ref(), top, &inside, from) else {
+                        return SolvedSide::NotFound;
+                    };
+                    let Some(path) = inside.get(..from) else {
+                        return SolvedSide::NotFound;
+                    };
                     let snap = frame_snap(&mat_mul(&carried, &on_part));
-                    Some(JointOrigin { occurrence: top.id, inside: inside.get(..from)?.to_vec(), snap })
+                    SolvedSide::Resolved(JointOrigin { occurrence: top.id, inside: path.to_vec(), snap })
                 }
             })
             .collect()
@@ -616,6 +707,18 @@ impl Document {
         let trees = self.links.values().filter_map(|link| link.tree.as_ref());
         trees.flat_map(|tree| tree.flexible.keys().chain(tree.nested.iter()).copied()).collect()
     }
+}
+
+/// Result of resolving one joint side as a frame on what the solver moves
+/// ([`Document::sides_as_solved_with_reason`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum SolvedSide {
+    /// A frame on the occurrence or copy that the solver moves.
+    Resolved(JointOrigin),
+    /// The side is on a second place of what a flexible occurrence's joints move.
+    Elsewhere,
+    /// The side's geometry or placement cannot be found.
+    NotFound,
 }
 
 /// Where a joint side is in a linked subassembly, as the joint solver takes it.
@@ -762,7 +865,7 @@ impl<'a> Copies<'a> {
         use std::borrow::Cow;
         let direct = !side.inside.is_empty() && self.tops.contains_key(&side.occurrence);
         let (top, inside): (&'a Occurrence, Cow<'s, [u64]>) = if direct {
-            let Some(top) = self.index.at.get(&side.occurrence).copied() else { return On::Outside };
+            let Some(top) = self.index.at(side.occurrence) else { return On::Outside };
             (top, Cow::Borrowed(side.inside.as_slice()))
         } else if self.kept.contains(&side.occurrence) {
             // Named by the inner occurrence alone: through the first occurrence of each
@@ -781,7 +884,7 @@ impl<'a> Copies<'a> {
             let Some((at, top, below)) = through.and_then(|i| Some((i, side.inside.get(i)?, side.inside.get(i + 1..)?))) else { return On::Outside };
             let way = std::iter::once(side.occurrence).chain(side.inside.iter().take(at + 1).copied());
             let first = self.index.chain(*top).iter().map(|o| o.id).eq(way);
-            match self.index.at.get(top).copied() {
+            match self.index.at(*top) {
                 Some(top) if first && !below.is_empty() => (top, Cow::Owned(below.to_vec())),
                 Some(top) if below.iter().any(|inner| self.ids.any(top.id, *inner)) => return On::Elsewhere(top),
                 _ => return On::Outside,
@@ -922,7 +1025,7 @@ pub(crate) fn stand_in(doc: &Document, expanded: Option<&Expanded>, occurrence: 
     }
     let index = Index::of(doc);
     let chain: Vec<&Occurrence> = if path.last() == Some(&occurrence) && path.len() <= MAX_PLACEMENT_DEPTH + 1 {
-        let Some(chain) = path.iter().map(|id| index.at.get(id).copied()).collect::<Option<Vec<_>>>() else { return same };
+        let Some(chain) = path.iter().map(|id| index.at(*id)).collect::<Option<Vec<_>>>() else { return same };
         chain
     } else {
         index.chain(occurrence)
@@ -1018,6 +1121,11 @@ fn moving<K: Ord + Clone>(sides: &[[Option<K>; 2]]) -> BTreeSet<K> {
     reached.into_iter().cloned().collect()
 }
 
+/// Whether `doc` has flexible occurrences of linked subassemblies, whose parts have places of their own.
+pub(crate) fn has_flexible(doc: &Document) -> bool {
+    Copies::of(doc, false).is_some()
+}
+
 /// The design as the solver takes it: every copy of an inner occurrence that a flexible
 /// occurrence's joints move has a place of its own, and each joint side on an occurrence inside
 /// a linked subassembly is a frame on such a copy, or on the subassembly's occurrence itself
@@ -1086,14 +1194,15 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
         j.suppressed = true;
         errors.push((j.id, j.name.clone(), why));
     }
-    // With nothing fixed among the joined occurrences, the first joint's A side is held: the
+    // With nothing fixed among the joined occurrences, the first joint's A side is held (or the
+    // joined part it sits in): the
     // design's own occurrence there, which for a copy is the subassembly's occurrence.
     let anchor = assembly.joints.iter().find(|j| !j.suppressed).map(|j| {
         let body = copies.bodies.binary_search_by(|b| b.id.cmp(&j.a.occurrence)).ok().and_then(|at| copies.bodies.get(at));
         body.map_or(j.a.occurrence, |body| body.occurrence)
     });
     let Copies { bodies, ids, .. } = copies;
-    Some(Expanded { assembly, bodies, ids, start: Start { anchor, datum: Some(has_datum) }, refused: errors })
+    Some(Expanded { assembly, bodies, ids, start: Start { anchor, datum: Some(has_datum), ..Start::default() }, refused: errors })
 }
 
 #[cfg(test)]

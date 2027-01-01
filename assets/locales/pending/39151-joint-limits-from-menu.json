@@ -8,8 +8,8 @@
   "ar": {
     "ui.joints_none_move": "لا يوجد مفصل قابل للحركة بعد. أضف واحدًا أولًا باستخدام «مفصل».",
     "ui.reach_by_dragging": "اسحب القطعة في العرض إلى الموضع المطلوب. تتبعها مفاصلها ضمن حدودها.",
-    "ui.reach_enable_drag": "لنقل القطع، غيّر خيار السحب في شريط التنقل من «لا شيء» إلى خيار آخر.",
-    "ui.reach_finish_edit": "أنه التعديل الحالي أو ألغِه قبل سحب قطعة."
+    "ui.reach_enable_drag": "لنقل القطع، غيّر «السحب» في شريط التنقل من «لا شيء» إلى خيار آخر.",
+    "ui.reach_finish_edit": "أنهِ التعديل الحالي أو ألغِه قبل سحب قطعة."
   },
   "de": {
     "ui.joints_none_move": "Noch kann sich kein Gelenk bewegen. Fügen Sie zuerst mit „Gelenk“ eines hinzu.",

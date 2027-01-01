@@ -2522,6 +2522,73 @@ pub fn ellipse_trim_intervals(
     uv_domain: &Extent2d,
     tol: f64,
 ) -> Result<Vec<Extent1d>> {
+    ellipse_trim_intervals_on(
+        k,
+        ellipse_origin,
+        ellipse_x_axis,
+        ellipse_y_axis,
+        ellipse_x_radius,
+        ellipse_y_radius,
+        ellipse_start_ang_deg,
+        ellipse_end_ang_deg,
+        cone,
+        uv_domain,
+        tol,
+        Lies::OnWall,
+    )
+}
+
+/// How the ellipse of [`ellipse_trim_intervals_on`] is known to lie to the cone's wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lies {
+    /// On it: a point off it by more than the tolerance is no point of the cone.
+    OnWall,
+    /// Beside it by no more than its caller accepted, which can be past the tolerance.
+    Beside,
+}
+
+/// The point of the cylinder's wall nearest to `point`, whose angle and height it has;
+/// `point` itself on the axis, or for a cone that is no cylinder.
+fn foot_on_cylinder(cone: &Cone, point: Point3) -> Point3 {
+    if !cone.is_cylinder() {
+        return point;
+    }
+    let position = cone.rev.position;
+    let (origin, axis) = (position.origin(), position.z_axis());
+    let on_axis = origin + (point - origin).dot(axis) * axis;
+    match (point - on_axis).unitize() {
+        Ok(out) => on_axis + cone.bot_radius() * out,
+        Err(_) => point,
+    }
+}
+
+/// [`ellipse_trim_intervals`] of an ellipse that lies to the wall as `lies` says. Not upstream
+/// (tangency-labs/solidcraft#40994): two crossing cylinders whose radii and whose axes are each
+/// within the tolerance of each other meet in the ellipses of equal ones. Those lie on the
+/// first wall, and off the second by up to the two differences together. A segment's midpoint past
+/// the tolerance off the second wall was read as outside its face: the midpoint is opposite the
+/// seam, so where the walls are farthest apart there, both ellipses were left out whole, and an
+/// intersection gave back the first cylinder. Beside the wall the midpoint's nearest point on it is
+/// asked, for only its angle and height decide whether the face has it.
+///
+/// # Errors
+///
+/// Those of [`ellipse_trim_intervals`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn ellipse_trim_intervals_on(
+    k: &Kernel,
+    ellipse_origin: Point3,
+    ellipse_x_axis: Vec3,
+    ellipse_y_axis: Vec3,
+    ellipse_x_radius: f64,
+    ellipse_y_radius: f64,
+    ellipse_start_ang_deg: f64,
+    ellipse_end_ang_deg: f64,
+    cone: &Cone,
+    uv_domain: &Extent2d,
+    tol: f64,
+    lies: Lies,
+) -> Result<Vec<Extent1d>> {
     // init output
     let mut ivls = Vec::new();
 
@@ -2721,6 +2788,10 @@ pub fn ellipse_trim_intervals(
         // classify nonDegenerate interval midPoint
         let mid_ang_deg = (end_ang_deg + start_ang_deg) / 2.0;
         let mid_point = full_ellipse.evaluate_step_point(mid_ang_deg)?;
+        let mid_point = match lies {
+            Lies::Beside => foot_on_cylinder(cone, mid_point),
+            Lies::OnWall => mid_point,
+        };
 
         // Remember if segment MidPointUV is within cone trim boundaries
         inside.push(

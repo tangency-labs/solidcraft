@@ -35,6 +35,21 @@ pub fn strip_folds(mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>) -> O
     kernel::strip_folds(|f| at(f).map(|(a, b)| (vec(a), vec(b))))
 }
 
+/// Whether the edge of a flat strip with all its rulings along `direction` turns back by more than
+/// `tol`, so that the strip lies on itself from there on ([`kernel::turns_back`]): the edge the
+/// B-spline on `knots` with homogeneous control points `ctrl` over `range`. `None` where it is not
+/// a valid one.
+#[must_use]
+pub fn turns_back(
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    range: [f64; 2],
+    direction: [f64; 3],
+    tol: f64,
+) -> Option<bool> {
+    kernel::turns_back(knots, ctrl, range, vec(direction), tol)
+}
+
 /// Whether a far edge strays more than `tol` from its rulings' ends, `at(f)` giving the far
 /// edge's point and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::strays`]).
 /// `None` where `at` cannot evaluate one. Measured at sample parameters only, not bounded
@@ -48,6 +63,109 @@ pub fn strays(tol: f64, mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>)
 #[must_use]
 pub fn cut_away(step: [f64; 3], direction: [f64; 3], eps: f64) -> bool {
     kernel::cut_away(vec(step), vec(direction), eps)
+}
+
+/// The direction square to the normals of two different faces, where a round corner between a strip
+/// off each turns its ruling about that one, and not about the normals' bisector
+/// ([`kernel::corner_axis`]). Each strip as its face's unit normal and its unit ruling at the
+/// corner.
+#[must_use]
+pub fn corner_axis(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> Option<[f64; 3]> {
+    let strip = |[normal, ruling]: [[f64; 3]; 2]| kernel::AtCorner {
+        normal: vec(normal),
+        ruling: vec(ruling),
+    };
+    kernel::corner_axis(strip(a), strip(b)).map(|axis| [axis.x, axis.y, axis.z])
+}
+
+/// Whether two strips overlap at a corner, from the unit direction of each edge there and its unit
+/// ruling ([`kernel::overlap`]).
+#[must_use]
+pub fn overlap(
+    along_a: [f64; 3],
+    ruling_a: [f64; 3],
+    along_b: [f64; 3],
+    ruling_b: [f64; 3],
+) -> bool {
+    kernel::overlap(vec(along_a), vec(ruling_a), vec(along_b), vec(ruling_b))
+}
+
+/// Whether four unit directions lie in one plane ([`kernel::in_one_plane`]).
+#[must_use]
+pub fn in_one_plane(dirs: [[f64; 3]; 4]) -> bool {
+    kernel::in_one_plane(dirs.map(vec))
+}
+
+/// Where the curve `first`, followed back from its end, meets `second`, followed on from its start:
+/// both parameters (from 0 to 1) and the point ([`kernel::curves_meeting`]). `None` where they don't.
+pub fn meeting(
+    mut first: impl FnMut(f64) -> Option<[f64; 3]>,
+    mut second: impl FnMut(f64) -> Option<[f64; 3]>,
+) -> Option<([f64; 2], [f64; 3])> {
+    let (s, t, p) = kernel::curves_meeting(|f| first(f).map(vec), |f| second(f).map(vec))?;
+    Some(([s, t], [p.x, p.y, p.z]))
+}
+
+/// How far a strip lies off the one its rulings sweep when its far edge, from `ends[0]` to
+/// `ends[1]`, runs over the part `over` of the rulings' ends only, `at(f)` giving the edge's point
+/// and the ruling's end at the parameter `f` from 0 to 1 ([`kernel::tilt`]: sampled, not bounded).
+pub fn tilt(
+    mut at: impl FnMut(f64) -> Option<([f64; 3], [f64; 3])>,
+    over: [f64; 2],
+    ends: [[f64; 3]; 2],
+) -> Option<f64> {
+    kernel::tilt(
+        |f| at(f).map(|(a, b)| (vec(a), vec(b))),
+        over,
+        ends.map(vec),
+    )
+}
+
+/// The widest strip an edge takes before it folds, and the parameter where the edge bends that
+/// tightly ([`kernel::fold_limit`]): `spans` the edge's parameter spans, `along(t)` its tangent
+/// and `ruling(t)` its unit ruling. The width is infinite where the rulings close in nowhere;
+/// `None` where one cannot be evaluated.
+pub fn fold_limit(
+    spans: &[(f64, f64)],
+    mut along: impl FnMut(f64) -> Option<[f64; 3]>,
+    mut ruling: impl FnMut(f64) -> Option<[f64; 3]>,
+) -> Option<(f64, f64)> {
+    kernel::fold_limit(spans, |t| along(t).map(vec), |t| ruling(t).map(vec))
+}
+
+/// Whether a flat strip `width` wide runs into itself, `edge` the points of its edge and
+/// `rulings` its unit rulings there, `along` and `across` two directions its plane holds
+/// ([`kernel::flat_strip_crosses`]).
+#[must_use]
+pub fn flat_strip_crosses(
+    edge: &[[f64; 3]],
+    rulings: &[[f64; 3]],
+    width: f64,
+    along: [f64; 3],
+    across: [f64; 3],
+    tol: f64,
+) -> bool {
+    let vecs = |p: &[[f64; 3]]| p.iter().copied().map(vec).collect::<Vec<_>>();
+    kernel::flat_strip_crosses(
+        &vecs(edge),
+        &vecs(rulings),
+        width,
+        vec(along),
+        vec(across),
+        tol,
+    )
+}
+
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: [f64; 3]) -> Option<[f64; 3]> {
+    kernel::unit_tangent(vec(tangent)).map(|u| [u.x, u.y, u.z])
+}
+
+/// Whether `tangent` runs opposite to `saved` ([`kernel::chain_tangent_reverses`]).
+#[must_use]
+pub fn chain_tangent_reverses(tangent: [f64; 3], saved: [f64; 3]) -> bool {
+    kernel::chain_tangent_reverses(vec(tangent), vec(saved))
 }
 
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).

@@ -107,8 +107,46 @@ in world axes, in g·mm². The `total` object has:
   first × the second, so the three make a right-handed frame. Moments within 0.1% of the largest
   count as equal, as a round body's two equal moments do. Their axes are then the world axes
   nearest the plane they share.
-- `inertia_about`, only when the command has `about: [x, y, z]` (mm, world): `{point,
-  inertia_g_mm2}`, the tensor about that point in world axes.
+- `inertia_about`, only when the command has `about` (see below): the inertia about a point or an
+  axis you name.
+
+`about` takes a point or an axis:
+
+- `[x, y, z]` (mm, world), or `{"point": …}` with a vertex (`{"vertex": [x, y, z]}`) or a
+  construction point's name. The reply is `{point, inertia_g_mm2}`: the whole tensor about that
+  point, in world axes.
+- `{"axis": …}` with a straight or circular edge (`{"edge": [x, y, z]}`, a point on it), a
+  cylinder, cone or torus face (`{"face": [x, y, z]}`), `X`, `Y`, `Z`, a construction axis's name,
+  a sketch line (`{"sketch", "curve"}`) or `{"origin", "dir"}`. The reply is
+  `{axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm}`: one moment, about that
+  line, the same whichever way it points, and the distance from the line at which the whole mass
+  would have it, √(moment / mass).
+
+A 40 × 20 × 10 mm block of 10.32 g with a corner at the origin, about its bottom edge along X
+(m (20² + 10²) / 3):
+
+```json
+{"component": "Block", "about": {"axis": {"edge": [20, 0, 0]}}}
+```
+
+The reply has it in `total`, beside the other totals (left out here, and the radius is rounded):
+
+```json
+{"total": {"inertia_about": {"axis": {"origin": [0, 0, 0], "direction": [1, 0, 0]}, "moment_g_mm2": 1720.0, "radius_of_gyration_mm": 12.91}}}
+```
+
+A picked point is in world coordinates, where the design has the part; an exploded view does not
+move it. Of a part placed several times, the pick is on the placement it touches. Where two of
+them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
+(Block:2)`), says which. A sketch line or construction geometry
+of the part measured is the one of the placement measured; of any other part it is where the
+view draws it. A 3D sketch line that an older design keeps in world coordinates stays there for
+every placement. A pick that finds no edge, face or vertex, or an edge with no axis, is
+refused with the reason and gives no value. While `total.inertia_g_mm2` is null, so are the values
+in `total.inertia_about`: `inertia_g_mm2` about a point, `moment_g_mm2` and
+`radius_of_gyration_mm` about an axis. The point or the axis is still there.
+`total.inertia_omitted_bodies` names the closed bodies whose inertia is unknown. It is left out
+when there are none, as for a part that has open bodies only.
 
 The tensor is the matrix that turns an angular velocity into angular momentum. Its diagonal holds
 the moments of inertia (Ixx = ∫ (y² + z²) dm …), and the off-diagonal terms are the negated

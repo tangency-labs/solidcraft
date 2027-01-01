@@ -6,7 +6,7 @@
     "render.library_favorites_full": "The Render library keeps at most {limit} favourites. Remove one first."
   },
   "ar": {
-    "render.library_favorites_full": "تحتفظ مكتبة العرض بما لا يزيد على {limit} من العناصر المفضلة. أزل واحدًا أولًا."
+    "render.library_favorites_full": "تحتفظ مكتبة التصيير بما لا يزيد على {limit} من العناصر المفضلة. أزل واحدًا أولًا."
   },
   "de": {
     "render.library_favorites_full": "Die Renderbibliothek behält höchstens {limit} Favoriten. Entfernen Sie zuerst einen."

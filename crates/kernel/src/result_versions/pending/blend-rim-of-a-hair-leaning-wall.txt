@@ -1,1 +1,0 @@
-blend: a round or chamfer round the rim of a wall that leans by a rounding (a revolve's cone of about 1e-9 rad) is the circle's whatever the distance to the cone's apex, and a cone's round is worked out from the axis beside it (#39425)

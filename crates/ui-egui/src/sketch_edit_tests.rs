@@ -2100,7 +2100,7 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();
     let section = drawing.view(cut).unwrap();
-    assert_eq!(drawing.label_text(cut).as_deref(), Some("A-A"));
+    assert_eq!(drawing.label_text(cut, &|text| solidcraft_engine::paper_words::resolve(&drawing.language, text)).as_deref(), Some("A-A"));
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, section, 2), "A-A");
     assert_eq!(crate::drawing_workspace::browser::name_of(&app, cut).as_deref(), Some("A-A"));
 }

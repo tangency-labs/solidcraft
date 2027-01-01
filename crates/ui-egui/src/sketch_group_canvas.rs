@@ -25,12 +25,12 @@ thread_local! {
 
 /// The ids of the constraints the sketch's groups hold, looked up once a frame.
 pub(crate) fn held_set(sk: &solidcraft_engine::sketch::Sketch) -> HashSet<&str> {
-    sk.groups.iter().flat_map(|b| b.held.iter().map(String::as_str)).collect()
+    sk.groups.iter().filter(|b| !b.is_open()).flat_map(|b| sk.group_held_constraint_ids(b)).collect()
 }
 
 /// The ids of the constraints held by groups that hide them: not drawn, hovered or picked.
 pub(crate) fn hidden_set(sk: &solidcraft_engine::sketch::Sketch) -> HashSet<&str> {
-    sk.groups.iter().filter(|b| !b.show_held).flat_map(|b| b.held.iter().map(String::as_str)).collect()
+    sk.groups.iter().filter(|b| !b.is_open() && !b.show_held).flat_map(|b| sk.group_held_constraint_ids(b)).collect()
 }
 
 /// Whether a group holds every constraint of a glyph's `group` (in [`held_set`] or

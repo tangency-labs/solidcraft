@@ -35,6 +35,10 @@ const MAX_URL: usize = GITHUB_REQUEST - HEADER_ROOM;
 /// Someone who isn't signed in is sent to sign in with the link to return to, encoded once more.
 const MAX_SIGN_IN_URL: usize = GITHUB_REQUEST - HEADER_ROOM - SIGN_IN_URL.len();
 
+/// What the description box on GitHub says when the whole report is on the clipboard instead.
+const ON_CLIPBOARD: &str =
+    "## Technical details\nThe full report is on the clipboard. Select all the text in this box and paste the report over it.\n";
+
 /// Draw CAD behind a report or native picker without delivering input or focus to editors.
 /// Fresh focus history also prevents inline editors from committing on report focus loss.
 pub(crate) struct CadInput {
@@ -126,6 +130,11 @@ impl ReportState {
     /// A report is being written: shown, or set aside for a new screenshot.
     pub(crate) fn is_open(&self) -> bool {
         self.draft.is_some() || self.aside.is_some()
+    }
+
+    /// Keys typed while a capture hid the report wait for its form.
+    pub(crate) fn holds_input(&self) -> bool {
+        !self.held.is_empty()
     }
 }
 
@@ -228,14 +237,19 @@ impl Draft {
         }
     }
 
-    fn report_body(&self) -> String {
+    /// The person's own words, without the technical details.
+    fn answers(&self) -> String {
         let answer = |text: &str| if text.trim().is_empty() { "Not provided".to_string() } else { limited_chars(text, MAX_ANSWER) };
-        let mut report = format!(
+        format!(
             "## Actual behavior\n{}\n\n## Reproduction\n{}\n\n## Expected behavior\n{}\n\n",
             answer(&self.description),
             answer(&self.steps),
             answer(&self.expected)
-        );
+        )
+    }
+
+    fn report_body(&self) -> String {
+        let mut report = self.answers();
         let room = MAX_REPORT.saturating_sub(report.len());
         if self.body.len() <= room {
             report.push_str(&self.body);
@@ -775,6 +789,15 @@ pub fn draft_url(title: &str, body: &str) -> (String, bool) {
     (base, true)
 }
 
+/// The link for a report that is too long for one and waits on the clipboard: the person's own
+/// answers, or without room for them the title, and where the rest is. With the title alone the
+/// description box opened empty, as if the report were lost (#10556, #10654).
+fn clipboard_url(draft: &Draft) -> String {
+    let title = draft.report_title();
+    let (url, too_long) = draft_url(&title, &format!("{}{ON_CLIPBOARD}", draft.answers()));
+    if too_long { draft_url(&title, ON_CLIPBOARD).0 } else { url }
+}
+
 pub fn begin(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dialog>, error: Option<&str>) {
     if refused(app) || keep_open_draft(app, dialog.is_some() || error.is_some()) {
         return;
@@ -1178,6 +1201,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_move_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_transform_face_triad"));
         crate::gizmo::cancel(ctx, egui::Id::unique("sc_occ_triad"));
+        crate::gizmo::cancel(ctx, egui::Id::unique(crate::dialogs_capture::TRIAD_ID));
         if let Some(focus) = app.issue_report.cad_focus.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
         }
@@ -1856,17 +1880,9 @@ mod tests {
         assert_eq!(before, (app.session.doc.to_json(), app.session.revision, app.session.undo.len(), app.session.redo.len(), app.cam));
     }
 
-    /// The sample with Fillet1 failing (the plate made narrower than its fillets).
-    fn failing_sample() -> SolveApp {
-        let mut s = solidcraft_engine_app::session();
-        s.run_script(&solidcraft_engine::sample::script()).unwrap();
-        s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
-        SolveApp::new(s, Default::default())
-    }
-
     #[test]
     fn issue_report_lists_the_last_messages_and_a_failing_feature_that_is_not_the_latest() {
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         let fillet = app.session.doc.features.iter().find(|f| f.name == "Fillet1").unwrap();
         let error = app.session.model.result(fillet.id).and_then(|r| r.error.clone()).unwrap();
         let latest = app.session.doc.features.iter().rev().find(|f| reportable(f)).unwrap();
@@ -1949,6 +1965,32 @@ mod tests {
         };
         let (_, query) = url.split_once('?').unwrap();
         query.split('&').map(|pair| pair.split_once('=').map(|(k, v)| (decode(k), decode(v))).unwrap()).collect()
+    }
+
+    fn opened_url(commands: &[egui::OutputCommand]) -> &str {
+        commands
+            .iter()
+            .find_map(|c| match c {
+                egui::OutputCommand::OpenUrl(open) => Some(open.url.as_str()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    /// A report too long for the link never opens an empty description box (#10556, #10654):
+    /// answers that fit go in whole, and longer ones leave the note that says where they are.
+    #[test]
+    fn issue_report_too_long_for_the_link_still_fills_in_the_description() {
+        for (answer, fits) in [("The body keeps its old name.\n".repeat(20), true), ("名前が元に戻る".repeat(100), false)] {
+            let mut draft = Draft::new("Body rename not working".into(), "Synthetic diagnostics\n".repeat(300), 0);
+            draft.description = answer;
+            draft.steps = "1. Double-click a body's name\n2. Type & press Enter".into();
+            assert!(draft_url(&draft.report_title(), &draft.report_body()).1);
+            let url = clipboard_url(&draft);
+            assert!(url.len() <= MAX_URL && sign_in_length(&url) <= MAX_SIGN_IN_URL);
+            let body = if fits { format!("{}{ON_CLIPBOARD}", draft.answers()) } else { ON_CLIPBOARD.to_string() };
+            assert_eq!(query(&url), [("title".to_string(), "Body rename not working".to_string()), ("body".to_string(), body)]);
+        }
     }
 
     /// A typical report goes in the link whole (#7103, #10556). The link took at most 2,000
@@ -2085,9 +2127,14 @@ mod tests {
         assert!(h.widget("Reports are public. A GitHub account is required.").is_some());
         let commands = open_commands(&mut h);
         assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(text) if text.starts_with(&reviewed) && text.contains("drag the PNG file") && text.contains(".png"))), "commands: {commands:?}");
-        assert!(
-            commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(url) if url.url.starts_with(ISSUE_URL) && !url.url.contains("&body=")))
-        );
+        // The box on GitHub is not empty: it holds the answers and says where the rest is.
+        let url = opened_url(&commands);
+        assert!(url.starts_with(ISSUE_URL));
+        let body = query(url).into_iter().find(|(key, _)| key == "body").unwrap().1;
+        for expected in ["The preview disappeared after clicking Extrude.", "2. Start Extrude", "A preview of the extrusion", "is on the clipboard"] {
+            assert!(body.contains(expected), "{expected:?} is missing from {body:?}");
+        }
+        assert!(!body.contains("Reviewed context"), "the technical details stay on the clipboard");
         assert_eq!(h.app.issue_report.draft.as_ref().unwrap().report_body(), reviewed);
         assert!(h.app.issue_report.draft.as_ref().unwrap().opened_github);
         click_commands(&mut h, "Copy screenshot");
@@ -2306,7 +2353,8 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(url) if !url.url.contains("&body="))));
+            let url = opened_url(&output.platform_output.commands);
+            assert_eq!(query(url)[1], ("body".to_string(), format!("{}{ON_CLIPBOARD}", draft.answers())));
             if saved {
                 let png = image::load_from_memory_with_format(&std::fs::read(path).unwrap(), image::ImageFormat::Png).unwrap();
                 assert_eq!(png.into_rgba8().dimensions(), (4, 3));
@@ -3841,7 +3889,7 @@ mod tests {
         app.issue_report.draft = None;
 
         // From a failed operation: the title, the description template and the failed command.
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         app.services.tickets_http = ticket_app(true, None).0.services.tickets_http.take();
         let dialog = app.dialog.clone();
         let error = dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| app.preview.error.clone()).unwrap_or_else(|| "operation failed".into());
@@ -3862,6 +3910,11 @@ mod tests {
         ctx.run_ui(Default::default(), |ui| show(&mut app, ui.ctx())).drop_without_applying_deltas();
         assert!(app.issue_report.draft.as_ref().unwrap().ticket.is_none(), "the GitHub draft, as before");
     }
+
+    /// A radius no fillet of a top edge of a wall 2 thick and 10 high can have: the round would leave
+    /// nothing of the wall, as from 18.4 mm on (its bottom corner is farther from the round's axis than
+    /// the radius), so the kernel refuses it whatever rounds it learns to make.
+    const WALL_GONE: &str = "50 mm";
 
     /// #17926: a report of a fillet the kernel refuses carries, as `repro.failing.code`, the
     /// stable code of the kernel call the failure came from: the same code the failed command's
@@ -3893,7 +3946,7 @@ mod tests {
 
         // a new fillet the kernel refuses: its command's error
         let mut s = wall();
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": "1.5 mm"})).unwrap_err();
+        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": WALL_GONE})).unwrap_err();
         let code = e.error_code().cloned().expect("a kernel code");
         let mut app = SolveApp::new(s, Default::default());
         let failing = sent(&mut app, &e.to_string());
@@ -3902,7 +3955,7 @@ mod tests {
         // a fillet of the timeline that fails so after a parameter change: its result's
         let mut s = wall();
         s.execute("solid.fillet", &json!({"edges": edges, "radius": "top_radius"})).unwrap();
-        let _ = s.execute("parameters.change", &json!({"name":"top_radius", "expression":"1.8 mm"}));
+        let _ = s.execute("parameters.change", &json!({"name":"top_radius", "expression":"60 mm"}));
         let r = s.model.results.iter().find(|r| r.error.is_some()).cloned().unwrap();
         assert_eq!(r.error_code.as_ref(), Some(&code), "one failure, one code");
         let mut app = SolveApp::new(s, Default::default());
@@ -3928,7 +3981,7 @@ mod tests {
             ] {
                 s.execute(c, &p).unwrap();
             }
-            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+            let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
             let e = s.execute("solid.fillet", &params).unwrap_err();
             (params, e)
         }
@@ -3984,7 +4037,7 @@ mod tests {
         ] {
             s.execute(c, &p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let e = s.execute("solid.fillet", &params).unwrap_err();
         let mut app = SolveApp::new(s, Default::default());
         let plain = draft_for(&app, None, None);
@@ -4019,7 +4072,7 @@ mod tests {
         ] {
             s.execute(c, &p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let e = s.execute("solid.fillet", &params).unwrap_err();
         let mut app = SolveApp::new(s, Default::default());
         let mut draft = draft_for(&app, None, Some(&e.to_string()));
@@ -4093,7 +4146,7 @@ mod tests {
         ] {
             app.run(c, p).unwrap();
         }
-        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": "1.5 mm"});
+        let params = json!({"edges": [[15, 0, 10], [15, 2, 10]], "radius": WALL_GONE});
         let error = app.run("solid.fillet", params.clone()).unwrap_err().to_string();
         let failed = |app: &SolveApp| {
             let mut draft = draft_for(app, None, Some(&error));
@@ -4666,7 +4719,7 @@ mod tests {
     fn ticket_report_error_is_cut_at_a_word_and_kept_whole_in_the_details() {
         let error = format!("SMLib boolean: SMLib's check refuses the result: {}Surface Natural Boundary", "Face has Coincident Edges; ".repeat(60));
         let failing = payload::Failing { command: Some("solid.extrude".into()), error: error.clone(), ..Default::default() };
-        let mut app = failing_sample();
+        let mut app = crate::test_support::failing_sample();
         let mut draft = draft_for(&app, None, Some(&error));
         draft.title_prefix = "EXTRUDE: ".into();
         let t = ticket::new_ticket(&mut app, &draft, None);

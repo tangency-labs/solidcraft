@@ -1,1 +1,0 @@
-blend: a chamfer or round in an inside corner that reaches past where its flat wall is split, as at a bend line of an unfolded sheet, keeps all its material instead of stopping at the split (#40403)

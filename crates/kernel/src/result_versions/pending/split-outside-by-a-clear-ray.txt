@@ -1,1 +1,0 @@
-split: the outside of a body is read by rays that meet it at a clear angle, not by one that runs almost along a curved face, which could take the body inside out (#38764)

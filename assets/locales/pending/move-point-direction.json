@@ -1,0 +1,90 @@
+{
+  "en": {
+    "move.along_axis": "Pick a straight edge or axis.",
+    "move.along_face": "Pick a flat face or a plane.",
+    "move.along_free": "Free",
+    "move.along_from": "Pick the point to move from.",
+    "move.along_help": "Project a point onto the direction of travel or move until the starting point reaches a flat face or plane.",
+    "move.along_parallel": "This direction is parallel to the plane. Pick another direction or target.",
+    "move.along_pick": "Edge or axis",
+    "move.along_result": "Target ({x}, {y}, {z}) · Distance {distance}",
+    "move.along_to": "Pick a target point, flat face or plane."
+  },
+  "ar": {
+    "move.along_axis": "اختر حافة مستقيمة أو محورًا.",
+    "move.along_face": "اختر وجهًا مستويًا أو مستوى.",
+    "move.along_free": "حر",
+    "move.along_from": "اختر نقطة البداية.",
+    "move.along_help": "أسقط نقطة على خط الحركة أو حرّك نقطة البداية حتى تصل إلى وجه مستوٍ أو مستوى.",
+    "move.along_parallel": "هذا الاتجاه موازٍ للمستوى. اختر اتجاهًا أو هدفًا آخر.",
+    "move.along_pick": "حافة أو محور",
+    "move.along_result": "الهدف ({x}, {y}, {z}) · المسافة {distance}",
+    "move.along_to": "اختر نقطة هدف أو وجهًا مستويًا أو مستوى."
+  },
+  "de": {
+    "move.along_axis": "Wähle eine gerade Kante oder eine Achse.",
+    "move.along_face": "Wähle eine ebene Fläche oder eine Ebene.",
+    "move.along_free": "Frei",
+    "move.along_from": "Wähle den Startpunkt.",
+    "move.along_help": "Projiziert einen Punkt auf die Bewegungsgerade oder verschiebt den Startpunkt bis zu einer ebenen Fläche oder Ebene.",
+    "move.along_parallel": "Die Richtung ist parallel zur Ebene. Wähle eine andere Richtung oder ein anderes Ziel.",
+    "move.along_pick": "Kante oder Achse",
+    "move.along_result": "Ziel ({x}, {y}, {z}) · Abstand {distance}",
+    "move.along_to": "Wähle einen Zielpunkt, eine ebene Fläche oder eine Ebene."
+  },
+  "he": {
+    "move.along_axis": "יש לבחור מקצוע ישר או ציר.",
+    "move.along_face": "יש לבחור פאה מישורית או מישור.",
+    "move.along_free": "חופשי",
+    "move.along_from": "יש לבחור נקודת התחלה.",
+    "move.along_help": "הטלת נקודה על קו התנועה או הזזת נקודת ההתחלה עד לפאה מישורית או למישור.",
+    "move.along_parallel": "הכיוון מקביל למישור. יש לבחור כיוון או יעד אחר.",
+    "move.along_pick": "מקצוע או ציר",
+    "move.along_result": "יעד ({x}, {y}, {z}) · מרחק {distance}",
+    "move.along_to": "יש לבחור נקודת יעד, פאה מישורית או מישור."
+  },
+  "ja": {
+    "move.along_axis": "直線エッジまたは軸を選択してください。",
+    "move.along_face": "平らな面または平面を選択してください。",
+    "move.along_free": "自由",
+    "move.along_from": "移動の始点を選択してください。",
+    "move.along_help": "点を移動方向の直線に投影するか、始点が平らな面または平面に達するまで移動します。",
+    "move.along_parallel": "この方向は平面に平行です。別の方向または移動先を選択してください。",
+    "move.along_pick": "エッジまたは軸",
+    "move.along_result": "移動先 ({x}, {y}, {z}) · 距離 {distance}",
+    "move.along_to": "移動先の点、平らな面または平面を選択してください。"
+  },
+  "ko": {
+    "move.along_axis": "직선 모서리나 축을 선택하세요.",
+    "move.along_face": "평평한 면이나 평면을 선택하세요.",
+    "move.along_free": "자유",
+    "move.along_from": "이동할 시작점을 선택하세요.",
+    "move.along_help": "점을 이동 방향의 직선에 투영하거나 시작점이 평평한 면 또는 평면에 닿을 때까지 이동합니다.",
+    "move.along_parallel": "이 방향은 평면과 평행합니다. 다른 방향이나 대상을 선택하세요.",
+    "move.along_pick": "모서리 또는 축",
+    "move.along_result": "목표 ({x}, {y}, {z}) · 거리 {distance}",
+    "move.along_to": "목표점, 평평한 면 또는 평면을 선택하세요."
+  },
+  "vi": {
+    "move.along_axis": "Chọn một cạnh thẳng hoặc trục.",
+    "move.along_face": "Chọn một mặt phẳng của vật thể hoặc mặt phẳng tham chiếu.",
+    "move.along_free": "Tự do",
+    "move.along_from": "Chọn điểm bắt đầu di chuyển.",
+    "move.along_help": "Chiếu điểm lên đường di chuyển hoặc di chuyển cho đến khi điểm đầu chạm mặt phẳng đích.",
+    "move.along_parallel": "Hướng này song song với mặt phẳng. Hãy chọn hướng hoặc đích khác.",
+    "move.along_pick": "Cạnh hoặc trục",
+    "move.along_result": "Đích ({x}, {y}, {z}) · Khoảng cách {distance}",
+    "move.along_to": "Chọn điểm đích, mặt phẳng của vật thể hoặc mặt phẳng tham chiếu."
+  },
+  "zh": {
+    "move.along_axis": "请选择直边或轴。",
+    "move.along_face": "请选择平坦的面或基准面。",
+    "move.along_free": "自由",
+    "move.along_from": "请选择移动起点。",
+    "move.along_help": "将点投影到移动方向所在的直线上，或移动起点直到它到达平坦的面或基准面。",
+    "move.along_parallel": "此方向与平面平行。请选择其他方向或目标。",
+    "move.along_pick": "边或轴",
+    "move.along_result": "目标 ({x}, {y}, {z}) · 距离 {distance}",
+    "move.along_to": "请选择目标点、平坦的面或基准面。"
+  }
+}

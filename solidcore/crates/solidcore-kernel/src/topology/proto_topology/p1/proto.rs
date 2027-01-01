@@ -757,11 +757,7 @@ fn are_connected_vertex_edge<O: Copy + PartialEq>(
     }
 
     let vtx = topology.edge_other_vertex(edge, vtx)?;
-    if vtx == Some(vertex) {
-        return Ok(true);
-    }
-
-    Ok(false)
+    Ok(vtx == Some(vertex))
 }
 
 /// Whether two topology objects are neighbours in their B-rep
@@ -1074,6 +1070,9 @@ pub struct VertexDefinition<O> {
     /// ([`VertexDefinition::kept_on_seam_in`]). `None` before that, and when both
     /// classifications or neither are on a seam.
     seam_kept: Option<(i32, Point3)>,
+    /// Not upstream (#38419): whether this definition took the place of two crossings' it
+    /// lies between ([`ProtoTopologyManager::add_vertex_definition_from_pcs`]).
+    joins_crossings: bool,
 }
 
 /// Not upstream (WR-410; the SolidCraft fork's `sm_CrossingError`): how far along its
@@ -1441,6 +1440,7 @@ impl<O: ClassObject> VertexDefinition<O> {
             first_curve: None,
             absorbed_hull: Vec::new(),
             seam_kept: None,
+            joins_crossings: false,
         };
 
         if !vd.pc1.are_parameters_set() {
@@ -1588,6 +1588,17 @@ impl<O: ClassObject> VertexDefinition<O> {
     #[must_use]
     pub const fn gap(&self) -> f64 {
         self.gap
+    }
+
+    /// Not upstream (#38419): whether this definition took the place of two crossings'.
+    #[must_use]
+    pub(crate) const fn joins_crossings(&self) -> bool {
+        self.joins_crossings
+    }
+
+    /// Not upstream (#38419): notes that this definition took the place of two crossings'.
+    pub(crate) fn set_joins_crossings(&mut self) {
+        self.joins_crossings = true;
     }
 
     /// The vertex made in B-rep `which` (1, else 2) by the imprint

@@ -30,6 +30,7 @@ pub use check::CheckReport;
 pub use measure::MEASURE_ACCURACY;
 pub use measure::MassProperties;
 pub use measure::PointClass;
+pub use measure::PointQueries;
 pub use ops::Blend;
 pub use ops::BooleanOp;
 pub use ops::ChamferCorner;
@@ -63,6 +64,11 @@ pub enum Error {
     Empty,
     /// SMLib reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
+    /// SMLib reported success, but a check refuses the result for something else than being open:
+    /// solidcore-ops' `NotSolidBecause`, kept whole ([`Error::no_solid`] tells the two apart). A
+    /// caller that tries again after [`Error::NotSolid`] does after this one too
+    /// ([`Error::is_no_solid`]).
+    ResultRefused(solidcore_ops::Error),
     /// Selection point `point` is farther than the tolerance from every candidate vertex, edge or face.
     NoMatch { point: usize },
     /// Selection point `point` is equally near to two candidate vertices, edges or faces.
@@ -163,6 +169,10 @@ pub enum Error {
     Record(import::Unsupported),
     /// solidcore reported an error (the call, then its message).
     Solidcore(String),
+    /// A union left one of its solids open to the outside
+    /// ([`solidcore_ops::Error::SolidLeaks`]): the call, then solidcore's message, and whether
+    /// a union of copies places a face elsewhere, so that it can still help.
+    SolidLeaks { by_rule: bool, words: String },
     /// A refusal solidcore-ops types, carried as it is: the app words it from its fields
     /// (an offset refused with its reason, [`solidcore_ops::Error::OffsetRefused`]; a fillet or
     /// chamfer failed with the kernel's statement of why, [`solidcore_ops::Error::BlendFailed`]).
@@ -196,19 +206,34 @@ pub enum Error {
 /// ([`Error::TooLarge`]): ops' own, as its refusal gives them.
 pub use solidcore_ops::FitKind;
 pub use solidcore_ops::RoomReason;
-pub use solidcore_ops::offset::{ShellRules, ThickWall};
+pub use solidcore_ops::offset::{ShellNotes, ShellRules, ThickWall};
 
 impl Error {
+    /// The error for a result `e` says is no solid, `None` for any other error: open (or solids
+    /// touching where they may not) is [`Error::NotSolid`], refused by a later check
+    /// [`Error::ResultRefused`].
+    pub(crate) fn no_solid(e: &solidcore_ops::Error) -> Option<Error> {
+        use solidcore_ops::SolidTest;
+        Some(match e.not_solid_test()? {
+            SolidTest::NotManifold | SolidTest::NotClosedSolids => Error::NotSolid,
+            _ => Error::ResultRefused(e.clone()),
+        })
+    }
+
+    /// Whether the call gave a result that is no solid: open, or refused by a check.
+    pub fn is_no_solid(&self) -> bool {
+        matches!(self, Error::NotSolid | Error::ResultRefused(_))
+    }
+
     /// Whether this error is a failed radial-sector search during `make_faceuse`, for which a
     /// union can be retried in reverse order or on rebuilt native operands.
     pub(crate) fn is_radial_sector_failure(&self) -> bool {
         matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p2::make_faceuse") && msg.contains("no radial edge use"))
     }
 
-    /// Whether a union left one of its solids open to the outside
-    /// (`BooleanFailure::SolidLeaks`), for which it is tried once more in reverse order.
+    /// Whether a union left one of its solids open to the outside, for which it is tried again.
     pub(crate) fn is_solid_leak(&self) -> bool {
-        matches!(self, Error::Solidcore(msg) if msg.contains("boolean::merge::p4::manifold_boolean") && msg.contains("merged into the outside"))
+        matches!(self, Error::SolidLeaks { .. })
     }
 
     /// Whether `holds` is true of the solidcore-ops error this one stands for: the refusal it
@@ -222,6 +247,14 @@ impl Error {
             Error::Refused(refusal) | Error::RefusedWithDiagnostic { refusal, .. } => holds(refusal),
             _ => false,
         }
+    }
+
+    /// Whether the work was stopped (cancelled, or out of the fuel its caller gave it) rather than
+    /// answered: it says nothing of the input. A call made inside another
+    /// ([`solidcore_ops::Error::Reentered`]) is a failure, no stop.
+    pub fn is_stopped(&self) -> bool {
+        use solidcore_ops::Error as Ops;
+        matches!(self, Error::Cancelled(_)) || self.stands_for(|e| matches!(e, Ops::Cancelled | Ops::OutOfFuel { .. }))
     }
 
     /// A kernel failure with no type yet ([`solidcore_ops::Error::is_generic_kernel_failure`]).
@@ -252,6 +285,7 @@ impl std::fmt::Display for Error {
             Error::Argument => write!(f, "invalid argument for SMLib"),
             Error::Empty => write!(f, "SMLib returned an empty body"),
             Error::NotSolid => write!(f, "SMLib's result is not a closed solid"),
+            Error::ResultRefused(e) => refused_result_words(f, e),
             Error::NotOneFoot { found } => write!(f, "a classification found {found} nearest points on the face's surface, where one is needed"),
             Error::NoMatch { point } => write!(f, "selection point {} is not near any vertex, edge or face", point + 1),
             Error::Ambiguous { point } => write!(f, "selection point {} is equally near to two vertices, edges or faces", point + 1),
@@ -379,7 +413,7 @@ impl std::fmt::Display for Error {
             Error::BlendsNotFollowed { exact: false, why } => write!(f, "SMLib cannot do this yet: {why}"),
             Error::Exception => write!(f, "SMLib raised an internal exception"),
             Error::Record(u) => write!(f, "{u}"),
-            Error::Solidcore(e) => write!(f, "solidcore: {e}"),
+            Error::Solidcore(e) | Error::SolidLeaks { words: e, .. } => write!(f, "solidcore: {e}"),
             Error::Refused(e) => write!(f, "{e}"),
             Error::Rejected { operation, reason } => write!(f, "SMLib rejected the input: {reason} ({operation})"),
             // (#26460) a refusal with no kernel detail is said alone, with no separator after it
@@ -389,6 +423,25 @@ impl std::fmt::Display for Error {
             Error::Unported(what) => write!(f, "not supported yet: {what}"),
             Error::Cancelled(call) => write!(f, "{call}: cancelled"),
         }
+    }
+}
+
+/// The words of [`Error::ResultRefused`]: what the check found and where, and what to try. Never
+/// "at the edge at (x, y, z)", which a blend's own refusals say of an edge that was picked: the
+/// app looks that edge up among the picks.
+fn refused_result_words(f: &mut std::fmt::Formatter<'_>, e: &solidcore_ops::Error) -> std::fmt::Result {
+    use solidcore_ops::SolidTest;
+    match e.not_solid_test() {
+        Some(SolidTest::VolumeNegative) => return write!(f, "the result came out inside out. Try a slightly different size or position"),
+        Some(SolidTest::VolumeUndecided) => {
+            return write!(f, "SMLib could not tell the inside of the result from its outside. Try a slightly different size or position");
+        }
+        _ => {}
+    }
+    write!(f, "the result has a faulty face or edge")?;
+    match e.not_solid_at() {
+        Some([x, y, z]) => write!(f, " near ({x:.3}, {y:.3}, {z:.3}). Look at the faces that meet there, or try a slightly different size"),
+        None => write!(f, ", so it was not kept. Try a slightly different size or position"),
     }
 }
 
@@ -518,6 +571,14 @@ impl Brep {
     pub fn transformed(&self, matrix: &[[f64; 4]; 4]) -> Result<Brep> {
         let r = core::transform::transform(self.core(), matrix).map(Brep::made_core);
         trace::made("transform", &[self], &r, || serde_json::json!({"matrix": matrix}));
+        r
+    }
+
+    /// A copy of this body turned about its centre by `turn`, where it is one whole ball: the same
+    /// body in the same place, its poles and its seam elsewhere (#32271). `None` for any other body.
+    pub fn turned_ball(&self, turn: solidcore_ops::session::BallTurn) -> Result<Option<Brep>> {
+        let r = core::transform::turned_ball(self.core(), turn).map(|b| b.map(Brep::made_core));
+        trace::maybe("turned_ball", &[self], &r, || serde_json::json!({"turn": format!("{turn:?}")}));
         r
     }
 

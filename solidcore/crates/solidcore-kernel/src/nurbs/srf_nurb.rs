@@ -2385,7 +2385,8 @@ impl Surface {
         net_bbox(&ntl)
     }
 
-    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`).
+    /// Applies the 4x4 matrix `rma` to every control point (`N_SrfTransform`), a cone's apex once
+    /// ([`Self::map_points`]).
     ///
     /// Errors with `InvalidInput` (changing nothing) when `rma`'s storage is smaller
     /// than 4x4.
@@ -2396,11 +2397,48 @@ impl Surface {
                 rma.get(i, j).map_err(|_| oob(OP))?;
             }
         }
+        self.map_points(|p| p.transform(rma))
+    }
+
+    /// Takes every control point by `moved`, an affine map that keeps the weight.
+    ///
+    /// Not upstream (tangency-labs/solidcraft#41119): a side that is one point and that straight
+    /// lines run into, a cone's apex, stays one. Its control points hold that point times their own
+    /// weights, so taken one by one they round apart, by the coordinates they come from: a cone a
+    /// few metres across, moved so that its apex comes to the origin, had a ring of points a few
+    /// 1e-12 apart there, over the 1e-12 the pole and continuity tests allow at the origin. The
+    /// point is moved once, and each control point of the side is its image times its weight. A
+    /// side counts as one point where its control points agree to 4 units in the last place of
+    /// their coordinates, of the order of the rounding with which each is moved by itself.
+    ///
+    /// A pole that curves run into, a ball's, is moved point by point like the rest of the net:
+    /// whether two turned parts of one ball join depends on the last digits of those points, and
+    /// moved once they made joins fail that build otherwise.
+    ///
+    /// Errors of `moved`.
+    pub fn map_points(&mut self, moved: impl Fn(CPoint) -> Result<CPoint>) -> Result<()> {
+        let mut images = [None; 4];
+        // (only a rational side: equal points of any other are moved to equal points)
+        if self.is_rational() {
+            // The degree of the lines that run into each side, `[UMin, VMin, UMax, VMax]`.
+            let into = [self.p(), self.q(), self.p(), self.q()];
+            let poles = self.clamped_collapsed_sides(0.0).into_iter().zip(into);
+            for (image, (pole, degree)) in images.iter_mut().zip(poles) {
+                if let Some(p) = pole.filter(|_| degree == 1) {
+                    *image = Some(moved(CPoint::weighted(p, 1.0))?);
+                }
+            }
+        }
         let (n, m, _, _) = self.array_sizes();
         for i in 0..=n {
             for j in 0..=m {
+                let on = [i == 0, j == 0, i == n, j == m];
+                let side = images.iter().zip(on).find_map(|(p, on)| p.filter(|_| on));
                 let pw = self.cpt_mut(i, j)?;
-                *pw = pw.transform(rma)?;
+                *pw = match side {
+                    Some(p) => CPoint::new(p.x * pw.w, p.y * pw.w, p.z * pw.w, pw.w),
+                    None => moved(*pw)?,
+                };
             }
         }
         Ok(())
@@ -3674,6 +3712,87 @@ pub fn cone_elliptic_ends(c: &EllipticCone) -> Result<Surface> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nurbs::math::MatrixType;
+
+    /// tangency-labs/solidcraft#41119: the apex of a cone's net is one point after a move, also
+    /// where the move brings it to the origin and its coordinates cancel. Its nine control points
+    /// hold the apex times 1 and times 1/sqrt(2); taken one by one they came out up to 4e-12 apart.
+    /// The rest of the net is moved as it was, point by point.
+    #[test]
+    fn a_moved_side_that_is_one_point_stays_one() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let circle = [
+            (1.0, 0.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+            (-1.0, 1.0),
+            (-1.0, 0.0),
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (1.0, 0.0),
+        ];
+        let knots = [
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ];
+        for i in 1..=200 {
+            let (radius, height) = (43.531 * f64::from(i), 104.4744 * f64::from(i));
+            let net = |apex_first: bool| -> Vec<Vec<CPoint>> {
+                (circle.iter().enumerate())
+                    .map(|(j, &(x, y))| {
+                        let w = if j % 2 == 0 { 1.0 } else { half };
+                        let rim = CPoint::new(radius * x * w, radius * y * w, 0.0, w);
+                        let apex = CPoint::new(0.0, 0.0, height * w, w);
+                        if apex_first {
+                            vec![apex, rim]
+                        } else {
+                            vec![rim, apex]
+                        }
+                    })
+                    .collect()
+            };
+            // leant by a 3-4-5 triangle, the apex brought to the origin
+            let rows = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.8, -0.6, 0.6 * height],
+                [0.0, 0.6, 0.8, -0.8 * height],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let mut matrix = RealMatrix::new(3, 3, MatrixType::Full, 3).unwrap();
+            for (r, row) in rows.iter().enumerate() {
+                for (c, &v) in row.iter().enumerate() {
+                    matrix.set(r, c, v).unwrap();
+                }
+            }
+            for apex_first in [false, true] {
+                let points = net(apex_first);
+                let (apex, rim) = if apex_first { (0, 1) } else { (1, 0) };
+                let mut s = Surface::new(
+                    points.clone(),
+                    2,
+                    1,
+                    knots.to_vec(),
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap();
+                s.transform(&matrix).unwrap();
+                let first = s.cpt(0, apex).unwrap();
+                for (j, row) in points.iter().enumerate() {
+                    let at = s.cpt(j, apex).unwrap();
+                    assert_eq!(at.w, row[apex].w);
+                    for (a, b) in [(at.x, first.x), (at.y, first.y), (at.z, first.z)] {
+                        assert!(
+                            (a - b * at.w).abs() <= f64::EPSILON * b.abs(),
+                            "height {height}: {a:e} is not {b:e} times {}",
+                            at.w
+                        );
+                    }
+                    let alone = row[rim].transform(&matrix).unwrap();
+                    assert_eq!(s.cpt(j, rim).unwrap(), alone);
+                }
+            }
+        }
+    }
 
     fn bilinear() -> Surface {
         let net = vec![
