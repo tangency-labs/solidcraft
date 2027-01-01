@@ -1,6 +1,6 @@
 {
   "nav.creo.help": "Seret tengah mengorbit, Shift+tengah menyorot, Ctrl+seret tengah secara menegak menzum (ke bawah untuk zum masuk); tatal roda untuk zum",
-  "nav.free_orbit.snap_help": "Tetikus dan tetikus 3D berputar melalui kedua-dua kutub dan mengekalkan gelek. Tahan Shift semasa menyeret orbit untuk melekapkan arah pandangan dan gelek.",
+  "nav.free_orbit.snap_help": "Tetikus berputar melalui kedua-dua kutub dan mengekalkan gelek. Tetikus 3D mengikut tetapan ini, melainkan anda memilih gaya orbit lain pada halamannya sendiri. Tahan Shift semasa menyeret orbit untuk melekapkan arah pandangan dan gelek.",
   "nav.free_orbit_upright.help": "Seretan tetikus ke sisi memutar model mengelilingi paksi menegak dunia; seretan ke atas dan ke bawah mencondongkan model merentasi bahagian atas tanpa had.",
   "nav.free_orbit_upright.label": "Pusing mengelilingi paksi menegak",
   "nav.right_drag_orbits.label": "Seret kanan mengorbit",

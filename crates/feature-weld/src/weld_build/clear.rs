@@ -13,8 +13,9 @@ use cad_geom::UnitVec3;
 use cad_geom::det::DetMath;
 use solidcraft_geom::bspline::CurveN;
 use solidcraft_kernel::api::Vec3;
-use solidcraft_kernel::api::record::brep::Curve as RecordCurve;
-use solidcraft_kernel::{Body, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_kernel::api::record::brep::{Curve as RecordCurve, Surface};
+use solidcraft_kernel::{Body, EdgeCurve, EdgeCurveKind, FaceSurface, PointClass, face_surface};
+use solidcraft_weld_curved::slack;
 
 use super::{arr, cross, dot, vadd, vscale, vsub, vunit};
 
@@ -415,7 +416,7 @@ const MOST_POINTS: usize = 4096;
 
 /// What runs along a bead: an edge, or a row of the control points of a face's net (each with its weight).
 enum Along {
-    Edge(solidcraft_kernel::EdgeCurve),
+    Edge(EdgeCurve),
     Row(CurveN<4>),
 }
 
@@ -439,21 +440,21 @@ impl Along {
 struct Run {
     curve: Along,
     knots: Vec<f64>,
+    /// How many even pieces [`Run::straight`] reads between two of its parameters.
+    read: u32,
 }
 
 impl Run {
     fn of(body: &Body, edge: usize) -> Option<Self> {
-        Some(Self { curve: Along::Edge(body.edge_curve(edge)?), knots: knots(body.edge_exact(edge)?.parameters()) })
+        let exact = body.edge_exact(edge)?;
+        Some(Self { curve: Along::Edge(body.edge_curve(edge)?), knots: knots(exact.parameters()), read: read_in(degree(exact.parameters())) })
     }
 
     /// The rows of face `f` of `body`, where its net runs along `sides` from the one to the other (a bead's convex or concave face): the
     /// face's points at a parameter lie within its rows' there, no weight being negative. `None` for any other face.
     fn rows(body: &Body, f: usize, sides: [&Self; 2]) -> Option<Vec<Self>> {
         let exact = body.face_exact(f)?;
-        let solidcraft_kernel::api::record::brep::Surface::RationalSpline { u_knots, v_knots, homogeneous } = exact.form.unwrap_or(exact.surface)
-        else {
-            return None;
-        };
+        let Surface::RationalSpline { u_knots, v_knots, homogeneous } = exact.form.unwrap_or(exact.surface) else { return None };
         if !homogeneous.iter().flatten().all(|h| h[3] > 0.0) {
             return None;
         }
@@ -462,7 +463,7 @@ impl Run {
         let turned = turned.collect::<Option<Vec<Vec<[f64; 4]>>>>()?;
         [(v_knots, homogeneous), (u_knots, turned)].into_iter().find_map(|(knots, net)| {
             let degree = knots.len().checked_sub(net.first()?.len() + 1)?;
-            let row = |ctrl| Self { curve: Along::Row(CurveN { degree, knots: knots.clone(), ctrl }), knots: knots.clone() };
+            let row = |ctrl| Self { curve: Along::Row(CurveN { degree, knots: knots.clone(), ctrl }), knots: knots.clone(), read: read_in(degree) };
             let rows: Vec<Self> = net.into_iter().map(row).collect();
             let on = |row: &Self, side: &Self| {
                 knots.windows(2).flat_map(|k| [k[0], 0.5 * (k[0] + k[1])]).all(|t| match (row.curve.point(t), side.curve.point(t)) {
@@ -478,19 +479,40 @@ impl Run {
         })
     }
 
-    /// Whether the edge runs along the line from its point at `a` to the one at `b`, by its points a quarter, half and three quarters
-    /// of the way, each within half of `off`: a cubic that is within that at the three is within `off` all along (a row's too, whose
-    /// weight hardly changes on the way).
+    /// Whether the edge runs along the line from its point at `a` to the one at `b`, by its points at even steps of the way
+    /// ([`read_in`]), each within half of `off`: a cubic that is within that at a quarter, half and three quarters is within `off` all
+    /// along (a row's too, whose weight hardly changes on the way).
     fn straight(&self, a: f64, b: f64, off: f64) -> Option<bool> {
         let at = |t: f64| self.curve.point(t).map(arr);
         let (p, q) = (at(a)?, at(b)?);
-        for s in [0.25, 0.5, 0.75] {
+        for s in (1..self.read).map(|k| f64::from(k) / f64::from(self.read)) {
             let by = vsub(at(a + s * (b - a))?, vadd(p, vscale(vsub(q, p), s)));
             if !(dot(by, by).sqrt() <= 0.5 * off) {
                 return Some(false);
             }
         }
         Some(true)
+    }
+}
+
+/// The even pieces a curve of `degree` is read in, for its points between them to be within twice what these are off a line. For
+/// `p` of degree n on [0, 1], at most M: `|p''|` is at most `4 n^2 (n^2 - 1) / 3 M` (Markov), so between places `h` apart `p` is
+/// at most `h^2 / 8` of that over its value there, half of M where `h^2` is `3 / (n^2 (n^2 - 1))`.
+fn read_in(degree: usize) -> u32 {
+    if degree <= 3 {
+        return 4;
+    }
+    let n = (degree * degree) as f64;
+    (n * (n - 1.0) / 3.0).sqrt().ceil() as u32
+}
+
+/// The degree of `curve`'s formulas (a line's where it is none of a net's).
+fn degree(curve: &RecordCurve) -> usize {
+    match curve {
+        RecordCurve::Spline { knots, points } => knots.len().saturating_sub(points.len() + 1),
+        RecordCurve::RationalSpline { knots, homogeneous } => knots.len().saturating_sub(homogeneous.len() + 1),
+        RecordCurve::SurfaceIntersection { leader, .. } => degree(leader),
+        RecordCurve::Polyline { .. } | RecordCurve::Line { .. } | RecordCurve::Circle { .. } | RecordCurve::Ellipse { .. } => 1,
     }
 }
 
@@ -559,7 +581,7 @@ fn along_a_curve(bead: &Body, part: &Body) -> Option<bool> {
     let corners = |t: f64| runs.iter().map(|run| run.curve.point(t).map(arr)).collect::<Option<Vec<P3>>>();
     let long = |v: P3| dot(v, v).sqrt();
     let first = corners(from)?;
-    let slack = solidcraft_weld_curved::slack(across.iter().map(|&(i, j)| long(vsub(first[j], first[i]))).fold(f64::INFINITY, f64::min));
+    let slack = slack(across.iter().map(|&(i, j)| long(vsub(first[j], first[i]))).fold(f64::INFINITY, f64::min));
     let read: Vec<Vec<P3>> = stations(&runs, 0.25 * slack)?.into_iter().map(corners).collect::<Option<_>>()?;
     // (straight from corner to corner: the side runs straight along the way from the one to the other, the same way at every station)
     let straight = |&(i, j, f): &(usize, usize, usize)| {
@@ -640,4 +662,26 @@ fn proved(bead: &Body, part: &Body) -> Option<bool> {
         Ok(PointClass::OnBoundary) => None,
         Ok(PointClass::Inside) | Err(_) => Some(false),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `1000 t (t - 1/4) (t - 1/2) (t - 3/4) (t - 1)` is 0 at every quarter and 3.2 at an eighth: no straight run. As
+    /// control points of degree 5: `b_i` is the sum over `j` of `C(i, j) / C(5, j)` times the power's `a_j`.
+    #[test]
+    fn a_curve_that_crosses_its_chord_at_every_quarter_is_not_straight() {
+        let powers = [0.0, 93.75, -781.25, 2187.5, -2500.0, 1000.0];
+        let choose = |n: usize, k: usize| (0..k).fold(1.0, |c, i| c * (n as f64 - i as f64) / (i as f64 + 1.0));
+        let at = |i: usize| (0..=i).map(|j| choose(i, j) / choose(5, j) * powers[j]).sum::<f64>();
+        let row = |high: f64| {
+            let ctrl = (0..=5).map(|i| [i as f64 / 5.0, high * at(i), 0.0, 1.0]).collect();
+            let knots = [vec![0.0; 6], vec![1.0; 6]].concat();
+            Run { curve: Along::Row(CurveN { degree: 5, knots: knots.clone(), ctrl }), knots, read: read_in(5) }
+        };
+        assert_eq!(row(1.0).straight(0.0, 1.0, 0.01), Some(false));
+        assert_eq!(row(0.0).straight(0.0, 1.0, 0.01), Some(true));
+        assert_eq!((read_in(3), read_in(5)), (4, 15));
+    }
 }

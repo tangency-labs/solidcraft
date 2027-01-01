@@ -102,6 +102,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         Match("surface.match", "ui.match_surface_title", [("Surface or face", BODIES | FACES, true), ("Target", BODIES | FACES, false), ("Target edges", EDGES, true)],
             FeatureKind::SurfaceMatch { order, .. }) {
             order: Continuity = Continuity::G2 => *order,
+            mirror: Option<crate::mirror_edges::Side> = None => None,
         } => json!({"order": order.as_str()});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
@@ -227,6 +228,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 crown: f64,
                 join: bool,
                 curves: Vec<crate::boundary_curves::CurveSetting>,
+                /// The network's curves that lie in a mirror plane (#40202).
+                mirrors: Vec<crate::mirror_edges::Mirrored>,
             },
             /// `continuity`: how a patch on edges meets the faces
             /// beside its loop); `crown`: how full its middle is (0: the plain patch);
@@ -238,6 +241,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 continuity: Continuity,
                 crown: f64,
                 edges: Vec<PatchEdge>,
+                /// The loop's edges that lie in a mirror plane (#40202).
+                mirrors: Vec<crate::mirror_edges::Mirrored>,
                 loops: Vec<(u64, usize, Vec<String>)>,
                 lost: Option<(u64, Vec<Sel>)>,
             },
@@ -503,9 +508,15 @@ fn patch_edge_holds(e: &PatchEdge, x: &Sel) -> bool {
 /// picks names it, with the same picker. An edge follows the Continuity row until its own row is
 /// set to another level; setting it back to the row's level makes it follow again. Shown folded,
 /// as most patches meet every edge alike.
-fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<PatchEdge>, picks: &[Sel]) {
-    let edges: Vec<(&String, usize, Vec3)> =
-        picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point)) } else { None }).collect();
+fn patch_edge_rows(
+    host: &mut impl ToolBody,
+    all: Continuity,
+    own: &mut Vec<PatchEdge>,
+    mirrors: &mut Vec<crate::mirror_edges::Mirrored>,
+    picks: &[Sel],
+) {
+    let edges: Vec<(&String, usize, Vec3, &Sel)> =
+        picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point, x)) } else { None }).collect();
     // What is not on a picked edge goes, so a row never stands for an edge that is not there.
     own.retain(|e| picks.iter().any(|x| patch_edge_holds(e, x)));
     // Only a loop of edges takes a continuity per edge.
@@ -514,26 +525,37 @@ fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<Patc
     }
     let orders = patch_orders();
     let levels = levels(&orders);
-    let help = continuity_help(levels, None);
+    let help = crate::mirror_edges::help(levels, None);
+    let labels: Vec<&str> = levels.labels().iter().copied().chain([crate::mirror_edges::MIRROR_PLANE]).collect();
+    let mirror = levels.labels().len();
     let rows: Vec<(String, String)> =
-        edges.iter().enumerate().map(|(n, (body, index, _))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
+        edges.iter().enumerate().map(|(n, (body, index, ..))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
     let before: Vec<usize> = edges
         .iter()
-        .map(|(body, _, point)| {
+        .map(|(body, _, point, x)| {
+            if crate::mirror_edges::of(mirrors, 0, &[x]).is_some() {
+                return mirror;
+            }
             let g = own.iter().find(|e| e.body == **body && e.point == *point).map_or(all, |e| e.g);
             levels.index(g.order())
         })
         .collect();
     let mut chosen = before.clone();
     let children: Vec<Field> =
-        rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, levels.labels()).with_help(&help)).collect();
+        rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, &labels).with_help(&help)).collect();
     render(host, [Field::section("pa_edges", "ui.patch_edge_continuity", false, children)]);
-    for ((body, _, point), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
+    for ((body, _, point, x), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
         if now == was {
             continue;
         }
-        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
+        let side = (*now == mirror).then(|| (String::new(), crate::mirror_edges::Side::default()));
+        let mirrored = side.is_some();
+        crate::mirror_edges::set(mirrors, 0, &[x], side);
         own.retain(|e| !(e.body == **body && e.point == *point));
+        if mirrored {
+            continue;
+        }
+        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
         if g != all {
             own.push(PatchEdge { body: (*body).clone(), point: *point, g });
         }
@@ -572,11 +594,18 @@ impl KeptShape {
 /// Whether Fullness shapes a patch on `picks`: one on a loop of a body's edges (a sketch's profiles
 /// and loops are filled flat), and with points to pass `through` only where one of its edges is
 /// Tangent or higher, as the command takes it.
-fn patch_takes_fullness(picks: &[Sel], through: &[Sel], all: Continuity, own: &[PatchEdge], kept: &KeptShape) -> bool {
+fn patch_takes_fullness(
+    picks: &[Sel],
+    through: &[Sel],
+    all: Continuity,
+    (own, mirrors): (&[PatchEdge], &[crate::mirror_edges::Mirrored]),
+    kept: &KeptShape,
+) -> bool {
+    let mirrored = |x: &Sel| crate::mirror_edges::of(mirrors, 0, &[x]).is_some();
     let order = |x: &Sel| own.iter().find(|e| patch_edge_holds(e, x)).map_or(all, |e| e.g);
     !picks.is_empty()
         && picks.iter().all(|x| matches!(x, Sel::Edge { .. }))
-        && (through.is_empty() && !kept.points || kept.smooth.unwrap_or_else(|| picks.iter().any(|x| order(x) != Continuity::G0)))
+        && (through.is_empty() && !kept.points || kept.smooth.unwrap_or_else(|| picks.iter().any(|x| mirrored(x) || order(x) != Continuity::G0)))
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -874,8 +903,10 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "sketch.helix" => Surf::Helix(crate::dialogs_helix::HelixOpts::new(crate::dialogs::length_default(&app.session, "5"))),
         "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
-        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), loops: Vec::new(), lost: None },
+        "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, crown: 0.0, join: false, curves: Vec::new(), mirrors: Vec::new() },
+        "surface.patch" => {
+            Surf::Patch { continuity: Continuity::G0, crown: 0.0, edges: Vec::new(), mirrors: Vec::new(), loops: Vec::new(), lost: None }
+        }
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -926,8 +957,9 @@ pub(crate) fn rows(
             enter |= render(host, [Field::expr("tolerance", "Tolerance", tolerance, solidcraft_ui_text::tr_label("ui.fair_tolerance_default"))]);
             render(host, [Field::section("fair_options", "Options", true, vec![Field::toggle("keep_edges", "ui.fair_keep_edges", keep_edges)])]);
         }
-        Surf::Match { order } => {
-            continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
+        Surf::Match { order, mirror } => {
+            crate::mirror_edges::row(host, "match_order", order, mirror, &Construction::Match.offered(), None);
+            crate::mirror_edges::sync_input(inputs, active, drafts, mirror.is_some());
         }
         Surf::Fillet { radius, trim, extend, ftype } => {
             // A hold line sets the radius along the seam, and its round is circular: nothing to choose.
@@ -1163,15 +1195,24 @@ pub(crate) fn rows(
                 }
             }
         }
-        Surf::Patch { continuity, crown, edges, lost, .. } => {
+        Surf::Patch { continuity, crown, edges, mirrors, lost, .. } => {
             // Once the picks change, what is picked is what is wanted, also the same ones again.
             if lost.as_ref().is_some_and(|(_, opened)| opened != items(inputs, 0)) {
                 *lost = None;
             }
-            continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
-            patch_edge_rows(host, *continuity, edges, items(inputs, 0));
+            crate::mirror_edges::retain(mirrors, inputs);
+            // One closed edge takes the Continuity row's choice; the edges of a loop each their own.
+            if let [edge @ Sel::Edge { .. }] = items(inputs, 0) {
+                let mut side = crate::mirror_edges::of(mirrors, 0, &[edge]).map(|m| m.side.clone());
+                crate::mirror_edges::row(host, "pa_cont", continuity, &mut side, &patch_orders(), Some(&patch_corner_note()));
+                crate::mirror_edges::set(mirrors, 0, &[edge], side.map(|side| (String::new(), side)));
+            } else {
+                continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
+            }
+            patch_edge_rows(host, *continuity, edges, mirrors, items(inputs, 0));
+            crate::mirror_edges::sync_input(inputs, active, drafts, !mirrors.is_empty());
             // A value a script saved where it shapes nothing stays in view, as it is sent again.
-            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, edges, &drafts.kept_shape) || *crown != 0.0 {
+            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, (edges, mirrors), &drafts.kept_shape) || *crown != 0.0 {
                 enter |= fullness_row(host, "pa_fullness", "ui.fullness", crown, tr!("ui.fullness_patch_tip"));
             }
         }
@@ -1184,7 +1225,7 @@ pub(crate) fn rows(
             enter |= render(host, [Field::numeric("to_bulge", Numeric::Number("End bulge", to_bulge, -0.9..=3.0, 0.01, ""))]);
             render(host, [Field::section("blend_options", "Options", true, vec![Field::toggle("stitch", "Stitch to both bodies", stitch)])]);
         }
-        Surf::Boundary { continuity, crown, join, .. } => {
+        Surf::Boundary { continuity, crown, join, mirrors, .. } => {
             // Every curve on a body's edges takes this row's continuity, except a curve whose own
             // was chosen in the list of curves: that one keeps its own whatever this row says, as
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
@@ -1199,6 +1240,9 @@ pub(crate) fn rows(
                 *continuity = *top;
             }
             continuity_row(host, "Continuity", "bo_cont", continuity, &orders);
+            // A loop of one sketch's curves is no network: none of its sides lies in a mirror plane.
+            let mirrored = !mirrors.is_empty() && !boundary_loop_shape(*join, inputs);
+            crate::mirror_edges::sync_input(inputs, active, drafts, mirrored);
             let mut op = usize::from(*join);
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
@@ -1816,6 +1860,17 @@ const KEPT_TOOL: &str = "_kept_tool";
 
 /// The command a surface dialog makes.
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
+    commands_in(app, app.session.active_component, k, inputs, extra)
+}
+
+/// [`commands`] for a surface of component `made_in`: the active one, or that of the feature edited.
+pub(crate) fn commands_in(
+    app: &SolveApp,
+    made_in: u64,
+    k: &Surf,
+    inputs: &[SelInput],
+    extra: &Map<String, Value>,
+) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
@@ -1873,7 +1928,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 None => sheet_picks(app, items(inputs, 0))?,
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {
@@ -1964,7 +2019,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.blend", p)
         }
-        Surf::Boundary { continuity, crown, join, curves } => {
+        Surf::Boundary { continuity, crown, join, curves, mirrors } => {
             need(0, "the curves (sketch curves or edges)")?;
             // Two to four sketch curves of one sketch and nothing across: the loop patch.
             match boundary_loop(&app.session, *join, inputs) {
@@ -1984,22 +2039,32 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     // its own continuity and tangent strength, else the Continuity row's.
                     let side = |input: usize| -> Result<Vec<Value>, String> {
                         let picks = items(inputs, input);
-                        let curve = |(c, held): (Chain, Vec<usize>)| match c {
-                            Chain::Sketch { sketch, ids } => json!({"sketch": sketch, "curves": ids}),
-                            Chain::Edges { body, points } => {
-                                let sels: Vec<&Sel> = held.iter().filter_map(|k| picks.get(*k)).collect();
-                                let (g, strength) = crate::boundary_curves::sent(curves, *continuity, input, &sels);
-                                let mut v = json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()});
+                        let curve = |(c, held): (Chain, Vec<usize>)| -> Result<Value, String> {
+                            let sels: Vec<&Sel> = held.iter().filter_map(|k| picks.get(*k)).collect();
+                            let mirrored = crate::mirror_edges::of(mirrors, input, &sels);
+                            let (mut v, own) = match c {
+                                Chain::Sketch { sketch, ids } => (json!({"sketch": sketch, "curves": ids}), (Continuity::G0, None)),
+                                Chain::Edges { body, points } => (
+                                    json!({"body": body, "edges": points.iter().map(|p| pt(*p)).collect::<Vec<_>>()}),
+                                    crate::boundary_curves::sent(curves, *continuity, input, &sels),
+                                ),
+                            };
+                            let strength = if let Some(m) = mirrored {
+                                crate::mirror_edges::send(app, made_in, inputs, &sels, &m.side, "continuity", &mut v)?;
+                                crate::boundary_curves::sent_strength(&m.strength)
+                            } else {
+                                let (g, strength) = own;
                                 if g != Continuity::G0 {
                                     v["continuity"] = json!(g.as_str());
                                 }
-                                if let Some(strength) = strength {
-                                    v["strength"] = json!(strength);
-                                }
-                                v
+                                strength
+                            };
+                            if let Some(strength) = strength {
+                                v["strength"] = json!(strength);
                             }
+                            Ok(v)
                         };
-                        Ok(grouped(&app.session, picks)?.into_iter().map(curve).collect())
+                        grouped(&app.session, picks)?.into_iter().map(curve).collect()
                     };
                     let u: Vec<Value> = side(0)?;
                     let v: Vec<Value> = side(1)?;
@@ -2014,7 +2079,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity, crown, edges: own, loops: kept, lost } => {
+        Surf::Patch { continuity, crown, edges: own, mirrors, loops: kept, lost } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             // Left as it opened, it would be saved without the loop that is gone.
@@ -2041,13 +2106,20 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
                 let mut p = json!({"edges": edges, "body": body});
                 // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
-                let own: Vec<Value> = own
+                let mut entries: Vec<Value> = own
                     .iter()
-                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x)))
+                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x) && crate::mirror_edges::of(mirrors, 0, &[x]).is_none()))
                     .map(|e| json!({"edge": pt(e.point), "g": e.g.as_str()}))
                     .collect();
-                if !own.is_empty() {
-                    p["continuity"] = json!({"all": continuity.as_str(), "edges": own});
+                for x in picks {
+                    if let (Sel::Edge { point, .. }, Some(m)) = (x, crate::mirror_edges::of(mirrors, 0, &[x])) {
+                        let mut entry = json!({"edge": pt(*point)});
+                        crate::mirror_edges::send(app, made_in, inputs, &[x], &m.side, "g", &mut entry)?;
+                        entries.push(entry);
+                    }
+                }
+                if !entries.is_empty() {
+                    p["continuity"] = json!({"all": continuity.as_str(), "edges": entries});
                 } else if *continuity != Continuity::G0 {
                     p["continuity"] = json!(continuity.as_str());
                 }
@@ -2132,17 +2204,28 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             (cmd, p)
         }
-        Surf::Match { .. } => {
+        Surf::Match { mirror, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
-            if items(inputs, 1).len() != 1 {
-                return Err("select the target body first".into());
-            }
-            let (target, _) = body_and_faces(items(inputs, 1))?;
+            // Edges in a mirror plane need no face beside them, so no target either: they can be the
+            // surface's own.
+            let target = match (items(inputs, 1), mirror) {
+                ([], Some(_)) => None,
+                ([_], _) => Some(body_and_faces(items(inputs, 1))?.0),
+                _ => return Err("select the target body first".into()),
+            };
             let (edge_body, edges) = body_and_edges(items(inputs, 2))?;
-            if edge_body != target {
+            if target.as_ref().is_some_and(|target| *target != edge_body) {
                 return Err("pick edges of the target body".into());
             }
-            ("surface.match", json!({"body": body, "faces": faces, "target": target, "edges": edges}))
+            let mut p = json!({"body": body, "faces": faces, "edges": edges});
+            if target.is_some() || edge_body != body {
+                p["target"] = json!(edge_body);
+            }
+            if let Some(side) = mirror {
+                let picks: Vec<&Sel> = items(inputs, 2).iter().collect();
+                crate::mirror_edges::send(app, made_in, inputs, &picks, side, "order", &mut p)?;
+            }
+            ("surface.match", p)
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -2576,9 +2659,33 @@ pub fn with_picks_now(s: &solidcraft_engine::Session, kind: &FeatureKind, edge_n
     kind
 }
 
+/// End an edited surface's mirrored edges: the Mirror Plane input with the planes picked for them,
+/// which each edge keeps its own of until they are changed.
+fn open_mirrors(k: &mut Surf, inputs: &mut Vec<SelInput>, planes: Vec<Sel>) {
+    let sides: Vec<&mut crate::mirror_edges::Side> = match k {
+        Surf::Boundary { mirrors, .. } | Surf::Patch { mirrors, .. } => mirrors.iter_mut().map(|m| &mut m.side).collect(),
+        Surf::Match { mirror, .. } => mirror.iter_mut().collect(),
+        _ => return,
+    };
+    if sides.is_empty() {
+        return;
+    }
+    for side in sides {
+        crate::mirror_edges::opened(side, &planes);
+    }
+    crate::mirror_edges::restore_input(inputs, planes);
+}
+
 /// The dialog for editing a surface feature.
-/// `frame` maps the feature's component frame to the world, for an axis stored as a line.
-pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: &[String]) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
+/// `frame` maps the frame of the feature's component, `component`, to the world, for an axis stored
+/// as a line.
+pub fn for_feature(
+    app: &SolveApp,
+    kind: &FeatureKind,
+    component: u64,
+    frame: &Mat,
+    face_names: &[String],
+) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let s = &app.session;
     let edge = |p: &solidcraft_engine::doc::Position| crate::dialogs::edge_sel(s, p.0);
     // An edge kept on `body`, in its frame: not one of another body that lies at that point in its own.
@@ -2587,7 +2694,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
     let mut kept = Map::new();
     // A stored point is in the feature's component; the command takes it where it is shown.
     let shown = |p: &solidcraft_engine::doc::Position| pt(solidcraft_engine::doc::apply_point(frame, p.0));
-    let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
+    // The planes picked for the edges in a mirror plane, where the surface has any (#40202).
+    let mut mirror_planes: Vec<Sel> = Vec::new();
+    let (mut k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
         FeatureKind::SurfaceMidsurface { .. } => {
             // The options hold every stored value, for Find Pairs and for OK.
             let (o, ins) = crate::dialogs_midsurface::for_feature(kind)?;
@@ -2690,7 +2799,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if !offered || orders.iter().any(|o| *o != first) {
                 extra.insert("continuity".into(), json!(orders.iter().map(|o| o.as_str()).collect::<Vec<_>>()));
             }
-            let k = Surf::Boundary { continuity: if offered { first } else { Continuity::G1 }, crown: *crown, join: false, curves: Vec::new() };
+            let k = Surf::Boundary {
+                continuity: if offered { first } else { Continuity::G1 },
+                crown: *crown,
+                join: false,
+                curves: Vec::new(),
+                mirrors: Vec::new(),
+            };
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
@@ -2704,26 +2819,35 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             // The Continuity row shows the first edge curve's; a curve that differs from it, or has a
             // tangent strength, keeps its own on its edges (#24168).
-            let g = u.iter().chain(v).find(|c| c.body.is_some()).map_or(Continuity::G0, |c| c.continuity);
+            // A curve in a mirror plane has neither.
+            let g = u.iter().chain(v).find(|c| c.body.is_some() && c.mirror.is_none()).map_or(Continuity::G0, |c| c.continuity);
             let mut settings = Vec::new();
+            let mut mirrors = Vec::new();
             let mut fill = Vec::with_capacity(2);
             for (input, list) in [u, v].into_iter().enumerate() {
                 let mut picks: Vec<Sel> = Vec::new();
                 for c in list {
+                    let first = picks.len();
                     picks.extend(c.curves.iter().map(|id| match c.sketch {
                         Some(k) => crate::selection::curve_pick(id, k.0, s.active_sketch),
                         None => Sel::SketchCurve { id: id.clone(), sketch: None },
                     }));
                     let edges: Vec<Sel> = c.edges.iter().filter_map(edge).collect();
-                    if c.body.is_some() {
-                        let strength = c.strength.as_ref().map(|e| e.as_str().to_string());
-                        settings.extend(crate::boundary_curves::restored(input, &edges, c.continuity, g, strength));
+                    let strength = c.strength.as_ref().map(|e| e.as_str().to_string());
+                    if c.body.is_some() && c.mirror.is_none() {
+                        settings.extend(crate::boundary_curves::restored(input, &edges, c.continuity, g, strength.clone()));
                     }
                     picks.extend(edges);
+                    if let Some(saved) = &c.mirror {
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
+                        let held: Vec<&Sel> = picks.iter().skip(first).collect();
+                        crate::mirror_edges::set(&mut mirrors, input, &held, Some((strength.unwrap_or_default(), side)));
+                    }
                 }
                 fill.push(picks);
             }
-            (Surf::Boundary { continuity: g, crown: 0.0, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
+            let join = *operation == solidcraft_engine::doc::Operation::Join;
+            (Surf::Boundary { continuity: g, crown: 0.0, join, curves: settings, mirrors }, fill)
         }
         FeatureKind::SurfaceLoft {
             sections,
@@ -2869,18 +2993,28 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             let through: Vec<Sel> = points.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
             let mut extra = Map::new();
             let mut own = Vec::new();
+            let mut mirrors = Vec::new();
             let mut lost = false;
             for e in &continuity.edges {
-                let picked = sels.iter().find_map(|x| match x {
-                    Sel::Edge { body, point, .. } if *point == e.edge.0 => Some(body),
+                // Both are kept in the frame of the feature's component; the pick is where it is shown.
+                let picked = edges.iter().position(|p| p.0 == e.edge.0).and_then(|k| sels.get(k)).and_then(|x| match x {
+                    Sel::Edge { body, point, .. } => Some((x, body, *point)),
                     _ => None,
                 });
-                match picked {
-                    Some(body) => own.push(PatchEdge { body: body.clone(), point: e.edge.0, g: e.g }),
-                    None => lost = true,
+                match (picked, &e.mirror) {
+                    (Some((x, ..)), Some(saved)) => {
+                        let side = crate::mirror_edges::restored(s, saved, (component, frame), &mut mirror_planes)?;
+                        crate::mirror_edges::set(&mut mirrors, 0, &[x], Some((String::new(), side)));
+                    }
+                    (Some((_, body, point)), None) => own.push(PatchEdge { body: body.clone(), point, g: e.g }),
+                    (None, _) => lost = true,
                 }
             }
             if lost {
+                // The command can't be sent a saved mirror plane as it is stored.
+                if continuity.edges.iter().any(|e| e.mirror.is_some()) {
+                    return None;
+                }
                 let mut moved = continuity.clone();
                 for e in &mut moved.edges {
                     e.edge.0 = solidcraft_engine::doc::apply_point(frame, e.edge.0);
@@ -2891,12 +3025,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(&shown).collect::<Vec<_>>()));
             }
-            let k =
-                Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, loops, lost: loop_gone.map(|sketch| (sketch, sels.clone())) };
+            let lost = loop_gone.map(|sketch| (sketch, sels.clone()));
+            let mut k = Surf::Patch { continuity: continuity.all, crown: *crown, edges: own, mirrors, loops, lost };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;
             }
+            open_mirrors(&mut k, &mut ins, mirror_planes);
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::SurfaceOffset { faces, body, tolerance, .. } => {
@@ -2943,11 +3078,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 faces.iter().map(|p| crate::dialogs::face_sel_on(s, Some(body.as_ref()), p.0)).collect::<Option<Vec<_>>>()?
             };
             let mut fill = vec![source];
-            if let FeatureKind::SurfaceMatch { target, edges, .. } = kind {
-                fill.push(vec![Sel::Body { name: target.to_string() }]);
+            let mut k = Surf::simple_restore(kind)?;
+            if let FeatureKind::SurfaceMatch { target, edges, mirror, .. } = kind {
+                // Edges of the surface itself were matched with no target.
+                fill.push(if target == body && mirror.is_some() { Vec::new() } else { vec![Sel::Body { name: target.to_string() }] });
                 fill.push(edges.iter().map(|p| crate::dialogs::edge_sel_on(s, Some(target.as_ref()), p.0)).collect::<Option<Vec<_>>>()?);
+                if let (Surf::Match { mirror: side, .. }, Some(saved)) = (&mut k, mirror) {
+                    // Its plane is kept on the body, wherever the target is.
+                    let kept = shown_frame(s, body.as_ref(), frame);
+                    *side = Some(crate::mirror_edges::restored(s, saved, (component, &kept), &mut mirror_planes)?);
+                }
             }
-            (Surf::simple_restore(kind)?, fill)
+            (k, fill)
         }
         FeatureKind::SurfaceFillet { a, b, picks_on_bodies, .. } | FeatureKind::SurfaceChamfer { a, b, picks_on_bodies, .. } => {
             // Each face comes back at its saved point, on its own body: the point is also the
@@ -3356,6 +3498,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         for (inp, items) in ins.iter_mut().zip(fill) {
             inp.items = items;
         }
+        open_mirrors(&mut k, &mut ins, mirror_planes);
     }
     if matches!(k, Surf::SplitFace { .. }) {
         // A plane, face or planar sketch tool reopens as the one pick it was; 3D curves as several.
@@ -3423,17 +3566,20 @@ mod tests {
         h.app.home.open = false;
         h.call("ui.start", json!({"command": "surface.match"}));
         h.frames(3);
-        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order, .. }), .. }) = h.app.dialog.as_mut() {
             *order = Continuity::G4;
         }
         h.frames(3);
         assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
-        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4, .. })), "and is kept");
         h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
         h.frames(2);
-        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+        assert!(
+            matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2, .. })),
+            "an offered level is chosen"
+        );
     }
 
     /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match

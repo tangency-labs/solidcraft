@@ -344,7 +344,7 @@ fn relative_chain_candidate(kind: &FeatureKind) -> bool {
 
 struct ComponentStep<'a> {
     feature: &'a Feature,
-    reserved: BTreeSet<String>,
+    reserved: crate::ReservedBodyNames,
 }
 
 struct ComponentChain<'a> {
@@ -727,6 +727,7 @@ fn eval_component_chain(
         let cached = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning,
             import_report,
             repair,

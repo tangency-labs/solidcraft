@@ -5183,6 +5183,9 @@ impl OffsetFacesExecutive {
     /// `distance` in one local operation.
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
+        if local_operation::contract_offset_cone(k, b, &moved, distance)?.is_some() {
+            return Ok(());
+        }
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
         if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
             return Ok(());
@@ -5435,16 +5438,12 @@ impl OffsetFacesExecutive {
                 // (measured about the axis it had: a move that carries the face on further can
                 // leave it a spline)
                 let code = code_term(ii) * MARK_STRIDE + MARK_SUPPORT + code_term(side);
-                for f in crate::topology::brep::p1::faces(b, None)? {
-                    if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), code)
-                        && reaches_past(b, f, end)?
-                    {
-                        return Err(self.refuse(
-                            OffsetFacesRefusal::Unsupported,
-                            "the round on a moved face would no longer meet the round it runs into, and the wall between the two cannot be put back yet",
-                            None,
-                        ));
-                    }
+                if support_reaches_past(b, code, end)? {
+                    return Err(self.refuse(
+                        OffsetFacesRefusal::Unsupported,
+                        "the round on a moved face would no longer meet the round it runs into, and the wall between the two cannot be put back yet",
+                        None,
+                    ));
                 }
             }
         }
@@ -5897,15 +5896,27 @@ fn touches_at_a_vertex(b: &Brep, face: FaceId, code: i64) -> Result<bool> {
     Ok(false)
 }
 
-/// Not in the fork (tangency-labs/solidcraft#39065): the ends, on `rb`'s side, of the cylinders
-/// across its rails.
+/// Not in the fork (tangency-labs/solidcraft#39065, #43491): per-rail cylinder bounds recorded
+/// before `take_off` — the natural domain end of each stationary cylinder support, and its
+/// equator bound when the opposite rail is a moved plane parallel to the cylinder's axis.
+#[derive(Clone, Copy, Default)]
+struct CylinderBounds {
+    domain: [Option<CylinderEnd>; 2],
+    equator: [Option<CylinderEnd>; 2],
+}
+
+/// Not in the fork (tangency-labs/solidcraft#39065, #43491): for each rail of `rb`, the end of a
+/// stationary cylinder across that rail and, when the opposite rail is a moved plane parallel to
+/// the cylinder's axis, the same end widened to the cylinder's equator (`CylinderEnd::at_equator`).
 ///
 /// # Errors
 ///
-/// Those of the topology queries and of [`CylinderEnd::nearest`].
-fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<[Option<CylinderEnd>; 2]> {
-    let mut ends = [None; 2];
-    for (rail, end) in rb.rails.iter().zip(&mut ends) {
+/// Those of the topology queries, planarity checks, and [`CylinderEnd::nearest`].
+fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<CylinderBounds> {
+    let mut domain = [None; 2];
+    let mut moved_plane_normals = [None; 2];
+    let tol = b.tolerance();
+    for (side, rail) in rb.rails.iter().enumerate() {
         let &Some(rail) = rail else {
             continue;
         };
@@ -5917,12 +5928,48 @@ fn cylinder_ends(k: &Kernel, b: &Brep, rb: &Followed) -> Result<[Option<Cylinder
             if Some(f) == rb.blend {
                 continue;
             }
-            if let Some(surface) = b.face(f)?.surface.as_ref() {
-                *end = CylinderEnd::nearest(k, surface, at)?;
+            let Some(surface) = b.face(f)?.surface.as_ref() else {
+                continue;
+            };
+            if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), MARK_MOVED) {
+                let planar = surface.is_planar(k, tol)?;
+                if planar.is_planar {
+                    if let Some(slot) = moved_plane_normals.get_mut(side) {
+                        *slot = Some(planar.normal);
+                    }
+                }
+            } else if let Some(slot) = domain.get_mut(side) {
+                *slot = CylinderEnd::nearest(k, surface, at)?;
             }
         }
     }
-    Ok(ends)
+    let mut equator = [None; 2];
+    for side in 0..2 {
+        if let (Some(end), Some(normal)) = (
+            domain.get(side).copied().flatten(),
+            moved_plane_normals.get(1 - side).copied().flatten(),
+        ) {
+            if let Some(slot) = equator.get_mut(side) {
+                *slot = end.at_equator(normal);
+            }
+        }
+    }
+    Ok(CylinderBounds { domain, equator })
+}
+
+/// Not in the fork (tangency-labs/solidcraft#43491): whether any face marked with `code` already
+/// reaches past `end`.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn support_reaches_past(b: &Brep, code: i64, end: &CylinderEnd) -> Result<bool> {
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        if FollowedBlendMark::has(b, Some(EntityRef::Face(f)), code) && reaches_past(b, f, end)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Not in the fork (tangency-labs/solidcraft#39065): whether face `f` has a vertex past `end`, by
@@ -6354,6 +6401,7 @@ impl OffsetFacesExecutive {
                 rb.rails = [None, None];
                 rb.rail_pieces.clear();
                 rb.taken_off = true;
+                rb.carried_on = ends.get(ii).map(|e| e.equator).unwrap_or_default();
                 let base = code_term(ii) * MARK_STRIDE;
                 FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
                 progress = true;
@@ -6550,7 +6598,7 @@ impl OffsetFacesExecutive {
                             rb.rails = [None, None];
                             rb.rail_pieces.clear();
                             rb.taken_off = true;
-                            rb.carried_on = ends.get(alone).copied().unwrap_or_default();
+                            rb.carried_on = ends.get(alone).map(|e| e.domain).unwrap_or_default();
                         }
                         let base = code_term(alone) * MARK_STRIDE;
                         FollowedBlendMark::add(b, Some(EntityRef::Edge(sharp)), base + MARK_SHARP)?;
@@ -6660,11 +6708,25 @@ impl OffsetFacesExecutive {
                         None,
                     ));
                 }
+                let mut carried = [None; 2];
+                if let Some(bounds) = ends.get(lb) {
+                    for side in 0..2 {
+                        let code = base + MARK_SUPPORT + code_term(side);
+                        let bound = match bounds.domain.get(side).copied().flatten() {
+                            Some(end) if support_reaches_past(b, code, &end)? => Some(end),
+                            _ => bounds.equator.get(side).copied().flatten(),
+                        };
+                        if let Some(slot) = carried.get_mut(side) {
+                            *slot = bound;
+                        }
+                    }
+                }
                 if let Some(rb) = blends.get_mut(lb) {
                     rb.blend = None; // deleted
                     rb.rails = [None, None];
                     rb.rail_pieces.clear();
                     rb.taken_off = true;
+                    rb.carried_on = carried;
                 }
             }
             // (not in the fork) so does an edge a chamfer of held setbacks ended on, where the

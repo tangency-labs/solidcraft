@@ -406,6 +406,36 @@ fn measured(d: &NativeDesign) -> Vec<solidcraft_kernel::BodyMeasure> {
     design::evaluate(&d.doc).unwrap().iter().map(|b| solidcraft_kernel::measure(b).unwrap()).collect()
 }
 
+/// A tangent the file has where a line's end only touches a circle is kept: it takes away no
+/// degree of freedom, but holds the end firmly. The same tangent once more is left out.
+#[test]
+fn a_tangent_where_a_line_only_touches_a_circle_is_kept() {
+    use cad_values::Vec2;
+    use solidcraft_doc::sketch::{ConstraintKind, CurveKind, Sketch, solve};
+    let mut sk = Sketch::new();
+    let circle = sk.add_circle(Vec2::new(0.0, 0.0), 5.0, None, None).unwrap();
+    sk.curves[circle].fixed = true;
+    let CurveKind::Circle { c, .. } = sk.curves[circle].kind else { panic!("a circle") };
+    sk.points[c].fixed = true;
+    let a = sk.add_point(Vec2::new(5.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(5.0, 10.0), None).unwrap();
+    let line = sk.add_curve(CurveKind::Line { a, b }, None).unwrap();
+    let (geometry, mut doc) = (sk.clone(), solidcraft_doc::Document::default());
+    let mut held = solve(&mut sk.clone());
+    let tangent = ConstraintKind::Tangent { a: circle, b: line };
+    for k in [
+        ConstraintKind::PointOnCurve { p: a, c: circle },
+        ConstraintKind::Vertical { l: line },
+        ConstraintKind::DistanceX { p: c, q: a, value: 5.0 },
+        ConstraintKind::Distance { p: a, q: b, value: 10.0 },
+        tangent.clone(),
+    ] {
+        held = design::try_add(&mut sk, &mut doc, k.clone(), &held, &geometry).unwrap().unwrap_or_else(|| panic!("{k:?} is left out"));
+    }
+    assert_eq!((held.dof, held.touching), (0, 0), "{held:?}");
+    assert!(design::try_add(&mut sk, &mut doc, tangent, &held, &geometry).unwrap().is_none());
+}
+
 /// A FreeCAD body's history comes in as features: its sketches, with every constraint FreeCAD
 /// solved them with, the pad and pocket that use them, and the fillet, building the volume FreeCAD
 /// built (7840 − 50π mm³).
@@ -792,6 +822,89 @@ fn freecad_shown_tip_and_binders_are_not_imported_twice() {
         assert_eq!(built.len(), 1, "{reader:?}: {} bodies in the file, {} skipped", sf.import.bodies.len(), skip.len());
         let v = solidcraft_kernel::measure(&built[0].body).unwrap().volume;
         assert!((v - 7818.009).abs() < 0.05, "{reader:?}: volume {v}");
+    }
+}
+
+/// [`BASED_FCSTD`] with a PartDesign Boolean for each `(holder, tool)`: it lists `tool` in its
+/// `Group` as FreeCAD lists a tool body, and `holder`, when not empty, is the body it is in, with
+/// the dependencies FreeCAD records for both. The file still marks the tool visible.
+fn based_with_booleans(booleans: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BASED_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        for (n, (holder, tool)) in booleans.iter().enumerate() {
+            let name = format!("Boolean{n}");
+            let mut deps = format!(r#"<Dep Name="{tool}"/>"#);
+            if !holder.is_empty() {
+                deps += &format!(r#"<Dep Name="{holder}"/>"#);
+                let start = format!(r#"<ObjectDeps Name="{holder}" Count=""#);
+                let (before, after) = xml.split_once(&start).unwrap();
+                let (count, after) = after.split_once(r#"">"#).unwrap();
+                let count = count.parse::<usize>().unwrap() + 1;
+                xml = format!(r#"{before}{start}{count}"><Dep Name="{name}"/>{after}"#);
+            }
+            let count = 1 + usize::from(!holder.is_empty());
+            let deps = format!(r#"<ObjectDeps Name="{name}" Count="{count}">{deps}</ObjectDeps>"#);
+            let object = format!(r#"<Object type="PartDesign::Boolean" name="{name}" id="{}" />"#, 9000 + n);
+            let data = format!(
+                r#"<Object name="{name}"><Properties Count="1" TransientCount="0"><Property name="Group" type="App::PropertyLinkList"><LinkList count="1"><Link value="{tool}"/></LinkList></Property></Properties></Object>"#
+            );
+            xml = xml
+                .replacen("</Objects>", &format!("{object}</Objects>"), 1)
+                .replacen("<Object type=", &format!("{deps}<Object type="), 1)
+                .replacen("</ObjectData>", &format!("{data}</ObjectData>"), 1);
+        }
+        let count = 25 + booleans.len();
+        for tag in ["Objects", "ObjectData"] {
+            xml = xml.replacen(&format!(r#"<{tag} Count="25""#), &format!(r#"<{tag} Count="{count}""#), 1);
+        }
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// The volumes of the bodies an import of `bytes` builds, smallest first.
+fn built_volumes(bytes: &[u8], reader: crate::StepReader) -> Vec<f64> {
+    let sf = read(bytes, "tools.FCStd", reader);
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let mut out: Vec<f64> = sf
+        .import
+        .bodies
+        .iter()
+        .zip(0u64..)
+        .filter(|(_, i)| !skip.contains(i))
+        .map(|(b, _)| solidcraft_kernel::measure(&b.body).unwrap().volume)
+        .collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// #45426: the bodies a PartDesign Boolean uses as tools are not imported beside its result,
+/// though the file marks them visible; a body no Boolean uses stays, as does the body a Boolean is
+/// in. A tool that is itself a Boolean's result is left out too. Only bodies are tools: the Part box
+/// "Bar", which a Boolean depends on here, stays.
+#[test]
+fn freecad_boolean_tool_bodies_are_not_imported() {
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    let all: &[f64] = &[3000.0, 3000.0, bracket];
+    let cases: [(&[(&str, &str)], &[f64]); 4] =
+        [(&[], all), (&[("Body", "Stock")], &[3000.0, bracket]), (&[("Body", "Stock"), ("", "Body")], &[3000.0]), (&[("Body", "Bar")], all)];
+    for reader in READERS {
+        for (booleans, expected) in cases {
+            let volumes = built_volumes(&based_with_booleans(booleans), reader);
+            let same = volumes.len() == expected.len() && volumes.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.05);
+            assert!(same, "{reader:?}, {booleans:?}: {volumes:?}, not {expected:?}");
+        }
     }
 }
 
@@ -1499,6 +1612,8 @@ fn rhino_export_keeps_colours_and_writes_a_sphere_as_its_mesh() {
         let sf = read(&bytes, "parts.3dm", reader);
         let mut got = solids(&sf);
         if reader == crate::StepReader::Cadmpeg {
+            // Straight from the file, a Rhino object's colour is not taken: it is often its layer's.
+            assert!(sf.import.bodies.iter().all(|b| b.color.is_none() && b.body.paint().is_none()), "a Rhino file's colours");
             let mesh = sf.import.bodies.iter().position(|b| b.body.is_mesh()).unwrap_or_else(|| panic!("no mesh body: {got:?}"));
             let m = solidcraft_kernel::measure(&sf.import.bodies[mesh].body).unwrap();
             let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
@@ -1963,8 +2078,8 @@ fn listed_colour(face: &serde_json::Value) -> Option<[f32; 3]> {
     Some(serde_json::from_value::<[u8; 3]>(face.get("colour")?.clone()).unwrap().map(|c| f32::from(c) / 255.0))
 }
 
-/// Why face `i` of `body` is not the listed `face`: its surface, area, centre or colour, or a
-/// listed point it does not run through.
+/// Why face `i` of `body` is not the listed `face`: its surface, area, centre, colour or opacity
+/// (1 where the list has none), or a listed point it does not run through.
 fn face_misses(body: &solidcraft_kernel::Body, i: usize, face: &serde_json::Value) -> Option<String> {
     use solidcraft_geom::prelude::*;
     use solidcraft_kernel::FaceSurface;
@@ -2004,12 +2119,18 @@ fn face_misses(body: &solidcraft_kernel::Body, i: usize, face: &serde_json::Valu
             return Some(format!("does not run through {p:?}"));
         }
     }
-    let painted = body.paint().and_then(|p| p.faces.iter().find(|f| f.face == i)).map(|f| f.color).or_else(|| body.color());
+    let own = body.paint().and_then(|p| p.faces.iter().find(|f| f.face == i));
+    let painted = own.map(|f| f.color).or_else(|| body.color());
+    let opacity = own.map(|f| f.opacity).or_else(|| body.paint().map(|p| p.opacity)).unwrap_or(1.0);
     let same = match (painted, listed_colour(face)) {
         (Some(got), Some(want)) => got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1.0 / 510.0),
         (got, want) => got == want,
     };
-    (!same).then(|| format!("colour {painted:?}"))
+    if !same {
+        return Some(format!("colour {painted:?}"));
+    }
+    let listed = face["opacity"].as_f64().unwrap_or(1.0);
+    ((f64::from(opacity) - listed).abs() > 1e-6).then(|| format!("opacity {opacity}"))
 }
 
 /// The ways in which `bodies` are not the listed ones: a volume, a face more or less, and every
@@ -2076,6 +2197,7 @@ fn read_differences(listed: &ListedFile, reader: crate::StepReader) -> Vec<Strin
     differences(listed, &bodies)
 }
 
+const COLOURED_PARTS: ListedFile = listed!("coloured_parts");
 const WINDOWED_PLATE: ListedFile = listed!("windowed_plate");
 const HALF_ROUND: ListedFile = listed!("half_round");
 const DISH: ListedFile = listed!("dish");
@@ -2089,7 +2211,7 @@ const STALE_HOLES: ListedFile = listed!("stale_holes");
 /// their place, and in a part and two instances of it an orange, a black and four blue faces.
 #[test]
 fn freecad_comparison_files_come_in_over_step_as_listed() {
-    for listed in [&PAINTED_BOX, &WINDOWED_PLATE, &HALF_ROUND, &DISH, &TROUGH, &TURNED_HOLES, &STALE_HOLES] {
+    for listed in [&PAINTED_BOX, &COLOURED_PARTS, &WINDOWED_PLATE, &HALF_ROUND, &DISH, &TROUGH, &TURNED_HOLES, &STALE_HOLES] {
         assert_eq!(read_differences(listed, crate::StepReader::SolidCraft), Vec::<String>::new(), "{}", listed.file);
     }
 }
@@ -2120,10 +2242,13 @@ fn a_face_only_the_step_route_can_hold_is_left_out_with_a_warning() {
     }
 }
 
-/// #42580: the painted box has its colours without STEP too.
+/// #44766: FreeCAD's colours come in without STEP too: a part's, its faces' own, black, a
+/// transparent part's, a new part's and those of turned instances.
 #[test]
 fn a_freecad_parts_colours_come_in_without_step() {
-    assert_eq!(read_differences(&PAINTED_BOX, crate::StepReader::Cadmpeg), Vec::<String>::new());
+    for listed in [&PAINTED_BOX, &COLOURED_PARTS] {
+        assert_eq!(read_differences(listed, crate::StepReader::Cadmpeg), Vec::<String>::new());
+    }
 }
 
 /// #42580: holes drawn on a turned sketch are rebuilt where FreeCAD has them, not a quarter turn

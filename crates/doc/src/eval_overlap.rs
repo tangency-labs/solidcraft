@@ -40,7 +40,7 @@ pub(super) struct Saved {
     /// Put back with `state`, so the bodies between are charged once the pass caches a state
     /// again (#34422 review).
     pub charged: Arc<ModelState>,
-    pub reserved: std::collections::BTreeSet<String>,
+    pub reserved: crate::ReservedBodyNames,
     pub out_len: usize,
     pub reuse: bool,
     pub prev_fp: u64,
@@ -52,6 +52,7 @@ pub(super) struct Saved {
     pub failed: HashMap<u64, (String, String)>,
     pub rolled_results: HashMap<u64, (u64, Option<u64>, FeatureResult)>,
     pub occurrence_transforms: Option<Vec<crate::Mat>>,
+    pub stood: Option<std::collections::BTreeMap<u64, crate::Mat>>,
     pub joint_states: Option<Vec<(Vec<f64>, Vec<Option<String>>)>>,
     pub joints_dirty: bool,
     pub all_joints_resolved: bool,
@@ -753,6 +754,7 @@ mod tests {
             failed: HashMap::new(),
             rolled_results: HashMap::new(),
             occurrence_transforms: None,
+            stood: None,
             joint_states: None,
             joints_dirty: false,
             all_joints_resolved: true,
@@ -768,6 +770,7 @@ mod tests {
         let whole = CachedEval {
             error: None,
             error_code: None,
+            failed_itself: false,
             warning: None,
             import_report: None,
             repair: None,

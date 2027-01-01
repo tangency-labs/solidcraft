@@ -475,6 +475,152 @@ fn ambiguous_sketch_references_keep_main_by_default_and_strict_paths_survive_reo
     }
 }
 
+/// A cylinder `Bar` (radius 10, z 0...40) in `Part`, placed at the origin and again turned a quarter
+/// about Z and moved by `by`. Returns the session, the component and its two placements.
+fn bar_twice(by: [f64; 3]) -> (Session, u64, u64, u64) {
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+    let (component, first) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":40,"body_name":"Bar"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence":first}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence":second,"axis":[0,0,1],"angle":"90 deg","translate":by}));
+    (s, component, first, second)
+}
+
+/// Where [`bar_twice`] shows a point of `Part`: at the first placement, or at the second moved by `by`.
+fn bar_point(by: Option<[f64; 3]>, [x, y, z]: [f64; 3]) -> Value {
+    match by {
+        Some(by) => json!([by[0] - y, by[1] + x, by[2] + z]),
+        None => json!([x, y, z]),
+    }
+}
+
+/// A sketch in a part placed twice reads the part's own body where the part is, whichever placement
+/// it is edited through (#45591): each tool gives the curves it gives through the first placement, in
+/// the part's frame, and keeps the body by its own name. It used to keep `Bar (Part:2)`, so Project
+/// went off by the distance between the placements and a curve on a face lost it. On the XY plane and
+/// on the part's top face, the sketch made through the first placement or through the second. Editing a
+/// sketch on a face goes back to the placement it was made through, so the second is activated after
+/// that. The near placement is 1 mm up: the two top faces overlap, and a pick on both is refused.
+#[test]
+fn a_sketch_edited_through_another_placement_reads_its_own_part_in_place() {
+    type Tool = (&'static str, fn(&dyn Fn([f64; 3]) -> Value, &str) -> Value);
+    let tools: [Tool; 7] = [
+        ("sketch.project", |p, b| json!({"refs":[{"edge":p([10., 0., 40.]),"body":b}],"strict_occurrence_references":true})),
+        ("sketch.project", |p, b| json!({"refs":[{"face":p([3., 0., 40.]),"body":b}]})),
+        ("sketch.project", |_, b| json!({"refs":[b]})),
+        ("sketch.include_3d", |p, b| json!({"refs":[{"edge":p([10., 0., 40.]),"body":b}]})),
+        ("sketch.helix", |p, b| json!({"face":p([10., 0., 20.]),"body":b,"turns":3,"start":{"point":p([0., -10., 5.])}})),
+        ("sketch.isoparametric_curve", |p, b| json!({"face":p([10., 0., 20.]),"body":b,"direction":"v"})),
+        ("surface.offset_curve", |p, b| json!({"face":p([3., 0., 40.]),"body":b,"from":{"edge":p([10., 0., 40.]),"body":b},"distance":2})),
+    ];
+    // The curves and points the sketch's one link gives, in the part's frame.
+    let drawn = |s: &Session, sketch: u64, case: &str| -> Vec<Vec3> {
+        let st = s.model.state();
+        let ss = st.sketch(sketch).unwrap();
+        let sk = &ss.sketch;
+        let [link] = sk.links.as_slice() else { panic!("{case}: one link: {:?}", sk.links) };
+        assert!(!link.lost && link.source.bodies().iter().all(|b| *b == "Bar"), "{case}: {link:?}");
+        assert_eq!(s.model.result(sketch).and_then(|r| r.warning.clone()), None, "{case}");
+        let mut at: Vec<Vec3> = sk.link_wires(&link.id).iter().flat_map(|w| sk.wires[*w].pts.clone()).collect();
+        at.extend(sk.link_points(&link.id).iter().filter_map(|p| sk.point(*p)).map(|p| ss.plane.to_world(p)));
+        assert!(!at.is_empty(), "{case}");
+        at
+    };
+    for by in [[100., 30., 20.], [4., 0., 1.]] {
+        for on_face in [false, true] {
+            for (tool, params) in tools {
+                // Made and edited through the first placement, then the two ways through the second.
+                let mut expected: Option<Vec<Vec3>> = None;
+                for (made_second, edited_second) in [(false, false), (true, true), (false, true)] {
+                    let (mut s, component, first, second) = bar_twice(by);
+                    let case = format!("{tool} by {by:?}, on a face {on_face}, made/edited through the second {made_second}/{edited_second}");
+                    let activate = |s: &mut Session, through_second: bool| {
+                        let at = if through_second { second } else { first };
+                        run(s, "component.activate", json!({"component":component,"occurrence":at,"path":[at]}));
+                    };
+                    activate(&mut s, made_second);
+                    let plane = if on_face { json!({"face":bar_point(made_second.then_some(by), [0., 3., 40.])}) } else { json!("XY") };
+                    let sketch = run(&mut s, "sketch.create", json!({"plane":plane,"project_edges":false}))["sketch"].as_u64().unwrap();
+                    if made_second != edited_second {
+                        run(&mut s, "sketch.finish", json!({}));
+                        run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+                        activate(&mut s, edited_second);
+                    }
+                    let at = |p: [f64; 3]| bar_point(edited_second.then_some(by), p);
+                    run(&mut s, tool, params(&at, if edited_second { "Bar (Part:2)" } else { "Bar" }));
+                    run(&mut s, "sketch.finish", json!({}));
+                    let mut reopened = crate::unit::session_with_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into());
+                    reopened.refresh();
+                    let expected = expected.get_or_insert_with(|| drawn(&s, sketch, &case)).clone();
+                    for s in [&s, &reopened] {
+                        let got = drawn(s, sketch, &case);
+                        let same = got.len() == expected.len() && got.iter().zip(&expected).all(|(a, b)| a.dist(*b) < 1e-6);
+                        assert!(same, "{case}: {got:?}, through the first placement {expected:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Project to Surface through another placement keeps the part's face (#45591): a line of the part from
+/// (-3, 1) to (3, 1), projected onto its top by the name the body has at the second placement, is at
+/// z = 40 in the part's frame, also after the design is opened again. It used to lose the face.
+#[test]
+fn a_curve_projected_onto_the_part_through_another_placement_keeps_its_face() {
+    for by in [[100., 30., 20.], [4., 0., 1.]] {
+        let (mut s, component, _, second) = bar_twice(by);
+        run(&mut s, "component.activate", json!({"component":component,"occurrence":second,"path":[second]}));
+        let source = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.line", json!({"points":[[-3,1],[3,1]],"ids":["across"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+        let onto = json!({"curves":[{"sketch":source,"curve":"across"}],"face":bar_point(Some(by), [3., 0., 40.]),"body":"Bar (Part:2)"});
+        run(&mut s, "sketch.project_to_surface", onto);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut reopened = crate::unit::session_with_doc(solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into());
+        reopened.refresh();
+        for s in [&s, &reopened] {
+            let st = s.model.state();
+            let sk = &st.sketch(sketch).unwrap().sketch;
+            let [l] = sk.links.as_slice() else { panic!("{by:?}: one projection: {:?}", sk.links) };
+            assert!(!l.lost && l.source.bodies() == ["Bar"], "{by:?}: {l:?}");
+            let pts = &sk.wires[sk.link_wires(&l.id)[0]].pts;
+            let ends = [pts[0], pts[pts.len() - 1]];
+            assert!(ends.iter().all(|p| (p.x.abs() - 3.0).abs() < 1e-6 && (p.y - 1.0).abs() < 1e-6 && (p.z - 40.0).abs() < 1e-6), "{by:?}: {ends:?}");
+            assert!(ends[0].dist(ends[1]) > 5.9, "{by:?}: the whole line: {ends:?}");
+        }
+    }
+}
+
+/// Changing a helix through another placement keeps its face (#45591): made through the first
+/// placement, given 5 turns through the second by the name the body has there, it still grows with the
+/// part from 40 to 60 mm.
+#[test]
+fn a_helix_changed_through_another_placement_keeps_its_face() {
+    let (mut s, component, first, second) = bar_twice([100., 30., 20.]);
+    let cylinder = s.doc.features.last().unwrap().id;
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":first,"path":[first]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY"}))["sketch"].as_u64().unwrap();
+    let link = run(&mut s, "sketch.helix", json!({"face":[10,0,20],"body":"Bar","turns":3}))["link"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":second,"path":[second]}));
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    run(&mut s, "sketch.helix", json!({"face":[100,40,40],"body":"Bar (Part:2)","turns":5,"link":link}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.redefine", json!({"feature":cylinder,"command":"solid.cylinder","params":{"radius":10,"height":60}}));
+    let st = s.model.state();
+    let sk = &st.sketch(sketch).unwrap().sketch;
+    let [l] = sk.links.as_slice() else { panic!("one helix: {:?}", sk.links) };
+    assert!(!l.lost && l.source.bodies() == ["Bar"], "{l:?}");
+    let pts = &sk.wires[sk.link_wires(&l.id)[0]].pts;
+    let (low, high) = pts.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p.z), hi.max(p.z)));
+    assert!(low.abs() < 1e-6 && (high - 60.0).abs() < 1e-6, "z {low} to {high}");
+    assert!(pts.iter().all(|p| (Vec2::new(p.x, p.y).dist(Vec2::new(0.0, 0.0)) - 10.0).abs() < 1e-3), "on the part's own wall");
+}
+
 #[test]
 fn other_receiver_placements_keep_main_by_default_and_strict_refusal_is_atomic() {
     for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
