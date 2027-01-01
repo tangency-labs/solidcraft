@@ -248,7 +248,7 @@ fn holds(
             }
             let mut clear_of_it = true;
             let ends = edge::start_end_vertices(b, g)?;
-            let on_e = |v: Option<crate::topology::VertexId>| v.is_some() && (v == e0 || v == e1);
+            let on_e = |v: Option<VertexId>| v.is_some() && (v == e0 || v == e1);
             if on_e(ends.0) || on_e(ends.1) {
                 for v in [ends.0, ends.1] {
                     if on_e(v) {
