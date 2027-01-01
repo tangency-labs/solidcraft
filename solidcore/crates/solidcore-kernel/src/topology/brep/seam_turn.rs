@@ -92,7 +92,7 @@ pub fn store_exact_seam_curves(k: &mut Kernel, b: &mut Brep) -> Result<()> {
 /// A cancellation ([`SolidError::is_cancelled`]), those of the body's queries and those of the
 /// replacement itself. No other failure to find a form refuses the body, which is as good
 /// without one.
-pub(crate) fn store_exact_iso_edges(
+pub fn store_exact_iso_edges(
     k: &mut Kernel,
     b: &mut Brep,
     env: Option<&mut NotifyEnv<'_>>,
@@ -217,9 +217,7 @@ fn trims_come_back(
 ///    sphere placed about another axis) is deleted;
 /// 5. the face's UV trim curves are made again on the turned parameterisation
 ///    ([`face3::create_uv_trim_curves_notified`]), and where a vertex was deleted, the face's
-///    loops put in order again ([`fix_trim_loop_order`]): the old seam was the outer one;
-/// 6. a seam edge between two faces, where the new seam divides the face, is given its iso curve
-///    exactly too ([`store_exact_iso_edges`]).
+///    loops put in order again ([`fix_trim_loop_order`]): the old seam was the outer one.
 ///
 /// The face keeps its id and its attributes. The caller answers for `turned` being `f`'s
 /// surface turned, or, for a sphere, the same sphere placed about another axis through its
@@ -298,9 +296,7 @@ pub fn turn_seam(k: &mut Kernel, b: &mut Brep, f: FaceId, turned: Surface) -> Re
             // new seam runs into is the outer one now
             fix_trim_loop_order(k, b, f)?;
         }
-        // a seam that runs right across the face divides it: the edge lies between two faces
-        // then, and the loop above left it a curve on the surface, which a record only fits
-        store_exact_iso_edges(k, b, Some(&mut *scope.env))
+        Ok(())
     })
 }
 
