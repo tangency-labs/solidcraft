@@ -17536,6 +17536,8 @@ pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
         // The point picked on the face: the plane's origin can lie off the face (#3567).
         PlaneRef::Face { at, .. } => face_sel(s, *at),
         PlaneRef::Flipped { base, .. } => plane_sel(s, base),
+        // A component's own origin plane, by the key the view picks it by (`o:2/origin/XY`).
+        PlaneRef::Datum { datum } => Some(Sel::Plane { name: datum.key(), feature: None }),
         PlaneRef::Sketch { sketch } => Some(Sel::Feature { id: sketch.0 }),
         _ => None,
     }

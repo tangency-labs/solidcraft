@@ -9486,6 +9486,34 @@ fn command_registry_requires_classified_tool_modes_and_inputs() {
     }
 }
 
+/// A component's own origin plane opened as an empty slot, so OK did nothing.
+#[test]
+fn edit_shows_a_components_origin_plane_and_ok_keeps_it() {
+    for command in ["construct.plane.midplane", "construct.plane.at_angle", "construct.axis.two_planes", "construct.point.three_planes"] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"C", "grounded":false})).unwrap();
+        let occurrence = h.app.session.doc.occurrences[0].id;
+        h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[0,0,8],"capture":true})).unwrap();
+        let datum = format!("o:{occurrence}/origin/XY");
+        let params = match command {
+            "construct.plane.midplane" => json!({"a":datum,"b":"XY"}),
+            "construct.plane.at_angle" => json!({"base":datum,"axis":"X","angle":"30 deg"}),
+            "construct.axis.two_planes" => json!({"a":datum,"b":"XZ"}),
+            _ => json!({"a":datum,"b":"XZ","c":"YZ"}),
+        };
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let before = h.app.session.doc.feature(id).unwrap().kind.clone();
+        h.app.edit_feature(id);
+        h.frames(6);
+        let shown = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        assert!(matches!(shown.as_slice(), [Sel::Plane { name, .. }] if *name == datum), "{command}: {shown:?}");
+        h.step(&json!({"widget":"OK"})).unwrap();
+        h.frames(6);
+        assert!(h.app.dialog.is_none(), "{command}: OK closes the window");
+        assert_eq!(h.app.session.doc.feature(id).unwrap().kind, before, "{command}: nothing was changed");
+    }
+}
+
 /// A parameter change moves the open face off its saved point, and its nearest point is on the
 /// edge it shares with the side face: Edit Feature sent that point, and OK with nothing changed
 /// opened the side face instead.
