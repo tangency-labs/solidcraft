@@ -6427,6 +6427,40 @@ fn a_corner_shared_with_a_hidden_part_is_dimensioned_without_a_path() {
     }
 }
 
+/// A view of another configuration names a part by where that configuration keeps it (follow-up to
+/// #44554): the design moves the box into component A, whose occurrence the view hides, and the row
+/// the view draws leaves the box out of A. Its corners are named and its dimension has no warning; a
+/// view of the design itself leaves the box out.
+#[test]
+fn a_corner_is_named_where_the_views_configuration_keeps_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 80, "body_name": "Box"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new_body", "body_name": "Other"}));
+    run(&mut s, "component.create", json!({"name": "A", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "A"}));
+    let transfer = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::BodyTransfer { .. })).unwrap().name.clone();
+    run(&mut s, "config.configure", json!({"params": [], "features": [transfer]}));
+    run(&mut s, "config.row", json!({"name": "In A", "values": {(format!("suppress:{transfer}")): false}}));
+    run(&mut s, "config.row", json!({"name": "Apart", "values": {(format!("suppress:{transfer}")): true}}));
+    run(&mut s, "config.activate", json!({"row": "In A"}));
+    let hidden = s.doc.first_path(s.doc.model_body_component(s.model.state().body("Box").unwrap()));
+    assert_eq!(hidden.len(), 1, "the design keeps the box in A");
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let across = json!({"view": v, "kind": {"linear": {"a": [0, 0, 0], "b": [100, 0, 0], "direction": "horizontal"}}});
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide": [hidden]}}));
+    let e = refused(&mut s, across.clone());
+    assert!(e.contains("doesn't draw that part"), "{e}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "Apart"}}));
+    let added = run(&mut s, ADD, across);
+    assert!((added["value"].as_f64().unwrap() - 100.0).abs() < 1e-9, "{added}");
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"].is_null(), "{read}");
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"configuration": "active"}}));
+    let read = run(&mut s, INSPECT, json!({"dimension": added["dimension"]}));
+    assert!(read["warnings"][0].as_str().is_some_and(|w| w.contains("doesn't draw this part now")), "{read}");
+}
+
 /// A view that shows only what the design shows (#22107) leaves out a body hidden in the browser: a
 /// dimension on it is refused in words that say so, and one added before warns until the body is
 /// shown again. A view of every body still takes it.
