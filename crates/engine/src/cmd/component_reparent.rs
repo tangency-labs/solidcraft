@@ -162,7 +162,8 @@ fn reframe_captured_moves(
     }
     // Where the last captured move of the new parents comes, counted over every move in order.
     let last_above = all.iter().rposition(|m| above.contains(&m.occurrence));
-    let (vals, _) = s.doc.param_values();
+    // As the timeline reads the steps, or the part would jump (#42919).
+    let vals = s.doc.evaluation_values();
     let mut at = 0;
     for f in &mut s.doc_mut().features {
         let FeatureKind::CapturePosition { moves, .. } = &mut f.kind else { continue };

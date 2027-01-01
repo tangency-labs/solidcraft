@@ -150,6 +150,21 @@ pub fn plane_through_points(a: Vec3, b: Vec3, c: Vec3) -> Result<Plane> {
     }
 }
 
+/// The plane nearest three or more points, and the root mean square and the largest of their
+/// distances from it: for three points [`plane_through_points`] and 0, for more the least-squares
+/// plane.
+///
+/// # Errors
+/// The construction's refusal ([`KernelError::Datum`]), or a number not finite.
+pub fn plane_nearest_points(points: &[Vec3]) -> Result<(Plane, f64, f64)> {
+    match which(OpKind::Datum) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(Solidcore.plane_nearest_points(points)?),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("plane_nearest_points")),
+    }
+}
+
 /// The plane through a line and a point off it.
 ///
 /// # Errors

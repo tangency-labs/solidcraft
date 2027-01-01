@@ -7,7 +7,13 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 - [**Flange**](../reference/commands.md#command-sheet.flange): a base flange from a sketch profile, a contour flange from an open
   sketch of lines and circular arcs, or an edge flange from a part edge. A contour flange along an ellipse, a conic or a
   spline is not supported yet ([#15743](https://github.com/tangency-labs/solidcraft/issues/15743)): the free-form panel it
-  would make has no closed-form flat, so the flange is refused, naming the curve.
+  would make has no closed-form flat, so the flange is refused, naming the curve. Draw a contour's
+  corners sharp: the rule gives every bend its radius. An arc between two lines whose inside radius
+  is under about five thicknesses (DIN 6935's line, where the neutral fiber settles at mid-thickness)
+  and which turns at most 150° is read as a corner drawn in: the lines run on to where they meet, which
+  bends at the rule's radius (or the one typed for the flange), and the flange says so, with how far the bend starts from where it was
+  drawn. Any other arc is a roll that keeps its radius. In a turn past 150° the arc sets how far apart
+  its two sides lie, so it stays as drawn.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
@@ -270,6 +276,12 @@ of its edges meet, the corner closes as it would without them, so a set-back on 
 edges stops its two free ends short and leaves its corners alone. They never apply at the
 junctions between an edge's segments, and are left off the further bends of `then`. They are
 zero or more.
+
+Beside another flange, set a flange back at least as far as that flange's bend reaches in from
+its edge: R + T at 90° and `inside`. Stopped shorter than that, its bend and the other one would
+both take the same corner of the sheet. Where any sheet metal feature makes the flat lie over
+itself like this, no flat piece folds into the part: it is built as asked where it can be, and
+the feature says where the flat is doubled and by how much.
 
 ```json
 {"command":"sheet.flange","params":{"edges":[[50,0,2]],"height":20,"position":"outside",
