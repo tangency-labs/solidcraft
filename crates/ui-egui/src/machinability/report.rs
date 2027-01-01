@@ -1,7 +1,11 @@
 //! Keep the command's judgement, including partial checks. A setup along a
 //! corner (setup_index) alone says nothing about either face's reach.
-use crate::ui_kit::parse_number;
+use crate::{length_input, ui_kit::parse_number};
 use serde_json::{Value, json};
+use solidcraft_engine::doc::{Document, expr::Kind};
+
+// Keep the physical defaults independent of the rounding in the field hints.
+pub(super) const DEFAULT_MIN_MM: f64 = 1.5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Inputs {
@@ -16,19 +20,29 @@ pub(super) struct Inputs {
 
 impl Inputs {
     pub fn new(body: String) -> Self {
-        Self { body, machine: 0, directions: vec![[0., 0., 1.]], tools: String::new(), radius: "1.5".into(), depth: "5".into(), wall: "1.5".into() }
+        Self { body, machine: 0, directions: vec![[0., 0., 1.]], tools: String::new(), radius: String::new(), depth: "5".into(), wall: String::new() }
     }
 
-    pub fn params(&self) -> Option<Value> {
-        let size = |s: &str| parse_number(s.trim()).filter(|v| (0.0..=1e6).contains(v));
-        let positive = |s: &str| size(s).filter(|v| *v > 0.);
-        let tools = self.tools.split_whitespace().take(257).map(positive).collect::<Option<Vec<_>>>()?;
+    pub fn params(&self, doc: &Document) -> Option<Value> {
+        let scale = crate::prefs::unit_scale(length_input::unit(doc)).0;
+        let size = |text: &str| {
+            let mm = if let Some(n) = parse_number(text) {
+                n / scale
+            } else {
+                length_input::no_definition(text, "").ok()?;
+                length_input::eval_optional(doc, text, Kind::Length)?.ok()?
+            };
+            (0.0..=1e6).contains(&mm).then_some(mm)
+        };
+        let minimum = |text: &str| if text.trim().is_empty() { Some(DEFAULT_MIN_MM) } else { size(text) };
+        let depth_ratio = parse_number(&self.depth).filter(|v| *v > 0. && *v <= 1e6)?;
+        let tools = self.tools.split_whitespace().take(257).map(|t| size(t).filter(|v| *v > 0.)).collect::<Option<Vec<_>>>()?;
         if tools.len() > 256 || self.body.is_empty() || !(1..=64).contains(&self.directions.len()) {
             return None;
         }
         let machine = ["3axis", "3plus2", "5axis"].get(self.machine)?;
         Some(json!({"body":self.body, "machine":machine, "setups":self.directions, "include_face_reach":true,
-          "tool_diameters_mm":tools,"min_internal_radius_mm":size(&self.radius)?,"max_ld_ratio":positive(&self.depth)?,"min_wall_mm":size(&self.wall)?}))
+          "tool_diameters_mm":tools,"min_internal_radius_mm":minimum(&self.radius)?,"max_ld_ratio":depth_ratio,"min_wall_mm":minimum(&self.wall)?}))
     }
 }
 
@@ -70,20 +84,51 @@ mod tests {
     use super::*;
     #[test]
     fn cutter_sizes_and_depth_go_to_the_check_without_rounding() {
+        let doc = Document::new("Plate");
         let mut i = Inputs::new("Part".into());
         i.tools = "2.25 4 8".into();
         i.depth = "3.5".into();
         i.machine = 1;
         i.directions.push([0., -1., 0.]);
-        let p = i.params().unwrap();
+        let p = i.params(&doc).unwrap();
         assert_eq!(p["tool_diameters_mm"], json!([2.25, 4., 8.]));
         assert_eq!(p["machine"], "3plus2");
         assert_eq!(p["setups"][1], json!([0., -1., 0.]));
         assert_eq!(p["max_ld_ratio"], 3.5);
         for bad in ["2 -1", "2 0", "4 broken", "NaN", "1000001"] {
             i.tools = bad.into();
-            assert!(i.params().is_none());
+            assert!(i.params(&doc).is_none());
         }
+    }
+
+    #[test]
+    fn milling_converts_sizes_but_keeps_depth_ratios_unitless() {
+        let mut doc = Document::new("Plate");
+        doc.units = "in".into();
+        let mut i = Inputs::new("Part".into());
+        i.tools = "1/8 0.25 6mm".into();
+        i.depth = "3.5".into();
+        let p = i.params(&doc).unwrap();
+        assert_eq!(p["tool_diameters_mm"], json!([3.175, 6.35, 6.0]));
+        assert_eq!(p["max_ld_ratio"], 3.5);
+        assert_eq!(p["min_internal_radius_mm"], 1.5);
+        assert_eq!(p["min_wall_mm"], 1.5);
+        i.wall = "1/8".into();
+        i.radius = "0,25".into();
+        let p = i.params(&doc).unwrap();
+        assert_eq!(p["min_wall_mm"], 3.175);
+        assert_eq!(p["min_internal_radius_mm"], 6.35);
+        i.tools = "40000".into();
+        assert!(i.params(&doc).is_none());
+        let row = json!({"kind":"thin_wall","measured_mm":6.35,"limit":12.7});
+        let note = |row: &Value, unit: &str| super::super::readout(row, "finding".into(), false, unit, 3).note.unwrap();
+        let metric = note(&row, "mm");
+        assert!(metric.contains("6.350 mm") && metric.contains("12.700 mm"));
+        let inch = note(&row, "in");
+        assert!(inch.contains("0.250 in") && inch.contains("0.500 in"));
+        let deep = note(&json!({"kind":"high_ld_ratio","measured_mm":25.4,"ratio":6.0,"limit":5.0}), "in");
+        assert!(deep.contains("1.000 in") && deep.contains("6.0000") && deep.contains("5.0000"));
+        assert_eq!(deep.matches(" in").count(), 1);
     }
 
     #[test]

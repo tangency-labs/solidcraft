@@ -242,12 +242,18 @@ impl Draft {
             self.inputs.body = part.into();
         }
         let bad_pick = self.setups(app, host, pick);
+        let doc = &app.session.doc;
+        let unit = crate::length_input::unit(doc);
+        let decimals = app.preferences.length_decimals;
+        let hint = |mm| crate::prefs::length_number(mm, unit, decimals.max(if unit == "mm" { 1 } else { 4 }));
+        let tools = [3., 6., 10.].map(hint).join(" ");
+        let minimum = hint(report::DEFAULT_MIN_MM);
         let i = &mut self.inputs;
         host.show([
-            Field::text("mill_tools", tr!("mill.tools"), &mut i.tools, "3 6 10").target("dialog:mill_tools"),
-            Field::text("mill_radius", tr!("mill.radius"), &mut i.radius, "").target("dialog:mill_radius"),
+            Field::text("mill_tools", &tr!("mill.tools", unit = unit), &mut i.tools, &tools).target("dialog:mill_tools"),
+            Field::text("mill_radius", &tr!("mill.radius", unit = unit), &mut i.radius, &minimum).target("dialog:mill_radius"),
             Field::text("mill_ld", tr!("mill.depth"), &mut i.depth, "").target("dialog:mill_depth"),
-            Field::text("mill_wall", tr!("mill.wall"), &mut i.wall, "").target("dialog:mill_wall"),
+            Field::text("mill_wall", &tr!("mill.wall", unit = unit), &mut i.wall, &minimum).target("dialog:mill_wall"),
         ]);
         if self.inputs != before {
             self.invalidate();
@@ -257,7 +263,7 @@ impl Draft {
             self.error = tr!("ui.details_use_selection_none").into();
         }
         self.poll();
-        let params = self.inputs.params();
+        let params = self.inputs.params(doc);
         if params.is_none() {
             host.show([Field::hint("mill_invalid", tr!("mill.invalid"))]);
         }
@@ -277,7 +283,7 @@ impl Draft {
             host.show([Field::error_status("mill_error", &self.error)]);
         }
         if let Some(report) = &self.report {
-            results(host, report, &mut self.chosen, &mut self.pages);
+            results(host, report, unit, decimals, &mut self.chosen, &mut self.pages);
         }
     }
 }
@@ -304,7 +310,7 @@ fn setups_used(data: &Value) -> String {
         .join("   ")
 }
 
-fn results(host: &mut impl ToolBody, report: &Report, chosen: &mut Option<(usize, usize)>, pages: &mut [usize; 4]) {
+fn results(host: &mut impl ToolBody, report: &Report, unit: &str, decimals: u8, chosen: &mut Option<(usize, usize)>, pages: &mut [usize; 4]) {
     let data = &report.data;
     let summary = &data["summary"];
     let reach = if summary["machinable_in_setups"] == true { tr!("mill.yes") } else { tr!("mill.no") };
@@ -350,7 +356,7 @@ fn results(host: &mut impl ToolBody, report: &Report, chosen: &mut Option<(usize
             .filter_map(|index| {
                 let row = report.finding(group, index)?;
                 let key = format!("mill_{group}_{index}");
-                Some(readout(row, key, *chosen == Some((group, index))))
+                Some(readout(row, key, *chosen == Some((group, index)), unit, decimals))
             })
             .collect();
         let (mut clicked, mut hovered, mut acted) = (None, None, None);
@@ -379,7 +385,7 @@ fn indices(v: &Value) -> String {
     if ids.is_empty() { "—".into() } else { ids.join(", ") }
 }
 
-fn readout(row: &Value, key: String, selected: bool) -> Readout {
+fn readout(row: &Value, key: String, selected: bool, unit: &str, decimals: u8) -> Readout {
     let kind = match row["kind"].as_str() {
         Some("undercut") => tr!("mill.no"),
         Some("thin_wall") => tr!("mill.thin"),
@@ -402,12 +408,12 @@ fn readout(row: &Value, key: String, selected: bool) -> Readout {
     };
     let mut details = Vec::new();
     if let (Some(size), Some(limit)) = (row["measured_mm"].as_f64(), row["limit"].as_f64()) {
-        let size = format!("{size:.4}");
-        let limit = format!("{limit:.4}");
+        let size = crate::prefs::format_length(size, unit, decimals);
+        // A depth-to-diameter limit is a ratio. Other limits are lengths.
         details.push(if let Some(ratio) = row["ratio"].as_f64() {
-            tr!("mill.ratio", size = &size, ratio = &format!("{ratio:.4}"), limit = &limit)
+            tr!("mill.ratio", size = &size, ratio = &format!("{ratio:.4}"), limit = &format!("{limit:.4}"))
         } else {
-            tr!("mill.size", size = &size, limit = &limit)
+            tr!("mill.size", size = &size, limit = &crate::prefs::format_length(limit, unit, decimals))
         });
     }
     if selected {
