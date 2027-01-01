@@ -1,1 +1,0 @@
-offset: an inward cone wall move clips blind recess floors instead of extending their walls below them
