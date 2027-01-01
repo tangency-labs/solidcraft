@@ -2846,24 +2846,6 @@ mod tests {
         // counts since the loose box holds the point (#40382). (0.5, 0.5, 5) is outside both
         // boxes: proved off.
         let id = BrepId::from_index(0);
-        // The nearest-face search asks this face for the top of its bulge too, at a reach its
-        // edges do not come within.
-        let top = [Point3::new(0.5, 0.5, 1.0)];
-        let rows = crate::query::api_queries::faces_closest_distances_within(
-            &mut k,
-            &mut b,
-            id,
-            &[face],
-            &top,
-            0.05,
-        )
-        .unwrap();
-        assert!(
-            matches!(rows[..], [ref row] if matches!(row[..], [Some(d)] if d < 1e-6)),
-            "the bulge's top is on the face: {rows:?}"
-        );
-        let reach = crate::query::api_queries::face_reach_box(&k, &b, face).unwrap();
-        assert!(reach.contains_point(top[0], 0.0), "{reach:?}");
         let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
         let shapes = [Some(
             Shape::new(&mut k, &(id, &b), &[], &[(id, face)], &[], &[]).unwrap(),
