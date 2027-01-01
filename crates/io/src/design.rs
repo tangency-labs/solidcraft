@@ -1453,6 +1453,11 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::ENTRIES.iter().all(|entry| self.reader.has_part(entry))
     }
 
+    /// Whether the display meshes were included, by the container directory alone.
+    pub fn has_preview(&self) -> bool {
+        self.reader.has_part("cache/preview.bin")
+    }
+
     /// The saved model, when this build wrote it for exactly this document.
     pub fn geometry(&mut self) -> Option<solidcraft_doc::SavedModel> {
         let document = self.reader.document(16 << 20).ok()?;
