@@ -2578,12 +2578,11 @@ fn crossing_short_sides(x: &Body, trimmed_x: &Body, target: &Target, other: &Bod
         // A cut running beyond a corner faces two rim edges. Extend the
         // one facing the cut across its width, not the one running out
         // along the cut. The angle bisector separates the two directions.
-        if on_cut == 1 {
-            let toward = closest_cut.to - *mid;
-            let across = -inward.dot(toward);
-            if across <= 0.0 || 2.0 * across * across <= toward.dot(toward) {
-                continue;
-            }
+        if on_cut == 1
+            && !cad_geom::affine::direction_cosine(inward.into(), (*mid - closest_cut.to).into())
+                .is_some_and(|cosine| cosine > std::f64::consts::FRAC_1_SQRT_2)
+        {
+            continue;
         }
         let here_cut = closest_cut.distance;
         if here_cut <= touch {
@@ -3635,7 +3634,30 @@ mod tests {
             let kb = TrimKeep::Side(Vec3::new(0.0, 15.0, 19.0));
             let (a, b) = mutual_trim(&floor, &wall, ka, kb, true).unwrap();
             assert!(rel(area(&a), 600.0) < 1e-7, "depth {depth}, area {}", area(&a));
-            stitch(&[&a, &b], 0.0).unwrap();
+            let sewn = stitch(&[&a, &b], 0.0).unwrap();
+            let record = crate::native::shared_brep_record(&sewn).unwrap();
+            // The wall extends past both ends of the floor. The shared
+            // edges must cover its intersection with the entire floor.
+            let mut spans = Vec::new();
+            for edge in &record.edges {
+                let [left, right] = edge.uses.as_slice() else { continue };
+                if left.face == right.face {
+                    continue;
+                }
+                let [x0, x1] = edge.vertices.map(|v| {
+                    let [x, y, z] = record.vertices[v as usize].point;
+                    assert!((y - 15.0 - 5.0 * x / 22.0).abs() < 1e-7 && z.abs() < 1e-7);
+                    x
+                });
+                spans.push((x0.min(x1), x0.max(x1)));
+            }
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut end = -20.0;
+            for (lo, hi) in spans {
+                assert!((lo - end).abs() < 1e-7, "depth {depth}, expected seam at {end}, got {lo}");
+                end = hi;
+            }
+            assert!((end - 20.0).abs() < 1e-7, "depth {depth}, seam ended at {end}");
         }
     }
 
