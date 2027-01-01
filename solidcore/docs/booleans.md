@@ -720,9 +720,11 @@ edges are crossed beside that end: 1.1e-6 and 5.9e-8 from it, at a tolerance of 
 two faces' classifications of the curve are given the same pieces (`homogenize_boundaries`,
 `intersect/curve_class/p6.rs`), a crossing within the two zone tolerances of an end is otherwise
 snapped onto it, and the shortest piece is taken out: one of the two crossings was left, and a block
-could neither cut nor join nor intersect such a body. A boundary of a piece that crosses a face from
-one edge to another is therefore kept there too, however near the end it is (`solidcore-ops`
-`split/tests.rs`, `a_block_cuts_a_faceted_body_where_a_facets_line_ends_beside_two_of_its_edges`).
+could neither cut nor join nor intersect such a body. A boundary with such a piece between it and the
+end is therefore kept there too (`solidcore-ops` `split/tests.rs`,
+`a_block_cuts_a_faceted_body_where_a_facets_line_ends_beside_two_of_its_edges`). That holds where the
+curve ends inside the other face. Where it ends on an edge of that face within the tolerance, a
+block's side a hair past the corner, the boundary still snaps to that edge.
 
 Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
 the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
