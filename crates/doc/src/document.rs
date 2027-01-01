@@ -4474,6 +4474,10 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         planes: Vec<PlaneRef>,
         cells: Vec<Position>,
+        /// Which cell each point picked, so a tool that grows over the point doesn't change it. A
+        /// point without one picks the cell it is in.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cell_sides: Vec<crate::FillCell>,
         #[serde(default)]
         operation: Operation,
         /// Remove the tool bodies afterwards.
@@ -8267,7 +8271,9 @@ pub struct Feature {
     /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
-    /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
+    /// piece holds (`lineage::kept_split_piece`). Where a plane trim cuts, the piece's side of each plane, which
+    /// way each looked then and, of several pieces on those sides, the faces only it has follow that entry, and
+    /// only a piece on those sides has the name while there is one (#45528). A whole solid as the tool goes before the record: its inside keeps the
     /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
     /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
     /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
@@ -8448,6 +8454,9 @@ pub struct Feature {
     /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by_open: Option<Vec<BodyName>>,
+    /// Source rows of an embedded scan mesh. Undo snapshots share the row lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_mesh_source: Option<std::sync::Arc<crate::scan_mesh::ScanMeshSource>>,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -12302,6 +12311,7 @@ impl Document {
             split_names: Vec::new(),
             profile_frame: None,
             added_by_open: None,
+            scan_mesh_source: None,
             kind,
         };
         self.place_feature(f);
@@ -12557,6 +12567,19 @@ impl Document {
         });
     }
 
+    /// [`Self::prune_model_params`] for a tool that takes dimensions away as part of its work (Trim,
+    /// Break, Merge Lines): a parameter that anything [`Self::param_users`] lists still uses stays
+    /// too, such as one that a saved section's offset or a part's quantity reads.
+    pub fn prune_model_params_without_users(&mut self) {
+        let used = self.referenced_names();
+        let unused = |p: &&Param| p.model && !used.contains(&p.name) && self.param_users(&p.name).is_empty();
+        let gone: std::collections::HashSet<String> = self.params.iter().filter(unused).map(|p| p.name.clone()).collect();
+        self.params.retain(|p| !gone.contains(&p.name));
+        for name in &gone {
+            self.favorites.remove(name);
+        }
+    }
+
     /// Forget the comment and favourite of each of `inputs`, the feature inputs of deleted
     /// features, that no longer names anything: a later feature may take the name.
     pub fn forget_input_marks(&mut self, inputs: &[String]) {
@@ -12612,6 +12635,7 @@ impl Document {
         for p in self.text_params.iter().filter(|p| p.built) {
             used.extend(crate::text_params::references(&p.text));
         }
+        used.extend(self.drawings.iter().flat_map(|d| &d.sketches).flat_map(|s| s.parameters()));
         used
     }
 
@@ -13669,7 +13693,9 @@ impl<'a> BodyCreators<'a> {
     /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
     /// from `self.features` alone, preventing misaligned material inheritance.
     ///
-    /// With `all_on`, as if no feature were suppressed.
+    /// With `all_on`, the bodies of suppressed features are there too, and no suppressed feature takes a body
+    /// away: a Remove that was off when the copies were made would leave the next body in place of the one that was
+    /// copied. One that was on only makes the list longer than the copies, and then none is taken.
     fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId], all_on: bool) -> Option<Vec<&'a str>> {
         let mut live: Vec<&'a str> = Vec::new();
         let mut ever_seen: Vec<&'a str> = Vec::new();
@@ -13715,6 +13741,7 @@ impl<'a> BodyCreators<'a> {
                 continue;
             }
             match &g.kind {
+                _ if g.suppressed => {}
                 FeatureKind::Remove { bodies, body_features } => {
                     let gone = resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, false).unwrap_or_default();
                     live.retain(|n| !gone.contains(n));

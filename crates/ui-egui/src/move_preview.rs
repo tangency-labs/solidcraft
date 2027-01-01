@@ -484,6 +484,7 @@ impl MovePreview {
             joints: Vec::new(),
             plugin_view: None,
             align_motion: None,
+            align_moves: Vec::new(),
             casts: Some(boxes),
         };
         // One motion for every body that the GPU can take, in a view that draws a layer, of

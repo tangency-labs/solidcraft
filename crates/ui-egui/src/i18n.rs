@@ -974,6 +974,7 @@ impl LocaleNames for Locale {
             "diagnostic.blend_open_rim",
             "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
+            "diagnostic.shaft_spline_foot_step",
             "diagnostic.step_pmi_zero_length",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",
@@ -1106,6 +1107,13 @@ pub fn tr_engine_error(error: &str) -> String {
         if text == english {
             return tr_by_id(id).to_string();
         }
+    }
+    if text == solidcraft_engine::cmd::TANGENT_TWO_LINES {
+        return tr!(
+            "sketch.error.tangent_two_lines",
+            circle = solidcraft_ui_text::tr_command("sketch.circle.two_tangent", "2-Tangent Circle"),
+            fillet = solidcraft_ui_text::tr_command("sketch.fillet", "Fillet")
+        );
     }
     if let Some((name, ids)) = text
         .strip_prefix("ambiguous component `")
@@ -1517,6 +1525,24 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    /// #39496: Tangent's refusal of two lines names the tools as their buttons do, in the window's
+    /// language, and in English reads as the engine says it.
+    #[test]
+    fn tangent_on_two_lines_names_the_tools_to_use_in_the_ui_language() {
+        install();
+        solidcraft_engine_app::install();
+        let cmd = "sketch.constraint.tangent";
+        let english = solidcraft_engine::cmd::TANGENT_TWO_LINES;
+        for language in ["en", "de", "ar", "ja"] {
+            let _scope = scope(language);
+            let status = crate::friendly_error(cmd, &format!("invalid parameters for `{cmd}`: {english}"));
+            for (tool, label) in [("sketch.circle.two_tangent", "2-Tangent Circle"), ("sketch.fillet", "Fillet")] {
+                assert!(status.contains(solidcraft_ui_text::tr_command(tool, label)), "{language}: {status}");
+            }
+            assert_eq!(status == english, language == "en", "{language}: {status}");
+        }
     }
 
     /// Create Components from Bodies says in the app's language what stays of a history, with the
