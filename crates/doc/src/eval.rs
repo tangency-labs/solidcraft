@@ -45243,14 +45243,16 @@ fn eval_feature_kind(
                         let samples = face_samples(&mb);
                         // Each pick's face found once, not again for every sample (#28161: up to
                         // 4096 picks); a pick on no face still matches a sample on none.
-                        let open_faces: std::collections::HashSet<Option<usize>> =
+                        let mut open_faces: std::collections::HashSet<Option<usize>> =
                             open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
+                        let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
+                        // The halves of a round wall are one face to whoever picks it, and open together:
+                        // none of them is a wall to move, which would take the opened one along.
+                        let open_whole = kernel::with_same_surface(&mb.body, &open_named);
+                        open_faces.extend(open_whole.iter().copied().map(Some));
                         let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
                         // Solids that touch have faces on each other, where a point names either (#41893).
-                        let open_named: Vec<usize> = open_faces.iter().flatten().copied().collect();
-                        let apart = crate::shell_outward::walls(&mb.body, &open_named)?;
-                        // The halves of a round wall are one face to whoever picks it, and open together.
-                        let open_whole = kernel::with_same_surface(&mb.body, &open_named);
+                        let apart = crate::shell_outward::walls(&mb.body, &open_whole)?;
                         let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));

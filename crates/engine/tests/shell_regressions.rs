@@ -2072,6 +2072,39 @@ fn a_shell_open_at_an_ellipse_s_side_that_a_slot_cuts_through_opens_all_of_it() 
     }
 }
 
+/// #46083: a shell to both sides opens the whole side as well. The piece that was not picked was
+/// moved as a wall, and took the opened one along or stayed closed: 782.798 on the circle, 781.116
+/// on the ellipse. A pin 10 high, its side cut through by a slot 2 wide up to x = -6, walls 1.
+///
+/// By hand: the body grown by 0.5 less the body shrunk by 0.5, both out to the side as it was.
+#[test]
+fn a_shell_to_both_sides_open_at_a_side_that_a_slot_cuts_through_opens_all_of_it() {
+    use cad_geom::det::DetMath;
+    for (half_width, sketch) in [
+        (10.0, ("sketch.circle.center", json!({"center": [0, 0], "radius": 10}))),
+        (7.0, ("sketch.ellipse", json!({"center": [0, 0], "major": [10, 0], "minor": [0, 7]}))),
+    ] {
+        // The outline less a slot `2 y` wide, from x = `end` out to it.
+        let section = |y: f64, end: f64| {
+            let turn: f64 = y / half_width;
+            std::f64::consts::PI * 10.0 * half_width - 10.0 * (y * (1.0 - turn * turn).sqrt() + half_width * turn.det_asin()) - 2.0 * y * end
+        };
+        let want = 11.0 * section(0.5, -6.5) - 9.0 * section(1.5, -5.5);
+        for picked in [&[half_width][..], &[-half_width], &[half_width, -half_width]] {
+            let mut s = crate::session();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, sketch.0, sketch.1.clone());
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 10, "operation": "new", "body_name": "P"}));
+            slotted(&mut s, [-12.0, -1.0, -1.0], [6.0, 2.0, 12.0]);
+            let faces: Vec<_> = picked.iter().map(|&y| [0.0, y, 5.0]).collect();
+            run(&mut s, "solid.shell", json!({"body": "P", "faces": faces, "thickness": 1, "direction": "both"}));
+            sound(&s);
+            hold_together(&s, want, &format!("{}, picked at {picked:?}", sketch.0));
+        }
+    }
+}
+
 /// #46083: one pick takes the whole of a round that a slot crosses in Offset Face too, which was
 /// refused. Delete Face and a pattern of faces took the other side along by themselves, and still
 /// make the same.
