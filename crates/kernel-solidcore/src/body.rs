@@ -1620,6 +1620,25 @@ impl Body {
         Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
 
+    /// The held body's triangles for a file, when its kernel gives them: those of [`Body::held_mesh`] to
+    /// `chord` alone, never finer than a millionth of the body, as [`Body::export_mesh`] has it. A face
+    /// with none is an error here, not a hole in the file.
+    fn held_export_mesh(&self, chord: f64) -> Option<Result<Mesh>> {
+        let t = MeshTolerance::chord(chord.max(self.size() * 1e-6));
+        let checked = |mesh: Mesh| {
+            // A kernel that counts no faces and gives no record has none to check one by one.
+            if mesh.triangles.is_empty() {
+                return Err(KernelError::Failed("mesh: its kernel gives no triangles of it".into()));
+            }
+            let meshed: std::collections::HashSet<u32> = mesh.tri_face.iter().copied().collect();
+            match (0..self.face_count()).find(|&f| !u32::try_from(f).is_ok_and(|f| meshed.contains(&f))) {
+                Some(f) => Err(KernelError::Failed(format!("mesh: face {f}: its kernel gives no triangles of it"))),
+                None => Ok(mesh),
+            }
+        };
+        Some(self.held_mesh(&t)?.and_then(checked))
+    }
+
     /// Faces of a held body with no triangles at `t`, when its kernel gives its triangles and
     /// its face count; every face when it gives the count and fails to mesh.
     fn held_unmeshed(&self, t: &MeshTolerance) -> Option<usize> {
@@ -4951,7 +4970,8 @@ impl Body {
 
     /// The body meshed on the mesh path (solidcore-tess's `mesh`) to `spec`, with what it reported
     /// about the faces: for export, never the viewport ([`Body::mesh`]). Strict: a face it cannot
-    /// mesh or evaluate is an error naming it. A mesh body gives its own triangles.
+    /// mesh or evaluate is an error naming it. A mesh body gives its own triangles, and a body another
+    /// kernel holds that kernel's, to the chord alone, with nothing reported.
     pub fn export_mesh(&self, spec: &MeshSpec) -> Result<(Mesh, PlanStats)> {
         self.export_mesh_with(spec, PlanarFaces::Shaped)
     }
@@ -4964,6 +4984,12 @@ impl Body {
         crate::profile::timed(crate::profile::Kind::Tessellate, "export_mesh", || {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
+            }
+            // A side to keep to isn't asked of another kernel: the record is meshed for that.
+            if spec.size.is_none()
+                && let Some(made) = self.held_export_mesh(spec.chord)
+            {
+                return made.map(|mesh| (mesh, PlanStats::default()));
             }
             let record = self.record();
             self.record_failed("mesh")?;

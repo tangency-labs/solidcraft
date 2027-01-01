@@ -896,6 +896,53 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A file takes the triangles of the kernel that holds the body, and no record is made for them: here
+    /// there is none to make. A face with no triangles is an error, not a hole in the file.
+    #[test]
+    fn a_file_takes_the_triangles_of_the_kernel_that_holds_the_body() {
+        /// The corner of a block cut off at 1, 2 and 3 mm: four faces, the last `left_out` of them not meshed.
+        #[derive(Debug)]
+        struct Corner {
+            left_out: usize,
+            counted: bool,
+        }
+        impl HeldBody for Corner {
+            fn backend(&self) -> BackendId {
+                BackendId("corner")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Exchange("no record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                self.counted.then_some((4, 6))
+            }
+            fn tessellate(&self, _: f64, _: Option<f64>) -> Option<Result<solidcraft_kernel_api::HeldMesh, BackendError>> {
+                let corners = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+                let meshed = 4 - self.left_out;
+                Some(Ok(solidcraft_kernel_api::HeldMesh {
+                    positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+                    normals: vec![[0.0, 0.0, 1.0]; 4],
+                    triangles: corners[..meshed].to_vec(),
+                    tri_face: (0..4).take(meshed).collect(),
+                    ..Default::default()
+                }))
+            }
+        }
+        let of = |left_out, counted| Body::held(Arc::new(Corner { left_out, counted })).export_mesh(&crate::MeshSpec::chord(0.1));
+        let (mesh, _) = of(0, true).unwrap();
+        assert_eq!(mesh.tri_face, [0, 1, 2, 3]);
+        // A sixth of 1 by 2 by 3.
+        assert!((mesh.measure().volume - 1.0).abs() < 1e-12, "{}", mesh.measure().volume);
+        // Nor does a kernel that says nothing of its faces get a file with nothing in it.
+        for (left_out, counted) in [(1, true), (4, true), (4, false)] {
+            let refused = of(left_out, counted).map(|_| ()).unwrap_err().to_string();
+            assert!(refused.contains("gives no triangles"), "{left_out} left out: {refused}");
+        }
+    }
+
     /// A body whose record can't be made is refused with why by what reads the whole record. It is not
     /// taken for a body with no faces, which an export would write and a drawing would show as nothing.
     #[test]
