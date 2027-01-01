@@ -206,6 +206,11 @@ fn faces_hidden(app: &SolveApp, body: &str) -> bool {
     crate::viewport::body_style(app, body) == solidcraft_engine::schema::view_navigation::VisualStyle::Wireframe.index()
 }
 
+/// Whether an Isolate hid parts: one on a weld hides beads alone (W64).
+fn parts_isolated(app: &SolveApp) -> bool {
+    app.session.visibility.before_isolate.as_ref().is_some_and(|before| !before.only_welds)
+}
+
 /// Canvas `c` is drawn at its first placement (used by unit tests for root bodies/canvases).
 #[cfg(test)]
 fn drawn(app: &SolveApp, c: &Canvas) -> bool {
@@ -213,7 +218,7 @@ fn drawn(app: &SolveApp, c: &Canvas) -> bool {
     if !c.visible || app.session.doc.canvas_rolled_back(c) {
         return false;
     }
-    let isolated = app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let isolated = parts_isolated(app) && app.preferences.isolate_others == IsolateShow::Hidden;
     let edited = app.tree.canvas_panel.as_ref().is_some_and(|p| p.canvas == c.id);
     edited
         || match face_body(app, c) {
@@ -276,7 +281,7 @@ fn placed_canvases_filtered(app: &SolveApp, decals_only: bool) -> Vec<(&Canvas, 
     let state = app.session.model.state();
     let placed = app.session.placed_document();
     let placements = placed.placements();
-    let isolated = !decals_only && app.session.visibility.before_isolate.is_some() && app.preferences.isolate_others == IsolateShow::Hidden;
+    let isolated = !decals_only && parts_isolated(app) && app.preferences.isolate_others == IsolateShow::Hidden;
     let world_names = std::cell::OnceCell::new();
     let names = || world_names.get_or_init(|| WorldNames::new(&placed, &state));
     let owned: Option<Vec<(u64, String)>> =

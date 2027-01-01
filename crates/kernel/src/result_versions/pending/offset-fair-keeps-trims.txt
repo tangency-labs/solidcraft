@@ -1,0 +1,1 @@
+offset: Fair Surface holds the control points under every edge of a face, so a hole or a trimmed side stays on it
