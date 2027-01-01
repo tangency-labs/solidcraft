@@ -172,7 +172,7 @@ mod issue_871_tests;
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 pub use solidcore_ops::with_searched_sizes;
-pub use solidcore_ops::with_voids_kept;
+pub use solidcore_ops::{chamfers_are_as_before, voids_kept, with_voids_kept};
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]

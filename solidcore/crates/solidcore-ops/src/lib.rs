@@ -292,7 +292,7 @@ pub use blend::{estimated_sizes, with_estimated_sizes};
 pub use blend::{no_other_run_ons, NoOtherRunOnsScope};
 pub use blend::{open_holes_ordered, OpenHole};
 pub use blend::{rim_chamfer_scales, with_rim_chamfers, RimChamfers};
-pub use blend::{voids_kept, with_voids_kept, within_voids};
+pub use blend::{voids_kept, with_voids_kept};
 pub use body::backward_sheet_faces;
 pub use body::make_box;
 pub use body::make_cone;

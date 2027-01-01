@@ -18,6 +18,28 @@ use crate::{Body, RadiusSpline, Result, Taper, Which, which};
 use solidcraft_kernel_solidcore as adapter;
 use solidcraft_kernel_solidcore::{adopt, blend_choices, checks};
 
+/// Whether `op` is a chamfer of a design saved before chamfers of a knife edge were measured along
+/// its faces ([`crate::chamfers_as_before_scope`]). Only solidcore has that rule, so no other kernel
+/// is asked for it: it would build the newer shape without a word.
+pub(crate) fn by_the_older_rule(op: OpKind) -> bool {
+    op == OpKind::Chamfer && adapter::chamfers_are_as_before()
+}
+
+/// `made`, which a kernel other than solidcore made of `body` by `op`: refused as too large where it
+/// is a blend that opened a closed cavity of `body` and the caller wants them closed
+/// ([`crate::with_voids_kept`]), as solidcore refuses it. The caller then tries a smaller or a
+/// tapered one.
+pub(crate) fn cavities_kept(op: OpKind, body: &Body, made: Body) -> Result<Body> {
+    if !matches!(op, OpKind::Fillet | OpKind::Chamfer) || !adapter::voids_kept() {
+        return Ok(made);
+    }
+    let cavities = |b: &Body| b.topology().void_faces().len();
+    if cavities(&made) < cavities(body) {
+        return Err(crate::KernelError::TooLarge("the blend would break through a wall into the hollow behind it".into()));
+    }
+    Ok(made)
+}
+
 /// `op` on `body` made by the registered kernel the route asks first for it, when that kernel
 /// holds the body and `check` takes the inputs, adopted (`adopt::made_from`) with what the
 /// operation also gives back (`T`). `None` when no kernel is asked, it does not hold the body
@@ -38,7 +60,8 @@ fn held_checked<T>(
     if let Err(e) = check() {
         return Some(Err(e));
     }
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+    let made = crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?;
+    Some(made.and_then(|(made, extra)| cavities_kept(op, body, adopt::made_from(made, body)?).map(|b| (b, extra))))
 }
 
 /// [`held_checked`] for an operation that gives back the body alone.
@@ -389,8 +412,7 @@ mod tests {
             let _ = crate::chamfer_sides_carrying_face(body, &[at], 1.0, side, false);
         };
         let kernel = Arc::new(Listens::default());
-        let chosen =
-            BlendChoices { overflow: FilletOverflow::KeepEdges, chamfer_corner: ChamferCorner::Facet, voids_kept: true, chamfers_as_before: true };
+        let chosen = BlendChoices { overflow: FilletOverflow::KeepEdges, chamfer_corner: ChamferCorner::Facet };
         let heard = |blends: &dyn Fn()| {
             blends();
             std::mem::take(&mut *kernel.0.lock().unwrap())
@@ -401,8 +423,7 @@ mod tests {
             let asked = heard(&|| {
                 let _overflow = crate::fillet_overflow_scope(chosen.overflow);
                 let _corner = crate::chamfer_corner_scope(chosen.chamfer_corner);
-                let _measure = crate::chamfers_as_before_scope(chosen.chamfers_as_before);
-                crate::with_voids_kept(|| blends(&body));
+                blends(&body);
             });
             for (heard, want) in [(plain, BlendChoices::default()), (asked, chosen)] {
                 let mut methods: Vec<&str> = heard.iter().map(|(what, _)| *what).collect();
@@ -411,6 +432,53 @@ mod tests {
                 assert_eq!(methods.len(), 17, "{methods:?}");
                 assert!(heard.iter().all(|(_, choices)| *choices == want), "{heard:?}");
             }
+        });
+    }
+
+    /// A cube of 40 with a closed cavity 5 under its faces, on a kernel that is never told to keep
+    /// cavities closed (solidcore, asked on a thread of its own). A round of 18 opens the cavity: as
+    /// asked where nothing is said, and refused as too large where the caller wants it closed. The
+    /// search for the size that fits then ends short of the cavity's corner, 5√2 from the edge,
+    /// which a round of 5√2/(√2 - 1) = 17.07 touches, with the cavity still closed.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn a_round_that_opens_a_cavity_is_refused_by_the_body_it_made() {
+        use solidcraft_kernel_api::{BackendId, BlendChoices, BoolOp, FilletTurn};
+        use solidcraft_kernel_solidcore::loopback::{LoopbackKernel, NAME, hold};
+        type Made<T> = Option<std::result::Result<T, BackendError>>;
+        #[derive(Debug)]
+        struct Opens;
+        impl HeldKernel for Opens {
+            fn backend(&self) -> BackendId {
+                BackendId(NAME)
+            }
+            fn fillet_removing(
+                &self,
+                body: &dyn HeldBody,
+                edges: &[Vec3],
+                radius: f64,
+                turn: FilletTurn,
+                choices: &BlendChoices,
+            ) -> Made<(Arc<dyn HeldBody>, Vec<Vec3>)> {
+                std::thread::scope(|s| s.spawn(|| LoopbackKernel.fillet_removing(body, edges, radius, turn, choices)).join().unwrap())
+            }
+        }
+        let block = |a: f64, b: f64| crate::box_solid(Vec3::new(a, a, a), Vec3::new(b, b, b)).unwrap();
+        let hollow = hold(crate::boolean(&block(0.0, 40.0), &block(5.0, 35.0), BoolOp::Cut).unwrap().unwrap());
+        let cavities = |b: &Body| b.topology().void_faces().len();
+        assert_eq!(cavities(&hollow), 1);
+        let edge = [Vec3::new(40.0, 20.0, 40.0)];
+        crate::held_kernel::WorkKernel::only(Arc::new(Opens)).run(|| {
+            let round = |r: f64| crate::fillet_removing(&hollow, &edge, r, FilletTurn::Mitre).map(|(b, _)| b);
+            assert_eq!(cavities(&round(18.0).unwrap()), 0);
+            crate::with_voids_kept(|| {
+                let refused = round(18.0).unwrap_err();
+                assert!(matches!(&refused, crate::KernelError::TooLarge(why) if why.contains("into the hollow")), "{refused:?}");
+                assert_eq!(cavities(&round(5.0).unwrap()), 1);
+                let (radii, made, _) = crate::fillet_max_each_removing(&hollow, &edge, 18.0, FilletTurn::Mitre, None).unwrap().unwrap();
+                assert!(radii.iter().all(|r| (16.0..17.0711).contains(r)), "{radii:?}");
+                assert_eq!(cavities(&made), 1);
+            });
         });
     }
 

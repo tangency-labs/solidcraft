@@ -1125,7 +1125,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
 
     /// Constant-radius rounds of the edges of `body` (a body this kernel holds) nearest `edges`,
     /// turning at side edges as `turn` says, held by this kernel, with its history over `[body]`.
-    /// `choices` is what the feature asking chose besides, here and in every method below that
+    /// `choices` is what the user chose besides, here and in every method below that
     /// rounds or chamfers edges: a kernel that builds one of them otherwise answers `None` or
     /// [`BackendError::Unsupported`], never the other shape ([`crate::BlendChoices`]). `None`: the
     /// router runs solidcore's.

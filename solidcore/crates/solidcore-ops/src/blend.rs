@@ -175,7 +175,7 @@ pub use carry_on::{
     Lids, OverHoles, PastTurn, StepCause, StepFailure,
 };
 pub use flared_mouths::{chamfer_reaches, flares_run_on, may_have_cones};
-pub use past_voids::{voids_kept, with_voids_kept, within_voids};
+pub use past_voids::{voids_kept, with_voids_kept};
 pub use resize::{
     remove_blends, resize_blend, NotABlendWhy, RemovedBlends, ResizeRefusal, Resized,
 };

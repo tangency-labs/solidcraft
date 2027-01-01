@@ -470,6 +470,65 @@ mod tests {
         assert!(said[2].ends_with("F999"), "{said:?}");
     }
 
+    /// A chamfer saved before chamfers had a `measure` is built by a rule only solidcore has. On
+    /// another kernel the step fails without that kernel being asked, so the design stays on
+    /// solidcore, where it builds. A chamfer with the measure of today is asked of the kernel.
+    #[test]
+    fn a_chamfer_by_the_older_rule_is_never_asked_of_another_kernel() {
+        use solidcraft_kernel::api::{BackendError, BackendId, BlendChoices, HeldBody, HeldKernel, Primitive, Vec3};
+        use solidcraft_kernel_probe::ProbeKernel;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        type Made = Option<Result<Arc<dyn HeldBody>, BackendError>>;
+        /// The probe, counting the chamfers it is asked for, and giving the block back for each.
+        #[derive(Debug, Default)]
+        struct Counts(AtomicU32);
+        impl Counts {
+            fn chamfered(&self) -> Made {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                self.primitive(&Primitive::Box { a: Vec3::ZERO, b: Vec3::new(10.0, 20.0, 5.0) })
+            }
+        }
+        impl HeldKernel for Counts {
+            fn backend(&self) -> BackendId {
+                ProbeKernel.backend()
+            }
+            fn primitive(&self, p: &Primitive) -> Made {
+                ProbeKernel.primitive(p)
+            }
+            fn chamfer(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: &BlendChoices) -> Made {
+                self.chamfered()
+            }
+            fn chamfer_carrying_face(&self, _: &dyn HeldBody, _: &[Vec3], _: f64, _: &BlendChoices) -> Made {
+                self.chamfered()
+            }
+        }
+        for (measure, older) in [(None, true), (Some("exact"), false)] {
+            let mut doc = Document::new("an older chamfer");
+            feature(
+                &mut doc,
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "20", "height": "5", "operation": "new_body"}),
+            );
+            let mut kind = serde_json::json!({"type": "chamfer", "edges": [[5.0, 0.0, 5.0]], "distance": "1"});
+            if let Some(measure) = measure {
+                kind["measure"] = measure.into();
+            }
+            let chamfer = feature(&mut doc, kind);
+            let error = |doc: &Document| {
+                let mut model = Model::new();
+                model.evaluate(doc);
+                model.result(chamfer).unwrap().error.clone()
+            };
+            let kernel = Arc::new(Counts::default());
+            let there = error(&Document { runs_on: RunsOn::only(WorkKernel::only(kernel.clone())), ..doc.clone() });
+            assert_eq!(kernel.0.load(Ordering::Relaxed) == 0, older, "{measure:?}: {there:?}");
+            if older {
+                assert!(there.is_some(), "the step fails there");
+                let on_solidcore = Document { runs_on: RunsOn::only(WorkKernel::solidcore()), ..doc };
+                assert_eq!(error(&on_solidcore), None);
+            }
+        }
+    }
+
     /// Two designs evaluated at the same time run each on its own kernel, and a design with none of
     /// its own on the program's. The same model evaluated for the design on another kernel is made
     /// anew, not reused; asked again on the same one, it is reused. Back on the first, the result

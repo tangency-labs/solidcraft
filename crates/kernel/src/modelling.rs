@@ -28,6 +28,8 @@ use solidcraft_kernel_solidcore::adopt;
 use solidcraft_kernel_solidcore::backend::Solidcore;
 use solidcraft_kernel_solidcore::blend_choices;
 
+use crate::blends::{by_the_older_rule, cavities_kept};
+
 /// The axis-aligned box between two opposite corners.
 ///
 /// # Errors
@@ -368,7 +370,8 @@ fn held_one<T>(
         Ok(held) => held,
         Err(e) => return Some(Err(e)),
     };
-    Some(crate::held_kernel::ask(op.name(), |k| ask(k, held.held()))?.and_then(|(made, extra)| adopt::made_from(made, body).map(|b| (b, extra))))
+    let made = crate::held_kernel::ask(op.name(), |k| if by_the_older_rule(op) { None } else { ask(k, held.held()) })?;
+    Some(made.and_then(|(made, extra)| cavities_kept(op, body, adopt::made_from(made, body)?).map(|b| (b, extra))))
 }
 
 /// [`held_one`] for an operation that gives back the body alone, adopted by `adopt` (for what
