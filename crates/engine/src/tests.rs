@@ -24070,3 +24070,62 @@ fn a_sliver_beside_a_crossed_corner_is_extruded_with_the_rest() {
     let v = volume(&mut s);
     assert!(rel(v, 27.705_434) < 1e-6, "{v}");
 }
+
+/// A box whose top is drawn twice with two shallowly crossing splines extrudes whole (including
+/// the small slivers between the two tops) when all profiles are extruded together.
+#[test]
+fn double_top_box_with_shallow_crossing_splines_extrudes_whole() {
+    let cases = [
+        (
+            [[0.0, 10.269388], [10.0, 13.062067], [20.0, 15.83253], [30.0, 9.61106]],
+            [[0.0, 10.269388], [10.046432, 13.094464], [20.030927, 15.785512], [30.0, 9.61106]],
+            731.668,
+        ),
+        (
+            [[0.0, 11.156517], [10.0, 15.68261], [20.0, 16.489406], [30.0, 10.843251]],
+            [[0.0, 11.156517], [9.984944, 15.648272], [19.969243, 16.507815], [30.0, 10.843251]],
+            812.576,
+        ),
+    ];
+    for (top1, top2, expected) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+        run(&mut s, "sketch.line", json!({"points":[[0.0, top1[0][1]], [0.0, 0.0], [30.0, 0.0], [30.0, top1[3][1]]]}));
+        run(&mut s, "sketch.spline.control_point", json!({"points":top1,"degree":3}));
+        run(&mut s, "sketch.spline.control_point", json!({"points":top2,"degree":3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"S","distance":2,"body_name":"B","operation":"new"}));
+        let v = volume(&mut s);
+        assert!((v - expected).abs() < 0.01, "expected ~{expected}, got {v}");
+    }
+}
+
+/// A cubic turning sharply beside its end (`(0,0) (L/2,0) (L,0) (L,h)`) is not split at the
+/// endpoint, so cutting it into a plate or joining it onto a plate keeps a closed solid.
+#[test]
+fn cubic_turning_sharply_beside_its_end_cuts_and_joins_plate() {
+    let cases = [(10.0, &[0.0025, 0.00275, 0.003][..]), (24.0, &[0.0043, 0.0048, 0.0053][..])];
+    for (len, hs) in cases {
+        for &h in hs {
+            let area = 5.0 * len - len * h / 8.0;
+            for (op, dist, sign) in [("cut", 2.0, -1.0), ("join", 5.0, 1.0)] {
+                let mut s = Session::default();
+                let plate_v = (len + 20.0) * 20.0 * 10.0;
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length":len + 20.0,"width":20.0,"height":10.0,"corner":[-10.0, -5.0, -10.0],"operation":"new","body_name":"P"}),
+                );
+                run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+                run(&mut s, "sketch.spline.control_point", json!({"points":[[0.0, 0.0], [len * 0.5, 0.0], [len, 0.0], [len, h]],"degree":3}));
+                run(&mut s, "sketch.line", json!({"points":[[len, h], [len, 5.0], [0.0, 5.0], [0.0, 0.0]]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let direction = if op == "cut" { "reverse" } else { "positive" };
+                run(&mut s, "solid.extrude", json!({"sketch":"S","distance":dist,"direction":direction,"operation":op,"target":"P"}));
+                let expected = plate_v + sign * dist * area;
+                let v = volume(&mut s);
+                assert!(rel(v, expected) < 1e-5, "L={len} h={h} {op}: expected {expected}, got {v}");
+            }
+        }
+    }
+}

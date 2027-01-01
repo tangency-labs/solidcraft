@@ -40,10 +40,14 @@ pub(super) enum Crossed {
 
 /// The closed loops of a profile.
 pub(super) struct Loops {
-    /// For each curve its loop, and whether it runs forward in it.
-    of: Vec<Option<(usize, bool)>>,
+    /// Each closed loop's ordered `(curve_index, forward)` chain.
+    chains: Vec<Vec<(usize, bool)>>,
+    /// For each curve its `(loop_index, position_in_chain, forward)`.
+    of: Vec<Option<(usize, usize, bool)>>,
     /// Each loop's area times its normal.
     areas: Vec<Vec3>,
+    /// Each curve's endpoints `[start, end]`.
+    ends: Vec<[Point3; 2]>,
     /// Within which two ends are one.
     tol: f64,
 }
@@ -60,7 +64,7 @@ impl Loops {
             .map(|c| c.ends(k).map(|e| [e.start, e.end]))
             .collect::<Result<Vec<_>>>()?;
         let mut used = vec![false; curves.len()];
-        let (mut of, mut areas) = (vec![None; curves.len()], Vec::new());
+        let (mut chains, mut of, mut areas) = (Vec::new(), vec![None; curves.len()], Vec::new());
         for first in 0..curves.len() {
             if used.get(first).copied().unwrap_or(true) {
                 continue;
@@ -95,8 +99,9 @@ impl Loops {
             if at.distance(start) > tol {
                 continue; // an open profile
             }
+            let loop_idx = areas.len();
             let mut area = Vec3::ZERO;
-            for (i, forward) in chain {
+            for (pos, &(i, forward)) in chain.iter().enumerate() {
                 let Some(curve) = curves.get(i) else {
                     continue;
                 };
@@ -104,16 +109,87 @@ impl Loops {
                 let swept = swept_from(k, curve, ivl.min(), ivl.max(), start)?;
                 area = if forward { area + swept } else { area - swept };
                 if let Some(of) = of.get_mut(i) {
-                    *of = Some((areas.len(), forward));
+                    *of = Some((loop_idx, pos, forward));
                 }
             }
+            chains.push(chain);
             areas.push(area);
         }
-        Ok(Self { of, areas, tol })
+        Ok(Self {
+            chains,
+            of,
+            areas,
+            ends,
+            tol,
+        })
     }
 
-    fn area(&self, of: (usize, bool)) -> Vec3 {
-        self.areas.get(of.0).copied().unwrap_or(Vec3::ZERO)
+    fn area(&self, loop_idx: usize) -> Vec3 {
+        self.areas.get(loop_idx).copied().unwrap_or(Vec3::ZERO)
+    }
+
+    fn end_point(&self, curve_idx: usize, at_max: bool) -> Point3 {
+        self.ends.get(curve_idx).map_or(
+            Point3::ZERO,
+            |&[start, end]| if at_max { end } else { start },
+        )
+    }
+
+    /// The closed sub-loop swept forward along `loop_idx` from `(pos_a, t_a)` on `a`, through any
+    /// intermediate curves in the loop, to `(pos_b, t_b)` on `b`, returning `(area_vec, half_perim)`.
+    fn subloop_lobe(
+        &self,
+        k: &Kernel,
+        curves: &[Curve],
+        loop_idx: usize,
+        from_side: (usize, bool, usize, &Curve, f64),
+        to_side: (usize, bool, usize, &Curve, f64),
+    ) -> Result<(Vec3, f64)> {
+        let (pos_a, fwd_a, at_a, a, t_a) = from_side;
+        let (pos_b, fwd_b, at_b, b, t_b) = to_side;
+        let apex = point(k, a, t_a)?;
+        let ivl_a = a.natural_interval();
+        let a_end = if fwd_a { ivl_a.max() } else { ivl_a.min() };
+        let mut lobe = swept_from(k, a, t_a, a_end, apex)?;
+        let mut perim = apex.distance(self.end_point(at_a, fwd_a));
+        if let Some(chain) = self.chains.get(loop_idx) {
+            let len = chain.len();
+            for step in 1..len {
+                let sum = pos_a.saturating_add(step);
+                let pos = sum.checked_sub(len).unwrap_or(sum);
+                if pos == pos_b {
+                    break;
+                }
+                let Some(&(ci, fwd_c)) = chain.get(pos) else {
+                    continue;
+                };
+                let Some(curve) = curves.get(ci) else {
+                    continue;
+                };
+                let ivl = curve.natural_interval();
+                let (t0, t1) = if fwd_c {
+                    (ivl.min(), ivl.max())
+                } else {
+                    (ivl.max(), ivl.min())
+                };
+                lobe += swept_from(k, curve, t0, t1, apex)?;
+                if let Some(&[s, e]) = self.ends.get(ci) {
+                    perim += s.distance(e);
+                }
+            }
+        }
+        let ivl_b = b.natural_interval();
+        let b_start = if fwd_b { ivl_b.min() } else { ivl_b.max() };
+        lobe += swept_from(k, b, b_start, t_b, apex)?;
+        perim += self.end_point(at_b, !fwd_b).distance(apex);
+        Ok((lobe, 0.5 * perim))
+    }
+
+    fn is_slight_lobe(&self, loop_idx: usize, lobe: Vec3, span: f64) -> bool {
+        let rest = self.area(loop_idx) - lobe;
+        let (lobe_area, rest_area) = (lobe.length(), rest.length());
+        let (smaller, larger) = (lobe_area.min(rest_area), lobe_area.max(rest_area));
+        lobe_area <= THIN * self.tol * span || smaller <= SLIGHT * larger
     }
 
     /// How the curves `a` and `b`, each with its place in the profile, cross where they `met`.
@@ -124,6 +200,7 @@ impl Loops {
     pub(super) fn crossed(
         &self,
         k: &Kernel,
+        curves: &[Curve],
         (at_a, a): (usize, &Curve),
         (at_b, b): (usize, &Curve),
         SidesMet { crossings, joints }: SidesMet,
@@ -147,27 +224,75 @@ impl Loops {
             let across = from.distance(point(k, a, a1)?);
             let thin = lobe.length() <= THIN * self.tol * across;
             let (smaller, larger) = if of_a.0 != of_b.0 {
-                let [of_a, of_b] = [self.area(of_a), self.area(of_b)].map(Vec3::length);
+                let [of_a, of_b] = [self.area(of_a.0), self.area(of_b.0)].map(Vec3::length);
                 (lobe.length(), of_a.min(of_b))
             } else if first && second {
-                (lobe.length(), self.area(of_a).length())
+                (lobe.length(), self.area(of_a.0).length())
             } else {
                 // the loop with `a` forward, as the lobe has it, less the lobe
-                let whole = self.area(of_a);
-                let rest = if of_a.1 { whole - lobe } else { -whole - lobe };
+                let whole = self.area(of_a.0);
+                let rest = if of_a.2 { whole - lobe } else { -whole - lobe };
                 let (lobe, rest) = (lobe.length(), rest.length());
                 (lobe.min(rest), lobe.max(rest))
             };
             slight.push(thin || smaller <= SLIGHT * larger);
         }
         let is_slight = |i: usize| slight.get(i).copied().unwrap_or(false);
-        let clear = (shared.iter().enumerate())
-            .any(|(i, &(_, crosses))| crosses && !is_slight(i) && !(i > 0 && is_slight(i - 1)));
-        Ok(if clear {
-            Crossed::Clearly
+        let ivl_a = a.natural_interval();
+        let ivl_b = b.natural_interval();
+        let (a_fwd_start, a_fwd_end) = if of_a.2 {
+            (ivl_a.min(), ivl_a.max())
         } else {
-            Crossed::Slightly
-        })
+            (ivl_a.max(), ivl_a.min())
+        };
+        let (b_fwd_start, b_fwd_end) = if of_b.2 {
+            (ivl_b.min(), ivl_b.max())
+        } else {
+            (ivl_b.max(), ivl_b.min())
+        };
+        let between = |x: f64, t0: f64, t1: f64| x > t0.min(t1) && x < t0.max(t1);
+        for (i, &([a0, b0], crosses)) in shared.iter().enumerate() {
+            if !crosses || is_slight(i) || (i > 0 && is_slight(i - 1)) {
+                continue;
+            }
+            if of_a.0 == of_b.0 {
+                // Two curves in the same loop may be separated by short intermediate segments
+                // rather than meeting at a direct joint; check either simple sub-loop cut off by
+                // this crossing when no other crossing of `a` and `b` lies inside it.
+                let a_to_b_simple = !shared.iter().enumerate().any(|(j, &([ax, bx], other))| {
+                    j != i && other && (between(ax, a0, a_fwd_end) || between(bx, b_fwd_start, b0))
+                });
+                if a_to_b_simple {
+                    let (lobe, span) = self.subloop_lobe(
+                        k,
+                        curves,
+                        of_a.0,
+                        (of_a.1, of_a.2, at_a, a, a0),
+                        (of_b.1, of_b.2, at_b, b, b0),
+                    )?;
+                    if self.is_slight_lobe(of_a.0, lobe, span) {
+                        continue;
+                    }
+                }
+                let b_to_a_simple = !shared.iter().enumerate().any(|(j, &([ax, bx], other))| {
+                    j != i && other && (between(bx, b0, b_fwd_end) || between(ax, a_fwd_start, a0))
+                });
+                if b_to_a_simple {
+                    let (lobe, span) = self.subloop_lobe(
+                        k,
+                        curves,
+                        of_a.0,
+                        (of_b.1, of_b.2, at_b, b, b0),
+                        (of_a.1, of_a.2, at_a, a, a0),
+                    )?;
+                    if self.is_slight_lobe(of_a.0, lobe, span) {
+                        continue;
+                    }
+                }
+            }
+            return Ok(Crossed::Clearly);
+        }
+        Ok(Crossed::Slightly)
     }
 }
 

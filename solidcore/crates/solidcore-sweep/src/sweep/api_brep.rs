@@ -247,7 +247,7 @@ fn profile_crosses(k: &Kernel, curves: &[Curve]) -> Result<Crossed> {
                 Some(held) => held,
                 None => Loops::of(k, curves, tol)?,
             };
-            worst = worst.max(held.crossed(k, a, b, met)?);
+            worst = worst.max(held.crossed(k, curves, a, b, met)?);
             loops = Some(held);
             if worst == Crossed::Clearly {
                 return Ok(worst);
