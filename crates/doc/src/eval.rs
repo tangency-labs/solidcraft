@@ -31901,6 +31901,7 @@ fn mirror_join_of(
                 synonyms: info.synonyms.iter().map(|a| add(a)).collect(),
                 verified: info.verified,
                 former: info.former.as_ref().map(|f| add(f)),
+                guessed: info.guessed.as_ref().map(|name| add(name)),
             }
         } else {
             FaceName {
@@ -31909,6 +31910,7 @@ fn mirror_join_of(
                 synonyms: info.synonyms.clone(),
                 verified: info.verified,
                 former: info.former.clone(),
+                guessed: info.guessed.clone(),
             }
         }));
     }

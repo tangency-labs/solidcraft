@@ -393,7 +393,12 @@ fn edge_by_former_faces(faces: &Names, edge_faces: &[Vec<u32>], wanted: &str) ->
     let then = |f: u32| {
         let f = f as usize;
         let info = faces.info.get(f)?;
-        info.edge_former.as_deref().or(info.lent.as_deref()).or(info.former.as_deref()).or_else(|| faces.faces.get(f).map(String::as_str))
+        info.edge_former
+            .as_deref()
+            .or(info.guessed.as_deref())
+            .or(info.lent.as_deref())
+            .or(info.former.as_deref())
+            .or_else(|| faces.faces.get(f).map(String::as_str))
     };
     let lost = |f: u32| faces.info.get(f as usize).is_some_and(|i| i.edge_former.is_some());
     let mut hits = edge_faces.iter().enumerate().filter(|(_, fs)| {
@@ -4984,7 +4989,9 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
         }
         return Err(Miss::Several);
     }
-    if level != Match::Exact || bodies.len() < faces.len() || pick.is_none() {
+    // (the very name two faces of one body have: one of them had it in builds before)
+    let had_another = faces.iter().all(|(_, b, _)| naming::names(b).as_guessed().is_some());
+    if level != Match::Exact || (bodies.len() < faces.len() && !had_another) || pick.is_none() {
         return Err(Miss::Several);
     }
     let mut on = faces.into_iter().filter_map(found).filter(|hit| hit.on_point);
@@ -5194,7 +5201,9 @@ fn is_split_piece_match_in(names: &Names, name: &str, named: &[usize]) -> bool {
     }
     named.iter().all(|&i| {
         names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
-            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name) || info.former.as_deref() == Some(name))
+            && names.info.get(i).is_some_and(|info| {
+                info.synonyms.iter().any(|s| s == name) || info.former.as_deref() == Some(name) || info.guessed.as_deref() == Some(name)
+            })
     })
 }
 
@@ -5295,6 +5304,8 @@ pub(crate) struct FaceNameLookup<'a> {
     by_raw_stem: HashMap<&'a str, Vec<usize>>,
     /// See [`crate::history_names::may_part`].
     may_part: bool,
+    /// The same by the names builds before gave the faces ([`Names::as_guessed`]), where others.
+    guessed: Option<Box<FaceNameLookup<'a>>>,
 }
 
 impl<'a> FaceNameLookup<'a> {
@@ -5377,7 +5388,9 @@ impl<'a> FaceNameLookup<'a> {
             }
         }
 
-        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem, may_part: crate::history_names::may_part(names) }
+        let guessed = names.as_guessed().map(|then| Box::new(Self::new(then)));
+        let may_part = crate::history_names::may_part(names);
+        Self { names, by_exact, by_core_stem, by_blend_stem, by_inner_stem, by_raw_stem, may_part, guessed }
     }
 
     fn get_stem<'q>(&'q self, root: &'q str, at: &'q str) -> Option<&'q [usize]> {
@@ -5423,43 +5436,10 @@ impl<'a> FaceNameLookup<'a> {
         let today = self.names.with_same_meshes(raw_name);
         let raw_name = today.as_deref().unwrap_or(raw_name);
         let wanted = crate::persistent_name::holds_a_name(raw_name).then(|| crate::persistent_name::FaceName::parse(raw_name).ok()).flatten();
-        let canonical = wanted.as_ref().filter(|_| crate::persistent_name::in_old_form(raw_name)).map(|w| w.to_string());
-        let name = canonical.as_deref().unwrap_or(raw_name);
-        let (name_core, at) = crate::history_names::instance_suffix(name);
-        let root = strip_piece(name_core);
-
         let mut candidates: Vec<usize> = Vec::new();
-        extend_opt(&mut candidates, self.by_exact.get(raw_name).map(Vec::as_slice));
-        if name != raw_name {
-            extend_opt(&mut candidates, self.by_exact.get(name).map(Vec::as_slice));
-        } else if let Some(w) = wanted.as_ref() {
-            let parsed_str = w.to_string();
-            if parsed_str != raw_name {
-                extend_opt(&mut candidates, self.by_exact.get(parsed_str.as_str()).map(Vec::as_slice));
-            }
-        }
-        extend_opt(&mut candidates, self.get_stem(root, at));
-        if let Some((root, copy)) = split_copy(root, at) {
-            extend_opt(&mut candidates, self.get_stem(root, copy));
-        }
-        if !self.by_blend_stem.is_empty() {
-            extend_opt(&mut candidates, self.get_blend_stem(name_core, at));
-        }
-        if (name_core.contains(":blend(") || name_core.contains(":blend:"))
-            && let Some(bs) = naming::blend_stem(name_core)
-        {
-            let bs_root = strip_piece(&bs);
-            if bs_root != root {
-                extend_opt(&mut candidates, self.get_stem(bs_root, at));
-            }
-        }
-        // A shell's inner wall: over a piece of the face named whole, and over the whole face
-        // named by a piece.
-        if !self.by_inner_stem.is_empty() {
-            extend_opt(&mut candidates, self.get_inner_stem(name_core, at));
-        }
-        if let Some(is) = naming::inner_stem(name_core) {
-            extend_opt(&mut candidates, self.get_stem(&is, at));
+        self.add_candidates(raw_name, wanted.as_ref(), &mut candidates);
+        if let Some(then) = &self.guessed {
+            then.add_candidates(raw_name, wanted.as_ref(), &mut candidates);
         }
         if candidates.len() > 1 {
             candidates.sort_unstable();
@@ -5490,6 +5470,47 @@ impl<'a> FaceNameLookup<'a> {
             return vec![face];
         }
         Vec::new()
+    }
+
+    /// Adds to `candidates` the faces that may answer to `raw_name` (`wanted`, read).
+    fn add_candidates(&self, raw_name: &str, wanted: Option<&crate::persistent_name::FaceName>, candidates: &mut Vec<usize>) {
+        let canonical = wanted.filter(|_| crate::persistent_name::in_old_form(raw_name)).map(|w| w.to_string());
+        let name = canonical.as_deref().unwrap_or(raw_name);
+        let (name_core, at) = crate::history_names::instance_suffix(name);
+        let root = strip_piece(name_core);
+
+        extend_opt(candidates, self.by_exact.get(raw_name).map(Vec::as_slice));
+        if name != raw_name {
+            extend_opt(candidates, self.by_exact.get(name).map(Vec::as_slice));
+        } else if let Some(w) = wanted {
+            let parsed_str = w.to_string();
+            if parsed_str != raw_name {
+                extend_opt(candidates, self.by_exact.get(parsed_str.as_str()).map(Vec::as_slice));
+            }
+        }
+        extend_opt(candidates, self.get_stem(root, at));
+        if let Some((root, copy)) = split_copy(root, at) {
+            extend_opt(candidates, self.get_stem(root, copy));
+        }
+        if !self.by_blend_stem.is_empty() {
+            extend_opt(candidates, self.get_blend_stem(name_core, at));
+        }
+        if (name_core.contains(":blend(") || name_core.contains(":blend:"))
+            && let Some(bs) = naming::blend_stem(name_core)
+        {
+            let bs_root = strip_piece(&bs);
+            if bs_root != root {
+                extend_opt(candidates, self.get_stem(bs_root, at));
+            }
+        }
+        // A shell's inner wall: over a piece of the face named whole, and over the whole face
+        // named by a piece.
+        if !self.by_inner_stem.is_empty() {
+            extend_opt(candidates, self.get_inner_stem(name_core, at));
+        }
+        if let Some(is) = naming::inner_stem(name_core) {
+            extend_opt(candidates, self.get_stem(&is, at));
+        }
     }
 
     pub(crate) fn is_split_piece_match(&self, name: &str, named: &[usize]) -> bool {

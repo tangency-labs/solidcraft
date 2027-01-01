@@ -1871,6 +1871,47 @@ fn the_wall_at_a_rounds_end_and_the_face_over_a_hole_answer_to_the_names_older_d
     }
 }
 
+/// #3438: a design a build before saved with a chamfer on an edge of the wall across a round's end and
+/// a sketch on that chamfer. The chamfer, and so the sketch's plane, has in its name the one that wall
+/// had then. It opens with its peg on the chamfer, and the peg stays on it when the shell's walls
+/// become thinner. The chamfer ends on the round's inside, so it fills, a depth s in from the wall, a
+/// width of 1 - s and a height of 3.5 - sqrt(r^2 - s^2) for the round's inside of radius r.
+#[test]
+fn a_sketch_on_the_chamfer_of_a_wall_at_a_rounds_end_opens_as_an_older_design_saved_it() {
+    let edge = "F3:inner(F1:-x)|F3:inner(F2:blend(F1:+y|F1:-z))#[F2:blend(F1:+y|F1:-z)]";
+    let sketch = json!({
+        "points": [{"id": "origin", "pos": [0.0, 0.0], "fixed": true}, {"id": "c1.center", "pos": [25.986, 1.25], "fixed": true}],
+        "curves": [{"id": "c1", "type": "circle", "c": 1, "r": 0.3, "construction": false}],
+        "constraints": [],
+        "counters": {"c": 1},
+    });
+    let along = 0.5f64.sqrt();
+    let doc = json!({"format": "solidcraft/110", "units": "mm", "name": "tray", "next_id": 7, "params": [], "features": [
+        {"id": 1, "name": "Box1", "type": "box", "operation": "new_body", "body_names": ["Body1"],
+         "corner": [0.0, 0.0, 0.0], "length": "26.5", "width": "38", "height": "23"},
+        {"id": 2, "name": "Round", "type": "fillet", "edge_names": ["F1:+y|F1:-z"], "edges": [[13.25, 38.0, 0.0]], "radius": "3.5"},
+        {"id": 3, "name": "Hollow", "type": "shell", "face_names": ["F1:-z"], "faces": [[5.0, 20.0, 0.0]], "thickness": "2.5"},
+        {"id": 4, "name": "Corner", "type": "chamfer", "edge_names": [edge], "edges": [[2.5, 34.5, 1.25]], "distance": "1"},
+        {"id": 5, "name": "Sketch1", "type": "sketch", "sketch": sketch, "plane": {"type": "face", "name": format!("F4:blend({edge})"),
+         "at": [3.0, 34.0, 1.25], "plane": {"origin": [-15.5, 15.5, 0.0], "x_dir": [along, along, 0.0], "y_dir": [0.0, 0.0, 1.0]}}},
+        {"id": 6, "name": "Peg", "type": "extrude", "sketch": 5, "profiles": {"type": "all"}, "operation": "join", "targets": ["Body1"],
+         "extent": {"convention": "total_distance", "direction": "positive", "distance": "2"}},
+    ]});
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    for t in [2.5, 2.] {
+        if t != 2.5 {
+            run(&mut s, "timeline.edit", json!({"feature": "Hollow", "set": {"thickness": t}}));
+        }
+        assert!(timeline_errors(&s).is_empty(), "walls of {t}: {:?}", timeline_errors(&s));
+        let r: f64 = 3.5 - t;
+        let end = (r * r - 1.).sqrt();
+        let under = (end + r * r * (1. / r).det_asin()) / 2. + (end * end * end - r * r * r) / 3.;
+        let want = hollow_rounded_volume(3.5, t) + 3.5 / 2. - under + 2. * 0.09 * std::f64::consts::PI;
+        let volume = exact_volume(&s, "Body1");
+        assert!((volume - want).abs() < 1e-6 * want, "walls of {t}: {volume} vs {want}");
+    }
+}
+
 /// The wall a shell or a Thicken raises on an edge has that edge in its name, as a round has (#3438).
 /// Press Pull took the wall of a thickened sheet for a round it could not resize and refused it. It
 /// moves such a wall as any flat face: the sheet's, 10 x 3, by 2, and the one across the round's end

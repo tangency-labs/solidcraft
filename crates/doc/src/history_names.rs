@@ -46,6 +46,8 @@ pub struct Names {
     merged_sides: OnceLock<Vec<usize>>,
     /// The mesh conversions the faces' names are made from ([`Names::with_same_meshes`]).
     conversions: OnceLock<BTreeMap<String, String>>,
+    /// See [`Names::as_guessed`].
+    guessed: OnceLock<Option<Box<Names>>>,
 }
 
 /// What a face answers to besides its name, and how sure its name is.
@@ -85,6 +87,12 @@ pub(crate) struct FaceInfo {
     /// What is made of the face answers to the name written with it: a blend of one of its edges
     /// ([`OperandNames::lent_edge`]), a shell's inner wall over it, a copy of it.
     pub lent: Option<String>,
+    /// The name builds before #3438 gave this face, where it is another: they guessed the name of a
+    /// wall a shell raised at a round's end, or of the face over a hole ([`guessed_before`]), and wrote
+    /// it into the names of what later features made of that face or beside it. So where a face has one,
+    /// the names are worked out as those builds did too ([`keep_guessed_names`]), and a reference a
+    /// design saved then holds finds this very face by it, unless another face has the name now.
+    pub guessed: Option<String>,
     /// The roles (`F6:split:left`) of the pieces of the same face, told apart from this one by
     /// their number alone, that a Split Face line parts from it: the line runs along the seam the
     /// two meet at, so it cut nothing and this face, which was not picked, has no role of it. This
@@ -93,6 +101,36 @@ pub(crate) struct FaceInfo {
 }
 
 impl Names {
+    /// These names as builds before #3438 gave them ([`FaceInfo::guessed`]), with the faces around each
+    /// piece named so too. `None` where they are the names of today. A name those builds saved is
+    /// compared with both ([`matches`]): a piece of a wall they named as a piece of the round beside it
+    /// is a piece of that wall still, and no other name of the round.
+    pub(crate) fn as_guessed(&self) -> Option<&Names> {
+        let names = self.guessed.get_or_init(|| {
+            if self.info.iter().all(|face| face.guessed.is_none()) {
+                return None;
+            }
+            let mut stems: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+            for (now, face) in self.faces.iter().zip(&self.info) {
+                let name = face.guessed.as_ref().unwrap_or(now);
+                let stem = (!is_guessed_number(now, name)).then(|| crate::naming::strip_piece(name));
+                stems.entry(crate::naming::strip_piece(now)).or_default().extend(stem.map(str::to_string));
+            }
+            let (mut faces, mut info) = (self.faces.to_vec(), self.info.clone());
+            for (name, face) in faces.iter_mut().zip(&mut info) {
+                let then = |bound: &String| stems.get(bound.as_str()).cloned().unwrap_or_else(|| BTreeSet::from([bound.clone()]));
+                face.bounds = face.bounds.iter().flat_map(then).collect();
+                let Some(guessed) = face.guessed.take() else { continue };
+                // (another face has it on this body; a later one may not)
+                face.edge_former.take_if(|former| *former == guessed);
+                face.verified &= !is_guessed_number(name, &guessed);
+                *name = guessed;
+            }
+            Some(Box::new(Names::new(faces, info)))
+        });
+        names.as_deref()
+    }
+
     /// Faces that may need the lines of a merged side when detaching this snapshot.
     pub(crate) fn merged_sides(&self) -> &[usize] {
         self.merged_sides.get_or_init(|| {
@@ -107,7 +145,14 @@ impl Names {
 
     /// The faces' names, and what each answers to besides.
     pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
-        Names { faces: Arc::new(faces), info, makers: OnceLock::new(), merged_sides: OnceLock::new(), conversions: OnceLock::new() }
+        Names {
+            faces: Arc::new(faces),
+            info,
+            makers: OnceLock::new(),
+            merged_sides: OnceLock::new(),
+            conversions: OnceLock::new(),
+            guessed: OnceLock::new(),
+        }
     }
 
     /// Whether some face may answer to a name feature `maker` made (`F<maker>:…`), at any level
@@ -118,7 +163,10 @@ impl Names {
     /// large design.
     pub(crate) fn answers_to(&self, maker: u64) -> bool {
         let makers = self.makers.get_or_init(|| {
-            let others = self.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases).chain(&i.former).chain(&i.lent).chain(i.earlier.keys()));
+            let others = self
+                .info
+                .iter()
+                .flat_map(|i| i.synonyms.iter().chain(&i.aliases).chain(&i.former).chain(&i.lent).chain(&i.guessed).chain(i.earlier.keys()));
             let made: BTreeSet<u64> = self.faces.iter().chain(others).filter_map(|name| crate::persistent_name::made_by(name)).collect();
             made.into_iter().collect()
         });
@@ -166,7 +214,7 @@ impl Names {
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
-        Names { faces: names, info, makers: OnceLock::new(), merged_sides: OnceLock::new(), conversions: OnceLock::new() }
+        Names { faces: names, info, makers: OnceLock::new(), merged_sides: OnceLock::new(), conversions: OnceLock::new(), guessed: OnceLock::new() }
     }
 
     /// Whether face `index`'s name follows exact history.
@@ -229,24 +277,49 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new(op, o)).collect::<Option<_>>()?;
-    let fid = o.feature.id;
-    let mut named: Vec<Option<Named>> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect();
-    let exact: Option<Vec<Named>> = named.iter().cloned().collect();
-    let names = match exact {
+    let named = |operands: &[OperandNames]| h.faces.iter().map(|f| from_origins(f, operands, o.feature.id)).collect::<Vec<_>>();
+    let all = |named: &[Option<Named>]| named.iter().cloned().collect::<Option<Vec<Named>>>();
+    let now = named(&operands);
+    let names = match all(&now) {
         Some(named) => finish(b, o, lineage, &operands, named),
         None if past_limit(o) => return None,
-        None => with_guesses(b, o, lineage, &operands, &named),
+        None => with_guesses(b, o, lineage, &operands, &now, &crate::naming::face_names),
     };
-    let guessed = guessed_before(lineage, &o.feature);
     // (past the limit builds before named every face by its number, which each still answers to)
-    if guessed.is_empty() || past_limit(o) {
+    let guessed = if past_limit(o) { BTreeSet::new() } else { guessed_before(lineage, &o.feature) };
+    let before = operands_as_guessed(&operands);
+    if guessed.is_empty() && before.is_none() {
         return Some(names);
     }
-    for (_, slot) in named.iter_mut().enumerate().filter(|(face, _)| guessed.contains(face)) {
+    let operands = before.unwrap_or(operands);
+    let mut then = named(&operands);
+    for (_, slot) in then.iter_mut().enumerate().filter(|(face, _)| guessed.contains(face)) {
         *slot = None;
     }
-    let then = with_guesses(b, o, lineage, &operands, &named);
-    Some(keep_guessed_names(names, &then, &guessed))
+    let then = match all(&then) {
+        Some(named) => finish(b, o, lineage, &operands, named),
+        None => with_guesses(b, o, lineage, &operands, &then, &names_as_guessed),
+    };
+    Some(keep_guessed_names(names, &then))
+}
+
+/// Whether builds before #3438 gave the face named `now` only a number (`then`), which says nothing of
+/// the faces beside it ([`qualifies_neighbours`]).
+fn is_guessed_number(now: &str, then: &str) -> bool {
+    let stem = crate::naming::strip_piece(then);
+    named_by_index(stem) && stem != crate::naming::strip_piece(now)
+}
+
+/// The operands with the names builds before #3438 gave their faces ([`FaceInfo::guessed`]), `None`
+/// where those are the names they have now.
+fn operands_as_guessed<'a>(operands: &[OperandNames<'a>]) -> Option<Vec<OperandNames<'a>>> {
+    operands.iter().any(OperandNames::had_guesses).then(|| operands.iter().map(OperandNames::as_guessed).collect())
+}
+
+/// The names builds before #3438 gave the faces of `body` ([`FaceInfo::guessed`]).
+fn names_as_guessed(body: &ModelBody) -> Arc<Vec<String>> {
+    let names = crate::naming::names(body);
+    names.as_guessed().unwrap_or(&names).faces.clone()
 }
 
 /// The faces of `lineage`'s body, made by feature `f`, that builds before #3438 named from geometry,
@@ -274,33 +347,43 @@ pub(crate) fn guessed_before(lineage: &Lineage, f: &crate::Feature) -> BTreeSet<
     lineage.history.faces.iter().enumerate().filter(|(_, face)| guessed(face)).map(|(face, _)| face).collect()
 }
 
-/// `names` with the names builds before gave the faces (`then`), where they named the faces `guessed`
-/// from geometry ([`guessed_before`]) and so told others apart otherwise: each face that had another
-/// name still answers to it, as in [`keep_earlier_names`]. A face that has a former name already
-/// keeps that one: the name without, or with, the faces around it finds it all the same.
-fn keep_guessed_names(mut names: Names, then: &Names, guessed: &BTreeSet<usize>) -> Names {
+/// `names` with the names builds before #3438 gave the faces (`then`): each face that had another one
+/// keeps it ([`FaceInfo::guessed`]), for edge names only where another face has it now
+/// ([`FaceInfo::edge_former`]). The names still older builds gave are those a face had besides its
+/// name then, not any written with a name of today.
+fn keep_guessed_names(mut names: Names, then: &Names) -> Names {
+    #[cfg(test)]
+    NAMED_AS_BEFORE.with(|n| n.set(n.get() + 1));
     let taken: BTreeSet<String> = names.faces.iter().chain(names.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases))).cloned().collect();
-    for (face, ((now, info), then_name)) in names.faces.iter().zip(names.info.iter_mut()).zip(then.faces.iter()).enumerate() {
-        if guessed.contains(&face) {
-            // (what its edge was called before is in no name this face ever had)
-            (info.former, info.edge_former) = (None, None);
-            info.lent = then.info.get(face).and_then(|i| i.lent.clone()).filter(|lent| !taken.contains(lent));
-        }
-        if now == then_name {
+    let free = |name: &Option<String>| name.clone().filter(|name| !taken.contains(name));
+    for ((now, info), (name, had)) in names.faces.iter().zip(names.info.iter_mut()).zip(then.faces.iter().zip(&then.info)) {
+        (info.former, info.edge_former, info.lent) = (free(&had.former), had.edge_former.clone(), free(&had.lent));
+        if now == name {
             continue;
         }
-        if taken.contains(then_name) {
-            info.edge_former.get_or_insert_with(|| then_name.clone());
-        } else {
-            info.former.get_or_insert_with(|| then_name.clone());
+        info.guessed = Some(name.clone());
+        if taken.contains(name) {
+            info.edge_former = Some(name.clone());
+        }
+        info.synonyms.extend(had.synonyms.iter().filter(|other| !taken.contains(*other)).cloned());
+        for (earlier, alone) in &had.earlier {
+            info.earlier.entry(earlier.clone()).or_insert(*alone);
         }
     }
     names
 }
 
 /// The names of the faces of `b` where its history leaves some of them without one (`named`, by
-/// face): those are named from geometry ([`derive`]).
-fn with_guesses(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames], named: &[Option<Named>]) -> Names {
+/// face): those are named from geometry ([`derive`]), after the names `before` gives the faces of the
+/// bodies of the model before.
+fn with_guesses(
+    b: &ModelBody,
+    o: &NamingOrigin,
+    lineage: &Lineage,
+    operands: &[OperandNames],
+    named: &[Option<Named>],
+    before: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
+) -> Names {
     let (h, fid) = (&lineage.history, o.feature.id);
     // A face its history does not name is named after the faces it lies on of the bodies the
     // feature made it from, never after another body that stands in the same place: a body built
@@ -311,14 +394,14 @@ fn with_guesses(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[
     // knows, yet they lie on those bodies'.
     let mut own = lineage.bodies_before(&b.name);
     own.extend(o.tools_without_history());
-    let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own);
+    let (geometric, others) = crate::naming::geometric_names_from(b, o, named.len(), before, Some(&own));
     let names = finish(b, o, lineage, operands, from_geometry(h, operands, named, geometric, fid));
     if !others {
         return names;
     }
     // Builds before named it after any body it lay on: it still answers to the name it had then
     // (`FaceInfo::lent`), so a reference a design saved then holds finds it while that body is there.
-    let geometric = crate::naming::geometric_names(b, o, named.len());
+    let (geometric, _) = crate::naming::geometric_names_from(b, o, named.len(), before, None);
     let then = finish(b, o, lineage, operands, from_geometry(h, operands, named, geometric, fid));
     keep_names_of_other_bodies(names, &then.faces)
 }
@@ -417,7 +500,10 @@ fn names_before(body: &ModelBody) -> Arc<Vec<String>> {
     let names = crate::naming::names(body);
     let then = names.faces.iter().enumerate().map(|(i, now)| {
         let info = names.info.get(i);
-        info.and_then(|x| x.edge_former.as_ref().or(x.former.as_ref())).filter(|then| !names_rim_by_bend(then, now)).unwrap_or(now).clone()
+        info.and_then(|x| x.edge_former.as_ref().or(x.former.as_ref()).or(x.guessed.as_ref()))
+            .filter(|then| !names_rim_by_bend(then, now))
+            .unwrap_or(now)
+            .clone()
     });
     Arc::new(then.collect())
 }
@@ -674,10 +760,19 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
         return None;
     }
     let operands: Vec<OperandNames> = lineage.operands.iter().map(|op| OperandNames::new_no_mesh(op, o)).collect::<Option<_>>()?;
-    let fid = o.feature.id;
-    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, &operands, fid)).collect::<Option<_>>()?;
-    let named = stitched_places(named, b, o, h, &operands);
-    let named = pushed_faces(named, o, h, &operands);
+    let names = exact_no_mesh(b, o, lineage, &operands)?;
+    Some(match operands_as_guessed(&operands) {
+        Some(before) => keep_guessed_names(names, &exact_no_mesh(b, o, lineage, &before)?),
+        None => names,
+    })
+}
+
+/// [`derive_exact_no_mesh`] with the operands named as `operands` says.
+fn exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[OperandNames]) -> Option<Names> {
+    let (h, fid) = (&lineage.history, o.feature.id);
+    let named: Vec<Named> = h.faces.iter().map(|f| from_origins(f, operands, fid)).collect::<Option<_>>()?;
+    let named = stitched_places(named, b, o, h, operands);
+    let named = pushed_faces(named, o, h, operands);
     let centres = PieceCentres::unmeasured();
     let parents: Vec<(String, bool)> = named.iter().map(|n| (n.name.clone(), n.verified)).collect();
     let edges = edge_roles(&named);
@@ -1067,14 +1162,50 @@ struct OperandNames<'a> {
     edges: OnceLock<Vec<String>>,
     /// When true, never force meshing or uncomputed edge/face names.
     no_mesh: bool,
+    /// Whether its faces have the names builds before #3438 gave them ([`FaceInfo::guessed`]).
+    as_guessed: bool,
 }
 
 impl<'a> OperandNames<'a> {
+    /// The names it carries itself, by face, where it has any.
+    fn carried(&self) -> &'a [Option<crate::lineage::FaceName>] {
+        match self.operand {
+            Operand::Halves { faces } | Operand::Grown { names: Some(faces), .. } => faces,
+            _ => &[],
+        }
+    }
+
+    /// Whether builds before #3438 gave one of its faces another name ([`FaceInfo::guessed`]).
+    fn had_guesses(&self) -> bool {
+        self.names.info.iter().any(|info| info.guessed.is_some()) || self.carried().iter().flatten().any(|face| face.guessed.is_some())
+    }
+
+    /// The same operand with the names those builds gave its faces.
+    fn as_guessed(&self) -> OperandNames<'a> {
+        let names = self.names.as_guessed().map_or_else(|| self.names.clone(), |then| Arc::new(Names::new(then.faces.to_vec(), then.info.clone())));
+        OperandNames { operand: self.operand, body: self.body.clone(), names, edges: OnceLock::new(), no_mesh: self.no_mesh, as_guessed: true }
+    }
+
+    /// The name `face` carries and whether it is exact, as [`OperandNames::as_guessed`] says.
+    fn carried_name(&self, face: &crate::lineage::FaceName) -> (String, bool) {
+        match face.guessed.as_ref().filter(|_| self.as_guessed) {
+            Some(then) => (then.clone(), face.verified && !is_guessed_number(&face.name, then)),
+            None => (face.name.clone(), face.verified),
+        }
+    }
+
     fn new(operand: &'a Operand, o: &NamingOrigin) -> Option<OperandNames<'a>> {
         match operand {
             Operand::Body(name) | Operand::Copy { body: name, .. } | Operand::Inner(name) => {
                 let body = o.before.body(name)?;
-                Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.clone()), edges: OnceLock::new(), no_mesh: false })
+                Some(OperandNames {
+                    operand,
+                    names: crate::naming::names(body),
+                    body: Some(body.clone()),
+                    edges: OnceLock::new(),
+                    no_mesh: false,
+                    as_guessed: false,
+                })
             }
             Operand::Historical(body) => Some(OperandNames {
                 operand,
@@ -1082,14 +1213,22 @@ impl<'a> OperandNames<'a> {
                 body: Some(body.as_ref().clone()),
                 edges: OnceLock::new(),
                 no_mesh: false,
+                as_guessed: false,
             }),
             Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
-                Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
+                Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false, as_guessed: false })
             }
             // Grown from a body before the feature: named after its faces.
             Operand::Grown { body: Some(name), .. } => {
                 let body = o.before.body(name)?;
-                Some(OperandNames { operand, names: crate::naming::names(body), body: Some(body.clone()), edges: OnceLock::new(), no_mesh: false })
+                Some(OperandNames {
+                    operand,
+                    names: crate::naming::names(body),
+                    body: Some(body.clone()),
+                    edges: OnceLock::new(),
+                    no_mesh: false,
+                    as_guessed: false,
+                })
             }
             Operand::Stage(stage) => {
                 let body = &stage.body;
@@ -1106,7 +1245,7 @@ impl<'a> OperandNames<'a> {
                         }))
                     })
                     .clone();
-                Some(OperandNames { operand, body: Some(body.clone()), names, edges: OnceLock::new(), no_mesh: false })
+                Some(OperandNames { operand, body: Some(body.clone()), names, edges: OnceLock::new(), no_mesh: false, as_guessed: false })
             }
         }
     }
@@ -1116,14 +1255,14 @@ impl<'a> OperandNames<'a> {
             Operand::Body(name) | Operand::Copy { body: name, .. } | Operand::Inner(name) | Operand::Grown { body: Some(name), .. } => {
                 let body = o.before.body(name)?;
                 let names = body.names.cached_names()?;
-                Some(OperandNames { operand, names, body: Some(body.clone()), edges: OnceLock::new(), no_mesh: true })
+                Some(OperandNames { operand, names, body: Some(body.clone()), edges: OnceLock::new(), no_mesh: true, as_guessed: false })
             }
             Operand::Historical(body) => {
                 let names = body.names.cached_names()?;
-                Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
+                Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true, as_guessed: false })
             }
             Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
-                Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
+                Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true, as_guessed: false })
             }
             Operand::Stage(stage) => {
                 let body = &stage.body;
@@ -1135,7 +1274,7 @@ impl<'a> OperandNames<'a> {
                         derived
                     }
                 };
-                Some(OperandNames { operand, body: Some(body.clone()), names, edges: OnceLock::new(), no_mesh: true })
+                Some(OperandNames { operand, body: Some(body.clone()), names, edges: OnceLock::new(), no_mesh: true, as_guessed: false })
             }
         }
     }
@@ -1189,11 +1328,12 @@ impl<'a> OperandNames<'a> {
             Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
             Operand::Halves { faces } => {
                 let face = faces.get(face)?.as_ref()?;
+                let (name, verified) = self.carried_name(face);
                 Some(Named {
-                    name: face.name.clone(),
+                    name,
                     aliases: face.aliases.clone(),
                     synonyms: face.synonyms.clone(),
-                    verified: face.verified,
+                    verified,
                     former: face.former.clone(),
                     ..Named::default()
                 })
@@ -1211,7 +1351,8 @@ impl<'a> OperandNames<'a> {
                 let around = |k: usize| match names {
                     Some(names) => {
                         let face = names.get(k)?.as_ref()?;
-                        Some(Named { name: face.name.clone(), verified: face.verified, ..Named::default() })
+                        let (name, verified) = self.carried_name(face);
+                        Some(Named { name, verified, ..Named::default() })
                     }
                     None => {
                         let info = self.names.info.get(k)?;
@@ -1357,6 +1498,14 @@ impl<'a> OperandNames<'a> {
         all.into_iter().skip(1).collect()
     }
 
+    /// Whether its edges are named after the names its faces have here, not as its body names them.
+    fn edges_after_faces(&self) -> bool {
+        match self.operand {
+            Operand::Stage(stage) => stage.edge_names && !self.no_mesh,
+            _ => self.as_guessed,
+        }
+    }
+
     /// The name of edge `edge`, and whether it is exact.
     fn edge(&self, edge: usize) -> Option<(String, bool)> {
         match self.operand {
@@ -1364,7 +1513,9 @@ impl<'a> OperandNames<'a> {
             // its faces' names from its history: the stand-in body has no names of its own. Without
             // meshing (`no_mesh`, a cache entry's names) that samples every edge, so a stage then
             // keeps to the cached names, as before; so does any other stage.
-            Operand::Stage(stage) if stage.edge_names && !self.no_mesh => {
+            // (a body's edges are kept by the names its faces have now, not by those of builds before)
+            Operand::Body(_) | Operand::Historical(_) if self.as_guessed && self.no_mesh => None,
+            Operand::Stage(_) | Operand::Body(_) | Operand::Historical(_) if self.edges_after_faces() => {
                 let body = self.body.as_ref()?;
                 let names = self.edges.get_or_init(|| crate::naming::edge_names_from(body, &self.names.faces));
                 let verified = !body.body.is_mesh()
@@ -2066,6 +2217,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], place: Option<ByPl
                 former: x.former,
                 edge_former: x.edge_former,
                 lent: x.lent,
+                guessed: None,
                 parted: x.parted,
             }
         })
@@ -2174,6 +2326,8 @@ pub(crate) enum Match {
 thread_local! {
     /// How many faces a name was compared with.
     pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many bodies were named a second time, as builds before #3438 named them.
+    pub(crate) static NAMED_AS_BEFORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How the stored name `name` matches face `index` (`None`: not at all).
@@ -2206,6 +2360,20 @@ fn another_number(name: &str, stem: &str, around: &[&str], current: &str, stands
 }
 
 fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>, own_number: bool) -> Option<Match> {
+    let now = matches_in(names, index, name, wanted, own_number);
+    // (a name builds before saved says which piece it is by the names those gave)
+    let Some(guessed) = names.as_guessed().filter(|_| now != Some(Match::Exact)) else { return now };
+    let then = matches_in(guessed, index, name, wanted, own_number);
+    // What a face is named today is that face's, and its pieces', alone.
+    let stem = crate::naming::strip_piece(instance_suffix(name).0);
+    let named_today = |(face, own): (usize, &String)| {
+        own.starts_with(stem) && matches!(matches_in(names, face, name, wanted, own_number), Some(Match::Exact | Match::Piece))
+    };
+    if then > now && (then == Some(Match::Exact) || !names.faces.iter().enumerate().any(named_today)) { then } else { now }
+}
+
+/// [`matches_as`] by the names `names` alone.
+fn matches_in(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>, own_number: bool) -> Option<Match> {
     #[cfg(test)]
     COMPARED.with(|n| n.set(n.get() + 1));
     let face = names.faces.get(index)?;
@@ -2216,7 +2384,7 @@ fn matches_as(names: &Names, index: usize, name: &str, wanted: Option<&crate::pe
     // Lookups of many faces write the name this way once, before they compare it.
     if let Some(name) = names.with_same_meshes(name) {
         let wanted = crate::persistent_name::FaceName::parse(&name).ok();
-        return matches_read(names, index, &name, wanted.as_ref());
+        return matches_in(names, index, &name, wanted.as_ref(), false);
     }
     // A name in the older form reads as the name it was, and is compared in today's form: the
     // checks below compare names as they are written now. The face's own name is written in
@@ -2433,6 +2601,12 @@ pub(crate) fn rank_kept(names: &Names, face: usize, saved: &str) -> bool {
 /// `None` when `name` is not a neighbour-qualified piece name, or `index` is not a face of the
 /// same stem and copy instance.
 pub(crate) fn piece_overlap(names: &Names, index: usize, name: &str) -> Option<(usize, usize)> {
+    let then = names.as_guessed().and_then(|then| overlap_in(then, index, name));
+    overlap_in(names, index, name).max(then)
+}
+
+/// [`piece_overlap`] by the names `names` alone.
+fn overlap_in(names: &Names, index: usize, name: &str) -> Option<(usize, usize)> {
     let face = names.faces.get(index)?;
     let info = names.info.get(index)?;
     let canonical = crate::persistent_name::written_now(name);
@@ -2483,6 +2657,15 @@ pub(crate) struct QualifierStatus {
 /// Returns `None` when `name` is not a non-numbered neighbour-qualified piece name, or `index`
 /// does not share its stem and copy instance.
 pub(crate) fn qualifier_status(names: &Names, index: usize, name: &str, other_face: &str) -> Option<QualifierStatus> {
+    let now = status_in(names, index, name, other_face);
+    match names.as_guessed().and_then(|then| status_in(then, index, name, other_face)) {
+        Some(then) if now.as_ref().is_none_or(|now| now.matched < then.matched) => Some(then),
+        _ => now,
+    }
+}
+
+/// [`qualifier_status`] by the names `names` alone.
+fn status_in(names: &Names, index: usize, name: &str, other_face: &str) -> Option<QualifierStatus> {
     let face = names.faces.get(index)?;
     let info = names.info.get(index)?;
     let canonical = crate::persistent_name::written_now(name);

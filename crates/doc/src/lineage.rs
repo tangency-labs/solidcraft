@@ -94,6 +94,9 @@ pub struct FaceName {
     pub synonyms: Vec<String>,
     pub verified: bool,
     pub former: Option<String>,
+    /// See `history_names::FaceInfo::guessed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guessed: Option<String>,
 }
 
 /// A face a feature grew (see [`Operand::Grown`]): `F<feature>:<role>`, and `:<name>` after it,
@@ -1700,6 +1703,7 @@ fn halves_names(model: &crate::ModelBody, mirror: &crate::sheet_surface_convert:
                 synonyms: info.synonyms.iter().map(|a| add(a)).collect(),
                 verified: info.verified,
                 former: info.former.as_ref().map(|f| add(f)),
+                guessed: info.guessed.as_ref().map(|name| add(name)),
             }
         } else {
             FaceName {
@@ -1708,6 +1712,7 @@ fn halves_names(model: &crate::ModelBody, mirror: &crate::sheet_surface_convert:
                 synonyms: info.synonyms.clone(),
                 verified: info.verified,
                 former: info.former.clone(),
+                guessed: info.guessed.clone(),
             }
         }));
     }
