@@ -1,1 +1,0 @@
-split: a Trim that extends a surface to reach the other uses Surface Extend's check, so one whose extension runs back through the face is refused where it was built with a not-checked note (#35351)
