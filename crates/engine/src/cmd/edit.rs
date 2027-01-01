@@ -8228,7 +8228,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if matches!(old.kind, FeatureKind::BoundaryFill { .. })
-        && let Some(cells) = super::features_more::picked_fill_cells(s, &trial.doc, &s.model.state_before(id), id, Some(&old))
+        && let Some(cells) = super::features_more::picked_fill_cells(s, &trial.doc, &model_before, id, Some(&old))
     {
         super::features_more::keep_fill_cells(trial.doc_mut().feature_mut(id), cells);
     }

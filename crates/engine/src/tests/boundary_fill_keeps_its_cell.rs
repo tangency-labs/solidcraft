@@ -214,3 +214,17 @@ fn a_fill_keeps_its_cell_when_its_features_move_to_a_component() {
     set(&mut s, "X", 17.0);
     assert_fill(&s, 1200.0, "the plane past the point");
 }
+
+/// The fill is made again with a new point while the timeline is rolled back to before the post: the new
+/// point's cell is kept as well, and stays when the block grows over the point.
+#[test]
+fn a_fill_picked_anew_behind_the_marker_keeps_its_cell() {
+    let mut s = block_and_post(INSIDE, json!({}));
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let params = json!({"tools": ["Block", "Post"], "cells": [[51, 10, 8]], "operation": "new", "body_name": "Fill"});
+    run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "solid.boundary_fill", "params": params}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert_fill(&s, post_outside(40.0), "rolled forward");
+    set(&mut s, "W", 52.0);
+    assert_fill(&s, post_outside(52.0), "the block over the point");
+}
