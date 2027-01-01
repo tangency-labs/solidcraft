@@ -258,6 +258,8 @@ enum Course {
         out: Vec3,
         /// How far along `out` the outermost corner lies.
         offset: f64,
+        /// Of a piece, which may lean far more than a flat wall: the plane that its corners lie in.
+        own: Option<Plane>,
         up: Vec3,
         /// `along` and `out` in the picture.
         seen: [[f64; 2]; 2],
@@ -272,6 +274,31 @@ enum Course {
         outward: f64,
         view: View,
     },
+}
+
+/// The plane that a piece's corners lie in.
+#[derive(Clone, Copy)]
+struct Plane {
+    /// Square to it, of any length.
+    normal: Vec3,
+    on: Vec3,
+    /// How far along the wall's `out` the innermost corner lies.
+    inner: f64,
+}
+
+impl Plane {
+    /// `None` for a ring that holds no area. `out` is the wall's.
+    fn of(ring: &[Vec3], out: Vec3) -> Option<Plane> {
+        let &on = ring.first()?;
+        let normal = around(ring).fold(Vec3::default(), |sum, (p, q)| {
+            sum + (*p - on).cross(*q - on)
+        });
+        let inner = ring
+            .iter()
+            .map(|p| p.dot(out))
+            .fold(f64::INFINITY, f64::min);
+        (normal.len2() > 0.0).then_some(Plane { normal, on, inner })
+    }
 }
 
 impl Course {
@@ -306,9 +333,18 @@ impl Course {
                 along,
                 out,
                 offset,
+                own,
                 up,
                 ..
-            } => along * at + out * offset + up * height,
+            } => {
+                let level = along * at + up * height;
+                let far = own.map_or(offset, |Plane { normal, on, inner }| {
+                    let far = normal.dot(on - level) / normal.dot(out);
+                    // No further than its corners, which also settles a plane square to `out`.
+                    far.max(inner).min(offset)
+                });
+                level + out * far
+            }
             Course::Round {
                 foot, radius, view, ..
             } => {
@@ -448,6 +484,10 @@ impl Wall {
                     along,
                     out,
                     offset,
+                    own: match (&patch.shape, patch.rings.as_slice()) {
+                        (Shape::Piece { .. }, [ring]) => Plane::of(ring, out),
+                        _ => None,
+                    },
                     up,
                     seen: [see(along), see(out)],
                 };
@@ -1740,6 +1780,36 @@ pub(super) mod tests {
         // One that is upright but for rounding has none.
         let upright = upright_wall(0.0, 10.0, 0.0, 10.0);
         assert_eq!(measure(&upright, &[]).lean, 0.0);
+    }
+
+    /// A piece that leans back from the side its face is on, out by 0.5 over its height of 100.
+    #[test]
+    fn a_leaning_piece_tells_a_point_of_its_own() {
+        let corners = [
+            v(0.0, 0.0, 0.0),
+            v(0.0, 10.0, 0.0),
+            v(0.5, 10.0, 100.0),
+            v(0.5, 0.0, 100.0),
+        ];
+        let normal = v(1000.0, 0.0, -5.0).normalized().unwrap();
+        let (up, level) = (v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+        let patches = [
+            read(rect(100.0, 0.0, 40.0, 0.0, 10.0, false)),
+            read(rect(0.0, 0.0, 40.0, 0.0, 10.0, true)),
+        ];
+        // The curved face may be level where the piece is not, and the piece then keeps a level normal.
+        for (normal, faces) in [(normal, up), (level, level)] {
+            let piece = Patch {
+                shape: Shape::Piece { normal, faces },
+                error: 0.05,
+                ..flat(normal, &corners)
+            };
+            let got = measure(&piece, &patches);
+            near(got.blocked, 1000.0, 1e-6);
+            // Half way up, on the piece: 0.25 out.
+            let (_, at) = got.widest.unwrap();
+            assert!(at.dist(v(0.25, 5.0, 50.0)) < 1e-9, "{at:?}");
+        }
     }
 
     #[test]
