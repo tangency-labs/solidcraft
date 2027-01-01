@@ -64,6 +64,7 @@ pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<eg
 
 mod auto_place;
 mod gap;
+pub(crate) mod moved_away;
 mod name_prompt;
 pub(crate) mod tap_size;
 pub(crate) mod window;
@@ -2030,6 +2031,8 @@ fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
 pub(crate) struct Waiting {
     serial: u64,
     edit: Edit,
+    /// Where the points of its sketch were when it was entered.
+    before: Option<moved_away::Before>,
 }
 
 /// The outcome of the operation `serial`, run once its evaluation came in: a value waiting for
@@ -2037,10 +2040,10 @@ pub(crate) struct Waiting {
 /// meanwhile, that box keeps the keyboard and the refusal shows in the status line.
 pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
     let Some(at) = app.dim_waiting.iter().position(|w| w.serial == serial) else { return };
-    let edit = app.dim_waiting.remove(at).edit;
+    let Waiting { edit, before, .. } = app.dim_waiting.remove(at);
     match result.clone().map_err(|err| shown_error("parameters.change", &err)) {
         Err(err) if editing() => app.set_status(err, true),
-        result => answered(app, edit, result),
+        result => answered(app, edit, before, result),
     }
 }
 
@@ -4010,6 +4013,8 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         Some(true) => {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
+            let sketch = e.sketch.or(app.session.active_sketch).filter(|_| e.sheet.is_none());
+            let before = sketch.map(|sketch| moved_away::before(app, sketch));
             let result = if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
             } else if let Some(draft) = &e.draft {
@@ -4040,12 +4045,12 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 let change = value_change(app, &e.param, &submitted);
                 let result = app.run_heavy_as("parameters.change", change, serial);
                 if app.heavy_waiting(serial) {
-                    app.dim_waiting.push(Waiting { serial, edit: e });
+                    app.dim_waiting.push(Waiting { serial, edit: e, before });
                     return;
                 }
                 result.map_err(|err| shown_error("parameters.change", &err))
             };
-            answered(app, e, result);
+            answered(app, e, before, result);
         }
         Some(false) if escaped => clear_picks(app),
         Some(false) => {}
@@ -4189,7 +4194,10 @@ fn with_far(far: &[String], params: &mut serde_json::Value) {
 
 /// What the box does with the outcome of its value: refused, it opens again with the value and
 /// the error; applied, it says so (the Dimension tool asks for its next picks).
-fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
+fn answered(app: &mut SolveApp, mut e: Edit, before: Option<moved_away::Before>, result: Result<serde_json::Value, String>) {
+    if result.is_ok() {
+        moved_away::applied(app, before);
+    }
     match result {
         Err(err) => {
             e.create_variable = variable_offer(app, &e, &err);

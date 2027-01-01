@@ -15,6 +15,15 @@ pub struct Aabb2 {
     pub max: Vec2,
 }
 
+/// Where a label that points out of a box lies in it ([`Aabb2::label_towards`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LabelTowards {
+    /// The label.
+    pub label: Aabb2,
+    /// The arrow's tail and its tip on the box's edge, where the box has room for it.
+    pub arrow: Option<(Vec2, Vec2)>,
+}
+
 impl Default for Aabb2 {
     fn default() -> Self {
         Aabb2::EMPTY
@@ -141,6 +150,62 @@ impl Aabb2 {
         let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
         let dy = (self.min.y - p.y).max(p.y - self.max.y).max(0.0);
         Vec2::new(dx, dy).len()
+    }
+
+    /// Where the way from the box's centre towards `to` leaves the box, and its direction (length
+    /// 1). `None` for an empty box and where there is no way: `to` is the centre or not finite.
+    pub fn edge_towards(&self, to: Vec2) -> Option<(Vec2, Vec2)> {
+        if self.is_empty() || !to.is_finite() {
+            return None;
+        }
+        let centre = (self.min + self.max) * 0.5;
+        let half = (self.max - self.min) * 0.5;
+        let way = (to - centre).normalized()?;
+        let reach = (half.x / way.x.abs()).min(half.y / way.y.abs());
+        reach.is_finite().then(|| (centre + way * reach, way))
+    }
+
+    /// A label of `size` in the box with an arrow from it to the box's edge, the way from the
+    /// box's centre towards `to`: the arrow is `arrow` long and ends on the edge, and the label is
+    /// `gap` behind it, moved along the edge as far as it must to lie in the box whole. A label
+    /// larger than the box is centred in it. The arrow is left out where the box has no room for
+    /// it beside the label. `None` where [`Aabb2::edge_towards`] has no way or `size` is empty.
+    pub fn label_towards(
+        &self,
+        size: Vec2,
+        gap: f64,
+        arrow: f64,
+        to: Vec2,
+    ) -> Option<LabelTowards> {
+        let half = size * 0.5;
+        let (tip, way) = self.edge_towards(to)?;
+        let reach = (half.x / way.x.abs()).min(half.y / way.y.abs());
+        if !(half.x > 0.0 && half.y > 0.0 && reach.is_finite()) {
+            return None;
+        }
+        let tail = tip - way * arrow;
+        let middle = tail - way * (gap + reach);
+        let within = |at: f64, half: f64, low: f64, high: f64| {
+            if high - low < 2.0 * half {
+                (low + high) * 0.5
+            } else {
+                at.max(low + half).min(high - half)
+            }
+        };
+        let middle = Vec2::new(
+            within(middle.x, half.x, self.min.x, self.max.x),
+            within(middle.y, half.y, self.min.y, self.max.y),
+        );
+        let label = Aabb2 {
+            min: middle - half,
+            max: middle + half,
+        };
+        let drawn: Aabb2 = [tail, tip].into_iter().collect();
+        let room = self.contains(tail) && !drawn.meets(&label);
+        Some(LabelTowards {
+            label,
+            arrow: room.then_some((tail, tip)),
+        })
     }
 
     /// The square of [`Aabb2::distance_to`], without its root.
@@ -509,6 +574,112 @@ mod tests {
         );
         assert_eq!(b.distance_to(Vec2::new(f64::NAN, 0.0)), f64::INFINITY);
         assert_eq!(b.distance_to(Vec2::new(f64::INFINITY, 0.0)), f64::INFINITY);
+    }
+
+    /// A label 200 by 26 in a box 400 by 300, its arrow 24 long and 8 from it. Straight right, the
+    /// arrow goes from 376 to the edge and the label ends at 368. Towards the corner, (0.8, 0.6) a
+    /// step, the arrow starts at (400 - 19.2, 300 - 14.4); the label's top is 8 * 0.6 below that at
+    /// 280.8, and its middle, 13 / 0.6 * 0.8 left of x = 374.4, moves to 300 to keep it in the box.
+    #[test]
+    fn a_label_towards_a_point_stays_in_its_box() {
+        let b = Aabb2 {
+            min: Vec2::ZERO,
+            max: Vec2::new(400.0, 300.0),
+        };
+        let size = Vec2::new(200.0, 26.0);
+        let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-9;
+        let right = b
+            .label_towards(size, 8.0, 24.0, Vec2::new(5000.0, 150.0))
+            .unwrap();
+        let (tail, tip) = right.arrow.unwrap();
+        assert!(near(tail, Vec2::new(376.0, 150.0)) && near(tip, Vec2::new(400.0, 150.0)));
+        assert!(
+            near(right.label.min, Vec2::new(168.0, 137.0))
+                && near(right.label.max, Vec2::new(368.0, 163.0)),
+            "{right:?}"
+        );
+        let corner = b
+            .label_towards(size, 8.0, 24.0, Vec2::new(8200.0, 6150.0))
+            .unwrap();
+        let (tail, tip) = corner.arrow.unwrap();
+        assert!(near(tail, Vec2::new(380.8, 285.6)) && near(tip, Vec2::new(400.0, 300.0)));
+        assert!(
+            near(corner.label.min, Vec2::new(200.0, 254.8))
+                && near(corner.label.max, Vec2::new(400.0, 280.8)),
+            "{corner:?}"
+        );
+        // Every way round: the whole label in the box, and the arrow clear of it.
+        for degrees in 0..360 {
+            let (sin, cos) = crate::det::sin_cos(f64::from(degrees).to_radians());
+            let to = b.center() + Vec2::new(cos, sin) * 9000.0;
+            let placed = b.label_towards(size, 8.0, 24.0, to).unwrap();
+            assert!(
+                b.inflated(1e-9).contains(placed.label.min)
+                    && b.inflated(1e-9).contains(placed.label.max),
+                "{degrees}: {placed:?}"
+            );
+            assert!(near(placed.label.size(), size), "{degrees}: {placed:?}");
+            let (tail, tip) = placed.arrow.unwrap();
+            assert!(
+                !placed.label.contains(tail) && !placed.label.contains(tip),
+                "{degrees}"
+            );
+        }
+    }
+
+    /// A box 210 wide holds the label but not the arrow beside it, one 100 wide not even the label.
+    #[test]
+    fn a_label_towards_a_point_goes_without_its_arrow_where_there_is_no_room() {
+        let size = Vec2::new(200.0, 26.0);
+        let to = Vec2::new(5000.0, 150.0);
+        for (wide, low, high) in [(210.0, 0.0, 200.0), (100.0, -50.0, 150.0)] {
+            let b = Aabb2 {
+                min: Vec2::ZERO,
+                max: Vec2::new(wide, 300.0),
+            };
+            let placed = b.label_towards(size, 8.0, 24.0, to).unwrap();
+            assert!(placed.arrow.is_none(), "{placed:?}");
+            assert!(
+                (placed.label.min.x - low).abs() < 1e-9 && (placed.label.max.x - high).abs() < 1e-9,
+                "{placed:?}"
+            );
+            for none in [Vec2::ZERO, Vec2::new(f64::NAN, 1.0), Vec2::new(-1.0, 1.0)] {
+                assert!(b.label_towards(none, 8.0, 24.0, to).is_none(), "{none:?}");
+            }
+            assert!(b.label_towards(size, 8.0, 24.0, b.center()).is_none());
+        }
+        assert!(Aabb2::EMPTY.label_towards(size, 8.0, 24.0, to).is_none());
+    }
+
+    /// A box 8 by 6 about (4, 3): straight right it is left at (8, 3), and towards a point on its
+    /// diagonal, (4, 3) away for 5, through the corner.
+    #[test]
+    fn the_way_to_a_point_leaves_a_box_on_its_edge() {
+        let b = Aabb2 {
+            min: Vec2::new(0.0, 0.0),
+            max: Vec2::new(8.0, 6.0),
+        };
+        let near = |a: Vec2, b: Vec2| a.dist(b) < 1e-12;
+        for far in [5.0, 1e9] {
+            let (at, way) = b.edge_towards(Vec2::new(far, 3.0)).unwrap();
+            assert!(
+                near(at, Vec2::new(8.0, 3.0)) && near(way, Vec2::new(1.0, 0.0)),
+                "{far}: {at:?}"
+            );
+        }
+        let (at, way) = b.edge_towards(Vec2::new(44.0, 33.0)).unwrap();
+        assert!(
+            near(at, Vec2::new(8.0, 6.0)) && near(way, Vec2::new(0.8, 0.6)),
+            "{at:?}"
+        );
+        for none in [
+            Vec2::new(4.0, 3.0),
+            Vec2::new(f64::NAN, 0.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ] {
+            assert_eq!(b.edge_towards(none), None, "{none:?}");
+        }
+        assert_eq!(Aabb2::EMPTY.edge_towards(Vec2::new(1.0, 1.0)), None);
     }
 
     #[test]

@@ -609,6 +609,8 @@ pub struct ViewportState {
     pub(crate) notes: crate::model_notes::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
     pub(crate) tap_size: Option<(u64, String)>,
+    /// A point the last dimension value moved out of the view (`dim_view::moved_away`).
+    pub(crate) moved_away: Option<crate::dim_view::moved_away::MovedAway>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
     pub(crate) tracking: crate::inference::Tracking,
 
@@ -16756,6 +16758,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     crate::dim_view::tap_size::show(app, ui, &proj);
     crate::dim_view::show(app, ui, &painter, &proj);
+    crate::dim_view::moved_away::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);

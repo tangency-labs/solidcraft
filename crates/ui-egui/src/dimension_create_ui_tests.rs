@@ -7093,3 +7093,240 @@ fn the_dimension_tool_offers_the_naming_options_in_the_sketch_panel() {
     assert!(row(PREFIX).is_none());
     crate::dim_view::cancel();
 }
+
+/// Two lines from X = 10 to 70 mm that meet at a point at X = 40, in a view about 120 mm wide. Only
+/// the height of one's end (1 mm below the other's) is free. Both rise by `rise` a millimetre.
+fn meeting_lines_without_height(rise: f64) -> Harness {
+    let mut h = line([-20., -20.]);
+    for (id, points) in [("level", [[10.0, -30.0 * rise], [70.0, 30.0 * rise]]), ("slope", [[10.0, 1.0 - 30.0 * rise], [70.0, 30.0 * rise - 1.0]])] {
+        h.app.run("sketch.line", json!({"points": points, "ids": [id], "infer": false, "connect": false})).unwrap();
+    }
+    for (id, at) in [("meet", [40.0, 0.0]), ("base", [70.0, 30.0 * rise - 10.0])] {
+        h.app.run("sketch.point", json!({"point": at, "id": id, "infer": false, "connect": false})).unwrap();
+    }
+    for held in ["l1", "level", "slope.start", "base"] {
+        h.app.run("sketch.constraint.fix", json!({"entity": held, "fixed": true})).unwrap();
+    }
+    for l in ["level", "slope"] {
+        h.app.run("sketch.constraint.coincident", json!({"a": "meet", "b": l})).unwrap();
+    }
+    h.app.run("sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_x", "value": 0})).unwrap();
+    h.app.cam.target = cad_values::Vec3::new(40.0, 0.0, 0.0);
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h
+}
+
+/// [`meeting_lines_without_height`] and the dimension that sets that height, 9 mm.
+fn meeting_lines(rise: f64) -> (Harness, String) {
+    let mut h = meeting_lines_without_height(rise);
+    let height = h
+        .app
+        .run("sketch.dimension", json!({"entities": ["base", "slope.end"], "type": "distance_y", "value": 9, "text_at": [60.0, 30.0 * rise - 5.0]}))
+        .unwrap()["param"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.settle();
+    (h, height)
+}
+
+/// Where the label of the point past its line is, when it shows.
+fn past_line(h: &mut Harness) -> Option<egui::Rect> {
+    h.frames(2);
+    crate::scenario::rect_of("sketch:point_past_line")
+}
+
+/// What it says with the free end at 10.94 mm: X = 10 + 60 / 0.06 = 1010 mm, the line ends at 70.
+fn past_line_says(h: &Harness) -> String {
+    format!("{:.*} mm past the line's end", usize::from(h.app.preferences.length_decimals), 940.0)
+}
+
+/// #44756: a small change of a dimension takes the point where two almost parallel lines meet out
+/// of the view, 940 mm past their ends. The view stays, a label says where it went, a click shows
+/// it at the same zoom, and another leads back.
+#[test]
+fn a_point_moved_far_past_its_lines_is_shown_at_the_edge_of_the_view() {
+    let (mut h, height) = meeting_lines(0.0);
+    let edit = |h: &mut Harness, value: &str| {
+        h.frames(40);
+        h.step(&json!({"click": {"dimension": height}, "double": true})).unwrap();
+        assert!(crate::dim_view::editing());
+        type_value(h, value);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+    };
+    let camera = (h.app.cam.target, h.app.cam.distance);
+    edit(&mut h, "9.1");
+    assert!(past_line(&mut h).is_none(), "it stays in the view");
+
+    edit(&mut h, "10.94");
+    let label = past_line(&mut h).expect("a label");
+    assert_eq!((h.app.cam.target, h.app.cam.distance), camera, "the view stays");
+    let view = h.app.viewport.rect.unwrap();
+    assert!(view.contains_rect(label) && label.center().x > view.center().x, "at the right: {label:?} in {view:?}");
+    assert!(!crate::shell::covered_rects(&h.app).iter().any(|panel| panel.intersects(label)), "beside the panels: {label:?}");
+    assert!(h.widget(&past_line_says(&h)).is_some(), "the label says how far");
+
+    // X = 10 + 60 / 0.06 = 1010 mm.
+    h.step(&json!({"click": [label.center().x, label.center().y]})).unwrap();
+    h.settle();
+    assert!((h.app.cam.target.x - camera.0.x - 970.0).abs() < 60.0, "{:?}", h.app.cam.target);
+    assert_eq!(h.app.cam.distance, camera.1, "at the same zoom");
+    let back = past_line(&mut h).expect("the way back");
+    assert!(h.widget("Back").is_some());
+    h.step(&json!({"click": [back.center().x, back.center().y]})).unwrap();
+    h.settle();
+    assert!((h.app.cam.target.x - camera.0.x).abs() < 60.0, "{:?}", h.app.cam.target);
+    assert!(past_line(&mut h).is_some(), "the point is out of the view again");
+
+    // The change undone, the point is back and nothing is left to say.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(past_line(&mut h).is_none());
+
+    edit(&mut h, "10.94");
+    assert!(past_line(&mut h).is_some());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert!(past_line(&mut h).is_none(), "Esc puts it away");
+    assert_eq!(h.app.session.doc.param(&height).unwrap().expr.trim_end_matches(" mm"), "10.94", "and nothing else");
+}
+
+/// While the value of a new dimension is typed, the label shows where Enter would take the point.
+/// It only says so, as a press places the dimension; Esc leaves the sketch as it was, and once the
+/// value is in, a click on the label shows the point.
+#[test]
+fn a_new_dimensions_typed_value_shows_where_its_point_would_go() {
+    let mut h = meeting_lines_without_height(0.0);
+    let camera = (h.app.cam.target, h.app.cam.distance);
+    let before = h.app.session.doc.to_json();
+    let typed = |h: &mut Harness| {
+        place(h, &[[70.0, -10.0], [70.0, -1.0]], [60.0, -5.5]);
+        assert!(crate::dim_view::editing(), "{:?}", h.app.status);
+        assert!(past_line(h).is_none(), "the measured value moves nothing");
+        type_value(h, "10.94");
+        let label = past_line(h).expect("a label while the value is typed");
+        assert!(!crate::shell::covered_rects(&h.app).iter().any(|panel| panel.intersects(label)), "beside the panels: {label:?}");
+        assert!(h.widget(&past_line_says(h)).is_none(), "no button while the value is typed");
+        assert!(crate::dim_view::editing(), "the box stays open");
+        assert_eq!((h.app.cam.target, h.app.cam.distance), camera, "the view stays");
+        assert_eq!(h.app.session.doc.to_json(), before, "nothing is applied yet");
+    };
+    typed(&mut h);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(!crate::dim_view::editing());
+    assert!(past_line(&mut h).is_none(), "it goes with the value");
+    assert_eq!(h.app.session.doc.to_json(), before);
+
+    typed(&mut h);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    let label = past_line(&mut h).expect("a label once it is applied");
+    assert!(h.widget(&past_line_says(&h)).is_some(), "now a button");
+    h.step(&json!({"click": [label.center().x, label.center().y]})).unwrap();
+    h.settle();
+    assert!((h.app.cam.target.x - camera.0.x - 970.0).abs() < 60.0, "{:?}", h.app.cam.target);
+    crate::dim_view::cancel();
+}
+
+/// A dimension shown in the model view, its sketch closed, says it too: applied at once and
+/// computed off the window thread.
+#[test]
+fn a_shown_dimensions_value_says_where_its_point_went() {
+    for off_thread in [false, true] {
+        let (mut h, height) = meeting_lines(0.0);
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+        h.app.session.visibility.shown_dimensions.push(sketch);
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = cad_values::Vec3::new(40.0, 0.0, 0.0);
+        h.app.cam.distance = 200.0;
+        h.settle();
+        let camera = (h.app.cam.target, h.app.cam.distance);
+        let (finish, gate) = std::sync::mpsc::channel();
+        if off_thread {
+            h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+            h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        }
+        enter_shown_value(&mut h, &height, "10.94");
+        if off_thread {
+            assert!(h.app.deferred.is_some(), "the rebuild computes beside the window");
+            assert!(past_line(&mut h).is_none(), "nothing has moved yet");
+            finish.send(()).unwrap();
+        }
+        until_computed(&mut h);
+        assert_eq!(h.app.session.active_sketch, None, "the sketch stays closed");
+        let label = past_line(&mut h).expect("a label");
+        assert!(h.widget(&past_line_says(&h)).is_some(), "the label says how far");
+        assert_eq!((h.app.cam.target, h.app.cam.distance), camera, "the view stays");
+        h.step(&json!({"click": [label.center().x, label.center().y]})).unwrap();
+        h.settle();
+        assert!((h.app.cam.target.x - camera.0.x - 970.0).abs() < 60.0, "{:?}", h.app.cam.target);
+        assert_eq!(h.app.cam.distance, camera.1, "at the same zoom");
+        let back = past_line(&mut h).expect("the way back");
+        h.step(&json!({"click": [back.center().x, back.center().y]})).unwrap();
+        h.settle();
+        assert!((h.app.cam.target.x - camera.0.x).abs() < 60.0, "{:?}", h.app.cam.target);
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert!(past_line(&mut h).is_none(), "undone, nothing is left to say");
+        crate::dim_view::cancel();
+    }
+}
+
+/// The point past lines that rise or fall leaves the view aslant, near a corner: the whole label
+/// stays in the part of the view that nothing covers.
+#[test]
+fn the_label_of_a_point_aslant_of_the_view_stays_beside_the_panels() {
+    for rise in [0.5, -0.3] {
+        let (mut h, height) = meeting_lines(rise);
+        h.step(&json!({"click": {"dimension": height}, "double": true})).unwrap();
+        type_value(&mut h, "10.94");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        let label = past_line(&mut h).expect("a label");
+        let mut covers = crate::shell::covered_rects(&h.app);
+        covers.extend(h.app.viewport.layout.iter().flat_map(|l| [l.navigation, l.axis_view]));
+        let free = crate::viewport_layout::free_rect(h.app.viewport.rect.unwrap(), &covers);
+        assert!(free.contains_rect(label), "rise {rise}: {label:?} in {free:?}");
+        assert!(label.center().x > free.center().x && (label.center().y < free.center().y) == (rise > 0.0), "on its side: {label:?} in {free:?}");
+        h.step(&json!({"click": [label.center().x, label.center().y]})).unwrap();
+        h.settle();
+        assert!((h.app.cam.target.y - 970.0 * rise).abs() < 60.0, "it shows the point: {:?}", h.app.cam.target);
+        crate::dim_view::cancel();
+    }
+}
+
+/// A second value entered while the first still computes: the first one's outcome, applied or
+/// refused, leaves the second its label.
+#[test]
+fn a_value_that_waits_for_another_still_says_where_its_point_went() {
+    for first in ["9.1", "nowhere + 1"] {
+        let (mut h, height) = meeting_lines(0.0);
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::browser::set_sketch_visible(&mut h.app, sketch, true);
+        h.app.session.visibility.shown_dimensions.push(sketch);
+        h.call("ui.view", json!({"view": "top"}));
+        h.app.cam.target = cad_values::Vec3::new(40.0, 0.0, 0.0);
+        h.app.cam.distance = 200.0;
+        h.settle();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let (finish, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        enter_shown_value(&mut h, &height, first);
+        h.frames(40);
+        enter_shown_value(&mut h, &height, "10.94");
+        assert_eq!(h.app.dim_waiting.len(), 2, "both wait");
+        // Lets go of both, which come in one after the other.
+        drop(finish);
+        until_computed(&mut h);
+        // The refused value's box is open again.
+        crate::dim_view::cancel();
+        h.settle();
+        assert_eq!(h.app.session.doc.param(&height).unwrap().expr, "10.94", "{:?}", h.app.status);
+        assert!(past_line(&mut h).is_some(), "after {first}");
+    }
+}
