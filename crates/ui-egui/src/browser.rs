@@ -2154,12 +2154,14 @@ impl Lit {
                 | Sel::ExternalSketchCurve { sketch, .. }
                 | Sel::ExternalSketchPoint { sketch, .. }
                 | Sel::PlacedSketchPoint { sketch, .. } => Thing::Sketch(*sketch),
-                Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => {
-                    match app.session.active_sketch {
-                        Some(id) => Thing::Sketch(id),
-                        None => continue,
-                    }
-                }
+                Sel::SketchCurve { .. }
+                | Sel::SketchPoint { .. }
+                | Sel::SketchMidpoint { .. }
+                | Sel::SketchConstraint { .. }
+                | Sel::SketchPattern { .. } => match app.session.active_sketch {
+                    Some(id) => Thing::Sketch(id),
+                    None => continue,
+                },
                 Sel::Plane { name, .. } => Thing::Plane(name.clone()),
                 Sel::Axis { name, .. } => Thing::Axis(name.clone()),
                 Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
@@ -6892,7 +6894,7 @@ pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
 }
 
 fn changes_or_writes(what: &str) -> bool {
-    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+    let reads = solidcraft_engine::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });

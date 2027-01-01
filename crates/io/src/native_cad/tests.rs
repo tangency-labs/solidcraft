@@ -795,6 +795,89 @@ fn freecad_shown_tip_and_binders_are_not_imported_twice() {
     }
 }
 
+/// [`BASED_FCSTD`] with a PartDesign Boolean for each `(holder, tool)`: it lists `tool` in its
+/// `Group` as FreeCAD lists a tool body, and `holder`, when not empty, is the body it is in, with
+/// the dependencies FreeCAD records for both. The file still marks the tool visible.
+fn based_with_booleans(booleans: &[(&str, &str)]) -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BASED_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        for (n, (holder, tool)) in booleans.iter().enumerate() {
+            let name = format!("Boolean{n}");
+            let mut deps = format!(r#"<Dep Name="{tool}"/>"#);
+            if !holder.is_empty() {
+                deps += &format!(r#"<Dep Name="{holder}"/>"#);
+                let start = format!(r#"<ObjectDeps Name="{holder}" Count=""#);
+                let (before, after) = xml.split_once(&start).unwrap();
+                let (count, after) = after.split_once(r#"">"#).unwrap();
+                let count = count.parse::<usize>().unwrap() + 1;
+                xml = format!(r#"{before}{start}{count}"><Dep Name="{name}"/>{after}"#);
+            }
+            let count = 1 + usize::from(!holder.is_empty());
+            let deps = format!(r#"<ObjectDeps Name="{name}" Count="{count}">{deps}</ObjectDeps>"#);
+            let object = format!(r#"<Object type="PartDesign::Boolean" name="{name}" id="{}" />"#, 9000 + n);
+            let data = format!(
+                r#"<Object name="{name}"><Properties Count="1" TransientCount="0"><Property name="Group" type="App::PropertyLinkList"><LinkList count="1"><Link value="{tool}"/></LinkList></Property></Properties></Object>"#
+            );
+            xml = xml
+                .replacen("</Objects>", &format!("{object}</Objects>"), 1)
+                .replacen("<Object type=", &format!("{deps}<Object type="), 1)
+                .replacen("</ObjectData>", &format!("{data}</ObjectData>"), 1);
+        }
+        let count = 25 + booleans.len();
+        for tag in ["Objects", "ObjectData"] {
+            xml = xml.replacen(&format!(r#"<{tag} Count="25""#), &format!(r#"<{tag} Count="{count}""#), 1);
+        }
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
+
+/// The volumes of the bodies an import of `bytes` builds, smallest first.
+fn built_volumes(bytes: &[u8], reader: crate::StepReader) -> Vec<f64> {
+    let sf = read(bytes, "tools.FCStd", reader);
+    let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
+    let mut out: Vec<f64> = sf
+        .import
+        .bodies
+        .iter()
+        .zip(0u64..)
+        .filter(|(_, i)| !skip.contains(i))
+        .map(|(b, _)| solidcraft_kernel::measure(&b.body).unwrap().volume)
+        .collect();
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// #45426: the bodies a PartDesign Boolean uses as tools are not imported beside its result,
+/// though the file marks them visible; a body no Boolean uses stays, as does the body a Boolean is
+/// in. A tool that is itself a Boolean's result is left out too. Only bodies are tools: the Part box
+/// "Bar", which a Boolean depends on here, stays.
+#[test]
+fn freecad_boolean_tool_bodies_are_not_imported() {
+    let bracket = 9500.0 - 36.0 * std::f64::consts::PI;
+    let all: &[f64] = &[3000.0, 3000.0, bracket];
+    let cases: [(&[(&str, &str)], &[f64]); 4] =
+        [(&[], all), (&[("Body", "Stock")], &[3000.0, bracket]), (&[("Body", "Stock"), ("", "Body")], &[3000.0]), (&[("Body", "Bar")], all)];
+    for reader in READERS {
+        for (booleans, expected) in cases {
+            let volumes = built_volumes(&based_with_booleans(booleans), reader);
+            let same = volumes.len() == expected.len() && volumes.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.05);
+            assert!(same, "{reader:?}, {booleans:?}: {volumes:?}, not {expected:?}");
+        }
+    }
+}
+
 /// What an import built, body by body, ordered by volume: whether it is whole (not a surface body
 /// of the faces that read), its faces, volume and bounding box.
 fn built(imp: &solidcraft_kernel::StepImport) -> Vec<(bool, usize, f64, [f64; 6])> {
@@ -1397,6 +1480,7 @@ fn exported(doc: &solidcraft_doc::Document, file: &str, format: crate::Format) -
     let model = evaluated(doc);
     let world = solidcraft_doc::world_state(doc, &model.state()).unwrap();
     cadmpeg_export(doc, &model.state(), &world, &[], &crate::CadmpegOptions::default(), file, crate::MeshQuality::Standard, format)
+        .map(|e| (e.bytes, e.warnings))
 }
 
 /// Each imported body's volume and box (`[min, max]`), sorted, rounded to a micrometre.
@@ -1522,8 +1606,9 @@ fn a_hidden_body_rhino_writes_as_a_mesh_is_said_to_be_shown() {
     let world = solidcraft_doc::world_state(&doc, &model.state()).unwrap();
     let options =
         crate::CadmpegOptions { hidden: crate::Hidden { bodies: names.iter().cloned().collect(), ..Default::default() }, ..Default::default() };
-    let (_, warnings) =
-        cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::RHINO).unwrap();
+    let warnings = cadmpeg_export(&doc, &model.state(), &world, &[], &options, "parts.3dm", crate::MeshQuality::Standard, crate::Format::RHINO)
+        .unwrap()
+        .warnings;
     let shown = |name: &str| warnings.iter().any(|w| w.starts_with(&format!("{name}: hidden, but written shown")));
     assert!(shown(&names[1]), "{warnings:?}");
     assert!(!shown(&names[0]), "{warnings:?}");
@@ -2140,4 +2225,54 @@ fn a_rebuilt_history_with_the_holes_elsewhere_is_refused() {
     if let Ok(d) = native_cad_design(STALE_HOLES.bytes, STALE_HOLES.file) {
         assert_eq!(differences(&STALE_HOLES, &design::evaluate(&d.doc).unwrap()), Vec::<String>::new());
     }
+}
+
+/// #44767: solids with the same volume, extent and centroid are told apart by where their faces
+/// lie: holes a quarter turn off, a pocket turned about its middle, a pocket's mirror image. The
+/// same solid with a cylinder's seam elsewhere, its holes cut in another order, or listed after
+/// another, is still the same.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_rebuilt_solid_is_told_by_where_its_faces_lie() {
+    use cad_values::Vec3;
+    use solidcraft_geom::prelude::*;
+    use solidcraft_kernel::{Body, BoolOp, boolean, box_solid, cylinder, transform};
+    use std::f64::consts::FRAC_PI_2;
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let plate = || box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 10.0)).unwrap();
+    let hole = |x: f64, y: f64| cylinder(Vec3::new(x, y, -1.0), Vec3::Z, 2.0, 12.0).unwrap();
+    let slot = |x: [f64; 2], y: [f64; 2]| box_solid(Vec3::new(x[0], y[0], 6.0), Vec3::new(x[1], y[1], 11.0)).unwrap();
+    let turned = |b: &Body, angle: f64| transform(b, Vec3::ZERO, Vec3::ZERO, Vec3::Z, angle).unwrap();
+
+    let across = cut(&cut(&plate(), &hole(-12.0, 0.0)), &hole(12.0, 0.0));
+    let along = cut(&cut(&plate(), &hole(0.0, -12.0)), &hole(0.0, 12.0));
+    // The same holes, the other first, each cut by a rod turned 1 rad about its own axis.
+    let spun = |x: f64| transform(&hole(x, 0.0), Vec3::ZERO, Vec3::new(x, 0.0, 0.0), Vec3::Z, 1.0).unwrap();
+    let across_again = cut(&cut(&plate(), &spun(12.0)), &spun(-12.0));
+
+    let pocket = slot([-9.0, 9.0], [-3.0, 3.0]);
+    let (lying, standing) = (cut(&plate(), &pocket), cut(&plate(), &turned(&pocket, FRAC_PI_2)));
+
+    // An S of three slots and its mirror image in x = 0, both even under a half turn.
+    let s_of = |side: f64| {
+        let ends = [slot([4.0, 14.0], [2.0, 6.0]), slot([-14.0, -4.0], [-6.0, -2.0])];
+        let ends = if side > 0.0 { ends } else { [slot([-14.0, -4.0], [2.0, 6.0]), slot([4.0, 14.0], [-6.0, -2.0])] };
+        cut(&cut(&cut(&plate(), &slot([-4.0, 4.0], [-6.0, 6.0])), &ends[0]), &ends[1])
+    };
+    let (s, mirrored) = (s_of(1.0), s_of(-1.0));
+
+    for (a, b) in [(&across, &along), (&lying, &standing), (&s, &mirrored)] {
+        let (m, n) = (solidcraft_kernel::measure(a).unwrap(), solidcraft_kernel::measure(b).unwrap());
+        assert!((m.volume - n.volume).abs() < 1e-6 && (m.centroid - n.centroid).len() < 1e-9, "the case is one the figures cannot tell");
+        for (rebuilt, file) in [(a, b), (b, a)] {
+            let why = design::check_against(std::slice::from_ref(rebuilt), std::slice::from_ref(file)).unwrap_err();
+            assert!(why.contains("its faces lie elsewhere"), "{why}");
+        }
+    }
+    for (a, b) in [(&across, &across_again), (&across_again, &across), (&lying, &lying), (&s, &s)] {
+        assert_eq!(design::check_against(std::slice::from_ref(a), std::slice::from_ref(b)), Ok(Vec::new()));
+    }
+    // Two solids the figures cannot tell, in either order; and the same one twice is not both.
+    assert_eq!(design::check_against(&[across.clone(), along.clone()], &[along.clone(), across_again.clone()]), Ok(Vec::new()));
+    assert!(design::check_against(&[across.clone(), across_again], &[along, across]).is_err());
 }

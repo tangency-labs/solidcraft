@@ -209,6 +209,23 @@ construction line takes its place, and points held on the line stay held on it, 
 would stop the sketch from solving or move its geometry. The message names the kinds of constraint
 that were removed with the line.
 
+Set **Continuity** to **Curvature (G2)** in the Fillet window for a corner that flows out of its
+lines instead of an arc that starts at once. The curvature climbs gradually from each line to the
+middle, where the round touches the arc of the same **Radius**. In a square or sharper corner that is
+its one peak; in a more open corner the curvature dips a little in the middle. That needs room: the
+round starts 1.91 times as far along the lines as the arc would, so a 10 mm radius reaches 19.1 mm
+along each side of a square corner. The radius is an ordinary dimension: change it, or the angle of
+the corner, and the round follows. Equal, Mirror and patterns take the round as they take an arc. It
+works between two straight lines on the sketch plane, and each line has to keep a part of its
+length. **Lead-in** makes the round start closer in where a line has no room for that: at 0.5 it
+starts 1.46 times as far out as the arc, at 0.2 it starts 1.18 times as far. For an arc, a conic or a
+spline side, use an arc, or join the two curves with **Blend Curve** at Curvature (G2). Scripts pass
+`type: "curvature"` and `lead_in` to `sketch.fillet`.
+
+Scripts can change a round that is already in the sketch with `sketch.fillet.edit`: from an arc to a
+curvature-continuous round and back, or to another lead-in. The round keeps its radius dimension and
+whatever is built from it, and the lines beside it get longer or shorter to meet it.
+
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
 Line tool stays on, and the next click starts a new chain. To draw one separate line with a press, a drag and the release instead, turn on
@@ -333,11 +350,16 @@ segment is a normal sketch line, ready to close a profile.
 
 Tangents through an external point take a circle or circular arc, the external point, and a
 click choosing the desired preview. A common tangent takes two circles/arcs and a click choosing
-the solution. Contacts outside an arc's drawn sweep are excluded. A tangent at a curve point
-takes a circle/arc and a contact point, or an endpoint of an open spline or conic. Interior
-free-form contacts and ellipse tangents are not supported by these tools yet. A bisector takes
-two intersecting straight lines; click near the desired one of the two preview lines. Parallel
-or coincident references have no unique angle bisector and are refused.
+the solution. Contacts outside an arc's drawn sweep are excluded. With the Sketch Palette's Line
+Type at Infinite it is an infinite line; with any other type it is a segment of that type that
+ends at the two touching points and follows them as the curves change (`bounded` in a command
+call). With Preferences › Sketch › **Classic construction line tools** on, the Line Type leaves this
+tool alone and the line is always infinite. Like any point held on an arc, an end stays on the arc's
+circle when the arc is shortened past it later. A tangent at a curve point takes a circle/arc and a contact point, or an endpoint of an
+open spline or conic. Interior free-form contacts and ellipse tangents are not supported by these
+tools yet. A bisector takes two intersecting straight lines; click near the desired one of the
+two preview lines. Parallel or coincident references have no unique angle bisector and are
+refused.
 
 Each placement is one undo step. Direction, parallel, perpendicular, tangency and bisector
 relations are kept as ordinary sketch constraints; the reference geometry follows later edits
@@ -989,6 +1011,12 @@ shows the remaining degrees of freedom. A constraint or dimension that would ove
 sketch is refused rather than applied. Drag a point to move it; the solver keeps every
 constraint while you drag.
 
+A loose construction line counts too, although the shape itself may be fully placed. Turn on
+**More › Ignore loose construction** in the Sketch Palette to count only what can still
+move the drawing. The palette, the status bar and the Sketch Report then leave out what is free in
+construction geometry alone; a construction line that carries part of the drawing still counts.
+The option is off until you turn it on, and it is kept for the next sketch.
+
 If sketch lines are hard to see on your screen, Preferences › Sketch › **Sketch line thickness**
 draws them up to three times as thick, in the open sketch and in finished ones. The colours come
 from the theme (Preferences › Appearance).
@@ -1047,6 +1075,16 @@ until the Measure dialog closes. To hide these extra lines and labels, turn off
 Drag the distance or an X, Y or Z label to move it away from the part; a moved label keeps a
 line to what it measures. Double-click a label to put it back. Measuring other items starts the
 labels in their own places again.
+
+### Mirroring while you draw
+
+Select a straight line or a sketch axis, then turn on **Mirror while drawing** under **More** in
+the Sketch Palette. Every curve and point you draw next also appears on the other side of that
+line, tied to the original by symmetry as Mirror ties it, and one undo takes both away. Lines
+drawn one after another join up on the other side too. A curve that is its own mirror image, such
+as a circle on the line, is not doubled. Text, projected edges and 3D lines and points are not
+mirrored. Turn the option off to draw on one side only. It ends when you finish the sketch, delete the
+line or go to another design, and is off in every sketch until you turn it on.
 
 ### Reviewing mirror, pattern, and offset results
 

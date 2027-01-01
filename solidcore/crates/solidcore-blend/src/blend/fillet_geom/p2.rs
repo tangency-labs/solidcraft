@@ -5240,11 +5240,18 @@ impl FilletBrep {
             let rolled = {
                 let si = RailSolvers::geom_solver(self, g1)?;
                 let solver = solvers.solver(si)?;
+                let onto_edge = solver
+                    .rolled_edges
+                    .get(rail_index)
+                    .copied()
+                    .flatten()
+                    .is_some();
                 solver
                     .rolled_faces
                     .get(rail_index)
                     .copied()
                     .flatten()
+                    .filter(|_| !onto_edge)
                     .map(|face| (face, solver.tangency_tolerance))
             };
             if let Some((rolled, tol_rad)) = rolled {
@@ -5269,11 +5276,67 @@ impl FilletBrep {
                         Some(rolled),
                         tol_rad,
                     )?;
-                    let on_face = match beyond {
-                        Some(b) => eu1::radial(target, b)?,
-                        None => None,
+                    let (next_eu, next_near) = if let Some(b) = beyond {
+                        (eu1::radial(target, b)?, far)
+                    } else {
+                        // Multi-hop across coplanar / smooth face splits on the end face
+                        let end_face = match eu1::radial(target, side_eu1)? {
+                            Some(r) => eu1::face(target, r)?,
+                            None => None,
+                        };
+                        let mut cur_eu = side_eu1;
+                        let mut cur_far = far;
+                        let mut visited = Vec::new();
+                        if let Some(f0) = eu1::face(target, side_eu1)? {
+                            visited.push(f0);
+                        }
+                        let mut reached = None;
+                        for _ in 0..crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
+                            let Some(step) =
+                                crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                                    k, target, cur_eu, cur_far, None, tol_rad,
+                                )?
+                            else {
+                                break;
+                            };
+                            if end_face.is_some() && eu1::face(target, step)? != end_face {
+                                break;
+                            }
+                            let Some(on_face) = eu1::radial(target, step)? else {
+                                break;
+                            };
+                            let Some(face_id) = eu1::face(target, on_face)? else {
+                                break;
+                            };
+                            if face_id == rolled {
+                                reached = Some((on_face, cur_far));
+                                break;
+                            }
+                            if visited.contains(&face_id) {
+                                break;
+                            }
+                            visited.push(face_id);
+                            let Some(step_edge) = eu1::edge(target, on_face)? else {
+                                break;
+                            };
+                            let Some(next_far) = [
+                                edge::start_vertex(target, step_edge)?,
+                                edge::end_vertex(target, step_edge)?,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .find(|&vx| vx != cur_far) else {
+                                break;
+                            };
+                            cur_eu = on_face;
+                            cur_far = next_far;
+                        }
+                        match reached {
+                            Some((n, v_near)) => (Some(n), v_near),
+                            None => (None, far),
+                        }
                     };
-                    if let Some(next) = on_face {
+                    if let Some(next) = next_eu {
                         if depth >= crate::blend::blend_corner::end::SIDE_EDGE_CHAIN_STEPS {
                             return Err(SolidError::blend(
                                 OP,
@@ -5293,7 +5356,7 @@ impl FilletBrep {
                             corners,
                             solvers,
                             target,
-                            Some(far),
+                            Some(next_near),
                             placed_by,
                             depth + 1,
                         );
