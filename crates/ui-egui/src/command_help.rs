@@ -289,6 +289,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.finish",
     "sketch.finish_auto_constrain",
     "sketch.fit_curves_to_section",
+    "sketch.flatten_surface",
     "sketch.group.close",
     "sketch.group.make",
     "sketch.group.open",

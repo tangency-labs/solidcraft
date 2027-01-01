@@ -101,6 +101,13 @@ fn source_label(app: &SolveApp, src: &LinkSource) -> String {
                 tr!(app, "ui.sketch_link_source.iso", body = &name(body))
             }
         }
+        LinkSource::Flattened { body, .. } => {
+            if body.is_empty() {
+                tr!(app, "ui.sketch_link_source.flattened_named").to_string()
+            } else {
+                tr!(app, "ui.sketch_link_source.flattened", body = &name(body))
+            }
+        }
         LinkSource::Helix { body, .. } => {
             if body.is_empty() {
                 tr!(app, "ui.sketch_link_source.helix_named").to_string()

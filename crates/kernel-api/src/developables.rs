@@ -5,8 +5,9 @@
 //! sheet is made of, and where its neutral surface lies through the thickness, is the
 //! application's.
 
-use cad_values::{Seg2, Vec2, Vec3};
-use solidcore_record::brep::{Curve, Curve2, Surface};
+use cad_values::projection::Projection;
+use cad_values::{Plane, Seg2, Vec2, Vec3};
+use solidcore_record::brep::{Brep, Curve, Curve2, Surface};
 
 use crate::Backend;
 
@@ -39,6 +40,47 @@ pub enum DevelopRefused {
     /// that is not a B-spline of its parameters.
     Unreadable,
     /// The build has no kernel to answer (the stub build, `docs/design/kernel-layer.md` §3).
+    NoKernel,
+}
+
+/// Where a body's face is laid flat ([`Developables::flatten_face`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FlattenOnto {
+    /// The plane it is laid in: the flat's coordinates are the plane's.
+    pub plane: Plane,
+    /// The point of the face that is followed: its image is the plane's point nearest it.
+    pub at: Vec3,
+    /// The direction at that point whose image takes the plane's +x. `None` keeps the plane's own x
+    /// axis where it is (its y axis, where x stands too steeply on the face).
+    pub along: Option<Vec3>,
+    /// The face as seen from inside the body, not from outside.
+    pub inside: bool,
+}
+
+/// A face laid flat ([`Developables::flatten_face`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlatFace {
+    /// A plane face: the plane in which it already lies as its flat, so its edges are read there as
+    /// they are.
+    Plane(Plane),
+    /// The edges of any other face's loops, in the plane's coordinates, each one curve.
+    Loops(Vec<Vec<Projection>>),
+}
+
+/// Why a kernel does not lay a face flat ([`Developables::flatten_face`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FlattenRefused {
+    /// The surface curves both ways: no flat of it keeps its lengths.
+    Stretches,
+    /// The direction stands square to the face.
+    Direction,
+    /// The point is a cone's tip, where the face has no direction.
+    Tip,
+    /// The face runs all the way round without a seam to cut it open at.
+    NoSeam,
+    /// Anything else, in the kernel's words.
+    Other(String),
+    /// The build has no kernel to answer.
     NoKernel,
 }
 
@@ -79,6 +121,13 @@ pub trait Developables: Backend {
     /// As [`Developables::chart_point`]; [`DevelopRefused::NotCertified`] for a curve no spans
     /// within the kernel's budget are proved to follow within `target`.
     fn flatten_curves(&self, surface: &Surface, depth: f64, curves: &[Curve2], target: f64) -> Result<Vec<FlatEdge>, DevelopRefused>;
+    /// Face `face` of `record` laid flat in a plane without stretch, a full round of a cylinder or a
+    /// cone cut open at its seam: exactly where its kind keeps it, else within `target`.
+    ///
+    /// # Errors
+    ///
+    /// [`FlattenRefused`]: a face that does not lie flat without stretch, or cannot be placed so.
+    fn flatten_face(&self, record: &Brep, face: usize, onto: &FlattenOnto, target: f64) -> Result<FlatFace, FlattenRefused>;
 
     /// The pieces of `curve` from parameter `span[0]` to `span[1]` over which it is smooth, in
     /// order, each with bounds on its first four derivatives. `None` for a curve whose pieces

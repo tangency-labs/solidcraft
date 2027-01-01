@@ -1,0 +1,98 @@
+{
+  "en": {
+    "cmd.sketch.flatten_surface": "Flatten Surface",
+    "help.sketch.flatten_surface": "Lays a flat, cylindrical or conical face, or another face that is straight one way, flat into the sketch without stretching it. The curves follow the face. Use them to cut the shape from sheet, or as a template for a label or a wrap.",
+    "ui.flatten_direction_tip": "An edge or axis along the face that becomes the sketch's X direction. Leave it empty to roll the face off onto the sketch as it stands.",
+    "ui.flatten_face_tip": "The face to lay flat. The point you click keeps its place in the sketch.",
+    "ui.flatten_inside": "Seen from inside",
+    "ui.flatten_inside_tip": "Lays the face as it looks from inside the body, the mirror image of how it looks from outside.",
+    "ui.flatten_pick_direction": "Pick a straight edge or an axis for the direction",
+    "ui.flatten_pick_face": "Pick the face to lay flat",
+    "ui.sketch_link_source.flattened": "Flattened face of {body}",
+    "ui.sketch_link_source.flattened_named": "Flattened face"
+  },
+  "ar": {
+    "cmd.sketch.flatten_surface": "تسطيح السطح",
+    "help.sketch.flatten_surface": "يبسط وجهًا مستويًا أو أسطوانيًا أو مخروطيًا، أو أي وجه آخر مستقيم في اتجاه واحد، داخل الرسم التخطيطي دون تمديده. تتبع المنحنيات الوجه. استخدمها لقص الشكل من صفيحة، أو كقالب لملصق أو غلاف.",
+    "ui.flatten_direction_tip": "حافة أو محور على امتداد الوجه يصبح اتجاه X للرسم التخطيطي. اتركه فارغًا لدحرجة الوجه على الرسم التخطيطي كما هو.",
+    "ui.flatten_face_tip": "الوجه المراد تسطيحه. تحتفظ النقطة التي تنقرها بمكانها في الرسم التخطيطي.",
+    "ui.flatten_inside": "منظور من الداخل",
+    "ui.flatten_inside_tip": "يبسط الوجه كما يبدو من داخل الجسم، أي الصورة المعكوسة لما يبدو عليه من الخارج.",
+    "ui.flatten_pick_direction": "اختر حافة مستقيمة أو محورًا للاتجاه",
+    "ui.flatten_pick_face": "اختر الوجه المراد تسطيحه",
+    "ui.sketch_link_source.flattened": "وجه مسطح من {body}",
+    "ui.sketch_link_source.flattened_named": "وجه مسطح"
+  },
+  "de": {
+    "cmd.sketch.flatten_surface": "Fläche abwickeln",
+    "help.sketch.flatten_surface": "Wickelt eine ebene, zylindrische oder konische Fläche oder eine andere in einer Richtung gerade Fläche ohne Dehnung in die Skizze ab. Die Kurven folgen der Fläche. Verwenden Sie sie, um die Form aus Blech zu schneiden, oder als Schablone für ein Etikett oder eine Folie.",
+    "ui.flatten_direction_tip": "Eine Kante oder Achse entlang der Fläche, die zur X-Richtung der Skizze wird. Leer lassen, um die Fläche so, wie sie steht, auf die Skizze abzurollen.",
+    "ui.flatten_face_tip": "Die Fläche, die abgewickelt wird. Der angeklickte Punkt behält seinen Platz in der Skizze.",
+    "ui.flatten_inside": "Von innen gesehen",
+    "ui.flatten_inside_tip": "Legt die Fläche so, wie sie von innerhalb des Körpers aussieht, als Spiegelbild der Ansicht von außen.",
+    "ui.flatten_pick_direction": "Wählen Sie eine gerade Kante oder eine Achse als Richtung",
+    "ui.flatten_pick_face": "Wählen Sie die Fläche, die abgewickelt werden soll",
+    "ui.sketch_link_source.flattened": "Abgewickelte Fläche von {body}",
+    "ui.sketch_link_source.flattened_named": "Abgewickelte Fläche"
+  },
+  "he": {
+    "cmd.sketch.flatten_surface": "פריסת משטח",
+    "help.sketch.flatten_surface": "פורס פאה מישורית, גלילית או חרוטית, או פאה אחרת שהיא ישרה בכיוון אחד, אל תוך השרטוט בלי למתוח אותה. העקומות עוקבות אחר הפאה. השתמשו בהן לחיתוך הצורה מלוח, או כשבלונה לתווית או לעטיפה.",
+    "ui.flatten_direction_tip": "קצה או ציר לאורך הפאה שיהפוך לכיוון X של השרטוט. השאירו ריק כדי לגלגל את הפאה על השרטוט כפי שהיא.",
+    "ui.flatten_face_tip": "הפאה שיש לפרוס. הנקודה שעליה לוחצים שומרת על מקומה בשרטוט.",
+    "ui.flatten_inside": "במבט מבפנים",
+    "ui.flatten_inside_tip": "פורס את הפאה כפי שהיא נראית מתוך הגוף, תמונת הראי של מראיה מבחוץ.",
+    "ui.flatten_pick_direction": "בחרו קצה ישר או ציר עבור הכיוון",
+    "ui.flatten_pick_face": "בחרו את הפאה שיש לפרוס",
+    "ui.sketch_link_source.flattened": "פאה פרוסה של {body}",
+    "ui.sketch_link_source.flattened_named": "פאה פרוסה"
+  },
+  "ja": {
+    "cmd.sketch.flatten_surface": "サーフェスを展開",
+    "help.sketch.flatten_surface": "平面、円柱面、円錐面、または一方向にまっすぐなその他の面を、伸縮なしでスケッチに展開します。曲線は面に追従します。板材からの切り出しや、ラベルや包装の型紙に使用できます。",
+    "ui.flatten_direction_tip": "スケッチの X 方向になる、面に沿ったエッジまたは軸。空のままにすると、面をそのままの向きでスケッチ上に転がして展開します。",
+    "ui.flatten_face_tip": "展開する面。クリックした点はスケッチ内の位置を保ちます。",
+    "ui.flatten_inside": "内側から見る",
+    "ui.flatten_inside_tip": "ボディの内側から見た形で面を展開します。外側から見た形の鏡像です。",
+    "ui.flatten_pick_direction": "方向に使う直線エッジまたは軸を選択してください",
+    "ui.flatten_pick_face": "展開する面を選択してください",
+    "ui.sketch_link_source.flattened": "{body} の展開した面",
+    "ui.sketch_link_source.flattened_named": "展開した面"
+  },
+  "ko": {
+    "cmd.sketch.flatten_surface": "곡면 펼치기",
+    "help.sketch.flatten_surface": "평면, 원통면, 원뿔면 또는 한 방향으로 곧은 다른 면을 늘이지 않고 스케치에 펼칩니다. 곡선은 면을 따라 갱신됩니다. 판재에서 모양을 잘라내거나 라벨, 포장의 본으로 사용하세요.",
+    "ui.flatten_direction_tip": "스케치의 X 방향이 될, 면을 따라가는 모서리 또는 축. 비워 두면 면을 있는 그대로 스케치 위에 굴려 펼칩니다.",
+    "ui.flatten_face_tip": "펼칠 면. 클릭한 점은 스케치에서 제자리를 유지합니다.",
+    "ui.flatten_inside": "안쪽에서 보기",
+    "ui.flatten_inside_tip": "본체 안쪽에서 본 모습대로 면을 펼칩니다. 바깥쪽에서 본 모습의 거울상입니다.",
+    "ui.flatten_pick_direction": "방향으로 사용할 직선 모서리 또는 축을 선택하세요",
+    "ui.flatten_pick_face": "펼칠 면을 선택하세요",
+    "ui.sketch_link_source.flattened": "{body}의 펼친 면",
+    "ui.sketch_link_source.flattened_named": "펼친 면"
+  },
+  "vi": {
+    "cmd.sketch.flatten_surface": "Trải phẳng bề mặt",
+    "help.sketch.flatten_surface": "Trải một mặt phẳng, mặt trụ, mặt nón hoặc một mặt khác thẳng theo một hướng vào bản phác thảo mà không kéo giãn. Các đường cong đi theo mặt. Dùng chúng để cắt hình từ tấm, hoặc làm mẫu cho nhãn hay lớp bọc.",
+    "ui.flatten_direction_tip": "Một cạnh hoặc trục dọc theo mặt sẽ trở thành hướng X của bản phác thảo. Để trống để lăn mặt lên bản phác thảo theo đúng hướng hiện có.",
+    "ui.flatten_face_tip": "Mặt cần trải phẳng. Điểm bạn nhấp giữ nguyên vị trí trong bản phác thảo.",
+    "ui.flatten_inside": "Nhìn từ bên trong",
+    "ui.flatten_inside_tip": "Trải mặt như khi nhìn từ bên trong khối, là ảnh phản chiếu của hình nhìn từ bên ngoài.",
+    "ui.flatten_pick_direction": "Chọn một cạnh thẳng hoặc một trục làm hướng",
+    "ui.flatten_pick_face": "Chọn mặt cần trải phẳng",
+    "ui.sketch_link_source.flattened": "Mặt trải phẳng của {body}",
+    "ui.sketch_link_source.flattened_named": "Mặt trải phẳng"
+  },
+  "zh": {
+    "cmd.sketch.flatten_surface": "展平曲面",
+    "help.sketch.flatten_surface": "将平面、圆柱面、圆锥面或其他沿一个方向为直线的面无拉伸地展平到草图中。曲线随该面更新。可用于从板材上切割形状，或作为标签、包覆的样板。",
+    "ui.flatten_direction_tip": "沿该面的一条边或轴，将成为草图的 X 方向。留空则按原有方向将该面滚展到草图上。",
+    "ui.flatten_face_tip": "要展平的面。单击的点在草图中保持原位。",
+    "ui.flatten_inside": "从内侧看",
+    "ui.flatten_inside_tip": "按从实体内侧看到的样子展平该面，即从外侧看到的镜像。",
+    "ui.flatten_pick_direction": "请选择一条直边或一个轴作为方向",
+    "ui.flatten_pick_face": "请选择要展平的面",
+    "ui.sketch_link_source.flattened": "{body} 的展平面",
+    "ui.sketch_link_source.flattened_named": "展平面"
+  }
+}
