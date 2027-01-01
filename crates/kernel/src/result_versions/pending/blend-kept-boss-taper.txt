@@ -1,0 +1,1 @@
+blend: Fillet and Chamfer continue a kept boss with its exact common taper instead of a straight column; unsupported leans and continuations that do not close are refused

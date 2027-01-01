@@ -394,6 +394,242 @@ fn cone_pit_void() -> f64 {
     simpson(15.0, enters) + simpson(enters, leaves)
 }
 
+/// Volume of the continuation below `top`, outside a round of radius `round`. At height
+/// z the cone disc has radius r = `radius + slope (top - z)`. The plate starts at
+/// y = round - sqrt(round² - (z - top + round)²); the cone axis is `inset` from the
+/// front. The disc to the left of a chord at signed distance d from its centre has area
+/// r² acos(-d/r) + d sqrt(r²-d²). This is integrated by Simpson's rule, split at
+/// d = ±r so that neither circular-segment endpoint lies inside an integration span.
+/// All inputs are dimensions, independent of the kernel's result and its surfaces.
+fn cone_round_exposure(radius: f64, slope: f64, top: f64, round: f64, inset: f64) -> f64 {
+    let bottom = top - round;
+    let r = |z: f64| radius + slope * (top - z);
+    let d = |z: f64| {
+        let h = z - bottom;
+        round - det::sqrt((round * round - h * h).max(0.0)) - inset
+    };
+    let area = |z: f64| {
+        let (r, d) = (r(z), d(z));
+        if d <= -r {
+            0.0
+        } else if d >= r {
+            PI * r * r
+        } else {
+            r * r * det::acos(-d / r) + d * det::sqrt((r * r - d * d).max(0.0))
+        }
+    };
+    let mut cuts = vec![bottom, top];
+    for sign in [-1.0, 1.0] {
+        let f = |z: f64| d(z) + sign * r(z);
+        if f(bottom) * f(top) >= 0.0 {
+            continue;
+        }
+        let (mut lo, mut hi) = (bottom, top);
+        for _ in 0..100 {
+            let mid = 0.5 * (lo + hi);
+            if (f(mid) > 0.0) == (f(lo) > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        cuts.push(0.5 * (lo + hi));
+    }
+    cuts.sort_by(f64::total_cmp);
+    let mut volume = 0.0;
+    for (&a, &b) in cuts.iter().zip(cuts.iter().skip(1)) {
+        let spans = 20000;
+        let h = (b - a) / f64::from(spans);
+        let mut sum = area(a) + area(b);
+        for i in 1..spans {
+            sum += area(a + h * f64::from(i)) * if i & 1 == 1 { 4.0 } else { 2.0 };
+        }
+        volume += sum * h / 3.0;
+    }
+    volume
+}
+
+/// The reported plate, and its pin, joined either before or after the blend. The decimal
+/// top radius is used as supplied, so the slope is (0.5 - 0.0804391) / 6, very nearly tan 4°.
+fn tapered_pin_plate(
+    round: bool,
+    pin_first: bool,
+    square: bool,
+    top_radius: f64,
+) -> (f64, usize, usize) {
+    use solidcore::curve::composite_curve::OffsetCornerType;
+    use solidcore::curve::curve::Curve;
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::{create_taper_extrude_along, TaperExtrude};
+
+    let mut k = fork_kernel();
+    let mut plate = create_box(&mut k, Point3::new(-20.0, -10.0, 0.0), 40.0, 20.0, 8.0).unwrap();
+    let pin = if square {
+        let points = [
+            Point3::new(-0.5, -9.5, 6.5),
+            Point3::new(0.5, -9.5, 6.5),
+            Point3::new(0.5, -8.5, 6.5),
+            Point3::new(-0.5, -8.5, 6.5),
+        ];
+        let mut curves = Vec::new();
+        for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)).take(4) {
+            curves.push(Curve::from(create_line_segment(a, b).unwrap()));
+        }
+        let refs: Vec<_> = curves.iter().map(Some).collect();
+        let q = (0.5 - top_radius) / 6.0;
+        match create_taper_extrude_along(
+            &mut k,
+            &refs,
+            Vec3::Z,
+            6.0,
+            det::atan(q).to_degrees(),
+            3,
+            OffsetCornerType::CurveExtension,
+        )
+        .unwrap()
+        {
+            TaperExtrude::Solid(pin) => pin,
+            TaperExtrude::Refused(refusal) => panic!("square pin refused: {refusal:?}"),
+        }
+    } else {
+        create_cone(&mut k, Point3::new(0.0, -9.0, 6.5), 0.5, top_radius, 6.0).unwrap()
+    };
+    if pin_first {
+        plate = boolean_union(&mut k, plate, pin).unwrap();
+        let e = pick(&k, &plate, Point3::new(10.0, -10.0, 8.0));
+        fillet_edges(&mut k, &mut plate, &[e], 2.0, u32::from(round), 1, 1.0).unwrap();
+    } else {
+        let e = pick(&k, &plate, Point3::new(10.0, -10.0, 8.0));
+        fillet_edges(&mut k, &mut plate, &[e], 2.0, u32::from(round), 1, 1.0).unwrap();
+        plate = boolean_union(&mut k, plate, pin).unwrap();
+    }
+    assert!(solidcore::topology::brep::p2::is_manifold_solid(&plate).unwrap());
+    let lines = check_brep(&mut k, &mut plate, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(lines.is_empty(), "{lines:?}");
+    (
+        volume_of(&k, &mut plate),
+        plate.face_list().len(),
+        plate.edge_list().len(),
+    )
+}
+
+#[test]
+fn a_conical_pin_keeps_its_taper_beside_a_chamfer_or_fillet_in_either_order() {
+    let q: f64 = (0.5 - 0.0804391) / 6.0;
+    let r = 0.5 - 1.5 * q;
+    // Chamfer plane: z = 7 + Y, Y = y + 9. The virtual cone tip is H = 8 + r/q.
+    // Its volume above this plane is pi q² (H-7)³ / [3 (1-q²)^(3/2)]. Subtract
+    // the virtual cone above the actual top (radius 0.0804391). The plate loses
+    // 40 * 2²/2 = 80. This includes the tapered continuation, about 0.593 below z = 8.
+    let ellipse_scale = (1.0 - q * q) * det::sqrt(1.0 - q * q);
+    let oblique_cone = (r + q) * (r + q) * (r + q) / ellipse_scale;
+    let tip = 0.0804391_f64 * 0.0804391 * 0.0804391;
+    let chamfer = 6320.0 + PI / (3.0 * q) * (oblique_cone - tip);
+    // The fillet removes a 40 long spandrel of area (1-pi/4) 2². Add the
+    // frustum above the old top and the circular-segment integral below it.
+    let fillet = 6400.0 - 40.0 * spandrel(2.0)
+        + frustum(r, 0.0804391, 4.5)
+        + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
+    for (round, want) in [(false, chamfer), (true, fillet)] {
+        let before = tapered_pin_plate(round, true, false, 0.0804391);
+        let after = tapered_pin_plate(round, false, false, 0.0804391);
+        for (volume, faces, edges) in [before, after] {
+            assert_near_closed_form(volume, want);
+            // A chamfered/rounded box has seven faces and fifteen edges. Add
+            // the cone wall and cap, two closed rims and one seam edge.
+            assert_eq!((faces, edges), (9, 18));
+        }
+        assert_near_closed_form(before.0, after.0);
+    }
+}
+
+#[test]
+fn a_pin_widening_upward_keeps_its_shrinking_continuation_in_either_order() {
+    let top: f64 = 0.9195609;
+    let q = (0.5 - top) / 6.0;
+    let r = 0.5 - 1.5 * q;
+    // The same section integrals apply with negative q: the radius now decreases
+    // downward. At the sheet's bottom it remains above 0.46, before its apex.
+    let scale = (1.0 - q * q) * det::sqrt(1.0 - q * q);
+    let chamfer = 6320.0 + PI / (3.0 * q) * ((r + q) * (r + q) * (r + q) / scale - top * top * top);
+    let fillet = 6400.0 - 40.0 * spandrel(2.0)
+        + frustum(r, top, 4.5)
+        + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
+    for (round, want) in [(false, chamfer), (true, fillet)] {
+        let before = tapered_pin_plate(round, true, false, top);
+        let after = tapered_pin_plate(round, false, false, top);
+        for (volume, faces, edges) in [before, after] {
+            assert_near_closed_form(volume, want);
+            assert_eq!((faces, edges), (9, 18));
+        }
+        assert_near_closed_form(before.0, after.0);
+    }
+}
+
+#[test]
+fn four_drafted_sides_keep_their_taper_beside_a_chamfer_in_either_order() {
+    let q: f64 = (0.5 - 0.0804391) / 6.0;
+    let r = 0.5 - 1.5 * q;
+    // A square pyramid with half-side q(H-z), above z = 7+Y: integrate
+    // 2qh * min(2qh, H-7-(1-q)h) over h = H-z. The limits where a side meets
+    // the plane are h = (H-7)/(1±q), giving 4q²(H-7)³/[3(1-q²)²].
+    // Subtract the pyramid above the actual top, and add the chamfered plate.
+    let scale = (1.0 - q * q) * (1.0 - q * q);
+    let oblique_pyramid = (r + q) * (r + q) * (r + q) / scale;
+    let tip = 0.0804391_f64 * 0.0804391 * 0.0804391;
+    let want = 6320.0 + 4.0 / (3.0 * q) * (oblique_pyramid - tip);
+    let before = tapered_pin_plate(false, true, true, 0.0804391);
+    let after = tapered_pin_plate(false, false, true, 0.0804391);
+    for (volume, faces, edges) in [before, after] {
+        assert_near_closed_form(volume, want);
+        // Seven plate faces plus four walls and a cap; fifteen plate edges plus
+        // four at the foot, four at the top and four joining them.
+        assert_eq!((faces, edges), (12, 27));
+    }
+    assert_near_closed_form(before.0, after.0);
+}
+
+#[test]
+fn an_oblique_pin_is_refused_only_when_the_band_reaches_it() {
+    use solidcore::error::blend::{BlendFailure, KeepStop};
+    use solidcore::error::Reason;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+
+    let angle = 4.0_f64.to_radians();
+    for (y, reaches) in [(-9.0, true), (0.0, false)] {
+        let mut k = fork_kernel();
+        let plate = create_box(&mut k, Point3::new(-20.0, -10.0, 0.0), 40.0, 20.0, 8.0).unwrap();
+        let axis = Axis2Placement::new(
+            Point3::new(0.0, y, 6.5),
+            Vec3::new(det::cos(angle), 0.0, -det::sin(angle)),
+            Vec3::Y,
+        );
+        let pin = create_cylinder_on(&mut k, &axis, 0.5, 6.0).unwrap();
+        let mut body = boolean_union(&mut k, plate, pin).unwrap();
+        let volume = volume_of(&k, &mut body);
+        let e = pick(&k, &body, Point3::new(10.0, -10.0, 8.0));
+        let result = fillet_edges(&mut k, &mut body, &[e], 2.0, 0, 1, 1.0);
+        if reaches {
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    error.root_cause().failure().map(|failure| &failure.reason),
+                    Some(Reason::Blend(BlendFailure::KeptFeatureNotBuilt(
+                        KeepStop::WallsNotUpright
+                    )))
+                ),
+                "{error}"
+            );
+            assert_near_closed_form(volume_of(&k, &mut body), volume);
+        } else {
+            result.unwrap();
+            assert_near_closed_form(volume_of(&k, &mut body), volume - 80.0);
+        }
+    }
+}
+
 /// The block less its round r 8, with no feature.
 fn rounded_r8() -> f64 {
     24000.0 - 40.0 * spandrel(8.0)
@@ -506,7 +742,7 @@ fn prisms_keep_their_pinned_volumes() {
 fn transposed_pins_lie_within_their_sums_rounding_of_the_references() {
     // (feature, pinned volume, main's pin before WR-729, 70-digit reference, its nearest
     // double, faces)
-    let pins: [(Feature, f64, f64, &str, f64, usize); 3] = [
+    let pins: [(Feature, f64, f64, &str, f64, usize); 2] = [
         (
             cylinder_boss,
             23528.165493405155,
@@ -514,14 +750,6 @@ fn transposed_pins_lie_within_their_sums_rounding_of_the_references() {
             "23528.1654934051575356764322355",
             23528.16549340516,
             9,
-        ),
-        (
-            cone_boss,
-            23501.985554625244,
-            23501.985554625244,
-            "23501.9855546252425920225768740",
-            23501.985554625244,
-            11,
         ),
         (
             cone_pit,
@@ -553,15 +781,16 @@ fn transposed_pins_lie_within_their_sums_rounding_of_the_references() {
     }
 }
 
-/// Walls that lean: kept as the fork keeps them, the boss's with no refusal.
+/// The cone stays conical below the old top. Its horizontal section there has radius
+/// 2 + (20 - z) / 5, not 2. Integrate the circular segment in front of the round's
+/// boundary y = 8 - sqrt(64 - (z - 12)^2), then add the frustum above z = 20.
 #[test]
 fn cones_keep_their_pinned_volumes() {
-    // the boss's footprint (radius 2) swept down to the round, as keep features continues a
-    // boss's walls along the top's normal
-    let v = assert_pinned(cone_boss, 8.0, 23501.985588609361, 23501.985554625244, 11);
+    let (v, faces) = rounded_with(cone_boss, 8.0).unwrap();
+    assert_eq!(faces, 9); // seven plate faces, the cone wall and its cap
     assert_near_closed_form(
         v,
-        rounded_r8() + frustum(2.0, 1.0, 5.0) + column_under_footprint(),
+        rounded_r8() + frustum(2.0, 1.0, 5.0) + cone_round_exposure(2.0, 0.2, 20.0, 8.0, 4.0),
     );
     let v = assert_pinned(cone_pit, 8.0, 23427.54088905338, 23427.54082790698, 9);
     assert_near_closed_form(v, rounded_r8() - cone_pit_void());
@@ -595,10 +824,12 @@ fn cone_pit_volume_at_the_default_accuracy_is_converged() {
     );
 }
 
-/// A boss's walls count as upright within the fillet's angular tolerance: at 19 degrees off they
-/// are carried down, at 30 and 45 the round is refused, as the fork.
+/// These are uniform tapers, not oblique pins. At the front rail (y = 0, z = 12)
+/// their extrapolated radii are 2 + 8 / h, larger than the axis's distance 4 from the
+/// front. Their creases therefore leave the round through its front rail instead of
+/// closing around the pin. A straight column hid this loss for the 19 degree case.
 #[test]
-fn a_boss_leaning_past_the_angular_tolerance_is_refused_as_the_fork() {
+fn a_taper_whose_continuation_leaves_the_front_rail_is_refused() {
     fn lean_19(k: &mut Kernel, block: Brep) -> Result<Brep> {
         let c = create_cone(k, Point3::new(20.0, 4.0, 20.0), 2.0, 1.0, 2.9)?;
         boolean_union(k, block, c)
@@ -611,13 +842,7 @@ fn a_boss_leaning_past_the_angular_tolerance_is_refused_as_the_fork() {
         let c = create_cone(k, Point3::new(20.0, 4.0, 20.0), 2.0, 1.0, 1.0)?;
         boolean_union(k, block, c)
     }
-    // its footprint swept down to the round, as the cone boss's
-    let v = assert_pinned(lean_19, 8.0, 23486.591790262424, 23486.59175062265, 11);
-    assert_near_closed_form(
-        v,
-        rounded_r8() + frustum(2.0, 1.0, 2.9) + column_under_footprint(),
-    );
-    for steep in [lean_30 as Feature, lean_45] {
+    for steep in [lean_19 as Feature, lean_30, lean_45] {
         assert!(rounded_with(steep, 8.0).is_err());
     }
 }
