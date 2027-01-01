@@ -1866,13 +1866,6 @@ mod tests {
         [ivl.min(), ivl.max()].map(|t| gen.evaluate_point(k, t).unwrap())
     }
 
-    /// tangency-labs/solidcore#973: a surface of revolution about +z through the origin
-    /// whose generator (in the x-z plane, from the axis at z = -1 out to (4, 0, -5)) lies
-    /// below the frame's origin. Offset to one side, the generator crosses the axis below
-    /// the origin too: upstream's axis segment, which runs from the origin along +z only,
-    /// misses the crossing, and the offset generator is left reaching past the axis (a
-    /// negative radius). The axis segment spans the offset on both sides of the origin, so
-    /// it is cut at the axis (WR-343).
     /// #42739: [`SurfOfRevolution::generator_behind_axis`] read towards +x on surfaces about +z
     /// whose generators, in the x-z plane, are (i) the cubic Bézier (1, 0, 0), (-1, 0, 1),
     /// (-1, 0, 2), (1, 0, 3), whose x is 1 - 6t(1 - t), crossing the axis at
@@ -1941,6 +1934,13 @@ mod tests {
         assert!(behind(&[[0.0, 0.0, 0.0], [2.0, 0.0, 3.0]]).is_empty());
     }
 
+    /// tangency-labs/solidcore#973: a surface of revolution about +z through the origin
+    /// whose generator (in the x-z plane, from the axis at z = -1 out to (4, 0, -5)) lies
+    /// below the frame's origin. Offset to one side, the generator crosses the axis below
+    /// the origin too: upstream's axis segment, which runs from the origin along +z only,
+    /// misses the crossing, and the offset generator is left reaching past the axis (a
+    /// negative radius). The axis segment spans the offset on both sides of the origin, so
+    /// it is cut at the axis (WR-343).
     #[test]
     fn issue_973_offset_cut_at_axis_below_origin() {
         let gen = Curve::from(BSplineCurve::from_nurb(

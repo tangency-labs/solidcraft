@@ -5883,11 +5883,6 @@ fn removed_faces_edgeuses(result: &Brep, faces: &[FaceId]) -> Result<BTreeSet<Ed
     Ok(gone)
 }
 
-/// Every [`ids::OFFSET_ROLE`] on the faces of `b` removed.
-///
-/// # Errors
-///
-/// Those of the attribute store.
 /// Not upstream (#42739): tags each face of `offset` in `revolved`
 /// ([`OffsetExecutive::revolved_offset_sources`]) with [`ids::OFFSET_REVOLVED_SOURCE`], its
 /// index there, with `Behavior::Copy`, so every face the merge leaves of it carries it.
@@ -5964,6 +5959,11 @@ pub(super) fn clear_revolved_sources(
     Ok(())
 }
 
+/// Every [`ids::OFFSET_ROLE`] on the faces of `b` removed.
+///
+/// # Errors
+///
+/// Those of the attribute store.
 fn clear_offset_roles(b: &mut Brep) -> Result<()> {
     for f in b.face_list().to_vec() {
         let e = EntityRef::Face(f);

@@ -11150,10 +11150,6 @@ mod tests {
         sheet
     }
 
-    /// tangency-labs/solidcore#978: thickening a sheet makes one side wall per lamina
-    /// edge, so where two consecutive boundary edges lie on one line their walls are two
-    /// faces on one plane. With the opt-in they come back as one face: two squares side
-    /// by side thickened 1 give 8 faces (2 sheet, 2 offset, 4 walls) instead of 10; the
     /// #42739: the tag naming a revolved face's sources is carried to both faces a split of the
     /// face leaves (as the merge splits a face, [`AttributeStore::split`]), read back from each
     /// with the sources it names, and removed from every face.
@@ -11195,6 +11191,10 @@ mod tests {
         }
     }
 
+    /// tangency-labs/solidcore#978: thickening a sheet makes one side wall per lamina
+    /// edge, so where two consecutive boundary edges lie on one line their walls are two
+    /// faces on one plane. With the opt-in they come back as one face: two squares side
+    /// by side thickened 1 give 8 faces (2 sheet, 2 offset, 4 walls) instead of 10; the
     /// sheet's own split stays.
     #[test]
     fn issue_978_thickened_sheet_coplanar_walls_are_one_face() {
