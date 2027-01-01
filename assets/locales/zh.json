@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "在轮廓内单击时也选择其中的形状",
   "prefs.region_pick_takes_holes_note": "适用于变换、移动/复制、缩放、镜像和草图阵列。关闭时：在两个嵌套矩形之间单击只选择外侧矩形；在内侧矩形内单击可将其一并选择。",
   "prefs.remember_dialog_values": "记住命令对话框的值",
-  "prefs.remember_dialog_values.help": "默认关闭。开启后，命令成功执行后，在关闭 SolidCraft 前，下次打开同一命令时会重用其安全的值和选项。",
+  "prefs.remember_dialog_values.help": "开启后，命令成功执行后，在关闭 SolidCraft 前，下次打开同一命令时会重用其安全的值和选项。",
   "prefs.remember_stand_up": "记住已打开文件的摆正选择",
   "prefs.remember_stand_up_note": "再次打开未更改的文件时应用相同的摆正选择。关闭后每次都会询问。",
   "prefs.render_legacy_image_defaults": "使用以前的渲染图像默认值",

@@ -10699,6 +10699,9 @@ fn same_command(a: &Kind, b: &Kind) -> bool {
 
 /// Dialog values that are safe to reuse; picks and document-specific editors are excluded.
 fn rememberable(kind: &Kind) -> bool {
+    if let Kind::Gear(gear) = kind {
+        return gear.component.is_none();
+    }
     matches!(
         kind,
         Kind::Mirror
@@ -10710,6 +10713,11 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Loft { .. }
             | Kind::Sweep { .. }
             | Kind::MeshConvert { .. }
+            | Kind::MeshReduce { .. }
+            | Kind::FingerJoint { .. }
+            | Kind::Pulley(_)
+            | Kind::Gusset(_)
+            | Kind::FramePlate(_)
             | Kind::MeshSectionStack { .. }
             | Kind::Construct { .. }
             | Kind::PathPlane { .. }
@@ -10727,6 +10735,8 @@ fn rememberable(kind: &Kind) -> bool {
             | Kind::Shell { .. }
             | Kind::Dome { .. }
             | Kind::VertexChamfer { .. }
+            | Kind::PartingDraft { .. }
+            | Kind::TangentPlane { .. }
             | Kind::Draft { .. }
             | Kind::OffsetPlane { .. }
             | Kind::AnglePlane { .. }
@@ -10846,6 +10856,12 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         return;
     }
     let Some(last) = app.remembered_commands.iter().find(|entry| same_command(&entry.kind, &dialog.kind)) else { return };
+    // Split names and the method depend on the new body and parting plane.
+    if let (Kind::PartingDraft { angle, angle2, .. }, Kind::PartingDraft { angle: previous, angle2: second, .. }) = (&mut dialog.kind, &last.kind) {
+        angle.clone_from(previous);
+        angle2.clone_from(second);
+        return;
+    }
     let mut next = last.kind.clone();
     // A length typed without a unit keeps its size where the design reads another one. This comes
     // first: what the match below takes from the new dialog is already in this design's unit.

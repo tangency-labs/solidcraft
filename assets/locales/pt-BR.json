@@ -4649,7 +4649,7 @@
   "prefs.region_pick_takes_holes": "Um clique dentro de um perfil também escolhe as formas dentro dele",
   "prefs.region_pick_takes_holes_note": "Para Transformar, Mover/Copiar, Dimensionar, Espelhar e os padrões de esboço. Desligado: um clique entre dois retângulos aninhados escolhe o retângulo externo sozinho; clique dentro do retângulo interno para escolhê-lo também.",
   "prefs.remember_dialog_values": "Lembrar valores das caixas de diálogo de comandos",
-  "prefs.remember_dialog_values.help": "Desativado por padrão. Quando ativado, depois que um comando dá certo, seus valores e opções seguros são reutilizados na próxima vez que você abrir o mesmo comando, até o SolidCraft fechar.",
+  "prefs.remember_dialog_values.help": "Quando ativado, depois que um comando dá certo, seus valores e opções seguros são reutilizados na próxima vez que você abrir o mesmo comando, até o SolidCraft fechar.",
   "prefs.remember_stand_up": "Memorizar respostas de colocar em pé para arquivos que abri",
   "prefs.remember_stand_up_note": "Aplicar a mesma resposta de colocar em pé quando um arquivo inalterado abre de novo. Desligado para perguntar cada vez.",
   "prefs.remember_toolbar_tab": "Lembrar a aba da barra de ferramentas de cada projeto",

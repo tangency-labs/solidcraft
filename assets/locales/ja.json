@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "プロファイル内のクリックで内側の形状も選択する",
   "prefs.region_pick_takes_holes_note": "変換、移動/コピー、尺度、ミラー、スケッチパターンに適用されます。オフ: 入れ子になった2つの長方形の間をクリックすると外側の長方形だけを選択します。内側の長方形も選択するには、その内側をクリックします。",
   "prefs.remember_dialog_values": "コマンドダイアログの値を記憶",
-  "prefs.remember_dialog_values.help": "既定ではオフです。オンにすると、コマンドが成功した後、SolidCraft を閉じるまで、同じコマンドを次に開いたときに安全な値とオプションを再利用します。",
+  "prefs.remember_dialog_values.help": "オンにすると、コマンドが成功した後、SolidCraft を閉じるまで、同じコマンドを次に開いたときに安全な値とオプションを再利用します。",
   "prefs.remember_stand_up": "開いたファイルの正立に関する回答を記憶する",
   "prefs.remember_stand_up_note": "変更されていないファイルを再び開くと、同じ正立の回答を適用します。オフにすると毎回確認します。",
   "prefs.render_legacy_image_defaults": "以前のレンダー画像の既定値を使用",

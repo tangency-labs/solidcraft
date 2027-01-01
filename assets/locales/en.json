@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "A click inside a profile also picks the shapes inside it",
   "prefs.region_pick_takes_holes_note": "For Transform, Move/Copy, Scale, Mirror and the sketch patterns. Off: a click between two nested rectangles picks the outer rectangle alone; click inside the inner rectangle to pick it too.",
   "prefs.remember_dialog_values": "Remember command dialog values",
-  "prefs.remember_dialog_values.help": "Off by default. When on, after a command succeeds, its safe values and options are reused the next time you open the same command, until SolidCraft closes.",
+  "prefs.remember_dialog_values.help": "When on, after a command succeeds, its safe values and options are reused the next time you open the same command, until SolidCraft closes.",
   "prefs.remember_stand_up": "Remember stand-up answers for files I've opened",
   "prefs.remember_stand_up_note": "Apply the same stand-up answer when an unchanged file opens again. Turn off to ask each time.",
   "prefs.render_legacy_image_defaults": "Use previous Render image defaults",

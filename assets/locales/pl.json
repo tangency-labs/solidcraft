@@ -3568,7 +3568,7 @@
   "prefs.project_options_dialog": "Okno opcji rzutowania",
   "prefs.project_options_dialog_note": "Włączone: przed rzutowaniem wybierz opcję Geometria lub Bryły oraz Powiązanie rzutu. Wyłączone: zachowaj poprzedni sposób bezpośredniego wybierania.",
   "prefs.remember_dialog_values": "Zapamiętuj wartości okien poleceń",
-  "prefs.remember_dialog_values.help": "Domyślnie wyłączone. Gdy włączone, po udanym poleceniu jego bezpieczne wartości i opcje są używane ponownie przy następnym otwarciu tego samego polecenia, aż do zamknięcia SolidCraft.",
+  "prefs.remember_dialog_values.help": "Gdy włączone, po udanym poleceniu jego bezpieczne wartości i opcje są używane ponownie przy następnym otwarciu tego samego polecenia, aż do zamknięcia SolidCraft.",
   "prefs.remember_stand_up": "Zapamiętuj odpowiedzi na pytanie o postawienie modelu dla otwartych plików",
   "prefs.remember_stand_up_note": "Stosuj tę samą odpowiedź, gdy niezmieniony plik zostanie otwarty ponownie. Wyłącz, aby pytać za każdym razem.",
   "prefs.render_legacy_image_defaults": "Używaj poprzednich ustawień domyślnych obrazu renderowania",

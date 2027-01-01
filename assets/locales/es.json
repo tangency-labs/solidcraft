@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Un clic dentro de un perfil también selecciona las formas dentro de él",
   "prefs.region_pick_takes_holes_note": "Para Transformar, Mover/Copiar, Escalar, Espejar y los patrones de boceto. Desactivado: un clic entre dos rectángulos anidados selecciona el rectángulo exterior solo; haz clic dentro del rectángulo interior para seleccionarlo también.",
   "prefs.remember_dialog_values": "Recordar los valores de los diálogos de comando",
-  "prefs.remember_dialog_values.help": "Desactivado de forma predeterminada. Si se activa, cuando un comando termina correctamente, sus valores y opciones seguros se reutilizan la próxima vez que abras el mismo comando, hasta que se cierre SolidCraft.",
+  "prefs.remember_dialog_values.help": "Si se activa, cuando un comando termina correctamente, sus valores y opciones seguros se reutilizan la próxima vez que abras el mismo comando, hasta que se cierre SolidCraft.",
   "prefs.remember_stand_up": "Recordar las respuestas de apertura para los archivos que he abierto",
   "prefs.remember_stand_up_note": "Aplica la misma respuesta de apertura cuando se vuelve a abrir un archivo sin cambios. Desactívalo para preguntar cada vez.",
   "prefs.render_legacy_image_defaults": "Usar los valores de imagen anteriores de Render",

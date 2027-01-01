@@ -829,9 +829,30 @@ fn applying_a_hole_clears_the_inactive_placement_for_the_next_hole() {
 }
 
 #[test]
-fn command_dialog_value_memory_is_off_by_default_and_resets_each_time() {
+fn command_dialog_value_memory_keeps_angles_by_command() {
     let mut h = Harness::new();
-    assert!(!h.app.preferences.remember_dialog_values);
+    let commands = [("solid.draft", "7 deg"), ("solid.parting_draft", "12 deg"), ("construct.plane.tangent", "24 deg")];
+    for (id, value) in commands {
+        let mut d = Dialog::for_command(&h.app, id).unwrap();
+        match &mut d.kind {
+            Kind::Draft { angle, .. } | Kind::PartingDraft { angle, .. } | Kind::TangentPlane { angle } => *angle = value.into(),
+            _ => panic!("unexpected dialog for {id}"),
+        }
+        remember(&mut h.app, &d);
+    }
+    for (id, value) in commands {
+        let d = Dialog::for_command(&h.app, id).unwrap();
+        match &d.kind {
+            Kind::Draft { angle, .. } | Kind::PartingDraft { angle, .. } | Kind::TangentPlane { angle } => assert_eq!(angle, value),
+            _ => panic!("unexpected dialog for {id}"),
+        }
+    }
+}
+
+#[test]
+fn command_dialog_value_memory_resets_each_time_when_disabled() {
+    let mut h = Harness::new();
+    h.app.preferences.remember_dialog_values = false;
     let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
     if let Kind::PatternRect { count, .. } = &mut pattern.kind {
         *count = "7".into();
@@ -847,7 +868,7 @@ fn command_dialog_value_memory_is_off_by_default_and_resets_each_time() {
 #[test]
 fn new_fillet_opens_at_the_last_applied_radius_without_remember_dialog_values() {
     let mut h = Harness::new();
-    assert!(!h.app.preferences.remember_dialog_values);
+    h.app.preferences.remember_dialog_values = false;
     let first = Dialog::for_command(&h.app, "solid.fillet").unwrap();
     let Kind::Fillet { radius, chamfer: false, .. } = &first.kind else { panic!("a fillet dialog") };
     let shipped = radius.clone();

@@ -6593,18 +6593,18 @@ mod tests {
     }
 
     #[test]
-    fn command_dialog_value_memory_defaults_off_persists_and_resets() {
-        assert!(!Prefs::default().remember_dialog_values);
+    fn command_dialog_value_memory_defaults_on_persists_and_resets() {
+        assert!(Prefs::default().remember_dialog_values);
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        assert!(!app.preferences.remember_dialog_values);
-        app.preferences.remember_dialog_values = true;
-        assert_eq!(serde_json::to_value(&app.preferences).unwrap()["remember_dialog_values"], true);
+        assert!(app.preferences.remember_dialog_values);
+        app.preferences.remember_dialog_values = false;
+        assert_eq!(serde_json::to_value(&app.preferences).unwrap()["remember_dialog_values"], false);
 
         let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
         restored.load_prefs(&app.prefs());
-        assert!(restored.preferences.remember_dialog_values);
+        assert!(!restored.preferences.remember_dialog_values);
         reset_preferences(&mut app.preferences, PAGE_TOOLS);
-        assert!(!app.preferences.remember_dialog_values);
+        assert!(app.preferences.remember_dialog_values);
     }
 
     #[test]

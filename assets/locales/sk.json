@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Kliknutím do profilu vybrať aj tvary v jeho vnútri",
   "prefs.region_pick_takes_holes_note": "Platí pre transformáciu, presun alebo kopírovanie, zmenu mierky, zrkadlenie a polia náčrtu. Pri vypnutí kliknutím medzi dva vnorené obdĺžniky vyberiete iba vonkajší. Vnútorný pridáte kliknutím doň.",
   "prefs.remember_dialog_values": "Zapamätať si hodnoty dialógov príkazov",
-  "prefs.remember_dialog_values.help": "Predvolene vypnuté. Po zapnutí sa bezpečne použiteľné hodnoty a možnosti úspešného príkazu znova použijú pri jeho ďalšom otvorení až do zatvorenia aplikácie SolidCraft.",
+  "prefs.remember_dialog_values.help": "Po zapnutí sa bezpečne použiteľné hodnoty a možnosti úspešného príkazu znova použijú pri jeho ďalšom otvorení až do zatvorenia aplikácie SolidCraft.",
   "prefs.remember_stand_up": "Zapamätať si voľbu zvislej orientácie otvorených súborov",
   "prefs.remember_stand_up_note": "Pri opätovnom otvorení nezmeneného súboru použiť rovnakú voľbu zvislej orientácie. Pri vypnutí sa aplikácia opýta zakaždým.",
   "prefs.render_legacy_image_defaults": "Použiť predchádzajúce predvolené nastavenia renderovania obrázka",

@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Klikšķis profila iekšpusē atlasa arī formas tā iekšpusē",
   "prefs.region_pick_takes_holes_note": "Komandām Transformēt, Pārvietot/kopēt, Mērogot, Spoguļot un skices masīviem. Izslēgts: klikšķis starp diviem ligzdotiem taisnstūriem atlasa tikai ārējo taisnstūri; noklikšķiniet iekšējā taisnstūra iekšpusē, lai atlasītu arī to.",
   "prefs.remember_dialog_values": "Atcerēties komandu dialogu vērtības",
-  "prefs.remember_dialog_values.help": "Pēc noklusējuma izslēgts. Ja ieslēgts, pēc veiksmīgas komandas izpildes tās drošās vērtības un opcijas tiek izmantotas atkārtoti, kad nākamreiz atverat to pašu komandu, līdz SolidCraft tiek aizvērts.",
+  "prefs.remember_dialog_values.help": "Ja ieslēgts, pēc veiksmīgas komandas izpildes tās drošās vērtības un opcijas tiek izmantotas atkārtoti, kad nākamreiz atverat to pašu komandu, līdz SolidCraft tiek aizvērts.",
   "prefs.remember_stand_up": "Atcerēties pastatīšanas stāvus atbildes jau atvērtiem failiem",
   "prefs.remember_stand_up_note": "Piemērot to pašu pastatīšanas stāvus atbildi, kad nemainīts fails tiek atvērts atkārtoti. Izslēdziet, lai jautātu katru reizi.",
   "prefs.render_legacy_image_defaults": "Izmantot iepriekšējos renderēšanas attēla noklusējumus",

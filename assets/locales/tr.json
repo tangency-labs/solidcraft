@@ -4621,7 +4621,7 @@
   "prefs.region_pick_takes_holes": "Bir profil içindeki tıklama, içindeki şekilleri de seçer",
   "prefs.region_pick_takes_holes_note": "Dönüştür, Taşı/Kopyala, Ölçekle, Aynala ve eskiz desenleri için. Kapalı: iç içe iki dikdörtgen arasındaki bir tıklama yalnızca dış dikdörtgeni seçer; iç dikdörtgeni de seçmek için içine tıklayın.",
   "prefs.remember_dialog_values": "Komut iletişim kutusu değerlerini hatırla",
-  "prefs.remember_dialog_values.help": "Varsayılan olarak kapalıdır. Açıkken, bir komut başarılı olduktan sonra güvenli değerleri ve seçenekleri, SolidCraft kapanana kadar aynı komutu bir sonraki açışınızda yeniden kullanılır.",
+  "prefs.remember_dialog_values.help": "Açıkken, bir komut başarılı olduktan sonra güvenli değerleri ve seçenekleri, SolidCraft kapanana kadar aynı komutu bir sonraki açışınızda yeniden kullanılır.",
   "prefs.remember_stand_up": "Açtığım dosyalar için dikleştirme yanıtlarını hatırla",
   "prefs.remember_stand_up_note": "Değişmemiş bir dosya yeniden açıldığında aynı dikleştirme yanıtını uygular. Her seferinde sorulması için kapatın.",
   "prefs.render_legacy_image_defaults": "Önceki Render görüntü varsayılanlarını kullan",

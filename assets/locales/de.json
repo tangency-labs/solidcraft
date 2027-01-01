@@ -4569,7 +4569,7 @@
   "prefs.region_pick_takes_holes": "Ein Klick in ein Profil wählt auch die Formen darin",
   "prefs.region_pick_takes_holes_note": "Für Transformieren, Verschieben/Kopieren, Skalieren, Spiegeln und die Skizzenmuster. Aus: Ein Klick zwischen zwei verschachtelte Rechtecke wählt nur das äußere Rechteck; ein Klick in das innere Rechteck wählt es dazu.",
   "prefs.remember_dialog_values": "Befehlsdialogwerte merken",
-  "prefs.remember_dialog_values.help": "Standardmäßig aus. Wenn aktiviert, werden nach erfolgreicher Ausführung eines Befehls seine sicheren Werte und Optionen beim nächsten Öffnen desselben Befehls wiederverwendet, bis SolidCraft geschlossen wird.",
+  "prefs.remember_dialog_values.help": "Wenn aktiviert, werden nach erfolgreicher Ausführung eines Befehls seine sicheren Werte und Optionen beim nächsten Öffnen desselben Befehls wiederverwendet, bis SolidCraft geschlossen wird.",
   "prefs.remember_stand_up": "Antworten zum Aufrichten für bereits geöffnete Dateien merken",
   "prefs.remember_stand_up_note": "Beim erneuten Öffnen einer unveränderten Datei dieselbe Antwort zum Aufrichten anwenden. Ausschalten, um jedes Mal nachzufragen.",
   "prefs.render_legacy_image_defaults": "Bisherige Render-Bildvorgaben verwenden",

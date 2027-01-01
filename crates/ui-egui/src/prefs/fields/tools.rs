@@ -82,8 +82,8 @@ macro_rules! tools_preferences {
             /// Fit is then placed by its click only, as before, and its Position input takes faces only; an
             /// Emboss by its fields; a primitive by its fields, its inputs or the selection it opened with.
             placement_handles: bool = false, PAGE_TOOLS => check_tr("ui.placement_handles");
-            /// Reuse a command's safe values and options after it succeeds, until the app closes. Off by default: each dialog opens with its usual defaults.
-            remember_dialog_values: bool = false, PAGE_TOOLS => check_id_help("prefs.remember_dialog_values", "prefs.remember_dialog_values.help");
+            /// Reuse a command's safe values and options after it succeeds, until the app closes. Turn off to start each dialog with its usual defaults.
+            remember_dialog_values: bool = true, PAGE_TOOLS => check_id_help("prefs.remember_dialog_values", "prefs.remember_dialog_values.help");
             /// Section Analysis turns each plane picked for a new cut so the cut face is in sight (#30096).
             /// Off (the default): the cut keeps the side against the plane's normal, as before. Switched in
             /// the tool's Options section, never in Preferences; remembered between uses.

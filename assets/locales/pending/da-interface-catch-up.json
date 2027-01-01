@@ -2517,7 +2517,7 @@
     "prefs.region_pick_takes_holes": "Et klik inde i en profil vælger også figurerne inden i den",
     "prefs.region_pick_takes_holes_note": "Gælder Transformation, Flyt/kopiér, Skalering, Spejling og skitsemønstre. Slået fra: Et klik mellem to indlejrede rektangler vælger kun det yderste. Klik inde i det inderste for også at vælge det.",
     "prefs.remember_dialog_values": "Husk værdier i kommandodialoger",
-    "prefs.remember_dialog_values.help": "Som standard slået fra. Når indstillingen er slået til, genbruges sikre værdier og indstillinger fra en gennemført kommando, næste gang du åbner samme kommando, indtil SolidCraft lukkes.",
+    "prefs.remember_dialog_values.help": "Når indstillingen er slået til, genbruges sikre værdier og indstillinger fra en gennemført kommando, næste gang du åbner samme kommando, indtil SolidCraft lukkes.",
     "prefs.remember_stand_up": "Husk svar om opretning af filer, jeg har åbnet",
     "prefs.remember_stand_up_note": "Brug samme svar om opretning, når en uændret fil åbnes igen. Slå fra for at spørge hver gang.",
     "prefs.remember_toolbar_tab": "Husk hvert designs værktøjslinjefane",

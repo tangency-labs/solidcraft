@@ -3290,7 +3290,7 @@
   "prefs.project_options_dialog": "Project 選項對話框",
   "prefs.project_options_dialog_note": "開啟：投影前選擇“幾何體”或“實體”以及“投影鏈接”。關閉：保留原有的直接選擇工作流。",
   "prefs.remember_dialog_values": "記住命令對話框的值",
-  "prefs.remember_dialog_values.help": "預設關閉。開啟後，命令成功執行後，在關閉 SolidCraft 前，下次開啟同一命令時會重用其安全的值和選項。",
+  "prefs.remember_dialog_values.help": "開啟後，命令成功執行後，在關閉 SolidCraft 前，下次開啟同一命令時會重用其安全的值和選項。",
   "prefs.remember_stand_up": "記住已開啟檔案的擺正選擇",
   "prefs.remember_stand_up_note": "再次開啟未更改的檔案時應用相同的擺正選擇。關閉後每次都會詢問。",
   "prefs.render_legacy_image_defaults": "使用以前的算圖圖像預設值",
