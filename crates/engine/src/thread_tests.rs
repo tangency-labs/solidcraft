@@ -7786,6 +7786,42 @@ fn offset_face_moves_a_flank_whose_last_edge_is_half_a_turn() {
     }
 }
 
+/// A flank of a rod's thread of few turns, M64x6 and 31.306 long, offset and then carried along the
+/// axis twice, there and part of the way back. A flank winds several turns and meets the rod's end on
+/// each; the second move was refused, as the search for its edge there went from one turn to another.
+/// The same on the left-hand thread, which is its mirror image and so has the same volumes.
+///
+/// By hand, as in [`offset_face_moves_a_threads_flanks_a_second_time`] for one flank and, for the moves,
+/// as in [`move_face_carries_a_flank_that_offset_face_moved`]: 89688.024 563 as made, 267.482 276 less
+/// offset by -0.0716, then `pi (R^2 - R1^2) h / P = 3234.086 085` for each millimetre along the axis.
+#[test]
+fn move_face_carries_an_offset_flank_of_a_rod_there_and_back() {
+    for designation in ["M64x6", "M64x6 LH"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 32, "height": 31.306, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [32, 0, 15.653], "designation": designation, "modeled": true}));
+        let made = exact_volume(&s, "Rod");
+        assert!((made - 89_688.024_563).abs() < 1e-8 * made, "{designation}: {made}");
+        let flank = |s: &Session| {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        let picked = flank(&s);
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [picked], "distance": -0.0716}));
+        let got = exact_volume(&s, "Rod");
+        assert!((got - 89_420.542_286).abs() < 1e-8 * got, "{designation}, offset: {got}");
+        for (rise, want) in [(-0.1815, 88_833.555_662), (0.0629, 89_036.979_677)] {
+            let picked = flank(&s);
+            run(&mut s, "solid.transform_face", json!({"body": "Rod", "face": picked, "translate": [0, 0, rise]}));
+            let got = exact_volume(&s, "Rod");
+            assert!((got - want).abs() < 1e-7 * want, "{designation}, moved by {rise}: {got} for {want}");
+        }
+        assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{designation}: {:?}", s.model.results);
+    }
+}
+
 /// Move Face takes a thread's flank along the axis after Offset Face has moved it. The offset flank
 /// keeps its exact definition, and the move was refused with "the screw offset's adjacent supports do
 /// not have a certified reach", as the thread's two flanks then turn about origins that differ.
