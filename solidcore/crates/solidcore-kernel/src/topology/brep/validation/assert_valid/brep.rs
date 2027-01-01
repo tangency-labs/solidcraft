@@ -340,9 +340,10 @@ pub(super) fn validate_and_update(
 /// the update found clean would be found clean again, since its tests read only what the digest
 /// names, so the update grows and reports nothing there. What the pair's update writes on other
 /// uses is kept as it writes it: its vertex/edge gaps are still measured (a measured one goes to
-/// every use of the vertex on the edge), and a pair whose uncached vertex/face gap would clear
-/// another use's cached one is not skipped ([`skips_alike`]). `salt` is the update's
-/// ([`crate::geom::check_memo::update_salt`]).
+/// every use of the vertex on the edge), and so is its edge/face gap, which later steps read. A
+/// pair whose uncached vertex/face gap would clear another use's cached one is not skipped
+/// ([`skips_alike`]), nor is one whose measuring looked over the whole face. `salt` is the
+/// update's ([`crate::geom::check_memo::update_salt`]).
 pub(super) fn validate_and_update_remembering(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1020,9 +1021,15 @@ fn validate_and_update_body(
                 // vertex/edge gap measured goes to every use of the vertex on the edge
                 tvu::vertex_edge_gap(k, b, start_vu, false)?;
                 tvu::vertex_edge_gap(k, b, end_vu, false)?;
+                // and the edge/face gap it keeps on the pair: what the boolean does after the update
+                // reads a kept one as it is (its sample is the one the kernel remembers)
+                eu1::max_edge_face_gap(k, b, eu, false)?;
                 continue;
             }
             let mut grew_or_violated = false;
+            // whether a vertex's foot was looked for over the whole face: its gap then hangs on
+            // trims the pair's digest does not name, and measuring it can raise tolerances
+            let mut whole_face = false;
 
             // get all edgeuse start/end vertex gaps: upstream keeps pointers into the
             // vertex uses' caches and reads their lengths below, so a later refresh that
@@ -1074,7 +1081,7 @@ fn validate_and_update_body(
             let start_face_gap = if cert_start_face.is_some() || closed_end_face_cached {
                 true
             } else {
-                tvu::vertex_face_gap(k, b, start_vu, false)?.is_some()
+                tvu::vertex_face_gap_noting(k, b, start_vu, false, &mut whole_face)?.is_some()
             };
 
             let mut cert_end_edge: Option<f64> = None;
@@ -1109,7 +1116,7 @@ fn validate_and_update_body(
             let end_face_gap = if cert_end_face.is_some() {
                 true
             } else {
-                tvu::vertex_face_gap(k, b, end_vu, false)?.is_some()
+                tvu::vertex_face_gap_noting(k, b, end_vu, false, &mut whole_face)?.is_some()
             };
             let (start, end) = (b.vertexuse(start_vu)?, b.vertexuse(end_vu)?);
             let start_edge =
@@ -1265,7 +1272,7 @@ fn validate_and_update_body(
             // (`pMaxEdgeFaceGap->GetLength() > dMaxEdgeFaceGap`), so its
             // `pOptMaxEdgeFaceGap` stays 0 and is not kept
 
-            if let (Some(d), false) = (digest, grew_or_violated) {
+            if let (Some(d), false) = (digest, grew_or_violated || whole_face) {
                 crate::geom::check_memo::keep_update_clean(k, d);
             }
         }

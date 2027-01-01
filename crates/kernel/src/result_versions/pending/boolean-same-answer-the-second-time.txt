@@ -1,0 +1,1 @@
+boolean: a cut, join or intersection with a face a hair off an older one, made again in the same program, gives the result of the first time instead of another one (#46274)

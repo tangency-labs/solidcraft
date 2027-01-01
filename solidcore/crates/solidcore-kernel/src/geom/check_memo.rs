@@ -1213,8 +1213,10 @@ pub(crate) fn update_salt_with_room(salt: ContentId, room: f64) -> ContentId {
 /// clockwise neighbours of both uses (sense, trim, edge geometry), which the ends' UV points are
 /// solved from. The update measures the pair's vertex/edge, vertex/face and edge/face gaps from
 /// exactly those (a cached gap read as it is) and compares them with the vertices' and the edge's
-/// tolerances. Taken when the update comes to the pair, after what came before it grew, so it
-/// names the tolerances the pair's tests see.
+/// tolerances. A vertex whose foot is not found near the trims' ends is looked for over the whole
+/// face, by all its trims, some of them made on the way: such a pair is never kept as clean.
+/// Taken when the update comes to the pair, after what came before it grew, so it names the
+/// tolerances the pair's tests see.
 pub(crate) fn update_pair_digest(
     b: &Brep,
     f: FaceId,
