@@ -4372,6 +4372,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The part's history moves the body to a component of its own, so Break Link gives it another
+    /// placement and another feature at once (#41888 with #43002): the references follow it once, there, back
+    /// with Undo and there again with Redo.
+    #[test]
+    fn break_link_keeps_the_drawings_references_on_a_body_its_history_moves() {
+        let dir = folder("break-drawing-moved");
+        let file = dir.join("plate.sc");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 40, "width": 20, "height": 5, "body_name": "Plate"}));
+        let inner = run(&mut part, "component.create", json!({"name": "Inner", "activate": false}))["component"].as_u64().unwrap();
+        run(&mut part, "component.move_bodies", json!({"component": inner, "bodies": ["Plate"]}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        let occ = s.doc.occurrences.iter().find(|o| o.component == comp).unwrap().id;
+        run(&mut s, "drawing.create", json!({"name": "Drawing"}));
+        run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"}));
+        let edge = |at: [f64; 3]| json!({"point": at, "path": [occ]});
+        run(&mut s, "drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": edge([20.0, 0.0, 5.0])}}}));
+        run(&mut s, "drawing.balloon.add", json!({"view": "Top", "edge": edge([20.0, 20.0, 5.0]), "at": [30, 20]}));
+        let kept = |s: &Session| s.doc.drawings[0].balloons[0].edge.clone();
+        let lost = |s: &mut Session| check_kinds(s).into_iter().filter(|k| k == "lost").count();
+        let linked = kept(&s);
+        assert_eq!((lost(&mut s), &linked.path), (0, &vec![occ]));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        let broken = kept(&s);
+        assert!(broken.path.len() == 2 && broken.path[0] == occ, "{broken:?}");
+        assert_eq!(lost(&mut s), 0, "after Break Link");
+        for (command, expected) in [("edit.undo", &linked), ("edit.redo", &broken)] {
+            run(&mut s, "drawing.close", json!({}));
+            run(&mut s, command, json!({}));
+            assert_eq!(kept(&s), *expected, "{command}");
+            run(&mut s, "drawing.open", json!({"drawing": "Drawing"}));
+            assert_eq!(lost(&mut s), 0, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #43002: the drawing's own Undo, after Break Link and then a rename of the body, takes back
     /// a step from before both and keeps the balloon on its edge: Break Link noted the body by the
     /// name it had then.
