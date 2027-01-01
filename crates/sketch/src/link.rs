@@ -1053,6 +1053,11 @@ fn layout(geom: &[LinkGeom], kind: LinkKind) -> Result<Layout> {
         lone.retain(|i| !used.get(*i).copied().unwrap_or(false));
     }
     let mut l = Layout { pts: points.pts, lone, curves };
+    // A round wall that goes only part of the way round, seen along its axis: both its rims fall
+    // on one arc, which stands for them.
+    if kind != LinkKind::Intersect && l.lone.is_empty() && one_arc(&l.curves) {
+        l.curves.truncate(1);
+    }
     // A face seen edge-on: every edge falls on one line, and one line end to end stands for
     // them all (its vertices can be projected one by one). A section is not a projection: pieces
     // on one line with a gap between them (a ring cut through its hole) stay apart (#14282).
@@ -1077,8 +1082,20 @@ fn closed_boundary(link: &Link) -> bool {
     matches!(link.source, LinkSource::Face { .. }) && link.kind != LinkKind::Intersect
 }
 
-/// Straight pieces along one line: a face seen edge-on, whose silhouette encloses nothing.
+/// Whether the curves are one arc, once or twice (the two rims of a wall).
+fn one_arc(curves: &[LCurve]) -> bool {
+    match curves {
+        [LCurve::Arc(..)] => true,
+        [first @ LCurve::Arc(..), second] => first == second,
+        _ => false,
+    }
+}
+
+/// Straight pieces along one line, or one arc: a face seen edge-on, whose silhouette encloses nothing.
 fn flat(curves: &[LCurve], pts: &[Vec2]) -> bool {
+    if one_arc(curves) {
+        return true;
+    }
     if !curves.iter().all(|c| matches!(c, LCurve::Line(..))) {
         return false;
     }
@@ -2131,22 +2148,25 @@ impl Sketch {
     /// a fresh projection gives one circle now (#17175). A saved sketch's halves are named by
     /// id from outside the link: an offset's sources, a feature's profile loop. Folding them
     /// into one circle loses the second half and everything built on it (#18250), so a saved
-    /// link keeps its halves. `None` when no circle is kept in pieces.
-    fn saved_halves(&self, id: &str, geom: &[LinkGeom]) -> Option<Vec<LinkGeom>> {
+    /// link keeps its halves. `None` when no circle is kept in pieces. With them comes, for each
+    /// curve of the link, which of the answered ones it is, where it is one of those arcs and the
+    /// holes can be told apart.
+    fn saved_halves(&self, id: &str, geom: &[LinkGeom]) -> Option<(Vec<LinkGeom>, Vec<Option<usize>>)> {
         // The link's arcs by centre point and radius: (centre, centre at, radius, arcs as
-        // (from, to), total sweep).
-        let mut groups: Vec<(usize, Vec2, f64, Vec<(Vec2, Vec2)>, f64)> = Vec::new();
-        for ci in self.link_curves(id) {
+        // (from, to, place among the link's curves), total sweep).
+        let mut groups: Vec<(usize, Vec2, f64, Vec<(Vec2, Vec2, usize)>, f64)> = Vec::new();
+        let held = self.link_curves(id);
+        for (place, &ci) in held.iter().enumerate() {
             let Some(curve) = self.curves.get(ci) else { continue };
             let CurveKind::Arc { c, a, b } = curve.kind else { continue };
             let (Some(cp), Some(ap), Some(bp)) = (self.point(c), self.point(a), self.point(b)) else { continue };
             let (r, sweep) = (cp.dist(ap), ((bp - cp).angle() - (ap - cp).angle()).rem_euclid(std::f64::consts::TAU));
             match groups.iter_mut().find(|g| g.0 == c && (g.2 - r).abs() <= 1e-6 * (1.0 + r)) {
                 Some(g) => {
-                    g.3.push((ap, bp));
+                    g.3.push((ap, bp, place));
                     g.4 += sweep;
                 }
-                None => groups.push((c, cp, r, vec![(ap, bp)], sweep)),
+                None => groups.push((c, cp, r, vec![(ap, bp, place)], sweep)),
             }
         }
         // Only arcs that close into one whole circle, of the same radius throughout.
@@ -2154,14 +2174,14 @@ impl Sketch {
             let tol = 1e-6 * (1.0 + g.2);
             g.3.len() >= 2
                 && (g.4 - std::f64::consts::TAU).abs() <= 1e-6
-                && g.3.iter().all(|(a, b)| (g.1.dist(*a) - g.2).abs() <= tol && (g.1.dist(*b) - g.2).abs() <= tol)
+                && g.3.iter().all(|(a, b, _)| (g.1.dist(*a) - g.2).abs() <= tol && (g.1.dist(*b) - g.2).abs() <= tol)
         });
         if groups.is_empty() {
             return None;
         }
         let circles: Vec<usize> = geom.iter().enumerate().filter(|(_, g)| matches!(g, LinkGeom::Circle(..))).map(|(i, _)| i).collect();
-        let mut pieces: std::collections::BTreeMap<usize, Vec<LinkGeom>> = std::collections::BTreeMap::new();
-        let mut placed = std::collections::BTreeSet::new();
+        let mut pieces: std::collections::BTreeMap<usize, Vec<(LinkGeom, usize)>> = std::collections::BTreeMap::new();
+        let mut placed = std::collections::BTreeMap::new();
         let mut moved: Vec<usize> = (0..groups.len()).collect();
         // Every circle still about its old centre first, then those that clearly moved, then a circle
         // that is the only one of its size to have moved: it goes to the nearest hole left over.
@@ -2199,7 +2219,7 @@ impl Sketch {
                     let others: Vec<Vec2> = groups
                         .iter()
                         .enumerate()
-                        .filter(|(j, o)| *j != k && !placed.contains(j) && (o.2 - g.2).abs() <= tol)
+                        .filter(|(j, o)| *j != k && !placed.contains_key(j) && (o.2 - g.2).abs() <= tol)
                         .map(|(_, o)| o.1)
                         .collect();
                     if pass == Pass::Moved {
@@ -2220,17 +2240,62 @@ impl Sketch {
                 };
                 let Some(&LinkGeom::Circle(c, r)) = geom.get(at) else { continue };
                 let on = |p: Vec2| (p - g.1).normalized().map(|d| c + d * r);
-                let arcs: Option<Vec<LinkGeom>> = g.3.iter().map(|(a, b)| Some(LinkGeom::Arc { c, a: on(*a)?, b: on(*b)? })).collect();
+                let arcs: Option<Vec<_>> = g.3.iter().map(|(a, b, place)| Some((LinkGeom::Arc { c, a: on(*a)?, b: on(*b)? }, *place))).collect();
                 if let Some(arcs) = arcs {
                     pieces.entry(at).or_insert(arcs);
-                    placed.insert(k);
+                    placed.insert(k, at);
                 }
             }
         }
         if pieces.is_empty() {
             return None;
         }
-        Some(geom.iter().enumerate().flat_map(|(i, g)| pieces.remove(&i).unwrap_or_else(|| vec![g.clone()])).collect())
+        let (mut split, mut now) = (Vec::new(), vec![None; held.len()]);
+        for (i, g) in geom.iter().enumerate() {
+            let Some(arcs) = pieces.remove(&i) else {
+                split.push(g.clone());
+                continue;
+            };
+            for (arc, place) in arcs {
+                if let Some(is) = now.get_mut(place) {
+                    *is = Some(split.len());
+                }
+                split.push(arc);
+            }
+        }
+        // Which circle is which is told only where every one saved as halves, and every whole one as
+        // large as one of those, kept its size and has not moved or has one of that size clearly
+        // nearest to it, and none of another size nearer: of holes that moved together one can come
+        // close to where another was, the rim of a ring can become as large as its hole, and two holes
+        // can trade their sizes.
+        let whole = held.iter().filter_map(|&i| match self.curves.get(i)?.kind {
+            CurveKind::Circle { c, r } if groups.iter().any(|g| (g.2 - r).abs() <= 1e-6 * (1.0 + r)) => Some((self.point(c)?, r, None)),
+            _ => None,
+        });
+        let was: Vec<(Vec2, f64, Option<usize>)> = groups.iter().enumerate().map(|(k, g)| (g.1, g.2, placed.get(&k).copied())).chain(whole).collect();
+        let fresh: Vec<(usize, Vec2, f64)> = geom
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| match g {
+                LinkGeom::Circle(c, r) => Some((i, *c, *r)),
+                _ => None,
+            })
+            .collect();
+        let told = was.iter().enumerate().all(|(k, &(centre, radius, at))| {
+            let tol = 1e-6 * (1.0 + radius);
+            let of_size: Vec<(usize, Vec2)> = fresh.iter().filter(|x| (x.2 - radius).abs() <= tol).map(|x| (x.0, x.1)).collect();
+            if of_size.iter().any(|(i, c)| c.dist(centre) <= tol && at.is_none_or(|at| at == *i)) {
+                return true;
+            }
+            let others: Vec<Vec2> = was.iter().enumerate().filter(|(j, o)| *j != k && (o.1 - radius).abs() <= tol).map(|(_, o)| o.0).collect();
+            let Some(i) = clearly_nearest(centre, &of_size, &others) else { return false };
+            let moved = of_size.iter().find(|x| x.0 == i).map_or(0.0, |x| x.1.dist(centre));
+            at.is_none_or(|at| at == i) && fresh.iter().all(|x| x.1.dist(centre) + tol >= moved)
+        });
+        if !told {
+            now.fill(None);
+        }
+        Some((split, now))
     }
 
     /// A saved face boundary may split circular edges at vertices inside them that the current body
@@ -2873,7 +2938,7 @@ impl Sketch {
         let pieces = geom.len();
         let partition = self.saved_circle_partition(id, geom);
         let geom = partition.as_deref().unwrap_or(geom);
-        let halves = self.saved_halves(id, geom);
+        let (halves, halves_now) = self.saved_halves(id, geom).unzip();
         let geom = halves.as_deref().unwrap_or(geom);
         // Beside a hole kept as its halves, the other edges may have been saved in pieces too (#38882).
         let split = if identities.is_empty()
@@ -2896,6 +2961,8 @@ impl Sketch {
         };
         // Each curve of the layout is the piece of `geom` of the same index.
         let one_for_one = partition.is_none() && split.is_none() && halves.is_none() && lay.curves.len() == pieces && lay.lone.is_empty();
+        // The halves given back are told among them the same way.
+        let halves_now = halves_now.filter(|_| split.is_none() && arcs.is_none() && lay.curves.len() == geom.len());
         let read = |map: Vec<usize>| one_for_one.then_some(map);
         let in_order = || read((0..lay.curves.len()).collect());
         // A projected face boundary is a closed loop: crossings make its identity ambiguous,
@@ -3100,7 +3167,10 @@ impl Sketch {
                 && lay.lone.is_empty()
                 && !flat(cur, &old)
                 && !flat(&lay.curves, &lay.pts);
-            let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, in_name_order && one_for_one)).flatten();
+            // Which fresh curve each held one is: by the names of their edges, or as the halves of a
+            // hole found again.
+            let now = if in_name_order && one_for_one { (0..cur.len()).map(Some).collect() } else { halves_now.unwrap_or_default() };
+            let loop_roles = loop_roles_required.then(|| loops::roles(cur, &old, &lay.curves, &lay.pts, &now)).flatten();
             ambiguous = loop_roles_required && loop_roles.is_none();
             if ambiguous && !picked {
                 self.set_link_lost(id, true);
