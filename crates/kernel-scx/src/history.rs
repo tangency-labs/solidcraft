@@ -96,6 +96,15 @@ fn edges_at(v: VertexId, operand: usize, body: &Brep, changes: &EntityChanges<Fa
     if along.is_empty() { all } else { along }
 }
 
+/// The edges of `made` that are, or are pieces of, an edge its operands were split along on purpose.
+pub(crate) fn split_lines(made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> BTreeSet<EdgeId> {
+    let split = |(operand, entity)| match entity {
+        Entity::Edge(e) => operands.get(operand).is_some_and(|body: &&ScxBody| body.split_lines().contains(&e)),
+        _ => false,
+    };
+    made.ids().edges.iter().copied().filter(|&e| sources(e, &changes.edges).any(split)).collect()
+}
+
 /// Where face `f` of `made` came from.
 fn face(f: FaceId, made: &ScxBody, changes: &Changes, operands: &[&ScxBody]) -> Result<FaceProv, BackendError> {
     let c = &changes.faces;

@@ -352,12 +352,15 @@ fn a_boolean_on_scx_traces_solidcores_bodies_as_solidcore_does() {
         assert_eq!(names(&made), names(&own), "{what}");
         let (mut made_edges, mut own_edges) = (edges_came_from(&made), edges_came_from(&own));
         // solidcore cuts a closed edge at the seam of a round face beside it (the half ball's rim is
-        // two edges, each from the same two faces): then what the edges came from is compared, not
-        // where they end nor how often. How many scx makes, `measured` has compared with the count
-        // by hand.
+        // two edges, each from the same two faces): of such an edge it is compared what it came from,
+        // not where it ends nor how often it is there. How many edges scx makes, `measured` has
+        // compared with the count by hand.
         if own.edge_count() != pair.edges {
+            let cut: Vec<String> =
+                own_edges.iter().filter(|(_, from)| own_edges.iter().filter(|e| e.1 == *from).count() > 1).map(|e| e.1.clone()).collect();
+            assert!(!cut.is_empty(), "{what}");
             for edges in [&mut made_edges, &mut own_edges] {
-                edges.iter_mut().for_each(|(ends, _)| *ends = [[0; 3]; 2]);
+                edges.iter_mut().filter(|(_, from)| cut.contains(from)).for_each(|(ends, _)| *ends = [[0; 3]; 2]);
                 edges.sort();
                 edges.dedup();
             }

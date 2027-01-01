@@ -1,5 +1,9 @@
 //! Bodies read from the neutral model.
 
+use std::collections::BTreeSet;
+
+use solidcraft_kernel_api::HeldTopology;
+
 use super::*;
 
 /// scx's own body through the model and back: every face and edge is one of the body read, and the
@@ -27,8 +31,31 @@ fn a_body_in_the_neutral_model_is_read_face_for_face() {
         for (was, is) in corners(&*b).into_iter().zip(corners(&*back.body)) {
             near("a corner read", is, was);
         }
-        // A face lies on the surface its original lay on.
+        // An edge ends where its original does, and a face has the edges its original has.
+        let ends = |n: &NeutralBody, id: u64| {
+            let name = &n.edges.iter().find(|e| e.0 == id).unwrap().1;
+            let edge = n.model.edges.iter().find(|e| e.id == *name).unwrap();
+            let mut ends = [&edge.start, &edge.end].map(|end| n.model.vertices.iter().find(|v| v.id == *end).unwrap().point);
+            ends.sort_by_key(|p| p.map(|c| (c * 1e3).round() as i64));
+            ends
+        };
+        let edges = |t: &HeldTopology, id: u64| {
+            let loops = &t.faces.iter().find(|f| f.id == id).unwrap().loops;
+            let of = |l: &HeldLoop| if let HeldLoop::Edges(edges) = l { edges.iter().map(|e| e.0).collect() } else { Vec::new() };
+            loops.iter().flat_map(of).collect::<BTreeSet<u64>>()
+        };
         let again = back.body.to_neutral().unwrap().unwrap();
+        for (own, now) in &back.edges {
+            for (was, is) in ends(&given, *own).into_iter().zip(ends(&again, *now)) {
+                near("an edge's end", is, was);
+            }
+        }
+        let was = b.topology().unwrap().unwrap();
+        for (own, now) in &back.faces {
+            let read_as = |edge: u64| back.edges.iter().find(|e| e.0 == edge).unwrap().1;
+            assert_eq!(edges(&was, *own).into_iter().map(read_as).collect::<BTreeSet<_>>(), edges(&t, *now), "{p:?}: face {own}");
+        }
+        // A face lies on the surface its original lay on.
         for (own, now) in &back.faces {
             let kind = |n: &NeutralBody, id: u64| {
                 let name = &n.faces.iter().find(|f| f.0 == id).unwrap().1;
