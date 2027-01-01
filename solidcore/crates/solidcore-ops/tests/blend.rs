@@ -9411,6 +9411,63 @@ fn two_round_volume([l, w, h]: [f64; 3], [a, b]: [f64; 2]) -> f64 {
     h * (w * (l - hi) - removed(a) - removed(b))
 }
 
+/// An edge cut in two by a vertex alone, as a STEP file can hold it. A round ends at a face or
+/// goes on with the edge: two radii on the two pieces are refused, and so is a round of one
+/// piece beside another round it runs into. Cut together, each round ran past the cut, and the
+/// larger one took the whole edge. One radius on both pieces is the round of the whole edge.
+#[test]
+fn rounds_of_an_edge_cut_in_two_do_not_run_past_the_cut() {
+    use solidcore_ops::trim::split_edges_at;
+    all_fixes();
+    let cut_at = |dims: [f64; 3], at: [f64; 3]| {
+        let whole = make_box([0.0; 3], dims).unwrap();
+        let edge = edge_at(&whole, at);
+        let (cut, _) = split_edges_at(&whole, &whole.own_order(), &[(edge, at)])
+            .unwrap()
+            .unwrap();
+        cut
+    };
+    let quarter = 1.0 - PI / 4.0;
+    for size in [1.0, 2.5, 10.0] {
+        let dims = [28.0, 24.0, 20.0].map(|d| d * size);
+        let [l, _, h] = dims;
+        let body = || cut_at(dims, [0.3 * l, 0.0, h]);
+        let picks = [[0.15 * l, 0.0, h], [0.65 * l, 0.0, h]];
+        for radii in [[1.74, 1.044], [1.044, 1.74], [3.0, 2.99]] {
+            let radii = radii.map(|r| r * size);
+            for order in [[0, 1], [1, 0]] {
+                let b = body();
+                let edges = order.map(|i| edge_at(&b, picks[i]));
+                let sizes = order.map(|i| radii[i]);
+                let before = volume(&b);
+                let made = blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled);
+                assert!(
+                    made.is_err(),
+                    "{sizes:?}: built {} off",
+                    before - volume(&b)
+                );
+                assert_eq!(volume(&b).to_bits(), before.to_bits());
+            }
+        }
+        let b = body();
+        let edges = picks.map(|p| edge_at(&b, p));
+        let r = 1.74 * size;
+        blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled).unwrap();
+        let want = dims.iter().product::<f64>() - quarter * r * r * l;
+        assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    }
+    // The pair of `disjoint_rounds_with_overflow_keep_smooth_joins_and_build_refused_pairs`, one
+    // of its edges cut in two and only the lower piece picked.
+    let b = cut_at([4.0, 8.0, 6.0], [4.0, 8.0, 3.0]);
+    let edges = [edge_at(&b, [4.0, 8.0, 1.5]), edge_at(&b, [4.0, 0.0, 3.0])];
+    let made = blend(&b, Blend::Round, &edges, &[5.0, 5.0], &[], Corners::Filled);
+    assert!(
+        made.is_err(),
+        "the piece not picked was rounded: {}",
+        volume(&b)
+    );
+}
+
 #[test]
 fn disjoint_rounds_with_overflow_keep_smooth_joins_and_build_refused_pairs() {
     all_fixes();
@@ -51714,6 +51771,65 @@ fn a_round_reaching_into_a_void_opens_into_it() {
             "{centre:?}: {got} vs {want} (lens {lens})"
         );
     }
+}
+
+/// tangency-labs/solidcraft#4126: a lamp shade 125 mm wide, its wall turned from a spline and 2 mm
+/// thick, closed at the bottom, so its hollow is a void. A round of 8 mm on the bottom rim reaches
+/// through the wall into the hollow and parts the wall from the bottom: what is left is the solid
+/// shade with its rim rounded, less the hollow. The hollow's wall is 64 strips that run smoothly into
+/// each other. The hollow is not filled by joining a solid of it to the shade: each wall of that
+/// solid lies on a wall of the shade, and the search for where they meet was most of three minutes
+/// in the issue's design. So all the round does beside rounding a solid shade and cutting the hollow
+/// is less work than such a join alone.
+#[test]
+fn a_round_through_a_thin_turned_wall_fills_its_hollow_without_a_join() {
+    use solidcore_ops::{boolean::boolean, fuel, sweep::revolve, BooleanOp};
+    rig_fixes();
+    // a solid of revolution between the axis, a level bottom at `low` and a parabola from the top,
+    // in `strips` pieces
+    let turned = |low: f64, high: f64, shoulder: f64, foot: f64, strips: u32| {
+        let p = |x: f64, z: f64| [x, 0.0, z];
+        let line = |start, end| Curve::Line { start, end };
+        // the parabola's blossom: its point at `s` where `t` is `s`
+        let blossom = |s: f64, t: f64| {
+            let (a, b, c) = ((1.0 - s) * (1.0 - t), s * (1.0 - t) + t * (1.0 - s), s * t);
+            [a * foot + b * shoulder, 0.0, a * low + (b + c) * high, 1.0]
+        };
+        let mut section = vec![
+            line(p(0.0, high), p(0.0, low)),
+            line(p(0.0, low), p(foot, low)),
+        ];
+        section.extend((0..strips).map(|i| {
+            let at = |i: u32| f64::from(i) / f64::from(strips);
+            let (s, t) = (at(i), at(i + 1));
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![blossom(s, s), blossom(s, t), blossom(t, t)],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            }
+        }));
+        revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap()
+    };
+    let solid = || turned(0.0, 45.0, 56.2, 62.5, 1);
+    let hollow = || turned(2.0, 43.0, 54.4, 60.2, 64);
+    let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let round = |b: &Body| {
+        let rim = circle_edges(b, 62.5, 2, |_| true);
+        blend(b, Blend::Round, &rim, &[8.0], &[], Corners::Filled).unwrap()
+    };
+    let shade = cut(solid(), hollow());
+    let (made, work) = fuel::counting(|| round(&shade));
+    assert!(made.dropped.iter().all(|d| !d));
+    assert!(shade.check(CheckLevel::All).unwrap().is_valid());
+    let want = solid();
+    let (_, rounding) = fuel::counting(|| round(&want));
+    let (want, cutting) = fuel::counting(|| cut(want, hollow()));
+    let (got, want) = (shade.volume(1e-10).unwrap(), want.volume(1e-10).unwrap());
+    assert!((got - want).abs() < 1e-8 * want, "{got} vs {want}");
+    let whole = cut(solid(), hollow());
+    let (_, joining) = fuel::counting(|| boolean(whole, hollow(), BooleanOp::Union).unwrap());
+    let filling = work - rounding - cutting;
+    assert!(filling < joining, "{filling} vs {joining}");
 }
 
 /// A round that runs out onto a cone it is tangent to leaves the cone a cone (SolidCraft ticket

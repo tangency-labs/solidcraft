@@ -7883,6 +7883,7 @@ mod fillet_inside_out_saved;
 mod fillet_keep_edges_saved;
 mod fillet_leaves_narrow_round_sharp_saved;
 mod fillet_of_a_taken_edge_saved;
+mod fillet_post_on_rounded_rim_saved;
 mod fillet_recess_corner_saved;
 mod fillet_reduce_failed;
 mod fillet_rib_top_and_foot_saved;
@@ -7996,6 +7997,7 @@ mod primitive_points;
 mod reduced_rim_round_saved;
 mod renamed_join_pieces;
 mod repair_flat_face_with_a_hole_saved;
+mod repair_loose_faces_saved;
 mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
@@ -9110,12 +9112,14 @@ fn hostile_params_never_panic() {
         "bodies",
         "body",
         "body_name",
+        "bolt",
         "bore_face",
         "center",
         "chain",
         "clip",
         "closed",
         "comment",
+        "company",
         "configuration",
         "construction",
         "continuity",
@@ -9144,9 +9148,11 @@ fn hostile_params_never_panic() {
         "drills",
         "drills_text",
         "driven",
+        "edge_cut",
         "edges",
         "effort",
         "end",
+        "end_clearance",
         "entities",
         "entity",
         "entry",
@@ -9161,7 +9167,9 @@ fn hostile_params_never_panic() {
         "features",
         "filter",
         "first_end",
+        "fit_holes",
         "fixed",
+        "fixing",
         "format",
         "frame",
         "friction",
@@ -9172,6 +9180,8 @@ fn hostile_params_never_panic() {
         "head_gap",
         "height",
         "hide_bodies",
+        "hole_chamfer",
+        "hole_diameter",
         "id",
         "ids",
         "infer",
@@ -9186,6 +9196,7 @@ fn hostile_params_never_panic() {
         "line_group",
         "lines",
         "link",
+        "loaded",
         "major",
         "make",
         "margin",
@@ -9213,9 +9224,14 @@ fn hostile_params_never_panic() {
         "p2",
         "pairs",
         "parallel_to",
+        "params",
         "path",
+        "pilot_depth",
+        "pilot_diameter",
+        "pitch",
         "place",
         "plane",
+        "plate",
         "point",
         "points",
         "position",
@@ -9238,6 +9254,7 @@ fn hostile_params_never_panic() {
         "reverse",
         "revision",
         "rho",
+        "rules",
         "scale",
         "seam",
         "second_end",
@@ -9264,6 +9281,7 @@ fn hostile_params_never_panic() {
         "terminator",
         "text",
         "thickness",
+        "thread",
         "thread_symbols",
         "through",
         "through_all",
@@ -9287,6 +9305,7 @@ fn hostile_params_never_panic() {
         "view",
         "visual_style",
         "web",
+        "weld",
         "width",
         "with",
     ];

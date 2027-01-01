@@ -8452,6 +8452,21 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         std::collections::HashMap::new()
     };
     let names_given = params.get("body_name").is_some() || params.get("body_names").is_some();
+    // A ruled joint plate keeps what its command can't be told (design 6.6): edited with the same
+    // set, company set and bolt, it keeps the snapshot it stores, so a later edition of a built-in
+    // set doesn't change it, and under Warn only a bolt's hole set through `timeline.edit` (Enforce
+    // takes the bolt's own). A rivet's or plug weld's hole, which has no bolt, is the command's.
+    if let (
+        FeatureKind::FrameJointPlate { rules: Some(was), hole_diameter: was_hole, .. },
+        FeatureKind::FrameJointPlate { rules: Some(now), hole_diameter, .. },
+    ) = (&old.kind, &mut new.kind)
+        && (was.snapshot.set, &was.snapshot.company, &was.bolt) == (now.snapshot.set, &now.snapshot.company, &now.bolt)
+    {
+        now.snapshot = was.snapshot.clone();
+        if !was.bolt.is_empty() && now.mode == solidcraft_doc::joint_rules::Mode::Warn {
+            hole_diameter.clone_from(was_hole);
+        }
+    }
     let by_profile = if !names_given {
         names_by_profile(s, &model_before, &old, &new, built)
     } else if made_bodies_of(s, id).is_empty() {
@@ -8594,8 +8609,8 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
             trial.pending_joint_bases.remove(&jid);
         }
     }
-    // A face given as the profile made its sketch after the slot: the feature reads it, so it
-    // goes before (#29619).
+    // A face given as the profile made its sketch after the slot, and faces given to Thicken their
+    // sheet (#15322): the feature reads it, so it goes before (#29619).
     let made_for_it: Vec<u64> = trial
         .doc
         .feature(id)
@@ -8603,6 +8618,7 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
         .unwrap_or_default()
         .into_iter()
         .filter(|sketch| s.doc.feature(*sketch).is_none())
+        .chain(super::thicken_faces::sheets_made(&trial.doc, id, |made| s.doc.feature(made).is_none()))
         .collect();
     if !made_for_it.is_empty()
         && let Some(at) = trial.doc.feature_index(id)
@@ -8789,7 +8805,19 @@ fn redefine(s: &mut Session, p: &Value, named: Option<&Feature>) -> Result<Value
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // The sheets made for faces given to Thicken lie on them: hidden, as a new Thicken hides them.
+    // Taken from the feature, which names them also where the history marker is before it.
+    let on_faces: Vec<String> = match trial.doc.feature(id).map(|f| &f.kind) {
+        Some(FeatureKind::Thicken { bodies, .. }) => {
+            bodies.iter().filter(|b| model_before.body(b.as_ref()).is_none()).map(|b| b.as_ref().to_string()).collect()
+        }
+        _ => Vec::new(),
+    };
     s.doc = trial.doc;
+    if !on_faces.is_empty() {
+        s.visibility.hidden_bodies.extend(on_faces);
+        s.refresh_display();
+    }
     let table = drop_columns_of_lost_inputs(s, &old);
     if !shown_by_join.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !shown_by_join.contains(n));

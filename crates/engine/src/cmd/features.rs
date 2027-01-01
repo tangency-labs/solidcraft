@@ -580,7 +580,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_BODY_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name (default: the largest piece, or the part inside a solid that cuts whole); ",
+            "body: name; more_bodies?: [names] (further bodies split with the same tool, each by a split of its own in the timeline, all in one undo step; all are split or none); keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name (default: the largest piece, or the part inside a solid that cuts whole); ",
             "trim_planes?: [planes] (one or more, timeline.redefine also accepts {saved_plane: zero-based index} to reuse a plane of the edited split), ",
             "trim_piece?: {sides: [bool], at?: [x,y,z]} (keep the piece on the chosen side of each plane, true for positive; at distinguishes disconnected pieces in the body's frame; omit trim_piece to split into all pieces) — or ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face), tool_sheet?: extended|faces|body (body: the whole tool body as it is, a surface body or a solid; a solid leaves the part inside it and the rest), tool_bodies?: [names], tool_body_features?: [id|name] (upstream features whose live bodies cut whole) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
@@ -4877,7 +4877,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
         // piece is a single chord, which can lean far from the curve's tangent (#24659).
         let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
-        let mut meeting: Vec<Option<Vec3>> = Vec::new();
+        let mut meeting: Vec<(usize, Option<Vec3>)> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
         for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
             if wholes.iter().any(|w| w.contains(i)) {
@@ -4886,15 +4886,36 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
             wholes.push(
                 st.bodies.get(row.body).map_or_else(|| vec![*i], |b| running_on.entry(row.body).or_insert_with(|| b.running_on()).whole_edge(*i)),
             );
-            meeting.push(*dir);
+            meeting.push((*i, *dir));
         }
-        let mut chains = 0usize;
-        while let Some(dir) = meeting.pop() {
-            chains += 1;
-            if let Some(dir) = dir
-                && let Some(j) = meeting.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
-            {
-                meeting.swap_remove(j);
+        // How many edges leave the point, two that carry straight on counted as one.
+        let chains_leaving = |meeting: &[(usize, Option<Vec3>)]| {
+            let mut left: Vec<Option<Vec3>> = meeting.iter().map(|(_, dir)| *dir).collect();
+            let mut chains = 0usize;
+            while let Some(dir) = left.pop() {
+                chains += 1;
+                if let Some(dir) = dir
+                    && let Some(j) = left.iter().position(|o| o.is_some_and(|other| other.dot(dir) < -0.7))
+                {
+                    left.swap_remove(j);
+                }
+            }
+            chains
+        };
+        let mut chains = chains_leaving(&meeting);
+        // The display mesh told the tangent joins by its facets' normals, which a face a fraction
+        // of a micrometre wide does not give: ask the exact faces before refusing (#33718).
+        if chains > 1
+            && let Some(b) = st.bodies.get(row.body)
+        {
+            let edges: Vec<usize> = meeting.iter().map(|(i, _)| *i).collect();
+            let smooth = b.smooth_edges(&edges, |i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().unwrap_or(hit.q)).unwrap_or_default();
+            if smooth.contains(&true) && smooth.contains(&false) {
+                let mut sharp = smooth.iter().map(|s| !s);
+                meeting.retain(|_| sharp.next().unwrap_or(true));
+                let mut sharp = smooth.iter().map(|s| !s);
+                wholes.retain(|_| sharp.next().unwrap_or(true));
+                chains = chains_leaving(&meeting);
             }
         }
         // Edges of one tangent chain meeting there, the chain rounded whole, are one pick: as where
@@ -5024,12 +5045,11 @@ fn one_tangent_chain(b: &solidcraft_doc::ModelBody, at: Vec3, meeting: &[usize])
     if meeting.len() < 2 {
         return false;
     }
-    let middle = |i: usize| {
-        let c = b.body.edge_curve(i)?;
-        let [t0, t1] = c.interval();
-        c.point(0.5 * (t0 + t1)).filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-    };
-    let Some((_, seed, from)) = meeting.iter().filter_map(|&i| middle(i).map(|p| (p.dist(at), i, p))).max_by(|a, b| a.0.total_cmp(&b.0)) else {
+    let Some((_, seed, from)) = meeting
+        .iter()
+        .filter_map(|&i| solidcraft_kernel::edge_middle(&b.body, i).ok().flatten().map(|p| (p.dist(at), i, p)))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+    else {
         return false;
     };
     let chain = b.blend_chain(seed, from);
@@ -9697,9 +9717,93 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
     }
 }
 
+/// The most further bodies one Split Body call splits (`more_bodies`).
+const MAX_SPLIT_MORE_BODIES: usize = 255;
+
+/// Split Body, on one body or, with `more_bodies`, on several with the same tool: a feature for
+/// each, so every body's split is edited, suppressed and deleted on its own, in one undo step.
+/// Where one of them is refused none is split (#6422).
+fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.split_body";
+    let more = string_list(cmd, p, "more_bodies")?;
+    if more.is_empty() {
+        return split_one_body(s, p);
+    }
+    let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?;
+    if s.redefining.is_some() {
+        return Err(bad(cmd, "an edited split keeps to one body: split the others with a split of their own"));
+    }
+    if more.len() > MAX_SPLIT_MORE_BODIES {
+        return Err(bad(cmd, format!("`more_bodies` takes at most {MAX_SPLIT_MORE_BODIES} bodies")));
+    }
+    for key in ["keep_name_at", "trim_piece", "name", "body_name", "body_names"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) {
+            return Err(bad(cmd, format!("`{key}` is about one body's split, so it takes no `more_bodies`")));
+        }
+    }
+    // Each body's own call, with the tool in the frame of its part, all read from the design as it
+    // is before the first split. The body's name in the part is what the split keeps.
+    let mut calls: Vec<(&str, String, Value)> = Vec::with_capacity(more.len() + 1);
+    for name in std::iter::once(body).chain(more.iter().map(String::as_str)) {
+        let mut one = p.clone();
+        if let Some(map) = one.as_object_mut() {
+            map.remove("more_bodies");
+            map.insert("body".into(), json!(name));
+        }
+        let one = crate::frames::to_local(s, cmd, &one)?.unwrap_or(one);
+        let own = str_(&one, "body").unwrap_or(name).to_string();
+        if s.model.state().body(&own).is_none() {
+            return Err(bad(cmd, format!("no body `{name}`")));
+        }
+        if calls.iter().any(|(_, before, _)| *before == own) {
+            return Err(bad(cmd, format!("`{name}` is named twice")));
+        }
+        calls.push((name, own, one));
+    }
+    // A face of one of the bodies as the tool: that body last, as its split may cut the face.
+    calls.sort_by_key(|(_, own, one)| one.get("tool").and_then(|t| t.get("body")).and_then(Value::as_str) == Some(own.as_str()));
+    let mut whole: Option<Value> = None;
+    for (name, _, one) in &calls {
+        let reply = split_one_body(s, one).map_err(|e| match e {
+            refused @ EngineError::BadParams { .. } => refused,
+            failed => EngineError::Other(format!("`{name}`: {failed}")),
+        })?;
+        whole = Some(match whole {
+            None => reply,
+            Some(before) => joined_split_reply(&before, reply),
+        });
+    }
+    whole.ok_or_else(|| bad(cmd, "`body` is required"))
+}
+
+/// The reply of several splits made by one call: the last one's, with the bodies, warnings, notes
+/// and times of those before it.
+fn joined_split_reply(before: &Value, mut last: Value) -> Value {
+    for key in ["created_bodies", "changed_bodies", "removed_bodies"] {
+        let names = |v: &Value| v.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut all = names(before);
+        for name in names(&last) {
+            if !all.contains(&name) {
+                all.push(name);
+            }
+        }
+        last[key] = Value::Array(all);
+    }
+    for key in ["warning", "note", "error"] {
+        let texts: Vec<&str> = [before.get(key), last.get(key)].into_iter().flatten().filter_map(Value::as_str).collect();
+        if !texts.is_empty() {
+            last[key] = json!(texts.join("; "));
+        }
+    }
+    if let (Some(a), Some(b)) = (before.get("ms").and_then(Value::as_f64), last.get("ms").and_then(Value::as_f64)) {
+        last["ms"] = json!(a + b);
+    }
+    last
+}
+
 /// Split Body: the pieces past the first, new bodies of their own, take the body's physical
 /// material, appearance and settings, as the pieces a cut leaves do (#30359, #41593).
-fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
+fn split_one_body(s: &mut Session, p: &Value) -> Result<Value> {
     let before = s.model.state();
     let reply = split_body_feature(s, p)?;
     if let Some(body) = str_(p, "body") {

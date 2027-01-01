@@ -103,8 +103,14 @@ fn solids_in(b: &Brep) -> usize {
     b.regions().iter().filter(|(_, r)| r.is_void() == 0).count()
 }
 
-/// `b` without the faces `others`.
-fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> {
+/// `b` without the faces `others`, their edges and their vertices. The regions on a deleted face's
+/// two sides become one: `keep` where it is one of them, else the kernel's choice (an empty one).
+pub(crate) fn without(
+    k: &mut Kernel,
+    b: &mut Brep,
+    others: &[FaceId],
+    keep: Option<RegionId>,
+) -> KernelResult<()> {
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);
     let mut deleted = Ok(());
@@ -115,6 +121,7 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
         for &f in others {
             let options = DeleteFaceOptions {
                 delete_edges_vertices: true,
+                region_to_keep: keep,
                 ..DeleteFaceOptions::default()
             };
             if let Err(e) = delete_face(k, b, &mut env, &mut marks, f, options) {
@@ -220,7 +227,7 @@ impl Solids {
                     .flat_map(|(_, f)| f.iter().copied())
                     .collect();
                 let mut one = brep_copy(k, b)?;
-                without(k, &mut one, &others)?;
+                without(k, &mut one, &others, None)?;
                 if solids_in(&one) != set.len() {
                     return Ok(None);
                 }
