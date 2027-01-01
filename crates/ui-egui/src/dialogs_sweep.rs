@@ -224,32 +224,74 @@ pub fn grow_loft_rails(d: &mut crate::dialogs::Dialog) {
 
 /// The path picked as a chain of a body's edges: the body and a point on each edge (#2216).
 /// `None` when the path is the curves of a sketch, which is the other way a path is picked.
-pub fn edge_path(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
-    body_edges(picks, "the path is either the curves of a sketch or the edges of a body", "the path's edges must be of one body")
+/// A refused mix names the pick that doesn't fit (#39616).
+pub fn edge_path(s: &Session, picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
+    body_edges(picks, |edges| mixed_path(s, picks, edges), two_bodies)
 }
 
 /// The profile picked as edges of a body, as [`edge_path`] reads a path (#14313).
 pub fn edge_profile(picks: &[Sel]) -> Result<Option<(String, Vec<Value>)>, String> {
-    body_edges(picks, "the profile is either profiles and curves of a sketch or the edges of a body", "the profile's edges must be of one body")
+    let mixed = |_| "the profile is either profiles and curves of a sketch or the edges of a body".to_string();
+    body_edges(picks, mixed, |_| "the profile's edges must be of one body".to_string())
 }
 
-/// The body the picked edges are on and a point on each: `mixed` when other picks are among
-/// them, `apart` when they are on several bodies. `None` when no edge is picked.
-fn body_edges(picks: &[Sel], mixed: &str, apart: &str) -> Result<Option<(String, Vec<Value>)>, String> {
+/// The body the picked edges are on and a point on each: `mixed` (given the number of edges) when
+/// other picks are among them, `apart` when they are on several bodies. `None` when no edge is picked.
+fn body_edges(
+    picks: &[Sel],
+    mixed: impl FnOnce(usize) -> String,
+    apart: impl FnOnce(&[&Sel]) -> String,
+) -> Result<Option<(String, Vec<Value>)>, String> {
     let edges: Vec<&Sel> = picks.iter().filter(|x| matches!(x, Sel::Edge { .. })).collect();
     if edges.is_empty() {
         return Ok(None);
     }
     if edges.len() != picks.len() {
-        return Err(mixed.into());
+        return Err(mixed(edges.len()));
     }
     let Some(Sel::Edge { body, .. }) = edges.first().copied() else { return Ok(None) };
     if edges.iter().any(|x| !matches!(x, Sel::Edge { body: b, .. } if b == body)) {
-        return Err(apart.into());
+        return Err(apart(&edges));
     }
     let points =
         edges.iter().filter_map(|x| if let Sel::Edge { point, .. } = x { Some(crate::selection::point_value(*point)) } else { None }).collect();
     Ok(Some((body.clone(), points)))
+}
+
+/// Why a path of both body edges and other picks is refused. The odd pick is the one of the
+/// fewer kind; with as many of each, the one that is not an edge, such as a sketch line that a
+/// click took instead of the edge under it (#39616).
+fn mixed_path(s: &Session, picks: &[Sel], edges: usize) -> String {
+    const EITHER: &str = "the path is either the curves of a sketch or the edges of a body";
+    let odd_is_edge = edges < picks.len().saturating_sub(edges);
+    let Some(odd) = picks.iter().find(|x| matches!(x, Sel::Edge { .. }) == odd_is_edge) else { return EITHER.into() };
+    let (name, is) = match odd {
+        Sel::Edge { body, index, .. } => (format!("{body} · edge {index}"), "a body edge among sketch curves"),
+        Sel::SketchCurve { id, sketch } => (curve_name(s, sketch.or(s.active_sketch), id), "a sketch curve among body edges"),
+        Sel::ExternalSketchCurve { sketch, id } => (curve_name(s, Some(*sketch), id), "a sketch curve among body edges"),
+        _ => return EITHER.into(),
+    };
+    format!("{EITHER}: {name} is {is}, remove it from the path")
+}
+
+/// Why a path of edges of more than one body is refused. The odd edge is one of the body with
+/// the fewest picks, the last picked of those (#39616).
+fn two_bodies(edges: &[&Sel]) -> String {
+    const ONE: &str = "the path's edges must be of one body";
+    let of = |x: &Sel| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None };
+    let odd = edges.iter().rev().min_by_key(|x| edges.iter().filter(|y| of(y) == of(x)).count());
+    match odd {
+        Some(Sel::Edge { body, index, .. }) => format!("{ONE}: {body} · edge {index} is on another body, remove it from the path"),
+        _ => ONE.into(),
+    }
+}
+
+/// A sketch curve as a picked item's chip names it, with its sketch.
+fn curve_name(s: &Session, sketch: Option<u64>, id: &str) -> String {
+    match sketch.and_then(|sketch| s.doc.feature(sketch)) {
+        Some(sketch) => tr!("dialog.selection_external_curve", sketch = &sketch.name, id = id).to_string(),
+        None => id.to_string(),
+    }
 }
 
 /// The sketch a sweep's profile is in, when the profile is picked: the sketch of the
