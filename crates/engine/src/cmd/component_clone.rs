@@ -706,6 +706,20 @@ fn copy_print_face(scratch: &mut Session, source: &Document, old: &str, new: &st
     scratch.doc_mut().print_faces.insert(new.to_string(), face);
 }
 
+/// What to say of the weld-on parts among `components` (each with its copy) that come without their weld: those that
+/// stand on a part that is not copied, and all of another design.
+fn welds_left(source: &Document, state: &solidcraft_doc::ModelState, components: &BTreeMap<u64, u64>, other_design: bool) -> Vec<String> {
+    let held = components.keys().filter_map(|c| source.weld_parts.get(c)?.weld);
+    let welds: Vec<_> = held.filter_map(|id| source.welds.iter().find(|w| w.id == id)).collect();
+    if welds.is_empty() {
+        return Vec::new();
+    }
+    let owners: BTreeMap<String, u64> = source.body_frames_with_source(state).into_iter().map(|(name, _, owner, ..)| (name, owner)).collect();
+    let copied = |body: &String| owners.get(body).is_some_and(|owner| components.contains_key(owner));
+    let left = welds.into_iter().filter(|w| other_design || !w.settings.picks.values().flatten().filter_map(|p| p.body.as_ref()).all(copied));
+    left.map(|w| format!("weld {} stays with the original: weld the copied part again with Weld-on Parts", w.name())).collect()
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -1060,7 +1074,11 @@ fn build_to(
     if origin.other_design && s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(CMD, "move the timeline marker to the end in this design before pasting"));
     }
-    let owned_feats: Vec<Feature> = source.features.iter().filter(|f| selected.contains(&f.component)).cloned().collect();
+    // Break Link leaves the design's configurations behind, and a placement the active one
+    // suppresses would show without them.
+    let staying = if into.is_some() { LeftOut::of(source) } else { LeftOut::default() };
+    let owned_feats: Vec<Feature> =
+        source.features.iter().filter(|f| selected.contains(&f.component) && !staying.patterns.contains(&f.id)).cloned().collect();
     if owned_feats.len() + source.features.len() > MAX_WORK {
         return Err(bad(CMD, "too many features to copy"));
     }
@@ -1171,7 +1189,8 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent)) {
+    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !staying.placements.contains(&o.id) && !staying.unseen.contains(&o.id);
+    for old in source.occurrences.iter().filter(comes) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;
         let pose = origin.pending_moves.get(&old.id).copied().unwrap_or(old.transform);
@@ -1666,6 +1685,8 @@ fn build_to(
             Some(body) => picked.on(body),
             None => picked.edges_on(&edge_bodies),
         };
+        // The scan is not copied: the copy's planes stay where theirs are now.
+        origin.doc.fix_scan_points(old.component, &mut f.kind);
         f.remap_clone_with_frozen(&features, &names, &bodies, &parameters, Some(&placements), &frozen_body_imports, picked)
             .map_err(|e| bad(CMD, format!("{}: {e}", old.name)))?;
         // The copies a copied Pattern or Mirror makes are numbered as its original's are (#39109).
@@ -1708,6 +1729,7 @@ fn build_to(
             pending_anchor_rebinds.push((f.id, feat_index));
         }
         transfer_into_copy(&mut f.kind, &components, &occurrences)?;
+        picked_placements_into_copy(&mut f.kind, &old.kind, &bodies, |path| cloned_path(source, path, component, &clone_path, &occurrences).ok());
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -1737,9 +1759,13 @@ fn build_to(
         };
         let feature_comp = f.component;
         if let (
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. },
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. },
             FeatureKind::Sketch { plane: old_plane, .. }
             | FeatureKind::ConstructionPlane { plane: old_plane }
+            | FeatureKind::Mirror { plane: old_plane, .. }
             | FeatureKind::FramePlate { plane: old_plane, .. },
         ) = (&mut f.kind, &old.kind)
             && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
@@ -1897,6 +1923,10 @@ fn build_to(
         }
         if let Some(part) = source.parts.get(old) {
             scratch.doc_mut().parts.insert(*new, part.clone());
+        }
+        // Without its weld: that comes along afterwards where what the part stands on is copied too.
+        if let Some(part) = source.weld_parts.get(old) {
+            scratch.doc_mut().weld_parts.insert(*new, solidcraft_doc::weld_on::WeldPart { weld: None, ..part.clone() });
         }
         if let Some(gear) = source.gears.get(old) {
             scratch.doc_mut().gears.insert(*new, gear.clone());
@@ -2074,6 +2104,15 @@ fn build_to(
             )?;
         }
     }
+    notices.extend(source.occurrences.iter().filter(|o| staying.placements.contains(&o.id)).map(|o| {
+        format!("placement {} was left out: the linked design's configuration suppresses it, and its configurations don't come in", o.name)
+    }));
+    notices.extend(source.features.iter().filter(|f| staying.patterns.contains(&f.id)).map(|f| {
+        format!(
+            "pattern {} was left out: it can't place its copies without a placement that was left out, so those shown are placed on their own",
+            f.name
+        )
+    }));
     // A mirrored placement inside the copy goes on following: its source, its plane and the frame
     // the plane is in are the copy's. The copy's own placement is a free one.
     for mirror in source.assembly.mirrors.iter().take(solidcraft_doc::occurrence_mirror::MAX_MIRRORS) {
@@ -2132,6 +2171,10 @@ fn build_to(
         }
     }
     notices.extend(left_out_annotations);
+    // (Break Link brings the welds along itself: `weld_along::bring`)
+    if into.is_none() {
+        notices.extend(welds_left(source, &state, &components, origin.other_design));
+    }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
         left_out_face_appearances
@@ -2276,9 +2319,10 @@ fn build_to(
             }
         }
         let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
-            FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), Vec::new())
-            }
+            FeatureKind::Sketch { plane, .. }
+            | FeatureKind::ConstructionPlane { plane }
+            | FeatureKind::Mirror { plane, .. }
+            | FeatureKind::FramePlate { plane, .. } => (Some(plane), Vec::new()),
             FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
                 (Some(plane), Vec::new())
             }
@@ -2633,6 +2677,9 @@ fn build_to(
         bodies: expected_count,
         frozen_bodies: frozen,
         notices,
+        // (made once the copy is in the design: `component::paste_new`)
+        welds: Vec::new(),
+        weld_notes: Vec::new(),
         param_warnings: Vec::new(),
     })?;
     let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };
@@ -2679,7 +2726,7 @@ fn seed_cloned_capture_bases(
         targets.insert(new_id, target);
         bases.insert(new_id, seed);
     }
-    let (vals, _) = scratch.doc.param_values();
+    let vals = scratch.doc.evaluation_values();
     let marker = scratch.doc.marker.unwrap_or(usize::MAX);
     let mat_close = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-10);
     let max_passes = (touched.len() + 1).clamp(8, solidcraft_doc::MAX_PLACEMENT_DEPTH);
@@ -2732,6 +2779,79 @@ fn seed_cloned_capture_bases(
     Ok(())
 }
 
+/// What Break Link leaves out of a linked design's history.
+#[derive(Default)]
+struct LeftOut {
+    /// The placements the active configuration suppresses, of components placed elsewhere too.
+    placements: BTreeSet<u64>,
+    /// The patterns of components that copy or made one of those, and the patterns of these. A
+    /// pattern places all its copies again, from the placement it copies: it would show the one
+    /// left out, or move the others. Without it the copies stay where they are.
+    patterns: BTreeSet<u64>,
+    /// The copies of those patterns that are suppressed as features, which show none.
+    unseen: BTreeSet<u64>,
+}
+
+impl LeftOut {
+    fn of(doc: &Document) -> LeftOut {
+        let suppressed = &doc.configs.suppressed_occurrences;
+        if suppressed.is_empty() {
+            return LeftOut::default();
+        }
+        let placed: BTreeSet<u64> = doc.active_occurrences().map(|o| o.component).collect();
+        // A value the table has no column for suppresses nothing.
+        let columns: BTreeSet<u64> = doc
+            .configs
+            .columns
+            .iter()
+            .filter_map(|c| match c {
+                solidcraft_doc::config::Column::SuppressOccurrence(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        // Each pattern of components with its copies, and with the placements it copies.
+        let mut patterns: Vec<(&Feature, &[u64], Vec<u64>)> = Vec::new();
+        for f in &doc.features {
+            if let FeatureKind::Pattern { components, occurrences, seeds, .. } = &f.kind
+                && doc.is_component_pattern(f.id)
+            {
+                let copied = (0..components.len()).filter_map(|i| doc.pattern_seed_at(components, seeds, i)).map(|o| o.id).collect();
+                patterns.push((f, occurrences.as_slice(), copied));
+            }
+        }
+        // The copies of a suppressed pattern don't show whatever the configuration says.
+        let idle: BTreeSet<u64> = patterns.iter().filter(|(f, ..)| f.suppressed).flat_map(|(_, copies, _)| copies.iter().copied()).collect();
+        let out = |id: &u64| suppressed.contains(id) && columns.contains(id) && !idle.contains(id);
+        let mut left = LeftOut {
+            placements: doc.occurrences.iter().filter(|o| out(&o.id) && placed.contains(&o.component)).map(|o| o.id).collect(),
+            ..LeftOut::default()
+        };
+        let mut inputs: BTreeSet<&str> = BTreeSet::new();
+        for (f, copies, copied) in &patterns {
+            let of_one = matches!(&f.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| left.patterns.contains(&id.0)));
+            if of_one || copies.iter().chain(copied).any(|id| left.placements.contains(id)) {
+                left.patterns.insert(f.id);
+                inputs.extend(f.param_names.iter().map(String::as_str));
+                if f.suppressed {
+                    left.unseen.extend(copies.iter().copied());
+                }
+            }
+        }
+        // One whose count or spacing something else reads has to come, with every placement it needs.
+        let reads = |e: &str| solidcraft_doc::expr::references(e).iter().any(|name| inputs.contains(name.as_str()));
+        let read = !inputs.is_empty()
+            && (doc.params.iter().any(|p| reads(&p.expr))
+                || doc.features.iter().any(|f| !left.patterns.contains(&f.id) && f.kind.expressions().into_iter().any(reads)));
+        if read {
+            let needed: BTreeSet<u64> = patterns.iter().flat_map(|(_, copies, copied)| copies.iter().chain(copied)).copied().collect();
+            left.placements.retain(|id| !needed.contains(id));
+            left.patterns.clear();
+            left.unseen.clear();
+        }
+        left
+    }
+}
+
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
 fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
@@ -2748,14 +2868,61 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
-        // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
-        // the copies of the placements it copied from.
-        copies.clear();
+        // The copies the pattern placed are copied like every other placement, and are its copies
+        // here too: with none, the copy's reconcile would place them a second time, and one of a
+        // suppressed pattern would show.
+        *copies = copies.iter().map(|id| occurrences.get(id).copied()).collect::<Option<_>>().unwrap_or_default();
         for seed in seeds.iter_mut() {
             *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
         }
     }
     Ok(())
+}
+
+/// A Mirror or Pattern copies each body where the placement it was picked at shows it: the copied
+/// feature names the same placement inside the copy (`copied`), and so do a pattern's left-out
+/// copies, which name their body by it, also a body the pattern doesn't pick: one another pattern it
+/// copies picks, or one it picked before. A body that isn't copied (not in `bodies`) stays at its
+/// placement. So does a body picked at a placement outside the copy, which then no longer shows it: the
+/// copied feature says so when it is built.
+fn picked_placements_into_copy(
+    kind: &mut FeatureKind,
+    old: &FeatureKind,
+    bodies: &BTreeMap<String, String>,
+    copied: impl Fn(&[u64]) -> Option<Vec<u64>>,
+) {
+    let (FeatureKind::Mirror { bodies: picked, .. } | FeatureKind::Pattern { bodies: picked, .. }) = old else { return };
+    let (FeatureKind::Mirror { placements, .. } | FeatureKind::Pattern { placements, .. }) = &mut *kind else { return };
+    // A left-out copy with no path may be of a body picked at the design's own root or without a placement.
+    let mut at_root: BTreeSet<&str> = BTreeSet::new();
+    for (body, path) in picked.iter().zip(placements.iter_mut()) {
+        if bodies.contains_key(body.0.as_str())
+            && let Some(new) = copied(path)
+        {
+            if path.is_empty() {
+                at_root.insert(body.0.as_str());
+            }
+            *path = new;
+        }
+    }
+    let (FeatureKind::Pattern { pattern: old, .. }, FeatureKind::Pattern { pattern, .. }) = (old, kind) else { return };
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members: originals, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members: originals, .. }) = old;
+    let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+    | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+    for (member, original) in skip_members.iter_mut().zip(originals) {
+        // The body by its old name: a copied one may have taken the new name of one that is gone.
+        if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, .. }) = &original.2
+            && let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2
+            && bodies.contains_key(body.0.as_str())
+            && (!path.is_empty() || at_root.contains(body.0.as_str()))
+            && let Some(new) = copied(path)
+        {
+            *path = new;
+        }
+    }
 }
 
 /// What copied features point at outside the copy, in words: the external references Paste New

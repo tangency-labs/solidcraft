@@ -317,7 +317,9 @@ fn keep_lengths(kind: &mut FeatureKind, units: &str, values: &BTreeMap<String, s
     }
     let points = sketch.points.iter_mut().filter_map(|p| p.exprs.as_deref_mut()).flat_map(|e| [&mut e.x, &mut e.y]);
     let texts = sketch.links.iter_mut().filter_map(|l| match &mut l.source {
-        solidcraft_sketch::LinkSource::Text { exprs, .. } => Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing]),
+        solidcraft_sketch::LinkSource::Text { exprs, .. } => {
+            Some([&mut exprs.x, &mut exprs.y, &mut exprs.height, &mut exprs.letter_spacing, &mut exprs.width])
+        }
         _ => None,
     });
     for slot in points.chain(texts.flatten()) {
@@ -446,6 +448,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             added.plate_face_history = feature.plate_face_history;
             // A copied Boundary Surface through a curve network names its face as its original does.
             added.network_face_history = feature.network_face_history;
+            // A copied Stitch keeps its original's face naming mode (#44858).
+            added.geometry_face_names = feature.geometry_face_names;
             // A copied Import keeps its original's closed-surface-model reading (#35269).
             added.closed_surface_models = feature.closed_surface_models;
             // And its reading of units (#33773).

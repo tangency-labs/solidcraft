@@ -162,7 +162,8 @@ fn reframe_captured_moves(
     }
     // Where the last captured move of the new parents comes, counted over every move in order.
     let last_above = all.iter().rposition(|m| above.contains(&m.occurrence));
-    let (vals, _) = s.doc.param_values();
+    // As the timeline reads the steps, or the part would jump (#42919).
+    let vals = s.doc.evaluation_values();
     let mut at = 0;
     for f in &mut s.doc_mut().features {
         let FeatureKind::CapturePosition { moves, .. } = &mut f.kind else { continue };
@@ -489,6 +490,7 @@ pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u
         *paths = std::mem::take(paths).into_iter().map(|path| rebased(&path, old_path, new_path).unwrap_or(path)).collect();
     }
     let mut opacity = (*s.visibility.opacity).clone();
+    s.visibility.placement_orders.move_placements(|path| rebased(path, old_path, new_path));
     opacity.move_placements(|path| rebased(path, old_path, new_path));
     if opacity != *s.visibility.opacity {
         s.visibility.opacity = opacity.into();

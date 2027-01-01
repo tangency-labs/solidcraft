@@ -1,0 +1,1 @@
+blend: a chamfer on an edge split by a seam or curve split, picked with an edge it meets at a corner, holds its setbacks at every station (#45797)

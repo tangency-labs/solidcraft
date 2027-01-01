@@ -65,6 +65,12 @@ pub(crate) const EVALUATION_CRATES: &[&str] = &[
     "feature-weld",
     "weld-curved",
 ];
+/// [`EVALUATION_CRATES`], and in a build with scx its adapter, whose bodies the cache then holds
+/// too. Any other build leaves it out: a change to it computes the same models there.
+fn evaluation_crates() -> impl Iterator<Item = &'static str> {
+    let scx = std::env::var_os("CARGO_FEATURE_KERNEL_SCX").map(|_| "kernel-scx");
+    EVALUATION_CRATES.iter().copied().chain(scx)
+}
 /// The other files the saved model depends on, relative to the workspace root.
 pub(crate) const EVALUATION_FILES: &[&str] =
     &["apps/solidcraft-cli/evaluation_source.rs", "crates/io/src/design/native_cache.rs", "crates/io/src/design/repeats.rs", ".cargo/config.toml"];
@@ -84,7 +90,7 @@ const SOLIDCORE_OUTSIDE: &[&str] = &["docs", "plan", "fixtures", "harness", "scr
 const DIRECTORY_OUTSIDE: &[&str] = &["tests", "benches", "examples", "goldens"];
 
 fn evaluation_paths() -> Vec<String> {
-    let mut paths: Vec<String> = EVALUATION_CRATES.iter().map(|c| format!("crates/{c}")).collect();
+    let mut paths: Vec<String> = evaluation_crates().map(|c| format!("crates/{c}")).collect();
     paths.extend(EVALUATION_TREES.iter().map(|t| (*t).to_string()));
     paths.extend(EVALUATION_FILES.iter().map(|f| (*f).to_string()));
     paths
@@ -317,7 +323,7 @@ fn solidcore_evaluated(path: &str) -> bool {
 /// reruns when any of it changes, and its uncommitted changes are part of the git digest.
 pub(crate) fn watched(root: &Path) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
-    for c in EVALUATION_CRATES {
+    for c in evaluation_crates() {
         let crate_path = root.join(format!("crates/{c}"));
         if let Some(entries) = sorted_dir(&crate_path) {
             let mut added = false;

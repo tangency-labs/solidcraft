@@ -64,6 +64,7 @@ impl Rng {
 fn random_grants(rng: &mut Rng, base: &Path) -> Grants {
     let mut grants = Grants {
         package_hash: Some(format!("{:064x}", rng.next())),
+        commands: (rng.below(2) == 0).then(|| [format!("drawing.command{}", rng.below(8))].into()),
         command_groups: ["app", "doc", "file", "plugin"].iter().filter(|_| rng.below(2) == 0).map(|g| g.to_string()).collect(),
         ..Default::default()
     };
@@ -182,10 +183,15 @@ fn a_folder_spelt_another_way_is_copied() {
 /// or `FileGrant` stops this test from building, until it is checked there too.
 #[test]
 fn same_grants_knows_every_field() {
-    let Grants { package_hash: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
+    let Grants { package_hash: _, commands: _, command_groups: _, folders: _, fuel: _, memory_mib: _, input_folder: _ } = Grants::default();
     let FileGrant { name: _, folder: _, read: _, write: _ } = FileGrant { name: String::new(), folder: PathBuf::new(), read: true, write: false };
     let grants = BTreeMap::from([("gears".to_string(), approved(&["file"], &std::env::temp_dir()))]);
     assert!(super::same_grants(&grants, &grants));
+    let mut changed = grants.clone();
+    changed.get_mut("gears").unwrap().commands = Some(["drawing.create".into()].into());
+    assert!(!super::same_grants(&grants, &changed));
+    changed.get_mut("gears").unwrap().commands = Some(Default::default());
+    assert!(!super::same_grants(&grants, &changed));
 }
 
 /// Frames that change nothing: the old `apply_policy` copies every id turned off and every
