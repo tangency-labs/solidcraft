@@ -263,6 +263,7 @@ fn kernel_body(b: &Brep, cancel: &dyn Fn() -> bool) -> Result<k::body::Brep, Hlr
                 curve: curve(&e.curve)?,
                 nurbs: e.nurbs.as_deref().map(curve).transpose()?,
                 interval: e.interval,
+                tolerance: e.tolerance,
             })
         })
         .collect::<Result<_, HlrError>>()?;
@@ -471,32 +472,59 @@ pub fn silhouettes_on(
     opts: &Options,
     workers: &dyn Workers,
 ) -> Result<Vec<Silhouette>, HlrError> {
-    Ok(
-        k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers)?
-            .into_iter()
-            .map(|s| Silhouette {
-                face: s.face,
-                geometry: s.geometry.iter().map(record_seg2).collect(),
-                accuracy: accuracy(s.accuracy),
-                points: s.points,
-                exact: s.spline.map(|sp| {
-                    let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
-                    let curve = if polynomial {
-                        Curve::Spline {
-                            knots: sp.knots,
-                            points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
-                        }
-                    } else {
-                        Curve::RationalSpline {
-                            knots: sp.knots,
-                            homogeneous: sp.homogeneous,
-                        }
-                    };
-                    (curve, sp.range, sp.ends.map(Vec3::from))
-                }),
-            })
-            .collect(),
+    k::silhouettes_on(def, &kernel_placement(p), &kernel_view(view), opts, workers).map(recorded)
+}
+
+/// [`silhouettes_on`] for face `face` alone, with the faces on its surface
+/// ([`k::face_silhouettes_on`]).
+///
+/// # Errors
+/// As [`silhouettes`].
+pub fn face_silhouettes_on(
+    def: &Prepared,
+    face: usize,
+    p: &Placement,
+    view: &View,
+    opts: &Options,
+    workers: &dyn Workers,
+) -> Result<Vec<Silhouette>, HlrError> {
+    k::face_silhouettes_on(
+        def,
+        face,
+        &kernel_placement(p),
+        &kernel_view(view),
+        opts,
+        workers,
     )
+    .map(recorded)
+}
+
+/// The kernel's silhouettes in the record's curves and segments.
+fn recorded(silhouettes: Vec<k::Silhouette>) -> Vec<Silhouette> {
+    silhouettes
+        .into_iter()
+        .map(|s| Silhouette {
+            face: s.face,
+            geometry: s.geometry.iter().map(record_seg2).collect(),
+            accuracy: accuracy(s.accuracy),
+            points: s.points,
+            exact: s.spline.map(|sp| {
+                let polynomial = sp.homogeneous.iter().all(|h| h[3] == 1.);
+                let curve = if polynomial {
+                    Curve::Spline {
+                        knots: sp.knots,
+                        points: sp.homogeneous.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+                    }
+                } else {
+                    Curve::RationalSpline {
+                        knots: sp.knots,
+                        homogeneous: sp.homogeneous,
+                    }
+                };
+                (curve, sp.range, sp.ends.map(Vec3::from))
+            }),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1015,6 +1043,178 @@ mod tests {
         ));
         let body = kernel_body(&rec, &|| false).unwrap();
         assert!(body.faces.iter().all(|f| f.bound == 0.));
+    }
+
+    /// The lengths drawn seen, hidden and undecided of `b` along `d`, freeform faces included,
+    /// pieces another line covers left out.
+    #[allow(clippy::disallowed_methods)] // measures the drawing, not ops geometry
+    fn drawn_along(b: &Brep, d: Vec3, up: Vec3) -> [f64; 3] {
+        let options = Options {
+            freeform: true,
+            threads: 1,
+            ..Options::default()
+        };
+        let scene = [Placement {
+            body: 0,
+            rotation: [Vec3::X, Vec3::Y, Vec3::Z],
+            translation: Vec3::ZERO,
+        }];
+        let view = View::new(d, up).unwrap();
+        let defs = [prepare(b, &options).unwrap()];
+        let drawing = hidden_lines(&defs, &scene, &view, &options, &|| false).unwrap();
+        let mut sum = [0.; 3];
+        for p in drawing.lines.iter().flat_map(|l| &l.pieces) {
+            let length: f64 = p
+                .geometry
+                .iter()
+                .map(|s| {
+                    let n = if matches!(s, Seg2::Line { .. }) {
+                        1
+                    } else {
+                        512
+                    };
+                    let at = |i: u32| crate::prism::segment_point(s, f64::from(i) / f64::from(n));
+                    (0..n)
+                        .map(|i| (at(i), at(i + 1)))
+                        .map(|(a, b)| det::hypot(b.x - a.x, b.y - a.y))
+                        .sum::<f64>()
+                })
+                .sum();
+            if !p.covered {
+                sum[match p.visibility {
+                    Visibility::Visible => 0,
+                    Visibility::Hidden => 1,
+                    Visibility::Uncertain => 2,
+                }] += length;
+            }
+        }
+        sum
+    }
+
+    /// An imported edge is a spline fitted to where its two faces meet, and lies up to its
+    /// tolerance inside one of them. Seen from that face's side, the ray toward the viewer leaves
+    /// the face's own surface that little further on, which hides nothing. A cone frustum with a
+    /// flat, the hyperbola between them fitted by a cubic of 4 spans, 6.4e-3 mm inside the cone
+    /// at most, seen from above and from behind the flat.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn an_edge_within_its_tolerance_inside_its_own_face_is_seen() {
+        use crate::boolean::{boolean, BooleanOp};
+        use std::f64::consts::PI;
+        let (base, top, tall, flat) = (25.5106, 8.0086, 15.263, 15.1315);
+        let cone = crate::body::make_cone([0.; 3], base, top, tall).unwrap();
+        let size = [4. * base, 2. * base, 2. * tall];
+        let beyond = crate::body::make_box([-2. * base, flat, -0.5 * tall], size).unwrap();
+        let body = boolean(cone, beyond, BooleanOp::Subtract).unwrap().unwrap();
+        let exact = body.to_record().unwrap().0;
+        // The hyperbola's height over the flat's x, and its slope.
+        let half = (base * base - flat * flat).sqrt();
+        let fall = tall / (base - top);
+        let height = |x: f64| (base - det::hypot(x, flat)) * fall;
+        let slope = |x: f64| -x / det::hypot(x, flat) * fall;
+        let on_flat = |v: &u32| {
+            let p = exact.vertices[*v as usize].point;
+            (p[1] - flat).abs() < 1e-6 && p[2].abs() < 1e-6
+        };
+        let edge = exact
+            .edges
+            .iter()
+            .position(|e| !matches!(e.curve, Curve::Line { .. }) && e.vertices.iter().all(on_flat))
+            .unwrap();
+        let mut fitted = exact.clone();
+        let e = &mut fitted.edges[edge];
+        let from = half * exact.vertices[e.vertices[0] as usize].point[0].signum();
+        let [t0, t1] = e.interval;
+        let (mut points, mut knots) = (vec![[from, flat, height(from)]], vec![t0; 4]);
+        for i in 0..4 {
+            let x = |i: i32| from * (1. - 0.5 * f64::from(i));
+            let (a, b, h) = (x(i), x(i + 1), -0.5 * from);
+            points.push([a + h / 3., flat, height(a) + slope(a) * h / 3.]);
+            points.push([b - h / 3., flat, height(b) - slope(b) * h / 3.]);
+            points.push([b, flat, height(b)]);
+            let end = t0 + (t1 - t0) * 0.25 * f64::from(i + 1);
+            knots.extend(vec![end; if i == 3 { 4 } else { 3 }]);
+        }
+        e.curve = Curve::Spline { knots, points };
+        e.nurbs = None;
+        e.tolerance = 9.7e-3;
+        // From above: the base's arc and the flat's chord (the hyperbola lies on it), and the top.
+        let arc = base * (2. * PI - 2. * det::atan2(half, flat));
+        let above = arc + 2. * half + 2. * PI * top;
+        // From behind the flat: the frustum's outline, the hyperbola behind it hidden.
+        let sides = 2. * det::hypot(base - top, tall);
+        let front = 2. * base + 2. * top + sides;
+        for body in [&exact, &fitted] {
+            let [seen, hidden, unsure] = drawn_along(body, -Vec3::Z, Vec3::Y);
+            assert!((seen - above).abs() < 1e-3, "{seen} of {above} seen");
+            assert!(
+                hidden + unsure < 1e-6,
+                "{hidden} hidden, {unsure} undecided"
+            );
+            let [seen, hidden, unsure] = drawn_along(body, Vec3::Y, Vec3::Z);
+            assert!((seen - front).abs() < 1e-3, "{seen} of {front} seen");
+            assert!(hidden > 2. * half, "{hidden} hidden");
+            assert!(unsure < 1e-6, "{unsure} undecided");
+        }
+    }
+
+    /// The own face of an edge can wave: rise in front of it and come back down past the sight line
+    /// at a small slope, all within the reach of the edge's tolerance. The edge is then hidden. The
+    /// wall is z = x (1 - x) (p + q (1 - x)^2), 0.18 mm high in front of the edge at x = 0 and back
+    /// at its height at x = 1, where its slope is p.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+    fn an_edge_behind_a_wave_of_its_own_face_is_hidden() {
+        use crate::sweep::{extrude, Curve as Side, DraftCorner};
+        let (long, deep, wide): (f64, _, _) = (1.2952, 4.4584, 10.094);
+        let (p, q) = (0.0163, 1.6885);
+        // z = a[1] x + a[2] x^2 + a[3] x^3 + a[4] x^4 as a Bezier curve over 0..long.
+        let a = [0., p + q, -(p + 3. * q), 3. * q, -q];
+        let choose =
+            |n: i32, k: i32| (0..k).fold(1., |c, i| c * f64::from(n - i) / f64::from(i + 1));
+        let points: Vec<[f64; 4]> = (0..=4)
+            .map(|j| {
+                let z = (0_i32..)
+                    .zip(a)
+                    .take_while(|(i, _)| *i <= j)
+                    .map(|(i, a)| choose(j, i) / choose(4, i) * a * det::powi(long, i))
+                    .sum();
+                [long * f64::from(j) / 4., 0., z, 1.]
+            })
+            .collect();
+        let end = [long, 0., points[4][2]];
+        let line = |start, end| Side::Line { start, end };
+        let profile = [
+            Side::Nurbs {
+                degree: 4,
+                points,
+                knots: [[0.; 5], [1.; 5]].concat(),
+            },
+            line(end, [long, 0., -deep]),
+            line([long, 0., -deep], [0., 0., -deep]),
+            line([0., 0., -deep], [0.; 3]),
+        ];
+        let body = extrude(
+            &profile,
+            [0., 1., 0.],
+            wide,
+            0.,
+            DraftCorner::default(),
+            true,
+        );
+        let mut body = body.unwrap().to_record().unwrap().0;
+        let at_edge = |v: &u32| {
+            let p = body.vertices[*v as usize].point;
+            p[0].abs() < 1e-9 && p[2].abs() < 1e-9
+        };
+        let edge = body
+            .edges
+            .iter()
+            .position(|e| e.vertices.iter().all(at_edge));
+        body.edges[edge.unwrap()].tolerance = 0.0176;
+        let [_, hidden, unsure] = drawn_along(&body, -Vec3::X, Vec3::Z);
+        assert!((hidden - wide).abs() < 1e-3, "{hidden} of {wide} hidden");
+        assert!(unsure < 1e-6, "{unsure} undecided");
     }
 
     /// A deviation scales with the curve; an analytic curve stays analytic and a sampled zero
