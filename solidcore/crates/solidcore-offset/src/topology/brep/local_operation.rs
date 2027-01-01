@@ -2196,6 +2196,41 @@ fn carries_offset_flanks(b: &Brep, faces: &[FaceId], surfaces: &[Surface]) -> Re
     Ok(surfaces.iter().any(offset) && only_carries_flanks(b, faces, surfaces, faces)?)
 }
 
+/// Whether one of `faces` may be a thread's flank that an earlier move left without its definition: a
+/// net beside two cylinders of different radii about one axis, the thread's lands.
+fn any_bare_flank(b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &face in faces {
+        let bare = face_ops::surface(b, face)?.is_some_and(|own| {
+            own.kept_sweep().is_none() && matches!(own.kind(), SurfaceKind::BSpline(_))
+        });
+        if !bare {
+            continue;
+        }
+        let mut lands: Vec<(Axis2Placement, f64)> = Vec::new();
+        for e in face4::edges(b, face, None, false, None)? {
+            for other in crate::topology::edge::faces(b, e, None)? {
+                if other != face {
+                    lands.extend(face_ops::surface(b, other)?.and_then(cylinder_axis));
+                }
+            }
+        }
+        let Some((first, radius)) = lands.pop() else {
+            continue;
+        };
+        let (at, axis) = (first.origin(), first.z_axis());
+        let other_land = lands.iter().any(|(placement, r)| {
+            let off = placement.origin() - at;
+            placement.z_axis().cross(axis).length() < EFF_ZERO_SQRT
+                && off.cross(axis).length() < b.tolerance()
+                && (r.abs() - radius.abs()).abs() > b.tolerance()
+        });
+        if other_land {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether every moved screw flank that is another's normal offset keeps its offset and its pitch,
 /// so that the operation carries it by a rigid motion and does not offset it further.
 fn only_carries_flanks(
@@ -2523,6 +2558,8 @@ fn local_operation_on(
             };
             executive.set_thread_reach(reach, how.moves.ends);
         }
+    } else if how.moves.rigid && !how.moves.turned_over && any_bare_flank(b, &moved)? {
+        executive.set_carries_bare_flank();
     }
     if drop_swallowed {
         executive.set_drop_swallowed();

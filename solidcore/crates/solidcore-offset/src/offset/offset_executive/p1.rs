@@ -1610,6 +1610,11 @@ impl OffsetExecutive {
         self.edge_bounds.keep_near();
     }
 
+    /// A thread's flank without its definition is carried ([`super::reach::EdgeBounds::start_at_foot`]).
+    pub(crate) fn set_carries_bare_flank(&mut self) {
+        self.edge_bounds.start_at_foot();
+    }
+
     pub(crate) fn set_thread_reach(
         &mut self,
         reach: crate::offset::screw_reach::ThreadReach,

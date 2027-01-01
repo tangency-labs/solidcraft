@@ -4796,7 +4796,7 @@ fn cylinder_section(
     Ok(along_line(radical.quadric(), &line).map(|along| (axis, line, along)))
 }
 
-/// Newton's start for a piece of a moved thread flank's edge on a plane ([`EdgeBounds::keep_near`]):
+/// Newton's start for a piece of a moved thread flank's edge on a plane ([`EdgeBounds::start_at_foot`]):
 /// the parameters of the edge's point at the piece's middle, `at`, on the net ([`net::Net::foot`];
 /// `foot` carries them from piece to piece), as [`net::section_quadric_meets`] starts. A flank winds
 /// several turns and meets the plane on each: started from the last piece's meeting, the pieces
@@ -5542,6 +5542,9 @@ pub struct EdgeBounds {
     /// Whether a moved net's meeting much farther away than the net is large is given up
     /// ([`Self::keep_near`]).
     near: bool,
+    /// Whether a moved net's meeting with a plane is looked for from the edge's own place on the net
+    /// ([`Self::start_at_foot`]).
+    at_foot: bool,
 }
 
 /// How many times its own size a carried net may reach ([`EdgeBounds::keep_near`]). A flank of an
@@ -5562,6 +5565,13 @@ impl EdgeBounds {
     /// end met the end's plane 137 m away, and the reach took minutes to bound.
     pub(crate) fn keep_near(&mut self) {
         self.near = true;
+        self.at_foot = true;
+    }
+
+    /// Looks for a moved net's meeting with a plane from the edge's own place on the net
+    /// ([`start_at_foot`]).
+    pub(crate) fn start_at_foot(&mut self) {
+        self.at_foot = true;
     }
 
     /// (solidcraft#18252) Notes `edges` and `vertices` as covered by the move: they have no
@@ -5601,6 +5611,7 @@ impl EdgeBounds {
             covered_vertices: self.covered_vertices.clone(),
             only: Some(e),
             near: self.near,
+            at_foot: self.at_foot,
         };
         let _ = local_extension_reach_across(
             k,
@@ -7063,6 +7074,7 @@ pub fn local_extension_reach_across(
             };
             // how far a moved net may reach ([`EdgeBounds::keep_near`])
             let near = bounds.near && net_moved;
+            let at_foot = bounds.at_foot && net_moved;
             let farthest = |net: &net::Net| {
                 if near {
                     FARTHEST * net.size()
@@ -7316,7 +7328,7 @@ pub fn local_extension_reach_across(
                     let followed = n.is_closed() || !not_followed.contains(&e);
                     let farthest = farthest(n);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        if near {
+                        if at_foot {
                             guess.set(start_at_foot(n, mid.0, &foot)?);
                         }
                         let found = plane_net_piece(over, mid, dt, plane, n, &guess, followed);
