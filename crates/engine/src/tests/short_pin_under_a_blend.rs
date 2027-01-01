@@ -353,6 +353,52 @@ fn a_covered_tube_s_bore_that_steps_aside_or_meets_a_hole_across_it_stays_open()
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A block 2 long and 1 wide whose top is 0.4 over the floor, 1.5 to 2.5 from the wall, under a blend
+/// of 5 that covers it, with a U-shaped bore right through it and the part: a base 1.5 long, 2.1 to 2.3
+/// from the wall, and two arms 0.3 wide from it to 1.7 from the wall, 0.8 apart. The middle of the
+/// bore's box lies between the arms, in the block, so a round took the bore above the floor and the
+/// one below it for two different holes and kept neither open; the chamfer reads the same bore above
+/// the floor only. By hand: the step with its whole blend, less the hole
+/// across its far side, and less the bore, 0.54 in section, through the 10 below the floor and up to
+/// the blend over the base and over the arms.
+#[test]
+fn a_covered_block_s_u_shaped_bore_stays_open() {
+    // every case is run, so that one run shows all that fail
+    let mut wrong = Vec::new();
+    for round in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [9, -12.5, 9], "length": 2, "width": 1, "height": 1.4, "operation": "join"}));
+        run(&mut s, "solid.box", json!({"corner": [9.25, -12.3, -1], "length": 1.5, "width": 0.2, "height": 41, "operation": "cut"}));
+        for x in [9.3, 10.4] {
+            run(&mut s, "solid.box", json!({"corner": [x, -12.2, -1], "length": 0.3, "width": 0.5, "height": 41, "operation": "cut"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [24, -17, 6], "length": 3, "width": 2.5, "height": 40, "operation": "cut"}));
+        let blended = if round {
+            s.execute("solid.fillet", &json!({"edges": [[3, -10, 10]], "radius": 5}))
+        } else {
+            s.execute("solid.chamfer", &json!({"edges": [[3, -10, 10]], "distance": 5}))
+        };
+        if let Err(e) = blended {
+            wrong.push(format!("round {round}: {e}"));
+            continue;
+        }
+        // the blend's height over the floor, summed from `from` to `to` off the wall
+        let strips = 20_000_u32;
+        let under_blend = |from: f64, to: f64| -> f64 {
+            let step = (to - from) / f64::from(strips);
+            (0..strips).map(|i| height_of_5(round, from + (f64::from(i) + 0.5) * step) * step).sum()
+        };
+        let bore = 0.54 * 10.0 + 1.5 * under_blend(2.1, 2.3) + 2.0 * 0.3 * under_blend(1.7, 2.1);
+        let (made, want) = (volume(&mut s), covered_tube(40.0, round, 0.0, bore));
+        if (made - want).abs() >= 1e-5 || made.is_nan() {
+            wrong.push(format!("round {round}: {made} against {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The 16 chamfers of #39830: 4 and 5, over a tube 0.1 and 0.4 high whose bore ends from 0 to 3 below
 /// the floor. By hand: the step with its whole chamfer, `d^2 / 2` in section, less the hole 3 wide and
 /// 2.5 deep that crosses its far side (the chamfer stands up to 0.5 over it), and less the bore, up to

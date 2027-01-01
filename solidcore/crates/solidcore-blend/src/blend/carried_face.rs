@@ -1036,6 +1036,47 @@ fn middle(outline: &Loop2) -> Point2 {
     Point2::new(0.5 * (lo[0] + hi[0]), 0.5 * (lo[1] + hi[1]))
 }
 
+/// A point that `outline` holds: the middle of its box where that is one, as for any outline
+/// that turns one way only. That middle lies outside a U's or a curved slot's. There the line through
+/// it along the first axis crosses the outline, read as a polygon through [`FOOT_SAMPLES`] points of
+/// each piece, an even number of times, and leaves it between the first crossing and the second,
+/// the third and the fourth, and so on: the middle of the longest such stretch that the outline itself
+/// holds ([`Loop2::holds`]). `None` where it holds none of them.
+fn inside(outline: &Loop2) -> Option<Point2> {
+    let at = middle(outline);
+    if outline.holds(at) == Some(true) {
+        return Some(at);
+    }
+    let mut corners = Vec::new();
+    for seg in &outline.segs {
+        for i in 0..FOOT_SAMPLES {
+            #[allow(clippy::cast_precision_loss)]
+            let t = i as f64 / FOOT_SAMPLES as f64;
+            corners.push(seg.point_at(t));
+        }
+    }
+    let next = corners.iter().skip(1).chain(corners.first());
+    let mut crossings: Vec<f64> = corners
+        .iter()
+        .zip(next)
+        .filter(|(p, q)| (p.y > at.y) != (q.y > at.y))
+        .map(|(p, q)| p.x + (at.y - p.y) / (q.y - p.y) * (q.x - p.x))
+        .collect();
+    crossings.sort_by(f64::total_cmp);
+    let mut found: Option<(f64, Point2)> = None;
+    for stretch in crossings.chunks_exact(2) {
+        let &[from, to] = stretch else {
+            continue;
+        };
+        let here = Point2::new(0.5 * (from + to), at.y);
+        let longer = found.is_none_or(|(long, _)| to - from > long);
+        if longer && outline.holds(here) == Some(true) {
+            found = Some((to - from, here));
+        }
+    }
+    found.map(|(_, here)| here)
+}
+
 /// How much wider than a hole its outline is taken, as a share of its size, where a side on the
 /// hole's own wall would be in the way: what the blend lacks over an open bore ends on that wall, and
 /// a cut along it can fail or leave a sliver. More than a polygon through [`FOOT_SAMPLES`] points of
@@ -1476,6 +1517,9 @@ fn outer_short_and_ledge(
 /// is read just above the face for a round too: straight under its middle the part has no material,
 /// there and halfway down to there ([`in_no_material`]), so it is as deep as a hole the section shows.
 /// One that ends higher has material under it there, and is left to the finished body's reading.
+/// A bore above the face and a hole below it are the same one where either holds a point of the other
+/// ([`over`]), a point of the outline itself: the middle of a U's box is not one. Where what stands on
+/// the face ends too near it for a section between the two ([`read_height`]), the holes below are taken.
 ///
 /// Nothing where a hole beside the pins runs at an angle to the face ([`BORE_ASIDE`]), or one in a pin
 /// does both below the face and above it: the opening straight over it would leave out some of the
@@ -1689,11 +1733,11 @@ pub fn raised(
     let above = if feet.is_empty() {
         None
     } else {
-        let read = first_end(k, b, c, &feet, [4.0 * tol, depth]).and_then(|end| {
-            let high = 0.5 * end.unwrap_or(depth);
-            Ok((high, holes_down_to(b, -high)?))
+        let read = read_height(k, b, c, &feet, 4.0 * tol, depth).and_then(|high| match high {
+            Some(high) => Ok(Some((high, holes_down_to(b, -high)?))),
+            None => Ok(None),
         });
-        crate::error::ignored(read)?
+        crate::error::ignored(read)?.flatten()
     };
     let known = above.is_some();
     let above = if let Some((high, holes)) = above {
@@ -1709,11 +1753,7 @@ pub fn raised(
         deep.clone()
     };
     // a hole below the face is a bore where one above it that comes out of the pin stands over it
-    let goes_on = |hole: &Loop2| {
-        let over =
-            |o: &Loop2| o.holds(middle(hole)) == Some(true) || hole.holds(middle(o)) == Some(true);
-        !known || above.iter().any(|(o, _)| over(o))
-    };
+    let goes_on = |hole: &Loop2| !known || above.iter().any(|(o, _)| over(hole, o));
     // The opening straight over a hole at an angle is not the hole's, so nothing here is taken as
     // standing on the face.
     let slanted_beside = deep
@@ -1841,9 +1881,6 @@ pub fn raised(
     // the part's hole all the same, as deep as one the section shows, and is taken as it leaves
     // the face, as for a chamfer.
     if known && !down_to_the_face {
-        let over = |one: &Loop2, other: &Loop2| {
-            one.holds(middle(other)) == Some(true) || other.holds(middle(one)) == Some(true)
-        };
         let unseen: Vec<&Loop2> = above
             .iter()
             .filter(|(hole, square)| *square && !deep.iter().any(|(o, _)| over(hole, o)))
@@ -1852,7 +1889,10 @@ pub fn raised(
         if !unseen.is_empty() {
             let sections = [section_at(b, 0.5 * depth)?, section_at(b, depth)?];
             for hole in unseen {
-                let at = middle(hole);
+                // a point of the bore itself: the middle of a U's box has the part's material under it
+                let Some(at) = inside(hole) else {
+                    continue;
+                };
                 if sections.iter().all(|section| in_no_material(section, at)) {
                     out.bores.push(Region2 {
                         outer: hole.reversed(),
@@ -1897,6 +1937,14 @@ pub fn raised(
         });
     }
     Ok(out)
+}
+
+/// Whether one of two outlines stands over the other: it holds a point of the other's ([`inside`]).
+/// Not the middle of the other's box, which a U's or a curved slot's own outline does not hold, so
+/// that two of the same shape would never stand over each other.
+fn over(one: &Loop2, other: &Loop2) -> bool {
+    let holds = |outline: &Loop2, of: &Loop2| inside(of).and_then(|at| outline.holds(at));
+    holds(one, other) == Some(true) || holds(other, one) == Some(true)
 }
 
 /// Whether `at` lies in none of the material of a section, its `regions`: outside each of them, or
@@ -2054,6 +2102,29 @@ fn first_end(
         }
     }
     Ok(first)
+}
+
+/// How far above the face of `c` what stands on its `feet` is read: half way up to the first end or
+/// change of anything there ([`first_end`]) more than `clear` above the face, or half of `depth` with
+/// none that low. `None` where something there ends or changes nearer to the face than `clear`, though
+/// above it by more than the body's tolerance, as a foot is ([`foot_rises`]): no section lies both clear
+/// of the face and below that end, and one above it shows nothing of a bore through what ends there.
+///
+/// # Errors
+/// Those of [`first_end`].
+fn read_height(
+    k: &Kernel,
+    b: &Brep,
+    c: &CarriedFace,
+    feet: &[Loop2],
+    clear: f64,
+    depth: f64,
+) -> Result<Option<f64>> {
+    if first_end(k, b, c, feet, [b.tolerance(), clear])?.is_some() {
+        return Ok(None);
+    }
+    let end = first_end(k, b, c, feet, [clear, depth])?;
+    Ok(Some(0.5 * end.unwrap_or(depth)))
 }
 
 /// The openings over `mouth`, a hole whose mouth what stands beside it covers in part: the holes
@@ -3250,6 +3321,84 @@ mod tests {
                 .map(|(a, b)| Seg2::Line { a: p(a), b: p(b) })
                 .collect(),
         }
+    }
+
+    /// A U 6 across with arms 2 wide and a tongue between them from y = -1 up: the middle of its box,
+    /// (0, 0), lies on the tongue, outside it. The line y = 0 crosses it at x = -3, -1, 1 and 3, so its
+    /// point is the middle of the first arm, (-2, 0), whichever way it runs. Two such outlines stand
+    /// over each other, as a bore's above the face and below it do; a square 1 across on the tongue
+    /// about (0, 0) stands over neither arm. A rectangle's point is the middle of its box.
+    #[test]
+    fn an_outline_s_point_lies_in_it_where_the_middle_of_its_box_does_not() {
+        let u = polygon(&[
+            (-3.0, -3.0),
+            (3.0, -3.0),
+            (3.0, 3.0),
+            (1.0, 3.0),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+            (-1.0, 3.0),
+            (-3.0, 3.0),
+        ]);
+        assert_eq!(u.holds(middle(&u)), Some(false));
+        for outline in [u.clone(), u.reversed()] {
+            let at = inside(&outline).unwrap();
+            assert!((at.x + 2.0).abs() < 1e-12 && at.y.abs() < 1e-12, "{at:?}");
+            assert_eq!(outline.holds(at), Some(true));
+            assert!(over(&outline, &u) && over(&u, &outline));
+        }
+        let on_tongue = polygon(&[(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]);
+        assert!(!over(&u, &on_tongue) && !over(&on_tongue, &u));
+        let rectangle = polygon(&[(3.0, 2.0), (7.0, 2.0), (7.0, 4.0), (3.0, 4.0)]);
+        let at = inside(&rectangle).unwrap();
+        assert!(
+            (at.x - 5.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12,
+            "{at:?}"
+        );
+    }
+
+    /// A block 2 square and 1 high over a foot that holds it, with the face taken `top` below its top
+    /// and holes read down to 0.4. A top 1 up is past that: the section is taken 0.2 up. One 0.2 up is
+    /// read half way, 0.1 up. One 0.00003 up, between the body's tolerance of 0.00001 and the 0.00004 a
+    /// section must clear the face by, is not read: the section 0.2 up would pass over the block and
+    /// show no bore in it.
+    #[test]
+    fn what_ends_too_near_the_face_is_not_read_above_it() {
+        let mut k = Kernel::default();
+        let b = prism(
+            &mut k,
+            &[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            1.0,
+        );
+        let feet = [polygon(&[
+            (-1.0, -1.0),
+            (3.0, -1.0),
+            (3.0, 3.0),
+            (-1.0, 3.0),
+        ])];
+        let face_at = |top: f64| CarriedFace {
+            face: FaceId::from_index(0),
+            origin: Point3::new(0.0, 0.0, 1.0 - top),
+            along: Vec3::new(1.0, 0.0, 0.0),
+            across: Vec3::new(0.0, 1.0, 0.0),
+            outline: [[0.0; 2]; 4],
+            length: 2.0,
+            ends: [0.0; 2],
+            depth: [-400.0, 0.0],
+            reach: 400.0,
+            contact: [5.0; 2],
+            other_side: -1.0,
+            other: None,
+            other_turns: None,
+            fills_past: false,
+            on_planes: false,
+            squared: false,
+            turn: None,
+        };
+        let read = |top: f64| read_height(&k, &b, &face_at(top), &feet, 4e-5, 0.4).unwrap();
+        assert!((read(1.0).unwrap() - 0.2).abs() < 1e-12);
+        assert!((read(0.2).unwrap() - 0.1).abs() < 1e-12);
+        assert_eq!(read(3e-5), None);
     }
 
     /// A face 32 long and 6 deep, whole and with a notch 0.2 wide down to 4 in its middle: a contact
