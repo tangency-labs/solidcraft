@@ -34,54 +34,90 @@ pub struct NamingOrigin {
     pub depth: usize,
     /// Instance transforms of a pattern or mirror (its copies are named after their sources).
     pub mats: Vec<crate::Mat>,
-    /// The tools ([`NamingOrigin::tools_without_history`]) stored in another frame than a body the
-    /// feature made or changed: empty where all stand in one, and where the feature is not marked
-    /// [`Feature::tool_faces_where_placed`].
-    pub(crate) tools_elsewhere: Vec<ToolElsewhere>,
+    /// Where the feature's tools stand, seen from the bodies it made or changed: empty where all are
+    /// stored in one frame, and where the feature is not marked [`Feature::tool_faces_where_placed`].
+    pub(crate) tools_elsewhere: ToolsElsewhere,
 }
 
-/// A tool of a feature that stands in another frame than a body the feature made or changed: its
-/// component is placed elsewhere, or it has an offset of its own.
-#[derive(Debug)]
-pub(crate) struct ToolElsewhere {
-    /// The body made or changed, by name.
-    made: String,
-    /// The tool, by name.
-    tool: String,
-    /// From the frame the tool is stored in into the made body's.
-    into_made: crate::Mat,
+/// The tools of a feature ([`NamingOrigin::tools_without_history`]) stored in another frame than a body
+/// it made or changed: their component is placed elsewhere, or they have an offset of their own.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ToolsElsewhere {
+    /// The body these names are for, as it was called when the feature made it: it may have been
+    /// renamed since. `None` while the pieces of a split are being told apart.
+    made: Option<String>,
+    /// By body made or changed, and by tool: from the frame the tool is stored in into the body's.
+    into: BTreeMap<String, BTreeMap<String, crate::Mat>>,
 }
 
-impl ToolElsewhere {
-    /// Those of `origin`'s feature for the `made` bodies, each with its frame's place in the world.
-    /// `world` gives that of a body of the model before.
+/// Where a tool stands, seen from a body its feature made ([`ToolsElsewhere`]).
+enum ToolPlace<'a> {
+    /// In the body's own frame.
+    Here,
+    /// Moved by this from the frame it is stored in.
+    Moved(&'a crate::Mat),
+    /// Not known: the bodies this one was made from are in different frames.
+    Unknown,
+}
+
+impl ToolsElsewhere {
+    /// Those of the feature `origin` is for. `bodies`: the bodies it changed as they were before, and
+    /// those it made, each with its frame's place in the world; `world` gives that of a tool.
     pub(crate) fn of<'a>(
         origin: &NamingOrigin,
-        made: impl Iterator<Item = (&'a str, crate::Mat)>,
+        bodies: impl Iterator<Item = (&'a str, crate::Mat)>,
         world: impl Fn(&ModelBody) -> crate::Mat,
-    ) -> Vec<ToolElsewhere> {
-        if !origin.feature.tool_faces_where_placed {
-            return Vec::new();
-        }
+    ) -> ToolsElsewhere {
         let names: BTreeSet<&str> = origin.tools_without_history().into_iter().collect();
         let tools: Vec<(&str, crate::Mat)> = names.into_iter().filter_map(|name| Some((name, world(origin.before.body(name)?)))).collect();
-        let mut elsewhere = Vec::new();
-        for (made, at) in made {
-            for (tool, placed) in tools.iter().filter(|(tool, placed)| *tool != made && *placed != at) {
-                let Some(back) = crate::mat_inverse(&at) else { continue };
-                let into_made = crate::mat_mul(&back, placed);
-                elsewhere.push(ToolElsewhere { made: made.to_string(), tool: (*tool).to_string(), into_made });
-            }
+        let mut into: BTreeMap<String, BTreeMap<String, crate::Mat>> = BTreeMap::new();
+        for (body, at) in bodies {
+            let Some(back) = crate::mat_inverse(&at) else { continue };
+            let moved = tools.iter().filter(|(tool, placed)| *tool != body && *placed != at);
+            let moved: BTreeMap<String, crate::Mat> = moved.map(|(tool, placed)| ((*tool).to_string(), crate::mat_mul(&back, placed))).collect();
+            into.insert(body.to_string(), moved);
         }
-        elsewhere
+        if into.values().all(BTreeMap::is_empty) { ToolsElsewhere::default() } else { ToolsElsewhere { made: None, into } }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.into.is_empty()
+    }
+
+    /// The same for the body `made`.
+    pub(crate) fn for_body(&self, made: &str) -> ToolsElsewhere {
+        ToolsElsewhere { made: Some(made.to_string()), into: self.into.clone() }
+    }
+
+    /// Where `tool` stands, seen from `b`. A body the feature went through on its way (it has no name) is in
+    /// the frame of the body before that it was made from, one of `from`.
+    fn place<'a>(&'a self, b: &ModelBody, from: Option<&BTreeSet<&str>>, tool: &str) -> ToolPlace<'a> {
+        if !self.into.values().any(|tools| tools.contains_key(tool)) {
+            return ToolPlace::Here;
+        }
+        let seen_from = |body: &str| self.into.get(body).map(|tools| tools.get(tool));
+        let found: Vec<Option<&crate::Mat>> = if b.name.is_empty() {
+            from.into_iter().flatten().filter_map(|body| seen_from(body)).collect()
+        } else {
+            seen_from(self.made.as_deref().unwrap_or(&b.name)).into_iter().collect()
+        };
+        match found.split_first() {
+            Some((first, rest)) if rest.iter().all(|other| other == first) => first.map_or(ToolPlace::Here, ToolPlace::Moved),
+            _ => ToolPlace::Unknown,
+        }
     }
 }
 
 impl NamingOrigin {
-    /// From the frame the body `tool` is stored in into that of the body `made`, where the two
-    /// differ ([`ToolElsewhere`]).
-    fn into_made(&self, made: &str, tool: &str) -> Option<&crate::Mat> {
-        self.tools_elsewhere.iter().find(|t| t.made == made && t.tool == tool).map(|t| &t.into_made)
+    /// The same for the one body `made`, which keeps it when it is renamed.
+    pub(crate) fn for_body(&self, made: &str) -> NamingOrigin {
+        NamingOrigin {
+            feature: self.feature.clone(),
+            before: self.before.clone(),
+            depth: self.depth,
+            mats: self.mats.clone(),
+            tools_elsewhere: self.tools_elsewhere.for_body(made),
+        }
     }
 
     /// The bodies the feature makes faces with that its history does not hold, by name: those a Split
@@ -1348,7 +1384,7 @@ pub(crate) fn names(b: &ModelBody) -> Arc<Names> {
                 Some(o) if o.depth < MAX_DEPTH => b.names.lineage.as_ref().and_then(|l| crate::history_names::derive(b, o, l)).unwrap_or_else(|| {
                     let centres = PieceCentres::of(b);
                     Names::unverified(
-                        geometric_names(b, o, face_count(b)),
+                        geometric_names(b, o, face_count(b), None),
                         &mesh_adjacency(b),
                         crate::history_names::by_place(&o.feature, b, &centres),
                     )
@@ -1373,15 +1409,22 @@ pub(crate) fn mesh_adjacency(b: &ModelBody) -> Vec<(usize, usize)> {
 /// Work out a body's face names from the feature that made it and the model before it, by
 /// geometry: where each face's sample points lie on the input's faces. Faces sharing a name are
 /// pieces of one, told apart afterwards.
-pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec<String> {
-    geometric_names_from(b, o, nf, &face_names, None).0
+/// `from`: the bodies before the feature that `b` was made from ([`Lineage::bodies_before`]), where known.
+pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize, from: Option<&BTreeSet<&str>>) -> Vec<String> {
+    geometric_names_from(b, o, nf, &face_names, None, from).0
 }
 
 /// [`geometric_names`] after the faces of the bodies of the model before that `among` names alone,
 /// and whether that can give other names than [`geometric_names`]: whether a body it leaves out
 /// could lend a face its name.
-pub(crate) fn geometric_names_among(b: &ModelBody, o: &NamingOrigin, nf: usize, among: &BTreeSet<&str>) -> (Vec<String>, bool) {
-    geometric_names_from(b, o, nf, &face_names, Some(among))
+pub(crate) fn geometric_names_among(
+    b: &ModelBody,
+    o: &NamingOrigin,
+    nf: usize,
+    among: &BTreeSet<&str>,
+    from: &BTreeSet<&str>,
+) -> (Vec<String>, bool) {
+    geometric_names_from(b, o, nf, &face_names, Some(among), Some(from))
 }
 
 /// [`geometric_names`] with the input bodies' faces named as `named` says, after the faces of the
@@ -1393,6 +1436,7 @@ pub(crate) fn geometric_names_from(
     nf: usize,
     named: &dyn Fn(&ModelBody) -> Arc<Vec<String>>,
     among: Option<&BTreeSet<&str>>,
+    from: Option<&BTreeSet<&str>>,
 ) -> (Vec<String>, bool) {
     // A rigid Move changes coordinates, not topology or face ownership. Geometric
     // overlap with the unmoved input cannot recover the names at the new position.
@@ -1408,15 +1452,18 @@ pub(crate) fn geometric_names_from(
     let pts: Vec<Vec<Vec3>> = sample_pairs.iter().map(|v| v.iter().map(|&(p, _)| p).collect()).collect();
     let sample_ns: Vec<Vec<Option<Vec3>>> = sample_pairs.iter().map(|v| v.iter().map(|&(_, n)| n).collect()).collect();
     let bb = m.bounds();
+    // A tool of a component placed elsewhere is compared where it stands.
+    let place = |x: &ModelBody| o.tools_elsewhere.place(b, from, &x.name);
     // Inputs that overlap this body.
     let overlaps = |x: &ModelBody| {
-        let xb = match o.into_made(&b.name, &x.name) {
-            Some(by) => {
+        let xb = match place(x) {
+            ToolPlace::Moved(by) => {
                 let mut moved = Aabb3::EMPTY;
                 moved.extend(x.mesh().positions.iter().map(|p| crate::apply_point(by, *p)));
                 moved
             }
-            None => x.mesh().bounds(),
+            ToolPlace::Here => x.mesh().bounds(),
+            ToolPlace::Unknown => return false,
         };
         !(xb.max.x < bb.min.x - tol
             || xb.min.x > bb.max.x + tol
@@ -1450,7 +1497,8 @@ pub(crate) fn geometric_names_from(
         .take(64)
         .map(|x| {
             let n = face_count(x);
-            (x, FaceIndex::placed(&x.mesh(), n, o.into_made(&b.name, &x.name)), named(x))
+            let by = if let ToolPlace::Moved(by) = place(x) { Some(by) } else { None };
+            (x, FaceIndex::placed(&x.mesh(), n, by), named(x))
         })
         .collect();
     let mut others = !independent_solid && o.before.bodies.iter().any(|x| left_out(x) && overlaps(x));
@@ -2856,7 +2904,8 @@ mod tests {
         lineage.history.edges.swap(0, 1);
         let made = |feature: Feature, lineage: Option<Lineage>| {
             let mut moved = source.clone();
-            let origin = Arc::new(NamingOrigin { feature, before: before.clone(), depth: 1, mats: Vec::new(), tools_elsewhere: Vec::new() });
+            let origin =
+                Arc::new(NamingOrigin { feature, before: before.clone(), depth: 1, mats: Vec::new(), tools_elsewhere: ToolsElsewhere::default() });
             moved.names = NameCell::traced(Some(origin), lineage.map(Arc::new));
             moved
         };
@@ -3247,7 +3296,7 @@ mod tests {
                 before: state,
                 depth,
                 mats: Vec::new(),
-                tools_elsewhere: Vec::new(),
+                tools_elsewhere: ToolsElsewhere::default(),
             })));
             let mut next_state = ModelState::default();
             next_state.bodies.push(next);

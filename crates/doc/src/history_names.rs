@@ -230,16 +230,17 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     // A body a split cuts with or a solid sweep carries, and the plate a tab goes through, are such
     // bodies too: the history does not hold them, for the faces made with them come from no face it
     // knows, yet they lie on those bodies'.
-    let mut own = lineage.bodies_before(&b.name);
+    let from = lineage.bodies_before(&b.name);
+    let mut own = from.clone();
     own.extend(o.tools_without_history());
-    let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own);
+    let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own, &from);
     let names = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
     if !others {
         return Some(names);
     }
     // Builds before named it after any body it lay on: it still answers to the name it had then
     // (`FaceInfo::lent`), so a reference a design saved then holds finds it while that body is there.
-    let geometric = crate::naming::geometric_names(b, o, named.len());
+    let geometric = crate::naming::geometric_names(b, o, named.len(), Some(&from));
     let then = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
     Some(keep_names_of_other_bodies(names, &then.faces))
 }
@@ -307,7 +308,7 @@ fn finish(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[Operan
     // Every face's name as builds before gave it, where they named some of these from geometry.
     let then = (!unnamed_before.is_empty()).then(|| {
         // Geometry lent them the names the faces before had then, not those they have now.
-        let (geometric, _) = crate::naming::geometric_names_from(b, o, named.len(), &names_before, None);
+        let (geometric, _) = crate::naming::geometric_names_from(b, o, named.len(), &names_before, None, Some(&lineage.bodies_before(&b.name)));
         let former = |n: &Named| n.former.clone().filter(|f| !names_rim_by_bend(f, &n.name));
         let mut then: Vec<Named> = named.iter().map(|n| Named { name: former(n).unwrap_or_else(|| n.name.clone()), ..n.clone() }).collect();
         for &fi in unnamed_before {
@@ -1017,7 +1018,7 @@ impl<'a> OperandNames<'a> {
                     .names
                     .get_or_init(|| {
                         Arc::new(derive(body, o, &stage.lineage).unwrap_or_else(|| {
-                            let names = crate::naming::geometric_names(body, o, body.body.face_count());
+                            let names = crate::naming::geometric_names(body, o, body.body.face_count(), Some(&stage.lineage.bodies_before("")));
                             let centres = PieceCentres::of(body);
                             Names::unverified(names, &crate::naming::mesh_adjacency(body), by_place(&o.feature, body, &centres))
                         }))

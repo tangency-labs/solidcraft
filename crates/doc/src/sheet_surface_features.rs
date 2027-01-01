@@ -7032,7 +7032,13 @@ mod tests {
         .unwrap();
         let mut body = crate::ModelBody::new(sheet.body.clone(), solid, 1).with_lineage(Some(lineage.clone()));
         body.names = crate::naming::NameCell::traced(
-            Some(Arc::new(crate::naming::NamingOrigin { feature, before: Arc::new(state), depth: 1, mats: Vec::new(), tools_elsewhere: Vec::new() })),
+            Some(Arc::new(crate::naming::NamingOrigin {
+                feature,
+                before: Arc::new(state),
+                depth: 1,
+                mats: Vec::new(),
+                tools_elsewhere: Default::default(),
+            })),
             Some(Arc::new(lineage)),
         );
         body

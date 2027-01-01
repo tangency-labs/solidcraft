@@ -425,7 +425,7 @@ mod tests {
             before: std::sync::Arc::new(ModelState::default()),
             depth: 1,
             mats: Vec::new(),
-            tools_elsewhere: Vec::new(),
+            tools_elsewhere: Default::default(),
         };
         let mut plate = ModelBody::new("Plate".into(), made.body, 1);
         plate.names = crate::naming::NameCell::traced(Some(std::sync::Arc::new(origin)), made.lineage.map(std::sync::Arc::new));

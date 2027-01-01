@@ -481,7 +481,7 @@ mod fit_members_side_by_side {
             before: std::sync::Arc::new(ModelState::default()),
             depth: 1,
             mats: Vec::new(),
-            tools_elsewhere: Vec::new(),
+            tools_elsewhere: Default::default(),
         };
         let mut body = ModelBody::new("Member".into(), t.body.clone(), 7);
         body.names = crate::naming::NameCell::traced(Some(std::sync::Arc::new(origin)), t.lineage.clone().map(std::sync::Arc::new));

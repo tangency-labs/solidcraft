@@ -571,6 +571,18 @@ fn a_wall_turned_and_moved_into_place_by_its_part_gets_the_tabs_it_gets_in_place
         let (a, b) = (volume(&s, name), volume(&built, name));
         assert!((a - b).abs() < 1e-3, "{name}: {a} moved, {b} in place");
     }
+    // The tabs end level with the floor they go through, and those ends are named after it in both.
+    let (ends, want) = (faces_after_the_floor(&mut s), faces_after_the_floor(&mut built));
+    assert!(!want.is_empty() && ends == want, "{ends:?} moved, {want:?} in place");
+}
+
+/// The names of the wall's (`Body2`) faces that are after a face of the floor (`F1`).
+fn faces_after_the_floor(s: &mut Session) -> Vec<String> {
+    let v = run(s, "model.faces", json!({"body": "Body2"}));
+    let names = v["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str());
+    let mut after: Vec<String> = names.filter(|name| name.starts_with("F1:")).map(str::to_string).collect();
+    after.sort();
+    after
 }
 
 /// #33756 review: a wall standing on a floor, each made a part where it stands, joined by Tab and
@@ -591,6 +603,8 @@ fn a_joint_keeps_its_tabs_when_its_wall_is_moved_aside_afterwards() {
     assert_eq!((reply["tabs"].as_u64(), reply["slots"].as_u64()), (Some(2), Some(2)), "{reply}");
     let joined = [volume(&s, "Body1"), volume(&s, "Body2")];
     assert!((joined[0] - 263_397.6).abs() < 0.1 && (joined[1] - 324_000.0).abs() < 0.1, "{joined:?}");
+    let ends = faces_after_the_floor(&mut s);
+    assert!(!ends.is_empty());
     run(&mut s, "occurrence.move", json!({"occurrence": wall, "space": "world", "translate": ["300 mm", "0 mm", "0 mm"]}));
     run(&mut s, "component.capture_position", json!({}));
     let errors: Vec<(&str, &str)> = s.model.results.iter().filter_map(|r| Some((r.name.as_str(), r.error.as_deref()?))).collect();
@@ -599,6 +613,8 @@ fn a_joint_keeps_its_tabs_when_its_wall_is_moved_aside_afterwards() {
         let now = volume(&s, name);
         assert!((now - was).abs() <= 1e-9 * was, "{name}: {now} after the move, {was} before");
     }
+    // Cut where the plates are stored, the tabs' ends are named there, too.
+    assert_eq!(faces_after_the_floor(&mut s), ends);
 }
 
 /// #33756, three plates: a base and two walls, each its own part, both joints made, then one wall

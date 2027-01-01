@@ -531,6 +531,9 @@ pub struct TabSlotReport {
     pub joints: Vec<TabSlotJoint>,
     /// Each plate's tool faces over the made joints.
     pub tool_faces: Vec<(String, usize)>,
+    /// The joints were cut with the plates as they are stored though they are placed differently, as
+    /// that made more of them: the faces are where the plates are stored, too.
+    pub(crate) as_stored: bool,
 }
 
 /// The feature `k` applied to `st` (design 5.7): every tab plate against every slot plate, the
@@ -673,7 +676,7 @@ pub(crate) fn apply(
     let (skips, tool_faces) = kernel_ts::joints_each(&refs, &list, &specs, JOINT_TOL)?;
     let pair_names: Vec<String> = list.iter().map(|(ti, si, _)| format!("{} → {}", names[*ti], names[*si])).collect();
     check_tool_faces(&tool_faces, &names, kernel_ts::MAX_TOOL_FACES, kernel_ts::SLOW_TOOL_FACES, warning)?;
-    let mut report = TabSlotReport { joints: unusable, tool_faces: names.iter().cloned().zip(tool_faces).collect() };
+    let mut report = TabSlotReport { joints: unusable, tool_faces: names.iter().cloned().zip(tool_faces).collect(), as_stored: false };
     // Each plate as the joints so far made it, with its faces' history (`None`: not changed yet).
     let mut traced: Vec<Option<Traced>> = vec![None; plates.len()];
     for (j, ((ti, si, p), spec)) in list.iter().zip(&specs).enumerate() {

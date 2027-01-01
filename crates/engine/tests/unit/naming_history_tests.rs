@@ -1301,36 +1301,133 @@ fn steps_on_a_face_a_surface_body_cut_survive_edits_before_the_split() {
     }
 }
 
-/// A 100 x 40 x 30 block split by a U-shaped surface body of the component "Cutter", drawn with its
-/// walls at x = `at` and `at` + 30 there and the component moved by `moved` along x. The piece with
-/// `keep` in it keeps the name "Block".
-fn cut_from_another_component(at: i32, moved: i32, keep: i32) -> Session {
+/// A surface body `sheet` in a component `part` of its own, standing 120 high on the line through `points`
+/// (`l1`, `l2`, ...) there.
+fn sheet_in_a_component(s: &mut Session, part: &str, sheet: &str, points: &[[i32; 2]]) {
+    let ids: Vec<String> = (1..points.len()).map(|k| format!("l{k}")).collect();
+    let line = format!("{sheet} line");
+    run(s, "component.create", json!({"name": part}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": line}));
+    run(s, "sketch.line", json!({"points": points, "ids": ids}));
+    run(s, "sketch.finish", json!({}));
+    let params = json!({"sketch": line, "curves": ids, "distance": 120, "direction": "symmetric", "body_name": sheet, "name": sheet});
+    run(s, "surface.extrude", params);
+    run(s, "component.activate", json!({"component": 0}));
+}
+
+/// A 100 x 40 x 30 block.
+fn base_block() -> Session {
     let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 40, "height": 30, "body_name": "Block", "name": "Base"}));
-    run(&mut s, "component.create", json!({"name": "Cutter"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
-    let points = [[at, -10], [at, 60], [at + 30, 60], [at + 30, -10]];
-    run(&mut s, "sketch.line", json!({"points": points, "ids": ["l1", "l2", "l3"]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(
-        &mut s,
-        "surface.extrude",
-        json!({"sketch": "Line", "curves": ["l1", "l2", "l3"], "distance": 120, "direction": "symmetric", "body_name": "Sheet", "name": "Sheet"}),
-    );
-    run(&mut s, "component.activate", json!({"component": 0}));
+    s
+}
+
+/// [`base_block`] split by a U-shaped surface body of the component "Cutter", drawn with its walls at
+/// x = `at` and `at` + 30 there and the component moved by `moved` along x. The piece with `keep` in it
+/// keeps the name "Block".
+fn cut_from_another_component(at: i32, moved: i32, keep: i32) -> Session {
+    let mut s = base_block();
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[at, -10], [at, 60], [at + 30, 60], [at + 30, -10]]);
     if moved != 0 {
         move_cutter(&mut s, moved);
     }
-    run(
-        &mut s,
-        "solid.split_body",
-        json!({"body": "Block", "tool": {"body": "Sheet", "point": [at + moved, 20, 1]}, "tool_sheet": "body", "keep_name_at": [keep, 20, 2], "name": "Split"}),
-    );
+    let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [at + moved, 20, 1]}, "tool_sheet": "body", "keep_name_at": [keep, 20, 2], "name": "Split"});
+    run(&mut s, "solid.split_body", params);
     s
 }
 
 fn move_cutter(s: &mut Session, by: i32) {
-    run(s, "occurrence.move", json!({"occurrence": "Cutter:1", "translate": [by, 0, 0], "capture": true, "move_grounded": true}));
+    run(s, "occurrence.move", json!({"occurrence": "Cutter:1", "space": "world", "translate": [by, 0, 0], "capture": true, "move_grounded": true}));
+}
+
+/// Each face of the pieces of the block that the surface body `sheet` is named for: its x and the wall.
+fn walls_of(s: &mut Session, pieces: &[&str], sheet: &str) -> Vec<(i64, String)> {
+    let of = format!("F{}:side:", id(s, sheet));
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for piece in pieces {
+        let faces = listed(s, piece);
+        found.extend(faces.iter().filter_map(|(name, _, c)| Some((c[0].round() as i64, name.strip_prefix(&of)?.to_string()))));
+    }
+    found.sort();
+    found
+}
+
+fn walls(want: &[(i64, &str)]) -> Vec<(i64, String)> {
+    want.iter().map(|(x, wall)| (*x, wall.to_string())).collect()
+}
+
+/// A surface body whose component was turned as well as moved names the faces of all three pieces it makes.
+/// So do two surface bodies of two components in one split, where the second cuts what the first left.
+#[test]
+fn faces_cut_from_turned_components_and_by_two_tools_are_named_after_their_own_walls() {
+    let mut s = base_block();
+    // A quarter turn about z and a move of 10 put the walls at x = 60 and 90.
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[-10, -50], [60, -50], [60, -80], [-10, -80]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Cutter:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}));
+    move_cutter(&mut s, 10);
+    let split = |tools: Value| json!({"body": "Block", "tool_bodies": tools, "keep_name_at": [45, 20, 2], "name": "Split"});
+    run(&mut s, "solid.split_body", split(json!(["Sheet"])));
+    let both_sides = walls(&[(60, "l1"), (60, "l1"), (90, "l3"), (90, "l3")]);
+    assert_eq!(walls_of(&mut s, &["Block", "Block (1)", "Block (2)"], "Sheet"), both_sides);
+    run(&mut s, "edit.undo", json!({}));
+    sheet_in_a_component(&mut s, "Other", "Flat", &[[10, -10], [10, 50]]);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Other:1", "translate": [20, 0, 0], "capture": true, "move_grounded": true}));
+    run(&mut s, "solid.split_body", split(json!(["Sheet", "Flat"])));
+    let pieces = ["Block", "Block (1)", "Block (2)", "Block (3)"];
+    assert_eq!(walls_of(&mut s, &pieces, "Sheet"), both_sides);
+    assert_eq!(walls_of(&mut s, &pieces, "Flat"), walls(&[(30, "l1"), (30, "l1")]));
+}
+
+/// The names stay when the piece is renamed, and when the design is saved and opened again.
+#[test]
+fn faces_cut_from_a_moved_component_keep_their_names_on_a_renamed_and_saved_body() {
+    let mut s = cut_from_another_component(30, 30, 75);
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Middle"}));
+    let want = walls(&[(60, "l1"), (90, "l3")]);
+    assert_eq!(walls_of(&mut s, &["Middle"], "Sheet"), want);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("renamed.sc");
+    run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+    let mut opened = crate::session();
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(walls_of(&mut opened, &["Middle"], "Sheet"), want);
+    run(&mut opened, "timeline.compute_all", json!({}));
+    assert_eq!(walls_of(&mut opened, &["Middle"], "Sheet"), want);
+}
+
+/// A block with an offset of its own (older designs have them) is cut where it is shown, and every piece's
+/// faces are named after the walls that cut them.
+#[test]
+fn a_block_with_an_offset_of_its_own_is_named_after_the_walls_that_cut_it() {
+    let mut s = base_block();
+    let mut along = solidcraft_doc::IDENTITY;
+    along[3][0] = 10.0;
+    s.doc_mut().body_offsets.insert("Block".into(), along);
+    s.refresh();
+    sheet_in_a_component(&mut s, "Cutter", "Sheet", &[[30, -10], [30, 60], [60, 60], [60, -10]]);
+    move_cutter(&mut s, 30);
+    run(&mut s, "solid.split_body", json!({"body": "Block", "tool_bodies": ["Sheet"], "name": "Split"}));
+    let mut by_piece: Vec<Vec<String>> = Vec::new();
+    for piece in ["Block", "Block (1)", "Block (2)"] {
+        by_piece.push(walls_of(&mut s, &[piece], "Sheet").into_iter().map(|(_, wall)| wall).collect());
+    }
+    by_piece.iter_mut().for_each(|walls| walls.sort());
+    by_piece.sort();
+    assert_eq!(by_piece, [vec!["l1"], vec!["l1", "l3"], vec!["l3"]]);
+}
+
+/// A round on an edge of a cut face goes with the face when the cutting body's component moves again.
+#[test]
+fn a_round_on_a_face_cut_from_a_moved_component_follows_it() {
+    let mut s = cut_from_another_component(30, 30, 45);
+    run(&mut s, "solid.fillet", json!({"edges": [[60, 20, 30]], "radius": 2, "name": "Round"}));
+    move_cutter(&mut s, -30);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let faces = listed(&mut s, "Block");
+    let height = |x: f64| faces.iter().filter(|(_, _, c)| (c[0] - x).abs() < 1e-6).map(|(_, _, c)| c[2]).collect::<Vec<_>>();
+    let (rounded, whole) = (height(30.0), height(60.0));
+    assert!(rounded.len() == 1 && (rounded[0] - 14.0).abs() < 1e-6, "{faces:?}");
+    assert!(whole.len() == 1 && (whole[0] - 15.0).abs() < 1e-6, "{faces:?}");
 }
 
 /// The two faces a surface body of a moved component cuts into a block are named after the walls that
@@ -1433,6 +1530,21 @@ fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
     check(&mut s, "built again");
     notch_before_the_split(&mut s);
     check(&mut s, "with a notch");
+    // Split again by a new surface body of that component, it stays a split of an older design.
+    let cutter = s.doc.components.iter().find(|c| c.name == "Cutter").unwrap().id;
+    run(&mut s, "component.activate", json!({"component": cutter}));
+    run(&mut s, "timeline.rollback", json!({"feature": "Sheet"}));
+    run(
+        &mut s,
+        "surface.extrude",
+        json!({"sketch": "Line", "curves": ["l1", "l2", "l3"], "distance": 140, "direction": "symmetric", "body_name": "Again", "name": "Again"}),
+    );
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let params = json!({"body": "Block", "tool_bodies": ["Again"], "keep_name_at": [75, 20, 2]});
+    run(&mut s, "timeline.redefine", json!({"feature": "Split", "command": "solid.split_body", "params": params}));
+    let split = s.doc.features.iter().find(|f| f.name == "Split").unwrap();
+    assert!(!split.tool_faces_where_placed, "{split:?}");
 }
 
 /// `surface-cut-faces-0.79.0.sc`, saved by SolidCraft 0.79.0: a 100 x 40 x 30 block split at x = 60 by the

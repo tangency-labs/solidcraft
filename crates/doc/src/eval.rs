@@ -3298,13 +3298,18 @@ impl ModelState {
     fn stamp(&mut self, doc: &Document, before: &Arc<ModelState>, f: &Feature, key: u64, mats: Vec<Mat>) {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
-        let mut origin = crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats, tools_elsewhere: Vec::new() };
-        if f.tool_faces_where_placed && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
-            let changed = self.bodies.iter().filter(|b| !before.body(&b.name).is_some_and(|old| old.body.same(&b.body)));
-            // A body moved into its component before stays one (`transferred`, kept below).
-            let placed = |b: &ModelBody| body_world(doc, before.body(&b.name).filter(|old| old.transferred).unwrap_or(b));
-            let made = changed.map(|b| (b.name.as_str(), placed(b)));
-            origin.tools_elsewhere = crate::naming::ToolElsewhere::of(&origin, made, |tool| body_world(doc, tool));
+        let mut origin = crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats, tools_elsewhere: Default::default() };
+        // A Tab and Slot that fell back on its plates as they are stored was cut with them there.
+        let as_stored = self.tab_slots.get(&f.id).is_some_and(|report| report.as_stored);
+        if f.tool_faces_where_placed && !as_stored && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+            fn by_name(bodies: &[ModelBody]) -> std::collections::HashMap<&str, &Body> {
+                bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect()
+            }
+            let (now, then) = (by_name(&self.bodies), by_name(&before.bodies));
+            let changed = before.bodies.iter().filter(|old| !now.get(old.name.as_str()).is_some_and(|b| b.same(&old.body)));
+            let made = self.bodies.iter().filter(|b| !then.contains_key(b.name.as_str()));
+            let bodies = changed.chain(made).map(|b| (b.name.as_str(), body_world(doc, b)));
+            origin.tools_elsewhere = crate::naming::ToolsElsewhere::of(&origin, bodies, |tool| body_world(doc, tool));
         }
         let origin = Arc::new(origin);
         // A jointed member's stock is a second result of the trim. Resolve its lineage
@@ -3416,7 +3421,8 @@ impl ModelState {
                         b.names.saved_at(depth);
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
-                        let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
+                        let origin = if origin.tools_elsewhere.is_empty() { origin.clone() } else { Arc::new(origin.for_body(&b.name)) };
+                        let mut cell = crate::naming::NameCell::traced(Some(origin), b.lineage());
                         if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && start.is_none() {
                             cell.cached_construction = Some(f.id);
                         }
@@ -45133,19 +45139,20 @@ fn eval_feature_kind(
             // placed error is the one the user sees. Neither try writes; only the kept one is
             // committed.
             let unplaced = || tab_slot::apply(vals, eval_kind, f.plate_face_history, &BTreeMap::new(), st, warning);
-            let made = match tab_slot::apply(vals, eval_kind, f.plate_face_history, &frames, st, warning) {
+            let (made, as_stored) = match tab_slot::apply(vals, eval_kind, f.plate_face_history, &frames, st, warning) {
                 Ok(placed) if !frames.is_empty() && placed.pairs().1 > 0 => match unplaced() {
-                    Ok(own) if own.pairs().0 > placed.pairs().0 => own,
+                    Ok(own) if own.pairs().0 > placed.pairs().0 => (own, true),
                     Err(e) if rebuild_stopped(&e) => return Err(e),
-                    _ => placed,
+                    _ => (placed, false),
                 },
-                Ok(placed) => placed,
+                Ok(placed) => (placed, false),
                 Err(placed) if !frames.is_empty() && !rebuild_stopped(&placed) => {
-                    unplaced().map_err(|e| if rebuild_stopped(&e) { e } else { placed })?
+                    (unplaced().map_err(|e| if rebuild_stopped(&e) { e } else { placed })?, true)
                 }
                 Err(e) => return Err(e),
             };
-            let report = made.commit(st, warning);
+            let mut report = made.commit(st, warning);
+            report.as_stored = as_stored;
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
