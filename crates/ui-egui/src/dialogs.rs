@@ -9966,6 +9966,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         host.apply_help = section::apply_hint().help;
     }
     let mut painted = false;
+    // The keyboard moved to or from a field of a hole's recess in the dialog's own window (below).
+    let mut recess_typed = false;
     let mut window_keys = crate::dialog_window::Keys::default();
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, canvases, unchecked, .. } = &d.kind {
@@ -10170,6 +10172,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             });
             let card = response.as_ref().map(|r| r.response.rect);
+            // The fields of a window of its own and their keyboard are known in its pass alone.
+            if own_window {
+                recess_typed |= crate::canvas::size_arrows::hole::note_field(ctx, &d);
+            }
             (response, card)
         };
         let response = match own.as_mut() {
@@ -10342,9 +10348,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The form's own fields come first: in its own window (#12266) only those are in that window.
     let form_fields = value_fields.len();
     value_fields.extend(crate::ui_kit::canvas_value_fields(ctx));
-    // A window of its own has its fields and their keyboard apart from this one's (#12266).
+    // A window of its own has its fields and their keyboard apart from this one's (#12266), and has
+    // noted them as it was drawn.
     if !own_window {
-        crate::canvas::size_arrows::hole::note_field(ctx, &d);
+        recess_typed = crate::canvas::size_arrows::hole::note_field(ctx, &d);
+    }
+    // The view was drawn before the form: it shows the handle of the size typed in with its next frame.
+    if recess_typed {
+        ctx.request_repaint();
     }
     // Without value boxes in the view (#9479), the keyboard the window's opening or a pick gives
     // the box goes to the form's value field, once the form has drawn one.

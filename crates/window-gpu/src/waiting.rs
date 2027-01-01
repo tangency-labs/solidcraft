@@ -5,8 +5,8 @@
 /// What waits for a window's next pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Waiting {
-    /// Typing: text, also from an input method or a screen reader, a paste, a cut, or a Backspace or
-    /// Delete.
+    /// Typing: text, also from an input method or a screen reader, a paste, also with the middle button,
+    /// a cut, or a Backspace or Delete.
     pub typing: bool,
     /// A pointer button, pressed or released, or a screen reader's click.
     pub click: bool,
@@ -27,6 +27,7 @@ impl Waiting {
                 egui::Event::Text(_)
                     | egui::Event::Ime(egui::ImeEvent::Commit(_))
                     | egui::Event::Paste(_)
+                    | egui::Event::MiddleClickPaste { .. }
                     | egui::Event::Cut
                     | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. }
             ) || asked(e, &[Action::SetValue, Action::ReplaceSelectedText])
@@ -89,6 +90,8 @@ mod tests {
         assert_eq!(Waiting::of(std::slice::from_ref(&click)), clicked);
         assert_eq!(Waiting::of(&[click, text]), typed.or(clicked));
         assert_eq!(Waiting::of(&[egui::Event::Ime(egui::ImeEvent::Commit("日本".into()))]), typed, "an input method types too");
+        let middle = egui::Event::MiddleClickPaste { pos: egui::Pos2::ZERO, text: "12".into() };
+        assert_eq!(Waiting::of(&[middle]), typed, "the middle button pastes on X11 and Wayland");
         use egui::accesskit::{Action, ActionRequest, NodeId, TreeId};
         for (action, waits) in
             [(Action::SetValue, typed), (Action::ReplaceSelectedText, typed), (Action::Click, clicked), (Action::Focus, Waiting::default())]
