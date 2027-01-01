@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use cad_values::Vec3;
+use solidcraft_engine::Session;
 use solidcraft_engine::doc::{apply_point, drawing::dimension::faces_named};
 use solidcraft_engine::geom::Aabb3;
 use solidcraft_engine::schema::annotation_zone::{ZoneDescription, ZoneFreedom, ZoneParams, ZoneShapeWord};
@@ -15,6 +16,12 @@ use crate::gpu::GpuScene;
 /// The most triangles of a face the zone is filled with. The highlight scene is built again when the
 /// pointer lights something else and when the view zooms, so a larger face shows its outline only.
 pub(super) const MAX_FILL: usize = 100_000;
+
+/// The most points of a face's rims a suggested frame's zone is outlined with, each frame anew.
+const MAX_OUTLINE: usize = 20_000;
+
+/// How much larger a suggested frame's zone is drawn: a zone is hundredths of a millimetre wide.
+const SUGGESTED: u32 = 50;
 
 #[derive(Clone, Debug)]
 pub(super) struct Preview {
@@ -37,7 +44,7 @@ struct Cached {
 }
 
 #[derive(Debug)]
-pub(super) struct Picture {
+pub(crate) struct Picture {
     pub(super) zone: ZoneDescription,
     datums: Vec<String>,
     fill: Vec<[Vec3; 3]>,
@@ -48,12 +55,17 @@ pub(super) struct Picture {
 
 impl Picture {
     pub(super) fn read(app: &SolveApp, frame: u64) -> Result<Self, String> {
-        let reply = app.session.annotation_zone(ZoneParams { frame, occurrence: None }).map_err(|e| e.to_string())?;
+        Self::read_in(app, &app.session, frame)
+    }
+
+    /// The zone of a frame of `session`, which can be a copy with suggested frames on it.
+    pub(crate) fn read_in(app: &SolveApp, session: &Session, frame: u64) -> Result<Self, String> {
+        let reply = session.annotation_zone(ZoneParams { frame, occurrence: None }).map_err(|e| e.to_string())?;
         let missing = || tr!(app, "ui.model_zone.missing").to_owned();
         let Some(zone) = reply.zone else { return Err(reply.why.unwrap_or_else(missing)) };
         let ZoneShapeWord::BetweenTwoPlanes = zone.shape;
-        let doc = app.session.design_document();
-        let state = app.session.model.state();
+        let doc = session.design_document();
+        let state = session.model.state();
         let face = &zone.covers;
         let body = state.body(&face.body).ok_or_else(missing)?;
         let (indices, _) = faces_named(body, &face.face);
@@ -86,6 +98,23 @@ impl Picture {
             Vec3::new(if i & 1 == 0 { min.x } else { max.x }, if i & 2 == 0 { min.y } else { max.y }, if i & 4 == 0 { min.z } else { max.z })
         });
         Ok(Self { zone, datums: reply.datums, fill: kept_fill(fill), rims, corners })
+    }
+
+    /// The outline of both boundaries and the label, without the highlight scene: what a suggested
+    /// frame would allow.
+    pub(crate) fn outline(&self, app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+        let points: usize = self.rims.iter().map(Vec::len).sum();
+        if points > MAX_OUTLINE || self.displaced(app) {
+            return;
+        }
+        let t = Tokens::get();
+        for (offset, ink) in self.offsets(f64::from(SUGGESTED)).into_iter().zip([t.preview_cut, t.accent]) {
+            for rim in &self.rims {
+                let seen = rim.iter().map(|p| proj.to_screen(*p + offset)).collect::<Option<Vec<_>>>();
+                painter.extend(seen.map(|seen| egui::Shape::line(seen, egui::Stroke::new(1.6, ink))));
+            }
+        }
+        self.paint(app, painter, proj, SUGGESTED);
     }
 
     // Display-only moves can change without invalidating the saved zone or its cache.

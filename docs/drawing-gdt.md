@@ -103,6 +103,47 @@ references marked `missing` or `ambiguous`. Other references keep their IDs.
 This checks the saved links only. Use `annotation.datum.inspect` to check the geometry.
 The list is derived on each call and saves no new records.
 
+## PMI from the function of faces
+
+You say what a face is for, and SolidCraft works out which annotations that function
+calls for. It never guesses the function from the shape, and it never makes up a value.
+
+1. Give each functional face its function with `annotation.role.set`: `support`,
+   `centring`, `locating_pin`, `sliding_guide`, `press_fit`, `stop`, `seal`, `thread`,
+   `bearing_seat`, `keyway`, `retaining_groove` or `free`. The two halves of a bore are
+   one function. When you pick one half, the reply names the other in `compatible`,
+   and `with_compatible` takes it along.
+2. `annotation.suggest` replies with a datum order and a list of suggestions. It changes
+   nothing. Give functions you have not saved yet in `draft`.
+3. `annotation.suggest.accept` makes the suggestions you name in `accept`, as one undo step.
+
+In the app, open **PMI from Faces** from the Datum Feature or Feature Control Frame panel,
+from a face's right-click menu or from the command search.
+
+**The datum order.** Each datum has the number of movements it holds, out of six, and
+what stays free after it. A plate that lies on a face and sits on two bores gives 3, 2 and 1.
+Without the second bore's function the reply says that the plate still turns about the first.
+Two bearing seats on one axis make one common datum, such as `A-B`. `alternatives` lists other
+orders, `ambiguities` says where two faces are equally good, and `order` sets your own.
+
+**The state of a suggestion.** `ready` needs nothing more. `needs_value` waits for a tolerance.
+`present` is on the model already. `conflict` means the model says something else; that
+annotation stays as it is. `not_available` says why, with another way.
+
+**Open values.** A suggestion lists what is missing in `open`. A fit comes only from the
+function's own `fit`. `source` says whether a value is `chosen`, `required`, or what a
+`supplier` can hold.
+
+**Accepting a part.** `issues` lists what stands in the way of each suggestion you name,
+with `remedies`. A position that needs datum C is held back when you leave C out. You can
+take C again (`restore`), name another datum of the model that holds as much (`bind`) or leave
+the position out (`omit`). Its datums are never shortened for you. The same goes for datum
+letters that another feature got in the meantime, and for a size that was added by hand.
+With an issue that blocks, `accept` changes nothing and replies `applied: false`.
+
+A design saves the functions, the choices made for them and which annotations came from
+them. It saves no suggestions, so drawings and STEP files only hold what was accepted.
+
 ## Finding missing checks in a first report
 
 Use `annotation.check.audit` when you have a checklist and a first report for

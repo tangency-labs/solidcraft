@@ -548,6 +548,8 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 design_notes: _,
                 measurements: _,
                 weld_symbol_look: _,
+                // Nor does what a face is for.
+                face_roles: _,
                 next_id,
                 $($field),*
             } = source.as_ref();

@@ -127,6 +127,8 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
     let dir = crate::tests::Folder::new("extract-annotations");
     let (mut s, unit, pin) = assembly();
     let file = dir.path("unit.sc");
+    let set = json!({"component": unit, "faces": [placed(TOP, 0.0)], "function": "support"});
+    run(&mut s, "annotation.role.set", json!({"set": set}));
     let mut before = findings(&mut s);
     let out = run(&mut s, "component.extract", json!({"component": unit, "path": file}));
     let notices: Vec<&str> = out["notices"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
@@ -154,6 +156,11 @@ fn an_extracted_file_has_the_components_own_annotations_notes_and_selections() {
     let solidcraft_doc::annotations::PlaneSource::Face { plane, .. } = &top.on else { panic!("{top:?}") };
     assert!((plane.origin.z - 8.0).abs() < 1e-9 && plane.x.z.abs() < 1e-9 && plane.y.z.abs() < 1e-9, "{plane:?}");
     assert_eq!(part.doc.annotations.standards.keys().copied().collect::<Vec<_>>(), [0]);
+    // What its face is for comes along, on the face where the part stands now.
+    let roles = run(&mut part, "annotation.role.list", json!({}));
+    let [role] = roles["roles"].as_array().unwrap().as_slice() else { panic!("{roles}") };
+    assert_eq!((&role["component"], &role["function"], &role["status"]), (&json!(0), &json!("support"), &json!("ok")), "{role}");
+    at(&role["faces"][0]["at"], TOP);
 
     let notes = run(&mut part, "note.list", json!({}));
     let notes = notes["notes"].as_array().unwrap();

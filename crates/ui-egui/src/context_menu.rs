@@ -1729,6 +1729,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // A note anchored at the exact point under the right-click (#1631).
         if let Some(at) = app.menu.note_at.filter(|_| app.session.active_sketch.is_none()) {
             v.push(act("ui.addNoteHere", "Add Note Here", "drawing_note").with(json!({ "anchor": at })));
+            if app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. })) {
+                v.push(act("ui.pmiFromFaces", tr!("ui.pmi_faces.menu"), "drawing_gdt"));
+            }
         }
         v.push(Item::sep());
     }

@@ -702,7 +702,7 @@ script_fields! {
     ],
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
-        browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations,
+        browser_groups, browser_order, placement_orders, timeline_groups, visibility, hidden_sketch_copies, drawings, notes, design_notes, annotations, face_roles,
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
@@ -780,6 +780,7 @@ fn timeline_steps(
         (doc.notes.is_empty(), "notes (note.add)"),
         (doc.design_notes.is_empty(), "design notes (design_notes.record)"),
         (doc.annotations.is_empty(), "model annotations"),
+        (doc.face_roles.is_empty(), "functions of faces (annotation.role.set)"),
         (doc.welds.is_empty() && doc.weld_execution_class.is_none(), "welds"),
         (doc.weld_standard.is_none(), "weld standard (weld.standard)"),
         (doc.weld_symbol_look.is_none(), "weld symbol appearance (weld.symbol.look)"),

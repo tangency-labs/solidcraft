@@ -6257,7 +6257,7 @@ pub(super) fn line_pts(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
     }
 }
 
-fn dimension(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn dimension(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.dimension";
     let tolerance: Option<ToleranceParam> = match p.get("tolerance").filter(|v| !v.is_null()) {
         Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "`tolerance` is {plus, minus}, {upper, lower} or {fit}"))?),

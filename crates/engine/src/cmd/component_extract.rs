@@ -3017,6 +3017,7 @@ fn history_brought_in(
         // that is gone. The saved ones are of the linked bodies, by the names they had.
         let d = next.doc_mut();
         d.named_selections = s.doc.named_selections.clone();
+        d.face_roles = s.doc.face_roles.clone();
         for plane in &mut d.annotations.planes {
             if let Some(saved) = s.doc.annotations.plane(plane.id) {
                 plane.clone_from(saved);

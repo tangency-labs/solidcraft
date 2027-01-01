@@ -26,7 +26,7 @@
 //!   text, OK: `sketch.dimension` with the plane as the sketch, as a sketch dimension is made. Its
 //!   value is then edited, dragged and toleranced as any shown sketch dimension is.
 
-mod zone;
+pub(crate) mod zone;
 
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
@@ -108,6 +108,8 @@ pub struct Tool {
     /// component's face gives a new datum that component's next free letter.
     pub(crate) component: u64,
     face_pick: Option<FacePick>,
+    /// PMI from Faces was pressed: its panel opens instead of this tool.
+    pub(crate) from_faces: bool,
 }
 
 /// Resolving the leader point searches the model. Keep even an ambiguous result across repaints.
@@ -132,6 +134,7 @@ impl Tool {
             clicked: None,
             component: 0,
             face_pick: None,
+            from_faces: false,
         }
     }
 
@@ -312,7 +315,7 @@ fn standard(app: &SolveApp, component: u64) -> Standard {
 }
 
 /// The component body `body` belongs to now.
-fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
+pub(crate) fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
     let state = app.session.model.state();
     state.body(body).map(|b| app.session.doc.model_body_component(b))
 }
@@ -661,6 +664,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Tool, inputs: 
     };
     if !hint.is_empty() {
         host.show([Field::hint("model_gdt_step", hint)]);
+    }
+    if k.what == What::Gdt && k.editing.is_none() {
+        host.show([Field::action("model_gdt_from_faces", "ui.pmi_faces.title", true, &mut k.from_faces)]);
     }
     if let Some(hint) = face_hint(app, k, inputs) {
         host.show([Field::hint("model_gdt_face_hint", hint)]);

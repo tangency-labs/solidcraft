@@ -10924,6 +10924,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         saved_sections,
         notes,
         annotations,
+        face_roles,
         welds,
         weld_standard,
         weld_bodies,
@@ -11013,6 +11014,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *saved_sections == b.saved_sections
         && *notes == b.notes
         && *annotations == b.annotations
+        && *face_roles == b.face_roles
         && *welds == b.welds
         && *weld_standard == b.weld_standard
         && *weld_bodies == b.weld_bodies

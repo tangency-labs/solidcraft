@@ -182,6 +182,19 @@ impl DatumRefParam {
             common: self.common.iter().map(|d| CommonDatum { identifier: d.letters.clone(), material: material(d.material) }).collect(),
         }
     }
+
+    /// It as a command takes it.
+    pub(crate) fn params(&self) -> serde_json::Value {
+        let one = |letters: &str, material: Option<MaterialParam>| match material {
+            None => serde_json::json!({"letters": letters}),
+            Some(material) => serde_json::json!({"letters": letters, "material": material}),
+        };
+        let mut out = one(&self.letters, self.material);
+        if let (false, Some(o)) = (self.common.is_empty(), out.as_object_mut()) {
+            o.insert("common".into(), self.common.iter().map(|d| one(&d.letters, d.material)).collect());
+        }
+        out
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

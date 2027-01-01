@@ -9471,6 +9471,10 @@ pub struct Document {
     /// items, never timeline features.
     #[serde(default, skip_serializing_if = "crate::annotations::Annotations::is_empty", deserialize_with = "crate::annotations::deserialize")]
     pub annotations: crate::annotations::Annotations,
+    /// What faces are for (#36625): what suggested datums, fits and tolerances are worked out from.
+    /// Beside the annotations, which an older version then still reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::face_roles::deserialize")]
+    pub face_roles: Vec<crate::face_roles::FaceRole>,
     /// Weld graphics, independent of timeline features and bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::weld::deserialize_records")]
     pub welds: Vec<crate::weld::WeldRecord>,
@@ -10027,6 +10031,7 @@ impl Document {
             .chain(self.notes.iter().filter_map(|n| n.id.number()))
             .chain(self.measurements.iter().filter_map(|m| m.id.number()))
             .chain(self.annotations.ids())
+            .chain(self.face_roles.iter().map(|r| r.id))
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
@@ -10063,6 +10068,7 @@ impl Document {
             .chain(self.notes.iter().filter_map(|n| n.id.number()))
             .chain(self.measurements.iter().filter_map(|m| m.id.number()))
             .chain(self.annotations.ids())
+            .chain(self.face_roles.iter().map(|r| r.id))
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
@@ -10204,6 +10210,7 @@ impl Document {
             view_frame: None,
             notes: Vec::new(),
             annotations: Default::default(),
+            face_roles: Vec::new(),
             welds: Vec::new(),
             weld_standard: None,
             weld_bodies: Vec::new(),
@@ -10339,6 +10346,7 @@ impl Document {
             }
         }
         self.annotations.rename_bodies(&renames);
+        crate::face_roles::rename_bodies(&mut self.face_roles, &renames);
         // A weld's picks follow their part's new name: by the old one the weld was lost (item 20)
         for pick in self.welds.iter_mut().flat_map(|w| w.settings.picks.values_mut().flatten()) {
             if let Some(&new) = pick.body.as_deref().and_then(|b| renames.get(b)) {
@@ -10760,6 +10768,7 @@ impl Document {
             view_frame,
             notes,
             annotations,
+            face_roles,
             welds,
             weld_standard,
             weld_bodies,
@@ -10798,6 +10807,7 @@ impl Document {
             && *plane_extents == other.plane_extents
             && *notes == other.notes
             && *annotations == other.annotations
+            && *face_roles == other.face_roles
             && *welds == other.welds
             && *weld_standard == other.weld_standard
             && *weld_bodies == other.weld_bodies

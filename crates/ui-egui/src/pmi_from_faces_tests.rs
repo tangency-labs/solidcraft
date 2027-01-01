@@ -1,0 +1,273 @@
+use super::*;
+use crate::scenario::Harness;
+
+/// The plate of #36625's example: four like bores, looked at from the front and above.
+fn plate() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"})).unwrap();
+    for (x, y) in [(20, 15), (80, 15), (80, 45), (20, 45)] {
+        h.app
+            .run("solid.cylinder", json!({"radius": 4, "height": 12, "base": [x, y, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"]}))
+            .unwrap();
+    }
+    h.frames(3);
+    h
+}
+
+fn face(x: f64, y: f64, z: f64) -> Sel {
+    Sel::Face { body: "Plate".into(), index: 0, point: Vec3::new(x, y, z) }
+}
+
+fn panel_mut(h: &mut Harness) -> &mut Panel {
+    match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        Some(Kind::PmiFromFaces(k)) => k,
+        _ => panic!("the panel is open"),
+    }
+}
+
+fn open_panel(h: &mut Harness) -> &mut Panel {
+    match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::PmiFromFaces(_)) => {}
+        _ => panic!("the panel is open"),
+    }
+    panel_mut(h)
+}
+
+/// Picks `at`, chooses the function and presses Set Function.
+fn set(h: &mut Harness, at: Sel, function: &str) {
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![at];
+    open_panel(h).new.function = FUNCTIONS.iter().position(|f| *f == function).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Set Function"})).unwrap();
+    h.frames(2);
+}
+
+fn reply(h: &mut Harness) -> Value {
+    h.frames(2);
+    open_panel(h).reply().cloned().unwrap_or_else(|| panic!("{:?}", panel_mut(h).answer))
+}
+
+fn tick(h: &mut Harness, id: &str) {
+    let letters = list(&reply(h), "suggestions")
+        .iter()
+        .find(|x| text(x, "id") == id)
+        .map(|x| text(x, "letters").to_owned())
+        .unwrap_or_else(|| panic!("no {id}"));
+    let pick = open_panel(h).picks.entry(id.to_owned()).or_default();
+    (pick.on, pick.letters) = (true, letters);
+    h.frames(2);
+}
+
+/// The panel with the four functions of the example set: f1 support, f2 side, f3 stop, f4 bore.
+fn example() -> Harness {
+    let mut h = plate();
+    h.app.start(ACCEPT);
+    h.frames(2);
+    set(&mut h, face(50.0, 30.0, 10.0), "support");
+    set(&mut h, face(50.0, 0.0, 5.0), "sliding_guide");
+    set(&mut h, face(0.0, 30.0, 5.0), "stop");
+    set(&mut h, face(80.0, 19.0, 5.0), "thread");
+    h
+}
+
+/// Faces and a function make a row, the ticks show what OK makes, and nothing is written before OK,
+/// which is one undo step.
+#[test]
+fn the_panel_shows_what_ok_makes_and_writes_nothing_before() {
+    let mut h = example();
+    let (doc, steps) = (h.app.session.doc.clone(), h.app.session.undo.len());
+    assert_eq!(open_panel(&mut h).rows.len(), 4);
+    assert!(!ready(open_panel(&mut h)) || panel_mut(&mut h).has_work());
+    for id in ["datum:f1", "datum:f2", "datum:f3", "size:f4", "position:f4"] {
+        tick(&mut h, id);
+    }
+    // The position has no value yet: OK waits, and the panel says what is missing.
+    assert!(!ready(open_panel(&mut h)));
+    assert_eq!(text(&list(&reply(&mut h), "issues")[0], "code"), "needs_value");
+    open_panel(&mut h).picks.get_mut("position:f4").unwrap().value = "0,2".into();
+    h.frames(2);
+    assert!(ready(open_panel(&mut h)), "{}", reply(&mut h)["issues"]);
+    let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
+    assert_eq!((shown.boxes.len(), shown.sizes.len()), (4, 1), "every annotation OK makes is shown");
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc) && h.app.session.undo.len() == steps, "the preview writes nothing");
+
+    let k = panel_mut(&mut h).clone();
+    run(&mut h.app, &k).unwrap();
+    let annotations = &h.app.session.doc.annotations;
+    let count = |f: fn(&solidcraft_engine::doc::annotations::AnnotationPlane) -> usize| annotations.planes.iter().map(f).sum::<usize>();
+    assert_eq!((count(|p| p.datums.len()), count(|p| p.frames.len()), h.app.session.doc.face_roles.len()), (3, 1, 4));
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations, doc.annotations);
+    assert!(h.app.session.doc.face_roles.is_empty());
+}
+
+/// A frame on a flat face shows the zone it allows, before it is made.
+#[test]
+fn a_suggested_frame_shows_its_zone() {
+    let mut h = example();
+    tick(&mut h, "datum:f1");
+    tick(&mut h, "perpendicularity:f2");
+    open_panel(&mut h).picks.get_mut("perpendicularity:f2").unwrap().value = "0.05".into();
+    h.frames(2);
+    let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
+    assert_eq!(shown.zones.len(), 1, "{shown:?}");
+    assert!(h.app.session.doc.annotations.planes.is_empty());
+    h.step(&json!({"widget": "Show tolerance zones"})).unwrap();
+    h.frames(2);
+    assert!(!open_panel(&mut h).zones);
+}
+
+/// Turning the view and moving a label keep every tick, value and place (#36625).
+#[test]
+fn turning_the_view_and_moving_a_label_keep_what_was_chosen() {
+    let mut h = example();
+    for id in ["datum:f1", "datum:f2", "size:f4"] {
+        tick(&mut h, id);
+    }
+    open_panel(&mut h).picks.get_mut("size:f4").unwrap().value = "0.05".into();
+    h.frames(2);
+    let chosen = |h: &mut Harness| -> Vec<(String, bool, String, String)> {
+        open_panel(h).picks.iter().map(|(id, p)| (id.clone(), p.on, p.value.clone(), p.letters.clone())).collect()
+    };
+    let before = chosen(&mut h);
+    h.step(&json!({"camera": {"yaw": 0.4, "pitch": 0.9}})).unwrap();
+    h.frames(2);
+    assert_eq!(chosen(&mut h), before);
+    open_panel(&mut h).moving = Some("datum:f1".into());
+    h.frames(2);
+    let view = h.app.viewport.rect.unwrap();
+    h.step(&json!({"click": [view.center().x + 60.0, view.center().y - 40.0]})).unwrap();
+    h.frames(2);
+    let k = open_panel(&mut h);
+    assert!(k.moving.is_none() && k.picks["datum:f1"].at.is_some(), "{:?}", k.picks["datum:f1"]);
+    let at = k.picks["datum:f1"].at.unwrap();
+    assert_eq!(chosen(&mut h), before);
+    let k = panel_mut(&mut h).clone();
+    run(&mut h.app, &k).unwrap();
+    let placed: Vec<[f64; 2]> = h.app.session.doc.annotations.planes.iter().flat_map(|p| &p.datums).map(|d| d.at).collect();
+    assert!(placed.contains(&at), "{placed:?}");
+}
+
+/// Presses Tab until the widget labelled `label` has the keyboard, then Enter or Space.
+fn press_by_keyboard(h: &mut Harness, label: &str) {
+    for _ in 0..400 {
+        h.step(&json!({"key": "Tab"})).unwrap();
+        let on = h.output.accesskit_update.as_ref().and_then(|t| {
+            let focus = t.focus;
+            t.nodes.iter().find(|(id, _)| *id == focus).and_then(|(_, n)| n.label().map(str::to_owned))
+        });
+        if on.as_deref() == Some(label) {
+            h.step(&json!({"key": "Space"})).unwrap();
+            h.frames(3);
+            return;
+        }
+    }
+    panic!("no {label} by Tab");
+}
+
+/// Without C the diameter stays, the position says what it misses, and the keyboard reaches the ways
+/// out. The datum order is never shortened.
+#[test]
+fn a_missing_datum_is_put_right_from_the_keyboard() {
+    let mut h = example();
+    for id in ["datum:f1", "datum:f2", "size:f4", "position:f4"] {
+        tick(&mut h, id);
+    }
+    open_panel(&mut h).picks.get_mut("position:f4").unwrap().value = "0.2".into();
+    let said = reply(&mut h);
+    let issue = &list(&said, "issues")[0];
+    assert_eq!((text(issue, "suggestion"), text(issue, "code")), ("position:f4", "needs_datum"));
+    assert!(!ready(open_panel(&mut h)));
+    let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
+    assert_eq!((shown.boxes.len(), shown.sizes.len()), (2, 1), "the rest is still shown");
+    let restore = text(&list(issue, "remedies")[0], "text").to_owned();
+    press_by_keyboard(&mut h, &restore);
+    let k = open_panel(&mut h);
+    assert!(k.picks["datum:f3"].on && k.picks["datum:f3"].letters == "C", "{:?}", k.picks);
+    assert!(ready(k));
+}
+
+/// While the panel is open, C becomes another datum: the panel says so and offers other letters, and
+/// OK would have changed nothing.
+#[test]
+fn a_letter_taken_while_the_panel_is_open_asks_for_a_choice() {
+    let mut h = example();
+    for id in ["datum:f1", "datum:f2", "datum:f3"] {
+        tick(&mut h, id);
+    }
+    let stale = panel_mut(&mut h).clone();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [100, 30, 5]}, "at": [120, 0], "letters": "C"})).unwrap();
+    let before = h.app.session.doc.clone();
+    let why = run(&mut h.app, &stale).unwrap_err();
+    assert!(why.contains('C'), "{why}");
+    assert_eq!(*h.app.session.doc, *before, "a refused OK changes nothing");
+    let said = reply(&mut h);
+    let issue = &list(&said, "issues")[0];
+    assert_eq!((text(issue, "suggestion"), text(issue, "code")), ("datum:f3", "letter_taken"));
+    let letters = list(issue, "remedies").iter().find(|r| r["do"] == "letters").unwrap().clone();
+    open_panel(&mut h).remedy(&letters);
+    h.frames(2);
+    assert!(panel_mut(&mut h).picks["datum:f3"].letters == "D" && ready(panel_mut(&mut h)));
+}
+
+/// Cancelling the panel keeps what was done before in Annotate mode, and leaves the mode open.
+#[test]
+fn cancel_keeps_the_rest_of_the_annotate_session() {
+    let mut h = plate();
+    h.app.ui.tab = "ANNOTATE".into();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.begin", json!({"plane": plane})).unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [100, 30, 5]}, "at": [120, 0], "letters": "A"})).unwrap();
+    let doc = h.app.session.doc.clone();
+    h.app.start(ACCEPT);
+    h.frames(2);
+    set(&mut h, face(50.0, 30.0, 10.0), "support");
+    tick(&mut h, "datum:f1");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none() && h.app.session.annotating(), "the mode stays open");
+    assert_eq!(*h.app.session.doc, *doc);
+}
+
+/// The Datum Feature tool and a face's menu open the panel with the picked faces. A size dimension
+/// on the model already isn't offered again.
+#[test]
+fn the_panel_opens_from_the_datum_tool_with_its_faces() {
+    let mut h = plate();
+    h.app.start(crate::model_gdt::DATUM);
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face(50.0, 0.0, 5.0)];
+    h.frames(2);
+    h.step(&json!({"widget": "PMI from Faces"})).unwrap();
+    h.frames(2);
+    open_panel(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [face(50.0, 0.0, 5.0)]);
+}
+
+/// A saved function is changed or taken away on OK only.
+#[test]
+fn a_saved_function_changes_only_on_ok() {
+    let mut h = plate();
+    let set = json!({"faces": [[50, 30, 0]], "function": "support", "fit": {"fit": "H7"}});
+    let role = h.app.run("annotation.role.set", json!({"set": set})).unwrap()["role"].as_u64().unwrap();
+    h.app.start(ACCEPT);
+    h.frames(2);
+    assert!(!ready(open_panel(&mut h)), "nothing to do yet");
+    let mut row = saved_row(&h.app.session.doc.face_roles[0]);
+    assert_eq!((row.fit.as_str(), FUNCTIONS[row.function]), ("H7", "support"));
+    row.function = FUNCTIONS.iter().position(|f| *f == "stop").unwrap();
+    row.fit.clear();
+    open_panel(&mut h).rows.push(row);
+    h.frames(2);
+    let k = panel_mut(&mut h).clone();
+    assert!(ready(&k));
+    run(&mut h.app, &k).unwrap();
+    let saved = h.app.session.doc.face_roles[0].clone();
+    assert_eq!((saved.id, saved.role.word(), saved.fit), (role, "stop", None));
+    let mut k = Panel::new(0);
+    k.clear.insert(role);
+    run(&mut h.app, &k).unwrap();
+    assert!(h.app.session.doc.face_roles.is_empty());
+}

@@ -15617,6 +15617,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::browser_canvas::click(app, &proj, p, add, allow_toggle) {
                 // Calibrate Canvas: the click sets Point A or B on the image (#9108); Trace Region: it picks a
                 // region, Ctrl+click one more (#20798).
+            } else if app.tool.is_none() && crate::pmi_from_faces::click(app, &proj, p) {
+                // A suggested annotation's label, placed.
             } else if app.tool.is_none() && crate::model_gdt::click(app, ui.ctx().viewport_id(), &proj, p, resp.double_clicked()) {
                 // The GD&T tool's place on its plane, a plane dimension picked into its Feature, or a
                 // placed frame or datum opened in it.
@@ -16743,6 +16745,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_annotations::draw(app, &painter, &proj, navigating);
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
+    crate::pmi_from_faces::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());

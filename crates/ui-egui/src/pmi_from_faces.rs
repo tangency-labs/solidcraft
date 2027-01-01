@@ -1,0 +1,854 @@
+//! PMI from the function of picked faces (#36625): the panel of `annotation.suggest.accept`, opened
+//! from the Datum Feature and Feature Control Frame tools, a face's right-click menu and the command
+//! search.
+//!
+//! - Faces and Function make a row, such as "Support, 1 face". The rows are drafts: nothing is saved
+//!   before OK, and Cancel leaves the design, and what was done in Annotate mode, as it was.
+//! - From the rows the engine works out the datum order and the suggestions (`annotation.suggest`).
+//!   A suggestion is made only when it is ticked, with the value the person typed.
+//! - What the person ticked, typed and placed is kept by the suggestion's id: turning the view,
+//!   moving a label or a change to the design changes none of it. What no longer goes is said under
+//!   the suggestion, with buttons that put it right, so everything works from the keyboard.
+//! - The view shows what OK would make: it is made on a copy of the session with the same command,
+//!   without the suggestions that something stands in the way of.
+//! - OK runs `annotation.suggest.accept`: it checks everything again, and is one undo step.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Weak};
+
+use cad_values::{Plane, Vec2, Vec3};
+use egui::Pos2;
+use serde_json::{Value, json};
+use solidcraft_engine::doc::Document;
+use solidcraft_engine::geom::gdt::Characteristic;
+use solidcraft_engine::{Sel, Session};
+use solidcraft_theme::Tokens;
+
+use crate::SolveApp;
+use crate::dialogs::{Kind, tool_body::ToolBody};
+use crate::model_annotations::{self, Placed};
+use crate::model_gdt::zone::Picture;
+use crate::selection::{self, SelInput};
+use crate::tool_form::Field;
+use crate::ui_kit;
+use crate::viewport::Proj;
+
+/// The command the panel runs, and the id the command search starts.
+pub(crate) const ACCEPT: &str = "annotation.suggest.accept";
+const SUGGEST: &str = "annotation.suggest";
+
+/// The functions in the order the list shows them, as the command takes them; [`function_names`] has
+/// their labels.
+const FUNCTIONS: &[&str] = &[
+    "support",
+    "centring",
+    "locating_pin",
+    "sliding_guide",
+    "press_fit",
+    "stop",
+    "seal",
+    "thread",
+    "bearing_seat",
+    "keyway",
+    "retaining_groove",
+    "free",
+];
+
+/// The labels of [`FUNCTIONS`], in its order.
+fn function_names(app: &SolveApp) -> [&'static str; 12] {
+    [
+        tr!(app, "ui.pmi_faces.support"),
+        tr!(app, "ui.pmi_faces.centring"),
+        tr!(app, "ui.pmi_faces.locating_pin"),
+        tr!(app, "ui.pmi_faces.sliding_guide"),
+        tr!(app, "ui.pmi_faces.press_fit"),
+        tr!(app, "ui.pmi_faces.stop"),
+        tr!(app, "ui.pmi_faces.seal"),
+        tr!(app, "ui.pmi_faces.thread"),
+        tr!(app, "ui.pmi_faces.bearing_seat"),
+        tr!(app, "ui.pmi_faces.keyway"),
+        tr!(app, "ui.pmi_faces.retaining_groove"),
+        tr!(app, "ui.pmi_faces.free"),
+    ]
+}
+
+const LOADS: [&str; 3] = ["unknown", "rotating", "stationary"];
+const SOURCES: [&str; 3] = ["chosen", "required", "supplier"];
+
+/// A function set in the panel.
+#[derive(Clone, Debug)]
+struct Row {
+    /// What its suggestions are called by: the saved function's id, or a word of the panel's.
+    key: String,
+    /// The saved function it changes.
+    role: Option<u64>,
+    /// Points on the faces, for a new one.
+    faces: Vec<[f64; 3]>,
+    compatible: bool,
+    function: usize,
+    load: usize,
+    fit: String,
+    source: usize,
+    why: String,
+    budget: String,
+}
+
+/// What the person chose for a suggestion. It is kept while the suggestion is away or unticked.
+#[derive(Clone, Debug, Default)]
+struct Pick {
+    on: bool,
+    value: String,
+    source: usize,
+    /// The letters it was ticked with: they never change by themselves.
+    letters: String,
+    datums: Option<Value>,
+    at: Option<[f64; 2]>,
+}
+
+/// What the engine said to a request, for one design and model.
+#[derive(Clone, Debug)]
+struct Answer {
+    doc: Weak<Document>,
+    asked: Value,
+    /// The suggestions, or why there are none.
+    reply: Result<Value, String>,
+    preview: Arc<Preview>,
+}
+
+/// The annotations OK would make, on a copy of the design.
+#[derive(Default)]
+struct Preview {
+    boxes: Vec<(String, Placed)>,
+    /// Dimensions: the suggestion, where its text stands, what it is measured at, and the text.
+    sizes: Vec<(String, Vec3, Vec<Vec3>, String)>,
+    /// The tolerance zones of the new frames on flat faces.
+    zones: Vec<Picture>,
+    /// Each new annotation's plane, to place it on again.
+    planes: BTreeMap<String, Plane>,
+}
+
+impl std::fmt::Debug for Preview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Preview({} boxes, {} sizes, {} zones)", self.boxes.len(), self.sizes.len(), self.zones.len())
+    }
+}
+
+/// The open panel.
+#[derive(Clone, Debug)]
+pub struct Panel {
+    component: u64,
+    /// The row being set, before Set Function.
+    new: Row,
+    rows: Vec<Row>,
+    /// Saved functions taken away on OK.
+    clear: BTreeSet<u64>,
+    next: u32,
+    /// The datum order the person chose; none: the engine's.
+    order: Option<Vec<Vec<String>>>,
+    picks: BTreeMap<String, Pick>,
+    /// Whether the view shows the tolerance zones too.
+    zones: bool,
+    /// The suggestion the next click in the view places.
+    moving: Option<String>,
+    answer: Option<Answer>,
+}
+
+fn blank() -> Row {
+    Row {
+        key: String::new(),
+        role: None,
+        faces: Vec::new(),
+        compatible: false,
+        function: 0,
+        load: 0,
+        fit: String::new(),
+        source: 0,
+        why: String::new(),
+        budget: String::new(),
+    }
+}
+
+/// The panel, with the selected faces in Faces.
+pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
+    if id != ACCEPT {
+        return None;
+    }
+    let faces = SelInput::new("ui.pmi_faces.faces", selection::FACES, true).tip("ui.pmi_faces.faces_tip");
+    Some((Kind::PmiFromFaces(Box::new(Panel::new(app.session.active_component))), vec![faces]))
+}
+
+/// The panel instead of an open tool, with the faces picked there.
+pub(crate) fn open(app: &mut SolveApp) {
+    let faces: Vec<Sel> =
+        app.dialog.as_ref().map_or_else(|| app.session.selection.clone(), |d| d.inputs.iter().flat_map(|i| i.items.iter()).cloned().collect());
+    app.start(ACCEPT);
+    if let Some(input) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::PmiFromFaces(_))).and_then(|d| d.inputs.first_mut()) {
+        input.items = faces.into_iter().filter(|s| matches!(s, Sel::Face { .. })).collect();
+    }
+}
+
+impl Row {
+    fn set(&self, component: u64) -> Value {
+        let mut set = json!({"function": FUNCTIONS.get(self.function), "load": LOADS.get(self.load)});
+        let budget = ui_kit::parse_number(&self.budget);
+        let Some(o) = set.as_object_mut() else { return set };
+        if self.role.is_none() {
+            o.insert("component".into(), json!(component));
+            o.insert("faces".into(), json!(self.faces));
+        }
+        if self.compatible {
+            o.insert("with_compatible".into(), json!(true));
+        }
+        if self.role.is_some() || !self.fit.trim().is_empty() {
+            let mut fit = json!({"fit": self.fit.trim(), "source": SOURCES.get(self.source)});
+            if let (false, Some(o)) = (self.why.trim().is_empty(), fit.as_object_mut()) {
+                o.insert("why".into(), json!(self.why.trim()));
+            }
+            o.insert("fit".into(), fit);
+        }
+        if self.role.is_some() || !self.budget.trim().is_empty() {
+            // What isn't a number is refused by the command, with its reason.
+            o.insert("budget_mm".into(), json!(if self.budget.trim().is_empty() { 0.0 } else { budget.unwrap_or(-1.0) }));
+        }
+        set
+    }
+}
+
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key).and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+impl Panel {
+    fn new(component: u64) -> Panel {
+        Panel {
+            component,
+            new: blank(),
+            rows: Vec::new(),
+            clear: BTreeSet::new(),
+            next: 1,
+            order: None,
+            picks: BTreeMap::new(),
+            zones: true,
+            moving: None,
+            answer: None,
+        }
+    }
+
+    /// What the commands take for the panel as it stands.
+    fn request(&self) -> Value {
+        let draft: Vec<Value> = self
+            .rows
+            .iter()
+            .map(|r| match r.role {
+                Some(role) => json!({"role": role, "set": r.set(self.component)}),
+                None => json!({"key": r.key, "set": r.set(self.component)}),
+            })
+            .collect();
+        let accept: Vec<Value> = self.picks.iter().filter(|(_, p)| p.on).map(|(id, p)| p.accept(id)).collect();
+        let mut out = json!({"component": self.component, "draft": draft, "accept": accept, "clear": self.clear});
+        if let (Some(order), Some(o)) = (&self.order, out.as_object_mut()) {
+            o.insert("order".into(), json!(order));
+        }
+        out
+    }
+
+    /// Whether OK has something to do.
+    fn has_work(&self) -> bool {
+        !self.rows.is_empty() || !self.clear.is_empty() || self.picks.values().any(|p| p.on)
+    }
+
+    fn reply(&self) -> Option<&Value> {
+        self.answer.as_ref()?.reply.as_ref().ok()
+    }
+
+    /// Asks the engine again when the panel, the design or its functions changed.
+    fn refresh(&mut self, app: &SolveApp) {
+        let session = &app.session;
+        let asked = self.request();
+        if self.answer.as_ref().is_some_and(|a| a.doc.as_ptr() == Arc::as_ptr(&session.doc) && a.asked == asked) {
+            return;
+        }
+        let mut copy = session.scratch();
+        let reply = copy.execute(SUGGEST, &asked).map_err(|e| e.to_string());
+        let preview = Arc::new(reply.as_ref().ok().and_then(|r| preview(app, &mut copy, &asked, r)).unwrap_or_default());
+        self.answer = Some(Answer { doc: Arc::downgrade(&session.doc), asked, reply, preview });
+    }
+}
+
+impl Pick {
+    fn accept(&self, id: &str) -> Value {
+        let mut out = json!({"id": id});
+        let Some(o) = out.as_object_mut() else { return out };
+        if !self.value.trim().is_empty() {
+            // What isn't a number is refused as a bad value, never left out in silence.
+            o.insert("value_mm".into(), json!(ui_kit::parse_number(&self.value).unwrap_or(-1.0)));
+            o.insert("source".into(), json!(SOURCES.get(self.source)));
+        }
+        if !self.letters.trim().is_empty() {
+            o.insert("letters".into(), json!(self.letters.trim().to_ascii_uppercase()));
+        }
+        if let Some(datums) = &self.datums {
+            o.insert("datums".into(), datums.clone());
+        }
+        if let Some(at) = self.at {
+            o.insert("at".into(), json!(at));
+        }
+        out
+    }
+}
+
+/// What the picked suggestions make on `copy`: without those something stands in the way of, and
+/// without those that then miss something.
+fn preview(app: &SolveApp, copy: &mut Session, asked: &Value, reply: &Value) -> Option<Preview> {
+    let mut request = asked.clone();
+    let mut stopped: BTreeSet<String> =
+        list(reply, "issues").iter().filter(|i| i["blocks"] == true).map(|i| text(i, "suggestion").to_owned()).collect();
+    let made = loop {
+        let left: Vec<Value> = list(&request, "accept").iter().filter(|a| !stopped.contains(text(a, "id"))).cloned().collect();
+        if left.is_empty() {
+            return None;
+        }
+        let before = list(&request, "accept").len();
+        request.as_object_mut()?.insert("accept".into(), json!(left));
+        let made = copy.execute(ACCEPT, &request).ok()?;
+        if made["applied"] == true {
+            break made;
+        }
+        stopped = list(&made, "issues").iter().filter(|i| i["blocks"] == true).map(|i| text(i, "suggestion").to_owned()).collect();
+        // Each turn takes at least one away, so this ends.
+        if !list(&request, "accept").iter().any(|a| stopped.contains(text(a, "id"))) || before == 0 {
+            return None;
+        }
+    };
+    let placed = model_annotations::placed_in(copy);
+    let mut out = Preview::default();
+    for c in list(&made, "created") {
+        let id = text(c, "suggestion").to_owned();
+        let plane = c["plane"].as_u64()?;
+        if let Some(p) = c["id"].as_u64().and_then(|n| placed.iter().find(|p| p.id == n)) {
+            out.planes.insert(id.clone(), p.plane());
+            out.zones.extend(Picture::read_in(app, copy, p.id));
+            out.boxes.push((id, p.clone()));
+        } else if let Some((frame, at, ends, value)) = c["id"].as_str().and_then(|d| model_annotations::dimension_in(app, copy, plane, d)) {
+            out.planes.insert(id.clone(), frame);
+            out.sizes.push((id, at, ends, value));
+        }
+    }
+    Some(out)
+}
+
+/// A suggestion's name in the list: "Datum A", "Position ⌀" or "Diameter".
+fn name(app: &SolveApp, x: &Value) -> String {
+    match text(x, "kind") {
+        "datum" => tr!(app, "ui.pmi_faces.datum", letters = text(x, "letters")),
+        "size" => tr!(app, "ui.pmi_faces.size").to_owned(),
+        "distance" => tr!(app, "ui.pmi_faces.distance").to_owned(),
+        "finish" => tr!(app, "ui.pmi_faces.finish").to_owned(),
+        _ => serde_json::from_value::<Characteristic>(x["characteristic"].clone())
+            .map(|c| crate::drawing_workspace::gdt::name(c).to_owned())
+            .unwrap_or_default(),
+    }
+}
+
+/// The function `key` as the list names it, with its number of faces.
+fn role_name(app: &SolveApp, reply: &Value, key: &str) -> String {
+    let role = list(reply, "roles").iter().find(|r| text(r, "key") == key);
+    let word = role.map(|r| text(r, "function")).unwrap_or_default();
+    FUNCTIONS.iter().position(|f| *f == word).and_then(|i| function_names(app).get(i).copied()).unwrap_or(key).to_owned()
+}
+
+fn datums_text(x: &Value) -> String {
+    let one = |d: &Value| d.as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("-");
+    list(x, "datums").iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// The panel's rows.
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Panel, inputs: &mut [SelInput]) -> bool {
+    let picked: Vec<([f64; 3], Option<u64>)> = selection::items(inputs, 0)
+        .iter()
+        .filter_map(|sel| match sel {
+            Sel::Face { body, point, .. } => Some(([point.x, point.y, point.z], crate::model_gdt::body_component(app, body))),
+            _ => None,
+        })
+        .collect();
+    // The first face says which component it is about, until there is a function.
+    if k.rows.is_empty()
+        && k.clear.is_empty()
+        && let Some(component) = picked.first().and_then(|p| p.1)
+        && component != k.component
+    {
+        k.component = component;
+        k.picks.clear();
+        k.order = None;
+    }
+    new_row(app, host, k, &picked, inputs);
+    k.refresh(app);
+    let reply = match k.answer.as_ref().map(|a| &a.reply) {
+        Some(Ok(reply)) => reply.clone(),
+        Some(Err(why)) => {
+            host.show([Field::error_status("pmi_refused", why)]);
+            role_rows(app, host, k, &json!({"roles": []}));
+            return false;
+        }
+        None => return false,
+    };
+    role_rows(app, host, k, &reply);
+    if !list(&reply, "suggestions").is_empty() {
+        order_rows(app, host, k, &reply);
+        suggestion_rows(app, host, k, &reply);
+        if k.answer.as_ref().is_some_and(|a| !a.preview.zones.is_empty()) {
+            host.show([Field::toggle("pmi_zones", "ui.pmi_faces.zones", &mut k.zones)]);
+        }
+    }
+    false
+}
+
+/// Function and its options, and the button that sets it for the picked faces.
+fn new_row(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, picked: &[([f64; 3], Option<u64>)], inputs: &mut [SelInput]) {
+    let functions = function_names(app);
+    host.show([Field::choice("pmi_function", "ui.pmi_faces.function", &mut k.new.function, &functions)]);
+    let mut set = false;
+    host.show([Field::action("pmi_set", "ui.pmi_faces.set", !picked.is_empty(), &mut set)]);
+    if set {
+        k.new.faces = picked.iter().map(|p| p.0).collect();
+        k.new.key = format!("f{}", k.next);
+        k.next += 1;
+        k.rows.push(std::mem::replace(&mut k.new, blank()));
+        for input in inputs.iter_mut() {
+            input.items.clear();
+        }
+    } else if picked.is_empty() && k.rows.is_empty() {
+        host.show([Field::hint("pmi_step", tr!(app, "ui.pmi_faces.pick"))]);
+    }
+}
+
+/// Each function with its faces, load, fit and budget, the saved ones first.
+fn role_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Value) {
+    let functions = function_names(app);
+    let loads = [tr!(app, "ui.pmi_faces.load_unknown"), tr!(app, "ui.pmi_faces.load_rotating"), tr!(app, "ui.pmi_faces.load_stationary")];
+    let sources = source_names(app);
+    // A saved one becomes a row of the panel only when it is changed.
+    let saved = app.session.doc.face_roles.iter().filter(|r| r.component == k.component && !k.clear.contains(&r.id));
+    let mut rows: Vec<Row> = saved.filter(|r| !k.rows.iter().any(|x| x.role == Some(r.id))).map(saved_row).collect();
+    let own = rows.len();
+    rows.extend(k.rows.iter().cloned());
+    let mut remove = None;
+    for (i, row) in rows.iter_mut().enumerate() {
+        let said = list(reply, "roles").iter().find(|r| text(r, "key") == row.key).cloned().unwrap_or_default();
+        let faces = list(&said, "faces").len().max(row.faces.len());
+        let title =
+            format!("{} · {}", functions.get(row.function).copied().unwrap_or_default(), tr!(app, "ui.pmi_faces.face_count", n = &faces.to_string()));
+        let was = format!("{row:?}");
+        let (mut delete, mut take) = (false, false);
+        let id = format!("pmi_role_{}", row.key);
+        let more = list(&said, "compatible").len();
+        let more_text = tr!(app, "ui.pmi_faces.more", n = &more.to_string());
+        let mut fields = Vec::new();
+        if text(&said, "status") == "lost" {
+            fields.push(Field::warning("lost", text(&said, "why")));
+        }
+        fields.push(Field::choice("function", "ui.pmi_faces.function", &mut row.function, &functions));
+        if more > 0 {
+            // The other half of a bore is only taken when the person says so.
+            fields.push(Field::hint("more", &more_text));
+            fields.push(Field::action("take", "ui.pmi_faces.take", true, &mut take));
+        }
+        fields.push(Field::choice("load", "ui.pmi_faces.load", &mut row.load, &loads));
+        fields.push(Field::text("fit", "ui.pmi_faces.fit", &mut row.fit, "H7"));
+        fields.push(Field::choice("source", "ui.pmi_faces.source", &mut row.source, &sources));
+        fields.push(Field::text("why", "ui.pmi_faces.why", &mut row.why, ""));
+        fields.push(Field::text("budget", "ui.pmi_faces.budget", &mut row.budget, ""));
+        fields.push(Field::action("remove", "ui.pmi_faces.remove", true, &mut delete));
+        host.show([Field::section(&id, &title, false, fields)]);
+        row.compatible |= take;
+        if delete {
+            remove = Some(i);
+        } else if i < own && format!("{row:?}") != was {
+            k.rows.push(row.clone());
+        } else if let Some(mine) = i.checked_sub(own).and_then(|n| k.rows.get_mut(n)) {
+            mine.clone_from(row);
+        }
+    }
+    if let Some(gone) = remove.and_then(|i| rows.get(i)) {
+        k.clear.extend(gone.role);
+        k.rows.retain(|r| r.key != gone.key);
+        k.order = None;
+    }
+}
+
+fn saved_row(r: &solidcraft_engine::doc::face_roles::FaceRole) -> Row {
+    use solidcraft_engine::doc::face_roles::{Load, ValueSource};
+    Row {
+        key: r.id.to_string(),
+        role: Some(r.id),
+        faces: Vec::new(),
+        compatible: false,
+        function: FUNCTIONS.iter().position(|f| *f == r.role.word()).unwrap_or(0),
+        load: match r.load {
+            None => 0,
+            Some(Load::Rotating) => 1,
+            Some(Load::Stationary) => 2,
+        },
+        fit: r.fit.as_ref().map(|f| f.fit.clone()).unwrap_or_default(),
+        source: match r.fit.as_ref().map(|f| f.source) {
+            None | Some(ValueSource::Chosen) => 0,
+            Some(ValueSource::Required) => 1,
+            Some(ValueSource::Supplier) => 2,
+        },
+        why: r.fit.as_ref().map(|f| f.why.clone()).unwrap_or_default(),
+        budget: r.budget_mm.map(|v| v.to_string()).unwrap_or_default(),
+    }
+}
+
+fn source_names(app: &SolveApp) -> [&'static str; 3] {
+    [tr!(app, "ui.pmi_faces.chosen"), tr!(app, "ui.pmi_faces.required"), tr!(app, "ui.pmi_faces.supplier")]
+}
+
+/// The datum order: what each datum holds and what stays free, and the other orders.
+fn order_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Value) {
+    let steps = list(reply, "order");
+    let named = |order: &Value| {
+        let one = |d: &Value| {
+            d.as_array().into_iter().flatten().filter_map(Value::as_str).map(|key| role_name(app, reply, key)).collect::<Vec<_>>().join("-")
+        };
+        order.as_array().into_iter().flatten().map(one).collect::<Vec<_>>().join(", ")
+    };
+    let now = Value::Array(steps.iter().map(|x| x["roles"].clone()).collect());
+    let mut orders = vec![now.clone()];
+    orders.extend(list(reply, "alternatives").iter().map(|a| a["order"].clone()));
+    let held = |i: usize| match i {
+        0 => reply["holds"].as_u64(),
+        _ => list(reply, "alternatives").get(i - 1).and_then(|a| a["holds"].as_u64()),
+    };
+    let labels: Vec<String> =
+        orders.iter().enumerate().map(|(i, o)| tr!(app, "ui.pmi_faces.order_of", order = &named(o), n = &held(i).unwrap_or(0).to_string())).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let mut chosen = 0;
+    host.show([Field::choice("pmi_order", "ui.pmi_faces.order", &mut chosen, &labels)]);
+    if chosen != 0 {
+        k.order = orders.get(chosen).and_then(|o| serde_json::from_value(o.clone()).ok());
+    }
+    let lines: Vec<(String, String)> = steps
+        .iter()
+        .map(|x| {
+            let letters = list(x, "letters").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("-");
+            (letters, format!("{}. {}", text(x, "reason"), text(&x["free"], "text")))
+        })
+        .collect();
+    let mut later = vec![false; lines.len()];
+    let mut fields = Vec::new();
+    let ids: Vec<String> = (0..lines.len()).map(|i| format!("later_{i}")).collect();
+    let line_ids: Vec<String> = (0..lines.len()).map(|i| format!("step_{i}")).collect();
+    let captions: Vec<String> = lines.iter().map(|(letters, _)| tr!(app, "ui.pmi_faces.later", letters = letters)).collect();
+    for (((i, (letters, line)), later), caption) in lines.iter().enumerate().zip(&mut later).zip(&captions) {
+        if let (Some(id), Some(line_id)) = (ids.get(i), line_ids.get(i)) {
+            fields.push(Field::value(line_id, letters, line));
+            if i + 1 < steps.len() {
+                fields.push(Field::action(id, caption, true, later));
+            }
+        }
+    }
+    let said: Vec<&str> = list(reply, "ambiguities").iter().filter_map(Value::as_str).collect();
+    let said_ids: Vec<String> = (0..said.len()).map(|i| format!("ambiguous_{i}")).collect();
+    fields.extend(said.iter().zip(&said_ids).map(|(line, id)| Field::hint(id, line)));
+    host.show([Field::section("pmi_steps", "ui.pmi_faces.steps", true, fields)]);
+    if let Some(i) = later.iter().position(|l| *l)
+        && let Ok(mut order) = serde_json::from_value::<Vec<Vec<String>>>(now)
+        && i + 1 < order.len()
+    {
+        order.swap(i, i + 1);
+        k.order = Some(order);
+    }
+}
+
+/// The suggestions of each function: a tick, the reason, what is typed for it, and what stands in
+/// its way with the ways out.
+fn suggestion_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Value) {
+    let sources = source_names(app);
+    let mut done = None;
+    for x in list(reply, "suggestions") {
+        let id = text(x, "id");
+        let pick = k.picks.entry(id.to_owned()).or_default();
+        let state = text(x, "state");
+        let mut title = format!("{} · {}", name(app, x), role_name(app, reply, text(x, "role")));
+        let datums = datums_text(x);
+        if !datums.is_empty() && pick.datums.is_none() {
+            title = format!("{title} · {datums}");
+        }
+        let there = matches!(state, "present" | "not_available" | "conflict");
+        let was = pick.on;
+        // What the model has already, or can't have, has no tick, unless it was ticked before.
+        if there && !pick.on {
+            let word = match state {
+                "present" => tr!(app, "ui.pmi_faces.present"),
+                "conflict" => tr!(app, "ui.pmi_faces.conflict"),
+                _ => tr!(app, "ui.pmi_faces.not_available"),
+            };
+            let line_id = format!("pmi_{id}");
+            host.show([Field::value(&line_id, &title, word)]);
+        } else {
+            let tick = format!("pmi_{id}");
+            host.show([Field::toggle(&tick, &title, &mut pick.on)]);
+        }
+        if pick.on && !was && pick.letters.is_empty() {
+            pick.letters = text(x, "letters").to_owned();
+        }
+        let line = format!("pmi_{id}_reason");
+        host.show([Field::hint(&line, text(x, "reason"))]);
+        if let Some(way) = x.get("remedy").and_then(Value::as_str) {
+            let line = format!("pmi_{id}_way");
+            host.show([Field::hint(&line, way)]);
+        }
+        if let Some(open) = x.get("open_reason").and_then(Value::as_str) {
+            let line = format!("pmi_{id}_open");
+            host.show([Field::hint(&line, open)]);
+        }
+        if !pick.on {
+            continue;
+        }
+        let ids = ["letters", "value", "source", "move"].map(|part| format!("pmi_{id}_{part}"));
+        let [letters_id, value_id, source_id, move_id] = &ids;
+        let mut place = false;
+        match text(x, "kind") {
+            "datum" => {
+                host.show([Field::text(letters_id, "ui.pmi_faces.letters", &mut pick.letters, "")]);
+            }
+            kind => {
+                let label = if kind == "frame" { "ui.pmi_faces.value" } else { "ui.pmi_faces.deviation" };
+                if x.get("fit").is_some_and(|f| !f.is_null()) {
+                    let line = format!(
+                        "{} ({})",
+                        text(&x["fit"], "fit"),
+                        sources.get(SOURCES.iter().position(|w| *w == text(&x["fit"], "source")).unwrap_or(0)).copied().unwrap_or_default()
+                    );
+                    host.show([Field::value(value_id, "ui.pmi_faces.fit", &line)]);
+                } else {
+                    host.show([Field::text(value_id, label, &mut pick.value, tr!(app, "ui.pmi_faces.open"))]);
+                    if !pick.value.trim().is_empty() {
+                        host.show([Field::choice(source_id, "ui.pmi_faces.source", &mut pick.source, &sources)]);
+                    }
+                }
+            }
+        }
+        host.show([Field::action(move_id, "ui.drawing_gdt.move", true, &mut place)]);
+        if place {
+            k.moving = Some(id.to_owned());
+        }
+        if k.moving.as_deref() == Some(id) {
+            let line = format!("pmi_{id}_place");
+            host.show([Field::hint(&line, tr!(app, "ui.model_gdt.place"))]);
+        }
+        for (n, issue) in list(reply, "issues").iter().filter(|i| text(i, "suggestion") == id).enumerate() {
+            let line = format!("pmi_{id}_issue_{n}");
+            host.note([Field::warning(&line, text(issue, "reason"))]);
+            for (m, remedy) in list(issue, "remedies").iter().filter(|r| r["do"] != "value").enumerate() {
+                let button = format!("pmi_{id}_remedy_{n}_{m}");
+                let mut clicked = false;
+                host.show([Field::action(&button, text(remedy, "text"), true, &mut clicked)]);
+                if clicked {
+                    done = Some(remedy.clone());
+                }
+            }
+        }
+    }
+    if let Some(remedy) = done {
+        k.remedy(&remedy);
+    }
+}
+
+impl Panel {
+    /// Does what a remedy's button says.
+    fn remedy(&mut self, remedy: &Value) {
+        let pick = self.picks.entry(text(remedy, "suggestion").to_owned()).or_default();
+        match text(remedy, "do") {
+            "omit" => pick.on = false,
+            "restore" => {
+                pick.on = true;
+                if let Some(letters) = remedy.get("letters").and_then(Value::as_str) {
+                    pick.letters = letters.to_owned();
+                }
+            }
+            "letters" => pick.letters = text(remedy, "letters").to_owned(),
+            "bind" => pick.datums = remedy.get("datums").cloned(),
+            _ => {}
+        }
+    }
+}
+
+/// The panel's inputs for the check of every tool (`tools::REGISTRATIONS`). Only picks and choices
+/// place something in the view: the values are tolerances, which move nothing.
+pub(crate) fn registration() -> Result<solidcraft_ui_intent::form::registration::Registration, String> {
+    use solidcraft_ui_intent::NodeId;
+    use solidcraft_ui_intent::form::registration::{Input, Mode, Registration, Route};
+    use solidcraft_ui_intent::form::{Accessory, GeometryPick, PickOutcome};
+    let node = |id: &str| NodeId::new(id).map_err(|e| e.to_string());
+    let parent = node("pmi_from_faces")?;
+    let mut outcome = PickOutcome::default();
+    let pick = GeometryPick {
+        label: "ui.pmi_faces.faces",
+        prompt: "",
+        help: "",
+        active: true,
+        filled: false,
+        available: true,
+        clearable: true,
+        expanded: None,
+        chain: None,
+        listed: None,
+        colour: None,
+    };
+    let (mut row, mut chosen, mut order, mut source, mut on) = (blank(), Pick::default(), 0, 0, false);
+    let fields = [
+        Field::accessory("faces", Accessory::GeometryPick(&pick, &mut outcome)),
+        Field::choice("function", "ui.pmi_faces.function", &mut row.function, &["support"]),
+        Field::choice("load", "ui.pmi_faces.load", &mut row.load, &LOADS),
+        Field::text("fit", "ui.pmi_faces.fit", &mut row.fit, ""),
+        Field::choice("fit_source", "ui.pmi_faces.source", &mut row.source, &SOURCES),
+        Field::text("why", "ui.pmi_faces.why", &mut row.why, ""),
+        Field::text("budget", "ui.pmi_faces.budget", &mut row.budget, ""),
+        Field::choice("order", "ui.pmi_faces.order", &mut order, &[""]),
+        Field::toggle("suggestion", "ui.pmi_faces.title", &mut on),
+        Field::text("value", "ui.pmi_faces.value", &mut chosen.value, ""),
+        Field::choice("value_source", "ui.pmi_faces.source", &mut source, &SOURCES),
+        Field::text("letters", "ui.pmi_faces.letters", &mut chosen.letters, ""),
+    ];
+    let panel = |parameter: &'static str, field: &str| -> Result<Input<'static>, String> {
+        Ok(Input { parameter: Some(parameter), route: Route::Panel(parent.child(field).map_err(|e| e.to_string())?) })
+    };
+    let system = |parameter: &'static str, reason: &'static str| Input { parameter: Some(parameter), route: Route::System { reason } };
+    let mut inputs = vec![
+        Input {
+            parameter: None,
+            route: Route::PickGroup {
+                field: parent.child("faces").map_err(|e| e.to_string())?,
+                role: node("faces")?,
+                parameters: &["draft[].set.faces[][]"],
+            },
+        },
+        panel("draft[].set.function", "function")?,
+        panel("draft[].set.load", "load")?,
+        panel("draft[].set.fit.fit", "fit")?,
+        panel("draft[].set.fit.source", "fit_source")?,
+        panel("draft[].set.fit.why", "why")?,
+        panel("draft[].set.budget_mm", "budget")?,
+        panel("order[][]", "order")?,
+        panel("accept[].id", "suggestion")?,
+        panel("accept[].value_mm", "value")?,
+        panel("accept[].source", "value_source")?,
+        panel("accept[].letters", "letters")?,
+    ];
+    let own = "the panel keeps it for the row or suggestion it belongs to";
+    inputs.extend(["draft[].key", "draft[].role", "clear[]"].map(|p| system(p, own)));
+    inputs.push(system("draft[].set.with_compatible", "Add Them, the button under the function, sets it"));
+    inputs.push(system("accept[].at[]", "the click after Move gives it"));
+    inputs.extend(
+        ["accept[].datums[].letters", "accept[].datums[].material", "accept[].datums[].common[].letters", "accept[].datums[].common[].material"]
+            .map(|p| system(p, "the button that names another datum gives it")),
+    );
+    inputs.extend(["component", "draft[].set.component"].map(|p| system(p, "the component of the picked faces")));
+    inputs.extend(
+        [
+            "roles[]",
+            "plane",
+            "dry_run",
+            "draft[].set.faces[].point[]",
+            "draft[].set.faces[].path[]",
+            "draft[].set.faces[].body",
+            "draft[].set.faces[].index",
+            "draft[].set.mates_with[]",
+            "draft[].set.mates_with.point[]",
+            "draft[].set.mates_with.path[]",
+            "draft[].set.mates_with.body",
+            "draft[].set.mates_with.index",
+        ]
+        .map(|p| system(p, "for scripts and agents: the panel leaves it out")),
+    );
+    let mode = Mode::bind(node("faces")?, &parent, &fields, &inputs, None)?;
+    Ok(Registration::Interactive { command: ACCEPT, boundary: parent, modes: vec![mode], inventory: None })
+}
+
+/// Whether OK can run: there is something to save, and nothing stands in the way.
+pub(crate) fn ready(k: &Panel) -> bool {
+    k.has_work() && k.reply().is_some_and(|r| !list(r, "issues").iter().any(|i| i["blocks"] == true))
+}
+
+/// OK: the command that saves the functions and makes what is ticked, as one undo step.
+pub(crate) fn commands(k: &Panel) -> Vec<(String, Value)> {
+    vec![(ACCEPT.to_owned(), k.request())]
+}
+
+/// Runs OK. The command checks again: what changed since the panel last looked is said there.
+pub(crate) fn run(app: &mut SolveApp, k: &Panel) -> Result<(), String> {
+    let reply = app.run(ACCEPT, k.request())?;
+    if reply["applied"] == true {
+        return Ok(());
+    }
+    let first = list(&reply, "issues").iter().find(|i| i["blocks"] == true).map(|i| text(i, "reason").to_owned());
+    Err(first.unwrap_or_else(|| tr!(app, "ui.pmi_faces.refused").to_owned()))
+}
+
+fn panel(app: &SolveApp) -> Option<&Panel> {
+    match &app.dialog.as_ref()?.kind {
+        Kind::PmiFromFaces(k) => Some(k),
+        _ => None,
+    }
+}
+
+/// Each frame: the annotations OK would make, in the accent colour.
+pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer: Option<Pos2>) {
+    let Some((k, answer)) = panel(app).and_then(|k| Some((k, k.answer.as_ref()?))) else { return };
+    let ink = Tokens::get().accent;
+    let scale = model_annotations::view_pixels_per_mm(app, proj);
+    let to_screen = |id: &str, at: Vec3| match (pointer, answer.preview.planes.get(id)) {
+        (Some(p), Some(_)) if k.moving.as_deref() == Some(id) => Some(p),
+        _ => proj.to_screen(at),
+    };
+    if k.zones {
+        answer.preview.zones.iter().for_each(|z| z.outline(app, painter, proj));
+    }
+    for (id, p) in &answer.preview.boxes {
+        if let Some(at) = to_screen(id, p.at()) {
+            let rect = p.paint_at(painter, proj, at, ink, scale);
+            crate::scenario::publish_target(&format!("pmi:{id}"), rect);
+        }
+    }
+    for (id, at, ends, value) in &answer.preview.sizes {
+        let Some(at) = to_screen(id, *at) else { continue };
+        let galley = painter.layout_no_wrap(value.clone(), egui::FontId::proportional(Tokens::get().font_body), ink);
+        let rect = egui::Rect::from_center_size(at, galley.size());
+        for end in ends.iter().filter_map(|e| proj.to_screen(*e)) {
+            painter.line_segment([end, at], egui::Stroke::new(1.0, ink));
+        }
+        painter.rect_filled(rect.expand(3.0), 2.0, Tokens::get().panel);
+        painter.galley(rect.min, galley, ink);
+        crate::scenario::publish_target(&format!("pmi:{id}"), rect);
+    }
+}
+
+/// A click in the view while a label is placed: puts it there. Everything else the panel holds stays.
+pub(crate) fn click(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    let Some((id, plane)) = panel(app).and_then(|k| {
+        let id = k.moving.clone()?;
+        let plane = k.answer.as_ref()?.preview.planes.get(&id).copied();
+        Some((id, plane))
+    }) else {
+        return false;
+    };
+    let local: Option<Vec2> = plane.and_then(|plane| crate::dim_view::on_plane(proj, &plane, p));
+    if let Some(Kind::PmiFromFaces(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        // A click that misses the plane, seen from its edge, places nothing: the next one can.
+        if let Some(at) = local {
+            k.picks.entry(id).or_default().at = Some([at.x, at.y]);
+            k.moving = None;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+#[path = "pmi_from_faces_tests.rs"]
+mod tests;

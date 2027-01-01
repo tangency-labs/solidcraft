@@ -155,7 +155,7 @@ pub fn view_plane(view: &str) -> Option<Plane> {
     view_axes(view).map(|(x, y, _)| Plane { origin: Vec3::new(0.0, 0.0, 0.0), x, y })
 }
 
-fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn plane_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: PlaneAddParams = crate::schema::read(PLANE_ADD, p)?;
     if !has_component(&s.doc, request.component) {
         return Err(bad(PLANE_ADD, format!("no component {}", request.component)));
@@ -364,7 +364,7 @@ fn plane_of(s: &Session, id: u64, cmd: &str) -> Result<AnnotationPlane> {
     s.doc.annotations.plane(id).cloned().ok_or_else(|| bad(cmd, format!("no annotation plane {id}")))
 }
 
-fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn frame_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FrameAddParams = crate::schema::read(FRAME_ADD, p)?;
     let plane = plane_of(s, request.plane, FRAME_ADD)?;
     let controls = read_controls(s, &s.doc, &plane, &request.controls, FRAME_ADD)?;
@@ -587,7 +587,7 @@ fn check_free_letters(s: &Session, component: u64, letters: &str, except: Option
     }
 }
 
-fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn datum_add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DatumAddParams = crate::schema::read(DATUM_ADD, p)?;
     let plane = plane_of(s, request.plane, DATUM_ADD)?;
     let controls = read_controls(s, &s.doc, &plane, &request.controls, DATUM_ADD)?;

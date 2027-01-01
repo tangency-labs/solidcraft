@@ -872,6 +872,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             Note(crate::model_notes::Draft),
             /// Datum Feature and Feature Control Frame on the model (`model_gdt`).
             ModelGdt(Box<crate::model_gdt::Tool>),
+            /// PMI from the function of picked faces (`pmi_from_faces`).
+            PmiFromFaces(Box<crate::pmi_from_faces::Panel>),
             /// Edit Text: a sketch text's content and placement (`sketch_text`).
             Text(Box<crate::sketch_text::Tx>),
             TextMove(crate::sketch_text_move::TextMove),
@@ -2328,6 +2330,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
                     .or_else(|| crate::model_gdt::start(app, id))
+                    .or_else(|| crate::pmi_from_faces::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
                     .or_else(|| crate::sketch_text_move::start(app, id))
                     .or_else(|| crate::sketch_modify_ui::start(app, id))?;
@@ -6108,6 +6111,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::TsplineEdit(_) => "ui.tspline.edit_title",
         Kind::Note(_) => "ui.note_title",
         Kind::ModelGdt(k) => k.title(),
+        Kind::PmiFromFaces(_) => "ui.pmi_faces.title",
         Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
@@ -9752,6 +9756,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // OK waits for the click that places the text: the hint already asks for it, and it is
         // no failure to report (#39530).
         Kind::ModelGdt(k) => !k.placing(&d.inputs),
+        Kind::PmiFromFaces(k) => crate::pmi_from_faces::ready(k),
         Kind::StepExport { .. } => crate::toolbar::FileAction::Export("step").enabled(app),
         Kind::IgesExport { .. } => crate::toolbar::FileAction::Export("igs").enabled(app),
         Kind::Split { trim: true, .. } => apply_commands(app, &d).is_ok() && app.preview.error.is_none(),
@@ -10111,6 +10116,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         enter = false;
         ok = false;
         cancel = false;
+    }
+    // PMI from Faces, pressed in the Datum Feature or Feature Control Frame tool: its panel takes over.
+    if matches!(&d.kind, Kind::ModelGdt(k) if k.from_faces) {
+        app.dialog = Some(d);
+        crate::pmi_from_faces::open(app);
+        return;
     }
     // New Sketch: the dialog waits while its sketch is drawn.
     if std::mem::take(&mut d.new_sketch) {
@@ -12179,6 +12190,9 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     }
     if let Kind::ModelGdt(k) = &d.kind {
         return crate::model_gdt::run(app, k, &d.inputs);
+    }
+    if let Kind::PmiFromFaces(k) = &d.kind {
+        return crate::pmi_from_faces::run(app, k);
     }
     if let Kind::ViewDxf { dashed, tolerance, zero_origin, omit_tangent } = &d.kind {
         return crate::dialogs_view_dxf::run(app, *dashed, *tolerance, *zero_origin, *omit_tangent);
@@ -15275,6 +15289,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
         Kind::Note(k) => return crate::model_notes::commands(app, k, &d.inputs),
         Kind::ModelGdt(k) => return crate::model_gdt::commands(app, k, &d.inputs),
+        Kind::PmiFromFaces(k) => return Ok(crate::pmi_from_faces::commands(k)),
     };
     let mut params = params;
     d.kind.fill_simple_params(&mut params);

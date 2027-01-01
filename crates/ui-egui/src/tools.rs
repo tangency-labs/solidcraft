@@ -14,6 +14,31 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 /// Every command added after the viewport inventory needs a checked form
 /// definition for its modes or a reason why it never starts a tool.
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
+    crate::pmi_from_faces::registration,
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.role.set",
+            reason: "takes the faces and their function from a program; the PMI from Faces panel saves its own on OK",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.role.clear",
+            reason: "takes a saved function away by its id",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.role.list",
+            reason: "lists the saved functions of faces and changes nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.suggest",
+            reason: "works out suggestions from the functions it is given and changes nothing",
+        })
+    },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "annotation.graphics.read",

@@ -2541,6 +2541,107 @@ impl Document {
         Ok(Lookup::new(self, model).on_cylinder(face)?.cylinder)
     }
 
+    /// What `face` is to a part it touches (#36625): a flat face, a cylinder with every face of the
+    /// body on it, or another shape. Read off the exact body, never its mesh.
+    ///
+    /// # Errors
+    /// Why the face isn't found as one face.
+    pub fn contact_face(&self, model: &Model, face: &ModelFace) -> std::result::Result<ContactFace, Status> {
+        let mut lookup = Lookup::new(self, model);
+        let (body, frame) = lookup.body(&face.body, face.origin_feature, &face.path)?;
+        let state = Arc::clone(&lookup.state);
+        let b = state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let (found, _) = faces_named(b, &face.name);
+        let index = match *found.as_slice() {
+            [index] => index,
+            [] => return Err(lookup.lost_face(body, &face.name)),
+            _ => return Err(Status::Ambiguous(face_candidates(b, &found))),
+        };
+        let (surface, on) = if let Some(plane) = b.body.planar_face(index) {
+            let (point, normal) = (apply_point(&frame, plane.origin), apply_vector(&frame, plane.normal()));
+            (ContactSurface::Flat { point, normal }, vec![index])
+        } else if let Ok(round) = lookup.on_cylinder(face) {
+            let internal = solidcraft_kernel::exact_cylinder_face(&b.body, index).is_some_and(|c| c.internal);
+            (ContactSurface::Round { cylinder: round.cylinder, internal }, round.faces)
+        } else {
+            (ContactSurface::Other, vec![index])
+        };
+        let area = b.body.face_area(index).ok().flatten().filter(|a| a.is_finite() && *a > 0.0);
+        let beside = pieces_beside(b, index, &on);
+        Ok(ContactFace { body: b.name.clone(), index, surface, on, beside, area })
+    }
+
+    /// Whether `part` is a face of `contact` in the occurrence `face` names, or a piece of it, or, where
+    /// that is a cylinder, an edge one of those ends in. Another seat on the same cylinder is not.
+    pub fn is_on_contact(&self, model: &Model, part: &ReferencePart, face: &ModelFace, contact: &ContactFace) -> bool {
+        let state = model.state();
+        let Some(b) = state.bodies.get(part.body).filter(|b| b.name == contact.body) else { return false };
+        if self.own_path(b, &face.path) != part.path {
+            return false;
+        }
+        let own = |face: usize| face == contact.index || contact.beside.contains(&face);
+        if part.edge {
+            let round = matches!(contact.surface, ContactSurface::Round { .. });
+            return round && b.body.topology().edge_faces(part.index).into_iter().any(own);
+        }
+        own(part.index)
+    }
+
+    /// Face `index` of body `body` in the occurrence `path`, by its persistent name, with a point
+    /// inside it in the design's frame.
+    ///
+    /// # Errors
+    /// A body or face that isn't there, or one the kernel finds no point in.
+    pub fn face_with_point(&self, model: &Model, body: &str, index: usize, path: &[u64]) -> Result<(ModelFace, Vec3)> {
+        let named = self.face_reference(model, &EdgePick::Index { body: body.to_owned(), index }, path)?;
+        let state = model.state();
+        let b = state.bodies.iter().find(|b| b.name == named.body && b.feature == named.origin_feature);
+        let b = b.ok_or_else(|| DocError::Invalid(format!("body `{body}` no longer exists")))?;
+        let inside = b.body.point_inside_face(index).map_err(|e| DocError::Invalid(e.to_string()))?;
+        Ok((named, apply_point(&self.body_frame_at(b, path)?, inside)))
+    }
+
+    /// Where the one face `face` finds is: its body and its index there.
+    fn one_face(&self, model: &Model, face: &ModelFace) -> Option<(Arc<ModelState>, usize, usize)> {
+        let lookup = Lookup::new(self, model);
+        let (body, _) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+        let [index] = *faces_named(lookup.state.bodies.get(body)?, &face.name).0.as_slice() else { return None };
+        Some((lookup.state, body, index))
+    }
+
+    /// A point halfway along edge `edge` of `b`, in the design's frame, in the occurrence `path`.
+    fn point_on_edge(&self, b: &ModelBody, edge: usize, path: &[u64]) -> Option<Vec3> {
+        let middle = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
+        Some(apply_point(&self.body_frame_at(b, path).ok()?, middle))
+    }
+
+    /// A round edge a cylinder's `face` ends in, for the size measured there: one all round where
+    /// there is one. By a point on it in the design's frame; `None` for a face with no round end.
+    pub fn round_end(&self, model: &Model, face: &ModelFace) -> Option<Vec3> {
+        let (state, body, index) = self.one_face(model, face)?;
+        let b = state.bodies.get(body)?;
+        let pick = EdgePick::Index { body: b.name.clone(), index };
+        let edges = self.face_round_edges(model, &pick, &face.path);
+        let closed = |e: &usize| own_ends(b, *e).is_none_or(|[a, z]| a == z);
+        let edge = edges.iter().copied().find(closed).or_else(|| edges.first().copied())?;
+        self.point_on_edge(b, edge, &face.path)
+    }
+
+    /// An edge of the flat `face` that shows as a line to someone who looks along `sight`, by a point
+    /// on it in the design's frame: what a distance square to the face is measured to. `None` where
+    /// every edge is a curve, or seen as a point.
+    pub fn edge_seen_along(&self, model: &Model, face: &ModelFace, sight: Vec3) -> Option<Vec3> {
+        let (state, body, index) = self.one_face(model, face)?;
+        let b = state.bodies.get(body)?;
+        let frame = self.body_frame_at(b, &face.path).ok()?;
+        let straight = |e: &usize| b.body.edge_line(*e).map(|l| apply_vector(&frame, l.direction));
+        let shows = |d: Vec3| !cad_geom::affine::directions_parallel(d.into(), sight.into(), cad_geom::affine::PARALLEL_ANGLE);
+        let edges = solidcraft_kernel::face_edge_indices(&b.body, index);
+        let line = edges.iter().copied().find(|e| straight(e).is_some_and(shows));
+        let round = || edges.iter().copied().find(|e| matches!(b.body.edge_curve_kind(*e), EdgeCurveKind::Circle { .. }));
+        self.point_on_edge(b, line.or_else(round)?, &face.path)
+    }
+
     /// Whether `reference` still finds on `model` (this design's) the one edge, corner or face it
     /// names, neither lost nor cut into pieces: a repair keeps such a reference, whatever else its
     /// dimension lost.
@@ -3135,6 +3236,33 @@ pub struct SeenCylinder {
     pub way: Vec3,
     /// Whether the silhouette `way`, then the one opposite, lies on the body's faces on the cylinder.
     pub on: [bool; 2],
+}
+
+/// The surface of a face, as a part in contact with it meets it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContactSurface {
+    /// A point of the plane and its unit normal, out of the material.
+    Flat { point: Vec3, normal: Vec3 },
+    /// The cylinder, and whether the material is outside it, as in a bore.
+    Round { cylinder: Cylinder, internal: bool },
+    /// Any other surface.
+    Other,
+}
+
+/// What a face is to a part it touches ([`Document::contact_face`]), in the design's frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContactFace {
+    /// Its body, by the name the model gives it, and its index there.
+    pub body: String,
+    pub index: usize,
+    pub surface: ContactSurface,
+    /// Every face of the body on the same cylinder, itself too: the pieces a bore was cut into. Just
+    /// itself on another surface.
+    pub on: Vec<usize>,
+    /// The body's other faces it was split into ([`pieces_beside`]): they can be one contact with it.
+    pub beside: Vec<usize>,
+    /// Its exact area in mm²; `None` where the kernel gives none.
+    pub area: Option<f64>,
 }
 
 /// A flat face as the model has it now ([`Document::flat_face`]), in the design's frame.
@@ -5127,6 +5255,45 @@ fn curved_of(b: &ModelBody) -> Vec<Option<Curved>> {
             _ => None,
         })
         .collect()
+}
+
+/// The body's other faces that face `index` was cut from or into: on its plane, facing the same way, or
+/// on its cylinder (`on`), and joined to it by edges. The pieces of a cylinder that lie side by side
+/// along the axis belong together without an edge, as the halves of a slotted bore do. Two seats of
+/// one size on a shaft are two.
+fn pieces_beside(b: &ModelBody, index: usize, on: &[usize]) -> Vec<usize> {
+    use cad_geom::held_moves::{one_level, side_by_side};
+    let tol = surface_tolerance(b);
+    let left: Vec<usize> = match b.body.planar_face(index) {
+        Some(own) => {
+            let level = |i: &usize| {
+                let other = b.body.planar_face(*i);
+                other.is_some_and(|p| one_level((own.origin.into(), own.normal().into()), (p.origin.into(), p.normal().into()), tol))
+            };
+            (0..b.body.face_count()).filter(|i| *i != index).filter(level).collect()
+        }
+        None => on.iter().copied().filter(|i| *i != index).collect(),
+    };
+    let stretch = |i: usize| {
+        let c = solidcraft_kernel::exact_cylinder_face(&b.body, i)?;
+        Some((c.axis_point.into(), (*c.axis).into(), [c.start, c.end]))
+    };
+    let topology = b.body.topology();
+    let joined = |i: usize, j: usize| {
+        solidcraft_kernel::face_edge_indices(&b.body, i).iter().any(|e| topology.edge_faces(*e).contains(&j))
+            || stretch(i).zip(stretch(j)).is_some_and(|(a, z)| side_by_side(a, z, tol))
+    };
+    let (mut found, mut left) = (vec![index], left);
+    let mut next = 0;
+    while let Some(i) = found.get(next).copied() {
+        next += 1;
+        let (with, without): (Vec<usize>, Vec<usize>) = left.into_iter().partition(|j| joined(i, *j));
+        found.extend(with);
+        left = without;
+    }
+    found.retain(|i| *i != index);
+    found.sort_unstable();
+    found
 }
 
 /// How near two surfaces of `b` must be to be one: the kernel's own tolerance for two faces on a

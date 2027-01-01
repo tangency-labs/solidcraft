@@ -196,17 +196,17 @@ pub(super) fn fix(kind: CheckKind) -> String {
 }
 
 impl Element {
-    const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
-
-    /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
-    /// or pair of flat faces, on this plane or another.
-    fn is(&self, other: &Element) -> bool {
-        match (&self.place, &other.place) {
-            (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
-            (Some(a), Some(b)) => a == b,
-            _ => false,
+    /// The faces or edges of the model it is, where they are found: two for a width.
+    pub(super) fn parts(&self) -> &[ReferencePart] {
+        match &self.place {
+            Some(Place::Model(part)) => std::slice::from_ref(part),
+            Some(Place::Dimension { measured, .. }) => measured,
+            Some(Place::Common) | None => &[],
         }
     }
+
+    const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
+
     /// What `members` give together as a common datum: one axis or one normal when each has it the
     /// same way, else an unknown shape. It is none of its members, so a tolerance on one of them can
     /// name it: a bearing seat's runout about the axis of both seats.
@@ -224,6 +224,15 @@ impl Element {
         Element { shape, place: members.iter().all(|m| m.place.is_some()).then_some(Place::Common) }
     }
 
+    /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
+    /// or pair of flat faces, on this plane or another.
+    fn is(&self, other: &Element) -> bool {
+        match (&self.place, &other.place) {
+            (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
+    }
 
     /// The one direction it has: a flat element's normal (`true`), a straight or round one's axis
     /// (`false`).

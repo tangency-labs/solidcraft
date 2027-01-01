@@ -71,6 +71,8 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     // Lists of records, catalogs and settings: nothing computed.
     ("annotation.datum_system.list", "groups saved datum references and lists their frames without reading geometry"),
     ("annotation.list", "lists records"),
+    ("annotation.role.list", "finds each function's faces on the model as it is, without computing geometry"),
+    ("annotation.suggest", "reads the exact surfaces of the picked faces and works the order out from them"),
     ("annotation.plane.list", "lists records"),
     ("appearance.list", "lists records"),
     ("assembly.clash_review.list", "lists records"),

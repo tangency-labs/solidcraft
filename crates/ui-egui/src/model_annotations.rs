@@ -29,6 +29,7 @@ use std::sync::{Arc, Weak};
 
 use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
+use solidcraft_engine::Session;
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls, PlaneSource};
 use solidcraft_engine::doc::drawing::dimension::Status;
 use solidcraft_engine::doc::ids::ObjectId;
@@ -130,6 +131,24 @@ impl Placed {
         end_on_screen(self.kind, dimension, self.end, proj, tile, rect)
     }
 
+    /// Its place in the design's frame.
+    pub(crate) fn at(&self) -> Vec3 {
+        self.at
+    }
+
+    pub(crate) fn plane(&self) -> cad_values::Plane {
+        self.plane
+    }
+
+    /// Draws it as a tool's preview, in `ink`, with its place at `at` on screen. Returns its box.
+    pub(crate) fn paint_at(&self, painter: &egui::Painter, proj: &Proj, at: Pos2, ink: egui::Color32, scale: f32) -> Rect {
+        let rect = box_rect(self.kind, at, self.layout.size_mm, scale);
+        // The line of a dimension that isn't made yet isn't drawn: the leader goes to what it sizes.
+        let end = self.end.and_then(|e| proj.to_screen(e)).map(ScreenEnd::from);
+        paint_box(painter, rect, end, self.on_seen_face(proj), self.kind, &self.layout, ink, 1.0, scale);
+        rect
+    }
+
     /// Whether its leader ends on a face the view doesn't see as a line.
     fn on_seen_face(&self, proj: &Proj) -> bool {
         self.on_face && !seen_edge_on(proj, self.end, self.normal)
@@ -227,8 +246,17 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
+    let worked = Arc::new(work_out(&app.session));
+    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
+    worked
+}
+
+/// Every annotation and plane of `session`'s design as its model is now.
+fn work_out(session: &Session) -> Worked {
+    let doc = &session.doc;
+    let state = session.model.state();
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
-    let resolved = doc.resolve_annotations(&app.session.model);
+    let resolved = doc.resolve_annotations(&session.model);
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
@@ -236,15 +264,15 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         // is in its component's frame.
         let found = doc.annotation_plane_frame(&vals, &state, plane).ok().map(|f| match plane.on {
             PlaneSource::Face { .. } => f,
-            PlaneSource::Plane { .. } => placed_frame(app, plane.component, f),
+            PlaneSource::Plane { .. } => placed_plane(session, plane.component, f),
         });
         if let Some(frame) = &found {
-            LAST_PLANE.with(|c| c.borrow_mut().insert((app.session.uid, plane.id), *frame));
+            LAST_PLANE.with(|c| c.borrow_mut().insert((session.uid, plane.id), *frame));
         }
-        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&(app.session.uid, plane.id)).copied()));
-        let plane_lost = found.is_none() || !matches!(doc.annotation_plane_status(&app.session.model, plane), Status::Ok);
+        let frame = found.or_else(|| LAST_PLANE.with(|c| c.borrow().get(&(session.uid, plane.id)).copied()));
+        let plane_lost = found.is_none() || !matches!(doc.annotation_plane_status(&session.model, plane), Status::Ok);
         // The links are found again only on a plane that has some.
-        let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(&app.session, plane)));
+        let now = (!plane.sketch.links.is_empty()).then(|| Arc::new(solidcraft_engine::annotation_plane_now(session, plane)));
         let sketch = now.as_ref().map_or(&plane.sketch, |n| &n.sketch);
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
         let plane_component = plane.component;
@@ -288,9 +316,37 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         planes.push(PlaneView { id: plane.id, plane: frame, lost: plane_lost, now });
     }
     let shown = Arc::new(all.iter().filter(|p| p.shown).cloned().collect());
-    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
-    WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
-    worked
+    Worked { all: Arc::new(all), shown, planes: Arc::new(planes) }
+}
+
+/// The frames and datums of `copy`, a copy of the session a tool tried something on.
+pub(crate) fn placed_in(copy: &Session) -> Vec<Placed> {
+    work_out(copy).all.iter().cloned().collect()
+}
+
+/// Size dimension `constraint` on `plane` of `copy`: its plane, where its text stands, the points it
+/// is measured at, and its text.
+pub(crate) fn dimension_in(app: &SolveApp, copy: &Session, plane: u64, constraint: &str) -> Option<(cad_values::Plane, Vec3, Vec<Vec3>, String)> {
+    let worked = work_out(copy);
+    let view = worked.planes.iter().find(|p| p.id == plane)?;
+    let frame = view.plane?;
+    let saved = copy.doc.annotations.plane(plane)?;
+    let sketch = view.now.as_ref().map_or(&saved.sketch, |n| &n.sketch);
+    let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
+    let at = c.text.map_or_else(|| sized_point(sketch, constraint), Some)?;
+    let ends = sketch.constraint_points(&c.kind).into_iter().filter_map(|i| sketch.point(i)).map(|p| frame.to_world(p)).collect();
+    let (units, decimals) = (&copy.doc.units, app.preferences.length_decimals);
+    let expr = c.param.as_ref().and_then(|p| copy.doc.param(p)).map(|p| p.expr.as_str());
+    let shown = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sketch, &c.kind, c.text)?;
+    let label = crate::dim_view::frame_label(&shown, &c.kind, expr, false, units, decimals, app.preferences.angle_decimals);
+    let scale = solidcraft_engine::doc::display_units::unit_scale(units).0;
+    let tolerance = c.tolerance.as_ref().map(|t| t.suffix(|v| v * scale)).unwrap_or_default();
+    Some((
+        frame,
+        frame.to_world(at),
+        ends,
+        crate::dim_view::canvas_label(label, units, app.ui.dimension_hide_design_unit).to_string() + tolerance.as_str(),
+    ))
 }
 
 /// The scene's name of the body `face` is on, in the placement it was picked in: each placement of a
@@ -327,10 +383,14 @@ pub(crate) fn dimension_end(app: &SolveApp, plane: u64, constraint: &str) -> Opt
 /// is), placed where the component stands in the design (#33815): the frame the projection reads
 /// ([`crate::dialogs::feature_frame`]), as [`crate::canvas::profile_plane`] places a sketch.
 pub(crate) fn placed_frame(app: &SolveApp, component: u64, f: cad_values::Plane) -> cad_values::Plane {
+    placed_plane(&app.session, component, f)
+}
+
+fn placed_plane(session: &Session, component: u64, f: cad_values::Plane) -> cad_values::Plane {
     if component == 0 {
         return f;
     }
-    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(&app.session, component), &f).unwrap_or(f)
+    solidcraft_engine::doc::map_plane(&crate::dialogs::feature_frame(session, component), &f).unwrap_or(f)
 }
 
 /// Every shown annotation, worked out again only when the design or the model changed.

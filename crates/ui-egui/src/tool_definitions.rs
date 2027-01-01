@@ -288,6 +288,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Generator(_)
         | Kind::Note(_)
         | Kind::ModelGdt(_)
+        | Kind::PmiFromFaces(_)
         | Kind::Text { .. }
         | Kind::TextMove { .. }
         | Kind::SketchModify { .. }

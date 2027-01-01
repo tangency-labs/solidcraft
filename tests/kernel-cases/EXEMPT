@@ -31,7 +31,12 @@ annotation.plane.add              model annotations: no geometry, tested in crat
 annotation.plane.delete           model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.edit             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.plane.list             model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.role.clear             model annotations: no geometry, tested in crates/engine/src/cmd/annotation_suggest_tests.rs
+annotation.role.list              model annotations: no geometry, tested in crates/engine/src/cmd/annotation_suggest_tests.rs
+annotation.role.set               model annotations: no geometry, tested in crates/engine/src/cmd/annotation_suggest_tests.rs
 annotation.standard               model annotations: no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
+annotation.suggest                model annotations: no geometry, tested in crates/engine/src/cmd/annotation_suggest_tests.rs
+annotation.suggest.accept         model annotations: no geometry, tested in crates/engine/src/cmd/annotation_suggest_tests.rs
 annotation.zone                   model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.check             model annotations: builds no geometry, tested in crates/engine/src/cmd/drawing_gdt_tests.rs
 annotation.zone.save_check        model annotations: saves a measurement, tested in crates/engine/src/cmd/drawing_gdt_tests.rs

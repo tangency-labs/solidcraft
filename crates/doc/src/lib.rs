@@ -65,6 +65,7 @@ pub mod export_curves;
 pub mod expr;
 pub mod face_anchor;
 pub mod face_numbers;
+pub mod face_roles;
 mod feature_geometry;
 mod feature_refs;
 pub use feature_refs::LeftOn;

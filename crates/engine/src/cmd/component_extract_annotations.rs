@@ -8,10 +8,11 @@ use std::collections::{BTreeSet, HashMap};
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::annotations::{ModelControls, PlaneSource};
+use solidcraft_doc::face_roles::RoleFace;
 use solidcraft_doc::model_ref::Status;
 use solidcraft_doc::{Document, Mat, NamedSelection, PlaneRef, WorldNames, apply_point, map_plane, mat_inverse};
-use solidcraft_sketch::{LinkSource, Sketch};
 use solidcraft_geom::gdt::DatumReference;
+use solidcraft_sketch::{LinkSource, Sketch};
 
 use super::{Scope, local_path};
 use crate::Session;
@@ -134,6 +135,23 @@ impl Along<'_> {
             true
         });
         part.annotations = annotations;
+        let mut roles = std::mem::take(&mut part.face_roles);
+        roles.retain_mut(|role| {
+            let Some(component) = self.to(role.component) else { return false };
+            role.component = component;
+            let taken = |f: &mut RoleFace| {
+                let inward = self.take(part, &f.face.body, f.face.origin_feature, &mut f.face.path);
+                inward.inspect(|inward| f.at = apply_point(inward, f.at)).is_some()
+            };
+            let kept = role.faces.iter_mut().all(taken);
+            if !kept {
+                left.push(self.stays(&format!("the function {} of a face", role.role.word())));
+            }
+            // The part it works with stays in this design.
+            role.mates_with = role.mates_with.take().and_then(|mut mate| taken(&mut mate).then_some(mate));
+            kept
+        });
+        part.face_roles = roles;
         part.notes.retain_mut(|note| {
             let Some(component) = self.to(note.component) else { return false };
             note.component = component;
@@ -204,6 +222,17 @@ impl Along<'_> {
                     note.plane = None;
                 }
             }
+        }
+        let mut roles = part.doc.face_roles.clone();
+        roles.retain(|role| {
+            let found = role.faces.iter().all(|f| part.doc.contact_face(&part.model, &f.face).is_ok());
+            if !found {
+                left.push(self.stays(&format!("the function {} of a face", role.role.word())));
+            }
+            found
+        });
+        if roles.len() < part.doc.face_roles.len() {
+            part.doc_mut().face_roles = roles;
         }
         if !part.doc.named_selections.is_empty() {
             let selections = self.selections(part);
@@ -325,6 +354,10 @@ pub(super) fn leave(s: &mut Session, sc: &Scope, part: &Document) {
     }
     let doc = s.doc_mut();
     doc.annotations = annotations;
+    doc.face_roles.retain(|role| !(gone(role.component) && part.face_roles.iter().any(|kept| kept.id == role.id)));
+    for role in doc.face_roles.iter_mut().filter(|role| gone(role.component)) {
+        role.component = 0;
+    }
     doc.notes.retain(|note| !(gone(note.component) && part.notes.iter().any(|kept| kept.id == note.id)));
 }
 

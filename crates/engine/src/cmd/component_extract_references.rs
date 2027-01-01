@@ -7,6 +7,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::annotations::{ModelControls, PlaneSource, annotated_face};
+use solidcraft_doc::face_roles::RoleFace;
 use solidcraft_doc::{Document, Mat, ModelBody, ModelState};
 use solidcraft_sketch::{Link, LinkSource};
 use std::collections::BTreeMap;
@@ -315,8 +316,15 @@ pub(in crate::cmd) fn follow_faces(s: &mut Session, anew: &dyn BuiltAnew) {
         }
         plane.sketch.links.iter_mut().for_each(|link| follow_link(anew, link));
     }
-    if selections != s.doc.named_selections || annotations != s.doc.annotations {
+    let mut roles = s.doc.face_roles.clone();
+    for role in &mut roles {
+        for RoleFace { face, at } in role.faces.iter_mut().chain(role.mates_with.as_mut()) {
+            follow(&s.doc, anew, (&mut face.body, &mut face.origin_feature, &mut face.name), &mut face.path, Some(*at));
+        }
+    }
+    if selections != s.doc.named_selections || annotations != s.doc.annotations || roles != s.doc.face_roles {
         let d = s.doc_mut();
+        d.face_roles = roles;
         d.named_selections = selections;
         d.annotations = annotations;
     }
