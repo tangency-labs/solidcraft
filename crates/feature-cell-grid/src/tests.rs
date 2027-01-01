@@ -1445,6 +1445,7 @@ fn a_hole_of_an_island_belongs_to_the_island_not_to_the_outer_loop_around_it() {
             reverse(rect(-1.0, -1.0, 1.0, 1.0)),
         ],
         area: 0.0,
+        grade_fraction: 0.0,
     };
     let regions = cell.regions().unwrap();
     assert_eq!(regions.len(), 2);
@@ -3313,4 +3314,250 @@ fn a_voronoi_cell_trimmed_freely_at_the_field_is_not_warned_of_for_a_snapped_kee
     // 16 sharp corners in all, 6 of them on the freely trimmed field edges. Of the 10 counted, 4 are
     // at cells that meet the keep-out alone and 6 on the snapped side of mixed cells.
     assert!(plan.warnings.iter().any(|w| w.starts_with("10 corners are sharp")), "{:?}", plan.warnings);
+}
+
+// The grade: each cell's size or web blended by its centre's distance from an origin. Square cells
+// keep the arithmetic in closed form: a cell of size s opens s² of area.
+
+/// Square cells clipped whole, graded from `from`.
+fn graded(from: GradeOrigin, range: f64, size_far: Option<f64>, web_far: Option<f64>) -> CellGridSpec {
+    CellGridSpec {
+        shape: CellShape::Square,
+        size: 4.0,
+        web: 1.0,
+        clip: Clip::Whole,
+        grade: Some(CellGrade { from, range, curve: GradeCurve::Linear, size_far, web_far, size_min: 0.0 }),
+        ..CellGridSpec::default()
+    }
+}
+
+#[test]
+fn a_graded_size_runs_from_the_size_at_the_origin_to_the_far_size_at_the_range() {
+    // Size 4 at the origin, 8 at 30 mm and beyond: the lattice is laid out for the 8 mm cell, a
+    // pitch of 9. Every cell's side is 4 + 4 d / 30, capped at 8, d its centre's distance.
+    let spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 30.0, Some(8.0), None);
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    assert!(plan.cells.len() > 100, "{} cells", plan.cells.len());
+    for cell in &plan.cells {
+        let d = (cell.center.x * cell.center.x + cell.center.y * cell.center.y).sqrt();
+        let side = 4.0 + 4.0 * (d / 30.0).min(1.0);
+        assert!((cell.area - side * side).abs() < 1e-9, "cell ({}, {}) at {d} mm: area {} against {}", cell.i, cell.j, cell.area, side * side);
+        assert!((cell.grade_fraction - (d / 30.0).min(1.0)).abs() < 1e-12);
+    }
+    let at_origin = plan.cells.iter().find(|c| c.center == v(0.0, 0.0)).unwrap();
+    assert_eq!(at_origin.area, 16.0, "the cell on the origin has the size at the origin, exactly");
+    let far = plan.cells.iter().find(|c| c.center == v(45.0, 0.0)).unwrap();
+    assert_eq!(far.area, 64.0, "a cell past the range has the far size, exactly");
+}
+
+#[test]
+fn a_far_size_below_the_size_at_the_origin_shrinks_the_cells_and_keeps_the_lattice_of_the_largest() {
+    let spec = CellGridSpec { size: 8.0, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 30.0, Some(4.0), None) };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    // The pitch is still 8 + 1: neighbours at 9 mm, the cell 9 mm out sized 8 - 4 * 9 / 30.
+    assert_eq!(centre(0.0, 0.0).area, 64.0);
+    let side = 8.0 - 4.0 * 9.0 / 30.0;
+    assert!((centre(9.0, 0.0).area - side * side).abs() < 1e-9);
+    assert_eq!(centre(36.0, 0.0).area, 16.0);
+}
+
+#[test]
+fn a_smooth_grade_eases_out_of_the_origin_and_into_the_far_value() {
+    let mut spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 36.0, Some(8.0), None);
+    if let Some(g) = &mut spec.grade {
+        g.curve = GradeCurve::Smooth;
+    }
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    // At 9 mm, a quarter of the range: smoothstep 3/16 - 2/64 = 0.15625, so the side is 4.625.
+    let cell = plan.cells.iter().find(|c| c.center == v(9.0, 0.0)).unwrap();
+    assert!((cell.area - 4.625 * 4.625).abs() < 1e-9, "{}", cell.area);
+    assert_eq!(cell.grade_fraction, 0.15625);
+}
+
+#[test]
+fn a_line_grades_from_the_line_as_drawn() {
+    // Along the x axis from -20 to 20: cells on it have the size at the origin; past its end the
+    // distance is to the end.
+    let line = Seg2::Line { a: v(-20.0, 0.0), b: v(20.0, 0.0) };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &graded(GradeOrigin::Segment(line), 30.0, Some(8.0), None));
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    assert_eq!(centre(-18.0, 0.0).area, 16.0);
+    assert_eq!(centre(18.0, 0.0).area, 16.0);
+    let side = |d: f64| 4.0 + 4.0 * d / 30.0;
+    assert!((centre(0.0, 18.0).area - side(18.0).det_powi(2)).abs() < 1e-9, "straight off the line");
+    assert!((centre(27.0, 0.0).area - side(7.0).det_powi(2)).abs() < 1e-9, "past the end, from the end");
+}
+
+#[test]
+fn an_arc_grades_radially_within_its_sweep() {
+    // A half circle of radius 18 about the origin over the upper side: a cell on it has the size
+    // at the origin, the centre cell is 18 mm off.
+    let arc = Seg2::Arc { center: v(0.0, 0.0), radius: 18.0, start: 0.0, sweep: PI };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &graded(GradeOrigin::Segment(arc), 30.0, Some(8.0), None));
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    assert_eq!(centre(0.0, 18.0).area, 16.0);
+    let side = 4.0 + 4.0 * 18.0 / 30.0;
+    assert!((centre(0.0, 0.0).area - side * side).abs() < 1e-9);
+}
+
+#[test]
+fn a_graded_web_thickens_the_walls_by_shrinking_the_cells() {
+    // Size 6 and web 1 at the origin, web 3 at 20 mm and beyond: the lattice keeps the thinnest
+    // web, a pitch of 7, and a far cell gives up the 2 mm, coming out 4 mm across, so the wall
+    // between two far neighbours is 7 - 4 = 3.
+    let spec = CellGridSpec { size: 6.0, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 20.0, None, Some(3.0)) };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    assert_eq!(centre(0.0, 0.0).area, 36.0);
+    assert_eq!(centre(35.0, 0.0).area, 16.0);
+    assert_eq!(centre(42.0, 0.0).area, 16.0);
+    // Halfway (7 mm out of 20 is not; 14 mm is 0.7): web 1 + 2 * 0.7 = 2.4, side 6 - 1.4 = 4.6.
+    assert!((centre(14.0, 0.0).area - 4.6 * 4.6).abs() < 1e-9);
+}
+
+#[test]
+fn a_far_web_below_the_web_thins_the_walls_to_it() {
+    // Size 6 and web 3 at the origin, web 1 at 20 mm and beyond: the pitch is 6 + 1 = 7. The cell
+    // on the origin is 4 mm across, a wall of 3; far cells are 6 mm across, a wall of 1.
+    let spec = CellGridSpec { size: 6.0, web: 3.0, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 20.0, None, Some(1.0)) };
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    let centre = |x: f64, y: f64| plan.cells.iter().find(|c| c.center == v(x, y)).unwrap();
+    assert_eq!(centre(0.0, 0.0).area, 16.0);
+    assert_eq!(centre(35.0, 0.0).area, 36.0);
+    assert_eq!(centre(42.0, 0.0).area, 36.0);
+}
+
+#[test]
+fn cells_a_grade_makes_smaller_than_the_least_size_are_left_out() {
+    // Size 8 at the origin down to 1 at 40 mm: with a least size of 4, cells whose side
+    // 8 - 7 d / 40 is under 4 go, that is every cell more than 160/7 mm out.
+    let mut spec = CellGridSpec { size: 8.0, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 40.0, Some(1.0), None) };
+    if let Some(g) = &mut spec.grade {
+        g.size_min = 4.0;
+    }
+    let plan = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &spec);
+    assert!(!plan.cells.is_empty());
+    for cell in &plan.cells {
+        let d = (cell.center.x * cell.center.x + cell.center.y * cell.center.y).sqrt();
+        assert!(d <= 160.0 / 7.0 + 1e-9, "cell at {d} mm should be left out");
+    }
+    let full = run(&[rect(-60.0, -60.0, 60.0, 60.0)], &CellGridSpec { grade: spec.grade.map(|g| CellGrade { size_min: 0.0, ..g }), ..spec });
+    let kept = full.cells.iter().filter(|c| (c.center.x * c.center.x + c.center.y * c.center.y).sqrt() <= 160.0 / 7.0).count();
+    assert_eq!(plan.cells.len(), kept);
+}
+
+#[test]
+fn a_grade_that_leaves_out_every_cell_names_the_least_size() {
+    let mut spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 10.0, Some(1.0), None);
+    if let Some(g) = &mut spec.grade {
+        g.size_min = 5.0;
+    }
+    let err = plan(&[rect(-30.0, -30.0, 30.0, 30.0)], &spec).unwrap_err().to_string();
+    assert!(err.contains("smaller than the least cell size, 5 mm") && err.contains("`size_min`"), "{err}");
+}
+
+#[test]
+fn a_grade_that_leaves_no_cell_does_not_blame_the_least_size_alone() {
+    // The cell on the origin is 4 mm, over the least size of 2, but crosses the edges of a field
+    // 2 mm high; its neighbours, 5 mm out, are 1 mm.
+    let mut spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 1.0, Some(1.0), None);
+    if let Some(g) = &mut spec.grade {
+        g.size_min = 2.0;
+    }
+    let err = plan(&[rect(-4.0, -1.0, 4.0, 1.0)], &spec).unwrap_err().to_string();
+    assert!(!err.contains("every cell") && err.contains("no other fits the field"), "{err}");
+}
+
+#[test]
+fn a_grade_keeps_the_margin_on_each_cell_as_graded() {
+    // A cell grows towards the field's right edge; with a margin of 2 every kept cell, at its own
+    // size, still clears the edge at x = 50 by 2.
+    let mut spec = graded(GradeOrigin::Point(v(0.0, 0.0)), 50.0, Some(8.0), None);
+    spec.margin = 2.0;
+    let plan = run(&[rect(-50.0, -50.0, 50.0, 50.0)], &spec);
+    for cell in &plan.cells {
+        let half = cell.area.sqrt() / 2.0;
+        assert!(cell.center.x + half <= 48.0 + 1e-9, "cell at x {} reaches {}", cell.center.x, cell.center.x + half);
+    }
+}
+
+#[test]
+fn a_grade_that_grades_neither_size_nor_web_keeps_every_cell_and_reports_their_fractions() {
+    let ungraded = CellGridSpec { grade: None, ..graded(GradeOrigin::Point(v(0.0, 0.0)), 30.0, None, None) };
+    let field = [rect(-40.0, -40.0, 40.0, 40.0)];
+    let (a, b) = (run(&field, &ungraded), run(&field, &graded(GradeOrigin::Point(v(0.0, 0.0)), 30.0, None, None)));
+    assert_eq!(a.cells.len(), b.cells.len());
+    for (x, y) in a.cells.iter().zip(&b.cells) {
+        assert_eq!((x.center, &x.loops, x.area), (y.center, &y.loops, y.area));
+        assert_eq!(x.grade_fraction, 0.0);
+    }
+    assert!(b.cells.iter().any(|c| c.grade_fraction == 1.0) && b.cells.iter().any(|c| c.grade_fraction == 0.0));
+}
+
+#[test]
+fn a_grade_refuses_what_it_cannot_honour() {
+    let field = [rect(-30.0, -30.0, 30.0, 30.0)];
+    let o = GradeOrigin::Point(v(0.0, 0.0));
+    let refused = |s: CellGridSpec, words: &str| {
+        let err = plan(&field, &s).unwrap_err().to_string();
+        assert!(err.contains(words), "{err}");
+    };
+    refused(graded(o, 30.0, Some(8.0), Some(2.0)), "the cell size or the web, not both");
+    refused(CellGridSpec { clip: Clip::Snap, ..graded(o, 30.0, Some(8.0), None) }, "`clip: whole` or `clip: free`");
+    refused(CellGridSpec { keepout_clip: Some(Clip::Snap), ..graded(o, 30.0, Some(8.0), None) }, "`clip: whole` or `clip: free`");
+    for range in [0.0, -1.0, f64::NAN, f64::INFINITY, 2e9] {
+        refused(graded(o, range, Some(8.0), None), "the grade range");
+    }
+    for far in [0.0, f64::NAN, -3.0, 2e9] {
+        refused(graded(o, 30.0, Some(far), None), "the far cell size");
+        refused(graded(o, 30.0, None, Some(far)), "the far web");
+    }
+    for least in [-1.0, f64::NAN] {
+        let mut s = graded(o, 30.0, Some(8.0), None);
+        if let Some(g) = &mut s.grade {
+            g.size_min = least;
+        }
+        refused(s, "the least cell size");
+    }
+    refused(graded(GradeOrigin::Point(v(f64::NAN, 0.0)), 30.0, Some(8.0), None), "the grade's origin");
+    refused(graded(GradeOrigin::Point(v(2e9, 0.0)), 30.0, Some(8.0), None), "the grade's origin");
+    let conic = Seg2::Conic { a: v(0.0, 0.0), b: v(10.0, 0.0), apex: v(5.0, 5.0), w: 0.5 };
+    refused(graded(GradeOrigin::Segment(conic), 30.0, Some(8.0), None), "a point, a line or an arc");
+    refused(graded(GradeOrigin::Segment(Seg2::Line { a: v(1.0, 1.0), b: v(1.0, 1.0) }), 30.0, Some(8.0), None), "the grade's origin");
+    refused(CellGridSpec { shape: CellShape::Voronoi, ..graded(o, 30.0, Some(8.0), None) }, "voronoi cells");
+    let cell =
+        SketchCell { profile: rect(-1.0, -1.0, 1.0, 1.0), origin: None, pitch_x: 4.0, pitch_y: 4.0, stagger: 0.0, cell_angle: 0.0, flip: false };
+    let err = plan_sketch(&field, &cell, &graded(o, 30.0, Some(8.0), None)).unwrap_err().to_string();
+    assert!(err.contains("sketched cells"), "{err}");
+}
+
+#[test]
+fn every_cell_of_a_graded_grid_clipped_whole_lies_inside_the_field() {
+    // Hexagons from 2.5 mm at the plate's centre to 9 mm at 55 mm, smoothly: the smaller cells
+    // near the centre fit closer to the edge than the 9 mm cell the lattice is laid out for, but
+    // no cell crosses it.
+    let spec = CellGridSpec {
+        shape: CellShape::Hexagon,
+        size: 2.5,
+        web: 1.2,
+        anchor: v(60.0, 40.0),
+        clip: Clip::Whole,
+        grade: Some(CellGrade {
+            from: GradeOrigin::Point(v(60.0, 40.0)),
+            range: 55.0,
+            curve: GradeCurve::Smooth,
+            size_far: Some(9.0),
+            web_far: None,
+            size_min: 2.0,
+        }),
+        ..CellGridSpec::default()
+    };
+    let plan = run(&[rect(0.0, 0.0, 120.0, 80.0)], &spec);
+    assert!(plan.cells.len() > 50, "{} cells", plan.cells.len());
+    for cell in &plan.cells {
+        for p in vertices(cell) {
+            assert!((-1e-9..=120.0 + 1e-9).contains(&p.x) && (-1e-9..=80.0 + 1e-9).contains(&p.y), "cell ({}, {}) reaches {p:?}", cell.i, cell.j);
+        }
+    }
 }

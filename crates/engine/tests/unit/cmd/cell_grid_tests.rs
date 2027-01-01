@@ -994,3 +994,121 @@ fn timeline_edit_refuses_voronoi_fields_on_another_shape() {
     let def = run(&mut s, "timeline.inspect", json!({"feature": f})).to_string();
     assert!(!def.contains("\"seed\":\"") && !def.contains("\"corner_radius\":\""), "{def}");
 }
+
+// The grade: on the 62 mm plate, 10 mm square cells on a 12 mm pitch sit at 6 + 12k (k = 0..4),
+// 25 whole cells. A grade blends each cell's size or depth with its centre's distance from an
+// origin, so the volume removed is the sum over the cells, worked out here from the centres.
+
+/// The plate with a point `P` of the field sketch at `at`, and a construction line `L` from `a`
+/// to `b` (construction, so the field stays the one square).
+fn graded_plate(at: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
+    run(&mut s, "sketch.point", json!({"point": at, "id": "P"}));
+    run(&mut s, "sketch.line", json!({"points": [a, b], "ids": ["L"], "construction": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The volume the 25 cells remove, each `side(d)` across and `deep(d)` deep, `d` the distance of
+/// its centre (6 + 12i, 6 + 12j) from what `dist` measures.
+fn removed(dist: impl Fn(f64, f64) -> f64, side: impl Fn(f64) -> f64, deep: impl Fn(f64) -> f64) -> f64 {
+    let mut total = 0.0;
+    for i in 0..5 {
+        for j in 0..5 {
+            let d = dist(6.0 + 12.0 * f64::from(i), 6.0 + 12.0 * f64::from(j));
+            total += side(d) * side(d) * deep(d);
+        }
+    }
+    total
+}
+
+#[test]
+fn a_grade_from_a_sketch_point_shrinks_the_cells_with_distance() {
+    // Size 10 at the corner cell's centre (6, 6), 4 at 48 mm and beyond, through the 3 mm plate.
+    let mut s = graded_plate([6.0, 6.0], [0.0, 61.0], [62.0, 61.0]);
+    cut(&mut s, json!({"through_all": true, "grade_from": {"point": "P"}, "grade_range": 48, "size_far": 4})).unwrap();
+    let side = |d: f64| 10.0 - 6.0 * (d / 48.0).min(1.0);
+    let want = 62.0 * 62.0 * 3.0 - removed(|x, y| ((x - 6.0) * (x - 6.0) + (y - 6.0) * (y - 6.0)).sqrt(), side, |_| 3.0);
+    assert!((volume(&s) - want).abs() < 1e-6, "{} against {want}", volume(&s));
+}
+
+#[test]
+fn a_grade_from_a_construction_line_grades_by_rows() {
+    // The line runs along the first row's centres (y = 6): row j is 12 j away. Size 4 on it, 10 at
+    // 36 mm, smooth: row 1 is a third of the way, 3/9 - 2/27 = 7/27.
+    let mut s = graded_plate([31.0, 31.0], [0.0, 6.0], [62.0, 6.0]);
+    cut(
+        &mut s,
+        json!({"size": 4, "through_all": true, "grade_from": {"curve": "L"}, "grade_range": "36 mm", "grade_curve": "smooth", "size_far": 10}),
+    )
+    .unwrap();
+    let smooth = |t: f64| t * t * (3.0 - 2.0 * t);
+    let side = |d: f64| 4.0 + 6.0 * smooth((d / 36.0).min(1.0));
+    let want = 62.0 * 62.0 * 3.0 - removed(|_, y| (y - 6.0).abs(), side, |_| 3.0);
+    assert!((volume(&s) - want).abs() < 1e-6, "{} against {want}", volume(&s));
+}
+
+#[test]
+fn a_graded_depth_cuts_each_cell_to_its_own_depth() {
+    // Every cell 10 mm; 1 mm deep at (6, 6), 2.5 mm at 48 mm and beyond.
+    let mut s = graded_plate([6.0, 6.0], [0.0, 61.0], [62.0, 61.0]);
+    cut(&mut s, json!({"depth": 1, "grade_from": {"point": "P"}, "grade_range": 48, "depth_far": 2.5})).unwrap();
+    let deep = |d: f64| 1.0 + 1.5 * (d / 48.0).min(1.0);
+    let want = 62.0 * 62.0 * 3.0 - removed(|x, y| ((x - 6.0) * (x - 6.0) + (y - 6.0) * (y - 6.0)).sqrt(), |_| 10.0, deep);
+    assert!((volume(&s) - want).abs() < 1e-6, "{} against {want}", volume(&s));
+}
+
+#[test]
+fn a_graded_grid_is_whole_unless_asked_and_follows_its_range() {
+    // No `clip`: a graded grid is whole (snap is the default of an ungraded one).
+    let mut s = graded_plate([6.0, 6.0], [0.0, 61.0], [62.0, 61.0]);
+    run(&mut s, "parameters.add", json!({"name": "reach", "expression": "48 mm"}));
+    let p = json!({"sketch": "Field", "shape": "square", "size": 10, "web": 2, "anchor": [6, 6, 0], "through_all": true, "grade_from": {"point": "P"}, "grade_range": "reach", "size_far": 4});
+    run(&mut s, "solid.cell_grid", p);
+    let dist = |x: f64, y: f64| ((x - 6.0) * (x - 6.0) + (y - 6.0) * (y - 6.0)).sqrt();
+    let at = |reach: f64| 62.0 * 62.0 * 3.0 - removed(dist, |d| 10.0 - 6.0 * (d / reach).min(1.0), |_| 3.0);
+    assert!((volume(&s) - at(48.0)).abs() < 1e-6);
+    run(&mut s, "parameters.change", json!({"name": "reach", "expression": "24 mm"}));
+    assert!((volume(&s) - at(24.0)).abs() < 1e-6, "{} against {}", volume(&s), at(24.0));
+}
+
+#[test]
+fn a_grade_refuses_what_it_cannot_honour() {
+    let refused = |extra: Value, words: &str| {
+        let mut s = graded_plate([6.0, 6.0], [0.0, 61.0], [62.0, 61.0]);
+        let err = cut(&mut s, extra).unwrap_err().to_string();
+        assert!(err.contains(words), "{err}");
+    };
+    let base = |more: Value| {
+        let mut p = json!({"through_all": true, "grade_from": {"point": "P"}, "grade_range": 48, "size_far": 4});
+        for (k, v) in more.as_object().cloned().unwrap_or_default() {
+            p[k] = v;
+        }
+        p
+    };
+    refused(json!({"through_all": true, "size_far": 4}), "`size_far` needs `grade_from`");
+    refused(json!({"through_all": true, "grade_from": {"point": "P"}, "size_far": 4}), "needs `grade_range`");
+    refused(json!({"through_all": true, "grade_from": {"point": "P"}, "grade_range": 48}), "nothing is graded");
+    refused(base(json!({"web_far": 3})), "`size_far` and `web_far` cannot both be graded");
+    refused(base(json!({"clip": "snap"})), "`clip: snap` is not for a graded grid");
+    refused(base(json!({"shape": "voronoi"})), "not apply to sketched or voronoi cells");
+    refused(base(json!({"grade_from": {"point": "Q"}})), "no point `Q`");
+    refused(base(json!({"grade_from": {"curve": "Q"}})), "no curve `Q`");
+    refused(base(json!({"grade_from": {"edge": "P"}})), "`grade_from` must be");
+    refused(base(json!({"grade_range": 0})), "`grade_range` must be more than 0");
+    refused(base(json!({"size_far": 0})), "`size_far` must be at least");
+    refused(base(json!({"size_min": -1})), "`size_min` must be 0 or more");
+    refused(base(json!({"depth_far": 2})), "`depth_far` grades `depth`");
+}
+
+#[test]
+fn a_grade_that_leaves_out_every_cell_says_which_size_to_change() {
+    let mut s = graded_plate([6.0, 6.0], [0.0, 61.0], [62.0, 61.0]);
+    let err = cut(&mut s, json!({"through_all": true, "grade_from": {"point": "P"}, "grade_range": 10, "size_far": 1, "size_min": 11}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("`size_min`"), "{err}");
+}

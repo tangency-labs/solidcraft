@@ -43,6 +43,7 @@ pub mod cage_merge;
 pub mod cage_profile;
 pub mod cage_symmetry;
 pub mod carried;
+pub mod cell_grade;
 pub mod chain;
 pub mod channel_walls;
 pub mod chord_step;

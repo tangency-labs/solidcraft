@@ -22,6 +22,28 @@ pub const SLOW_CUT_CELLS: usize = 100;
 
 /// The kernel's refusal of a cell grid, in its own words (as the kernel's error carried them
 /// before the router).
+/// The grade's origin as a point or segment of the sketch's plane: the sketch point, line or arc
+/// `from` names, where the sketch puts it now.
+fn grade_origin(sketch: &solidcraft_sketch::Sketch, from: &crate::GradeFromRef) -> Result<solidcraft_feature_cell_grid::data::GradeOrigin> {
+    use solidcraft_feature_cell_grid::data::GradeOrigin;
+    match from {
+        crate::GradeFromRef::Point(id) => sketch
+            .point_index(id)
+            .and_then(|i| sketch.point(i))
+            .map(GradeOrigin::Point)
+            .ok_or_else(|| DocError::Invalid(format!("the grade's origin, sketch point `{id}`, is not in the sketch: pick it again"))),
+        crate::GradeFromRef::Curve(id) => {
+            let ci = sketch
+                .curve_index(id)
+                .ok_or_else(|| DocError::Invalid(format!("the grade's origin, sketch curve `{id}`, is not in the sketch: pick it again")))?;
+            sketch
+                .line_or_arc_seg(ci)
+                .map(GradeOrigin::Segment)
+                .ok_or_else(|| DocError::Invalid(format!("the grade's origin, sketch curve `{id}`, must be a line or an arc")))
+        }
+    }
+}
+
 fn refused(e: solidcraft_kernel::KernelError) -> DocError {
     match e {
         solidcraft_kernel::KernelError::Invalid(why) => DocError::Invalid(why),
@@ -68,6 +90,13 @@ pub(crate) fn tools(
         direction,
         targets,
         mode,
+        grade_from,
+        grade_range,
+        grade_curve,
+        size_far,
+        web_far,
+        depth_far,
+        size_min,
         ..
     } = &f.kind
     else {
@@ -158,6 +187,41 @@ pub(crate) fn tools(
             Some(e) => val(vals, e, Kind::Length)?,
             None => 0.0,
         },
+        grade: None,
+    };
+    let length = |e: &Option<crate::Expr>| e.as_ref().map(|e| val(vals, e, Kind::Length)).transpose();
+    let spec = CellGridSpec {
+        grade: match grade_from {
+            None => {
+                if grade_range.is_some()
+                    || grade_curve.is_some()
+                    || size_far.is_some()
+                    || web_far.is_some()
+                    || depth_far.is_some()
+                    || size_min.is_some()
+                {
+                    return Err(DocError::Invalid("a grade needs `grade_from`, the point, line or arc it is measured from".into()));
+                }
+                None
+            }
+            Some(from) => {
+                if size_far.is_none() && web_far.is_none() && depth_far.is_none() {
+                    return Err(DocError::Invalid("nothing is graded: set `size_far`, `web_far` or `depth_far`".into()));
+                }
+                if depth_far.is_some() && *through_all {
+                    return Err(DocError::Invalid("a graded depth needs `depth`: `through_all` has no depth to grade".into()));
+                }
+                Some(solidcraft_feature_cell_grid::data::CellGrade {
+                    from: grade_origin(&ss.sketch, from)?,
+                    range: length(grade_range)?.ok_or_else(|| DocError::Invalid("a grade needs `grade_range`".into()))?,
+                    curve: grade_curve.unwrap_or(solidcraft_feature_cell_grid::data::GradeCurve::Linear),
+                    size_far: length(size_far)?,
+                    web_far: length(web_far)?,
+                    size_min: length(size_min)?.unwrap_or(0.0),
+                })
+            }
+        },
+        ..spec
     };
     let loops: Vec<cad_values::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
     let plan = match cell_sketch {
@@ -195,10 +259,8 @@ pub(crate) fn tools(
         return Err(DocError::Invalid("no cell fits inside the profiles: use smaller cells, a thinner web or `clip: free`".into()));
     }
     if plan.cells.len() > MAX_CUT_CELLS {
-        return Err(DocError::Invalid(format!(
-            "the grid has {} cells, more than the {MAX_CUT_CELLS} a cell grid cuts: use larger cells or a smaller field",
-            plan.cells.len()
-        )));
+        let remedy = if spec.grade.is_some() { "raise `size_min`, or grade to larger cells" } else { "use larger cells or a smaller field" };
+        return Err(DocError::Invalid(format!("the grid has {} cells, more than the {MAX_CUT_CELLS} a cell grid cuts: {remedy}", plan.cells.len())));
     }
     *cells = plan.cells.len();
     for note in &plan.warnings {
@@ -215,17 +277,29 @@ pub(crate) fn tools(
     if !(reach.is_finite() && reach > 0.0) {
         return Err(DocError::Invalid(format!("the depth of a cell grid must be more than 0, not {reach}")));
     }
+    // A graded depth: each cell's own, blended by its grade fraction.
+    let reach_far = length(depth_far)?;
+    if let Some(far) = reach_far
+        && !(far.is_finite() && far > 0.0)
+    {
+        return Err(DocError::Invalid(format!("the far depth of a cell grid must be more than 0, not {far}")));
+    }
     // A through-all reach is the distance to cover on each side of the plane, so a symmetric cut
     // takes all of it each way; an entered depth is the total, shared by the two sides.
-    let (lo, hi) = match direction {
+    let span = |reach: f64| match direction {
         crate::Direction::Positive => (0.0, reach),
         crate::Direction::Negative => (-reach, 0.0),
         crate::Direction::Symmetric if *through_all => (-reach, reach),
         crate::Direction::Symmetric => (-reach / 2.0, reach / 2.0),
     };
+    let (lo, hi) = span(reach.max(reach_far.unwrap_or(reach)));
     extrude_within_reach([lo, hi])?;
     let mut tools: Vec<Traced> = Vec::new();
     for cell in &plan.cells {
+        let (lo, hi) = match reach_far {
+            Some(far) => span(cad_geom::cell_grade::blend(reach, far, cell.grade_fraction)),
+            None => (lo, hi),
+        };
         let pieces = solidcraft_feature_cell_grid::route::cell_regions(cell).map_err(refused)?;
         for region in &pieces {
             tools.extend(centered_extrude(&ss.plane, region, lo, hi, None, None, CapRoles::ByHeight, None)?);

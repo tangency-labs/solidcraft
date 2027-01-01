@@ -64,6 +64,47 @@ pub enum CellClipParam {
     Free,
 }
 
+/// The point, line or arc of the grid's own sketch that a grade is measured from, by its id:
+/// `{"point": id}` or `{"curve": id}`, exactly one of them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum GradeFromParam {
+    /// A sketch point.
+    Point(String),
+    /// A sketch line or arc: past an end, distances are to that end.
+    Curve(String),
+}
+
+impl JsonSchema for GradeFromParam {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "GradeFrom".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let one = |key: &str, what: &str| {
+            serde_json::json!({
+                "type": "object",
+                "properties": {key: {"type": "string", "description": what}},
+                "required": [key],
+                "additionalProperties": false
+            })
+        };
+        schemars::json_schema!({
+            "description": "The point, line or arc of the grid's sketch the grade is measured from, by its id: {\"point\": id} or {\"curve\": id}.",
+            "anyOf": [one("point", "A sketch point's id."), one("curve", "A sketch line's or arc's id: past an end, distances are to that end.")]
+        })
+    }
+}
+
+/// How a graded value moves from its value at the origin to its far value.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GradeCurveParam {
+    /// In proportion to the distance.
+    Linear,
+    /// Easing out of the value at the origin and into the far one.
+    Smooth,
+}
+
 /// Fill the closed profiles of a sketch with cells of one shape and cut them out of the bodies
 /// (vents, speaker grilles, weight-saving pockets), or with `mode: raised` stand them on the
 /// sketch plane as material (knurling, grip pads, standoffs). A profile's outer loop is the field to fill;
@@ -182,6 +223,33 @@ pub struct CellGridParams {
     /// Upstream features whose live created bodies are cut or joined.
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
+    /// Grade the cells: each cell's size, web or depth blends with its centre's distance from
+    /// this point, line or arc of the grid's sketch, from its own value (`size`, `web`, `depth`)
+    /// at the origin to its far value at `grade_range` and beyond. Not with `shape: sketch` or
+    /// `voronoi` yet; `clip` then defaults to `whole`, and `snap` is refused.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "GradeFromParam")]
+    pub grade_from: Option<GradeFromParam>,
+    /// The distance from the grade's origin at which graded values reach their far values, more
+    /// than 0. Required with `grade_from`.
+    #[serde(default)]
+    pub grade_range: Option<LengthExpr>,
+    /// How graded values move from the origin to the range. Default: linear.
+    #[serde(default)]
+    pub grade_curve: Option<GradeCurveParam>,
+    /// The cell size at the grade's range and beyond, at least 0.001 mm. Not with `web_far`.
+    #[serde(default)]
+    pub size_far: Option<LengthExpr>,
+    /// The web at the grade's range and beyond, at least 0.001 mm: the cells give up the
+    /// difference, so the walls thicken. Not with `size_far`.
+    #[serde(default)]
+    pub web_far: Option<LengthExpr>,
+    /// The depth at the grade's range and beyond, more than 0. Not with `through_all`.
+    #[serde(default)]
+    pub depth_far: Option<LengthExpr>,
+    /// Graded cells smaller than this are left out, 0 or more. Default: 0.
+    #[serde(default)]
+    pub size_min: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }

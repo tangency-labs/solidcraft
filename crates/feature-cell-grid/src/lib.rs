@@ -58,6 +58,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing range tests, kept as written
 
+use cad_geom::cell_grade;
 use cad_geom::det::DetMath;
 
 mod exact;
@@ -80,7 +81,7 @@ use free::Cell as FreeCell;
 use lattice::Lattice;
 use region::{Convex, Loop, MAX_LOOPS, MAX_PRIMS, Prim, Region, poly_area, poly_centroid, ring_next, rotate, union_tiles};
 
-pub use data::{CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GridCell, SketchCell};
+pub use data::{CellGrade, CellGridPlan, CellGridSpec, CellKind, CellShape, Clip, DotGrid, GradeCurve, GradeOrigin, GridCell, SketchCell};
 pub use lattice::MAX_CELLS;
 pub use sketch::{MAX_CELL_REACH, MAX_CELL_SEGMENTS, plan_sketch, sketch_cell_center};
 
@@ -112,7 +113,80 @@ impl CellGridSpec {
         if self.web < MIN_SIZE || self.web > MAX_COORD {
             return Err(CellGridError::Parameter(format!("the web must be from {MIN_SIZE} to {MAX_COORD} mm, not {}", self.web)));
         }
+        self.validate_grade()?;
         self.validate_placement()
+    }
+
+    /// The checks of the grade: its range, far values, least size, origin and clipping.
+    fn validate_grade(&self) -> Result<(), CellGridError> {
+        let Some(g) = &self.grade else {
+            return Ok(());
+        };
+        if !(g.range.is_finite() && g.range > 0.0 && g.range <= MAX_COORD) {
+            return Err(CellGridError::Parameter(format!("the grade range must be more than 0 and at most {MAX_COORD} mm, not {}", g.range)));
+        }
+        for (what, far) in [("far cell size", g.size_far), ("far web", g.web_far)] {
+            if let Some(v) = far
+                && !(v.is_finite() && (MIN_SIZE..=MAX_COORD).contains(&v))
+            {
+                return Err(CellGridError::Parameter(format!("the {what} must be from {MIN_SIZE} to {MAX_COORD} mm, not {v}")));
+            }
+        }
+        if g.size_far.is_some() && g.web_far.is_some() {
+            return Err(CellGridError::Parameter(
+                "a grade blends the cell size or the web, not both: on the grid's fixed spacing each cell size leaves one wall".into(),
+            ));
+        }
+        if !(g.size_min.is_finite() && (0.0..=MAX_COORD).contains(&g.size_min)) {
+            return Err(CellGridError::Parameter(format!("the least cell size must be from 0 to {MAX_COORD} mm, not {}", g.size_min)));
+        }
+        if self.clip == Clip::Snap || self.keepout_clip == Some(Clip::Snap) {
+            return Err(CellGridError::Parameter(
+                "a grade needs `clip: whole` or `clip: free`: graded cells don't meet the lattice lines that snapping moves edges onto".into(),
+            ));
+        }
+        match g.from {
+            GradeOrigin::Point(p) => {
+                if !(p.is_finite() && p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD) {
+                    return Err(CellGridError::Parameter("the grade's origin must be a finite point within a billion mm of the origin".into()));
+                }
+            }
+            GradeOrigin::Segment(seg @ (Seg2::Line { .. } | Seg2::Arc { .. })) => {
+                check_seg(&seg, MAX_COORD).map_err(|what| CellGridError::Parameter(format!("the grade's origin: {what}")))?;
+            }
+            GradeOrigin::Segment(_) => {
+                return Err(CellGridError::Parameter("the grade's origin must be a point, a line or an arc".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The cell size and web the lattice is laid out for: with a grade, the largest cell and the
+    /// thinnest web, so that every graded cell fits its place.
+    fn lattice_size_web(&self) -> (f64, f64) {
+        match self.grade {
+            Some(CellGrade { size_far: Some(far), .. }) => (self.size.max(far), self.web),
+            Some(CellGrade { web_far: Some(far), .. }) => (self.size, self.web.min(far)),
+            _ => (self.size, self.web),
+        }
+    }
+
+    /// The size and grade fraction of the cell whose lattice centre is `c`: the lattice's own
+    /// size and 0 without a grade. A graded web takes the difference out of the cell, so the
+    /// wall between neighbours grows by it.
+    fn graded_size(&self, lat: &Lattice, c: Vec2) -> Result<(f64, f64), CellGridError> {
+        let Some(g) = &self.grade else {
+            return Ok((lat.s, 0.0));
+        };
+        let t = cell_grade::origin_distance(&g.from, self.anchor + rotate(c, self.angle))
+            .and_then(|d| cell_grade::grade_fraction(d, g.range, g.curve))
+            .ok_or_else(|| CellGridError::Parameter("a cell's distance from the grade's origin could not be measured".into()))?;
+        let size = match (g.size_far, g.web_far) {
+            (Some(far), _) => cell_grade::blend(self.size, far, t),
+            (None, Some(far)) => self.size - (cell_grade::blend(self.web, far, t) - lat.w),
+            (None, None) => self.size,
+        };
+        Ok((size, t))
     }
 
     /// The checks that do not depend on the cell: the snap inset, the margin, the angle and the
@@ -150,7 +224,8 @@ impl CellGridSpec {
 
     fn lattice(&self) -> Result<Lattice, CellGridError> {
         self.validate()?;
-        Lattice::new(self.shape, self.size, self.web, self.dot_grid, self.sides)
+        let (size, web) = self.lattice_size_web();
+        Lattice::new(self.shape, size, web, self.dot_grid, self.sides)
     }
 }
 
@@ -235,6 +310,9 @@ pub fn cell_center(spec: &CellGridSpec, i: i64, j: i64) -> Result<Vec2, CellGrid
 /// The cells of a grid over a field given as closed loops (see the module docs).
 pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGridError> {
     if spec.shape == CellShape::Voronoi {
+        if spec.grade.is_some() {
+            return Err(CellGridError::Parameter("a grade does not apply to voronoi cells yet".into()));
+        }
         return voronoi::plan(field, spec);
     }
     let lat = spec.lattice()?;
@@ -259,10 +337,20 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
     let Some(bounds) = region.bounds() else {
         return Ok(out);
     };
+    // Cells a grade makes smaller than the least size, left out.
+    let mut too_small = 0usize;
     for (i, j) in lat.cells_in(&bounds)? {
         let c = lat.center(i, j);
+        let (size, t) = spec.graded_size(&lat, c)?;
+        if size < MIN_SIZE || spec.grade.is_some_and(|g| size < g.size_min) {
+            too_small += 1;
+            continue;
+        }
+        // The cell's scale against the lattice's own cell: exactly 1 without a grade.
+        let k = size / lat.s;
+        let (r, cell_area) = (size / 2.0, lat.cell_area * k * k);
         let key = lat.key(i, j);
-        let poly: Vec<Vec2> = lat.outline(key).iter().map(|&q| q + c).collect();
+        let poly = cell_grade::place_scaled(lat.outline(key), c, k);
         let Some(convex) = Convex::new(poly) else {
             continue;
         };
@@ -270,7 +358,7 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
         if let Some(exact) = &exact {
             // The boundary's own curves and the cell's own outline decide, not the chords and the
             // polygon round a circle; a sentinel index stands for an edge the chords missed.
-            let outline = if lat.round { exact::CellOutline::Circle { c, r: lat.s / 2.0 } } else { exact::CellOutline::Polygon(&convex) };
+            let outline = if lat.round { exact::CellOutline::Circle { c, r } } else { exact::CellOutline::Polygon(&convex) };
             if !exact.meets(&outline, spec.margin) {
                 // The exact edges are the field as drawn. Snapping moves the straight loops off
                 // them (fields shrink, keep-outs grow), so with `Snap` the hits on the moved
@@ -283,11 +371,11 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
             }
         }
         let whole = |lat: &Lattice| -> Vec<Vec<Prim>> {
-            if lat.round { vec![vec![Prim::arc(c, lat.s / 2.0, 0.0, std::f64::consts::TAU)]] } else { vec![points_to_prims(&convex.pts)] }
+            if lat.round { vec![vec![Prim::arc(c, r, 0.0, std::f64::consts::TAU)]] } else { vec![points_to_prims(&convex.pts)] }
         };
         if hits.is_empty() {
             if region.contains(c) {
-                push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
+                push(&mut out, spec, (i, j, c, t), CellKind::Whole, whole(&lat), cell_area);
             }
             continue;
         }
@@ -306,12 +394,12 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
         match clip {
             Clip::Whole => {}
             Clip::Free => {
-                let cell = if lat.round { FreeCell::Circle { c, r: lat.s / 2.0 } } else { FreeCell::Polygon(&convex) };
+                let cell = if lat.round { FreeCell::Circle { c, r } } else { FreeCell::Polygon(&convex) };
                 match free::clip_cell(&region, &cell) {
                     Some(pieces) => {
                         let area: f64 = pieces.iter().map(|p| p.1).sum();
                         if area > 1e-9 {
-                            push(&mut out, spec, (i, j, c), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
+                            push(&mut out, spec, (i, j, c, t), CellKind::Free, pieces.into_iter().map(|p| p.0).collect(), area);
                         }
                     }
                     None => out.warnings.push(format!("cell ({i}, {j}) could not be trimmed to the field and was left solid")),
@@ -330,10 +418,10 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
                     }
                     let area: f64 = inside.iter().map(|t| poly_area(t)).sum();
                     if area >= lat.cell_area * (1.0 - 1e-9) {
-                        push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
+                        push(&mut out, spec, (i, j, c, t), CellKind::Whole, whole(&lat), lat.cell_area);
                     } else {
                         let loops = union_tiles(&inside).iter().map(|l| points_to_prims(l)).collect();
-                        push(&mut out, spec, (i, j, c), CellKind::Exact, loops, area);
+                        push(&mut out, spec, (i, j, c, t), CellKind::Exact, loops, area);
                     }
                     continue;
                 }
@@ -341,10 +429,10 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
                     let q: Vec<Vec2> = cand.iter().map(|&p| p + c).collect();
                     if region.holds(q.clone()) {
                         if *piece == lattice::PieceKind::Whole {
-                            push(&mut out, spec, (i, j, c), CellKind::Whole, whole(&lat), lat.cell_area);
+                            push(&mut out, spec, (i, j, c, t), CellKind::Whole, whole(&lat), lat.cell_area);
                         } else {
                             let area = poly_area(&q);
-                            push(&mut out, spec, (i, j, c), CellKind::Fallback, vec![points_to_prims(&q)], area);
+                            push(&mut out, spec, (i, j, c, t), CellKind::Fallback, vec![points_to_prims(&q)], area);
                         }
                         break;
                     }
@@ -352,11 +440,18 @@ pub fn plan(field: &[Loop2], spec: &CellGridSpec) -> Result<CellGridPlan, CellGr
             }
         }
     }
+    if out.cells.is_empty() && too_small > 0 {
+        let least = spec.grade.map_or(MIN_SIZE, |g| g.size_min.max(MIN_SIZE));
+        return Err(CellGridError::Parameter(format!(
+            "no cell is left: some are smaller than the least cell size, {least} mm, and no other fits the field: lower `size_min`, change the grade so the cells come out larger, or make the field larger"
+        )));
+    }
     Ok(out)
 }
 
-/// Adds a cell to the plan, its loops carried from the lattice frame to the sketch plane.
-fn push(out: &mut CellGridPlan, spec: &CellGridSpec, (i, j, c): (i64, i64, Vec2), kind: CellKind, loops: Vec<Vec<Prim>>, area: f64) {
+/// Adds a cell to the plan, its loops carried from the lattice frame to the sketch plane, with
+/// its grade fraction `t`.
+fn push(out: &mut CellGridPlan, spec: &CellGridSpec, (i, j, c, t): (i64, i64, Vec2, f64), kind: CellKind, loops: Vec<Vec<Prim>>, area: f64) {
     out.cells.push(GridCell {
         i,
         j,
@@ -364,6 +459,7 @@ fn push(out: &mut CellGridPlan, spec: &CellGridSpec, (i, j, c): (i64, i64, Vec2)
         center: spec.anchor + rotate(c, spec.angle),
         loops: loops.into_iter().filter_map(|l| loop_to_sketch(&l, spec)).collect(),
         area,
+        grade_fraction: t,
     });
     out.open_area += area;
     if kind == CellKind::Whole {

@@ -5,6 +5,7 @@
 //! field, the lattice and the clipping are the kernel's.
 use serde::{Deserialize, Serialize};
 
+pub use cad_geom::cell_grade::{GradeCurve, GradeOrigin};
 use cad_values::{Loop2, Vec2};
 
 /// What a cell looks like. Every shape has its inscribed diameter `size`.
@@ -87,6 +88,33 @@ pub struct CellGridSpec {
     /// Rounds each corner of a voronoi cell with this radius (0: sharp corners).
     #[serde(default)]
     pub corner_radius: f64,
+    /// Blends the cells' size or web with their distance from an origin (`None`: every cell the
+    /// same).
+    #[serde(default)]
+    pub grade: Option<CellGrade>,
+}
+
+/// A grade: each cell's size or web blended, by the distance of its lattice centre from
+/// `from`, from the grid's own value (at the origin) to a far value (at `range` and beyond).
+/// The lattice stays the grid's: it is laid out for the largest cell and the thinnest web, so
+/// no wall comes out thinner than the web.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CellGrade {
+    /// Where distances are measured from, in the sketch plane.
+    pub from: GradeOrigin,
+    /// The distance at which a graded value reaches its far value (mm).
+    pub range: f64,
+    /// How the value moves between the two.
+    pub curve: GradeCurve,
+    /// The cell size at `range` and beyond (`None`: the size is not graded).
+    #[serde(default)]
+    pub size_far: Option<f64>,
+    /// The web at `range` and beyond (`None`: the web is not graded).
+    #[serde(default)]
+    pub web_far: Option<f64>,
+    /// Cells that come out smaller than this are left out (0: none are).
+    #[serde(default)]
+    pub size_min: f64,
 }
 
 impl Default for CellGridSpec {
@@ -107,6 +135,7 @@ impl Default for CellGridSpec {
             irregularity: 0.7,
             corner_radius: 0.0,
             margin: 0.0,
+            grade: None,
         }
     }
 }
@@ -145,6 +174,10 @@ pub struct GridCell {
     pub loops: Vec<Loop2>,
     /// The opening's area (mm²).
     pub area: f64,
+    /// How far along its grade the cell is, 0 (at the origin) to 1 (at the range and beyond),
+    /// eased by the grade's curve; 0 without a grade.
+    #[serde(default)]
+    pub grade_fraction: f64,
 }
 
 /// The cells to open, and what they add up to.
@@ -211,6 +244,7 @@ mod tests {
             seed: 3,
             irregularity: 0.25,
             corner_radius: 0.0,
+            grade: None,
         };
         let json = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<CellGridSpec>(&json).unwrap(), spec);
