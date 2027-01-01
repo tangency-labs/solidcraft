@@ -109,7 +109,7 @@ impl ClosingSpread {
                 let furthest = spread.ends.map_or(spread.mean.abs(), |ends| ends.min.abs().max(ends.max.abs()));
                 *addends = furthest + variable.nominal.abs() + spread.drift;
             }
-            all_normal &= cancels || spread.kind == ProcessKind::Normal;
+            all_normal &= cancels || spread.kind == Some(ProcessKind::Normal);
             varying.push((parts.len(), influence.variable));
             let ends = spread.ends.map(|ends| {
                 let (a, b) = (moved(ends.min), moved(ends.max));
@@ -131,6 +131,22 @@ impl ClosingSpread {
             // it is past any limit, and how much hangs on the spread, not on the last digits.
             let rounding = Rounding::of(closing, |_| if drift > 0.0 { 2 } else { 1 }).at(&addends);
             let end = |limit: f64| rounding + limit.abs() * f64::EPSILON;
+            // A single measured contribution has an exact finite population.
+            // In particular a clearance already contains both observed members.
+            if let [one] = closing.influences.as_slice()
+                && let Some(variable) = variables.get(one.variable)
+                && let Some(values) = variable.distribution.as_ref().and_then(|d| d.observations())
+            {
+                let mut below = 0;
+                let mut above = 0;
+                for size in values {
+                    let actual = closing.nominal + one.sensitivity * (size - variable.nominal);
+                    below += usize::from(requirement.min.is_some_and(|min| actual < min - end(min)));
+                    above += usize::from(requirement.max.is_some_and(|max| actual > max + end(max)));
+                }
+                let n = values.len() as f64;
+                return FailureRates { below: below as f64 / n, above: above as f64 / n, outside: (below + above) as f64 / n };
+            }
             let lower = requirement.min.filter(|min| sum.gets_below(min - end(*min))).map(|min| min - room(min));
             let upper = requirement.max.filter(|max| sum.gets_above(max + end(*max))).map(|max| max + room(max));
             FailureRates {

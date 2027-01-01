@@ -506,3 +506,27 @@ fn parts_that_share_all_never_differ() {
     study.shared_effects = vec![cause(0.1, &[(0, 1.0), (1, 1.0)])];
     assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
 }
+
+#[test]
+fn explicit_draws_keep_their_units_and_repeat_across_batches() {
+    use cad_geom::production::Profile;
+    let mut study = gap(ZERO_TO_ONE);
+    study.variables[0].process = Process::default();
+    study.variables[1].process = Process::Normal { mean_offset: 0.0, width: NormalWidth::StdDev(0.0) };
+    for law in [
+        Distribution::empirical(vec![29.0, 30.0, 31.0]),
+        Distribution::bounded(29.0, 31.0, Profile::Triangle(29.5)),
+        Distribution::histogram(&[29.0, 29.5, 31.0], &[1.0, 2.0]),
+    ] {
+        let law = law.unwrap();
+        let (mean, sigma) = law.moments();
+        study.variables[0].distribution = Some(law);
+        let mut plan = Plan { trials: 8192, batch: 17, ..Plan::new(711) };
+        let one = simulate(&study, &plan, NEVER).unwrap();
+        plan.batch = 1024;
+        assert_eq!(one, simulate(&study, &plan, NEVER).unwrap());
+        let values = one.closing_dimensions[0].values.unwrap();
+        assert!((values.mean - (mean - 29.6)).abs() < 0.03);
+        assert!((values.sigma - sigma).abs() < 0.03);
+    }
+}

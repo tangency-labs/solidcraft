@@ -14,6 +14,8 @@ pub struct Variable {
     pub limits: Limits,
     /// How its production spreads. [`Variable::new`] leaves it assumed from the limits.
     pub process: Process,
+    /// An explicitly parameterized law in place of the default process.
+    pub distribution: Option<cad_geom::production::Distribution>,
     /// How far a normal process's mean may move. [`Variable::new`] leaves it at [`Drift::None`].
     pub drift: Drift,
     /// Which random values a simulation draws for it. `None` makes it from the name.
@@ -23,7 +25,7 @@ pub struct Variable {
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits, process: Process::default(), drift: Drift::None, draw_number: None }
+        Self { name: name.into(), nominal, limits, process: Process::default(), distribution: None, drift: Drift::None, draw_number: None }
     }
 
     /// The dimension's size at one of its limits.

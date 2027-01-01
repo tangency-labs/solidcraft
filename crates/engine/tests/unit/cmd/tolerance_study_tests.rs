@@ -446,3 +446,266 @@ fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
     unknown["definition"]["default_process"] = json!("limits_only");
     assert!(run(&unknown)["measures"][0].get("planning").is_none(), "nothing says how the parts spread");
 }
+
+fn with_readings(csv: &str) -> Value {
+    let mut p = study(json!([size("pin", "10 mm", deviations("-0.1 mm", "0.1 mm"))]), &[("pin", 1.0)], json!({"lower": "9 mm", "upper": "11 mm"}));
+    p["measurement_preview"] = json!({"variable": "pin", "column": "d", "unit": "mm", "kind": "size", "csv": csv});
+    p
+}
+
+#[test]
+fn measured_sizes_are_a_preview_only() {
+    let mut p = with_readings("\u{feff}lot,d\r\n\"A,1\",9\r\nB,10\r\nC,\"11\"\r\n");
+    p["measurement_preview"]["source"] = json!("pins.csv");
+    let mut r = run(&p);
+    let preview = r.as_object_mut().unwrap().remove("measurement_preview").unwrap();
+    assert_eq!(preview["variable"], "pin");
+    assert_eq!(preview["source"], "pins.csv");
+    assert_eq!(preview["count"], 3);
+    assert_eq!(preview["accepted"][0], json!({"line": 2, "size_mm": 9.0}));
+    assert_eq!(preview["accepted"][2]["size_mm"], 11.0);
+    assert_eq!(preview["rejected"], json!([]));
+    near(&preview["mean_mm"], 10.0);
+    near(&preview["population_variance_mm2"], 2.0 / 3.0);
+    near(&preview["sample_variance_mm2"], 1.0);
+    p.as_object_mut().unwrap().remove("measurement_preview");
+    assert_eq!(r, run(&p));
+}
+
+#[test]
+fn deviations_use_the_named_variable_once_and_count_physical_lines() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    p["measurement_preview"] = json!({
+        "variable": "insert", "column": "delta", "unit": "um", "kind": "deviation",
+        "csv": "id;delta\nA;-10\nB;\nC;NaN\nD;bad\nE;1;2\nF;10"
+    });
+    let r = run(&p);
+    let m = &r["measurement_preview"];
+    assert_eq!(m["count"], 2);
+    assert_eq!(m["unit"], "um");
+    assert_eq!(m["kind"], "deviation");
+    near(&m["accepted"][0]["size_mm"], 29.59);
+    near(&m["accepted"][1]["size_mm"], 29.61);
+    assert_eq!(m["accepted"][1]["line"], 7);
+    near(&m["mean_mm"], 29.6);
+    near(&m["population_variance_mm2"], 0.0001);
+    near(&m["sample_variance_mm2"], 0.0002);
+    let rejected = m["rejected"].as_array().unwrap();
+    assert_eq!(rejected.len(), 4);
+    for (i, row) in rejected.iter().enumerate() {
+        assert_eq!(row["line"], i + 3);
+        assert!(!row["reason"].as_str().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn one_measurement_has_no_sample_variance() {
+    let mut p = with_readings("d\n1");
+    p["measurement_preview"]["unit"] = json!("in");
+    let r = run(&p);
+    let m = &r["measurement_preview"];
+    near(&m["mean_mm"], 25.4);
+    near(&m["population_variance_mm2"], 0.0);
+    assert!(m.get("sample_variance_mm2").is_none());
+    let r = run(&with_readings("d\n10\n10"));
+    near(&r["measurement_preview"]["sample_variance_mm2"], 0.0);
+}
+
+#[test]
+fn refuse_an_unusable_measurement_preview() {
+    for (field, value) in [
+        ("variable", "missing"),
+        ("unit", "deg"),
+        ("unit", ""),
+        ("kind", "automatic"),
+        ("column", "other"),
+        ("source", "folder/pins.csv"),
+        ("csv", "d,d\n1,2"),
+        ("csv", "d\n"),
+        ("csv", "d\nNaN\ninf\n=1+2"),
+        ("csv", "d\n\"10\n11"),
+        ("csv", "d\n1e200\n-1e200"),
+    ] {
+        let mut p = with_readings("d\n10");
+        p["measurement_preview"][field] = json!(value);
+        assert!(!refusal(&p).is_empty(), "{field} {value}");
+    }
+    for csv in ["d\n".to_owned() + &"1\n".repeat(4097), "d\n".to_owned() + &"1".repeat(262144)] {
+        assert!(!refusal(&with_readings(&csv)).is_empty());
+    }
+}
+
+#[test]
+fn measured_sizes_keep_a_small_residual_and_refuse_underflow() {
+    let r = run(&with_readings("d\n1e16\n1\n-1e16\n1e-900"));
+    let m = &r["measurement_preview"];
+    near(&m["mean_mm"], 1.0 / 3.0);
+    assert_eq!(m["rejected"][0]["line"], 5);
+    let r = run(&with_readings("d\n-1e154\n0\n1e154"));
+    let v = r["measurement_preview"]["sample_variance_mm2"].as_f64().unwrap();
+    assert!((v / 1e308 - 1.0).abs() < 1e-12);
+}
+
+fn production(model: Value) -> Value {
+    let mut p = study(json!([size("d", "10 mm", deviations("-0.3 mm", "0.3 mm"))]), &[("d", 1.0)], json!({"lower":"0 mm"}));
+    p["definition"]["variables"][0]["process"] = json!({"production":model});
+    p
+}
+
+#[test]
+fn part_capability_and_a_physical_override_leave_the_drawing_alone() {
+    let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+    p["definition"]["default_process"] = json!({"normal":{"cp":2}});
+    p["definition"]["parts"] = json!([{"id":"turned","process":{"normal":{"cp":1,"mean_offset":"0.1 mm"}}}]);
+    p["definition"]["variables"][0]["part"] = json!("turned");
+    let r = run(&p);
+    let first = &r["processes"][0];
+    assert_eq!(first["source"], "part");
+    near(&first["std_dev"], 0.1);
+    near(&first["production"]["assumed_cp"], 1.0);
+    near(&first["production"]["implied_cpk"], 2.0 / 3.0);
+    near(&first["production"]["mean_offset_mm"], 0.1);
+    assert_eq!(r["processes"][1]["source"], "study");
+    p["definition"]["variables"][0]["process"] = json!({"normal":{"std_dev":"0 mm"}});
+    let changed = run(&p);
+    assert_eq!(changed["processes"][0]["source"], "variable");
+    assert_eq!(changed["processes"][0]["production"]["plot"]["model"], json!([1.0]));
+    assert_eq!(r["measures"][0]["worst_case"], changed["measures"][0]["worst_case"]);
+    assert_ne!(r["measures"][0]["prediction"]["mean"], changed["measures"][0]["prediction"]["mean"]);
+    p["definition"]["variables"][0]["part"] = json!("missing");
+    assert!(refusal(&p).contains("unknown part"));
+}
+
+#[test]
+fn measured_and_fitted_are_separate_and_draw_from_the_selected_law() {
+    let data = json!({"variable":"d","csv":"a,d\nx,9\ny,10\nz,11\nw,bad","column":"d","unit":"mm","kind":"size","source":"Run 7"});
+    let mut p = production(json!({"empirical":data}));
+    let r = run(&p);
+    let m = &r["processes"][0];
+    near(&m["mean"], 10.0);
+    near(&m["std_dev"], (2.0_f64 / 3.0).sqrt());
+    let info = &m["production"];
+    assert_eq!(info["observations"]["source"], "Run 7");
+    assert_eq!(info["observations"]["rejected"][0]["line"], 5);
+    near(&info["observations"]["sample_variance_mm2"], 1.0);
+    assert_eq!(info["quantiles_mm"], json!([9.0, 10.0, 11.0]));
+    assert!(info["plot"].get("actual").is_none());
+    p["trials"] = json!(4096);
+    p["seed"] = json!(586);
+    let simulation = crate::session().execute("tolerance.study.simulate", &p).unwrap();
+    let values = &simulation["measures"][0]["values"];
+    near(&values["min"], 9.0);
+    near(&values["max"], 11.0);
+    near(&values["p50"], 10.0);
+    let fitted = run(&production(json!({"fit_normal":data})));
+    let fit = &fitted["processes"][0]["production"];
+    assert_ne!(fit["plot"]["actual"], fit["plot"]["model"]);
+    near(&fit["mean_standard_error_mm"], 1.0 / 3.0_f64.sqrt());
+    assert_eq!(r["measures"][0]["worst_case"], fitted["measures"][0]["worst_case"]);
+}
+
+#[test]
+fn refuse_an_unphysical_or_incomplete_law() {
+    for model in [
+        json!({"triangle":{"lower":"9","mode":"12","upper":"11"}}),
+        json!({"histogram":{"breaks":["1","2"],"weights":[-1]}}),
+        json!({"rayleigh":{"component_std_dev":"1 mm"}}),
+        json!({"folded_normal":{"component_std_dev":"1 mm","component_mean":"0"}}),
+        json!({"inspected_normal":{"lower":"0","upper":"1","mean":"4","std_dev":"0"}}),
+        json!({"empirical":{"variable":"x","csv":"d\n10","column":"d","unit":"mm","kind":"size"}}),
+    ] {
+        assert!(refusal(&production(model)).contains("production"));
+    }
+    let mut p = production(json!({"rayleigh":{"component_std_dev":"1 mm"}}));
+    p["definition"]["variables"][0]["quantity"] = json!("magnitude");
+    near(&run(&p)["processes"][0]["mean"], 1.253_314_137_315_500_1);
+    p["definition"]["variables"][0]["process"] = json!({"normal":{"cp":1}});
+    p["definition"]["variables"][0]["limits"] = json!({"sizes":{"lower":"9.7 mm"}});
+    assert!(refusal(&p).contains("upper"));
+}
+
+fn assemblies() -> Value {
+    let reading =
+        |a: &str, c: &str, x: f64| json!({"assembly":a,"component":c,"operation":"finish","revision":"R","report":"r1","acquisition":c,"value":x});
+    json!({"policy":"paired","unit":"mm","operation":"finish","revision":"R",
+        "links":[{"assembly":"A","bore":"b1","pin":"p1"},{"assembly":"B","bore":"b2","pin":"p2"}],
+        "bores":[reading("A","b1",20.010),reading("B","b2",20.050)],
+        "pins":[reading("B","p2",20.040),reading("A","p1",20.000)]})
+}
+
+#[test]
+fn draw_complete_matings_and_reopen_the_same_population() {
+    let mut data = assemblies();
+    let mut p = production(json!({"mating":data}));
+    let paired = run(&p);
+    let row = &paired["processes"][0];
+    near(&row["mean"], 0.01);
+    near(&row["std_dev"], 0.0);
+    let pop = &row["production"]["population"];
+    assert_eq!(pop["eligible"], json!(["A", "B"]));
+    for pair in pop["pairs"].as_array().unwrap() {
+        near(&pair["clearance_mm"], 0.01);
+        near(&pair["weight"], 0.5);
+    }
+    p["trials"] = json!(2000);
+    p["seed"] = json!(77);
+    let trial = |p: &Value| crate::session().execute("tolerance.study.simulate", p).unwrap();
+    let result = trial(&p);
+    assert_eq!(result, trial(&serde_json::from_slice(&serde_json::to_vec(&p).unwrap()).unwrap()));
+    near(&result["measures"][0]["values"]["min"], 0.01);
+    near(&result["measures"][0]["values"]["max"], 0.01);
+    data["pins"].as_array_mut().unwrap().reverse();
+    data["policy"] = json!("independent");
+    let other = run(&production(json!({"mating":data})));
+    let independent = &other["processes"][0];
+    near(&independent["mean"], 0.01);
+    let pop = &independent["production"]["population"];
+    assert_eq!(pop["pairs"].as_array().unwrap().len(), 4);
+    near(&pop["interference"], 0.25);
+    near(&other["measures"][0]["prediction"]["expected_outside"]["below_ppm"], 250_000.0);
+    near(&pop["pairs"][1]["clearance_mm"], -0.03);
+    assert_eq!(other["measures"][0]["worst_case"], paired["measures"][0]["worst_case"]);
+}
+
+#[test]
+fn audit_swaps_replays_repeats_and_missing_members_before_use() {
+    let inspect = |data: &Value| {
+        let mut p = gap("0.3 mm", "0.4 mm", json!(null));
+        p["mating_preview"] = data.clone();
+        run(&p)["mating_preview"].clone()
+    };
+    let mut csv = assemblies();
+    csv["pins"] = json!({"csv":"report,acquisition,assembly,component,operation,revision,size\nr1,p1,A,p1,finish,R,20.000\nr1,p2,B,p2,finish,R,20.040","column":"size"});
+    assert_eq!(inspect(&csv), inspect(&assemblies()));
+    let mut swapped = assemblies();
+    swapped["links"][0]["pin"] = json!("p2");
+    swapped["links"][1]["pin"] = json!("p1");
+    let report = inspect(&swapped);
+    near(&report["pairs"][0]["clearance_mm"], -0.03);
+    near(&report["pairs"][1]["clearance_mm"], 0.05);
+    assert_eq!(report["eligible"], json!([]));
+    assert!(refusal(&production(json!({"mating":swapped}))).contains("broken membership"));
+    let mut data = assemblies();
+    let pins = data["pins"].as_array_mut().unwrap();
+    pins.push(pins[1].clone());
+    let mut repeat = pins[1].clone();
+    repeat["acquisition"] = json!("repeat");
+    repeat["value"] = json!(21.0);
+    pins.push(repeat);
+    let repeated = inspect(&data);
+    assert_eq!(repeated["excluded"].as_array().unwrap().len(), 2);
+    assert_eq!(repeated["pairs"], inspect(&assemblies())["pairs"]);
+    data["pins"].as_array_mut().unwrap().remove(0);
+    let missing = inspect(&data);
+    assert_eq!(missing["eligible"], json!(["A"]));
+    near(&missing["pairs"][0]["weight"], 1.0);
+    assert_eq!(missing["pairs"].as_array().unwrap().len(), 1);
+    data["pins"][0]["operation"] = json!("rough");
+    let mut conflicting = gap("0.3 mm", "0.4 mm", json!(null));
+    conflicting["mating_preview"] = data;
+    assert!(refusal(&conflicting).contains("conflicting replay"));
+
+    let mut data = assemblies();
+    data["pins"][0]["operation"] = json!("rough");
+    assert!(inspect(&data)["excluded"].to_string().contains("wrong revision or operation"));
+}

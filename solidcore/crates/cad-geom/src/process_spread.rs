@@ -79,6 +79,13 @@ impl Draws {
         Self { seed }
     }
 
+    /// A probability strictly inside (0, 1) for inverse sampling in this column.
+    #[must_use]
+    pub fn probability(&self, column: u32, trial: u64) -> f64 {
+        let [first, _] = numbers(self.start(column), trial);
+        first
+    }
+
     /// The draw of `column` in `trial`, with mean 0 and standard deviation 1: scale it by the
     /// process's [`sigma`](ProcessKind::sigma) and add its mean.
     #[must_use]

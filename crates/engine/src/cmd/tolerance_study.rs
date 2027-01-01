@@ -11,9 +11,12 @@
 //! (#36592), which say what variables vary by together, a process's drift, or the `planning_factor`
 //! (#36609), which adds a `planning` range beside the prediction.
 
+mod mating;
+mod preview;
+mod production;
+
 use std::collections::BTreeMap;
 
-use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
 use solidcraft_doc::DocError;
 use solidcraft_doc::expr::{self, Kind, Value as ParameterValue};
@@ -60,8 +63,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "definition: {name?, variables: [{id, name?, nominal: {expression: \"30 mm\"|parameter|formula}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\", process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on, planning_factor?: 1..=10}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3), drift? | shift_share?: 0..=1}} (default) | {normal: {mean_offset?, std_dev | cp: number, drift?}} | {bounded: {shape?: uniform|triangular, lower, upper}} | \"limits_only\". Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Refusals name the row or measure. \
-     → name?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, drift?, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], effective_count?, expected_outside?: {below_ppm, above_ppm, outside_ppm}}, planning?: {factor, allowance, range: {lower, upper}, wider_than_worst_case}}], processes: [{variable, name, source: variable|study|default, from_limits, distribution?, mean?, drift?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], in mm",
+    "definition: {name?, parts?: [{id, process}], variables: [{id, name?, part?, quantity?: signed|magnitude, nominal: {expression: \"30 mm\"|parameter|formula}, limits: {deviations: {lower, upper}}|{sizes: {lower, upper}}|\"exact\", process?, draw_number?: integer, for tolerance.study.simulate}] (1..=256), measures: [{id, name?, equation: {linear: [{variable: id, factor}] (1..=256), constant?: length}, requirement?: {lower?, upper?, target?}, reading?: diametral|radial}] (1..=64), default_process?, shared_effects?: [{name, std_dev, acts_on: [{variable: id, factor}]}], each part of the spread of the normal variables it acts on, planning_factor?: 1..=10}. process: {from_limits: {shape?: normal|uniform|triangular, sigma_level?: number (default 3), drift? | shift_share?: 0..=1}} (default) | {normal: {mean_offset?, std_dev | cp: number, drift?}} | {bounded: {shape?: uniform|triangular, lower, upper}} | {production: triangle|trapezoid|beta|half_cosine|semi_ellipse|histogram|folded_normal|rayleigh|inspected_normal|empirical|fit_normal|mating with parameters} | \"limits_only\". Optional mating_preview and measurement_preview: {variable: id, csv: text, column: heading, unit: length unit, kind: size|deviation, source?: label}. Lengths are expressions with a unit. A positive factor opens the gap. Reaching a limit meets it. Refusals name the row or measure. \
+     → name?, satisfied, measures: [{id, name, reading?, nominal, worst_case: {lower, upper}, required: {lower?, upper?}, margins: {lower?, upper?}, target?: {value, distance}, status: met|at_limit|violated|open, violations: [{limit: lower|upper, required, actual, by, nominal_outside, causes: [{variable, name, at, size, shift}]}], contributions: [{variable, name, factor, nominal, size_at_lower, size_at_upper, to_lower, to_upper}], prediction?: {mean: {lower, upper}, drift?, std_dev, std_devs, range: {lower, upper}, all_normal, limits_only, variance_shares: [{variable, name, share} | {shared_effect, share}], effective_count?, expected_outside?: {below_ppm, above_ppm, outside_ppm}}, planning?: {factor, allowance, range: {lower, upper}, wider_than_worst_case}}], processes: [{variable, name, source: variable|part|study|default, from_limits, production?, distribution?, mean?, drift?, std_dev?, ends?: {lower, upper}, outside_limits?: {below_ppm, above_ppm}}], in mm. Optional measurement_preview lists accepted sizes, rejected lines, mean in mm and population and sample variances in mm².",
 )];
 
 pub(super) fn refused(why: StudyRefusal) -> EngineError {
@@ -118,7 +121,7 @@ fn note_id<'a>(id: &'a str, index: usize, row: &str, seen: &mut BTreeMap<&'a str
 }
 
 /// `default` is the study's process, for a variable without its own.
-fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row: &str, lengths: &mut Lengths) -> Result<Variable> {
+fn variable(input: &StudyVariableInput, definition: &StudyDefinition, row: &str, lengths: &mut Lengths) -> Result<Variable> {
     let mut length = |field: &str, text: &str| lengths.read(text).map_err(|why| bad(READER, format!("{row}: `{field}`: {why}")));
     let StudyNominalInput::Expression(text) = &input.nominal;
     let nominal = length("nominal", text)?;
@@ -137,18 +140,36 @@ fn variable(input: &StudyVariableInput, default: Option<&StudyProcessInput>, row
         }
     };
     let mut variable = Variable::new(name(&input.id, input.name.as_ref()), nominal, limits);
-    if let Some(input) = chosen_process(input, default) {
-        variable.process = process(input, row, lengths)?;
-        variable.drift = drift(input, row, lengths)?;
+    if let Some(choice) = chosen_process(input, definition) {
+        if let StudyProcessInput::Production(model) = choice {
+            let law = production::read(model, input, nominal, lengths).map_err(|why| bad(READER, format!("{row}: `production`: {why}")))?;
+            if matches!(model.as_ref(), crate::schema::tolerance_study::ProductionInput::FitNormal(_)) {
+                // Keep the normal tail report, shared effects and normal draw sequence.
+                let (mean, sigma) = law.moments();
+                let centre = 0.5 * (nominal + limits.lower) + 0.5 * (nominal + limits.upper);
+                variable.process = Process::Normal { mean_offset: mean - centre, width: NormalWidth::StdDev(sigma) };
+            } else {
+                variable.distribution = Some(law);
+            }
+        } else {
+            variable.process = process(choice, row, lengths)?;
+            variable.drift = drift(choice, row, lengths)?;
+        }
     }
+    production::check_quantity(&variable, input).map_err(|why| bad(READER, format!("{row}: {why}")))?;
     variable.draw_number = Some(input.draw_number.unwrap_or_else(|| draw_number(&input.id)));
     Ok(variable)
 }
 
 /// The process a variable goes by, `None` for the one assumed from its limits. The study's is not for
 /// an exact size, which does not vary and has no capability.
-fn chosen_process<'a>(input: &'a StudyVariableInput, default: Option<&'a StudyProcessInput>) -> Option<&'a StudyProcessInput> {
-    input.process.as_ref().or(if matches!(input.limits, StudyLimitsInput::Exact) { None } else { default })
+fn chosen_process<'a>(input: &'a StudyVariableInput, definition: &'a StudyDefinition) -> Option<&'a StudyProcessInput> {
+    input.process.as_ref().or_else(|| {
+        if matches!(input.limits, StudyLimitsInput::Exact) {
+            return None;
+        }
+        definition.parts.iter().find(|p| Some(&p.id) == input.part.as_ref()).map(|p| &p.process).or(definition.default_process.as_ref())
+    })
 }
 
 /// How far the mean of a process may move.
@@ -160,7 +181,7 @@ fn drift(input: &StudyProcessInput, row: &str, lengths: &mut Lengths) -> Result<
         StudyProcessInput::FromLimits(StudyFromLimitsInput { shift_share: Some(share), .. }) => return Ok(Drift::Share(*share)),
         StudyProcessInput::FromLimits(StudyFromLimitsInput { drift, .. }) => ("from_limits", drift),
         StudyProcessInput::Normal(StudyNormalInput { drift, .. }) => ("normal", drift),
-        StudyProcessInput::Bounded(_) | StudyProcessInput::LimitsOnly => return Ok(Drift::None),
+        StudyProcessInput::Production(_) | StudyProcessInput::Bounded(_) | StudyProcessInput::LimitsOnly => return Ok(Drift::None),
     };
     let Some(text) = drift else { return Ok(Drift::None) };
     lengths.read(text).map(Drift::Limit).map_err(|why| bad(READER, format!("{row}: `process.{kind}.drift`: {why}")))
@@ -198,6 +219,7 @@ fn process(input: &StudyProcessInput, row: &str, lengths: &mut Lengths) -> Resul
             upper: length("bounded.upper", upper)?,
         },
         StudyProcessInput::LimitsOnly => Process::LimitsOnly,
+        StudyProcessInput::Production(_) => return Err(refused("a production law needs the variable's nominal size")),
     })
 }
 
@@ -252,12 +274,22 @@ pub(super) fn read(definition: &StudyDefinition, lengths: &mut Lengths) -> Resul
     if definition.shared_effects.len() > MAX_SHARED_EFFECTS {
         return Err(refused(StudyRefusal::TooManySharedEffects));
     }
+    if definition.parts.len() > MAX_VARIABLES {
+        return Err(bad(READER, "give at most 256 part defaults"));
+    }
+    let mut parts = BTreeMap::new();
+    for (index, part) in definition.parts.iter().enumerate() {
+        note_id(&part.id, index, "part", &mut parts)?;
+    }
     let mut ids = BTreeMap::new();
     let mut variables = Vec::with_capacity(definition.variables.len());
     for (index, input) in definition.variables.iter().enumerate() {
         let row = study::row(index, name(&input.id, input.name.as_ref()));
         note_id(&input.id, index, &row, &mut ids)?;
-        variables.push(variable(input, definition.default_process.as_ref(), &row, lengths)?);
+        if input.part.as_ref().is_some_and(|id| !parts.contains_key(id.as_str())) {
+            return Err(bad(READER, format!("{row}: unknown part")));
+        }
+        variables.push(variable(input, definition, &row, lengths)?);
     }
     study::check_variables(&variables).map_err(refused)?;
 
@@ -321,7 +353,7 @@ fn status(checks: &[Check]) -> StudyStatus {
 
 /// What the reply says about the definition's variables, by their place.
 pub(super) struct Variables<'a> {
-    default_process: Option<&'a StudyProcessInput>,
+    definition: &'a StudyDefinition,
     inputs: &'a [StudyVariableInput],
     checked: &'a [Variable],
     shared_effects: &'a [SharedEffect],
@@ -329,12 +361,7 @@ pub(super) struct Variables<'a> {
 
 impl<'a> Variables<'a> {
     pub(super) fn of(definition: &'a StudyDefinition, study: &'a Study) -> Self {
-        Self {
-            default_process: definition.default_process.as_ref(),
-            inputs: &definition.variables,
-            checked: &study.variables,
-            shared_effects: &study.shared_effects,
-        }
+        Self { definition, inputs: &definition.variables, checked: &study.variables, shared_effects: &study.shared_effects }
     }
 
     fn get(&self, index: usize) -> Option<(String, &Variable)> {
@@ -367,20 +394,20 @@ impl Variables<'_> {
     fn process(&self, variable: &Variable, input: &StudyVariableInput) -> StudyProcessReport {
         // Refused numbers were refused with the study.
         let spread = variable.spread().ok().flatten();
+        let chosen = chosen_process(input, self.definition);
+        let (distribution, production) = production::report(input, chosen, variable);
         StudyProcessReport {
             variable: input.id.clone(),
             name: variable.name.clone(),
-            source: match (&input.process, chosen_process(input, self.default_process)) {
+            source: match (&input.process, chosen) {
                 (Some(_), _) => StudyProcessSource::Variable,
+                (None, Some(_)) if input.part.is_some() => StudyProcessSource::Part,
                 (None, Some(_)) => StudyProcessSource::Study,
                 (None, None) => StudyProcessSource::Default,
             },
             from_limits: spread.is_some_and(|s| s.from_limits),
-            distribution: spread.map(|s| match s.kind {
-                ProcessKind::Normal => StudyProcessShape::Normal,
-                ProcessKind::Uniform => StudyProcessShape::Uniform,
-                ProcessKind::Triangular => StudyProcessShape::Triangular,
-            }),
+            distribution,
+            production,
             mean: spread.map(|s| s.mean),
             drift: spread.map(|s| s.drift).filter(|drift| *drift > 0.0),
             std_dev: spread.map(|s| s.sigma),
@@ -470,7 +497,8 @@ fn report(
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
-    let ToleranceStudyParams { definition } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let ToleranceStudyParams { definition, measurement_preview, mating_preview } =
+        serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
     let (study, targets) = read(&definition, &mut Lengths::of(s))?;
     let results = study::evaluate(&study).map_err(refused)?;
     for (index, ((dimension, target), result)) in study.closing_dimensions.iter().zip(&targets).zip(&results).enumerate() {
@@ -492,6 +520,18 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(((input, dimension), target), result)| report(input, dimension, target, result, &variables))
             .collect(),
         processes: variables.processes(),
+        mating_preview: mating_preview.as_ref().map(mating::population).transpose().map_err(|why| bad(CMD, format!("mating_preview: {why}")))?,
+        measurement_preview: measurement_preview
+            .map(|input| {
+                let (variable, checked) = definition
+                    .variables
+                    .iter()
+                    .zip(&study.variables)
+                    .find(|(v, _)| v.id == input.variable)
+                    .ok_or_else(|| bad(CMD, "measurement_preview: choose a variable id from the study"))?;
+                preview::read(input, checked.nominal).map_err(|why| bad(CMD, format!("measurement_preview for `{}`: {why}", variable.id)))
+            })
+            .transpose()?,
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }

@@ -74,6 +74,8 @@ pub enum BoundedShape {
 /// Why a process is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Error)]
 pub enum ProcessRefusal {
+    #[error("give just one production distribution and no drift for an explicit law")]
+    ConflictingLaws,
     #[error("`mean_offset` must be finite")]
     Offset,
     #[error("`std_dev` must be finite and >= 0")]
@@ -103,7 +105,8 @@ pub enum ProcessRefusal {
 /// A process in numbers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Spread {
-    pub kind: ProcessKind,
+    /// Standard draw to shift and scale. Explicit laws draw sizes directly.
+    pub kind: Option<ProcessKind>,
     /// The middle of where the mean may be.
     pub mean: f64,
     /// How far the mean may drift from there to each side.
@@ -125,6 +128,23 @@ pub struct Spread {
 impl Variable {
     /// The process in numbers, `None` when only the limits are known.
     pub fn spread(&self) -> Result<Option<Spread>, ProcessRefusal> {
+        if let Some(law) = &self.distribution {
+            if self.process != Process::default() || self.drift != Drift::None {
+                return Err(ProcessRefusal::ConflictingLaws);
+            }
+            let (mean, sigma) = law.moments();
+            let (lower, upper) = law.support();
+            return Ok(Some(Spread {
+                kind: None,
+                mean,
+                sigma,
+                drift: 0.0,
+                sigma_rounding: 0.0,
+                ends: lower.zip(upper).map(|(min, max)| Range { min, max }),
+                from_limits: false,
+                outside_limits: None,
+            }));
+        }
         let limits = Range { min: self.nominal + self.limits.lower, max: self.nominal + self.limits.upper };
         let half = 0.5 * (self.limits.upper - self.limits.lower);
         if matches!((self.drift, self.process), (Drift::Share(_), Process::Normal { .. })) {
@@ -199,7 +219,7 @@ impl Variable {
             0.0
         };
         Ok(Some(Spread {
-            kind,
+            kind: Some(kind),
             mean,
             drift: split.mean,
             sigma,
