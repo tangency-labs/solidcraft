@@ -228,27 +228,29 @@ pub(super) fn on_plane(
         // can write.
         if checks.issues.iter().all(|(kind, ..)| matches!(kind, CheckKind::MissingDatum | CheckKind::OtherComponent)) {
             let known = known.entry(plane.component).or_insert_with(|| datums_of(s, plane.component));
-            let asked = Asked {
-                characteristic: frame.characteristic,
-                zone: frame.zone.shape,
-                on: &element(s, plane, now, &frame.controls),
-                datums: &named(known, frame.datums.iter().map(|d| d.identifier.as_str())),
-                named: true,
+            let controlled = element(s, plane, now, &frame.controls);
+            let judged = |datums: &[Datum], record: &mut dyn FnMut(CheckKind, Option<&Answer>)| {
+                let asked = Asked { characteristic: frame.characteristic, zone: frame.zone.shape, on: &controlled, datums, named: true };
+                judge_recording(RULES, standard_of(s, plane.component), &asked, record)
             };
-            let verdict = judge_recording(RULES, standard_of(s, plane.component), &asked, |rule, answer| {
+            let mut datums = named(known, frame.datums.iter().map(|d| d.identifier.as_str()));
+            let verdict = judged(&datums, &mut |rule, answer| {
                 if let Some(r) = &mut report {
                     r.observe(rule, answer);
                 }
             });
-            if checks.issues.is_empty() {
-                unchecked.extend(verdict.unchecked.into_iter().map(|(rule, why)| UncheckedResult {
-                    rule,
-                    object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
-                    plane: plane.id,
-                    component: plane.component,
-                    why,
-                }));
-            }
+            // A letter that no datum has is a finding of its own. What can't be told of the other
+            // datums is still listed.
+            let all = datums.len();
+            datums.retain(|datum| !is_missing(gdt, frame.id, &datum.letters));
+            let untold = if datums.len() == all { verdict.unchecked } else { judged(&datums, &mut |_, _| {}).unchecked };
+            unchecked.extend(untold.into_iter().map(|(rule, why)| UncheckedResult {
+                rule,
+                object: CheckedRecord { kind: "frame".into(), id: frame.id.into() },
+                plane: plane.id,
+                component: plane.component,
+                why,
+            }));
             checks.issues.extend(verdict.mismatches.into_iter().map(|(kind, why)| (kind, why, fix(kind))));
         }
         if let Some(r) = &mut report {
@@ -257,6 +259,11 @@ pub(super) fn on_plane(
         findings.extend(checks.issues.into_iter().map(|(kind, why, fix)| on(kind, "frame", frame.id.into(), why, fix)));
     }
     Ok((findings, unchecked))
+}
+
+/// Whether no datum feature is lettered `letters`, which frame `frame` names.
+fn is_missing(gdt: &[Attention], frame: u64, letters: &str) -> bool {
+    gdt.iter().any(|f| matches!(f, Attention::MissingDatum { frame: id, letters: missing } if *id == frame && missing == letters))
 }
 
 /// The finding a status makes, and why, when it is not ok. `what` names what the record depends on.
