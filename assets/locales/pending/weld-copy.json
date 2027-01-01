@@ -1,9 +1,0 @@
-{
-  "en": { "cmd.weld.copy": "Copy Weld" },
-  "ar": { "cmd.weld.copy": "نسخ اللحام" },
-  "de": { "cmd.weld.copy": "Schweißnaht kopieren" },
-  "he": { "cmd.weld.copy": "העתקת ריתוך" },
-  "ja": { "cmd.weld.copy": "溶接をコピー" },
-  "vi": { "cmd.weld.copy": "Sao chép mối hàn" },
-  "zh": { "cmd.weld.copy": "复制焊缝" }
-}
