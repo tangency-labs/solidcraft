@@ -49038,6 +49038,74 @@ mod round_into_wall {
         }
     }
 
+    /// A rib on a plate 40 x 30 x 20 whose sides two of the picked edges end on, with the plate's
+    /// front edge, picked too, running past its front 3 away: that wall cuts the front edge's blend
+    /// off, though no picked edge ends on it. Cut off by the two sides alone, the blend would be
+    /// undone in front of the rib: refused for the rib from the back, 445.1703 taken for the one
+    /// from the side.
+    ///
+    /// By hand, at the depth where the blend is `i` wide: the plate's section less the one `i`
+    /// smaller all round, less what of that lies under the rib, summed over the depth.
+    #[test]
+    fn a_blend_round_a_plate_s_rim_ends_at_the_front_of_a_rib_between_picked_edges() {
+        all_fixes();
+        let past = |i: f64| (i - 3.0).max(0.0);
+        let rim = |i: f64| 40.0 * 30.0 - (40.0 - 2.0 * i) * (30.0 - 2.0 * i);
+        let under_back = |i: f64| 6.0 * (i + past(i));
+        let under_side = |i: f64| 3.0 * i + (16.0 - i) * past(i);
+        // (the rib's corner and size, the picked edges behind and beside it, what lies under it)
+        let back = (
+            ([28.0, 3.0, 20.0], [6.0, 27.0, 5.0]),
+            [[14.0, 30.0], [37.0, 30.0], [40.0, 15.0]],
+            &under_back as &dyn Fn(f64) -> f64,
+        );
+        let side = (
+            ([24.0, 3.0, 20.0], [16.0, 3.0, 5.0]),
+            [[20.0, 30.0], [40.0, 1.5], [40.0, 18.0]],
+            &under_side as &dyn Fn(f64) -> f64,
+        );
+        let steps = 20_000_u32;
+        for ((rib, others, under), kind) in [
+            (back, Blend::Chamfer),
+            (back, Blend::Round),
+            (side, Blend::Round),
+        ] {
+            let at = format!("{kind:?}, the rib at {:?}", rib.0);
+            let plate = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+            let rib = make_box(rib.0, rib.1).unwrap();
+            let b = boolean(plate, rib, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let edges: Vec<usize> = [[20.0, 0.0], [0.0, 15.0]]
+                .iter()
+                .chain(&others)
+                .map(|&[x, y]| edge_at(&b, [x, y, 20.0]))
+                .collect();
+            let last_try = BlendOptions {
+                square_wall_runs: true,
+                ..BlendOptions::default()
+            };
+            let sizes = vec![4.0; edges.len()];
+            blend_with(&b, kind, &edges, &sizes, &[], Corners::Filled, last_try)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+            // (the round's depth goes as `4 (1 - sin a)` where it is `4 (1 - cos a)` wide)
+            let mut expect = 0.0;
+            for n in 0..steps {
+                let part = (f64::from(n) + 0.5) / f64::from(steps);
+                let angle = part * std::f64::consts::FRAC_PI_2;
+                let (wide, deep) = if kind == Blend::Round {
+                    let deep = 4.0 * angle.cos() * std::f64::consts::FRAC_PI_2;
+                    (4.0 * (1.0 - angle.cos()), deep)
+                } else {
+                    (4.0 * part, 4.0)
+                };
+                expect += (rim(wide) - under(wide)) * deep / f64::from(steps);
+            }
+            let got = before - volume(&b);
+            assert!(rel(got, expect) < 1e-7, "{at}: took {got}, not {expect}");
+        }
+    }
+
     /// A flat arm x 0..20, y -6.3..6.3 running into a round hub of radius 7 about the z axis
     /// (its top at z = 8.5), both on a plate, the arm's top `step` above the hub's. Over the hub
     /// (x up to `sqrt(7^2 - 6.3^2)` = 3.05 on the arm's sides) an arm's side is only `step`
