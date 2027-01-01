@@ -147,6 +147,31 @@ fn the_bore_splits_along_its_seam_and_joins_again() {
     assert_eq!(whole[0].1, bore());
 }
 
+/// A stroke that misses one triangle inside what it takes, or catches one apart from it, leaves no
+/// piece of one triangle; one triangle by itself can still be taken.
+#[test]
+fn a_stroke_leaves_no_triangle_alone() {
+    let soup = plate(10.0);
+    let found = read(&soup, &[]).unwrap();
+    let all: std::collections::BTreeSet<u32> = bore().into_iter().collect();
+    let strip: Vec<u32> = (0..20).collect();
+    let missed: Vec<u32> = strip.iter().copied().filter(|t| *t != 9).collect();
+    let mut chosen = missed.iter().copied().collect();
+    found.without_strays(&mut chosen, &missed);
+    assert_eq!(chosen.iter().copied().collect::<Vec<_>>(), strip, "the hole is filled");
+    // Taken away from the whole bore, the one left behind goes too.
+    let mut chosen = &all - &missed.iter().copied().collect();
+    found.without_strays(&mut chosen, &missed);
+    assert!(!chosen.contains(&9) && chosen.len() == all.len() - strip.len(), "{}", chosen.len());
+    let caught: Vec<u32> = (0..10).chain([11]).collect();
+    let mut chosen = caught.iter().copied().collect();
+    found.without_strays(&mut chosen, &caught);
+    assert_eq!(chosen.into_iter().collect::<Vec<_>>(), (0..=10).collect::<Vec<_>>(), "one piece up to the border");
+    let mut alone = [9].into();
+    found.without_strays(&mut alone, &[9]);
+    assert_eq!(alone, [9].into());
+}
+
 #[test]
 fn a_join_no_surface_holds_is_refused_and_says_what_it_loses() {
     let soup = plate(10.0);
@@ -245,7 +270,7 @@ fn touching_planes_join_only_when_they_are_one() {
     let r = read(&soup, &[]).unwrap();
     assert_eq!(r.brep.surface_faces(), 7);
     let refused = read(&soup, &[edit(vec![10, 11, 12, 13], Wanted::Fit)]).err().unwrap();
-    assert!(refused.contains("30.0°") && refused.contains("choose cylinder"), "{refused}");
+    assert!(refused.contains("30.0°") && refused.contains("a cylinder runs through their corners"), "{refused}");
     // Asked for by name, the round that cuts the ridge off is made, and says by how much.
     let round = read(&soup, &[edit(vec![10, 11, 12, 13], Wanted::On(Kind::Cylinder))]).unwrap();
     let ridge = round.groups.groups.iter().find(|g| g.edited).unwrap().deviation.unwrap();

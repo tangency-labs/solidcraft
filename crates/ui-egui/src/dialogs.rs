@@ -19223,7 +19223,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             d
         }
         // By the Standard method a conversion keeps its own editor: it saves how it was made of parts apart.
-        FeatureKind::MeshConvert { body, tolerance, method: solidcraft_engine::doc::MeshConvertMethod::Reconstruct, repair, keep_mesh, groups, .. } => {
+        FeatureKind::MeshConvert {
+            body,
+            tolerance,
+            method: solidcraft_engine::doc::MeshConvertMethod::Reconstruct,
+            repair,
+            keep_mesh,
+            groups,
+            ..
+        } => {
             let mut d = start("mesh.convert")?;
             d.kind = Kind::MeshConvert { tolerance: tolerance.to_string(), method: 1, repair: *repair, replace_source: !*keep_mesh };
             if let Some(inp) = d.inputs.first_mut() {

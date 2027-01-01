@@ -6,7 +6,7 @@
 //! ones the solid is made of. Without edits it makes what `untessellator::reconstruct_watched` makes. The
 //! mirrored fitter is only called, never changed.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use crate::untessellator::brep::{self, Brep};
@@ -160,6 +160,35 @@ impl Regrouped {
     #[must_use]
     pub fn grown(&self, seed: u32, by: Grow) -> Vec<u32> {
         grown(&self.mesh, &self.groups, seed, by)
+    }
+
+    /// Puts the triangles a stroke over the mesh left alone with those around them: the `chosen` ones
+    /// with no chosen neighbour, and those with no other of their group left out beside them. A stroke
+    /// takes triangles by their middles, so it can miss or catch a long one at its border, and that one
+    /// would be a piece of its own. A triangle the stroke took by itself stays as it is.
+    pub fn without_strays(&self, chosen: &mut BTreeSet<u32>, stroke: &[u32]) {
+        let drawn: BTreeSet<usize> = stroke.iter().filter_map(|t| usize::try_from(*t).ok()).filter(|t| *t < self.mesh.count).collect();
+        let beside = |t: usize| self.mesh.adjacency.get(t).into_iter().flatten().map(|e| e.neighbor);
+        let group: HashMap<u32, usize> = self.groups.groups.iter().enumerate().flat_map(|(at, g)| g.members.iter().map(move |t| (*t, at))).collect();
+        let near: BTreeSet<usize> = drawn.iter().flat_map(|&t| beside(t).chain([t])).collect();
+        let strays: Vec<u32> = near
+            .into_iter()
+            .filter(|&t| {
+                let Ok(own) = u32::try_from(t) else { return false };
+                let taken = chosen.contains(&own);
+                let Some(of) = group.get(&own) else { return false };
+                let mut others = beside(t).filter_map(|n| u32::try_from(n).ok()).filter(|n| group.get(n) == Some(of)).peekable();
+                others.peek().is_some()
+                    && others.all(|n| chosen.contains(&n) != taken)
+                    && beside(t).any(|n| drawn.contains(&n) || beside(n).any(|m| m != t && drawn.contains(&m)))
+            })
+            .filter_map(|t| u32::try_from(t).ok())
+            .collect();
+        for t in strays {
+            if !chosen.remove(&t) {
+                chosen.insert(t);
+            }
+        }
     }
 }
 
@@ -355,7 +384,7 @@ fn one_surface(mesh: &Mesh, tris: &[usize], held: &[Surface], wanted: Wanted) ->
     if let Some((kind, middles)) = through {
         let kind = kind.name();
         return Err(format!(
-            "the chosen triangles are not {what} within {tolerance:.4} mm: a {kind} runs through their corners and is up to {middles:.4} mm off between them (the sharpest edge between them turns by {sharpest:.1}°); choose {kind} to take it"
+            "the chosen triangles are not {what} within {tolerance:.4} mm: a {kind} runs through their corners and is up to {middles:.4} mm off between them (the sharpest edge between them turns by {sharpest:.1}°); to take it, choose that kind"
         )
         .into());
     }

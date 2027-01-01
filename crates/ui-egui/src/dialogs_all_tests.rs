@@ -1924,6 +1924,26 @@ fn convert_mesh_shows_and_changes_the_triangles_behind_each_face() {
     assert_eq!(h.app.session.doc.to_json(), before);
 }
 
+/// A face cut in two leaves every other face in the colour it had, and no face in a neighbour's.
+#[test]
+fn a_split_face_group_leaves_the_others_in_their_colours() {
+    let mut h = plate_with_face_groups();
+    let before = face_groups(&h).coloured();
+    for cut in 0..before.len() {
+        groups_mut(&mut h).selected = [before[cut].0[0]].into();
+        h.step(&json!({"click":{"handle":"mesh_groups_apply"}})).unwrap();
+        until_fitted(&mut h);
+        let after = face_groups(&h).coloured();
+        assert!(after.len() > before.len(), "face {cut}");
+        for (at, face) in before.iter().enumerate().filter(|(at, _)| *at != cut) {
+            assert!(after.contains(face), "face {at} changes its colour as face {cut} is cut: {} was {}", face.0[0], face.1);
+        }
+        h.step(&json!({"click":{"handle":"mesh_groups_reset"}})).unwrap();
+        until_fitted(&mut h);
+        assert_eq!(face_groups(&h).coloured(), before);
+    }
+}
+
 /// A placed copy of the mesh is picked where it stands, and its groups are those of the mesh it is a copy of.
 #[test]
 fn face_groups_of_a_placed_mesh_are_picked_where_it_stands() {

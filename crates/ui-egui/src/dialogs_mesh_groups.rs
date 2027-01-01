@@ -241,6 +241,12 @@ impl Draft {
         groups.map(sign).collect()
     }
 
+    /// Each group's triangles and the place of its colour.
+    pub(crate) fn coloured(&self) -> Vec<(Vec<u32>, usize)> {
+        let shown = self.shown.iter();
+        shown.flat_map(|s| s.reading.groups().groups.iter().zip(&s.colours).map(|(g, c)| (g.members.clone(), *c))).collect()
+    }
+
     pub(crate) fn triangles(&self) -> usize {
         self.shown.as_ref().map_or(0, |s| s.group_of.len())
     }
@@ -343,21 +349,31 @@ fn shown(key: u64, reading: Arc<MeshReading>, digest: (String, f64), stale: bool
     Shown { key, mesh, index, group_of, colours, numbers, borders, digest, stale, reading }
 }
 
-/// A colour for each group none of its neighbours has: the one its first triangle had `before`, when that is free.
+/// A colour for each group none of its neighbours has. A group keeps the one its first triangle had
+/// `before`, and the new ones take what is left.
 fn coloured(groups: &[FaceGroup], before: Option<&Shown>) -> Vec<usize> {
-    let mut colours: Vec<usize> = Vec::with_capacity(groups.len());
-    for group in groups {
-        let near: BTreeSet<usize> = group.borders.iter().filter_map(|b| colours.get(b.group).copied()).collect();
+    let mut colours: Vec<Option<usize>> = vec![None; groups.len()];
+    let near =
+        |colours: &[Option<usize>], group: &FaceGroup| -> BTreeSet<usize> { group.borders.iter().filter_map(|b| *colours.get(b.group)?).collect() };
+    for (at, group) in groups.iter().enumerate() {
         let had = before.and_then(|b| {
             let of = b.group_of.get(*group.members.first()? as usize).copied()??;
             b.colours.get(of as usize).copied()
         });
-        // Else the first free one, starting where the group's number points, so that far groups differ too.
-        let from = colours.len() % COLOURS;
-        let free = had.into_iter().chain((0..COLOURS).map(|k| (from + k) % COLOURS)).find(|c| !near.contains(c));
-        colours.push(free.unwrap_or(from));
+        let keeps = had.filter(|c| !near(&colours, group).contains(c));
+        if let Some(own) = colours.get_mut(at) {
+            *own = keeps;
+        }
     }
-    colours
+    for (at, group) in groups.iter().enumerate() {
+        let taken = near(&colours, group);
+        if let Some(own) = colours.get_mut(at).filter(|own| own.is_none()) {
+            // Starting where the group's number points, so that far groups differ too.
+            let from = at % COLOURS;
+            *own = (0..COLOURS).map(|k| (from + k) % COLOURS).find(|c| !taken.contains(c)).or(Some(from));
+        }
+    }
+    colours.into_iter().flatten().collect()
 }
 
 fn corners(mesh: &Mesh, t: u32) -> Option<[Vec3; 3]> {
@@ -528,6 +544,11 @@ fn draw(app: &mut SolveApp, d: &Dialog) -> bool {
     true
 }
 
+/// Why the engine refuses a group, in the interface language.
+fn said(why: &str) -> String {
+    crate::i18n::tr_engine_error(why.strip_prefix("invalid input: ").unwrap_or(why))
+}
+
 /// How far a mesh is off its surface: small beside the lengths of a part, so to three figures.
 fn deviation(app: &SolveApp, mm: f64) -> String {
     let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
@@ -618,7 +639,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &mut SolveApp, d: &mut Dialo
     }
     let draft = &mut d.mesh_groups;
     if let Some((_, why)) = &draft.refused {
-        host.note([Field::warning("mesh_groups_refused", why)]);
+        host.note([Field::warning("mesh_groups_refused", &said(why))]);
     } else if let Some(changed) = draft.changed.as_deref().filter(|c| !c.is_empty()) {
         host.note([Field::hint("mesh_groups_changed", changed)]);
     }
@@ -649,7 +670,7 @@ pub(crate) fn fields(host: &mut impl ToolBody, app: &mut SolveApp, d: &mut Dialo
 fn list(host: &mut impl ToolBody, app: &mut SolveApp, d: &mut Dialog, shown: &Shown) {
     let found = shown.reading.groups();
     if shown.stale {
-        host.show([Field::warning("mesh_groups_stale", solidcraft_ui_text::tr_label(MESH_CHANGED))]);
+        host.show([Field::warning("mesh_groups_stale", &said(MESH_CHANGED))]);
     }
     let row = |(at, g): (usize, &FaceGroup)| ResultRow {
         label: format!("{}  {}", number(at, g.state), surface_label(app, g)),
@@ -696,13 +717,13 @@ fn list(host: &mut impl ToolBody, app: &mut SolveApp, d: &mut Dialog, shown: &Sh
             "mesh_groups_unassigned",
             (!found.unassigned.is_empty()).then(|| tr!("mesh_groups.unassigned", count = &found.unassigned.len().to_string())),
         ),
-        ("mesh_groups_refusal", shown.reading.refusal()),
+        ("mesh_groups_refusal", shown.reading.refusal().map(|why| said(&why))),
     ] {
         if let Some(text) = text {
             host.show([if id == "mesh_groups_refusal" { Field::warning(id, &text) } else { Field::hint(id, &text) }]);
         }
     }
-    let worst = found.worst().and_then(|g| found.groups.get(g)?.deviation);
+    let worst = found.worst().and_then(|g| found.groups.get(g)?.deviation).filter(|off| off.max > ROUNDING);
     let mut go = false;
     host.show([
         Field::action("mesh_groups_worst", tr!("mesh_groups.go_to_worst"), worst.is_some(), &mut go).with_help(tr!("mesh_groups.go_to_worst_tip"))
@@ -862,7 +883,10 @@ pub(crate) fn input(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, inside: bool
                             let window = Rect::from_two_pos(first, pos);
                             under(&shown, &frame, &inverse, proj, draft.through, |p| window.contains(p))
                         };
-                        draft.take(taken);
+                        draft.take(taken.iter().copied());
+                        if draft.by != CLICK {
+                            shown.reading.without_strays(&mut draft.selected, &taken);
+                        }
                     }
                     Event::PointerGone | Event::WindowFocused(false) => draft.trail.clear(),
                     _ => {}

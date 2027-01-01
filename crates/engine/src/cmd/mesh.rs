@@ -12,7 +12,10 @@ use super::{
     not_in_sketch,
 };
 use crate::schema::features::FeatureResult;
-use crate::schema::mesh::{MeshConvertParams, MeshGroupsParams, MeshGroupsResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult, SkippedSection};
+use crate::schema::mesh::{
+    MeshConvertParams, MeshGroupsParams, MeshGroupsResult, MeshReduceParams, MeshReduceResult, MeshSectionStackParams, MeshSectionStackResult,
+    SkippedSection,
+};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{
     EngineError, Result, Sel, Session,
@@ -498,7 +501,16 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     let result = add_feature(
         s,
         p,
-        FeatureKind::MeshConvert { body: body.clone().into(), tolerance, method, repair, keep_mesh, named_by_inputs: true, parts_apart: false, groups },
+        FeatureKind::MeshConvert {
+            body: body.clone().into(),
+            tolerance,
+            method,
+            repair,
+            keep_mesh,
+            named_by_inputs: true,
+            parts_apart: false,
+            groups,
+        },
     );
     s.active_component = active_component;
     s.active_occurrence_path = active_occurrence_path;

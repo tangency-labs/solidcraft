@@ -41,6 +41,11 @@ const WITHIN: &[&str] = &[
     "diagnostic.mesh_cut_leaves_mesh",
     "diagnostic.mesh_cut_needs_solid",
     "diagnostic.mesh_intersect_needs_solid",
+    "diagnostic.mesh_groups_pieces",
+    "diagnostic.mesh_groups_between",
+    "diagnostic.mesh_groups_across",
+    "diagnostic.mesh_groups_off",
+    "diagnostic.mesh_groups_changed",
 ];
 
 /// The engine's words before some of these messages. The translations read without them.
@@ -63,12 +68,27 @@ fn known(locale: Locale, text: &str) -> Option<String> {
             "body" | "component" => locale.given_name(value),
             // The hint carries on from the refusal, so a full stop of its own would stand twice.
             "message" => known(locale, value)?.trim_end_matches('.').to_string(),
+            "kind" | "kinds" => kinds(locale, value),
             _ => value.to_string(),
         };
         values.push((name, shown));
     }
     let values: Vec<_> = values.iter().map(|(name, shown)| (*name, shown.as_str())).collect();
     Some(format!("{}{}{}", without_lead_in(found.before), locale.format(id, &values), found.after))
+}
+
+/// The kinds of surface the engine names.
+const KINDS: &[(&str, &str)] = &[
+    ("plane", "ui.kernel_kind_plane"),
+    ("cylinder", "ui.kernel_kind_cylinder"),
+    ("cone", "ui.kernel_kind_cone"),
+    ("sphere", "ui.kernel_kind_sphere"),
+    ("torus", "ui.kernel_kind_torus"),
+    ("plane, cylinder, cone, sphere or torus", "diagnostic.mesh_groups_kinds"),
+];
+
+fn kinds(locale: Locale, words: &str) -> String {
+    KINDS.iter().find(|(engine, _)| *engine == words).map_or(words, |(_, id)| locale.text(id)).to_string()
 }
 
 /// Reduce Mesh's refusal that counts the edges at fault (`BadEdges`). The engine writes one edge and
@@ -129,6 +149,8 @@ fn find<'a>(template: &'a str, text: &'a str) -> Option<Found<'a>> {
                 let (value, rest) = point(after)?;
                 (value, rest.strip_prefix(words)?)
             }
+            "kind" | "kinds" => after.split_once(words).filter(|(value, _)| KINDS.iter().any(|(engine, _)| engine == value))?,
+            "tolerance" | "distance" | "angle" => after.split_once(words).filter(|(value, _)| value.parse::<f64>().is_ok())?,
             _ => after.split_once(words).filter(|(value, _)| is_count(value))?,
         };
         values.push((name, value));

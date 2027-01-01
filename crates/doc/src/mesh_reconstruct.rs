@@ -80,6 +80,12 @@ impl MeshReading {
     pub fn grown(&self, seed: u32, by: Grow) -> Vec<u32> {
         self.fitted.grown(seed, by)
     }
+
+    /// Puts single triangles a `stroke` over the mesh left alone in `chosen`, or out of it, with those
+    /// around them.
+    pub fn without_strays(&self, chosen: &mut std::collections::BTreeSet<u32>, stroke: &[u32]) {
+        self.fitted.without_strays(chosen, stroke);
+    }
 }
 
 /// The groups Reconstruct finds in a mesh body's triangles, repaired first when `repair` says so as the

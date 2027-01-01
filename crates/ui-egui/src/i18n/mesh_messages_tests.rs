@@ -6,7 +6,7 @@ use solidcraft_engine::Session;
 use solidcraft_engine::doc::{Document, FeatureKind, MeshData};
 use solidcraft_ui_text::{Catalog, Locale, locales, scope};
 
-use super::{ALONE, WITHIN};
+use super::{ALONE, WITHIN, own_words};
 use crate::i18n::{LocaleNames, install, tr_diagnostic, tr_engine_error};
 
 type Facet = [[f64; 3]; 3];
@@ -152,6 +152,41 @@ fn a_mesh_convert_mesh_refuses_is_described_in_the_interface_language() {
         println!("{what}, {method}: {english}");
         assert_german(&english, &german);
     }
+}
+
+#[test]
+fn face_groups_a_mesh_cannot_have_are_described_in_the_interface_language() {
+    install();
+    let mut s = mesh_design("Mesh", &box_facets([0.; 3], [10.; 3]));
+    let mut wants = |runs: Value, becomes: &str| {
+        let groups = json!({"edits": [{"triangles": runs, "as": becomes}]});
+        refused(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "groups": groups}))
+    };
+    let pieces = wants(json!([[0, 3]]), "fit");
+    assert_german(&pieces, "Die gewählten Dreiecke sind 2 Stücke ohne gemeinsame Kante. Eine Fläche braucht ein zusammenhängendes Stück.");
+    // The bottom and a side of the cube, over their edge.
+    let german = |english: &str| {
+        let _scope = scope("de");
+        tr_engine_error(english)
+    };
+    let over = wants(json!([[0, 1], [4, 5]]), "plane");
+    println!("{over}");
+    let over = german(&over);
+    println!("{over}");
+    let said = over.strip_prefix(
+        "Die gewählten Dreiecke liegen nicht innerhalb von 0.0500 mm auf einer gemeinsamen Fläche (Ebene). Am nächsten kommt: Ebene, Abweichung bis ",
+    );
+    assert!(said.is_some_and(|rest| rest.ends_with(" mm. Die schärfste Kante zwischen ihnen knickt um 90.0° ab.")), "{over}");
+    let round = wants(json!([[0, 1], [4, 5]]), "fit");
+    println!("{round}");
+    let round = german(&round);
+    assert!(round.contains("(Ebene, Zylinder, Kegel, Kugel oder Torus)") && round.contains("90.0° ab."), "{round}");
+    let across = "the chosen triangles are not on one plane: their corners are within 0.0500 mm of a cone, but they do not lie along it (the sharpest edge between them turns by 80.0°)";
+    assert!(german(across).starts_with("Die gewählten Dreiecke liegen nicht auf einer gemeinsamen Fläche (Ebene)."), "{}", german(across));
+    assert_german(
+        solidcraft_engine::doc::mesh_reconstruct::MESH_CHANGED,
+        "Das Netz hat sich geändert, seit seine Flächengruppen bearbeitet wurden. Die Nummern der Dreiecke meinen jetzt andere. Die Umwandlung bearbeiten und die Dreiecke neu gruppieren oder die Gruppen zurücksetzen.",
+    );
 }
 
 #[test]
@@ -333,13 +368,22 @@ fn every_message_is_found_and_shown_in_every_language() {
     let english = Locale::for_language("en");
     let values = [("body", "Mesh"), ("component", "Halter"), ("start", "[1.5, 0.0, 0.0]"), ("end", "[0.0, 2.5, 0.0]")]
         .into_iter()
-        .chain(["open", "crowded", "flipped", "target", "original", "achieved", "count"].map(|name| (name, "37")));
+        .chain(["open", "crowded", "flipped", "target", "original", "achieved", "count"].map(|name| (name, "37")))
+        .chain([("tolerance", "0.0500"), ("distance", "1.2500"), ("angle", "30.0")]);
     let values: Vec<_> = values.collect();
+    let with_kinds = |kind, kinds| [&values[..], &[("kind", kind), ("kinds", kinds)]].concat();
+    let in_english = with_kinds("torus", "plane, cylinder, cone, sphere or torus");
     for catalog in locales().iter().filter(|catalog| !catalog.id.starts_with("en")) {
         let (language, locale) = (catalog.id, Locale::new(catalog));
+        let values = with_kinds(locale.text("ui.kernel_kind_torus"), locale.text("diagnostic.mesh_groups_kinds"));
         // The hint is checked below, with a refusal in it.
         for id in ALONE.iter().chain(WITHIN).filter(|id| **id != "diagnostic.mesh_repair_first") {
-            let (said, expected) = (english.format(id, &values), locale.format(id, &values));
+            // A new message waits for the languages a change need not bring, and shows in English there.
+            let required = ["ar", "de", "he", "ja", "ko", "vi", "zh"].contains(&language);
+            if !required && id.starts_with("diagnostic.mesh_groups_") && own_words(locale, id).is_none() {
+                continue;
+            }
+            let (said, expected) = (english.format(id, &in_english), locale.format(id, &values));
             assert_ne!(said, expected, "{language} has no {id}");
             assert_eq!(locale.diagnostic(&said), expected, "{language} {id}");
         }

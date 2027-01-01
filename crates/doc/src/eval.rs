@@ -46986,7 +46986,8 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("activate the mesh body's component before converting it".into()));
             }
             let (positions, triangles) = source.body.triangle_mesh().ok_or_else(|| DocError::Invalid("select a mesh body".into()))?;
-            let inputs = crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair, groups.as_ref().map_or(&[][..], |g| &g.edits));
+            let inputs =
+                crate::lineage::MeshInputs::of_conversion(source, tolerance, *method, *repair, groups.as_ref().map_or(&[][..], |g| &g.edits));
             // Repair first, when asked, then convert the repaired mesh by either method. The mesh as
             // given is only borrowed, for the Standard method to fall back on.
             let given = (positions, triangles);
@@ -47053,7 +47054,8 @@ fn eval_feature_kind(
                         Some(groups) => crate::mesh_reconstruct::edits_of(groups, positions, triangles).map_err(DocError::from)?,
                         None => &[],
                     };
-                    let reading = crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance, edits).map_err(DocError::from).map_err(open_hint)?;
+                    let reading =
+                        crate::mesh_reconstruct::reconstruct(positions, triangles, tolerance, edits).map_err(DocError::from).map_err(open_hint)?;
                     let made = reading.made()?;
                     // Those left as facets on purpose are no news.
                     let facet_faces = made.facet_faces.saturating_sub(reading.facets_by_hand());
