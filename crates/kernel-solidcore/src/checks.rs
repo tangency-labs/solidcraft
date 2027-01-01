@@ -168,6 +168,9 @@ pub fn patch_edges_with(at: &[Vec3], spec: &crate::PatchSpec) -> Result<()> {
     if spec.edges.len() > 10_000 || spec.edges.iter().any(|(p, _)| !p.is_finite()) {
         return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their continuity".into()));
     }
+    if spec.mirrors.len() > 10_000 || spec.mirrors.iter().any(|(p, _)| !p.is_finite()) {
+        return Err(KernelError::Invalid("pick at most 10000 edges, each by a finite point, for their mirror plane".into()));
+    }
     if spec.points.len() > MAX_FILL_POINTS || spec.points.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("a patch passes through at most {MAX_FILL_POINTS} finite points")));
     }

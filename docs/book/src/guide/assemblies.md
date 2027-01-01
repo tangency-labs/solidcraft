@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -209,7 +211,9 @@ into a design of its own: its sketches, features, bodies, subcomponents and the 
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
-of its own bodies. Components whose own history builds the same bodies are offered to
+of its own bodies. The new file has its annotations, notes and named selections too, and its
+subcomponents' go there with them. What a subcomponent's annotation plane has on another part stays, on a
+plane of the design's own. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
@@ -551,9 +555,11 @@ outer one is held.
 The drive says so: `joint.drive` answers `moved: false` with a `reason` and the `unconnected`
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
-`floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves. A joint on a part that isn't placed now, because the active
-configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
+`floating`. `inspect.sweep_clearance`, `joint.sweep` and `joint.find_limits` refuse such a joint with
+the same reason, as they would only measure parts that stand still. Ground a part of the chain, or
+join it to a grounded part (a rigid as-built joint keeps it where it is), and it moves. A joint on a
+part that isn't placed now, because the active configuration suppresses the part, is listed with
+`inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
 hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
@@ -693,11 +699,10 @@ and the point `at` which they touch, or `"loop"` where a closed loop can no long
 `"limit"`), and with `report_gaps` the nearest gap at every sample and the nearest each part came
 to another (`min_gap`). The samples are fine enough that no part passes through another between
 two (or `step` apart), and the first contact is bisected until no part moves more than `refine`
-(0.01 mm by default) across it. The sweep measures solid gaps within a fixed allowance per pair
-at each position. If the solid search runs out of work, it uses the distance between the pair's
-contact triangles at that position. `gap_method` is `"mesh"` if any pair used that distance
-and `"brep"` for solid gaps alone. `gap_tolerance_mm` gives the largest gap error allowance,
-including both bodies' tessellation tolerances when their triangles were used. Pairs
+(0.01 mm by default) across it. The sweep measures gaps on the solids
+(`gap_method` is `"brep"`). A pair whose gap takes too long to settle to the last digit is
+measured to about a thousandth of its bodies' size for the rest of the sweep. `gap_tolerance_mm`
+gives the largest gap error allowance. Pairs
 already touching at `from`, such as parts joined face to face or a door resting on its frame, are
 listed in `touching_at_start` and stop the sweep only once they pass into each other, deeper than
 they start. Of those, a part that only turns about its own axis of revolution, such as a shaft in
@@ -947,7 +952,7 @@ with its components.
   moves the whole occurrence. You cannot join two components of one rigid occurrence.
 - A **flexible** occurrence (**Make Flexible**, `component.link_mode {component, occurrence,
   flexible: true}`) has the joints of the linked design as joints of this design. **Drive
-  Joints** and motion studies then move its components. Each flexible occurrence has its own
+  Joints**, **Animate Joint** and motion studies then move its components. Each flexible occurrence has its own
   pose. For example, two occurrences of one gas strut can have different lengths. **Make
   Rigid** removes the joints and shows the saved pose again. It does not need the file of the
   linked design.
@@ -1221,7 +1226,9 @@ are rows of their own, so it weighs its own bodies, except a folded part (its ro
 one (all it holds) and an inseparable one (all but its purchased parts). A reference placement adds
 nothing. Every part is measured for it, once per definition, so it takes longer. It is `null` when nothing
 in the part has a body, a body can't be measured, or the definitions sharing the row's part number weigh
-differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). `path` writes them to a `.csv` file
+differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). A body
+without a usable physical material and without a mass of its own (`body.mass`) is weighed at the default density.
+`warnings` says so and names the first three such bodies; a new drawing prints no mass for them. A `material` typed in as a part property is text and gives no density. `path` writes them to a `.csv` file
 (the columns item, part_number, description, revision, count, definition, material, quantity and finish (a column added later goes last, so the others keep their places), every field
 quoted, and a field that a spreadsheet would run as a formula written with a `'` before it so the
 spreadsheet shows it as text; children follow their row) or a `.json` file. A formula field is one that
@@ -1311,7 +1318,7 @@ hole with its threads modelled — are not found.
 ## Finding things in the browser
 
 The magnifier in the Browser panel's header (or Ctrl+F with the pointer over the browser, unless you gave Ctrl+F to a command) opens a
-search box in the header, in place of the panel's title. The box holds the magnifier, the field, a filter and **×**. It finds components, bodies, sketches, joints, and construction planes, axes and points by name. It finds the text anywhere in a name,
+search box in the header, in place of the panel's title. The box holds the magnifier, the field, a filter and **×**. It finds components, bodies, sketches, joints, and construction planes, axes and points by name, and welds and their symbols by number, label or type. It finds the text anywhere in a name,
 ignoring case. With `*` (any text) or `?` (any one character) in it, the whole name must match:
 `*:1` finds every first instance. Each placement of a component is found on its own, so a bolt
 placed six times is listed six times, each under the components that hold it.
