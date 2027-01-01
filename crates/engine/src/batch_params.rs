@@ -29,6 +29,31 @@ fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// Whether `id` is on the strict positive list of commands whose rebuilds `coalesce_edits` may
+/// defer to the next deferrable edit (`parameters.change`, `timeline.edit`, `timeline.delete`).
+/// Everything else (reads, measures, inspections, picks, feature creation, sketch commands,
+/// renames, checkpoints…) forces an immediate rebuild before it runs, but for a run of sketch
+/// moves ([`evaluate_together`]).
+pub fn is_coalesced_edit_command(id: Option<&str>) -> bool {
+    id.and_then(crate::find_command).is_some_and(|spec| matches!(spec.id, "parameters.change" | "timeline.edit" | "timeline.delete"))
+}
+
+/// Whether a batch's step leaves the design for the one after it (each its command and parameters)
+/// to evaluate: the two are edits of one run ([`evaluate_together`]), or with `coalesce_edits` both
+/// are on the strict positive list ([`is_coalesced_edit_command`]).
+pub fn defers_to_next(step: (&str, &Value), next: (&str, &Value), coalesce_edits: bool) -> bool {
+    evaluate_together(step, next) || (coalesce_edits && [step, next].iter().all(|(id, _)| is_coalesced_edit_command(Some(id))))
+}
+
+/// [`defers_to_next`] for step `i` of `steps` and step `i + 1`.
+pub fn defers_to_next_edit(steps: &[Value], i: usize, coalesce_edits: bool) -> bool {
+    let edit = |i: usize| {
+        let step = steps.get(i)?;
+        Some((command(step)?, step.get("params").unwrap_or(&Value::Null)))
+    };
+    edit(i).zip(edit(i + 1)).is_some_and(|(step, next)| defers_to_next(step, next, coalesce_edits))
+}
+
 /// The edits a batch evaluates once for a run of them ([`crate::Session::set_defer_edit_refreshes`]).
 #[derive(Clone, Copy, PartialEq)]
 enum EditRun {
@@ -115,6 +140,50 @@ pub fn plan(steps: &[Value], coalesce: bool) -> Vec<BatchRun> {
 /// The combined step: `parameters.change {changes}`.
 pub fn combined_params(changes: &Map<String, Value>) -> Value {
     json!({"changes": changes})
+}
+
+/// Walk `steps` under [`plan`] for an off-thread computed batch: a coalesced `parameters.change`
+/// run falls back to its individual steps on error so the failing step is named. Returns the
+/// first failing `(index, raw_command, error)`. A batch in place has a loop of its own, which can
+/// leave a run of edits to one rebuild (`coalesce_edits`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_planned<C, T>(
+    ctx: &mut C,
+    steps: &[Value],
+    coalesce: bool,
+    mut on_step_start: impl FnMut(&mut C, usize),
+    mut run_combined: impl FnMut(&mut C, &[usize], &Map<String, Value>) -> Result<T, ()>,
+    mut on_combined: impl FnMut(&mut C, &[usize], T),
+    mut run_step: impl FnMut(&mut C, usize, Option<&str>, &Value) -> Result<T, String>,
+    mut on_step: impl FnMut(&mut C, usize, T),
+) -> Option<(usize, Option<String>, String)> {
+    for run_of in plan(steps, coalesce) {
+        let singles = match run_of {
+            BatchRun::Step(i) => vec![i],
+            BatchRun::Params { steps: indices, changes } => {
+                if let Some(&first) = indices.first() {
+                    on_step_start(ctx, first);
+                }
+                match run_combined(ctx, &indices, &changes) {
+                    Ok(done) => {
+                        on_combined(ctx, &indices, done);
+                        continue;
+                    }
+                    Err(()) => indices,
+                }
+            }
+        };
+        for i in singles {
+            on_step_start(ctx, i);
+            let Some(step) = steps.get(i) else { continue };
+            let cmd_raw = command(step);
+            match run_step(ctx, i, cmd_raw, step) {
+                Ok(done) => on_step(ctx, i, done),
+                Err(err) => return Some((i, cmd_raw.map(str::to_owned), err)),
+            }
+        }
+    }
+    None
 }
 
 /// Each step's result from the combined step's `result`: what it set, the value now, and what
@@ -254,5 +323,30 @@ mod tests {
         lost["lost_with_copies"] = json!([{"sketch": "Holes", "constraint": "k9", "type": "Coincident"}]);
         let rows = step_results(&steps, &[0, 1], &lost);
         assert!(rows.iter().all(|r| r["lost_with_copies"] == lost["lost_with_copies"]), "{rows:?}");
+    }
+
+    #[test]
+    fn coalesce_edits_positive_list_defers_only_allowed_commands() {
+        let steps = vec![
+            json!({"command": "parameters.change", "params": {"name": "a", "expression": "10"}}),
+            json!({"command": "timeline.edit", "params": {"feature": 1, "set": {"height": "12"}}}),
+            json!({"command": "timeline.delete", "params": {"feature": 2}}),
+            json!({"command": "inspect.measure", "params": {}}),
+            json!({"command": "parameters.add", "params": {"name": "b", "expression": "5"}}),
+            json!({"command": "timeline.rename", "params": {"feature": 1, "name": "Renamed"}}),
+            json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}),
+            json!({"command": "sketch.line", "params": {"from": [0, 0], "to": [1, 0]}}),
+            json!({"command": "selection.delete", "params": {}}),
+        ];
+        // With coalesce_edits: true, consecutive positive-list edits defer up to the first reading.
+        assert!(defers_to_next_edit(&steps, 0, true));
+        assert!(defers_to_next_edit(&steps, 1, true));
+        assert!(!defers_to_next_edit(&steps, 2, true), "must rebuild before inspect.measure");
+        for i in 3..steps.len() {
+            assert!(!defers_to_next_edit(&steps, i, true), "step {i} must not defer");
+        }
+        // With coalesce_edits: false (default), param -> edit does not defer.
+        assert!(!defers_to_next_edit(&steps, 0, false));
+        assert!(!defers_to_next_edit(&steps, 1, false));
     }
 }

@@ -5314,6 +5314,98 @@ fn product_preview_signature_follows_what_the_preview_shows() {
     assert_ne!(preview_signature(&mut h.app), painted, "a geometry edit");
 }
 
+/// Two plates in a T, a 4 mm fillet along one side.
+fn weld_a_tee(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":100,"width":60,"height":8,"corner":[-50,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+    h.app.run("solid.box", json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let face = |name: &str, n: [f64; 3], p: [f64; 3]| {
+        let body = &state.body(name).unwrap().body;
+        let index =
+            (0..body.face_count()).find(|&f| body.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9)).unwrap();
+        json!({"face":p,"body":name,"index":index})
+    };
+    let line = [face("Plate", [0.0, 0.0, 1.0], [0.0, -20.0, 0.0]), face("Stem", [0.0, -1.0, 0.0], [0.0, -4.0, 20.0])];
+    h.app.run("weld.create", json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":line}})).unwrap();
+}
+
+/// W74: the preview's scene has the shown welds' beads, and is extracted again when they are hidden
+/// or get another colour (neither moves the session's revision or its model).
+#[test]
+fn product_preview_signature_follows_the_welds_beads() {
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let shown = preview_signature(&mut h.app);
+    assert_eq!(preview_signature(&mut h.app), shown, "nothing changed");
+    assert!(product_scene(&h.app).unwrap().meshes.len() > 2, "the bead is drawn");
+    h.app.session.set_welds_folder_hidden(true);
+    assert_ne!(preview_signature(&mut h.app), shown, "the welds hidden");
+    assert_eq!(product_scene(&h.app).unwrap().meshes.len(), 2);
+    h.app.session.set_welds_folder_hidden(false);
+    assert_eq!(preview_signature(&mut h.app), shown, "shown again: the same beads");
+    h.app.preferences.weld_bead_colour = Some([200, 30, 30]);
+    assert_ne!(preview_signature(&mut h.app), shown, "another colour");
+    assert!(h.app.render_workspace.beads == shown_beads(&h.app), "what the live picture and the thumbnails compare");
+}
+
+/// W74: a shot's thumbnail takes 262,144 triangles. With a bead that brings one more it is drawn of the
+/// parts alone; parts over the limit themselves have none, as before.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_thumbnail_leaves_out_welds_that_do_not_fit() {
+    use solidcraft_engine::render::job::{CancelToken, ImageRequest, ImageTask};
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let beads = shown_beads(&h.app);
+    let fits = product_scene(&h.app).unwrap();
+    let request = ImageRequest {
+        studio_weights: None,
+        camera: h.app.cam,
+        width: 104,
+        height: 60,
+        background: [255; 3],
+        transparent_background: false,
+        integrator: Default::default(),
+        raytrace: None,
+        environment: None,
+        textures: None,
+    };
+    let filled = |body: usize| {
+        let mut scene = fits.clone();
+        let mut mesh = (*scene.meshes[body].mesh).clone();
+        mesh.triangles = mesh.triangles.iter().copied().cycle().take(262_145).collect();
+        mesh.tri_face = mesh.tri_face.iter().copied().cycle().take(262_145).collect();
+        scene.meshes[body].mesh = Arc::new(mesh);
+        scene
+    };
+    let cancel = CancelToken::default();
+    let drawn = |scene: &ProductScene| thumbnails::image_task(scene.clone(), &beads, request.clone(), &cancel).is_some();
+    assert!(drawn(&fits));
+    let bead = filled(fits.meshes.len() - 1);
+    assert!(ImageTask::new(bead.clone(), request.clone(), cancel.clone()).is_err(), "over the limit with the bead");
+    assert!(drawn(&bead), "the parts are drawn");
+    assert!(!drawn(&filled(0)));
+}
+
+/// W74: a preview whose budget takes the parts but not the welds' beads with them draws the parts, and
+/// says so; one that does not take the parts is refused as before.
+#[test]
+fn product_preview_leaves_out_welds_its_budget_does_not_take() {
+    let mut h = Harness::new();
+    weld_a_tee(&mut h);
+    let _ = preview_signature(&mut h.app);
+    let all = product_scene(&h.app).unwrap();
+    let mut parts = all.clone();
+    assert!(shown_beads(&h.app).take_out(&mut parts));
+    let need = |scene: &ProductScene| preview_upload_plan(scene, usize::MAX).unwrap().bytes().unwrap() as u64;
+    let state = &mut h.app.render_workspace;
+    state.prepare_preview((1, 1, 1, need(&all)), || Ok((all.clone(), Vec::new()))).unwrap();
+    assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (all.meshes.len(), Some(false)));
+    state.prepare_preview((1, 1, 1, need(&parts)), || Ok((all.clone(), Vec::new()))).unwrap();
+    assert_eq!((state.scene.as_ref().unwrap().meshes.len(), state.preview_left_out), (2, Some(true)));
+    assert!(state.prepare_preview((1, 1, 1, need(&parts) - 1), || Ok((all.clone(), Vec::new()))).is_err());
+}
+
 #[test]
 fn refused_product_capture_is_cached_until_identity_changes_or_explicit_retry() {
     let mut h = Harness::new();
@@ -8456,6 +8548,25 @@ fn render_results_compare_fixture() -> (Harness, solidcraft_engine::render::job:
     h.app.render_workspace.view.job_shot = Some("Hero".into());
     cache_render_images(&mut h.app, &h.ctx);
     (h, first, second)
+}
+
+/// Follow-up to #43604: the model's view is hidden behind the result, so it does not turn there.
+#[test]
+fn the_roll_commands_and_level_view_leave_the_view_behind_a_result() {
+    let mut h = output_viewer_fixture();
+    completed_preview(&mut h, [20, 40, 60]);
+    h.app.run("render.result.select", json!({"index":0})).unwrap();
+    assert!(result_active(&h.app));
+    h.app.pending_fit = None;
+    h.app.cancel_view_animation();
+    h.app.cam.roll = 0.5;
+    let camera = h.app.cam;
+    for id in ["view.roll_left", "view.roll_right", "view.level"] {
+        h.app.start(id);
+        assert!(h.app.cam_anim.is_none(), "{id}");
+        assert_eq!(h.app.cam, camera, "{id}");
+        assert!(result_active(&h.app), "{id}");
+    }
 }
 
 #[test]
@@ -17283,4 +17394,35 @@ fn frame_chips_use_smaller_free_regions_and_hide_only_what_does_not_fit() {
     let short = chips(size.width() + 2.0, size.height() + 2.0);
     assert!(short.0.is_some() && short.1.is_none());
     assert_eq!(chips(10.0, 10.0), (None, None));
+}
+
+#[test]
+fn render_workspace_decal_gpu_images_include_face_decals_only() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+
+    let mut png_bytes = Vec::new();
+    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([220, 40, 40, 255]));
+    img.write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png).unwrap();
+    let png_path = std::env::temp_dir().join(format!("solidcraft-ui-decal-{}.png", std::process::id()));
+    std::fs::write(&png_path, &png_bytes).unwrap();
+    let png_str = png_path.to_string_lossy().into_owned();
+
+    // Reference canvas on XY plane stays out of Render workspace decal quads.
+    h.app.run("canvas.insert", json!({"path": png_str, "plane": "XY", "width": 12, "name": "Ref"})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+
+    // Face decal appears in Render workspace decal quads.
+    h.app.run("canvas.decal", json!({"path": png_str, "face": [15, 15, 10], "width": 10, "name": "Logo"})).unwrap();
+    let decals = crate::ref_images::decal_gpu_images(&h.app);
+    assert_eq!(decals.len(), 1);
+    assert_eq!(decals[0].size, [4, 4]);
+
+    // Hiding the decal or its host body removes it from the Render preview quads.
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
+    h.app.run("canvas.edit", json!({"canvas": "Logo", "visible": true})).unwrap();
+    assert_eq!(crate::ref_images::decal_gpu_images(&h.app).len(), 1);
+    h.app.run("browser.visibility", json!({"items": ["Box"], "visible": false})).unwrap();
+    assert!(crate::ref_images::decal_gpu_images(&h.app).is_empty());
 }

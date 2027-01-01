@@ -15,6 +15,7 @@
 //! before the first one whose tag differs.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -225,9 +226,35 @@ pub fn mark_family(family: Family) {
 }
 
 /// Marks `used` on this thread: the families work on a helper thread used, taken there with
-/// [`take_used`], so the evaluation that handed it the work names them too.
-pub fn mark_used(used: Used) {
+/// [`take_used`] ([`Shared`]).
+fn mark_used(used: Used) {
     USED.with(|u| u.set(u.get() | used.0));
+}
+
+/// The families that work shared out over several threads used, for the thread that shared it out
+/// ([`crate::map_on_threads`]).
+#[derive(Default)]
+pub(crate) struct Shared(AtomicU8);
+
+impl Shared {
+    /// Runs `work` on this thread and keeps the families it used here, also where it panics. The
+    /// families this thread had marked before stay marked on it.
+    pub(crate) fn keep<R>(&self, work: impl FnOnce() -> R) -> R {
+        struct Keep<'a>(&'a Shared, Used);
+        impl Drop for Keep<'_> {
+            fn drop(&mut self) {
+                self.0.0.fetch_or(take_used().0, Ordering::Relaxed);
+                mark_used(self.1);
+            }
+        }
+        let _keep = Keep(self, take_used());
+        work()
+    }
+
+    /// Marks what was kept on this thread, once the work is done.
+    pub(crate) fn land(self) {
+        mark_used(Used(self.0.into_inner()));
+    }
 }
 
 /// The families used on this thread since the last call, and starts over.

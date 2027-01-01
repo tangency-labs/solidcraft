@@ -1,6 +1,7 @@
 //! Notes: text anchored to a point in model space, drawn in the viewport as a small
 //! screen-facing callout (#1631). Personal design documentation — reminders, decisions,
-//! warnings — saved with the design, not collaboration.
+//! warnings — saved with the design, not collaboration. A note marked as part of the requirements
+//! (#36559) is instead an instruction for whoever makes the part; every other note stays personal.
 //!
 //! A note belongs to a component (0, the root, for one saved before components had notes), and a
 //! note written in Annotate mode lies on that mode's annotation plane (RFC 0025, §4.1): it is
@@ -33,6 +34,10 @@ pub struct Note {
     /// The annotation plane it lies on, one of its component's, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Part of the requirements: an instruction for whoever makes or checks the part. Off for a
+    /// personal note, and for every note saved before notes had this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requirement: bool,
     /// The colour its callout is filled with; without one it has the panel's.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "read_color")]
     pub color: Option<NoteColor>,
@@ -118,6 +123,7 @@ mod tests {
             hidden: false,
             component: 0,
             plane: None,
+            requirement: false,
             color: None,
         }
     }
@@ -133,6 +139,7 @@ mod tests {
             hidden: true,
             component: 3,
             plane: Some(7),
+            requirement: true,
             color: Some(NoteColor::Green),
         });
         let json = serde_json::to_string(&doc).unwrap();
@@ -140,6 +147,7 @@ mod tests {
         assert_eq!(back, doc);
         assert_eq!(back.notes.len(), 2);
         assert!(back.notes[1].hidden);
+        assert_eq!((back.notes[0].requirement, back.notes[1].requirement), (false, true));
         assert_eq!((back.notes[1].component, back.notes[1].plane), (3, Some(7)));
         assert_eq!((back.notes[0].color, back.notes[1].color), (None, Some(NoteColor::Green)));
     }
@@ -178,6 +186,18 @@ mod tests {
         assert!(saved.get("hidden").is_none(), "a shown note saves as before");
         assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
+    }
+
+    /// #36559: a note is personal unless it says otherwise, and a personal one saves exactly the
+    /// fields it always did.
+    #[test]
+    fn a_note_is_part_of_the_requirements_only_when_it_says_so() {
+        let old = r#"{"id":1,"anchor":[1.0,2.0,3.0],"text":"Remember this"}"#;
+        let loaded: Note = serde_json::from_str(old).unwrap();
+        assert!(!loaded.requirement, "a note saved before is personal");
+        assert_eq!(serde_json::to_string(&loaded).unwrap(), old, "and saves as it did");
+        let required = Note { requirement: true, ..loaded };
+        assert_eq!(serde_json::to_string(&required).unwrap(), r#"{"id":1,"anchor":[1.0,2.0,3.0],"text":"Remember this","requirement":true}"#);
     }
 
     #[test]

@@ -779,6 +779,40 @@ fn the_section_status_keeps_clear_of_a_navigation_bar_at_the_top() {
     assert!(pill.top() < bar.bottom(), "the status stays at the top: {pill:?} {bar:?}");
 }
 
+/// In a small window the Section status stands beside the Browser, not over the button that collapses it
+/// (#44905). Where there is room it stays where it is without the Browser.
+#[test]
+fn the_section_status_keeps_clear_of_the_browser() {
+    let pill_and_browser = |width: u32, height: u32, browser: bool| {
+        let mut h = box_in_view();
+        h.app.ui.show_browser = browser;
+        h.call("ui.resize", json!({"width": width, "height": height}));
+        h.app.run("inspect.section", json!({"plane": "XZ", "offset": -20})).unwrap();
+        h.frames(4);
+        (crate::scenario::rect_of("viewport_status:row").unwrap(), crate::shell::side_panels(&h.app))
+    };
+    let (pill, browser) = pill_and_browser(800, 600, true);
+    let [browser] = browser[..] else { panic!("the Browser stands beside the view: {browser:?}") };
+    assert!(pill.left() > browser.right() && pill.right() <= 800.0, "status {pill:?}, Browser {browser:?}");
+    let (with, browser) = pill_and_browser(1600, 900, true);
+    assert_eq!(browser.len(), 1);
+    assert_eq!(with, pill_and_browser(1600, 900, false).0, "with room for both it stays in the middle");
+}
+
+/// Statuses that leave a panel on the left move towards one on the right: they end up between both, and
+/// a window with no room between them keeps them where they were (#44905).
+#[test]
+fn statuses_stand_between_the_panels_of_both_sides() {
+    let rect = |x0: f32, x1: f32| egui::Rect::from_min_max(egui::pos2(x0, 0.0), egui::pos2(x1, 500.0));
+    let (free, left, right) = (rect(0.0, 800.0), rect(0.0, 330.0), rect(600.0, 800.0));
+    for panels in [[left, right], [right, left]] {
+        let room = crate::viewport_status::beside_panels(free, 100.0, &panels);
+        assert!(room.left() > left.right() && room.right() < right.left(), "{room:?}");
+    }
+    assert_eq!(crate::viewport_status::beside_panels(free, 60.0, &[rect(0.0, 300.0), rect(500.0, 800.0)]), free, "nothing is covered");
+    assert_eq!(crate::viewport_status::beside_panels(free, 100.0, &[rect(0.0, 400.0), rect(405.0, 800.0)]), free, "no room between");
+}
+
 #[test]
 fn section_ribbon_toggle_and_setting_edit_have_separate_intent_and_compatibility() {
     let mut h = harness();
@@ -2943,6 +2977,36 @@ fn editing_one_saved_slice_of_a_shown_box_keeps_only_that_slice() {
     assert_eq!(saved[0].planes[0].slice, Some(12.0));
     let sizes = h.app.session.section_box().unwrap().size();
     assert_eq!(sizes, cad_values::Vec3::new(12.0, 30.0, 20.0));
+}
+
+/// A saved box opened and saved by a plane instead is saved as the view then shows it: with the box
+/// on show its other two slices stay, in the view and in the saved section; else the plane is alone.
+#[test]
+fn a_saved_box_saved_by_a_plane_is_what_the_view_shows() {
+    for (shown, count) in [(true, 3), (false, 1)] {
+        let mut h = box_in_view();
+        h.app.run("inspect.section", json!({"box":{"min":[0,0,0],"max":[40,30,20]},"save":"Cut"})).unwrap();
+        if !shown {
+            h.app.run("inspect.section", json!({"clear":true})).unwrap();
+        }
+        crate::dialogs::edit_saved_section(&mut h.app, "Cut");
+        h.frames(3);
+        assert!(box_form(&h).0, "shown {shown}: it opens as a box");
+        h.step(&json!({"widget":"Plane"})).unwrap();
+        h.frames(3);
+        assert!(!box_form(&h).0, "shown {shown}: by a plane");
+        ok(&mut h);
+        let (view, saved) = (&h.app.session.section, &h.app.session.doc.saved_sections);
+        assert_eq!(saved.len(), 1, "shown {shown}");
+        let planes = &saved[0].planes;
+        assert_eq!((planes.len(), view.len()), (count, count), "shown {shown}: {planes:?} saved, {view:?} on show");
+        for p in planes {
+            assert!(
+                view.iter().any(|c| (c.origin - p.origin).len() < 1e-9 && (c.normal - p.normal).len() < 1e-9),
+                "shown {shown}: {p:?} of {view:?}"
+            );
+        }
+    }
 }
 
 /// The box goes around the parts selected before, keeps to their exact size, and the space moves
