@@ -10891,8 +10891,13 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *direction = *fresh;
             *face_normal = *fresh_normal;
         }
-        (Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, .. }), Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, .. })) => {
+        // Each edge's own angle and height, and the stretches it was split into, belonged to that edge.
+        (
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own, segments, .. }),
+            Kind::Sheet(crate::dialogs_sheet::Sm::Flange { own: fresh, segments: fresh_segments, .. }),
+        ) => {
             *own = fresh.clone();
+            *segments = fresh_segments.clone();
         }
         (Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook, .. }), Kind::Plastic(crate::dialogs_plastic::Pl::SnapFit { hook: fresh, .. })) => {
             *hook = *fresh;
