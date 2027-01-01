@@ -33459,6 +33459,7 @@ struct Fold {
 }
 
 impl Fold {
+    #[allow(clippy::disallowed_methods)] // closed-form oracle in test
     fn unit(&self) -> [f64; 2] {
         let length = self.across[0].hypot(self.across[1]);
         [self.across[0] / length, self.across[1] / length]
@@ -33596,6 +33597,7 @@ fn a_wall_beside_an_angled_fold_moves_out() {
 /// (#40254) The bottom and the top fold through one corner, about 4 degrees apart. The slanted
 /// wall, along (2, -5), moves in by d, which shifts it by d sqrt(29) / 5 along x at any y.
 #[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle in test
 fn a_wall_moves_in_where_bottom_and_top_fold_at_one_corner() {
     let bottom = Fold {
         across: [3.0, 1.0],
