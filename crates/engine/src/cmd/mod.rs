@@ -97,6 +97,7 @@ mod component_select;
 mod construct;
 mod construct_auto;
 mod control_net;
+mod cut_names;
 pub(crate) mod delete;
 mod design_notes;
 pub(crate) mod diagnostics;

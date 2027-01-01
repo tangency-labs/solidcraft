@@ -6704,6 +6704,7 @@ pub use face::{
     face_names_holding, named_face_spot, pin_end, round_edge_axis_at, round_end_at, round_ends_at, round_face_axis, round_face_end_near,
     single_rim_end, slot_middles, torus_flat_rim_centre,
 };
+pub(crate) use face::{names_a_side, sides_off};
 #[path = "joints_relations.rs"]
 mod relations;
 

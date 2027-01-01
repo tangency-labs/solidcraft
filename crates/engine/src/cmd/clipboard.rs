@@ -1259,6 +1259,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         t.original.clone_expressions(&parameters);
     }
     s.refresh();
+    for pasted in &made {
+        super::cut_names::follow_later_steps(s, pasted.id);
+    }
     keep_axes_with_profiles(s, &turned);
     // After that: a pasted revolve has the pieces of its copy only with its axis in place.
     name_pieces_by_target(s, &splits);

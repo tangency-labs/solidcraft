@@ -8321,8 +8321,9 @@ pub struct Feature {
     pub network_face_history: bool,
     /// A Split Body, Solid Sweep or Tab and Slot names the faces it makes after the tool body where
     /// that stands, also when its component is placed elsewhere than the changed body's. Set on such
-    /// a feature when it is made; one without it (saved before then) compares the two where they are
-    /// stored, as older builds did: later features' stored names mean that.
+    /// a feature when it is made; one without it (saved before then, or made again in front of steps
+    /// saved before then) compares the two where they are stored, as older builds did: later
+    /// features' stored names mean that.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tool_faces_where_placed: bool,
     /// A Stitch saved before #40540 (format 105 or older) names its faces from geometry

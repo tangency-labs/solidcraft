@@ -349,7 +349,7 @@ pub(super) fn lasting_names(sheet: &ModelBody, f: &Feature, old: impl Fn(&str) -
 
 /// The edges a patch, a boundary surface or an extension picks, each with the body it is given on, in the
 /// order their places and names are kept in. Empty for every other kind.
-fn edge_picks(kind: &FeatureKind) -> Vec<(Option<&BodyName>, Vec3)> {
+pub(super) fn edge_picks(kind: &FeatureKind) -> Vec<(Option<&BodyName>, Vec3)> {
     match kind {
         FeatureKind::Patch { body, edges, continuity, .. } => {
             edges.iter().chain(continuity.edges.iter().map(|e| &e.edge)).map(|p| (body.as_ref(), p.0)).collect()

@@ -151,7 +151,8 @@ over it, written with that name: a reference a design saved then holds still fin
 A tool of another component is compared where it stands, not where it is stored
 (`NamingOrigin::tools_elsewhere`), on a feature marked `Feature::tool_faces_where_placed`. One
 without the mark, saved before it, compares the two where they are stored, as its later features'
-stored names mean.
+stored names mean. A feature made in front of such later features gets no mark either, when the places
+they were picked at lie nearer the faces they find without it (`cmd/cut_names.rs`).
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved

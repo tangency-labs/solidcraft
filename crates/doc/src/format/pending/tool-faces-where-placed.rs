@@ -4,8 +4,10 @@
 //! are stored: a face cut by a body of a moved component got a number for a name (`F6:face:3`), or
 //! the name of another face of that body, which later features' stored names may hold. No step is
 //! needed: a feature saved without the field (every older design) is named as before, as its stored
-//! names mean, so it builds as before. The last release opens a design that has the field with a
-//! warning about the newer format, ignores the field and compares the two where they are stored.
+//! names mean, so it builds as before. Nor is the field saved on a feature made now in front of saved
+//! steps whose places lie on the faces they find by its older names (a cut of an older design,
+//! deleted and made again). The last release opens a design that has the field with a warning about
+//! the newer format, ignores the field and compares the two where they are stored.
 
 #[cfg(test)]
 mod tests {

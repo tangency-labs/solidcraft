@@ -41228,6 +41228,9 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_edge_picks.rs"]
 mod edge_picks;
 pub use edge_picks::{extend_picks_now, picks_to_keep};
+#[path = "eval_named_picks.rs"]
+mod named_picks;
+pub use named_picks::{PicksOff, design_names_faces_of, design_picks_off, dimension_names_faces_of, named_picks_off, names_faces_of};
 #[path = "openscad.rs"]
 pub mod openscad;
 #[path = "eval_surface.rs"]
