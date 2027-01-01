@@ -12761,7 +12761,10 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
             }
             // Save keeps the section opened, even where another one has the same cut.
             section::open_saved(&app.session, d, name);
-            keep_saved_plane(app, d);
+        }
+        if let Some(mut d) = app.dialog.take() {
+            keep_saved_plane(app, &mut d);
+            app.dialog = Some(d);
         }
         return;
     }
