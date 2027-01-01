@@ -1106,6 +1106,43 @@ pub(crate) fn wall_kept(
     open: &[FaceId],
     wall: f64,
 ) -> Result<bool> {
+    wall_kept_at(k, b, made, open, wall, None)
+}
+
+/// (not upstream, solidcraft#46038) [`wall_kept`], with the edges of the hollow tested at places
+/// about [`CLOSE`] of the wall apart, up to [`MOST_PARTS`] parts an edge. A hole's wall grows
+/// in the inset, and the piece of a hollow that runs on into it can lie between two quarters of an
+/// edge. Such a piece bounded by a round of radius `r + wall` and no wider than `h` is at most
+/// `h² / (8 (r + wall))` deep, so what places that close miss is less than a 2000th of the wall.
+///
+/// # Errors
+/// Those of [`wall_kept`].
+pub(crate) fn wall_kept_closely(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<bool> {
+    wall_kept_at(k, b, made, open, wall, Some(CLOSE * wall))
+}
+
+/// How far apart, in walls, [`wall_kept_closely`] tests the edges of a hollow.
+const CLOSE: f64 = 0.0625;
+
+/// The most parts of an edge that [`wall_kept_closely`] tests.
+const MOST_PARTS: u32 = 256;
+
+/// [`wall_kept`], with the edges of the hollow tested at places about `apart` from each other too, where
+/// it is given.
+fn wall_kept_at(
+    k: &mut Kernel,
+    b: &Brep,
+    made: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    apart: Option<f64>,
+) -> Result<bool> {
     let (mut all, mut walls) = (FaceSet::new(), FaceSet::new());
     for f in brep_p1::faces(b, None)? {
         if !all.add(k, b, f)? || !open.contains(&f) && !walls.add(k, b, f)? {
@@ -1158,8 +1195,12 @@ pub(crate) fn wall_kept(
             continue;
         }
         let mut points = edge_points(k, made, f)?;
+        if let Some(apart) = apart {
+            points.extend(close_points(k, made, f, apart)?);
+        }
         points.push(inside);
         for p in points {
+            k.check_cancelled(OP)?;
             if walls.clear_of(k, &objects, p, wall - on, usize::MAX)? {
                 continue;
             }
@@ -1257,6 +1298,35 @@ fn edge_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Point3>> {
         };
         let span = edge::interval(b, e)?;
         for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            points.push(curve.evaluate_point(k, span.evaluate(part))?);
+        }
+    }
+    Ok(points)
+}
+
+/// Places along every edge of face `f` that has a curve, about `apart` from each other by the edge's
+/// length as its quarters' chords give it, in [`MOST_PARTS`] parts at most.
+fn close_points(k: &Kernel, b: &Brep, f: FaceId, apart: f64) -> Result<Vec<Point3>> {
+    /// A half circle is less than 1.03 times as long as the chords of its quarters.
+    const LONGER: f64 = 1.1;
+    let mut points = Vec::new();
+    for e in face_edges(b, f)? {
+        let Some(curve) = edge::curve(b, e)? else {
+            continue;
+        };
+        let span = edge::interval(b, e)?;
+        let (mut length, mut before) = (0.0, None::<Point3>);
+        for part in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let at = curve.evaluate_point(k, span.evaluate(part))?;
+            length += before.map_or(0.0, |p| p.distance(at));
+            before = Some(at);
+        }
+        let wanted = LONGER * length / apart;
+        let parts = (1..MOST_PARTS)
+            .find(|&n| f64::from(n) >= wanted)
+            .unwrap_or(MOST_PARTS);
+        for i in 1..parts {
+            let part = f64::from(i) / f64::from(parts);
             points.push(curve.evaluate_point(k, span.evaluate(part))?);
         }
     }
