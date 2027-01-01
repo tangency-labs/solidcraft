@@ -2897,6 +2897,38 @@ fn a_drive_past_a_set_of_many_still_bodies_measures_only_the_pairs_that_move() {
     assert_eq!(measured, stretches * posts, "pairs measured in {stretches} stretches");
 }
 
+/// Many bodies that stand still, all in the contact check with a slider: the pairs grow with the square of
+/// the bodies, and each drive lists them, so they hold each member's name once between them, not each pair
+/// two of its own.
+#[test]
+fn the_pairs_of_many_idle_bodies_hold_each_member_once() {
+    let mut s = Session::default();
+    let idle = 40;
+    for i in 0..idle {
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [15 + 12 * i, 12, 0]}));
+    }
+    part(&mut s, "Slider", &[("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}))]);
+    let g = ContactGeometry::of_sets(&s, &[vec![0, occurrence(&s, "Slider")]]).unwrap();
+    assert_eq!(g.pairs.len(), idle * (idle + 1) / 2);
+    let held: BTreeSet<*const u8> = g.pairs.iter().flat_map(|(_, _, a, b)| [a.1.as_ptr(), b.1.as_ptr()]).collect();
+    assert_eq!(held.len(), idle + 1);
+}
+
+/// The pairs of sets that share members are listed once each, in the order of their bodies and then of their
+/// members.
+#[test]
+fn the_pairs_of_sets_that_share_members_are_listed_once_in_order() {
+    let mut s = Session::default();
+    for (i, name) in ["Near", "Mid", "Far"].into_iter().enumerate() {
+        part(&mut s, name, &[("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10 * i, 0, 0]}))]);
+    }
+    let [near, mid, far] = ["Near", "Mid", "Far"].map(|name| occurrence(&s, name));
+    let g = ContactGeometry::of_sets(&s, &[vec![far, mid], vec![near, mid, far], vec![mid, near]]).unwrap();
+    let listed: Vec<_> = g.pairs.iter().map(|(a, b, ma, mb)| (*a, *b, ma.1.as_str(), mb.1.as_str())).collect();
+    let name = |i: usize| ["Near:1", "Mid:1", "Far:1"].into_iter().find(|n| g.bodies[i].path == [occurrence(&s, n.trim_end_matches(":1"))]).unwrap();
+    assert_eq!(listed, [(0, 1), (0, 2), (1, 2)].map(|(a, b)| (a, b, name(a), name(b))));
+}
+
 /// A block pressed into the plate it rests on, a little further each time, stops where it is: the gap
 /// that tells the two are at rest is measured once a drive.
 #[test]
