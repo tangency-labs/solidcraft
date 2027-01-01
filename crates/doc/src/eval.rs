@@ -22136,9 +22136,12 @@ fn nearest_face_through(st: &ModelState, p: Vec3, on: f64, reach: Option<f64>) -
         }
         let far = reach.unwrap_or(f64::INFINITY);
         for face in faces_to_measure(b, p, far) {
-            let (_, off, curved) = surface_at(st, p, i, face);
+            // Its label tells a plane without working out what the other faces' surfaces are.
+            if reach.is_none() && kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
+                continue;
+            }
+            let (_, off, _) = surface_at(st, p, i, face);
             if off.is_some_and(|off| off <= on)
-                && (!curved || reach.is_some())
                 && let Some(near) = measure_face(b, i, face, p, far)
                 && best.is_none_or(|best| near.0.total_cmp(&best.0).is_lt())
             {

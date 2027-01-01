@@ -8067,13 +8067,27 @@ fn a_hole_a_hair_off_a_round_wall_measures_few_faces_and_drills_the_same_way() {
         });
     }
     add(FeatureKind::Sphere { center: at(-80.0, 0.0, 33.0), radius: "10".into(), operation: new });
+    add(FeatureKind::Cone {
+        base: at(0.0, 120.0, 0.0),
+        axis: crate::dir_expr(Vec3::Z),
+        radius: "20".into(),
+        top_radius: "10".into(),
+        height: "30".into(),
+        operation: new,
+        references: Vec::new(),
+    });
+    add(FeatureKind::Torus { center: at(0.0, -120.0, 0.0), major: "20".into(), minor: "5".into(), operation: new });
     let mut model = Model::new();
     model.evaluate(&doc);
     let st = model.state();
-    assert_eq!(st.bodies.len(), 14);
+    assert_eq!(st.bodies.len(), 16);
     let (down, into_wall) = (Some(Vec3::new(0.0, 0.0, -1.0)), Some(Vec3::new(-1.0, 0.0, 0.0)));
-    // Each point with the way it drills and how many faces may be measured for it: 76 in all.
+    // Each point with the way it drills and how many faces may be measured for it, of 80 or so.
+    let out_of_cone = Vec3::new(3.0, 0.0, 1.0) * 0.1_f64.sqrt();
+    let out_of_ring = Vec3::new(1.0, 0.0, 1.0) * 0.5_f64.sqrt();
     for (what, p, want, few) in [
+        ("a hair inside the cone's side", Vec3::new(15.0, 120.0, 15.0) - out_of_cone * 0.02, Some(-out_of_cone), 2),
+        ("a hair inside the ring", Vec3::new(20.0, -120.0, 0.0) + out_of_ring * 4.98, Some(-out_of_ring), 2),
         ("a hair inside the wall", Vec3::new(20.98, 0.0, 27.0), into_wall, 2),
         ("a hair outside it", Vec3::new(21.02, 0.0, 27.0), into_wall, 2),
         ("off the wall, in the plane of the boxes' tops", Vec3::new(20.98, 0.0, 30.0), down, 13),
