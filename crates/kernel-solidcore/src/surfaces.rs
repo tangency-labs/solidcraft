@@ -11330,6 +11330,27 @@ mod tests {
         }
     }
 
+    /// A wall over t 0.05 to 0.3 of a floor's cubic side (20, 0) (7, 2) (-7, 2) (-20, 0), 2 above it.
+    /// The side's first three stations, t 1/18, 3/18 and 5/18, are under the wall, its middle is not
+    /// on the wall's surface, and no corner of the floor is near. The gap is widest at the end of the
+    /// wall, (8.084, 1.26) at t 0.3, where the curve runs along (-40.26, 2.4): the floor's corner
+    /// (-20, 0) lies 2.929 across that line, and with the 2 in height 3.547 off.
+    #[test]
+    fn a_wall_over_less_than_half_of_a_curved_side_is_found_by_the_sides_end() {
+        let z = |z: f64| Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap();
+        let [p0, p1, p2, p3] = [(20.0, 0.0), (7.0, 2.0), (-7.0, 2.0), (-20.0, 0.0)].map(|(x, y)| Vec2::new(x, y));
+        let side = Seg2::Cubic { p0, p1, p2, p3 };
+        let wall = extrude_sheet(&z(2.0), &[vec![side.part(0.05, 0.3)]], 0.0, 20.0).unwrap();
+        let [far_b, far_a] = [Vec2::new(-20.0, 50.0), Vec2::new(20.0, 50.0)];
+        let sides = vec![side, Seg2::Line { a: p3, b: far_b }, Seg2::Line { a: far_b, b: far_a }, Seg2::Line { a: far_a, b: p0 }];
+        let region = Region2 { outer: Loop2 { segs: sides }, holes: Vec::new() };
+        let block = crate::extrude(&z(0.0), &[region], 0.0, 5.0).unwrap();
+        let floor = face_sheet(&block[0], nearest_face(&block[0], Vec3::new(0.0, 30.0, 0.0)).unwrap()).unwrap();
+        let found = gaps_between(&[&wall, &floor]);
+        let [(0, 1, false, width)] = found[..] else { panic!("{found:?}") };
+        assert!((width - 3.547).abs() < 1e-3, "{width}");
+    }
+
     /// A gap of 0.05 at a corner is found whatever else is sewn with it: with a sheet 1e5 away the
     /// working tolerance of the whole is over 0.1, but the sheets were stitched at 5.8e-5.
     #[test]
