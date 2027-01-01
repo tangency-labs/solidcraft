@@ -7,6 +7,7 @@ import copy
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -426,6 +427,22 @@ class RealWorkspace(unittest.TestCase):
     def test_the_dependency_check_s_own_file_is_read_by_no_test(self):
         self.assertEqual(affected.changed(self.meta, ["deny.toml"]), ([], [], []))
         self.assertEqual(affected.owners(self.meta, ["deny.toml"]), (False, set()))
+
+    def test_a_batch_of_deny_toml_and_docs_runs_the_dependency_check_alone(self):
+        """The two parts of ci.yml's Select checks that decide it, run on such a batch."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.github/workflows/ci.yml"), encoding="utf-8") as f:
+            text = f.read()
+        find = re.search(r"^ +deps_wasm_paths\(\) \{\n.*?^ +done < \"\$1\"\n +\}\n", text, re.M | re.S)[0]
+        nothing = re.search(r'^ +if \[ "\$full" != true \] && \[ -z "\$packages" \]; then\n +echo "No code changed.*?(?=^ +elif )', text, re.M | re.S)[0]
+        for paths, deps in ((["deny.toml", "docs/releasing.md"], "true"), (["docs/releasing.md"], "false")):
+            full, packages = affected.select(self.meta, paths)
+            self.assertEqual((full, packages), (False, []), paths)
+            with tempfile.NamedTemporaryFile() as f:
+                f.write(b"".join(p.encode() + b"\0" for p in paths))
+                f.flush()
+                script = f'native=true deps=false wasm=false full=false packages=\n{find}\ndeps_wasm_paths "$1"\n{nothing}\nfi\necho "native=$native deps=$deps wasm=$wasm"'
+                out = subprocess.run(["bash", "-euo", "pipefail", "-c", script, "bash", f.name], capture_output=True, text=True, check=True).stdout
+            self.assertEqual(out.splitlines()[-1], f"native=false deps={deps} wasm=false", paths)
 
     def test_every_word_of_the_kernel_kinds_still_finds_a_test(self):
         """A renamed module or test must not empty a kind without a word."""

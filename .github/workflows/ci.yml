@@ -600,7 +600,7 @@ jobs:
                 native=false
                 windows=false
                 windows_shaders=false
-                deps=false
+                # Not deps: deny.toml reaches no package, and the dependency check reads it.
                 full=true
                 packages=
               elif [ "$full" != true ]; then
