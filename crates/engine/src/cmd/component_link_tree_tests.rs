@@ -3343,6 +3343,37 @@ fn a_combine_keeps_a_later_placement_as_its_tool_when_a_link_starts_or_stops_kee
     }
 }
 
+/// Copies of a part in the very same place are told apart too: what names one of them names that one
+/// after the switch, and still does once it is switched back.
+#[test]
+fn a_switch_tells_apart_the_placements_of_a_part_that_are_in_one_place() {
+    let dir = scratch("copies-in-one-place");
+    let unit = dir.join("unit.sc");
+    let mut source = Session::default();
+    run(&mut source, "component.create", json!({"name": "Plate", "grounded": false}));
+    run(&mut source, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Block"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    for _ in 0..2 {
+        run(&mut source, "occurrence.copy", json!({"component": "Plate"}));
+    }
+    run(&mut source, "file.save", json!({"path": unit}));
+    for copy in ["Plate:2", "Plate:3"] {
+        let mut s = Session::default();
+        let top = run(&mut s, "component.insert_design", json!({"path": unit, "name": "Unit", "structure": false}))["component"].clone();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [30, 5, 0], "body_name": "Host"}));
+        let name = format!("Block ({copy})");
+        run(&mut s, "solid.combine", json!({"target": "Host", "tools": [name], "operation": "cut", "keep_tools": true, "name": "Notch"}));
+        for (structure, named) in [(true, format!("Block (Unit:1/{copy})")), (false, name.clone())] {
+            run(&mut s, "component.link_mode", json!({"component": top, "structure": structure}));
+            assert_eq!(failures(&s), Vec::<String>::new(), "{copy}, now {structure}");
+            let notch = s.doc.features.iter().find(|f| f.name == "Notch").unwrap();
+            let solidcraft_doc::FeatureKind::Combine { tools, .. } = &notch.kind else { panic!("{copy}: a Combine") };
+            assert_eq!(tools.iter().map(|tool| tool.0.as_str()).collect::<Vec<_>>(), [named.as_str()], "{copy}, now {structure}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A Combine that uses its tool up can't use up one placement of a part: it keeps it, as it does when it
 /// is made on one, and the switch says so. The tool is a round pin here, which has closed edges only.
 #[test]

@@ -11,9 +11,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use cad_values::Vec3;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, ModelBody, ModelState, WorldNames, apply_point, mat_inverse, mat_mul};
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::Body;
 use solidcraft_sketch::{Link, LinkPlacement, LinkSource};
 
 use crate::cmd::sketch::face::anchor;
@@ -26,19 +26,25 @@ const ON_SOLID: f64 = 1e-6;
 const COMPARED_EDGES: usize = 64;
 
 /// The solids of a link that something reads, as they were before the link changed.
-pub(super) struct Copies(Vec<Solid>);
+pub(super) struct Copies(Vec<Read>);
 
-/// One solid of the link in one place inside the linked component.
+/// One solid of a link in one place inside the linked component.
+#[derive(Clone)]
 struct Solid {
-    body: String,
+    body: ModelBody,
     /// The way down to it from the linked component, and the frame of its shape from there.
     below: Vec<u64>,
     frame: Mat,
-    faces: usize,
-    edges: usize,
-    /// Its box and the middles of its edges, in its shape's frame.
-    bounds: Option<Aabb3>,
-    middles: Vec<Vec3>,
+    /// A box that holds it there, when it has an exact one.
+    around: Option<Aabb3>,
+}
+
+/// A solid that something reads.
+struct Read {
+    solid: Solid,
+    /// How many copies of it come before it in the very same place. Both forms of a link list them in
+    /// the linked design's order, and nothing else tells them apart.
+    before: usize,
     /// For each placement of the linked component, the way down to that and what the world called
     /// the solid there.
     called: Vec<(Vec<u64>, String)>,
@@ -67,9 +73,8 @@ pub(super) struct Switched {
     gone: HashSet<String>,
 }
 
-/// The solids feature `feature` makes, in each place inside the linked component `top`: the way down
-/// from there and the frame of the shape.
-fn solids<'a>(d: &Document, made: &'a ModelState, top: u64, feature: u64) -> Vec<(&'a ModelBody, Vec<u64>, Mat)> {
+/// The solids feature `feature` makes, in each place inside the linked component `top`.
+fn solids(d: &Document, made: &ModelState, top: u64, feature: u64) -> Vec<Solid> {
     let mut by_component: HashMap<u64, Vec<&ModelBody>> = HashMap::new();
     for b in made.bodies.iter().filter(|b| b.feature == feature && !b.body.is_mesh()) {
         by_component.entry(d.model_body_component(b)).or_default().push(b);
@@ -77,7 +82,9 @@ fn solids<'a>(d: &Document, made: &'a ModelState, top: u64, feature: u64) -> Vec
     let mut out = Vec::new();
     for (component, below, placement) in d.placements_within(top) {
         for b in by_component.get(&component).into_iter().flatten().copied() {
-            out.push((b, below.clone(), d.placed_body_frame(b, &placement)));
+            let frame = d.placed_body_frame(b, &placement);
+            let around = b.body.exact_bounds().ok().map(|bounds| bounds.image_bounds(|p| apply_point(&frame, p)));
+            out.push(Solid { body: b.clone(), below: below.clone(), frame, around });
         }
     }
     out
@@ -131,18 +138,17 @@ impl Copies {
         }
         let names = WorldNames::new(d, made);
         let tops: Vec<Vec<u64>> = d.placements_as_designed().into_iter().filter(|(c, ..)| *c == top).map(|(_, path, _)| path).collect();
+        let solids = solids(d, made, top, feature);
         let mut read = Vec::new();
-        for (b, below, frame) in solids(d, made, top, feature) {
-            let (body, component) = (b.definition_name(), d.model_body_component(b));
+        for (at, solid) in solids.iter().enumerate() {
+            let (body, component) = (solid.body.definition_name(), d.model_body_component(&solid.body));
             let called: Vec<(Vec<u64>, String)> =
-                tops.iter().map(|above| (above.clone(), names.name(body, component, &joined(above, &below)))).collect();
-            if !called.iter().any(|(above, name)| by_name.contains(name.as_str()) || by_place.contains(&(body, joined(above, &below).as_slice()))) {
-                continue;
+                tops.iter().map(|above| (above.clone(), names.name(body, component, &joined(above, &solid.below)))).collect();
+            let by_path = |above: &[u64]| by_place.contains(&(body, joined(above, &solid.below).as_slice()));
+            if called.iter().any(|(above, name)| by_name.contains(name.as_str()) || by_path(above)) {
+                let before = solids.iter().take(at).filter(|other| solid.same(other).is_some()).count();
+                read.push(Read { solid: solid.clone(), before, called });
             }
-            let edges = b.body.edge_count();
-            let middles = (0..edges.min(COMPARED_EDGES)).filter_map(|edge| solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()).collect();
-            let (faces, bounds) = (b.body.face_count(), b.body.exact_bounds().ok());
-            read.push(Solid { body: body.to_string(), below, frame, faces, edges, bounds, middles, called });
         }
         Self(read)
     }
@@ -155,23 +161,20 @@ impl Copies {
             return switched;
         }
         let names = WorldNames::new(d, made);
-        let solids: Vec<_> =
-            solids(d, made, top, feature).into_iter().filter_map(|(b, below, frame)| Some((b, below, mat_inverse(&frame)?))).collect();
+        let solids = solids(d, made, top, feature);
         for was in &self.0 {
-            let same_name = |b: &ModelBody| b.definition_name() == was.body;
-            // The body of the same name first: two parts can lie in one place.
-            let in_order = solids.iter().filter(|(b, ..)| same_name(b)).chain(solids.iter().filter(|(b, ..)| !same_name(b)));
-            let found = in_order.map(|(b, below, inverse)| (*b, below, mat_mul(inverse, &was.frame))).find(|(b, _, moved)| was.is(b, moved));
-            let Some((b, below, moved)) = found else {
+            let found = solids.iter().filter_map(|now| Some((now, was.solid.same(now)?))).nth(was.before);
+            let Some((now, moved)) = found else {
                 let no_body = |name: &&String| !made.bodies.iter().any(|b| b.definition_name() == name.as_str());
                 switched.gone.extend(was.called.iter().map(|(_, name)| name).filter(no_body).cloned());
                 continue;
             };
-            let (body, component) = (b.definition_name(), d.model_body_component(b));
+            let (body, component) = (now.body.definition_name(), d.model_body_component(&now.body));
             for (above, called) in &was.called {
-                let path = joined(above, below);
+                let path = joined(above, &now.below);
                 let now = Now { name: names.name(body, component, &path), body: body.to_string(), path, moved };
-                switched.placed.insert((was.body.clone(), joined(above, &was.below)), now.clone());
+                let place = (was.solid.body.definition_name().to_string(), joined(above, &was.solid.below));
+                switched.placed.insert(place, now.clone());
                 switched.names.insert(called.clone(), now);
             }
         }
@@ -180,24 +183,29 @@ impl Copies {
 }
 
 impl Solid {
-    /// Whether `b` is this solid, `moved` leading from the frame of its shape to that of `b`'s: it has
-    /// as many faces and edges, and the middle of each edge is on it.
-    fn is(&self, b: &ModelBody, moved: &Mat) -> bool {
+    /// What leads from the frame of this solid's shape to that of `other`'s when the two are one solid
+    /// in one place: they have as many faces and edges, and the edges of each lie on the other.
+    fn same(&self, other: &Self) -> Option<Mat> {
+        let (a, b) = (&self.body.body, &other.body.body);
         // Most copies of a part are told apart by their boxes, without asking for a face.
-        let apart = |was: &Aabb3| {
-            b.body.exact_bounds().is_ok_and(|mut now| {
-                let reach = Vec3::new(ON_SOLID, ON_SOLID, ON_SOLID);
-                now.add(now.min - reach);
-                now.add(now.max + reach);
-                !was.image_bounds(|p| apply_point(moved, p)).meets(&now)
-            })
-        };
-        !self.middles.is_empty()
-            && b.body.face_count() == self.faces
-            && b.body.edge_count() == self.edges
-            && !self.bounds.as_ref().is_some_and(apart)
-            && self.middles.iter().all(|middle| b.body.face_at(apply_point(moved, *middle), ON_SOLID).is_some())
+        if let (Some(here), Some(there)) = (&self.around, &other.around)
+            && !here.may_penetrate(there, -ON_SOLID)
+        {
+            return None;
+        }
+        if a.face_count() != b.face_count() || a.edge_count() != b.edge_count() {
+            return None;
+        }
+        let moved = mat_mul(&mat_inverse(&other.frame)?, &self.frame);
+        (edges_lie_on(a, b, &moved) && edges_lie_on(b, a, &mat_inverse(&moved)?)).then_some(moved)
     }
+}
+
+/// Whether the middle of each edge of `a` is on `b`, `moved` leading from the one's frame to the
+/// other's. `false` when `a` has no edge to tell by.
+fn edges_lie_on(a: &Body, b: &Body, moved: &Mat) -> bool {
+    let mut middles = (0..a.edge_count().min(COMPARED_EDGES)).filter_map(|edge| solidcraft_kernel::edge_middle(a, edge).ok().flatten()).peekable();
+    middles.peek().is_some() && middles.all(|middle| b.face_at(apply_point(moved, middle), ON_SOLID).is_some())
 }
 
 impl Switched {
