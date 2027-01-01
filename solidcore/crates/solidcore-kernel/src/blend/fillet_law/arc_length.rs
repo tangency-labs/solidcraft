@@ -511,10 +511,11 @@ impl FilletLaw {
     /// The law read at the edge parameter `t` is this law's at `u(t)`, the parameter that
     /// runs with the arc length ([`ArcLengthMap`]). As a function of the share `T` of the
     /// interval (from the law's start) it is a piecewise quintic: on each piece between the
-    /// map's nodes (the curve's knots among them) and a B-spline law's own inner knots (where
-    /// its second derivative can jump: no quintic runs across one, however short), the Hermite
-    /// quintic of its value and first
-    /// two derivatives at the piece's ends (each from inside the piece), a piece halved until it
+    /// map's nodes (the curve's knots among them) and, on an edge that does not close, a
+    /// B-spline law's own inner knots (where its second derivative can jump: no quintic runs
+    /// across one, however short; a closed rim's law with such a knot inside a piece keeps the
+    /// rim's parameter), the Hermite quintic of its value and first two derivatives at the
+    /// piece's ends (each from inside the piece), a piece halved until it
     /// is within `1e-12` of the radius of the law at three points inside it (`None`, the law
     /// left on the edge's parameter, where a piece is not after [`MAX_HALVINGS`]). The pieces join
     /// with the law's value and slope, so this law has no corners ([`FilletLaw::joins_smoothly`]).
@@ -583,7 +584,12 @@ impl FilletLaw {
         // the shares where the law's own inner knots are read, each with its knot (one beside a
         // node of the map is read there)
         let mut law_knots: Vec<(f64, f64)> = Vec::new();
-        for (u, knot) in self.inner_knots(interval, reverse)? {
+        let inner = if closed {
+            Vec::new()
+        } else {
+            self.inner_knots(interval, reverse)?
+        };
+        for (u, knot) in inner {
             let share = share_of(map.inverse(u));
             if !(share > lo && share < hi) {
                 continue;
