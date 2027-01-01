@@ -5543,3 +5543,115 @@ fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
     assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
     assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
 }
+
+/// A cone 40 high, 11.085 wide at its foot and 8.617 at its top, with a leaning flat cut into it, turned
+/// about its axis: one long edge of the flat chamfered 2.0995 at 30 degrees. At the turns of 155 and 240
+/// degrees the strip cut off was kept and the cone thrown away: 60.8 mm³ were left of 9,586.
+///
+/// Worked out without the kernel, from sections square to the edge, 160 along it: 61.2 mm³ belong to the
+/// strip with the distance on the cone, 63.3 with it on the flat. Made with one setting for the whole
+/// edge, as in 0.79.0, 241.7 come off. This holds the cone itself: under 500 mm³ may go.
+#[test]
+fn a_chamfer_by_an_angle_on_a_cones_flat_keeps_the_cone_however_it_is_turned() {
+    for (turn, base, axis, edge) in [
+        (
+            0,
+            [5.088_881_207_330_929, 0.0, 22.186_962_007_187_482],
+            [0.990_824_255_700_645_5, 0.0, -0.135_156_554_836_462_97],
+            [5.088_881_207_330_929, 8.276_786_595_090_929, 22.186_962_007_187_482],
+        ),
+        (
+            155,
+            [-4.612_092_665_508_49, 2.150_654_130_047_109_4, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.110_013_829_124_54, -5.350_662_012_724_359, 22.186_962_007_187_482],
+        ),
+        (
+            240,
+            [-2.544_440_603_665_466_8, -4.407_100_402_389_808, 22.186_962_007_187_482],
+            [-0.495_412_127_850_323_2, -0.858_078_976_122_567_1, -0.135_156_554_836_462_97],
+            [4.623_466_849_385_782, -8.545_493_699_935_276, 22.186_962_007_187_482],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": 11.085, "top_radius": 8.617, "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 332.55, "height": 332.55, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = run(&mut s, "solid.chamfer", json!({"edges": [edge], "body": "P", "distance": 2.0995, "angle": 30}));
+        let off = before - volume(&mut s);
+        assert!(off > 50.0 && off < 500.0, "turned {turn}: {off} off of {before}: {made}");
+    }
+}
+
+/// The same with two distances, 2.0995 and 1.2122, on two cones 40 high turned by 155 degrees: 41.8 mm³ of
+/// 9,562 and 40.4 of 6,753 were left, in 0.79.0 too.
+///
+/// By hand: a section of the strip is at most the two distances' triangle with a right angle between them,
+/// `2.0995 x 1.2122 / 2 = 1.27` mm², and what the cone's face bulges past it, well under as much again. The
+/// edges are under 42 mm long, so less than 110 mm³ can belong to the strip. On the second cone the size
+/// may be refused instead, as it is unturned.
+#[test]
+fn a_chamfer_by_two_distances_on_a_cones_flat_keeps_the_cone() {
+    for (feet, base, axis, edge, may_refuse) in [
+        (
+            [11.085, 8.617],
+            [-4.578_987_329_846_273, 2.135_216_858_502_026, 22.186_962_007_187_482],
+            [-0.897_991_738_526_287_8, 0.418_740_424_634_729_16, -0.135_156_554_836_462_97],
+            [-8.086_353_096_505_134, -5.386_353_300_856_213, 22.186_962_007_187_482],
+            false,
+        ),
+        (
+            [12.0, 4.0],
+            [-3.564_106_081_577_463, 1.661_969_960_316_375_3, 22.186_962_007_187_482],
+            [-0.906_307_787_036_649_9, 0.422_618_261_740_699_5, -0.0],
+            [-6.294_103_515_242_588, -4.192_528_429_151_819, 22.186_962_007_187_482],
+            true,
+        ),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "radius": feet[0], "top_radius": feet[1], "height": 40, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": axis, "radius": 330, "height": 330, "operation": "cut", "targets": ["P"]}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "body": "P", "distance": 2.0995, "distance2": 1.2122}));
+        let off = before - volume(&mut s);
+        match made {
+            Ok(made) => assert!(off > 30.0 && off < 110.0, "{feet:?}: {off} off of {before}: {made}"),
+            Err(e) => assert!(may_refuse && off == 0.0, "{feet:?}: {off} off of {before}: {e}"),
+        }
+    }
+}
+
+/// #43332: on a tapered shaft with a flat, a chamfer along one of the flat's edges left only the strip,
+/// 2.7 mm³ of part 1 and 27.7 of part 2. The volumes that are right are the issue's, worked out by hand.
+/// A result within 1.5 % of them passes: this holds that the shaft stays, not the chamfer's exact size.
+/// A refusal passes too.
+#[test]
+fn a_chamfer_on_a_tapered_shafts_flat_never_keeps_only_the_strip() {
+    for (cone, flat, edge, sizes, right) in [
+        ([8.34, 5.171, 12.19], 94.397_988, [4.945_53, -4.602_012, 6.095], [0.79, 0.7], 1579.494),
+        ([9.84, 5.707, 35.41], 93.977_664, [-5.933_249, -5.022_336, 17.705], [1.4, 1.4], 5962.701),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.cone",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": cone[0], "top_radius": cone[1], "height": cone[2], "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.box", json!({"corner": [-99, -99, -9], "length": 198, "width": flat, "height": cone[2] + 20.0, "operation": "cut"}));
+        let before = volume(&mut s);
+        let made = s.execute("solid.chamfer", &json!({"edges": [edge], "distance": sizes[0], "distance2": sizes[1]}));
+        let left = volume(&mut s);
+        match made {
+            Ok(made) => assert!((left / right - 1.0).abs() < 0.015, "{sizes:?}: {left} left of {before}: {made}"),
+            Err(e) => assert_eq!(left, before, "{sizes:?}: {e}"),
+        }
+    }
+}

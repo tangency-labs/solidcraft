@@ -3101,7 +3101,8 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| numbered_rib_face(st, name, p, false))
             .or_else(|| only_face_of_numbered_feature(st, name, p))
             .or_else(|| recover_positional_face(st, name, p))
-            .or_else(|| face_of_combine(st, name, p)),
+            .or_else(|| face_of_combine(st, name, p))
+            .or_else(|| crate::split_since::face(st, name, p)),
         Err(Miss::Several) => None,
     }
 }

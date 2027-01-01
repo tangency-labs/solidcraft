@@ -2111,6 +2111,14 @@ pub fn faces_closest(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize]) -> R
     refused("the closest points between faces")
 }
 
+/// Whether faces `faces` of `a` and faces `to` of `b` come within `reach` of each other.
+///
+/// # Errors
+/// Always, in the stub build: it measures no face.
+pub fn faces_within(_a: &Body, _faces: &[usize], _b: &Body, _to: &[usize], _reach: f64) -> Result<Option<bool>> {
+    refused("whether faces come within a distance of each other")
+}
+
 /// A body made ready for distance queries. The stub build keeps the body's mesh, where it is
 /// placed and its chord tolerance, which give the box around the body, and answers no exact query
 /// ([`body_distance`], [`overlap_witness`]).
@@ -2945,6 +2953,12 @@ pub fn shared_brep_record(_body: &Body) -> Result<Arc<solidcraft_kernel_api::rec
 #[must_use]
 pub fn face_kinds(b: &Body) -> Vec<FaceKind> {
     unanswered("face_kinds", vec![FaceKind::Other; b.face_count()])
+}
+
+/// The cones faces of `b` lie on: counted, since the stub reads no face's surface.
+#[must_use]
+pub fn face_cones(_b: &Body) -> Vec<(usize, cad_geom::UnitVec3, f64)> {
+    unanswered("face_cones", Vec::new())
 }
 
 /// What the kernel keeps about face `face` of `b`: counted, since the stub reads no face.
