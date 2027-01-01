@@ -10,8 +10,8 @@ fn refusal(s: &Session, name: &str) -> Option<String> {
 /// made it without a word, and the body it saved is turned inside out: it has no positive volume, so
 /// it can't be measured.
 ///
-/// The design opens as saved, the note says Block came out differently, and Undo shows the plain block,
-/// `40 * 30 * 20` with 6 faces, and the fillet refused as too large.
+/// Undo rebuilds the block and refuses the fillet before making a body. The same two rounds
+/// as in the R58 design below already cross above (55 + √525) / 2 mm.
 #[test]
 fn a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-inside-out-0.69.0.sc");
@@ -28,7 +28,7 @@ fn a_fillet_0_69_0_turned_inside_out_is_refused_when_its_design_is_opened() {
     inside_out(&mut s, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     let why = refusal(&s, "Rounds").unwrap_or_default();
-    assert!(why.contains("the rounds are too large for the body: they would turn it inside out"), "{why}");
+    assert!(why.contains("the rounds are too large for the body: they would run into each other"), "{why}");
     let m = run(&mut s, "inspect.measure", json!({}));
     let block = &m["bodies"][0];
     assert!(m["bodies"].as_array().unwrap().len() == 1 && block["name"] == "Block" && block["faces"] == 6, "{m}");
