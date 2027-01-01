@@ -703,6 +703,33 @@ fn canvas(h: &crate::scenario::Harness, at: &str) -> (Value, Canvas, Vec<Vec<[f6
     }
 }
 
+/// The sketch's values are millimetres, shown to 0.1: Enter on the text the box opened with
+/// changes nothing, whatever the design's unit.
+#[test]
+fn accepting_an_end_plate_value_unchanged_keeps_the_plate() {
+    for (unit, shown) in [("mm", "80"), ("in", "80 mm")] {
+        let mut h = editor();
+        std::sync::Arc::make_mut(&mut h.app.session.doc).units = unit.into();
+        if let Some(Kind::EndPlate(k)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            k.params["plate"]["x1"] = json!("40.02 mm");
+        }
+        h.frames_after_preview(3);
+        open_window(&mut h);
+        let (before, c, s) = canvas(&h, unit);
+        let view = View::of(&c.big.cam.unwrap(), c.big.rect.unwrap());
+        let w = dims(&before, false, &s, &none(), None, f64::from(view.scale)).into_iter().find(|d| d.key == "w").unwrap();
+        let at = label_rect(&w, &view).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(3);
+        assert_eq!(canvas(&h, unit).1.big.edit.map(|e| e.2).as_deref(), Some(shown), "{unit}");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames_after_preview(5);
+        let (after, c, _) = canvas(&h, unit);
+        assert!(c.big.edit.is_none(), "{unit}: Enter closes the box");
+        assert_eq!(after["plate"], before["plate"], "{unit}");
+    }
+}
+
 /// The Edit Plate window's sketch, as a hand drives it: a click on the width opens its value,
 /// typing sets it, a drag moves the right edge, H and a click add a hole, and the wheel
 /// zooms the sketch (not the model) although the window covers the view.
