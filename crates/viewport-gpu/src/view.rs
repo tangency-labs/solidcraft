@@ -12164,8 +12164,8 @@ mod glass_tests {
             b.triangle([p[0], p[2], p[3]], [n; 3], c, TriClass::Opaque);
         };
         quad(&mut block, [[-6.0, -6.0, 0.0], [6.0, -6.0, 0.0], [6.0, 6.0, 0.0], [-6.0, 6.0, 0.0]], [0.0, 0.0, 1.0], gray);
-        let floor_verts = 0..6u32;
         quad(&mut block, [[-6.0, 0.0, 0.0], [6.0, 0.0, 0.0], [6.0, 0.0, 6.0], [-6.0, 0.0, 6.0]], [0.0, -1.0, 0.0], gray);
+        let all_verts = 0..12u32;
         scene.blocks.push(SceneBlock { key: 1, bytes: block.freeze() });
         let mut cam =
             solidcraft_viewport::Camera { distance: 14.0, yaw: -0.4, pitch: 0.55, up: solidcraft_viewport::UpAxis::Z, ..Default::default() };
@@ -12186,7 +12186,7 @@ mod glass_tests {
             frame.hl_key = hl_key;
             frame.hl_slot = Arc::new(Mutex::new(Some(hl)));
             let pixels = render_frame_kind(renderer, &device, &queue, &frame, true, false, wgpu::Color::TRANSPARENT);
-            // Average luma of the rendered floor strip near the inside crease.
+            // Average luma across the highlighted inside corner.
             let mut sum = 0u64;
             let mut count = 0u64;
             for y in 20..44 {
@@ -12202,19 +12202,19 @@ mod glass_tests {
             sum as f64 / count as f64
         };
         let mut hover_hl = GpuScene::default();
-        hover_hl.hover_blocks.push(BlockTris { block: 1, tris: vec![floor_verts.clone()], vertices: floor_verts.clone() });
+        hover_hl.hover_blocks.push(BlockTris { block: 1, tris: vec![all_verts.clone()], vertices: all_verts.clone() });
         let hover_no_ao = render_with(&mut renderer, hover_hl.clone(), 1, 0.0, false);
         let hover_with_ao = render_with(&mut renderer, hover_hl, 2, 2.5, false);
-        assert!(hover_with_ao + 1.0 < hover_no_ao, "hovered block should keep AO darkening: ao={hover_with_ao:.2} vs no_ao={hover_no_ao:.2}");
+        assert!(hover_with_ao + 5.0 < hover_no_ao, "hovered block should keep AO darkening: ao={hover_with_ao:.2} vs no_ao={hover_no_ao:.2}");
 
         let mut sel_hl = GpuScene::default();
-        sel_hl.selected_blocks.push(BlockTris { block: 1, tris: vec![floor_verts.clone()], vertices: floor_verts });
+        sel_hl.selected_blocks.push(BlockTris { block: 1, tris: vec![all_verts.clone()], vertices: all_verts });
         let sel_no_ao = render_with(&mut renderer, sel_hl.clone(), 3, 0.0, false);
         let sel_with_ao = render_with(&mut renderer, sel_hl, 4, 2.5, false);
-        assert!(sel_with_ao + 1.0 < sel_no_ao, "selected block should keep AO darkening: ao={sel_with_ao:.2} vs no_ao={sel_no_ao:.2}");
+        assert!(sel_with_ao + 5.0 < sel_no_ao, "selected block should keep AO darkening: ao={sel_with_ao:.2} vs no_ao={sel_no_ao:.2}");
 
         let all_no_ao = render_with(&mut renderer, GpuScene::default(), 5, 0.0, true);
         let all_with_ao = render_with(&mut renderer, GpuScene::default(), 6, 2.5, true);
-        assert!(all_with_ao + 1.0 < all_no_ao, "select-all shading should keep AO darkening: ao={all_with_ao:.2} vs no_ao={all_no_ao:.2}");
+        assert!(all_with_ao + 5.0 < all_no_ao, "select-all shading should keep AO darkening: ao={all_with_ao:.2} vs no_ao={all_no_ao:.2}");
     }
 }
