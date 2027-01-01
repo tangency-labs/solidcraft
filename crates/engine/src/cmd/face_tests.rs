@@ -762,6 +762,50 @@ fn an_old_wall_name_finds_the_one_edge_it_can_mean() {
     }
 }
 
+/// #2657: two joined extrudes, 80 x 20 x 10, whose lower faces are one now (`F2:start`, once
+/// `F4:start` beside it), a hole of radius 4 through the second, and a chamfer of 1 on the hole's
+/// lower rim. Older builds split the hole's wall in two, so the chamfer was saved with both halves of
+/// the rim beside `F4:start`. Both together are the whole rim; one alone still asks again.
+#[test]
+fn a_rim_saved_in_two_halves_is_found_beside_a_face_that_was_merged_since() {
+    let chamfered = |names: &[&str]| {
+        let mut s = Session::default();
+        for x in [0, 40] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 10, "operation": if x == 0 { "new" } else { "join" }}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [60, 10], "radius": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 10, "operation": "cut"}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[60, 14, 0]], "distance": 1}));
+        if !names.is_empty() {
+            let last = std::sync::Arc::make_mut(&mut s.doc).features.last_mut().unwrap();
+            assert_eq!(last.edge_names, ["F2:start|F6:side:c1"]);
+            let FeatureKind::Chamfer { edges, body, .. } = &mut last.kind else { panic!("no chamfer: {:?}", last.kind) };
+            *edges = [14.0, 6.0].iter().take(names.len()).map(|y| Vec3::new(60.0, *y, 0.0).into()).collect();
+            *body = None;
+            last.edge_names = names.iter().map(|n| (*n).into()).collect();
+        }
+        s.refresh();
+        (failures(&s), total_volume(&mut s))
+    };
+    let halves = ["F4:start|F6:side:c1#1", "F4:start|F6:side:c1#2"];
+    // The plate less the hole and the cone frustum's ring round its rim: pi (r a^2 + a^3 / 3).
+    let expected = 16000.0 - std::f64::consts::PI * (160.0 + 4.0 + 1.0 / 3.0);
+    for names in [&[][..], &halves] {
+        let (failed, volume) = chamfered(names);
+        assert_eq!(failed, Vec::<String>::new(), "{names:?}");
+        assert!((volume - expected).abs() < 1e-6 * expected, "{names:?}: {volume} against {expected}");
+    }
+    for lost in [&halves[..1], &["F6:side:c1#1|F9:start", "F6:side:c1#2|F9:start"]] {
+        let (failed, _) = chamfered(lost);
+        assert!(failed.len() == 1 && failed[0].contains("no longer exists as it was picked"), "{lost:?}: {failed:?}");
+    }
+}
+
 /// The round asks for its edge again where the old name could mean two edges (the disc cut right
 /// across), and where the edge has moved off the point it was picked at. It never takes another.
 #[test]
@@ -2183,7 +2227,7 @@ fn face_at_on_mesh(st: &solidcraft_doc::ModelState, p: Pt, only: Option<&str>) -
         let mut near: Option<(u32, f64)> = None;
         for (t, f) in m.triangles.iter().zip(&m.tri_face) {
             let Some([a, bb, c]) = m.tri(t) else { continue };
-            let d = crate::cmd::mesh::point_triangle_dist(p, a, bb, c);
+            let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
             if near.is_none_or(|(_, nd)| d < nd) {
                 near = Some((*f, d));
             }
@@ -2410,6 +2454,46 @@ fn a_patterned_holes_edge_saved_on_a_piece_of_its_wall_is_found_when_the_wall_is
     assert!(locate(&saved, Vec3::new(-15., 5., 0.)).is_err());
     let (hole, _) = wall.rsplit_once('.').unwrap();
     assert!(locate(&saved.replace(&wall, &format!("{hole}.7")), rim).is_err());
+}
+
+/// #41120: a wider tube's wall goes through the end face of a branch and of its pattern copy, and
+/// leaves each in two pieces. A hole in the copy's end face finds its piece as the hole in the
+/// original's does, and takes the same material away.
+#[test]
+fn a_hole_on_a_pattern_copys_face_stays_when_a_size_change_splits_the_face() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "od", "expression": "70 mm"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od", "height": 120, "operation": "new_body"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "diameter": "od - 6 mm", "height": 120, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 1]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 28}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"name": "Branch", "operation": "join", "distance": 80}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Branch"], "axis": "Z", "count": 3, "angle": "360 deg"}));
+    // The middles of the two end faces, a third of a turn apart.
+    let height = 76.5685424949238;
+    let down = -std::f64::consts::FRAC_1_SQRT_2;
+    for (name, position, direction) in [
+        ("First", [56.568542494923804, 0.0, height], [down, 0.0, down]),
+        ("Copy", [-28.284271247461902, 48.98979485566356, height], [0.353553390593274, -0.612372435695795, down]),
+    ] {
+        run(&mut s, "solid.hole", json!({"name": name, "position": position, "direction": direction, "diameter": 8, "depth": 15}));
+    }
+    for od in [76, 80, 92, 70] {
+        run(&mut s, "parameters.change", json!({"name": "od", "expression": format!("{od} mm")}));
+        let [none, first, copy, both] = [[false, false], [true, false], [false, true], [true, true]].map(|made| {
+            for (name, made) in ["First", "Copy"].into_iter().zip(made) {
+                run(&mut s, "timeline.suppress", json!({"features": [name], "suppressed": !made}));
+            }
+            s.refresh();
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "od {od}: {:?}", s.model.results);
+            s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+        });
+        // The part looks the same after a third of a turn, so each hole takes the same away.
+        assert!(none - first > 100.0, "od {od}: {none} {first}");
+        assert!((first - copy).abs() < 1e-3, "od {od}: {first} {copy}");
+        assert!((none - first - copy + both).abs() < 1e-3, "od {od}: {none} {first} {copy} {both}");
+    }
 }
 
 /// Refs #10422: cutting down from a filleted cylinder cap must preserve the round rim.

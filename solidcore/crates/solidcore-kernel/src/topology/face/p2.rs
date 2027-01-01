@@ -413,6 +413,59 @@ pub fn loops(
         .collect()
 }
 
+/// The loops of face `f` that share an edge with the face `other`, when they are few and short
+/// beside the loops `f` has; else none. Not upstream: a point near a small face just split off
+/// `f` is told from these alone (`query::face::p2::is_off_face_by_loops`).
+///
+/// # Errors
+///
+/// Those of the walks along the loops of `other` and of the loops found.
+pub(crate) fn short_loops_beside(b: &Brep, f: FaceId, other: FaceId) -> Result<Vec<LoopId>> {
+    const SHORT: usize = 32;
+    let loopuses = |f| -> Result<&[LoopuseId]> {
+        let faceuse = b.face(f)?.faceuse;
+        Ok(match faceuse {
+            Some(fu) => &b.faceuse(fu)?.loopuses,
+            None => &[],
+        })
+    };
+    let (of_f, of_other) = (loopuses(f)?, loopuses(other)?);
+    let [boundary] = of_other else {
+        return Ok(Vec::new());
+    };
+    let boundary = eu1::loopuse_edgeuses(b, *boundary)?;
+    if boundary.len() > SHORT {
+        return Ok(Vec::new());
+    }
+    let mut found: Vec<LoopId> = Vec::new();
+    for eu in boundary {
+        let Some(edge) = b.edgeuse(eu)?.edge else {
+            continue;
+        };
+        let Some(beside) = crate::topology::edge::edgeuse_of_face(b, edge, Some(f))? else {
+            continue;
+        };
+        let Some(lu) = eu1::loopuse(b, beside)? else {
+            continue;
+        };
+        let Some(l) = b.loopuse(lu)?.loop_ else {
+            continue;
+        };
+        if found.contains(&l) {
+            continue;
+        }
+        if eu1::loopuse_edgeuses(b, lu)?.len() > SHORT {
+            return Ok(Vec::new());
+        }
+        found.push(l);
+    }
+    // (a face with hardly more loops than these is classified as fast by all of them)
+    if found.len().saturating_mul(4) > of_f.len() {
+        found.clear();
+    }
+    Ok(found)
+}
+
 /// `GetOuterLoops`: [`loops`] of the outer loop only.
 ///
 /// # Errors
@@ -2585,11 +2638,16 @@ impl<'a> OdeIsoCurveLength<'a> {
             if self.face_thickness < EFF_ZERO {
                 // Do volumetric property
                 let dist_to_plane = pv[0][0].z;
-                let mut unit_norm = norm;
-                if unit_norm.length_squared() > EFF_ZERO_SQ {
-                    unit_norm = unit_norm.unitize()?;
-                }
-                let volume_delta = area_delta * dist_to_plane * unit_norm.z;
+                // The signed area projected onto XY is (Su × Sv).z. Keep
+                // the usual arithmetic where the normal can be unitized.
+                // On long knot intervals the cross product can be tiny:
+                // it already includes the Jacobian, so counting it again
+                // would discard this face's volume and moments.
+                let volume_delta = if norm.length_squared() > EFF_ZERO_SQ {
+                    area_delta * dist_to_plane * norm.unitize()?.z
+                } else {
+                    dist_to_plane * norm.z
+                };
                 if lay.volume != 0 {
                     put(dydx, lay.volume, volume_delta, true)?;
                 }
@@ -5050,6 +5108,26 @@ mod tests {
         let thick = OdeIsoCurveLength::new(&k, &p, 0.5, Vec3::ZERO, 0.1, &lay);
         thick.evaluate(0.25, &mut d).unwrap();
         assert_eq!(d[lay.area], 2.0);
+    }
+
+    #[test]
+    fn volume_integrand_counts_the_area_factor_once_on_long_intervals() {
+        // A 4 by 7 rectangle at z = 2 contributes 56 to the flux of z Z.
+        let span = 67_108_864.0;
+        let p = Surface::from(Plane::new(
+            Vec3::new(0.0, 0.0, 2.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(4.0 / span, 7.0 / span),
+            &Extent2d::from_bounds(0.0, 0.0, span, span),
+        ));
+        let lay = PrecisePropertyLayout::new(PPF_ALL);
+        let k = Kernel::default();
+        let e = OdeIsoCurveLength::new(&k, &p, span / 2.0, Vec3::ZERO, 0.0, &lay);
+        let mut d = vec![0.0; lay.num_components + 1];
+        e.evaluate(span / 2.0, &mut d).unwrap();
+        assert_eq!(d[lay.area] * span * span, 28.0);
+        assert_eq!(d[lay.volume] * span * span, 56.0);
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub fn design_text(bytes: &[u8]) -> String {
     if is_design_container(bytes) {
         return container_text(bytes);
     }
-    match std::str::from_utf8(bytes) {
+    match std::str::from_utf8(crate::without_byte_order_mark(bytes)) {
         Ok(text) if serde_json::from_str::<IgnoredAny>(text).is_ok() => laid_out(text, budget(text.len())).0,
         Ok(_) => summary("not JSON and not a SolidCraft container", bytes),
         Err(_) => summary("not text and not a SolidCraft container", bytes),

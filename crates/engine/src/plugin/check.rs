@@ -127,7 +127,7 @@ fn read_folder(root: &Path) -> std::result::Result<Vec<safe_zip::File>, CheckPro
 
 /// The capabilities this SolidCraft serves, as a manifest lists them.
 fn served() -> String {
-    craft_plugin::CAPABILITIES.iter().map(|(name, (major, minor))| format!("\"{name}@{major}.{minor}\"")).collect::<Vec<_>>().join(", ")
+    craft_plugin::CAPABILITIES.iter().map(|(name, (major, minor), _)| format!("\"{name}@{major}.{minor}\"")).collect::<Vec<_>>().join(", ")
 }
 
 /// What to change for a refusal of `field`.

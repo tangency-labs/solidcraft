@@ -28,6 +28,11 @@ pub struct Placement {
     /// Text stays as typed until a point or handle moves the centre.
     xy: Option<[String; 2]>,
     replace: Option<usize>,
+    /// A viewport Shift-click, consumed by the dialog's Apply path.
+    pub(super) next: Option<Sel>,
+    /// Shift is held, so the view offers supports for the next cut whichever field is active
+    /// ([`offer_next`]).
+    offers_next: bool,
     /// The plane already turned to the view ([`face_view`]): each is turned once.
     pub(super) faced: Option<Plane>,
     /// Point labels live only as long as their picks in this inspection.
@@ -51,11 +56,17 @@ impl Placement {
     }
 }
 
+/// The Distance as `inspect.section` reads it: a bare number in the design's unit, in a formula too.
+fn depth(s: &Session, offset: &str) -> Option<f64> {
+    let e = crate::length_input::expression(&s.doc, offset, ValueKind::Length);
+    solidcraft_engine::doc::Document::eval_as_features(&s.doc.evaluation_values(), &e, ValueKind::Length).ok()
+}
+
 /// A changed or deleted reference must not silently shift an existing section on Edit.
 pub(super) fn still_matches(s: &Session, d: &Dialog, saved: solidcraft_engine::SectionPlane) -> bool {
     let Kind::Section { offset, flip, slice, .. } = &d.kind else { return false };
     let Ok((cut, _)) = section_cut(s, d) else { return false };
-    let Ok(depth) = crate::length_input::eval(&s.doc, offset, ValueKind::Length) else { return false };
+    let Some(depth) = depth(s, offset) else { return false };
     let normal = if *flip && !*slice { -cut.normal() } else { cut.normal() };
     super::same_cut((cut.offset(-depth).origin, normal), (saved.origin, saved.normal))
 }
@@ -169,7 +180,11 @@ fn resolve(s: &Session, items: &[Sel], placement: &Placement) -> Result<Option<P
 }
 
 pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, String> {
-    let Kind::Section { placement, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    let Kind::Section { placement, to_box, .. } = &d.kind else { return Err(tr!("section.refs_tip").into()) };
+    if to_box.on() {
+        // Its picks are the box's parts: there is no plane to show or turn.
+        return Err(tr!("section.refs_tip").into());
+    }
     if let Some(frame) = placement.frame {
         return Ok(frame);
     }
@@ -198,20 +213,22 @@ pub(super) fn base(s: &Session, d: &Dialog, preview: bool) -> Result<Plane, Stri
 
 /// Whether a Section Analysis still needs picks to have a plane: Plane stays the active field.
 pub(super) fn awaits_plane(s: &Session, d: &Dialog) -> bool {
-    matches!(d.kind, Kind::Section { .. }) && base(s, d, false).is_err()
+    super::section_box::by_plane(&d.kind) && base(s, d, false).is_err()
 }
 
 /// Whether the view offers picks for this dialog's active input. A Section Analysis offers them
 /// only while Plane is the active field, or while Follow reference or the pivot waits for a pick
-/// (#44065); every other dialog offers them all along.
+/// (#44065); one cut to a box, whose picks are its parts, and every other dialog offer them all along.
 pub(crate) fn offers_picks(d: &Dialog) -> bool {
-    let Kind::Section { placement, .. } = &d.kind else { return true };
-    placement.waits_for_pick() || !d.picks_idle
+    match &d.kind {
+        Kind::Section { placement, to_box, .. } if !to_box.on() => placement.waits_for_pick() || !d.picks_idle,
+        _ => true,
+    }
 }
 
 /// Whether the pivot's Pick choice waits for a point.
 pub(crate) fn picks_pivot(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Section { placement, .. } if placement.target != 0)
+    matches!(&d.kind, Kind::Section { placement, to_box, .. } if !to_box.on() && placement.target != 0)
 }
 
 /// Whether a click or a marquee in the view picks for this Section Analysis: while the view offers
@@ -266,6 +283,107 @@ fn proposal(s: &Session, d: &Dialog, sel: Sel) -> Result<Vec<Sel>, String> {
         items.insert(placement.replace.unwrap_or(items.len()).min(items.len()), sel);
     }
     Ok(items)
+}
+
+fn shift_alone(held: crate::tool_modifiers::Held) -> bool {
+    use crate::tool_modifiers::{Match, ModifierCombo};
+    ModifierCombo::SHIFT.matches(held, Match::Exact)
+}
+
+/// Whether this is a new cut by a plane, complete, that a Shift-click may keep.
+fn can_start_next(s: &Session, d: &Dialog) -> bool {
+    let Kind::Section { placement, add: true, edit: None, .. } = &d.kind else { return false };
+    super::section_box::by_plane(&d.kind)
+        && !placement.waits_for_pick()
+        && placement.replace.is_none()
+        && d.inputs.first().is_some_and(|input| !input.items.is_empty() && !matches!(resolve(s, &input.items, placement), Ok(None)))
+}
+
+/// While Shift is held the view offers the supports a Shift-click starts the next cut from, also
+/// with another field than Plane active: it keeps the current cut, so nothing changes unseen
+/// (#33461, #44065). Called before the view looks what is under the pointer.
+pub(crate) fn offer_next(app: &mut SolveApp, held: crate::tool_modifiers::Held) {
+    let ready = shift_alone(held) && app.applying.is_none() && !crate::view_windows::is_clean(app);
+    let Some(d) = app.dialog.as_mut() else { return };
+    let offers = ready && can_start_next(&app.session, d);
+    if let Kind::Section { placement, .. } = &mut d.kind {
+        placement.offers_next = offers;
+    }
+}
+
+/// Whether the view offers `item` as the support of the next cut ([`offer_next`]).
+pub(super) fn is_next(s: &Session, d: &Dialog, item: &Sel) -> bool {
+    matches!(&d.kind, Kind::Section { placement, .. } if placement.offers_next)
+        && matches!(reference(s, item), Some(Reference::Support(_)))
+        && !sels(d, 0).iter().any(|old| selection::same_item(old, item))
+}
+
+/// Only a new support starts another cut. Points, axes and replacing a row
+/// still build one frame, and an edit never saves on a pick.
+pub(crate) fn shift_click(app: &mut SolveApp, sel: &Sel, held: crate::tool_modifiers::Held) -> bool {
+    if !shift_alone(held) || app.applying.is_some() {
+        return false;
+    }
+    let clean = crate::view_windows::is_clean(app);
+    let Some(d) = app.dialog.as_mut() else { return false };
+    if !can_start_next(&app.session, d) || !matches!(reference(&app.session, sel), Some(Reference::Support(_))) {
+        return false;
+    }
+    let Kind::Section { placement, .. } = &mut d.kind else { return false };
+    let Some(input) = d.inputs.first() else { return false };
+    // Consume the gesture in Clean View without replacing the support or
+    // leaving a pick for the dialog to apply when it reappears.
+    if !clean && !input.items.iter().any(|old| selection::same_item(old, sel)) {
+        // A refused pick left the previous support intact. Check both cuts afresh.
+        d.error = None;
+        placement.next = Some(sel.clone());
+    }
+    true
+}
+
+/// Apply starts the next cut square to its support, turning about the view's centre.
+pub(super) fn reset_after_apply(d: &mut Dialog) {
+    if let Kind::Section { rx, ry, placement, .. } = &mut d.kind {
+        **placement = Default::default();
+        (*rx, *ry) = ("0 deg".into(), "0 deg".into());
+        sync_list(d);
+        for key in ["turn0", "pivot", "pivot_grab"] {
+            d.extra.remove(key);
+        }
+    }
+}
+
+/// Try both cuts before committing either. The engine counts slice walls and
+/// hidden planes and rejects coincident cuts. Restoring a hidden cut is not an add.
+pub(super) fn check_next(app: &SolveApp, d: &Dialog, pick: &Sel) -> Result<(), String> {
+    let s = &app.session;
+    let refused = || tr!("section.apply_refused").to_owned();
+    if s.doc.saved_sections.len() + 2 > solidcraft_engine::doc::saved_sections::MAX_SAVED_SECTIONS {
+        return Err(refused());
+    }
+    let mut next = d.clone();
+    if let Some(input) = next.inputs.first_mut() {
+        input.items.clear();
+    }
+    reset_after_apply(&mut next);
+    next.pick(s, pick.clone());
+    let mut state = s.section_state();
+    for draft in [d, &next] {
+        let mut commands = super::apply_commands(app, draft)?;
+        let [(_, params)] = commands.as_mut_slice() else { return Err(refused()) };
+        // As in the viewport, avoid copying the design just to preview a fixed plane.
+        if let Some(fields) = params.as_object_mut()
+            && !fields.contains_key("follow")
+        {
+            fields.remove("save");
+        }
+        let count = state.planes.len() + state.hidden.len();
+        state = s.section_preview(state, params);
+        if state.planes.len() + state.hidden.len() != count + 1 {
+            return Err(refused());
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn pick(s: &Session, d: &mut Dialog, sel: Sel) {
@@ -341,6 +459,10 @@ pub(super) fn accept(s: &Session, d: &mut Dialog, items: Vec<Sel>) {
 /// afterwards leave the side as it is. Seen edge-on, the plane keeps its own side. Whether the
 /// kept side changed.
 pub(super) fn face_view(app: &SolveApp, d: &mut Dialog) -> bool {
+    // A box has no side to turn. The plane it stands in for stays the one already turned.
+    if super::section_box::on(&d.kind) {
+        return false;
+    }
     let on = app.preferences.section_faces_view;
     let Kind::Section { add, edit, offset, placement, .. } = &d.kind else { return false };
     let faced = placement.faced;
@@ -383,7 +505,7 @@ pub(super) fn keep_on(s: &Session, d: &mut Dialog, p: Vec3) {
         let to = cad_geom::affine::distance_along(p.into(), cut.normal().into(), cut.origin.into());
         if let Kind::Section { offset, .. } = &mut d.kind
             && to.is_finite()
-            && crate::length_input::eval(&s.doc, offset, ValueKind::Length).map_or(true, |v| (v - to).abs() > 1e-9)
+            && depth(s, offset).is_none_or(|v| (v - to).abs() > 1e-9)
         {
             *offset = crate::length_input::precise(&s.doc, to);
         }
@@ -402,7 +524,7 @@ pub(crate) fn hover(app: &SolveApp, d: &Dialog) -> Option<Sel> {
 pub(crate) fn ghost(s: &Session, d: &Dialog, item: &Sel) -> Option<(Plane, bool)> {
     let Kind::Section { placement, offset, flip, slice, .. } = &d.kind else { return None };
     let distance = if placement.reattach { follow::replacement_offset(placement).unwrap_or(offset) } else { offset };
-    let depth = crate::length_input::eval(&s.doc, distance, ValueKind::Length).ok()?;
+    let depth = depth(s, distance)?;
     let cut = if placement.reattach {
         super::section_turn(s, d, follow::ghost(s, d, item)?).ok()?.0.offset(-depth)
     } else if placement.target != 0
@@ -474,6 +596,10 @@ pub(super) fn saved_point(d: &Dialog, item: &Sel, body: &str, point: Vec3) -> St
 fn saved_type(d: &Dialog, item: &Sel) -> Option<&'static str> {
     let Kind::Section { placement, .. } = &d.kind else { return None };
     placement.point_types.iter().find_map(|(sel, id)| (sel == item).then(|| solidcraft_ui_text::tr_by_id(id)))
+}
+
+pub(super) fn apply_hint() -> Field<'static> {
+    Field::hint("section_apply", tr!("section.apply_hint")).with_help(tr!("section.apply_help"))
 }
 
 pub(super) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {

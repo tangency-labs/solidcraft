@@ -74,6 +74,12 @@ fn union_again(a: &Body, b: &Body, refused: &Error) -> solidcore_ops::Result<Opt
     }
 }
 
+/// Whether a cylinder of one of `a` and `b` is sunk a hair into a flat face of the other
+/// ([`ops::has_sunk_cylinder`]).
+pub(crate) fn has_sunk_cylinder(a: &Body, b: &Body) -> Result<bool> {
+    call::ops_on("has_sunk_cylinder", &operands(&[a, b]), || ops::has_sunk_cylinder(a, b))
+}
+
 /// [`boolean`] of `a` and `b` tagged as operands 0 and 1 ([`super::history::tag`]): the tagged
 /// copies are the operation's to consume, so they are not copied again. A boolean of tagged
 /// copies made them and then copied them both, the larger operand's copy as dear as the
@@ -94,7 +100,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
     let Err(ref err) = first else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && (matches!(err, Error::NotSolid) || err.is_solid_leak())) {
+    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && (err.is_no_solid() || err.is_solid_leak())) {
         return first;
     }
     let ta = super::history::tag(a, 0)?;
@@ -107,7 +113,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
     match retry {
         ok @ Ok(Some(_)) => ok,
         ok @ Ok(None) if op == BooleanOp::Intersect => ok,
-        Err(e @ Error::Cancelled(_)) => Err(e),
+        Err(e) if e.is_stopped() => Err(e),
         _ => first,
     }
 }
@@ -154,14 +160,14 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
     let Some((sa, sb)) = shared_pair else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || matches!(err, Error::NotSolid) || err.is_solid_leak()) {
+    if !(err.is_radial_sector_failure() || err.is_no_solid() || err.is_solid_leak()) {
         return first;
     }
     let ta = super::history::tag(sa, 0)?;
     let tb = super::history::tag(sb, 1)?;
     match call::ops_on("SmApiBoolean", &operands(&[sa, sb]), || union_again(&ta, &tb, err)) {
         ok @ Ok(Some(_)) => ok,
-        Err(e @ Error::Cancelled(_)) => Err(e),
+        Err(e) if e.is_stopped() => Err(e),
         _ => first,
     }
 }
@@ -202,7 +208,7 @@ pub(crate) fn union_all(bodies: &[&Body]) -> Result<Body> {
             let fresh = copies(bodies)?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
+                Err(e) if e.is_stopped() => Err(e),
                 Err(_) => Err(first),
             }
         }
@@ -269,7 +275,7 @@ pub(crate) fn union_all_tagged(bodies: &[&Body]) -> Result<Body> {
             let fresh = tag_all()?;
             match union_one_by_one(fresh) {
                 Ok(b) => Ok(b),
-                Err(e @ Error::Cancelled(_)) => Err(e),
+                Err(e) if e.is_stopped() => Err(e),
                 Err(_) => Err(first),
             }
         }

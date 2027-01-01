@@ -222,16 +222,15 @@ and their qualification remain separate work.
 
 ## Decisions that supersede the original plan
 
-- **Integration branch:** Drawing feature PRs target `drawings`; shared foundations
-  follow the agreed owner/integration target. The maintainer shepherd handles
-  integration from `main`; do not open competing synchronization PRs.
-  See the [branch decision][branch] and [shepherd clarification][shepherd]. This
-  is the Drawing-specific update to the plan's original `main` instructions.
-- **Kernel boundary:** the [current kernel pause][kernel-pause] and
-  [CONTRIBUTING](../CONTRIBUTING.md#kernel-work-is-paused) still apply. The
-  [kernel/SolidCore tracking PR #4012][kernel-tracking] is separate work, not
-  proof that a portable extraction or Drawing HLR API has landed. Coordinate
-  W02–W06 with their current authors; do not start another truck-specific backend.
+- **Integration branch:** Drawing feature PRs target `main`. The
+  [earlier branch decision][branch] and [shepherd clarification][shepherd]
+  document the earlier use of the `drawings` branch.
+- **Kernel boundary:** follow the guidance for [new kernel work in scx](../CONTRIBUTING.md#new-kernel-work-goes-in-scx)
+  and [fixes to the vendored solidcore kernel](../CONTRIBUTING.md#kernel-work-goes-in-solidcore).
+  The [earlier kernel pause][kernel-pause] and [kernel/SolidCore tracking PR #4012][kernel-tracking]
+  document the history. Verify delivery of portable extraction and the Drawing HLR API
+  separately. Coordinate W02–W06 with their current authors and avoid starting
+  another truck-specific backend.
 - **G3 — drawings are embedded:** the [new in-design contract][g3]
   supersedes the earlier linked Drawing-file option. Each authored drawing
   lives in a separate entry in the design's container, or inline in plain

@@ -31,6 +31,9 @@ pub struct WriteRequest<'a> {
     pub name: &'a str,
     pub meta: &'a Metadata,
     pub quality: MeshOptions,
+    /// Millimetres per output length unit (`1.0` for `mm`, `1000.0` for `m`). Writers whose
+    /// format does not take `units` ignore it.
+    pub mm_per_unit: f64,
     /// A PNG of the bodies.
     pub thumbnail: Option<&'a [u8]>,
 }

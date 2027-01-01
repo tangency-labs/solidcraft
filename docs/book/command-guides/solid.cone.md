@@ -11,9 +11,9 @@ Make a cone or a tapered cylinder from two diameters and a height: a lathe cente
 
 | Choice in the dialog | Meaning | Example or reason to choose it |
 | --- | --- | --- |
-| Diameter | The diameter of the base circle. It starts at 20 mm and must be more than 0. | 1 in for a 1 in shaft. |
-| Top diameter | The diameter of the other end. It starts at 0, a point. More than 0 makes a tapered cylinder (a frustum). | 0 for a center point. 0.75 in for a plug that tapers from 1 in. |
-| Height | How far the top is from the base, along Z. It starts at 20 mm. Negative runs it down. | 0.866 in for a 60° point on a 1 in diameter. |
+| Diameter | The diameter of the base circle. It starts at 20 mm and must be more than 0. Type it, or pull the arrow at the base in the model. | 1 in for a 1 in shaft. |
+| Top diameter | The diameter of the other end. It starts at 0, a point. More than 0 makes a tapered cylinder (a frustum). Type it, or pull the arrow at the top edge in the model; it opens a point too. | 0 for a center point. 0.75 in for a plug that tapers from 1 in. |
+| Height | How far the top is from the base, along Z. It starts at 20 mm. Negative runs it down. Type it, or pull the arrow on the top in the model. | 0.866 in for a 60° point on a 1 in diameter. |
 | Placement, X, Y, Z | Placement is always Base Center: X, Y and Z set the center of the base circle. | 0, 0, 0. |
 | Operation | It starts at New Body. New Body makes a separate body. Join adds it to a body it touches. Cut takes it out. Intersect keeps only the material inside both. | Join to put a point on the end of a shaft. Cut to cut a cone shape into a face. |
 

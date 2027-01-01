@@ -68,7 +68,7 @@
     "clipboard.pasted_sketch": "عناصر الرسم الملصقة: {count} (محددة: اسحبها، أو اضغط M لتحريكها)",
     "sketch.constraint_applied": "تم تطبيق القيد",
     "sketch.projection_applied": "تم تطبيق الإسقاط",
-    "sketch.construction_needs_sketch": "وضع الخطوط المساعدة مخصص للرسم داخل رسم تخطيطي: ابدأ بتحرير رسم أولًا",
+    "sketch.construction_needs_sketch": "وضع الخطوط المساعدة مخصص للرسم داخل رسم: حرّر رسمًا أولًا",
     "sketch.select_curves_first": "حدد منحنيات الرسم أولًا",
     "sketch.parameter_defined": "تم تعريف المعامل {name}",
     "sketch.parameters_defined": "تم تعريف المعاملات {names}",

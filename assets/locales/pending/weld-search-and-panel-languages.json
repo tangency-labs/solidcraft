@@ -1,0 +1,49 @@
+{
+  "ar": {
+    "ui.weld.look_all": "كل لحامات هذا التصميم",
+    "ui.weld.look_all_reset": "العودة إلى الافتراضي",
+    "ui.weld.look_all_use": "استخدام هذا المظهر",
+    "ui.weld.none_to_convert": "لم يبقَ للّحامات المحددة خط لحام يمكن تحويله",
+    "ui.weld.pick.contour": "محيط {index}",
+    "ui.weld.select_first": "حدد لحامًا أولًا، في العرض أو في مجلد اللحامات",
+    "ui.weld.size.stud_and_places": "يحتفظ المسمار المحدد بمقاسه. ويحصل كل موضع آخر يُنقر على طوق مسمار بهذا القطر."
+  },
+  "he": {
+    "ui.weld.look_all": "כל הריתוכים בתכן הזה",
+    "ui.weld.look_all_reset": "חזרה לברירת המחדל",
+    "ui.weld.look_all_use": "שימוש במראה הזה",
+    "ui.weld.none_to_convert": "לריתוכים שנבחרו לא נשאר תפר להמרה",
+    "ui.weld.pick.contour": "קו מתאר {index}",
+    "ui.weld.select_first": "בחרו קודם ריתוך, בתצוגה או בתיקיית הריתוכים",
+    "ui.weld.size.stud_and_places": "הבורג שנבחר שומר על המידה שלו. כל מקום אחר שלוחצים עליו מקבל צווארון של בורג בקוטר הזה."
+  },
+  "ja": {
+    "ui.weld.look_all": "このデザインのすべての溶接",
+    "ui.weld.look_all_reset": "既定に戻す",
+    "ui.weld.look_all_use": "この外観を使う",
+    "ui.weld.none_to_convert": "選択した溶接には変換できるビードが残っていません",
+    "ui.weld.pick.contour": "輪郭 {index}",
+    "ui.weld.select_first": "先に溶接を選択してください（ビューまたは溶接フォルダー）",
+    "ui.weld.size.stud_and_places": "選択したスタッドは自身の寸法を保ちます。クリックした他の位置には、この直径のスタッドのカラーが付きます。"
+  },
+  "vi": {
+    "ui.weld.look_all": "Mọi mối hàn của thiết kế này",
+    "ui.weld.look_all_reset": "Trở về mặc định",
+    "ui.weld.look_all_use": "Dùng kiểu này",
+    "ui.weld.none_to_convert": "Các mối hàn đã chọn không còn đường hàn nào để chuyển",
+    "ui.weld.notice.joints_lost_one": "1 mối nối của mối hàn đã mất và bị bỏ qua ({why}): phần còn lại vẫn được dựng. Nó trở lại cùng với chi tiết của nó.",
+    "ui.weld.pick.contour": "Đường viền {index}",
+    "ui.weld.select_first": "Hãy chọn một mối hàn trước, trong khung nhìn hoặc trong thư mục Mối hàn",
+    "ui.weld.size.stud_and_places": "Đinh đã chọn giữ kích thước riêng. Mỗi vị trí khác được bấm sẽ có vành của đinh có đường kính này."
+  },
+  "zh": {
+    "ui.weld.look_all": "此设计的所有焊缝",
+    "ui.weld.look_all_reset": "恢复默认",
+    "ui.weld.look_all_use": "使用此外观",
+    "ui.weld.none_to_convert": "所选焊缝已没有可转换的焊道",
+    "ui.weld.notice.joints_lost_one": "该焊缝有 1 个接头已丢失并被略去（{why}）：其余部分已生成。零件恢复后该接头也会恢复。",
+    "ui.weld.pick.contour": "轮廓 {index}",
+    "ui.weld.select_first": "请先在视图或焊缝文件夹中选择一条焊缝",
+    "ui.weld.size.stud_and_places": "所选螺柱保持自身尺寸。单击的其他每个位置都会得到该直径螺柱的焊环。"
+  }
+}

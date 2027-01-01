@@ -227,6 +227,21 @@ impl Mesh {
         ])
     }
 
+    /// Corners for painting one face, in mesh order and in the caller's display frame.
+    /// Reject mismatched face tags or a bad corner rather than returning a partial fill.
+    pub fn face_facets(&self, face: u32, place: impl Fn(Vec3) -> Vec3) -> Option<Vec<[Vec3; 3]>> {
+        if self.triangles.len() != self.tri_face.len() {
+            return None;
+        }
+        let mut facets = Vec::new();
+        for (indices, &owner) in self.triangles.iter().zip(&self.tri_face) {
+            if owner == face {
+                facets.push(self.tri(indices)?.map(&place));
+            }
+        }
+        Some(facets)
+    }
+
     /// Each side of the triangles once, by its two corners: a side two triangles share is one
     /// entry, though a display mesh may give every triangle corners of its own, and a side of no
     /// length is left out. Triangles with an index out of range are skipped.
@@ -333,6 +348,21 @@ mod tests {
             "spare capacity is held too"
         );
         assert_eq!(Mesh::default().heap_bytes(), 0);
+    }
+
+    #[test]
+    fn face_facets_select_and_place_only_the_requested_face() {
+        let mut mesh = fixture();
+        mesh.push_triangle([2, 1, 0], 6);
+        assert_eq!(
+            mesh.face_facets(6, |p| p + Vec3::Z),
+            Some(vec![[Vec3::Y + Vec3::Z, Vec3::X + Vec3::Z, Vec3::Z]])
+        );
+        assert_eq!(mesh.face_facets(5, |p| p), Some(vec![]));
+        mesh.push_triangle([0, 1, 3], 6);
+        assert!(mesh.face_facets(6, |p| p).is_none());
+        assert_eq!(mesh.tri_face.pop(), Some(6));
+        assert!(mesh.face_facets(7, |p| p).is_none());
     }
 
     /// A side two triangles share is listed once, though each triangle has corners of its own

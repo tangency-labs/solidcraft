@@ -34,7 +34,7 @@ use std::collections::BTreeSet;
 use super::offset_executive::cavity::material_at;
 use super::offset_executive::clip::{face_hull, projection};
 use super::offset_executive::consumed::{plane, Plane};
-use super::offset_executive::p2::{shell_brep_simple, ShellOptions};
+use super::offset_executive::p2::{shell_brep_simple_reporting, ShellOptions, SimpleShell};
 use super::thin_features::{boss_cylinder, clear_of, feature_from, remove_cap_rims, MAX_FEATURES};
 use crate::blend::feature_executive::{defeature_and_rebuild, RebuildBrepType};
 use crate::boolean::api_brep::{boolean_difference, boolean_union};
@@ -391,7 +391,8 @@ fn left_solid(k: &Kernel, made: &Brep, found: &[(Boss, Hollow)]) -> Result<bool>
 /// The inward shell of `b` (`options`, `open` left open) with each boss that stands over an
 /// edge hollowed on its own (module docs). For a shell the offset refused, or one it `made` with
 /// the hollow of such a boss missing; `None` where `b` has no such boss, `made` has all their
-/// hollows, or one of the steps declines.
+/// hollows, or one of the steps declines. The inside corners it has sharp are those of the shell
+/// without the bosses: a boss stands on planes and meets no round.
 ///
 /// # Errors
 ///
@@ -403,7 +404,7 @@ pub(super) fn shell_hollowing_bosses(
     options: ShellOptions,
     open: &[FaceId],
     made: Option<&Brep>,
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     match hollowing(k, b, options, open, made) {
         Err(e) if e.is_cancelled() => Err(e),
         Err(_) => Ok(None),
@@ -418,7 +419,7 @@ fn hollowing(
     options: ShellOptions,
     open: &[FaceId],
     made: Option<&Brep>,
-) -> Result<Option<Brep>> {
+) -> Result<Option<SimpleShell>> {
     let wall = -options.offset.distance;
     if !(wall.is_finite() && wall > 0.0 && options.create_offset_solid) {
         return Ok(None);
@@ -441,7 +442,8 @@ fn hollowing(
         base = rest;
         features.push(feature);
     }
-    let mut result = shell_brep_simple(k, &base, options, open)?;
+    let mut shelled = shell_brep_simple_reporting(k, &base, options, open)?;
+    let mut result = shelled.shell;
     for feature in features {
         result = boolean_union(k, result, feature)?;
     }
@@ -455,7 +457,9 @@ fn hollowing(
         result = boolean_difference(k, result, void)?;
     }
     result.refresh_cached_topology();
-    Ok(is_manifold_solid(&result)?.then_some(result))
+    let whole = is_manifold_solid(&result)?;
+    shelled.shell = result;
+    Ok(whole.then_some(shelled))
 }
 
 /// The coordinate axis farthest from `axis`.
