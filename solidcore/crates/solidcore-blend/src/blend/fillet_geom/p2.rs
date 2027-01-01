@@ -816,10 +816,30 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
     Ok(solver.rolled_faces.iter().any(Option::is_some))
 }
 
-/// Not upstream (#23834): whether `corner` is the End on its end face of a blend that takes
-/// material off: a round or a chamfer of a convex edge between two faces of a solid. Only such an
-/// End ends past its end face, where that face runs on smoothly into the next one. A failure in
-/// telling is `false`: the End is then as it was before.
+/// Not upstream (#23834): whether the blend that ends at `corner` takes material off: it is on a
+/// convex edge between two faces of a solid.
+///
+/// # Errors
+/// Those of the topology queries and of telling the edge's convexity.
+fn is_on_convex_edge(k: &Kernel, target: &mut Brep, corner: &FilletCorner) -> Result<bool> {
+    let Some(eu) = corner
+        .solver_eus
+        .as_deref()
+        .and_then(|eus| eus.first().copied())
+    else {
+        return Ok(false);
+    };
+    let Some(e) = eu1::edge(target, eu)? else {
+        return Ok(false);
+    };
+    Ok(edge::is_manifold(target, e)?
+        && !crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?)
+}
+
+/// Not upstream (tangency-labs/solidcraft#46261): whether `corner` is the End on its end face of a
+/// blend that takes material off ([`is_on_convex_edge`]). Only such an End ends past its end face,
+/// where that face runs on smoothly into the next one. A failure in telling is `false`: the End is
+/// then as it was before.
 ///
 /// # Errors
 /// Only an unported or cancelled step's.
@@ -827,21 +847,10 @@ fn ends_convex_blend(k: &Kernel, target: &mut Brep, corner: &FilletCorner) -> Re
     let on_end_face = corner
         .blend
         .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face);
-    let blended = corner
-        .solver_eus
-        .as_deref()
-        .and_then(|eus| eus.first().copied());
-    let (true, Some(blended)) = (on_end_face, blended) else {
+    if !on_end_face {
         return Ok(false);
-    };
-    let mut convex = || -> Result<bool> {
-        let Some(e) = eu1::edge(target, blended)? else {
-            return Ok(false);
-        };
-        Ok(edge::is_manifold(target, e)?
-            && !crate::blend::fillet_solver::p5::is_concave_edge(k, target, e)?)
-    };
-    match convex() {
+    }
+    match is_on_convex_edge(k, target, corner) {
         Err(e) if e.is_unported_or_cancelled() => Err(e),
         Err(_) => Ok(false),
         told => told,
@@ -5070,12 +5079,19 @@ impl FilletBrep {
         rail_index: usize,
     ) -> Result<Option<FaceId>> {
         let mut find = || -> Result<Option<FaceId>> {
+            let the_corner = corners.corner(corner)?;
+            if !the_corner
+                .blend
+                .is_some_and(crate::blend::blend_corner::BlendCorner::is_end_on_end_face)
+            {
+                return Ok(None);
+            }
             let geom = self.geom(g1)?;
             match geom.fillet_solver() {
                 Some(id) if solvers.solver(id)?.chamfer.is_none() => {}
                 _ => return Ok(None),
             }
-            if !ends_convex_blend(k, target, corners.corner(corner)?)? {
+            if !is_on_convex_edge(k, target, the_corner)? {
                 return Ok(None);
             }
             match geom.rail(rail_index) {
