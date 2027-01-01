@@ -1108,6 +1108,19 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
     }
 }
 
+/// solidcore's location of a point, a region it is unsure of named as that and never read as
+/// material or as outside.
+pub(crate) fn point_location(l: solidcore_ops::PointLocation) -> solidcraft_kernel_api::points::PointLocation {
+    use solidcore_ops::PointLocation as Found;
+    use solidcraft_kernel_api::points::PointLocation;
+    match l {
+        Found::Inside => PointLocation::Inside,
+        Found::Outside => PointLocation::Outside,
+        Found::OnBoundary => PointLocation::On,
+        Found::Unsure { .. } => PointLocation::Undecided,
+    }
+}
+
 /// Refuses a point to classify with a coordinate that is not finite.
 fn finite_point(p: Vec3) -> Result<()> {
     if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
@@ -1168,6 +1181,12 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
                 .collect::<Result<_>>()?;
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
+        }
+        // a ray past the body's box meets no face of it: no exact form is made to say so (a spot's line
+        // through its stack is asked of every part of the model)
+        let usable = origin.iter().chain(&direction).all(|v| v.is_finite()) && direction.iter().any(|v| *v != 0.0);
+        if usable && !body.is_mesh() && !body.ray_meets_exact_bounds(Vec3::from(origin), Vec3::from(direction)) {
+            return Ok(Vec::new());
         }
         let (form, queries) = match &mut self.rays {
             Some(rays) => rays,
@@ -2959,9 +2978,7 @@ impl Body {
         if let Some(form) = self.ops.get() {
             return Ok(Some(form));
         }
-        solidcraft_smlib::start();
-        let fast = self.unchecked_faces();
-        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+        match self.ops_form_from_record() {
             Ok(form) => Ok(Some(std::sync::Arc::new(form))),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
                 log::debug!("no form for this look: {e}");
@@ -2972,6 +2989,29 @@ impl Body {
                 if self.ops.refuse(OpsRefusal::of(&e)).is_some() { Ok(None) } else { Err(()) }
             }
         }
+    }
+
+    /// A form made from the record now, for the caller alone: nothing of it is kept.
+    fn ops_form_from_record(&self) -> solidcore_ops::Result<(solidcore_ops::Body, solidcore_ops::Order)> {
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
+    }
+
+    /// The form as the record gives it, the caller's own: for work whose answer must not depend on
+    /// what was asked of the body before. A question asked of the shared form ([`Body::ops_body`])
+    /// may make the trims a face lacks there, and raise edge tolerances with them (#45447). So this
+    /// is a copy of the shared form while nothing wrote to it, else a form made from the record
+    /// again. None where [`Body::ops_body`] gives none; an error where the body has a form and this
+    /// one could not be made now, which is not to be taken for a body without one.
+    pub(crate) fn ops_body_as_read(&self) -> Option<solidcore_ops::Result<OpsForm>> {
+        if let Some(own) = self.own() {
+            return own.ops_body_as_read();
+        }
+        let shared = self.ops_body()?;
+        let (ops, order) = &*shared;
+        let form = ops.copy_as_made(order).and_then(|copy| copy.map_or_else(|| self.ops_form_from_record(), Ok));
+        Some(form.map(std::sync::Arc::new))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -6216,13 +6256,38 @@ impl Body {
                 ClassifiedPoint::On { face, normal: UnitNormal { value: normal.value, bound: normal.bound } }
             }
         };
-        body.classify_points_with_normals(order, &points, face).map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
+        // (under the job's stop token: a direct ops call has none of its own)
+        let found = crate::watch::under_stop(|| body.classify_points_with_normals(order, &points, face));
+        found.map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
             solidcore_ops::Error::Argument => {
                 KernelError::Invalid("the point must lie on the selected face, or on an exact boundary face when face is omitted".into())
             }
-            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("classify points with normals: {message}")),
-            e => KernelError::Failed(format!("classify points with normals: {e}")),
+            solidcore_ops::Error::Degenerate => KernelError::Invalid(
+                "a point lies on the boundary where there is no single outward normal (the tip of a cone): ask for the classes alone".into(),
+            ),
+            e => ops_failure("classify points with normals", e),
         })
+    }
+
+    /// Where each of `points` lies against the body, in order, through one exact classification
+    /// ([`solidcore_ops::Body::locate_points`]) at the tolerance
+    /// [`Self::classify_points_with_normals`] uses. It reads no face and no normal, so a point at
+    /// the tip of a cone has an answer too, and a region the kernel cannot tell the material of is
+    /// named as that. The first point it cannot place fails them all; a stop comes before every
+    /// other failure.
+    pub fn locate_points(&self, points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        const WHAT: &str = "locate points";
+        for &p in points {
+            finite_point(p)?;
+        }
+        let form = self.ops_body_result(WHAT, || KernelError::Invalid("point classification needs an exact body".into()))?;
+        let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
+        // (under the job's stop token, as with normals)
+        let found = crate::watch::under_stop(|| form.0.locate_points(&points)).map_err(|e| ops_failure(WHAT, e))?;
+        if let Some(Err(stop)) = found.iter().find(|l| l.as_ref().is_err_and(ops_stopped)) {
+            return Err(KernelError::Stopped(format!("{WHAT}: {stop}")));
+        }
+        found.into_iter().map(|l| l.map(point_location).map_err(|e| ops_failure(WHAT, e))).collect()
     }
 
     /// Which sides of the plane through `p` with normal `normal` immediately enter material of

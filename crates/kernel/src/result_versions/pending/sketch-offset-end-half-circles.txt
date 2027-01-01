@@ -1,0 +1,1 @@
+sketch: a half circle that closes an offset's end is put back between its ends on a new distance, so the curves the offset came from stay where they are (#14925)

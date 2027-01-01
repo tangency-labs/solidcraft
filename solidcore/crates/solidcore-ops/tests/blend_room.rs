@@ -2475,6 +2475,273 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// The volume a round `r` of the arc round the top of a round boss (radius `rho`, its axis `d`
+/// behind the flat wall it sticks out of, so its top is `rho - d < r` wide) takes off in front
+/// of the wall. The ball's centre runs round the circle of radius `rho - r`, `r` under the top, so
+/// `h` above it the boss is left within `p(h) = rho - r + sqrt(r^2 - h^2)` of its axis. In front
+/// of the wall that is the circular segment `A(p) = p^2 acos(d / p) - d sqrt(p^2 - d^2)`, nothing
+/// once `p <= d`, from `H = sqrt(r^2 - (r - (rho - d))^2)` on. So `r A(rho)` less the integral of
+/// `A(p(h))` over 0 to `H`: the midpoint rule in `t`, `h = H sin(t)`, on 20000 points.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn boss_round_taken(d: f64, rho: f64, r: f64) -> f64 {
+    let segment = |p: f64| {
+        if p <= d {
+            0.0
+        } else {
+            p * p * det::acos(d / p) - d * (p * p - d * d).sqrt()
+        }
+    };
+    let top = (r * r - (r - (rho - d)) * (r - (rho - d))).sqrt();
+    let n = 20_000_u32;
+    let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+    let left: f64 = (0..n)
+        .map(|i| {
+            let (sin, cos) = det::sin_cos((f64::from(i) + 0.5) * step);
+            let h = top * sin;
+            segment(rho - r + (r * r - h * h).sqrt()) * top * cos * step
+        })
+        .sum();
+    r * segment(rho) - left
+}
+
+/// Every edge of `b` through one of `points`, each once.
+fn edges_at(b: &Body, points: &[[f64; 3]]) -> Vec<usize> {
+    let mut edges: Vec<usize> = points.iter().map(|&p| edge_at(b, p)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
+/// A round past the far edge of a face it is wider than ([`EdgeOverflow::RollPast`]).
+fn roll_past() -> BlendOptions {
+    BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    }
+}
+
+/// solidcraft#22150: a round boss sticks 2 out of a block's side (radius 10, its axis 8 behind the
+/// side, 8 tall beside a block 20 tall), and the arc round its top is rounded by more than that 2.
+/// It was refused as larger than the faces beside the edge. The ball touches the top's plane
+/// behind the block's side, so the round takes the whole top and ends on that side: the top's face
+/// goes and the round's comes (8 faces, as before), and it takes off [`boss_round_taken`]. The
+/// same turned in space.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall() {
+    all_fixes();
+    let third = 1.0 / 3.0;
+    let turned = [
+        [2.0 * third, 2.0 * third, third],
+        [-2.0 * third, third, 2.0 * third],
+        [third, -2.0 * third, 2.0 * third],
+    ];
+    let square = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for (r, frame) in [(2.2, square), (3.0, square), (5.0, square), (3.0, turned)] {
+        let label = format!("r {r} {frame:?}");
+        let boss = make_cylinder([0.0; 3], 10.0, 8.0).unwrap();
+        let block = make_box([-22.0, -15.0, 0.0], [30.0, 30.0, 20.0]).unwrap();
+        let b = boolean::boolean(boss, block, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let [x, y, z] = frame;
+        b.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [y[0], y[1], y[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let place = |p: [f64; 3]| [0, 1, 2].map(|i| p[0] * x[i] + p[1] * y[i] + p[2] * z[i]);
+        let (sin, cos) = det::sin_cos(0.3);
+        let rim = edges_at(
+            &b,
+            &[
+                place([10.0 * cos, 10.0 * sin, 8.0]),
+                place([10.0 * cos, -10.0 * sin, 8.0]),
+            ],
+        );
+        let before = b.volume(1e-12).unwrap();
+        let faces = b.counts().unwrap()[0];
+        let sizes = vec![r; rim.len()];
+        blend_with(
+            &b,
+            Blend::Round,
+            &rim,
+            &sizes,
+            &[],
+            Corners::Filled,
+            roll_past(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{label}");
+        let (got, want) = (
+            before - b.volume(1e-12).unwrap(),
+            boss_round_taken(8.0, 10.0, r),
+        );
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{label}: took {got}, expected {want}"
+        );
+    }
+}
+
+/// The boss of [`an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`]
+/// with a ball as wide as the boss, which has no circle to run round: refused, the part left as it
+/// was.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn an_arc_round_wider_than_the_face_beside_it_and_as_wide_as_the_boss_is_still_refused() {
+    all_fixes();
+    let boss = make_cylinder([0.0; 3], 10.0, 12.0).unwrap();
+    let block = make_box([-22.0, -15.0, 0.0], [30.0, 30.0, 20.0]).unwrap();
+    let b = boolean::boolean(boss, block, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (sin, cos) = det::sin_cos(0.3);
+    let rim = edges_at(
+        &b,
+        &[
+            [10.0 * cos, 10.0 * sin, 12.0],
+            [10.0 * cos, -10.0 * sin, 12.0],
+        ],
+    );
+    let before = b.volume(1e-12).unwrap();
+    let sizes = vec![10.0; rim.len()];
+    let refused = blend_with(
+        &b,
+        Blend::Round,
+        &rim,
+        &sizes,
+        &[],
+        Corners::Filled,
+        roll_past(),
+    );
+    assert!(refused.is_err());
+    assert_eq!(b.volume(1e-12).unwrap(), before);
+}
+
+/// What a round `r` of a rim in a bore of radius `bore`, `s < r` above the bore's floor, takes off
+/// down to that floor: the closed form of
+/// [`a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`].
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn bore_round_taken(bore: f64, s: f64, r: f64) -> f64 {
+    let a = bore + r;
+    let upto = |u: f64| {
+        (a * a - bore * bore + r * r) * u
+            - u * u * u / 3.0
+            - a * (u * (r * r - u * u).max(0.0).sqrt() + r * r * det::asin((u / r).min(1.0)))
+    };
+    std::f64::consts::PI * (upto(r) - upto(r - s))
+}
+
+/// solidcraft#22150: a blind bore (radius `R = 10`) with a groove round it, `s = 0.5` above its
+/// floor, and the groove's lower rim rounded `r` wider than the strip of the bore between them. It
+/// was refused as running into the material. The bore's wall carried on below the floor holds the
+/// ball's contact, `r - s` under the floor, and the round ends on the floor. At the height `z` over
+/// the floor it takes the ring from `R` to `R + r - sqrt(r^2 - u^2)`, `u = z - s + r`, so with
+/// `A = R + r` it takes `pi` times the integral over `u` from `r - s` to `r` of
+/// `A^2 - R^2 + r^2 - u^2 - 2 A sqrt(r^2 - u^2)`.
+///
+/// The groove is 4 deep, so its side is a wall 4 from the rim on the flat face the round runs
+/// along: too far to be planned as one the round of 1 can run into, near enough for the round of
+/// 2, which stays 2 clear of it and still ends on the bore's floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor() {
+    all_fixes();
+    let (bore, s) = (10.0_f64, 0.5_f64);
+    for r in [1.0_f64, 2.0] {
+        let cut = |from: Body, at: f64, radius: f64, height: f64| {
+            let tool = make_cylinder([0.0, 0.0, at], radius, height).unwrap();
+            boolean::boolean(from, tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let block = make_cylinder([0.0, 0.0, -10.0], 20.0, 22.0).unwrap();
+        let b = cut(cut(block, 0.0, bore, 12.0), s, 14.0, 4.5);
+        let rim = edges_at(&b, &[[0.0, bore, s], [0.0, -bore, s]]);
+        let before = b.volume(1e-12).unwrap();
+        let sizes = vec![r; rim.len()];
+        blend_with(
+            &b,
+            Blend::Round,
+            &rim,
+            &sizes,
+            &[],
+            Corners::Filled,
+            roll_past(),
+        )
+        .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let want = bore_round_taken(bore, s, r);
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "r {r}: took {got}, expected {want}"
+        );
+    }
+}
+
+/// solidcraft#22150: a thin cup (outer radius 14, bore radius 10, its floor 2 thick) whose bore
+/// widens to 12 from 0.5 above the floor. One round of 1.5 on the step's rim, which runs into the
+/// bore's floor, and on the cup's outer bottom rim. The material below the floor given back to end
+/// the first round reaches out past the cup, so a round of the outer rim made before that came back
+/// sharp, and nothing said so. Both are taken: the step's as
+/// [`a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`] derives it, and the outer
+/// rim's by Pappus' theorem, the square of side `r` in the corner less the quarter disc about
+/// `c = 14 - r`: `2 pi (r^2 (c + r / 2) - (c pi r^2 / 4 + r^3 / 3))`.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
+fn a_bore_round_past_its_floor_keeps_the_round_of_the_cup_s_outer_edge() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let (outer, bore, s, r) = (14.0_f64, 10.0_f64, 0.5_f64, 1.5_f64);
+    let mut b = make_cylinder([0.0, 0.0, -2.0], outer, 12.0).unwrap();
+    for (at, radius) in [(0.0, bore), (s, 12.0)] {
+        let tool = make_cylinder([0.0, 0.0, at], radius, 12.0).unwrap();
+        b = boolean::boolean(b, tool, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let rims = edges_at(
+        &b,
+        &[
+            [0.0, bore, s],
+            [0.0, -bore, s],
+            [0.0, outer, -2.0],
+            [0.0, -outer, -2.0],
+        ],
+    );
+    let before = b.volume(1e-12).unwrap();
+    let sizes = vec![r; rims.len()];
+    blend_with(
+        &b,
+        Blend::Round,
+        &rims,
+        &sizes,
+        &[],
+        Corners::Filled,
+        roll_past(),
+    )
+    .unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let c = outer - r;
+    let rim = 2.0 * pi * (r * r * (c + r / 2.0) - (c * pi * r * r / 4.0 + r * r * r / 3.0));
+    let want = bore_round_taken(bore, s, r) + rim;
+    let got = before - b.volume(1e-12).unwrap();
+    assert!(
+        (got - want).abs() < 1e-7 * want,
+        "took {got}, expected {want}"
+    );
+}
+
 /// SolidCraft #36045: a round on a block's upright edge, wide enough to reach over a boss that
 /// stands on the block's end face across its front edge. The boss's opening splits that front
 /// edge into edges on one line, and the round's rail ends on the line in the gap between them,
@@ -3399,7 +3666,8 @@ fn strip_obstacles(part: impl Fn() -> Body) -> Vec<(&'static str, Body, Vec<[f64
 /// left floating by blends wider than the strip (#36478):
 ///
 /// - two chamfers take their own bars of the part, a bore or a pocket left as it was beside them,
-///   and a third edge gets its own; with a boss there they are refused, the part untouched;
+///   and a third edge gets its own; a boss in the band stays standing on the part (#36570), and
+///   with one on an end face they are refused, the part untouched;
 /// - two rounds of 6, whose ball stays clear of the strip (`r >= c / (2 - sqrt 2)`), are the round
 ///   of the part's corner as if it were never cut: the same volume as that round on the same part
 ///   with its corner whole, or refused where that is; with a bore or a pocket, the volume of the
@@ -3436,7 +3704,24 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
             &[],
             Corners::Filled,
         );
-        if what.starts_with("boss") {
+        if what == "boss beside the strip" {
+            assert!(made.is_ok(), "{what}, chamfers: {made:?}");
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let plain = strip_chamfer_bars()
+                .into_iter()
+                .fold(strip_part(), |p, bar| {
+                    with_tool(p, bar, BooleanOp::Subtract)
+                });
+            // 4 of the boss outside, and under it down to a plane tan(pi/8) deep each mm in from
+            // x = 6: at the disc's middle, 1.5 in
+            let boss = std::f64::consts::PI * 0.64 * (4.0 + 1.5 * (std::f64::consts::SQRT_2 - 1.0));
+            let (got, want) = (
+                b.volume(1e-12).unwrap(),
+                plain.volume(1e-12).unwrap() + boss,
+            );
+            assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+        } else if what.starts_with("boss") {
             assert!(made.is_err(), "{what}, chamfers: {made:?}");
             assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, chamfers");
         } else {
@@ -3906,19 +4191,28 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
     assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-12);
 }
 
-/// A strip's top edge picked with its two long ones, a small boss in the band's way (#36478): the
-/// chain's own construction builds it, as in 0.69.0, whose volumes these are.
+/// A strip's top edge picked with its two long ones, a small boss on the top in the band's way
+/// (#36478, #36570): 0.69.0 cut the boss loose and took its foot. It stands on the blends, whole
+/// above the top, in one solid with the part.
+///
+/// The volume is the part's without the boss, the `3 pi r^2` of the boss above the top and the
+/// column kept under it. The section `h` below the top is the block's less what the two long
+/// blends take and what lies nearer the strip than the top blend's section there. Under the round
+/// the column reaches down to the blends' faces: 7760.264135 + 1.026358 + 0.284740. Under the
+/// chamfer that is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's foot,
+/// and that sliver goes on down as far as the kept layer does, four times the chamfer.
 #[test]
-fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
+fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     all_fixes();
-    for (c, size, kind, [x, y], r, named) in [
+    for (c, size, kind, [x, y], r, want, sliver) in [
         (
             1.0,
             1.309,
             Blend::Chamfer,
             [2.12, 19.89],
             0.11,
-            7967.913992065221,
+            7967.968603,
+            0.0126378 * 4.0 * 1.309,
         ),
         (
             3.0,
@@ -3926,7 +4220,8 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
             Blend::Round,
             [9.06, 19.67],
             0.33,
-            7761.013820990624,
+            7761.575233,
+            0.0,
         ),
     ] {
         let cut = [
@@ -3950,7 +4245,70 @@ fn a_strip_with_its_end_edge_beside_a_boss_is_blended_as_in_0_69_0() {
         blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let got = b.volume(1e-12).unwrap();
-        assert!((got - named).abs() < 1e-6, "{kind:?}: {got} vs {named}");
+        assert!(
+            got > want - 2e-5 && got < want + sliver + 2e-5,
+            "{kind:?}: {got} vs {want}"
+        );
+        assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
+        let over = make_box([-1.0, -1.0, 20.0], [22.0, 22.0, 9.0]).unwrap();
+        let above = with_tool(b, over, BooleanOp::Intersect)
+            .volume(1e-12)
+            .unwrap();
+        let whole = 3.0 * std::f64::consts::PI * r * r;
+        assert!((above - whole).abs() < 1e-6, "{kind:?}: {above} vs {whole}");
+    }
+}
+
+/// A boss square on the strip whose chamfers swallow it (#36570): the strip's own constructions
+/// cut it loose too, and keep it standing instead of refusing the part. With the strip's end edge
+/// and without it, the boss adds what stands outside the strip, `pi r^2 4.963`, and the column
+/// under it down to the chamfers' planes, 0.078741 (from the disc's chords, each times the depth
+/// of the nearer chamfer there, `(d - e) tan(pi/8)` at `e` in from the strip's edge).
+#[test]
+fn a_boss_on_a_strip_its_chamfers_swallow_stays_joined() {
+    all_fixes();
+    let (c, d, r) = (0.8, 0.721, 0.4223);
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let outline = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (c, 20.0),
+        (0.0, 20.0 - c),
+    ];
+    for ends in [0, 1] {
+        let [plain, with_boss] = [false, true].map(|boss| {
+            let mut b = prism(&outline, 30.0);
+            if boss {
+                let boss = placed(
+                    make_cylinder([0.0; 3], r, 5.363).unwrap(),
+                    [0.6431033113719351, 19.2774178864227, 6.889],
+                    [-s, s, 0.0],
+                );
+                b = with_tool(b, boss, BooleanOp::Union);
+            }
+            let edges = [
+                edge_at(&b, [c, 20.0, 28.5]),
+                edge_at(&b, [0.0, 20.0 - c, 28.5]),
+                edge_at(&b, [c / 2.0, 20.0 - c / 2.0, 30.0]),
+            ];
+            let edges = &edges[..2 + ends];
+            let sizes = [d; 3];
+            blend(
+                &b,
+                Blend::Chamfer,
+                edges,
+                &sizes[..2 + ends],
+                &[],
+                Corners::Filled,
+            )
+            .unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            assert_eq!(b.solid_count().unwrap(), 1, "ends {ends}, boss {boss}");
+            b.volume(1e-12).unwrap()
+        });
+        let added = with_boss - plain;
+        assert!((added - 2.859326).abs() < 2e-6, "ends {ends}: {added}");
     }
 }
 
@@ -4360,13 +4718,14 @@ fn a_closed_void_a_strip_s_blends_reach_is_opened() {
     }
 }
 
-/// A boss on the strip itself leaves both blends refused, the part untouched, as before the strip
-/// was planned (#36478): the boss was left floating. So does a notch splitting one of its edges
+/// A boss on the strip itself leaves the round of the corner refused, the part untouched, as before
+/// the strip was planned (#36478): the boss was left floating. Two chamfers keep it standing on
+/// the part (#36570). A notch refuses that round too where it splits one of the strip's edges
 /// with one part of it picked, for two rounds of one radius: they are one round of the corner, and
 /// it cannot take the whole of the other edge without the part not picked. Two chamfers each take
 /// their own edge as far as it was picked.
 #[test]
-fn a_strip_with_something_on_it_is_still_refused() {
+fn a_strip_with_something_on_it_is_not_left_with_it_loose() {
     all_fixes();
     let s = std::f64::consts::FRAC_1_SQRT_2;
     let bar = |base: [f64; 3], h: f64| {
@@ -4390,6 +4749,26 @@ fn a_strip_with_something_on_it_is_still_refused() {
             let b = b.copy().unwrap();
             let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];
             let made = blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled);
+            if what == "boss" && kind == Blend::Chamfer {
+                made.unwrap();
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                assert_eq!(b.solid_count().unwrap(), 1);
+                // the boss's 5 outside the strip, and under it down to the nearer chamfer's plane,
+                // tan(pi/8) deep each mm out from the line its band ends on: 3 - 3 / sqrt(2) + |u|
+                // at u across from the strip's middle, and |u| over the disc sums to 4 r^3 / 3
+                let disc = std::f64::consts::PI * 0.64;
+                let under = (3.0 - 3.0 * s) * disc + 4.0 * 0.8 * 0.64 / 3.0;
+                let boss = 5.0 * disc + (std::f64::consts::SQRT_2 - 1.0) * under;
+                let plain = strip_chamfer_bars()
+                    .into_iter()
+                    .fold(strip_part(), |p, bar| {
+                        with_tool(p, bar, BooleanOp::Subtract)
+                    });
+                let want = plain.volume(1e-12).unwrap() + boss;
+                let got = b.volume(1e-12).unwrap();
+                assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+                continue;
+            }
             if what == "notch" && kind == Blend::Chamfer {
                 made.unwrap();
                 assert!(b.check(CheckLevel::All).unwrap().is_valid());
@@ -7262,5 +7641,185 @@ fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion()
             (got - want).abs() < 1e-6,
             "{overflow:?}: volume {got} vs {want}"
         );
+    }
+}
+
+/// A wall whose inner side is upright at `x` = 89 above z = 8 and leans away from the spoke by 3
+/// below it, from z = 0 to 30, with a spoke |y| <= 8, z from 4 to 16, joined to that side: the
+/// wall flat, or turned about z as a wheel's rim, or a hub with the spoke outside it. `FlatTwice`
+/// is the flat wall leaning away above z = 12 too, by 3 at z = 20.
+#[derive(Clone, Copy, Debug)]
+enum Wall {
+    Flat,
+    FlatTwice,
+    Rim,
+    Hub,
+}
+
+fn spoke_on_a_kinked_wall(wall: Wall) -> Body {
+    use solidcore_ops::sweep::{extrude, revolve, Curve as Seg, DraftCorner};
+    let section: &[(f64, f64)] = match wall {
+        Wall::FlatTwice => &[
+            (92.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 20.0),
+            (92.0, 20.0),
+            (89.0, 12.0),
+            (89.0, 8.0),
+        ],
+        Wall::Hub => &[
+            (0.0, 0.0),
+            (86.0, 0.0),
+            (89.0, 8.0),
+            (89.0, 30.0),
+            (0.0, 30.0),
+        ],
+        _ => &[
+            (92.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 30.0),
+            (89.0, 30.0),
+            (89.0, 8.0),
+        ],
+    };
+    // flat: the section run along y; turned: from the side away from the spoke, its seam there
+    let at = |(x, z): (f64, f64)| match wall {
+        Wall::Flat | Wall::FlatTwice => [x, -40.0, z],
+        _ => [-x, 0.0, z],
+    };
+    let sides: Vec<Seg> = (0..section.len())
+        .map(|i| Seg::Line {
+            start: at(section[i]),
+            end: at(section[(i + 1) % section.len()]),
+        })
+        .collect();
+    let body = if matches!(wall, Wall::Flat | Wall::FlatTwice) {
+        extrude(&sides, [0.0, 1.0, 0.0], 80.0, 0.0, DraftCorner::Round, true).unwrap()
+    } else {
+        let turn = std::f64::consts::TAU;
+        revolve(&sides, [0.0; 3], [0.0, 0.0, 1.0], turn, true).unwrap()
+    };
+    let length = if matches!(wall, Wall::Hub) {
+        120.0
+    } else {
+        90.0
+    };
+    let spoke = make_box([0.0, -8.0, 4.0], [length, 16.0, 12.0]).unwrap();
+    with_tool(body, spoke, BooleanOp::Union)
+}
+
+/// The area a round of radius `r` fills between the spoke's side y = 8 and the upright wall.
+/// Flat: (1 - pi / 4) r^2. Turned, the wall is the circle of radius 89, touched by the round's
+/// centre circle at q = 89 - r (rim) or 89 + r (hub) from the axis, at height 8 + r: the
+/// quadrilateral of the corner, the two contacts and the centre, less the round's sector, with
+/// the wall's segment between corner and contact added (rim) or taken off (hub).
+#[allow(clippy::disallowed_methods)] // the expected value's own arithmetic, not ops geometry
+fn spoke_round_section(wall: Wall, r: f64) -> f64 {
+    let (big, w) = (89.0_f64, 8.0_f64);
+    let (q, side) = match wall {
+        Wall::Flat | Wall::FlatTwice => return (1.0 - std::f64::consts::FRAC_PI_4) * r * r,
+        Wall::Rim => (big - r, 1.0),
+        Wall::Hub => (big + r, -1.0),
+    };
+    let centre = ((q * q - (w + r) * (w + r)).sqrt(), w + r);
+    let corner = ((big * big - w * w).sqrt(), w);
+    let on_spoke = (centre.0, w);
+    let on_wall = (centre.0 * big / q, centre.1 * big / q);
+    let ring = [corner, on_spoke, centre, on_wall];
+    let twice: f64 = (0..4)
+        .map(|i| (ring[i], ring[(i + 1) % 4]))
+        .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+        .sum();
+    let to_wall = ((on_wall.0 - centre.0) / r, (on_wall.1 - centre.1) / r);
+    // from the spoke's contact, straight below the centre
+    let sector = r * r * (-to_wall.1).acos() / 2.0;
+    let turned = on_wall.1.atan2(on_wall.0) - corner.1.atan2(corner.0);
+    twice.abs() / 2.0 - sector + side * big * big * (turned - turned.sin()) / 2.0
+}
+
+/// tangency-labs/solidcraft#40916: the spoke's upright edge against the wall, from the kink
+/// z = 8 up to its top z = 16, rounded at `r`: what the round adds.
+#[allow(clippy::disallowed_methods)] // where the edge stands, not ops geometry
+fn spoke_round_adds(wall: Wall, y: f64, r: f64) -> f64 {
+    let b = spoke_on_a_kinked_wall(wall);
+    let before = b.volume(1e-12).unwrap();
+    let x = if matches!(wall, Wall::Flat | Wall::FlatTwice) {
+        89.0
+    } else {
+        (89.0_f64 * 89.0 - 64.0).sqrt()
+    };
+    let e = edge_at(&b, [x, y, 10.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("{wall:?} R{r}: {e:?}"));
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "{wall:?} R{r}"
+    );
+    b.volume(1e-12).unwrap() - before
+}
+
+/// The leaning wall, carried on up past the kink, comes 3 in for every 8 of height, so it takes
+/// the round's edge back by 8 / 3 of the round's reach along the spoke. On the flat wall that
+/// reach is r: up to R3 (8 / 3 of 3 is the edge's whole 8) the round ends on that wall, and adds
+/// 8 A - 8 / 3 r^3 (5 / 6 - pi / 4), the second term the first moment of its section A about the
+/// wall. From R3 on, nothing of the edge was left and the round was refused; it ends square to
+/// its edge at the kink, and adds 8 A.
+#[test]
+fn a_spoke_s_round_ends_square_at_a_flat_wall_s_kink_that_would_take_its_edge() {
+    all_fixes();
+    for (r, square) in [
+        (1.0, false),
+        (2.9, false),
+        (3.0, true),
+        (3.1, true),
+        (6.0, true),
+    ] {
+        let whole = 8.0 * spoke_round_section(Wall::Flat, r);
+        let moment = r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+        let want = whole - if square { 0.0 } else { 8.0 / 3.0 * moment };
+        for y in [8.0, -8.0] {
+            let got = spoke_round_adds(Wall::Flat, y, r);
+            assert!((got - want).abs() < 1e-7, "R{r}: {got} vs {want}");
+        }
+    }
+}
+
+/// The wall leaning away at both ends of the edge, z = 8 and 12: each leaning wall takes 8 / 3 of
+/// the radius off the edge's 4, so up to R0.75 the round ends on both, adding 4 A less the first
+/// moment twice, and from there on it ends square at both, adding 4 A (tangency-labs/solidcraft#40916).
+#[test]
+fn a_spoke_s_round_ends_square_at_two_kinks_that_would_take_its_edge_between_them() {
+    all_fixes();
+    for (r, square) in [
+        (0.5, false),
+        (0.74, false),
+        (0.75, true),
+        (0.8, true),
+        (2.0, true),
+    ] {
+        let whole = 4.0 * spoke_round_section(Wall::FlatTwice, r);
+        let moment = r * r * r * (5.0 / 6.0 - std::f64::consts::FRAC_PI_4);
+        let want = whole - if square { 0.0 } else { 16.0 / 3.0 * moment };
+        let got = spoke_round_adds(Wall::FlatTwice, 8.0, r);
+        assert!((got - want).abs() < 1e-7, "R{r}: {got} vs {want}");
+    }
+}
+
+/// The same on a wheel's rim and on a hub (tangency-labs/solidcraft#40916), whose leaning wall
+/// is a cone: refused before at each of these radii, and square at the kink now.
+#[test]
+fn a_spoke_s_round_ends_square_at_a_rim_s_or_hub_s_kink_that_would_take_its_edge() {
+    all_fixes();
+    for (wall, radii) in [
+        (Wall::Rim, &[2.8, 3.0, 4.0, 6.0][..]),
+        (Wall::Hub, &[4.0, 6.0][..]),
+    ] {
+        for &r in radii {
+            let want = 8.0 * spoke_round_section(wall, r);
+            for y in [8.0, -8.0] {
+                let got = spoke_round_adds(wall, y, r);
+                assert!((got - want).abs() < 1e-6, "{wall:?} R{r}: {got} vs {want}");
+            }
+        }
     }
 }

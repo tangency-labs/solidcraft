@@ -81,6 +81,18 @@ pub(super) fn number(app: &SolveApp, value: &str, kind: Kind) -> Option<f64> {
     };
     parsed.is_finite().then_some(parsed)
 }
+/// A typed share, such as `25 %`, or a length, such as `3 mm`.
+pub(super) enum Measure {
+    Share(f64),
+    Length(f64),
+}
+pub(super) fn share_or_length(app: &SolveApp, text: &str) -> Option<Measure> {
+    let text = text.trim();
+    match text.strip_suffix('%') {
+        Some(percent) => number(app, percent.trim(), Kind::Unitless).map(|percent| Measure::Share(percent / 100.0)),
+        None => number(app, text, Kind::Length).map(Measure::Length),
+    }
+}
 pub(super) fn tolerance(app: &SolveApp) -> Option<f64> {
     number(app, &app.forms_prototype.controls.tolerance, Kind::Length).filter(|v| (1e-6..=1.0).contains(v))
 }
@@ -522,16 +534,19 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         for (tool, key) in [
             ("extrude_faces", "forms.prototype.extrude_faces"),
             ("extrude_edges", "forms.prototype.extrude_edges"),
+            ("inset_faces", "forms.inset.inset_faces"),
             ("delete_faces", "forms.prototype.delete_faces"),
             ("delete_edges", "forms.prototype.delete_edges"),
             ("delete_points", "forms.prototype.delete_points"),
             ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
+            ("slide_edge", "forms.slide.slide_edge"),
             ("spin_edge", "forms.spin.spin_edge"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
             ("bridge", "forms.prototype.bridge"),
             ("weld", "forms.prototype.weld"),
+            ("merge_edge", "forms.merge_edge.merge_edge"),
             ("collapse", "forms.prototype.collapse"),
             ("unweld", "forms.prototype.unweld"),
             ("thicken", "forms.prototype.thicken"),
@@ -1277,7 +1292,7 @@ mod tests {
         let opened = draw(&mut app, Vec::new());
         assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 19);
+        assert_eq!(actions.len(), 22);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));
