@@ -3777,15 +3777,21 @@ pub(crate) mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.frames(2);
+        // `Harness::call` draws frames before it returns, and a frame notes the camera again.
+        let ask = |h: &mut crate::scenario::Harness, method: &str, params: Value| {
+            let (request, _reply) = ControlRequest::new(method, params);
+            let Outcome::Done(answer) = handle(&mut h.app, &h.ctx, &request) else { panic!("{method} answers at once") };
+            answer
+        };
         for (method, params) in [
             ("engine.execute", json!({"command":"view.front","params":{}})),
             ("ui.camera", json!({"target":[1,2,3],"distance":120,"yaw":0.3,"pitch":0.7})),
         ] {
             let before = h.app.cam;
-            let turned = h.call(method, params);
+            let turned = ask(&mut h, method, params);
             assert_eq!(turned["ok"], true, "{turned}");
             assert_ne!(h.app.cam, before, "{method} turned the view");
-            let query = h.call("engine.execute", json!({"command":"view.camera","params":{}}));
+            let query = ask(&mut h, "engine.execute", json!({"command":"view.camera","params":{}}));
             assert_eq!(query["ok"], true, "{query}");
             assert_eq!(query["result"]["camera"], json!(super::drawn(&h.app).captured()), "after {method}");
         }
