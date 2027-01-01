@@ -272,6 +272,48 @@ pub fn normals_agree(a: Vec3, b: Vec3, least_cos: f64) -> bool {
     a.dot(b) >= least_cos
 }
 
+/// Whether a path turns a corner where one piece of it ends and the next begins: their tangents
+/// there, `a` and `b` (of any length, both the way the path runs), are at least `angle` radians
+/// apart. `false` where a tangent has no length or is not finite.
+#[must_use]
+pub fn turns_a_corner(a: Vec3, b: Vec3, angle: f64) -> bool {
+    let cosine = crate::affine::direction_cosine([a.x, a.y, a.z], [b.x, b.y, b.z]);
+    cosine.is_some_and(|c| c <= crate::det::cos(angle))
+}
+
+/// A face at an edge, read at one point of the edge.
+#[derive(Clone, Copy, Debug)]
+pub struct Wall<'a> {
+    /// Its unit normal.
+    pub normal: Vec3,
+    /// The edge's tangent, of any length.
+    pub along: Vec3,
+    /// The other faces at the edge: the unit normal of each, and whether it lies left of the edge,
+    /// seen along `along` with that normal up.
+    pub beside: &'a [(Vec3, bool)],
+}
+
+/// Whether two walls lean alike from what they stand on: a face beside the one runs on into a face
+/// beside the other (the cosine between those two normals is over `least_cos`), and both walls stand at
+/// one angle to it and to the same side, down from its edge or up (the cosines and the sines of those
+/// angles are less than `tol` apart).
+#[must_use]
+pub fn lean_alike(a: Wall<'_>, b: Wall<'_>, least_cos: f64, tol: f64) -> bool {
+    let lean = |w: Wall<'_>, (top, left): (Vec3, bool)| {
+        // Out of that face across the edge: a wall going down from it faces that way.
+        let out = w.along.cross(top).normalized()?;
+        let sine = w.normal.dot(if left { out } else { -out });
+        Some((w.normal.dot(top), sine))
+    };
+    a.beside.iter().any(|m| {
+        b.beside.iter().any(|o| {
+            let leans = lean(a, *m).zip(lean(b, *o));
+            m.0.dot(o.0) > least_cos
+                && leans.is_some_and(|(p, q)| (p.0 - q.0).abs() < tol && (p.1 - q.1).abs() < tol)
+        })
+    })
+}
+
 /// Whether two directions point against each other, more than a right angle apart.
 #[must_use]
 pub fn opposed(a: Vec3, b: Vec3) -> bool {
@@ -566,6 +608,49 @@ mod tests {
         assert!(same_way_round(v(0.0, 0.0, 1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(0.0, 0.0, -1.0), v(0.1, 0.0, 0.0), gap));
         assert!(!same_way_round(v(1.0, 1.0, 1.0), v(1.0, 1.0, 1.0), gap));
+    }
+
+    #[test]
+    fn a_path_turns_a_corner_from_the_angle_on() {
+        let x = v(3.0, 0.0, 0.0);
+        // Straight on, whatever the lengths, and 1e-4 rad off it: no corner.
+        assert!(!turns_a_corner(x, v(0.5, 0.0, 0.0), 1e-3));
+        assert!(!turns_a_corner(x, v(1.0, 1e-4, 0.0), 1e-3));
+        // 1e-2 rad off, square to it, and straight back: a corner.
+        assert!(turns_a_corner(x, v(1.0, 1e-2, 0.0), 1e-3));
+        assert!(turns_a_corner(x, v(0.0, 0.0, 2.0), 1e-3));
+        assert!(turns_a_corner(x, v(-1.0, 0.0, 0.0), 1e-3));
+        // No tangent, no corner.
+        assert!(!turns_a_corner(x, v(0.0, 0.0, 0.0), 1e-3));
+    }
+
+    #[test]
+    fn walls_lean_alike_from_the_face_they_share() {
+        // A square top with its edges run anticlockwise, the top on their left: along y at its x side,
+        // then along -x at its y side.
+        let (x, y, up) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let alike = |a: Vec3, b: Vec3, tops: [(Vec3, bool); 2]| {
+            let at = |normal, along, beside| Wall {
+                normal,
+                along,
+                beside,
+            };
+            let (a, b) = (at(a, v(0.0, 2.0, 0.0), &tops[..1]), at(b, -x, &tops[1..]));
+            lean_alike(a, b, 0.999, 1e-6)
+        };
+        let under = [(up, true), (up, true)];
+        // Two upright walls going down, and two that lean by the same angle (0.6, 0.8).
+        assert!(alike(x, y, under));
+        let (leans, leans_too) = (v(0.6, 0.0, 0.8), v(0.0, 0.6, 0.8));
+        assert!(alike(leans, leans_too, under));
+        // One upright and one leaning, as a wall beside a chamfer, and one going down and one going up.
+        assert!(!alike(x, leans_too, under));
+        assert!(!alike(x, -y, under));
+        assert!(!alike(leans, v(0.0, -0.6, 0.8), under));
+        // The second edge told from the other side of it: the top on its right, so -y goes down there.
+        assert!(alike(x, -y, [(up, true), (up, false)]));
+        // No face that runs on into the other's.
+        assert!(!alike(x, y, [(up, true), (x, true)]));
     }
 
     #[test]
