@@ -9607,6 +9607,9 @@ pub struct Document {
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
+    /// Optical reference data in the design only. Never engineering data or a library resource.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub surface_samples: std::collections::BTreeMap<String, cad_geom::surface_sample::Sample>,
     /// How each material touches others in a simulation (`material.contact`), by material name,
     /// built-in or this design's: its friction and restitution. A material not here has none,
     /// and the simulator uses its own.
@@ -10413,6 +10416,7 @@ impl Document {
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
+            surface_samples: Default::default(),
             material_contacts: Default::default(),
             appearances: Default::default(),
             identification: Default::default(),
@@ -10996,6 +11000,7 @@ impl Document {
             massless_bodies,
             body_masses,
             user_materials,
+            surface_samples,
             material_contacts,
             appearances,
             identification,
@@ -11108,6 +11113,7 @@ impl Document {
             && *massless_bodies == other.massless_bodies
             && *body_masses == other.body_masses
             && *user_materials == other.user_materials
+            && *surface_samples == other.surface_samples
             && *material_contacts == other.material_contacts
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
@@ -11922,6 +11928,9 @@ impl Document {
             return Err(why);
         }
         let mut d = crate::format::read(s)?;
+        if d.surface_samples.len() > MAX_USER_MATERIALS || d.surface_samples.keys().any(|name| !d.user_materials.iter().any(|m| &m.name == name)) {
+            return Err(DocError::Invalid("surface samples need their design materials".into()));
+        }
         d.restore_identification_names();
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {

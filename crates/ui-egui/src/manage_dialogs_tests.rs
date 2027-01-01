@@ -239,6 +239,69 @@ fn material_selector_mixed_targets_show_a_placeholder_and_cannot_confirm_until_c
 }
 
 #[test]
+fn material_appearance_data_follows_the_draft_without_changing_the_design() {
+    let mut h = fixture();
+    let doc = h.app.session.doc.clone();
+    let history = (h.app.session.undo.len(), h.app.session.redo.len());
+    h.app.start("material.assign");
+    h.frames(3);
+    assert!(h.widget("No appearance").is_some());
+    h.step(&json!({"click":{"handle":"material:new"}})).unwrap();
+    h.frames(2);
+    for (handle, expected) in [
+        ("material:look", "Color and opacity"),
+        ("appearance:pbr", "Uniform PBR values"),
+        ("material:look", "No appearance"),
+        ("material:look", "Uniform PBR values"),
+        ("appearance:pbr", "Color and opacity"),
+    ] {
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+        h.frames(2);
+        assert!(h.widget(expected).is_some(), "after toggling {handle}, expected {expected}");
+    }
+    h.step(&json!({"click":{"handle":"material:discard"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("No appearance").is_some());
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!(history, (h.app.session.undo.len(), h.app.session.redo.len()));
+}
+
+#[test]
+fn material_appearance_data_distinguishes_copper_from_its_edited_copy() {
+    let mut h = fixture();
+    h.app.run("material.assign", json!({"bodies":["Body1"],"material":"Copper"})).unwrap();
+    let mass = h.app.run("component.properties", json!({})).unwrap();
+    let history = h.app.session.undo.len();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    h.app.start("material.assign");
+    h.frames(3);
+    assert!(h.widget("Color and opacity").is_some());
+    h.step(&json!({"click":{"handle":"material:duplicate"}})).unwrap();
+    physical_type(&mut h, "name", "Copper sample");
+    assert!(h.widget("Color and opacity").is_some());
+    h.step(&json!({"click":{"handle":"appearance:pbr"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"material:save"}})).unwrap();
+    h.frames(3);
+    assert!(!physical_editor(&mut h).editing());
+    assert!(h.widget("Uniform PBR values").is_some());
+    h.step(&json!({"click":{"handle":"material:edit"}})).unwrap();
+    h.frames(2);
+    assert!(h.widget("Uniform PBR values").is_some());
+    h.step(&json!({"click":{"handle":"material:discard"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    assert_eq!(h.app.run("component.properties", json!({})).unwrap(), mass);
+    let reopened = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    assert!(reopened.material_look("Copper sample").unwrap().pbr.is_some());
+    assert!(reopened.material_look("Copper").unwrap().pbr.is_none());
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.user_material("Copper sample").is_none());
+    assert_eq!(h.app.session.doc.body_material("Body1"), "Copper");
+}
+
+#[test]
 fn physical_material_panel_reviews_saved_si_card_without_changing_the_design() {
     let mut h = fixture();
     let card = json!({"schema_version":1,"designation":"Original saved candidate","family":"other",
@@ -2141,4 +2204,32 @@ fn personal_materials_full_library_reports_design_only_and_allows_replacement() 
     crate::prefs::apply_new_design(&mut restarted.app);
     assert!(restarted.app.session.doc.user_material("Design only").is_none());
     assert_eq!(restarted.app.session.doc.user_material("sAVED 0").unwrap().density, 1.2);
+}
+
+#[test]
+fn material_appearance_data_fit_is_a_draft_until_saved_and_keeps_its_sample() {
+    let mut h = fixture();
+    let grid = [[[0.5 / std::f64::consts::PI; 3]; 8]; 8];
+    let sample = json!({"kind":"synthetic","source":"Half grey","conditions":"white light","permission":"embed_and_redistribute",
+        "unit":"sr^-1","frame":"z_up_30_60","tangent_deg":0,"linear_srgb":grid});
+    h.app.run("material.create", json!({"name":"Film","density_g_cm3":1.0,"surface_sample":sample.clone()})).unwrap();
+    h.app.run("material.assign", json!({"material":"Film","bodies":["Body1"]})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+    let before = h.app.session.doc.clone();
+    h.app.start("material.assign");
+    h.frames(3);
+    assert!(h.widget("Synthetic surface sample").is_some());
+    h.step(&json!({"click":{"handle":"material:edit"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"material:sample_fit"}})).unwrap();
+    h.frames(2);
+    assert_eq!(physical_editor(&mut h).draft.as_ref().unwrap().look.color, [188; 3]);
+    assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    h.step(&json!({"click":{"handle":"material:save"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
+    assert_eq!(h.app.session.doc.material_look("Film").unwrap().color, [188; 3]);
+    assert_eq!(h.app.session.doc.surface_samples, before.surface_samples);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(h.app.session.doc.material_look("Film").is_none());
+    assert_eq!(h.app.session.doc.surface_samples, before.surface_samples);
 }

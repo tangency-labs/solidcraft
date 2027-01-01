@@ -223,6 +223,7 @@ pub mod stepped_lines;
 pub mod stock_surf;
 pub mod strip;
 pub mod surf;
+pub mod surface_sample;
 pub mod symmetry;
 pub mod tangent_draft;
 pub mod taper;

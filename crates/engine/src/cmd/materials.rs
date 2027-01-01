@@ -4,6 +4,7 @@
 //! configuration material cells. The design keeps them, so they are saved and undone like
 //! features.
 
+use cad_geom::surface_sample::Sample;
 use serde_json::Value;
 use solidcraft_doc::appearance::{Look, library};
 use solidcraft_doc::config::Column;
@@ -33,7 +34,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CREATE_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
+        "name (not a built-in material's); density_g_cm3: (0, 1000]; appearance?: library name (appearance.library) | color?: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1), pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; opaque only, needs color/appearance): the default look. A named appearance keeps its preset response when pbr is omitted; pbr: null selects scalar shading. Optical edits do not change density. surface_sample?: redistributable RGB table (docs/surface-samples.md, null clears). physical_card?: validated SI candidate record (null/omitted means unknown); card density never changes assigned density. Assign it with material.assign",
     ),
     CommandSpec::new("material.edit", "Edit Physical Material", crate::checked!("material.edit", edit))
         .icon("material")
@@ -41,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<MaterialReply>)
         .params(
-        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look; opacity? or pbr? alone change it (a PBR look made translucent needs pbr: null; a material without a look needs color)",
+        "material: a material defined in this design; name? (bodies and configuration cells follow); density_g_cm3?; appearance? | color?, opacity?, pbr? (as material.create; color: null clears the look). surface_sample?: redistributable RGB table (docs/surface-samples.md, null clears). physical_card?: validated SI candidate record (omitted retains, null clears). Omitted appearance/color retains the entire current look; opacity? or pbr? alone change it (a PBR look made translucent needs pbr: null; a material without a look needs color)",
     ),
     CommandSpec::new("material.inspect", "Inspect Physical Material", crate::checked!("material.inspect", inspect))
         .icon("material")
@@ -50,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSPECT_CONTRACT)
         .output(output_schema_for::<MaterialInspected>)
         .params(
-        "material: built-in or design-owned name. Returns assigned density, default appearance, contact (friction and restitution, null when it has none), optional physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
+        "material: built-in or design-owned name. Returns assigned density, default appearance, contact (friction and restitution, null when it has none), optional surface_sample and surface_analysis, physical_card, validation and density comparison. Read-only; missing engineering data remains unknown and card density does not change mass",
     ),
     CommandSpec::new("material.contact", "Material Contact", crate::checked!("material.contact", contact))
         .icon("material")
@@ -211,6 +212,14 @@ fn physical_card(cmd: &str, p: &Value) -> Result<Option<Option<solidcraft_doc::p
     }
 }
 
+fn surface_sample(cmd: &str, p: &Value, current: Option<&Sample>) -> Result<Option<Sample>> {
+    match p.get("surface_sample") {
+        None => Ok(current.cloned()),
+        Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value::<Sample>(v.clone()).map(Some).map_err(|e| bad(cmd, format!("surface_sample: {e}"))),
+    }
+}
+
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.inspect";
     let name = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
@@ -220,7 +229,10 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let contact = s.doc.material_contact(&canonical).map(crate::schema::materials::MaterialContact::from);
     let out = if let Some(material) = s.doc.user_materials.iter().find(|m| m.name == canonical) {
         let own = material_reply(cmd, material)?;
+        let sample = s.doc.surface_samples.get(&canonical);
         MaterialInspected {
+            surface_sample: sample.map(serde_json::to_value).transpose().map_err(|e| bad(cmd, e.to_string()))?,
+            surface_analysis: sample.map(|s| serde_json::to_value(s.analyze())).transpose().map_err(|e| bad(cmd, e.to_string()))?,
             name: own.name,
             density_g_cm3: own.density_g_cm3,
             appearance,
@@ -238,6 +250,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|(_, density, _)| *density)
             .ok_or_else(|| bad(cmd, "material is unavailable"))?;
         MaterialInspected {
+            surface_sample: None,
+            surface_analysis: None,
             name: canonical,
             density_g_cm3: density,
             appearance,
@@ -274,6 +288,9 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         physical_card: physical_card(cmd, p)?.flatten(),
     };
     let out = reply(cmd, material_reply(cmd, &material)?)?;
+    if let Some(sample) = surface_sample(cmd, p, None)? {
+        s.doc_mut().surface_samples.insert(material.name.clone(), sample);
+    }
     s.doc_mut().user_materials.push(material);
     Ok(out)
 }
@@ -349,6 +366,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     // An edited copy keeps its library receipt: `library.entry.status` then says it changed here.
     let material = UserMaterial { name: name.clone(), density, appearance, physical_card, origin: old.origin };
     let mut out = material_reply(cmd, &material)?;
+    let sample = surface_sample(cmd, p, s.doc.surface_samples.get(&old.name))?;
+    s.doc_mut().surface_samples.remove(&old.name);
+    if let Some(sample) = sample {
+        s.doc_mut().surface_samples.insert(name.clone(), sample);
+    }
     if let Some(m) = s.doc_mut().user_materials.get_mut(i) {
         *m = material;
     }
@@ -428,6 +450,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let d = s.doc_mut();
     d.user_materials.remove(i);
+    d.surface_samples.remove(&name);
     // Its contact properties go with it: a material made later under the name starts without them.
     d.material_contacts.retain(|n, _| !n.eq_ignore_ascii_case(&name));
     reply(cmd, MaterialDeleted { deleted: name, replaced_by: replace, bodies, param_warnings: Vec::new() })

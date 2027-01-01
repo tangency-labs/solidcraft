@@ -978,6 +978,27 @@ fn update_links_consolidates_pinned_duplicates_and_remaps_configuration_cells() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn surface_sample_keeps_its_material_when_the_link_is_removed() {
+    let dir = folder("properties-local-sample");
+    let file = dir.join("source.solidcraft");
+    properties_part(&file, "Custom alloy", Some(4.2), [12, 34, 56]);
+    let mut s = Session::default();
+    run(&mut s, "material.create", json!({"name":"Custom alloy","density_g_cm3":9.0}));
+    let component = run(&mut s, "component.insert_design", json!({"path":file}))["component"].as_u64().unwrap();
+    let name = "Custom alloy (linked 1)";
+    let grid = [[[0.125; 3]; 8]; 8];
+    let sample = json!({"kind":"synthetic","source":"Local coupon","conditions":"white light","permission":"embed_and_redistribute",
+        "unit":"sr^-1","frame":"z_up_30_60","tangent_deg":0,"linear_srgb":grid});
+    run(&mut s, "material.edit", json!({"material":name,"surface_sample":sample.clone()}));
+    run(&mut s, "component.delete", json!({"component":component}));
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let mut opened = Session::new(solidcraft_io::read_design(&bytes).unwrap());
+    assert_eq!(run(&mut opened, "material.inspect", json!({"material":name}))["surface_sample"], sample);
+    assert!(!opened.doc.surface_samples.contains_key("Custom alloy"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// #21651: deleting a linked component or switching its source material prunes unreferenced
 /// auto-generated `(linked N)` materials while leaving user-created materials untouched, and Undo
 /// restores both the component and its linked material.

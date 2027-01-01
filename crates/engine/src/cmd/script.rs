@@ -698,7 +698,7 @@ script_fields! {
     handled: [
         name, format, format_pending, units, certify_geometry, metadata, params, text_params, user_parameter_groups,
         features, marker, components, occurrences, assembly, sheet, plastic, parts, links, configs, favorites, param_comments,
-        materials, user_materials, body_components, body_offsets,
+        materials, user_materials, surface_samples, body_components, body_offsets,
     ],
     reported: [
         appearances, identification, canvases, point_clouds, print_faces, named_views, home_view, saved_sections, cable_routes,
@@ -879,6 +879,9 @@ fn timeline_steps(
         }
         if let (Some(card), Some(o)) = (&m.physical_card, p.as_object_mut()) {
             o.insert("physical_card".into(), serde_json::to_value(card).map_err(|e| EngineError::Other(e.to_string()))?);
+        }
+        if let Some(sample) = doc.surface_samples.get(&m.name) {
+            p["surface_sample"] = serde_json::to_value(sample).map_err(|e| EngineError::Other(e.to_string()))?;
         }
         out.push(step("material.create", p));
     }

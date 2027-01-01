@@ -1480,6 +1480,8 @@ pub(super) fn same_beside_features(a: &Document, b: &Document) -> bool {
         body_masses: _,
         user_materials,
         material_contacts: _,
+        // Optical measurements do not affect geometry or joint solves.
+        surface_samples: _,
         appearances,
         identification,
         body_components,
