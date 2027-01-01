@@ -578,9 +578,11 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
     let heading = |k: usize, f: f64| -> Option<Vec3> { Some(point_tangent(bases.get(k)?, f)?.1) };
     // Carried on from a chosen neighbour across the vertex they share: to a face that runs on
     // smoothly from the neighbour's there, else to the one whose normal is closest to that one's.
-    // Where the chain turns a corner, a face beside both edges that the neighbour did not take is
-    // passed over in the second: round a prism the walls' normals can turn by so much that the flat
-    // top beside every edge is closer than the next wall (#45482).
+    // Before the second, where the chain turns a corner, comes a wall like the neighbour's: one that
+    // leans as much from the face beside it as the neighbour's does from the same face, or from one it
+    // runs on into. Strips off two such walls meet at any angle, and round a prism the walls' normals
+    // can turn by so much that the flat top beside every edge is closer than the next wall (#45482).
+    // Off walls that lean differently, as a chamfer and the wall beside it, the closest normal counts.
     for _ in 0..n {
         let mut changed = false;
         for j in 0..n {
@@ -596,18 +598,27 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
             let pick = neighbours.iter().find_map(|(k, p, [here, there])| {
                 let k = (*k)?;
                 let beside = around.get(k)?;
-                let (face, _) = beside.get(chosen.get(k).copied().flatten()?)?;
-                let want = normal(*face, *p)?;
+                let own = chosen.get(k).copied().flatten()?;
+                let want = normal(beside.get(own)?.0, *p)?;
                 let list = around.get(j)?;
                 let corner = heading(j, *here).zip(heading(k, *there)).is_some_and(|(a, b)| cad_geom::facing::turns_a_corner(a, b, 1e-3));
-                let kept = |k: &usize| !corner || list.get(*k).is_some_and(|(i, _)| i == face || beside.iter().all(|(other, _)| other != i));
+                let others = |faces: &[(usize, bool)], but: usize| -> Vec<Vec3> {
+                    faces.iter().enumerate().filter(|(k, _)| *k != but).filter_map(|(_, (i, _))| normal(*i, *p)).collect()
+                };
+                let smooth = (1e-3f64).det_cos();
+                let before = others(beside, own);
+                let alike = |k: usize, nn: Vec3| {
+                    let leans = |m: &Vec3| before.iter().any(|o| m.dot(*o) > smooth && (nn.dot(*m) - want.dot(*o)).abs() < 1e-6);
+                    corner && others(list, k).iter().any(leans)
+                };
                 (0..list.len()).max_by(|a, b| {
                     let key = |k: &usize| {
-                        let dot = list.get(*k).and_then(|(i, _)| normal(*i, *p)).map_or(f64::NEG_INFINITY, |nn| nn.dot(want));
-                        (dot > (1e-3f64).det_cos(), kept(k), dot)
+                        let Some(nn) = list.get(*k).and_then(|(i, _)| normal(*i, *p)) else { return (0, f64::NEG_INFINITY) };
+                        let dot = nn.dot(want);
+                        (if dot > smooth { 2 } else { u8::from(alike(*k, nn)) }, dot)
                     };
                     let (a, b) = (key(a), key(b));
-                    (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2))
+                    a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
                 })
             });
             if let (Some(k), Some(slot)) = (pick, chosen.get_mut(j)) {
@@ -2293,6 +2304,64 @@ mod tests {
         let bb = measure(&s).unwrap().bbox;
         assert!((bb.max.z - 12.0).abs() < 1e-6 && bb.min.y.abs() < 1e-6, "{bb:?}");
         assert!(rel(area(&s), 32.0) < 1e-9 && s.face_count() == 2, "{}", area(&s));
+    }
+
+    /// A prism's top split from one corner to the middle of the side across, and the two edges at that
+    /// corner, which turns by 127°: the face beside each is its own half of the top, and the strips still
+    /// stay on the walls. Along the walls' normals both lie flat, 2 wide, mitred 2 · 2 past the corner.
+    #[test]
+    fn strips_keep_to_the_walls_under_a_split_top() {
+        let corners = [Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(0.0, 20.0)];
+        let region = Region2 { outer: Loop2::polygon(&corners), holes: vec![] };
+        let b = crate::extrude(&Plane::XY, &[region], 0.0, 10.0).unwrap().pop().unwrap();
+        let top = nearest_face(&b, Vec3::new(0.0, 5.0, 10.0)).unwrap();
+        let b = crate::split_faces(&b, &[top], &crate::SplitTool::Plane(Plane::YZ)).unwrap();
+        let rim = [Vec3::new(5.0, 10.0, 10.0), Vec3::new(-5.0, 10.0, 10.0)];
+        for wall in [Vec3::new(5.0, 10.0, 5.0), Vec3::new(-5.0, 10.0, 5.0)] {
+            let s = ruled_surface(&b, &rim, &ruled(RuledMode::Normal, 2.0, wall)).unwrap();
+            let bb = measure(&s).unwrap().bbox;
+            assert!((bb.max.z - 10.0).abs() < 1e-6 && (bb.min.z - 10.0).abs() < 1e-6, "{wall:?}: {bb:?}");
+            // Each strip is as long as its edge, √500, and 4 longer at its far edge.
+            assert!(rel(area(&s), 2.0 * 2.0 * (500f64.sqrt() + 2.0)) < 1e-9 && s.face_count() == 2, "{wall:?}: {}", area(&s));
+        }
+    }
+
+    /// The top of a box with a 45° chamfer along its front edge, ruled off the chamfer at 22.5°: the
+    /// chamfer's strip and those off the top all stand 67.5° up, so they meet. The side walls lean
+    /// otherwise from the top than the chamfer does, and strips off them would not meet it.
+    #[test]
+    fn strips_off_a_chamfer_go_on_round_the_top() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let b = crate::chamfer(&b, &[Vec3::new(5.0, 0.0, 10.0)], 2.0).unwrap();
+        let rim = [Vec3::new(5.0, 2.0, 10.0), Vec3::new(10.0, 6.0, 10.0), Vec3::new(5.0, 10.0, 10.0), Vec3::new(0.0, 6.0, 10.0)];
+        let angle = RuledMode::Angle { angle: 22.5f64.to_radians(), reference: None };
+        for edges in [&rim[..], &rim[..2]] {
+            let s = ruled_surface(&b, edges, &ruled(angle, 2.0, Vec3::new(5.0, 1.0, 9.0))).unwrap();
+            let bb = measure(&s).unwrap().bbox;
+            let (up, out) = 67.5f64.to_radians().det_sin_cos();
+            assert!((bb.max.z - 10.0 - 2.0 * up).abs() < 1e-6 && (bb.min.z - 10.0).abs() < 1e-6, "{} edges: {bb:?}", edges.len());
+            assert_eq!(s.face_count(), edges.len());
+            if edges.len() == 4 {
+                assert!(rel(area(&s), 2.0 * (36.0 + 4.0 * 2.0 * out)) < 1e-9, "{}", area(&s));
+            }
+        }
+    }
+
+    /// A quarter of a cone: its axis edge and the straight edge at its foot-to-tip side, with the flat
+    /// side beyond the axis picked. They meet at the tip, where the cone has no normal, so the other flat
+    /// side counts there. Both strips, 10 and √200 long, run 2 straight out of it.
+    #[test]
+    fn a_strip_past_a_cones_tip_is_ruled_off_the_flat_side() {
+        let half = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let region = Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(0.0, 10.0)]), holes: vec![] };
+        let cone = crate::revolve(&half, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::FRAC_PI_2).unwrap().pop().unwrap();
+        // The side of y = 0 the quarter turns to.
+        let bb = measure(&cone).unwrap().bbox;
+        let side = (bb.min.y + bb.max.y).signum();
+        let rim = [Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 0.0, 5.0)];
+        let r = ruled(RuledMode::Direction(Vec3::Y * -side), 2.0, Vec3::new(0.0, 3.0 * side, 3.0));
+        let s = ruled_surface(&cone, &rim, &r).unwrap();
+        assert!(rel(area(&s), 2.0 * (10.0 + 200f64.sqrt())) < 1e-9 && s.face_count() == 2, "{}", area(&s));
     }
 
     /// A curved edge a cut left (a box side cut by a cylinder of radius 40: an arc of it on the
