@@ -1,0 +1,1 @@
+offset: a drawn wall that was cut is extended on its own surface instead of by a fitted geodesic trim, also where its sketch is tilted (#43241)

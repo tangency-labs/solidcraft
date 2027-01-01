@@ -667,6 +667,35 @@ pub(crate) fn not_continued_into(tool: &SplitTool, body: &Body, solid: bool) -> 
     }
 }
 
+/// The surface face `face` of `sheet` cuts with where it is taken as it is ([`face_form`], not
+/// continued), over its own box: a plane, which goes on past any box, over a unit of it. `None` for
+/// any other surface without end (a cylinder, a cone).
+pub(crate) fn whole_tool(sheet: &Body, face: usize) -> Result<Option<solidcore_ops::split::Tool>> {
+    let Patch { surface, domain, .. } = face_patch(sheet, face)?;
+    let domain = match surface {
+        Surface::Plane { .. } => [[0.0, 1.0]; 2],
+        _ if domain.iter().flatten().all(|x| x.is_finite()) => domain,
+        _ => return Ok(None),
+    };
+    Ok(Some(solidcore_ops::split::Tool { surface, domain }))
+}
+
+/// Whether [`split_apart_if_crossed`] cuts the faces `faces` of `body` by `tool` as it is: a plane, or
+/// a face tool no side of which has to be continued to part `apart` ([`face_form`]). `false` for one
+/// that is continued, one that has to be and can't, and one the question fails for.
+pub(crate) fn taken_as_it_is(tool: &SplitTool, body: &Body, faces: &[usize], apart: &FarPoints) -> Result<bool> {
+    let SplitTool::Face { body: sheet, face } = tool else { return Ok(matches!(tool, SplitTool::Plane(_))) };
+    let own = face_patch(sheet, *face)?;
+    if own.domain.iter().flatten().any(|x| !x.is_finite()) {
+        return Ok(true);
+    }
+    let form = body.ops_body_result("split", || invalid("a mesh body can't be cut by a face"))?;
+    let (ops, order) = &*form;
+    let own = solidcore_ops::split::Tool { surface: own.surface, domain: own.domain };
+    let reached = asked_face_tool(&own, ops, order, faces, false, Some(apart))?;
+    Ok(matches!(reached, Some(solidcore_ops::split::Reached::AsItIs)))
+}
+
 /// `reached` for face `face` of `sheet`, but a face held by its definition (a round, a sweep, a
 /// ball patch: [`held_by_definition`]) that needed continuing is refused for that instead: it is
 /// cut by its certified net, which stands for the definition over the net's own box only, so

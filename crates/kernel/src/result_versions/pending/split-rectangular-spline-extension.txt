@@ -1,0 +1,1 @@
+split: rectangular spline walls shortened across a side extend on their exact support instead of a fitted geodesic trim (#43241)

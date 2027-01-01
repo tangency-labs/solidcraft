@@ -58,7 +58,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::USE_DEFAULT;
-use crate::intersect::api_intersectors::intersect_curves;
+use crate::intersect::api_intersectors::{intersect_curves, CURVE_TOLERANCE};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -854,6 +854,168 @@ fn sides_crossed<'a>(
         }
     }
     Ok(crossed)
+}
+
+/// Check a rebuilt rectangular trim with the same boundary-crossing and validity
+/// checks as a grown geodesic trim. Uniform distance does not prove injectivity.
+/// The face fills `rect`, grown past its side `grown`, which was at the parameter `was`:
+/// each side carried on is one curve here, so what was added to it is checked against what
+/// was there ([`carried_side_crosses`]), as the geodesic trim's two edges are.
+///
+/// # Errors
+///
+/// `ExtendRefused` with [`ExtendRefusal::CrossesOutline`] where the boundary crosses
+/// itself; `Unsupported` for an invalid sheet; those of the loops and intersections.
+pub fn check_trim_outline(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    rect: &Extent2d,
+    grown: BoxSide,
+    was: f64,
+) -> Result<()> {
+    let outer = loops_of(k, b, f)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
+    let carried = carried_corners(k, b, f, rect, grown, was)?;
+    for u in &outer {
+        if carried_side_crosses(k, &u.curve, &carried, was, b.tolerance())? {
+            return Err(too_long(ExtendRefusal::CrossesOutline));
+        }
+    }
+    let fresh = (0..outer.len()).collect();
+    let outer = outer
+        .into_iter()
+        .map(|u| NewCurve {
+            from: Some(u.edge),
+            orientation: u.orientation(),
+            curve: u.curve,
+        })
+        .collect();
+    let trim = Trim {
+        outer,
+        fresh,
+        run_on: Vec::new(),
+    };
+    if crosses_itself(k, &trim, b.tolerance())? {
+        return Err(too_long(ExtendRefusal::CrossesOutline));
+    }
+    let check = check_brep_with_keys(k, b, CheckLevel::Level2, &notify_ref)?;
+    if !check.is_valid() {
+        return Err(unsupported(
+            "the extended trim crosses the face's other edges or is not valid",
+        ));
+    }
+    Ok(())
+}
+
+/// The two sides of face `f`'s rectangle `rect` that its growth past `grown` carried on: on
+/// each, the corner it had, with the grown side still at the parameter `was`, and the one it has.
+fn carried_corners(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    rect: &Extent2d,
+    grown: BoxSide,
+    was: f64,
+) -> Result<[[Point3; 2]; 2]> {
+    let s = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?;
+    let (lo, hi) = (rect.min(), rect.max());
+    let corner = |at: f64, beside: f64| {
+        let uv = if grown.is_u() {
+            Point2::new(at, beside)
+        } else {
+            Point2::new(beside, at)
+        };
+        s.evaluate_point(k, uv)
+    };
+    let (first, second) = if grown.is_u() {
+        (lo.y, hi.y)
+    } else {
+        (lo.x, hi.x)
+    };
+    let to = grown.at(rect);
+    Ok([
+        [corner(was, first)?, corner(to, first)?],
+        [corner(was, second)?, corner(to, second)?],
+    ])
+}
+
+/// How far a side must go between two of its points for them to be a crossing of its own, and
+/// not one place found twice: four times the distance the search takes two curves to meet
+/// within, which the two parts of a smooth side are to either side of the point they share.
+const APART: f64 = 4.0 * CURVE_TOLERANCE;
+
+/// The points of a side read between two of its parameters to tell whether it went [`APART`].
+const BETWEEN: u32 = 8;
+
+/// Whether `side`, one of the sides `carried` on ([`carried_corners`]) and on the surface's own
+/// parameter, crosses itself between the part it had and the part added past the parameter `was`,
+/// anywhere but at its own two ends (a side that closes). `false` for any other curve and for a
+/// straight one. A loop within the added part alone is not told, as a carried geodesic's is not.
+fn carried_side_crosses(
+    k: &Kernel,
+    side: &Curve,
+    carried: &[[Point3; 2]; 2],
+    was: f64,
+    tol: f64,
+) -> Result<bool> {
+    let span = side.natural_interval();
+    let (lo, hi) = (span.min(), span.max());
+    if !(was > lo && was < hi) || is_straight(side, tol)? {
+        return Ok(false);
+    }
+    let near = |p: Point3, q: Point3| (p - q).length() <= 10.0 * tol;
+    let ends = [side.evaluate_point(k, lo)?, side.evaluate_point(k, hi)?];
+    let joint = side.evaluate_point(k, was)?;
+    let grown_to = |end: Point3| {
+        carried
+            .iter()
+            .any(|[from, to]| near(joint, *from) && near(end, *to))
+    };
+    let part = |a: f64, z: f64| -> Result<Curve> {
+        let mut c = side.copy(k)?;
+        c.trim(k, &mut Extent1d::from_raw(a, z), TrimMode::Silent)?;
+        Ok(c)
+    };
+    let [first, last] = ends;
+    let (added, kept) = if grown_to(first) {
+        (part(lo, was)?, part(was, hi)?)
+    } else if grown_to(last) {
+        (part(was, hi)?, part(lo, was)?)
+    } else {
+        return Ok(false);
+    };
+    let found = match intersect_curves(k, &added, &kept, true) {
+        Ok(found) => found,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(crate::error::intersect::IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    let points = found.points.unwrap_or_default();
+    for ((met, out), back) in points.into_iter().zip(found.params1).zip(found.params2) {
+        if ends.iter().all(|end| near(met, *end)) {
+            continue;
+        }
+        for i in 1..BETWEEN {
+            let t = out + (back - out) * f64::from(i) / f64::from(BETWEEN);
+            if (side.evaluate_point(k, t)? - met).length() > APART {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a new curve of the grown outer loop crosses another of its curves anywhere but at an
@@ -2976,6 +3138,244 @@ mod tests {
             assert!((a - want).abs() < 1e-6 * want, "{how:?}: {a} vs {want}");
             assert!((top_z(&out.brep) - z).abs() < 1e-6, "{how:?}");
         }
+    }
+
+    /// The sheet round half a turn of the cylinder or cone of radius `r0 - t z` in a frame of its
+    /// own (origin, x, y), between two slanted planes `z = c + a x + b y` (`[c, a, b]`).
+    struct SlantedSheet {
+        r0: f64,
+        t: f64,
+        top: [f64; 3],
+        bottom: [f64; 3],
+        frame: [Vec3; 3],
+    }
+
+    impl SlantedSheet {
+        fn put(&self, x: f64, y: f64, z: f64) -> Vec3 {
+            let [o, ex, ey] = self.frame;
+            o + ex * x + ey * y + ex.cross(ey) * z
+        }
+
+        /// The height of the cut `[c, a, b]` at the angle `th`, and its derivative: with
+        /// `q = a cos th + b sin th`, `z = c + q (r0 - t z)`, so `z = (c + q r0) / (1 + t q)`.
+        fn cut(&self, [c, a, b]: [f64; 3], th: f64) -> (f64, f64) {
+            let (sin, cos) = det::sin_cos(th);
+            let (q, dq) = (a * cos + b * sin, b * cos - a * sin);
+            let w = 1.0 + self.t * q;
+            ((c + q * self.r0) / w, dq * (self.r0 - c * self.t) / (w * w))
+        }
+
+        fn at(&self, cut: [f64; 3], th: f64) -> Vec3 {
+            let z = self.cut(cut, th).0;
+            let r = self.r0 - self.t * z;
+            self.put(r * det::cos(th), r * det::sin(th), z)
+        }
+
+        /// The cut's exact curve, from the angle 0 to half a turn: the half circle at z = 0
+        /// projected onto the plane along the rulings. A point `(x, y, 0)` of it, `g = a x + b y`,
+        /// goes to radius and height `((r0 - t c), c + g) / (1 + t g / r0)` (the first over r0),
+        /// which is linear in homogeneous coordinates: the half circle's rational quadratic net
+        /// goes with it.
+        fn cut_curve(&self, [c, a, b]: [f64; 3]) -> Curve {
+            let half = std::f64::consts::FRAC_1_SQRT_2;
+            let r = self.r0;
+            let net: Vec<CPoint> = [
+                (r, 0.0, 1.0),
+                (r, r, half),
+                (0.0, r, 1.0),
+                (-r, r, half),
+                (-r, 0.0, 1.0),
+            ]
+            .into_iter()
+            .map(|(x, y, w)| {
+                let g = a * x + b * y;
+                let d = 1.0 + self.t * g / r;
+                let in_by = (1.0 - self.t * c / r) / d;
+                let p = self.put(x * in_by, y * in_by, (c + g) / d);
+                let w = w * d;
+                CPoint {
+                    x: p.x * w,
+                    y: p.y * w,
+                    z: p.z * w,
+                    w,
+                }
+            })
+            .collect();
+            let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+            Curve::from(BSplineCurve::from_data(3, 4, 7, 2, &net, &knots).unwrap())
+        }
+
+        /// The sheet on its cylinder or cone from z = 0 to 20 (its B-spline form with `spline`),
+        /// and its top edge.
+        fn face(&self, k: &mut Kernel, spline: bool) -> (Brep, FaceId, EdgeId) {
+            let [o, x, y] = self.frame;
+            let pl = Axis2Placement::new(o, x, y);
+            let high = self.r0 - 20.0 * self.t;
+            let mut c = Cone::create_canonical(k, &pl, self.r0, high, 20.0, false, false).unwrap();
+            c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0))
+                .unwrap();
+            let mut surface = Surface::from(c);
+            if spline {
+                let form = crate::blend::fillet_section::station::as_b_spline(k, &surface)
+                    .unwrap()
+                    .unwrap()
+                    .into_owned();
+                surface = Surface::from(form);
+            }
+            let side = |th: f64, from: [f64; 3], to: [f64; 3]| {
+                let (p, q) = (self.at(from, th), self.at(to, th));
+                line([p.x, p.y, p.z], [q.x, q.y, q.z])
+            };
+            let (b, f) = face_on(
+                k,
+                surface,
+                vec![
+                    (self.cut_curve(self.bottom), OrientType::Same),
+                    (side(PI, self.bottom, self.top), OrientType::Same),
+                    (self.cut_curve(self.top), OrientType::Opposite),
+                    (side(0.0, self.top, self.bottom), OrientType::Same),
+                ],
+            );
+            let p = self.at(self.top, 0.5 * PI);
+            let top = edge_at(k, &b, [p.x, p.y, p.z]);
+            (b, f, top)
+        }
+
+        /// The sheet's area with its top moved `d` up the surface, by hand on the unrolled sheet
+        /// (areas and lengths are the same there, and geodesics are straight). With
+        /// `h = sqrt(1 + t^2)`, the length of a ruling per unit of height:
+        /// - the sheet as it is: `h (r0 z - t z^2 / 2)` from the bottom cut to the top, over the
+        ///   half turn;
+        /// - the strip: the top's length is the integral of `sqrt((h z')^2 + r^2)`, and the band
+        ///   between a curve and its parallel `d` off on the side it bends to is `d` times that
+        ///   less `d^2 / 2` times the angle it turns. Unrolled, the half turn is an angle
+        ///   `pi t / h` about the apex, and the top leans off the circle there by
+        ///   `atan(h |z'| / r)` at either end, both the same way as the turn;
+        /// - at either end the band's end is square to the top and leans in off the side, by that
+        ///   same angle: the moved top runs straight on to the side, which adds the right triangle
+        ///   of legs `d` and `d h |z'| / r`.
+        fn grown_area(&self, d: f64) -> f64 {
+            let h = (1.0 + self.t * self.t).sqrt();
+            let radius = |z: f64| self.r0 - self.t * z;
+            // Simpson's rule on 2000 even steps: smooth integrands, exact to about 1e-12
+            let over = |f: &dyn Fn(f64) -> f64| {
+                let n = 2000;
+                let step = PI / f64::from(n);
+                (0..=n)
+                    .map(|i| {
+                        let w = if i == 0 || i == n {
+                            1.0
+                        } else if i % 2 == 1 {
+                            4.0
+                        } else {
+                            2.0
+                        };
+                        w * f(step * f64::from(i))
+                    })
+                    .sum::<f64>()
+                    * step
+                    / 3.0
+            };
+            let below = |z: f64| h * (self.r0 * z - 0.5 * self.t * z * z);
+            let sheet =
+                over(&|th| below(self.cut(self.top, th).0) - below(self.cut(self.bottom, th).0));
+            let length = over(&|th| {
+                let (z, dz) = self.cut(self.top, th);
+                det::hypot(h * dz, radius(z))
+            });
+            let lean = [0.0, PI].map(|th| {
+                let (z, dz) = self.cut(self.top, th);
+                h * dz.abs() / radius(z)
+            });
+            let turn = PI * self.t / h + det::atan(lean[0]) + det::atan(lean[1]);
+            sheet + d * length - 0.5 * d * d * turn + 0.5 * d * d * (lean[0] + lean[1])
+        }
+    }
+
+    /// The frames of the sheets below: the world's, and one moved and turned (x, y and z along
+    /// (2, 1, 2), (-2, 2, 1) and (-1, -2, 2), thirds).
+    fn sheet_frames() -> [[Vec3; 3]; 2] {
+        let third = 1.0 / 3.0;
+        [
+            [Vec3::ZERO, Vec3::X, Vec3::Y],
+            [
+                Vec3::new(40.0, -25.0, 60.0),
+                Vec3::new(2.0, 1.0, 2.0) * third,
+                Vec3::new(-2.0, 2.0, 1.0) * third,
+            ],
+        ]
+    }
+
+    /// A half cylinder (radius 10) and a half cone (radius 15 at z = 0, 5 at z = 20) cut by two
+    /// slanted planes, the top moved 4 up the surface: the area is the one worked out by hand on
+    /// the unrolled sheet ([`SlantedSheet::grown_area`]: 402.2442 and 444.3274), also for the
+    /// sheet's mirror image (the planes' slope along x the other way), in a turned frame, and
+    /// with the surface stored as its B-spline form. No geodesic was marched, on that form either,
+    /// which the sheet the trim grows on carries on past its sides (#43241): 12 up, on the cone
+    /// through its apex, 11.2 past the top along a ruling, where the cone by its kind stops.
+    #[test]
+    fn slanted_cuts_of_a_cylinder_and_a_cone_grow_by_the_unrolled_strip() {
+        for (r0, t, c, slope) in [(10.0, 0.0, 15.0, -0.5), (15.0, 0.5, 14.0, -0.25)] {
+            let mut areas = Vec::new();
+            for frame in sheet_frames() {
+                for (lean, spline) in [(0.05, false), (-0.05, false), (0.05, true)] {
+                    let sheet = SlantedSheet {
+                        r0,
+                        t,
+                        top: [c, lean, slope],
+                        bottom: [2.0, -lean, 0.2],
+                        frame,
+                    };
+                    let mut k = Kernel::default();
+                    let (b, f, top) = sheet.face(&mut k, spline);
+                    k.work_counters.reset();
+                    let mut out =
+                        extend_trim_on_surface(&mut k, &b, f, top, 4.0, Continuity::Natural)
+                            .unwrap_or_else(|e| panic!("{t} {lean} {spline}: {e:?}"));
+                    let marched = k.work_counters.geodesics_integrated();
+                    assert_eq!(marched, 0, "{t} {lean} {spline}");
+                    let a = area(&k, &mut out);
+                    let want = sheet.grown_area(4.0);
+                    assert!(
+                        (a - want).abs() < 1e-6 * want,
+                        "{t} {lean} {spline}: {a} vs {want}"
+                    );
+                    areas.push(want);
+                }
+            }
+            // a mirror image has the sheet's own area
+            assert!(areas.iter().all(|a| (a - areas[0]).abs() < 1e-9 * areas[0]));
+        }
+    }
+
+    /// How much work one extension of a cone cut by two slanted planes is (#43241), counted: the
+    /// moved top and its corners take no marched geodesic (each some hundreds of evaluations of
+    /// the surface: 16 steps, then 32, of 4 evaluations each at least), and at most 3414 in closed
+    /// form.
+    ///
+    /// The top is two rational quarters, each a piece of its own. Its offset's fourth derivative on
+    /// a quarter is under 220, so a cubic through stations `h` apart is off by under
+    /// `5 h^4 220 / 384`: 1.1e-8 at 129 stations, within the 1e-7 asked. The stations are doubled
+    /// from 17 to at most that: 2 n - 1 shots for n of them (stations and middles), 484 in all,
+    /// and 2 x 128 at the quarter points: 740 a piece. The two ends are 2 more. Each of the two
+    /// corners runs at most two geodesics, each measured at most 3 times and fitted by at most
+    /// 480 shots. So 2 x 740 + 2 + 4 x 483 = 3414.
+    #[test]
+    fn a_slanted_cone_is_extended_without_marching_a_geodesic() {
+        let mut k = Kernel::default();
+        let sheet = SlantedSheet {
+            r0: 15.0,
+            t: 0.5,
+            top: [14.0, 0.05, -0.25],
+            bottom: [2.0, -0.05, 0.2],
+            frame: sheet_frames()[0],
+        };
+        let (b, f, top) = sheet.face(&mut k, false);
+        k.work_counters.reset();
+        extend_trim_on_surface(&mut k, &b, f, top, 4.0, Continuity::Natural).unwrap();
+        assert_eq!(k.work_counters.geodesics_integrated(), 0);
+        let shots = k.work_counters.geodesics_unrolled();
+        assert!(shots > 0 && shots <= 3414, "{shots}");
     }
 
     /// Refused: a neighbour meeting the moved edge at a shallow angle, the top cut by

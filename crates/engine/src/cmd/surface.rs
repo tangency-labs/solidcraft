@@ -15349,9 +15349,9 @@ mod tests {
     /// knots). That edge extended 20 Natural: every point of the new face lies within 20 of the
     /// old face, so the box grows by at most 20 each way past the old one's (y to 140, z within
     /// -7.1 - 20 and 10.5 + 20); measured at the side's middle only (before #32916) it ran to
-    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent is the
-    /// stated limit (part of #32916): the geodesics across the continuation's seam with the
-    /// surface do not converge, so it keeps the middle extension and says so.
+    /// z = 47.1. The extension meets the distance all along, so it says nothing. Tangent too: its
+    /// continuation bends otherwise than the surface from the seam on, and the geodesics across
+    /// that seam take the bend of the side they run into.
     #[test]
     fn extend_a_lofted_edge_the_distance_all_along_it() {
         let mut s = Session::default();
@@ -15381,9 +15381,10 @@ mod tests {
         assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "natural: {bb:?} from {old:?}");
         run(&mut s, "edit.undo", json!({}));
         let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 20, "mode": "tangent"}));
-        let said = reply["warning"].as_str().unwrap_or_default();
-        assert!(said.contains("at its middle only"), "tangent: {reply}");
-        assert!(bbox(&s, "Sheet").max.y > 135.0, "tangent");
+        assert!(reply["warning"].is_null(), "tangent: {reply}");
+        let bb = bbox(&s, "Sheet");
+        assert!(bb.max.y > 135.0 && bb.max.y <= 140.0 + tol, "tangent: {bb:?}");
+        assert!(bb.max.z <= old.max.z + 20.0 + tol && bb.min.z >= old.min.z - 20.0 - tol, "tangent: {bb:?} from {old:?}");
         run(&mut s, "edit.undo", json!({}));
     }
 
@@ -17222,6 +17223,128 @@ mod tests {
                     assert!((area(&s, name) - want).abs() < 1e-9 * want, "{with:?} {keep}: {name} {}, not {want}", area(&s, name));
                 }
             }
+        }
+    }
+
+    /// #43241: two natural cubic walls over the reported fit points, z = 3..20,
+    /// above a 40 by 40 floor. Their backward continuations meet near (2.51, 2.32).
+    /// A supported trim has wall heights 20, not 17, and zero volume throughout.
+    /// The floor is left past both walls: by hand 1600 less what lies under wall A from the corner
+    /// (2.5117257, 2.3181154) to x = 40, 178.2679743, left of wall B from there to y = 40,
+    /// 156.8477284, and the corner's own rectangle, 5.8224700: 1259.0618273. (A natural cubic's
+    /// spans are P0 + (D0 - E) t + E t^3, E = h0 / (2 (h0 + h1)) ((h0 / h1) D1 - D0), and the same
+    /// from the other end; the areas are the integrals of y dx and x dy, by Simpson's rule.)
+    /// A construction refusal must leave all three original sheets intact. The route
+    /// and work regression is asserted separately in `solidcore-ops`' extension tests;
+    /// this case exercises the command's preliminary extensions and subsequent cuts.
+    #[test]
+    fn mutual_trim_of_three_spline_sheets_keeps_the_floor_cuts_or_explains_its_refusal() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "Ground", "plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 40]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "Ground", "body_name": "Floor"}));
+        for (name, body, points) in [("SA", "WallA", json!([[5, 3], [20, 6], [40, 3]])), ("SB", "WallB", json!([[3, 5], [5, 20], [3, 40]]))] {
+            run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, 3], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": name, "curves": ["s1"], "distance": 17, "body_name": body}));
+        }
+        let result = s.execute(
+            "surface.trim",
+            &json!({"body": "WallA", "with": ["WallB", "Floor"], "keep": [20, 6, 12],
+                "keep_with": [[5, 20, 12], [30, 30, 0]], "extend": true, "stitch": false}),
+        );
+        match result {
+            Ok(_) => {
+                for name in ["WallA", "WallB"] {
+                    let bb = bbox(&s, name);
+                    assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 20.0).abs() < 1e-6, "{name}: {bb:?}");
+                }
+                let (a, b, floor) = (bbox(&s, "WallA"), bbox(&s, "WallB"), bbox(&s, "Floor"));
+                assert!((2.45..2.61).contains(&a.min.x) && (a.max.x - 40.0).abs() < 1e-6, "{a:?}");
+                assert!((2.30..2.35).contains(&b.min.y) && (b.max.y - 40.0).abs() < 1e-6, "{b:?}");
+                assert!(floor.min.z.abs() < 1e-6 && floor.max.z.abs() < 1e-6, "{floor:?}");
+                assert!((floor.max.x - 40.0).abs() < 1e-6 && (floor.max.y - 40.0).abs() < 1e-6, "{floor:?}");
+                let kept = area(&s, "Floor");
+                assert!((kept - 1_259.061_827_3).abs() < 1e-3, "the floor is not cut along both walls: {kept}");
+            }
+            Err(e) => {
+                let error = e.to_string();
+                assert!(error.contains("extend") || error.contains("extension"), "{error}");
+                for name in ["WallA", "WallB"] {
+                    let bb = bbox(&s, name);
+                    assert!((bb.min.z - 3.0).abs() < 1e-6 && (bb.max.z - 20.0).abs() < 1e-6, "{name}: {bb:?}");
+                }
+                assert!((area(&s, "Floor") - 1600.0).abs() < 1e-6);
+            }
+        }
+    }
+
+    /// #43241: a cone sheet extended to one slanted plane, and then, cut there, round to another: the
+    /// second extension grows a trim whose top is a conic, along the cone's geodesics.
+    ///
+    /// The cone has radius 15 − z/2, z = 0…10, over 120° from y = 0 (or the mirror image, turned
+    /// the other way). Its top stops short of the plane z = 14 − y/4, its straight side of the plane
+    /// y = −2 + z/10, which stands over x = 5…30. It keeps what lies below the first and past the
+    /// second. By hand, h = √5/2 the length of a ruling per unit of height, a cone's area is
+    /// h (15 z − z²/4) under the height z, over the angle:
+    /// - over its own 120° up to the first plane, at z = (14 − 3.75 s) / (1 − s/8), s the sine;
+    /// - before y = 0 the extension's top and bottom run straight on in the unrolled cone, a distance
+    ///   h (30 − z) from its apex and an angle 1/√5 of the cone's round it: the bottom from 30 h
+    ///   square to the ruling, 30 h / cos φ; the top from 16 h, where z falls 2 a radian round the
+    ///   cone, 16 h / (cos φ − √5/8 sin φ), which lies below the first plane. The second plane is at
+    ///   z = (15 s + 2) / (0.1 + s/2).
+    #[test]
+    fn mutual_trim_of_three_extends_a_cone_sheet_that_is_cut_already() {
+        // the integral of `f`, by Simpson's rule on even steps short enough for its kink
+        fn over(from: f64, to: f64, f: impl Fn(f64) -> f64) -> f64 {
+            let n = 100_000;
+            let step = (to - from) / f64::from(n);
+            let weight = |i: i32| if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+            (0..=n).map(|i| weight(i) * f(from + step * f64::from(i))).sum::<f64>() * step / 3.0
+        }
+        let (h, root5) = (1.25_f64.sqrt(), 5.0_f64.sqrt());
+        let own = over(0.0, 2.0 * std::f64::consts::FRAC_PI_3, |th| {
+            let s = th.det_sin();
+            let z = (14.0 - 3.75 * s) / (1.0 - s / 8.0);
+            h * (15.0 * z - z * z / 4.0)
+        });
+        let past = over(-0.19, 0.0, |th| {
+            let (phi, s) = (th / root5, th.det_sin());
+            let bottom = 30.0 * h / phi.det_cos();
+            let top = 16.0 * h / (phi.det_cos() - root5 / 8.0 * phi.det_sin());
+            let plane = h * (30.0 - (15.0 * s + 2.0) / (0.1 + s / 2.0));
+            let from = top.max(plane);
+            (bottom * bottom - from * from).max(0.0) / (2.0 * root5)
+        });
+        for turn in [1, -1] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "SC", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.line", json!({"points": [[15, 0], [10, 10]], "ids": ["slant"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let axis = json!({"origin": [0, 0, 0], "dir": [0, 0, turn]});
+            run(&mut s, "surface.revolve", json!({"sketch": "SC", "curves": ["slant"], "axis": axis, "angle": "120 deg", "body_name": "C"}));
+            // the side the sheet was turned to
+            let side = if bbox(&s, "C").max.y > 1.0 { 1.0 } else { -1.0 };
+            let (over_top, beside) = (17.0_f64.sqrt(), 101.0_f64.sqrt());
+            let planes = [
+                ("P0", json!([0, 0, 14]), json!([0, 4.0 * side / over_top, -1.0 / over_top]), [[-40, -40], [40, 40]]),
+                ("P1", json!([0, -2.0 * side, 0]), json!([0, side / beside, 10.0 / beside]), [[5, -10], [30, 30]]),
+            ];
+            for (name, origin, y_dir, [p0, p1]) in planes {
+                let plane = json!({"origin": origin, "x_dir": [1, 0, 0], "y_dir": y_dir});
+                run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": p0, "p1": p1}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+            }
+            // at 60° round, 5 up, where the radius is 12.5; and of each plane a point outside the cone
+            let keep = json!([6.25, 12.5 * 0.75_f64.sqrt() * side, 5]);
+            let keep_with = json!([[30, 30.0 * side, 6.5], [28, -1.8 * side, 2]]);
+            run(&mut s, "surface.trim", json!({"body": "C", "keep": keep, "with": ["P0", "P1"], "keep_with": keep_with, "extend": true}));
+            let (got, want) = (area(&s, "C"), own + past);
+            assert!((got - want).abs() < 1e-6 * want, "turned {turn}: {got} against {want} ({own} and {past})");
         }
     }
 

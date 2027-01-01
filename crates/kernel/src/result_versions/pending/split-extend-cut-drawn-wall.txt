@@ -1,0 +1,1 @@
+split: a drawn wall that was cut, or whose sketch is tilted, is extended to its trimming faces on its own surface instead of by a fitted geodesic trim (#43241)

@@ -99,6 +99,14 @@ fn made(k: &Kernel, tool: &Tool) -> solidcore::Result<Made> {
     })
 }
 
+/// The kernel's surface of `tool` over its natural box, which holds the part the tool covers.
+///
+/// # Errors
+/// The kernel's, for a surface it cannot make.
+pub(crate) fn tool_surface(k: &Kernel, tool: &Tool) -> solidcore::Result<Surface> {
+    Ok(made(k, tool)?.surface)
+}
+
 /// Each tool made, or the first refusal.
 fn made_all(k: &Kernel, tools: &[Tool]) -> solidcore::Result<Result<Vec<Made>>> {
     let mut out = Vec::new();
