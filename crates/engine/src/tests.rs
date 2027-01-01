@@ -8001,6 +8001,7 @@ mod repair_loose_faces_saved;
 mod rib_roots_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
+mod rim_round_moves_to_picked_rim_saved;
 mod ring_lost_saved;
 mod ring_sliver_saved;
 mod robustness;

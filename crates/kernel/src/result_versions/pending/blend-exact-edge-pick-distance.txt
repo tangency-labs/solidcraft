@@ -1,0 +1,1 @@
+blend: rank edge picks by exact curve distance instead of 512 straight chords so concentric curved rims fractions of a micrometre apart select the picked rim (#32929)
