@@ -1656,6 +1656,52 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
     }
 }
 
+/// A circle of radius 5 whose top lies a hair over a line crosses it twice, about 0.004 mm apart.
+/// Where the cap between the two is thinner than the merge tolerance, it is no region of its own:
+/// the disc and what is around it are, they still make up the whole plate, and the disc is found by
+/// the curves it was picked by. A cap that is wider stays a region of 2/3 of its width times its
+/// height. The rectangle's top is the line, or the line divides a taller rectangle.
+#[test]
+fn a_circle_a_hair_over_a_line_leaves_no_region_without_width() {
+    let disc = 25.0 * PI;
+    for (rise, cap) in [(5e-7, false), (1e-6, false), (1e-5, true), (1e-4, true)] {
+        for (height, circle_first) in [(15.0, false), (15.0, true), (20.0, false), (20.0, true)] {
+            let divided = height > 15.0;
+            let mut sk = Sketch::new();
+            let circle = |sk: &mut Sketch| sk.add_circle(v(10.0, 10.0 + rise), 5.0, None, None).unwrap();
+            if circle_first {
+                circle(&mut sk);
+            }
+            rect(&mut sk, [v(0.0, height), v(0.0, 0.0), v(20.0, 0.0), v(20.0, height)]);
+            if divided {
+                sk.add_line(v(0.0, 15.0), v(20.0, 15.0), None, None, None).unwrap();
+            }
+            if !circle_first {
+                circle(&mut sk);
+            }
+            let case = format!("rise {rise:e}, height {height}, circle first {circle_first}");
+            let ps = find_profiles(&sk);
+            let areas = sorted_areas(&ps);
+            assert_eq!(areas.len(), 2 + usize::from(divided) + usize::from(cap), "{case}: {areas:?}");
+            assert_areas_at(&sk, &[(v(10.0, 10.0), disc), (v(1.0, 1.0), 300.0 - disc)], &case);
+            if cap {
+                let want = 2.0 / 3.0 * 2.0 * (10.0 * rise - rise * rise).sqrt() * rise;
+                assert!((areas[0] - want).abs() < 1e-4 * want, "{case}: cap {} not {want}", areas[0]);
+                continue;
+            }
+            let whole = merge_regions(&ps.iter().map(|p| p.region.clone()).collect::<Vec<_>>());
+            assert_eq!(whole.len(), 1, "{case}");
+            assert!(whole[0].holes.is_empty() && (whole[0].area() - 20.0 * height).abs() < 1e-7, "{case}: {}", whole[0].area());
+            let id = |wanted: &dyn Fn(&CurveKind) -> bool| sk.curves.iter().rev().find(|c| wanted(&c.kind)).map(|c| c.id.clone()).unwrap();
+            if divided {
+                let picked = [id(&|k| matches!(k, CurveKind::Circle { .. })), id(&|k| matches!(k, CurveKind::Line { .. }))];
+                let found = profile_by_curves(&ps, &picked).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!((ps[found].area - disc).abs() < 1e-4, "{case}: {}", ps[found].area);
+            }
+        }
+    }
+}
+
 /// A curve of [`rectangle_with`]: a line from point to point, or a circle's centre and radius.
 #[derive(Clone, Copy)]
 enum Drawn {

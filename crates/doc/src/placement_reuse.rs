@@ -1646,6 +1646,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
     *id == b.id

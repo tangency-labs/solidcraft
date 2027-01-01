@@ -6026,11 +6026,6 @@ impl Renderer {
         match &cb.moving {
             Some(mv) => {
                 res.pic.moving.sort_glass(queue, local_direction(&mv.transform, cb.back));
-                queue.write_buffer(
-                    &res.moving_uniform,
-                    0,
-                    &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform),
-                );
                 res.pic.moving_on = true;
             }
             // The drag is over: its buffers go.
@@ -6078,6 +6073,15 @@ impl Renderer {
         // supersampling gain too small, or the device's refusal) is known only once it is asked
         // for. A frame drawn straight into the window's pass leaves nothing out.
         let own = res.own_frame(device, encoder, cb, see_through);
+        // Written once the frame's size is known: a refused one is asked for again smaller.
+        let scale = screen_scale(cb.size_px, own);
+        if let Some(mv) = &cb.moving {
+            queue.write_buffer(
+                &res.moving_uniform,
+                0,
+                &uniform_bytes_moved(cb, res.linear_out, res.target.reversed_depth(), res.slope_gain, mv.transform, scale),
+            );
+        }
         // While the view moves, the placements the last frame drawn hid are left out: only with
         // the pyramid that frame built (`frames` counts the frames drawn so far), for the picture
         // it was built from, and by a frame drawn into a frame of its own.
@@ -6131,7 +6135,7 @@ impl Renderer {
         queue.write_buffer(
             &res.uniform,
             0,
-            &uniform_bytes(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain),
+            &uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], res.linear_out, res.target.reversed_depth(), res.slope_gain, IDENTITY, scale),
         );
         if let Some(a) = &cb.access
             && a.version != res.access_version
@@ -6625,6 +6629,11 @@ impl Renderer {
         pass.set_bind_group(0, scene_bind(m, &res.bind), &[]);
         instanced_edges(pass, m, false);
         in_moving(pass, &|pass, mv| instanced_edges(pass, mv, false));
+        // The open sketch's grid on the face it lies on (#6799), under the sketch's own lines.
+        if !cb.product {
+            pass.set_bind_group(0, scene_bind(&res.pic.grid, &res.bind), &[]);
+            lines(pass, &res.guide_line, &res.pic.grid.guide_lines);
+        }
         pass.set_bind_group(0, scene_bind(sk, &res.bind), &[]);
         lines(pass, &res.line, &sk.lines);
         lines(pass, &res.ink, &sk.ink);
@@ -7357,14 +7366,24 @@ pub fn clip_hatches(hatch: &[usize]) -> [usize; MAX_SECTION_PLANES] {
     out
 }
 
+/// Viewport pixels per drawn pixel, for a viewport of `size` drawn into a frame of its own of `own`
+/// pixels ([`Renderer::own_frame`]): below 1 where that is larger, above 1 where it is smaller, and
+/// 1 where there is none and it is drawn straight into the window's pass.
+fn screen_scale(size: [f32; 2], own: Option<[u32; 2]>) -> f32 {
+    match own {
+        Some([w, _]) if w >= 1 && w != size[0].round() as u32 => size[0] / w as f32,
+        _ => 1.0,
+    }
+}
+
 /// Uniform bytes for a frame.
 pub fn uniform_bytes(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32) -> Vec<u8> {
-    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY)
+    uniform_bytes_placing(cb, w, h, linear, reversed, slope_gain, IDENTITY, 1.0)
 }
 
 /// Uniform bytes for the frame's moving layer: its scene drawn moved by `model`.
-fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
-    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model)
+fn uniform_bytes_moved(cb: &Frame, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4], screen_scale: f32) -> Vec<u8> {
+    uniform_bytes_placing(cb, cb.size_px[0], cb.size_px[1], linear, reversed, slope_gain, model, screen_scale)
 }
 
 /// The world direction `d` in the frame a rigid `model` moves from (its rotation turned back).
@@ -7373,7 +7392,17 @@ fn local_direction(model: &[[f32; 4]; 4], d: [f32; 3]) -> [f32; 3] {
     [column(0), column(1), column(2)]
 }
 
-fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: bool, slope_gain: f32, model: [[f32; 4]; 4]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn uniform_bytes_placing(
+    cb: &Frame,
+    w: f32,
+    h: f32,
+    linear: bool,
+    reversed: bool,
+    slope_gain: f32,
+    model: [[f32; 4]; 4],
+    screen_scale: f32,
+) -> Vec<u8> {
     let gpu_vp = gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed);
     let mut v: Vec<f32> = gpu_vp.iter().flatten().copied().collect();
     v.extend([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
@@ -7392,7 +7421,7 @@ fn uniform_bytes_placing(cb: &Frame, w: f32, h: f32, linear: bool, reversed: boo
         None => v.extend([0.0; 8]),
     }
     v.extend(cb.eye);
-    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, 0.0, 0.0]);
+    v.extend([cb.ao_radius, cb.ao_samples.clamp(1, AO_SAMPLES) as f32, screen_scale, 0.0]);
     v.extend(cb.analysis_colors);
     v.extend([if reversed { 1.0 } else { 0.0 }, FACE_STEPS as f32, FACE_SLOPE * slope_gain, first_moved]);
     v.extend(model.iter().flatten());
@@ -7608,6 +7637,17 @@ mod tests {
         assert_eq!(renderer.pic_slot, 0);
         assert!(renderer.pic.model.key.is_none() && renderer.pic.ss_key.is_none() && renderer.parked.is_empty());
         assert_eq!(renderer.product.key, Some(90));
+    }
+
+    #[test]
+    fn screen_scale_follows_the_frame_that_was_made() {
+        use super::screen_scale;
+        assert_eq!(screen_scale([64.0, 64.0], Some([128, 128])), 0.5);
+        // A refused frame asked for again at a smaller size.
+        assert_eq!(screen_scale([64.0, 64.0], Some([96, 96])), 64.0 / 96.0);
+        // No frame of its own: drawn straight into the window's pass.
+        assert_eq!(screen_scale([64.0, 64.0], None), 1.0);
+        assert_eq!(screen_scale([64.4, 64.0], Some([64, 64])), 1.0);
     }
 
     /// The device refuses a block's index buffer (past its buffer size limit, standing in for a
@@ -8942,6 +8982,35 @@ mod glass_tests {
         }
     }
 
+    /// The open sketch's grid on the face it lies on (#6799): over that face, behind a body in front
+    /// of it, and whole where a section takes the body away.
+    #[test]
+    fn a_sketchs_guide_line_shows_on_its_face_and_is_not_cut_by_the_section_plane() {
+        let red = [255, 0, 0, 255];
+        let pixel = |face_z: f32, cut: [f32; 4]| {
+            let mut model = GpuScene::default();
+            let grey = model.color([128, 128, 128, 255]);
+            let at = |x: f32, y: f32| [x, y, face_z];
+            for p in [at(-9.0, -9.0), at(9.0, -9.0), at(9.0, 9.0), at(-9.0, -9.0), at(9.0, 9.0), at(-9.0, 9.0)] {
+                model.tri(p, [0.0, 0.0, 1.0], grey);
+            }
+            let mut grid = GpuScene::default();
+            let c = grid.color(red);
+            grid.guide_line([-9.0, 0.0, 0.0], [9.0, 0.0, 0.0], c, 6.0);
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            middle_pixel_with_grid(format, None, model, GpuScene::default(), Some(grid), [None, None], false, 1, cut)
+        };
+        // Hides everything with x > -1, the middle pixel among it.
+        let cut = [1.0, 0.0, 0.0, -1.0];
+        let Some(on_face) = pixel(0.0, [0.0; 4]) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        assert_eq!(on_face, red, "on the face it lies on");
+        assert_ne!(pixel(5.0, [0.0; 4]), Some(red), "a body in front hides it");
+        assert_eq!(pixel(0.0, cut), Some(red), "whole where the section takes the body away");
+    }
+
     /// A large import's triangles once went into one buffer past the device's limit (524 MB
     /// against 256 MB) and the app crashed (#883): they are split into whole triangles.
     #[test]
@@ -9941,6 +10010,22 @@ mod glass_tests {
         depth_override: Option<wgpu::TextureFormat>,
         scene: GpuScene,
         sketch: GpuScene,
+        layers: [Option<GpuScene>; 2],
+        oit: bool,
+        samples: u32,
+        clip: [f32; 4],
+    ) -> Option<[u8; 4]> {
+        middle_pixel_with_grid(format, depth_override, scene, sketch, None, layers, oit, samples, clip)
+    }
+
+    /// [`middle_pixel_with_layers`] with a grid scene.
+    #[allow(clippy::too_many_arguments)]
+    fn middle_pixel_with_grid(
+        format: wgpu::TextureFormat,
+        depth_override: Option<wgpu::TextureFormat>,
+        scene: GpuScene,
+        sketch: GpuScene,
+        grid: Option<GpuScene>,
         [highlight, preview]: [Option<GpuScene>; 2],
         oit: bool,
         samples: u32,
@@ -9963,8 +10048,8 @@ mod glass_tests {
             slot: Arc::new(Mutex::new(Some(scene))),
             sketch_key: 2,
             sketch_slot: Arc::new(Mutex::new(Some(sketch))),
-            grid_key: 0,
-            grid_slot: Default::default(),
+            grid_key: if grid.is_some() { 5 } else { 0 },
+            grid_slot: Arc::new(Mutex::new(grid)),
             hl_key: if highlight.is_some() { 3 } else { 0 },
             hl_slot: Arc::new(Mutex::new(highlight)),
             pv_key: if preview.is_some() { 4 } else { 0 },

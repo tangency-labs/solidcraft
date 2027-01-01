@@ -1778,6 +1778,243 @@ fn a_contour_flange_fits_outside_an_arc_smaller_than_the_sheet_thickness() {
     assert!(rel(exact_volume(&reopened), want) < 1e-9);
 }
 
+/// A contour flange 30 wide on the lines `points` under T 1.5, R 2.5, K 0.4, with the options `extra`:
+/// the session and what `sheet.flange` said. A refusal leaves the design as it was, with no body.
+fn bent_lines(points: &[[f64; 2]], extra: Value) -> (Session, Option<String>) {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Bent", "thickness": 1.5, "bend_radius": 2.5, "k_factor": 0.4, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let curves: Vec<String> = (1..points.len()).map(|i| format!("l{i}")).collect();
+    run(&mut s, "sketch.line", json!({"points": points, "ids": curves}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut p = json!({"type": "contour", "sketch": "Profile", "curves": curves, "distance": 30});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    let before = s.doc.to_json();
+    let refused = s.execute("sheet.flange", &p).err().map(|e| e.to_string());
+    if refused.is_some() {
+        assert_eq!(s.doc.to_json(), before);
+        assert!(s.model.state().bodies.is_empty() && s.model.state().surface_sheets.is_empty());
+    }
+    (s, refused)
+}
+
+/// The volume of a contour flange `width` wide whose lines are `lines` long in all, T 1.5: each bend
+/// (its turn, its inside radius r and its radius on the drawn face) takes `radius·tan(turn / 2)` off
+/// the two lines beside it, what is left is walls T thick, and the bend is a ring sector
+/// `turn / 2·((r + T)² - r²)`.
+fn bent_volume(lines: f64, bends: &[(f64, f64, f64)], width: f64) -> f64 {
+    let t = 1.5;
+    let taken: f64 = bends.iter().map(|(turn, _, drawn)| 2.0 * drawn * (turn / 2.0).det_tan()).sum();
+    let rings: f64 = bends.iter().map(|(turn, r, _)| turn / 2.0 * ((r + t) * (r + t) - r * r)).sum();
+    ((lines - taken) * t + rings) * width
+}
+
+/// #44468: a line shorter than the bends at its ends need built all the same, the bends through each
+/// other and the volume no longer following the sketch. A bend takes its radius on the drawn face,
+/// 2.5 inside and 4 outside, times tan(turn / 2) off each line: the Z's middle line needs
+/// 2.5 + 4 = 6.5, the U's 2.5 + 2.5 = 5 with the sketch inside and 4 + 4 = 8 outside, the 45 degree
+/// Z's 6.5·tan 22.5° = 2.6924, and the L's first line, with one bend, 2.5. Just as long as needed
+/// it builds.
+#[test]
+fn a_contour_flange_refuses_a_line_too_short_for_the_bends_at_its_ends() {
+    let (right, slant) = (FRAC_PI_2, PI / 4.0);
+    let z = |m: f64| vec![[0.0, 20.0], [0.0, 0.0], [m, 0.0], [m, -20.0]];
+    let u = |m: f64| vec![[0.0, 20.0], [0.0, 0.0], [m, 0.0], [m, 20.0]];
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let lean = |m: f64| vec![[-20.0, 0.0], [0.0, 0.0], [m * c, m * c], [m * c + 20.0, m * c]];
+    let l = |m: f64| vec![[0.0, m], [0.0, 0.0], [20.0, 0.0]];
+    let (inside, outside) = (2.5, 4.0);
+    let lean_need = 6.5 * (slant / 2.0).det_tan();
+    type Profile<'a> = &'a dyn Fn(f64) -> Vec<[f64; 2]>;
+    // The profile, its orientation, its bends, the length of its other lines, the short line's name,
+    // the length it needs, and lengths that build and that don't.
+    #[allow(clippy::type_complexity)]
+    let rows: [(Profile, &str, Vec<(f64, f64, f64)>, f64, &str, f64, &[f64], &[f64]); 5] = [
+        (&z, "side1", vec![(right, 2.5, inside), (right, 2.5, outside)], 40.0, "l2", 6.5, &[8.0, 6.5], &[6.4, 5.0, 2.0]),
+        (&u, "side1", vec![(right, 2.5, inside); 2], 40.0, "l2", 5.0, &[9.0, 6.0, 5.1, 5.0], &[4.9, 3.0]),
+        (&u, "side2", vec![(right, 2.5, outside); 2], 40.0, "l2", 8.0, &[9.0, 8.1, 8.0], &[7.9, 6.0, 5.1, 4.9, 3.0]),
+        (&lean, "side1", vec![(slant, 2.5, inside), (slant, 2.5, outside)], 40.0, "l2", lean_need, &[3.0, 2.8, lean_need], &[2.6, 1.5]),
+        (&l, "side1", vec![(right, 2.5, inside)], 20.0, "l1", 2.5, &[4.0, 3.0, 2.6, 2.5], &[2.0]),
+    ];
+    for (k, (profile, orientation, bends, rest, line, need, builds, refuses)) in rows.into_iter().enumerate() {
+        for &m in builds {
+            let (s, refused) = bent_lines(&profile(m), json!({"orientation": orientation}));
+            assert_eq!(refused, None, "row {k}, {m}");
+            let (got, want) = (exact_volume(&s), bent_volume(rest + m, &bends, 30.0));
+            assert!((got - want).abs() < 1e-3, "row {k}, {m}: {got} vs {want}");
+        }
+        for &m in refuses {
+            let said = bent_lines(&profile(m), json!({"orientation": orientation})).1.unwrap_or_default();
+            assert!(said.contains(&format!("the contour line `{line}` is {m} mm long, but the bends at its ends need ")), "row {k}, {m}: {said}");
+            let asked: f64 = said.split("need ").nth(1).and_then(|s| s.split(' ').next()).and_then(|s| s.parse().ok()).unwrap_or(f64::NAN);
+            assert!((asked - need).abs() < 1e-6, "row {k}, {m}: {said}");
+        }
+    }
+}
+
+/// Two lines 40 long, the second back along the first but for 4.8e-5 rad: the bend between them
+/// takes 2.5 / tan(2.4e-5) = 104166.67 of each. It built all the same. Straight back, no bend joins
+/// them, however long they are.
+#[test]
+fn a_contour_flange_refuses_a_line_that_all_but_runs_back_along_the_one_before() {
+    let d = 4.8e-5_f64;
+    let said = bent_lines(&[[-40.0, 0.0], [0.0, 0.0], [-40.0 * d.det_cos(), 40.0 * d.det_sin()]], json!({})).1.unwrap_or_default();
+    assert!(said.contains("the contour line `l1` is 40 mm long, but the bends at its ends need 104166.6"), "{said}");
+    let said = bent_lines(&[[-40.0, 0.0], [0.0, 0.0], [-30.0, 0.0]], json!({})).1.unwrap_or_default();
+    assert!(said.contains("the contour line after `l1` runs straight back along it: no bend joins them"), "{said}");
+}
+
+/// The U of `a_contour_flange_refuses_a_line_too_short_for_the_bends_at_its_ends` under each
+/// option: through the middle of the sheet a bend takes
+/// 2.5 + 0.75 = 3.25; flipped, the sketch is on the outside; with a radius of its own, 1, a bend
+/// takes 1; the other side of the plane and the width each way change nothing but the width.
+#[test]
+fn a_contour_lines_room_follows_the_flanges_options() {
+    let u = |m: f64| [[0.0, 20.0], [0.0, 0.0], [m, 0.0], [m, 20.0]];
+    for (extra, r, drawn, width) in [
+        (json!({"orientation": "center"}), 2.5, 3.25, 30.0),
+        (json!({"flip": true}), 2.5, 4.0, 30.0),
+        (json!({"flip": true, "orientation": "side2"}), 2.5, 2.5, 30.0),
+        (json!({"radius": "1 mm"}), 1.0, 1.0, 30.0),
+        (json!({"reverse": true}), 2.5, 2.5, 30.0),
+        (json!({"symmetric": true}), 2.5, 2.5, 60.0),
+    ] {
+        let need = 2.0 * drawn;
+        let (s, refused) = bent_lines(&u(need + 0.5), extra.clone());
+        assert_eq!(refused, None, "{extra}");
+        let (got, want) = (exact_volume(&s), bent_volume(40.5 + need, &[(FRAC_PI_2, r, drawn); 2], width));
+        assert!((got - want).abs() < 1e-3, "{extra}: {got} vs {want}");
+        let said = bent_lines(&u(need - 0.5), extra.clone()).1.unwrap_or_default();
+        assert!(said.contains(&format!("is {} mm long, but the bends at its ends need {need} mm", need - 0.5)), "{extra}: {said}");
+    }
+}
+
+/// A box section `h` high and 20 wide, open by a slit 2 wide in its bottom, drawn on its outside: each
+/// of its four corners takes 4 off both its lines, so its sides need 8. Its lines are 9 + h + 20 + h + 9
+/// long. Closed all round it is no contour flange, short side or not.
+#[test]
+fn a_box_section_with_a_side_too_short_for_its_two_bends_is_refused() {
+    let section = |h: f64| [[9.0, 0.0], [0.0, 0.0], [0.0, h], [20.0, h], [20.0, 0.0], [11.0, 0.0]];
+    let (s, refused) = bent_lines(&section(9.0), json!({}));
+    assert_eq!(refused, None);
+    let (got, want) = (exact_volume(&s), bent_volume(56.0, &[(FRAC_PI_2, 2.5, 4.0); 4], 30.0));
+    assert!((got - want).abs() < 1e-3, "{got} vs {want}");
+    let said = bent_lines(&section(7.0), json!({})).1.unwrap_or_default();
+    assert!(said.contains("the contour line `l2` is 7 mm long, but the bends at its ends need 8 mm"), "{said}");
+    for h in [7.0, 9.0] {
+        let mut s = bent_lines(&section(9.0), json!({})).0;
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Closed"}));
+        run(&mut s, "sketch.line", json!({"points": [[50, 0], [50, h], [70, h], [70, 0]], "closed": true, "ids": ["a", "b", "c", "d"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        let closed = json!({"type": "contour", "sketch": "Closed", "curves": ["a", "b", "c", "d"], "distance": 30});
+        assert!(s.execute("sheet.flange", &closed).is_err(), "{h}");
+        assert_eq!(s.doc.to_json(), before, "{h}");
+    }
+}
+
+/// A line 20 long, a quarter turn of radius 8 and a line `m` long, all tangent, then a bend to the
+/// right and a line 20 long. The arc takes nothing off the lines beside it: with no bend after it a
+/// line of 0.5 is fine, and with one it needs that bend's 4 alone. The metal lies outside the
+/// arc, a ring sector of radii 8 and 9.5.
+#[test]
+fn a_contour_line_beside_a_tangent_arc_needs_room_for_its_bend_alone() {
+    let build = |m: f64, bend: bool| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Bent", "thickness": 1.5, "bend_radius": 2.5, "k_factor": 0.4, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
+        let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [20, 8], "start": [20, 0], "sweep": 90}));
+        let arc = arc["created"]["curves"][0].clone();
+        let (mut points, mut ids, mut curves) = (vec![[28.0, 8.0], [28.0, 8.0 + m]], vec!["l2"], vec![json!("l1"), arc, json!("l2")]);
+        if bend {
+            points.push([48.0, 8.0 + m]);
+            ids.push("l3");
+            curves.push(json!("l3"));
+        }
+        run(&mut s, "sketch.line", json!({"points": points, "ids": ids}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = s.doc.to_json();
+        let refused = s
+            .execute("sheet.flange", &json!({"type": "contour", "sketch": "Profile", "curves": curves, "distance": 30}))
+            .err()
+            .map(|e| e.to_string());
+        assert!(refused.is_none() || s.doc.to_json() == before);
+        (s, refused)
+    };
+    let roll = PI / 4.0 * (9.5 * 9.5 - 8.0 * 8.0) * 30.0;
+    for (m, bend, walls) in [(0.5, false, bent_volume(20.5, &[], 30.0)), (4.5, true, bent_volume(44.5, &[(FRAC_PI_2, 2.5, 4.0)], 30.0))] {
+        let (s, refused) = build(m, bend);
+        assert_eq!(refused, None, "{m}");
+        let got = exact_volume(&s);
+        assert!((got - walls - roll).abs() < 1e-3, "{m}: {got} vs {}", walls + roll);
+    }
+    let said = build(3.5, true).1.unwrap_or_default();
+    assert!(said.contains("the contour line `l2` is 3.5 mm long, but the bends at its ends need 4 mm"), "{said}");
+}
+
+/// A U with its first corner drawn in as an arc of radius `r` and the line between its corners `m`
+/// long: 20 down, the arc, `m` along, a sharp corner, 20 up. The arc is a bend drawn in (#34077), so
+/// the lines run on to its virtual sharp and the middle one is `m + r` long there. Its two bends take
+/// 2.5 each with the sketch inside and 4 each outside, as in
+/// `a_contour_flange_refuses_a_line_too_short_for_the_bends_at_its_ends`: it needs 5 or 8. On the
+/// outside the message measures on the sheet's inner face, 1.5 shorter at each corner. A short
+/// line beside a wide arc has room, and a longer one beside a narrow arc has none.
+#[test]
+fn a_contour_line_beside_a_bend_drawn_in_is_measured_to_its_sharp_corner() {
+    for (side, r, m, drawn, short) in [
+        ("side1", 2.0, 3.0, 2.5, None),
+        ("side1", 2.0, 2.9, 2.5, Some("4.9")),
+        ("side1", 6.0, 2.0, 2.5, None),
+        ("side2", 6.0, 2.0, 4.0, None),
+        ("side2", 3.0, 4.9, 4.0, Some("4.9")),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Bent", "thickness": 1.5, "bend_radius": 2.5, "k_factor": 0.4, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 20.0], [0.0, r]], "ids": ["l1"]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [r, r], "start": [0.0, r], "sweep": 90, "id": "a1"}));
+        run(&mut s, "sketch.line", json!({"points": [[r, 0.0], [r + m, 0.0], [r + m, 20.0]], "ids": ["l2", "l3"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let flange = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "a1", "l2", "l3"], "distance": 30, "orientation": side});
+        let refused = s.execute("sheet.flange", &flange).err().map(|e| e.to_string());
+        if let Some(length) = short {
+            let want = format!(
+                "the contour line `l2`, measured to the sharp corners of its bends, is {length} mm long, but the bends at its ends need 5 mm"
+            );
+            assert!(refused.as_deref().is_some_and(|said| said.contains(&want)), "{side}, {r}, {m}: {refused:?}");
+            continue;
+        }
+        assert_eq!(refused, None, "{side}, {r}, {m}");
+        let (got, want) = (exact_volume(&s), bent_volume(40.0 + m + r, &[(FRAC_PI_2, 2.5, drawn); 2], 30.0));
+        assert!((got - want).abs() < 1e-3, "{side}, {r}, {m}: {got} vs {want}");
+    }
+}
+
+/// #44468: a Z saved by 0.77.0, its middle line 5 long where its two bends need 6.5, so that they
+/// run through each other in the saved body: nothing is left of the middle wall, as if the line were
+/// 6.5 long. Opened, the design keeps that body, and says that the flange is refused and why. Undo
+/// shows the design without it.
+#[test]
+fn a_contour_flange_saved_by_0_77_0_with_a_line_too_short_for_its_bends_is_kept_and_says_why() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/contour-short-line-0.77.0.sc");
+    let want = bent_volume(46.5, &[(FRAC_PI_2, 2.5, 2.5), (FRAC_PI_2, 2.5, 4.0)], 30.0);
+    let why = "the contour line `l1` is 5 mm long, but the bends at its ends need 6.5 mm";
+    let says_why = |s: &Session| s.model.results.iter().any(|r| r.error.as_deref().is_some_and(|e| e.contains(why)));
+    for (mut s, said) in super::super::open_kept_tests::opened_both_ways(&path) {
+        assert!(said.contains(why), "{said}");
+        assert!(says_why(&s), "{:?}", s.model.results);
+        assert_eq!((s.model.state().bodies.len(), s.kept_as_saved().len()), (1, 1), "{said}");
+        let got = exact_volume(&s);
+        assert!((got - want).abs() < 1e-3, "kept as saved: {got} vs {want}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(says_why(&s) && s.model.state().bodies.is_empty(), "rebuilt: {:?}", s.model.results);
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A contour flange's arc is a roll: the sheet runs on into it, so the arc must run on into the
 /// curve beside it (#15576). An arc that turns away from the line beside it would bend on the
 /// edge of the roll, and no bend is laid out on a roll's edge, so the flange is refused, naming

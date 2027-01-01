@@ -1699,6 +1699,30 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
     }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
+        let state = match b.batch_backend() {
+            Some(active) => active.design_state(),
+            None => b.design_state(),
+        };
+        if let Some(state) = state {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
+        }
+    }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
         let target = if let Some(active) = b.batch_backend() { active } else { b };
