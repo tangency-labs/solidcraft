@@ -571,7 +571,7 @@ fn transformed_by(body: &Body, m: [[f64; 4]; 4]) -> Result<Body> {
         && let Some(h) = body.held_body()
         && let Some(made) = h.transformed(m)
     {
-        Some(crate::adopt::made_of(made.map_err(KernelError::from)?, &[body])?)
+        Some(crate::adopt::made_of(made.map_err(|e| crate::failure::of_held("transform", e))?, &[body])?)
     } else {
         None
     };

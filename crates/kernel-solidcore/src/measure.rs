@@ -82,7 +82,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         && let Some(held) = b.held_body()
         && let Some(m) = held.mass()
     {
-        let m = m.map_err(crate::KernelError::from)?;
+        let m = m.map_err(|e| crate::failure::of_held("mass", e))?;
         let measured_by = held.backend().0;
         return Ok(MassMeasure {
             volume: m.volume,

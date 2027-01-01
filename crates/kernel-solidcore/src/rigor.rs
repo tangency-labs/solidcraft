@@ -199,7 +199,8 @@ impl crate::Body {
             // The kernel's ids through the held cell's numbering, and its answer back in canonical
             // indices (as every held answer is read).
             let ids: Vec<u64> = asked.iter().filter_map(|&f| numbering.face_id(f)).collect();
-            let given = crate::guard("held body proof", || cell.body.prove(Some(&ids)).transpose().map_err(crate::KernelError::from))?;
+            let given =
+                crate::guard("held body proof", || cell.body.prove(Some(&ids)).transpose().map_err(|e| crate::failure::of_held("prove faces", e)))?;
             if let Some(given) = given {
                 let canonical = |id: u64| (0..self.face_count()).find(|&f| numbering.face_id(f) == Some(id));
                 let faces = given.into_iter().filter_map(|(id, c)| canonical(id).map(|f| (f, c))).collect();

@@ -99,8 +99,11 @@ fn held_probe<T>(held: &dyn solidcraft_kernel_api::HeldBody, call: &'static str,
     });
     let kernel = held.backend();
     match answered {
-        None => Err(BackendError::Unsupported(format!("{call} on a body {kernel} holds: {kernel} gives no probe session")).into()),
-        Some(Err(e)) => Err(KernelError::from(e)),
+        None => {
+            let none = BackendError::Unsupported(format!("{call} on a body {kernel} holds: {kernel} gives no probe session"));
+            Err(crate::failure::of_held(call, none))
+        }
+        Some(Err(e)) => Err(crate::failure::of_held(call, e)),
         Some(Ok(())) => out.ok_or_else(|| KernelError::Failed(format!("{call}: {kernel} answered without opening a probe session"))),
     }
 }

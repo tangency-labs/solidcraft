@@ -438,7 +438,8 @@ fn held_check(body: &Body) -> Option<Result<DecodedCheck>> {
     let held = body.held_body()?;
     // (the whole body, at the rigor the work runs at: the same check solidcore runs on its own)
     let rigor = crate::rigor::rigor();
-    let given = crate::guard("held body check", || held.check(None, rigor).transpose().map_err(KernelError::from)).transpose()?;
+    let given =
+        crate::guard("held body check", || held.check(None, rigor).transpose().map_err(|e| crate::failure::of_held("check", e))).transpose()?;
     Some(given.map(|v| match v {
         solidcraft_kernel_api::Validity::Valid => DecodedCheck::Valid,
         solidcraft_kernel_api::Validity::Invalid(why) => DecodedCheck::Refused(why),

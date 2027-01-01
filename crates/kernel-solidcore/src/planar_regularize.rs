@@ -213,7 +213,7 @@ impl Body {
         };
         let made = held.merge_faces(&ids)?;
         Some((|| {
-            let Some(made) = made.map_err(KernelError::from)? else { return Ok(None) };
+            let Some(made) = made.map_err(|e| crate::failure::of_held("merge faces", e))? else { return Ok(None) };
             let body = crate::adopt::made_of(made, &[self])?;
             let Some(h) = body.history().cloned() else {
                 return Err(failed("the kernel's join of the faces gives no history"));

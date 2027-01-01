@@ -1156,7 +1156,7 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
         if let Some(hits) = body.held_answer(|h| h.ray(origin, direction)) {
             // Nearest first, finite only, as solidcore's answer is.
             let mut hits: Vec<_> = hits
-                .map_err(KernelError::from)?
+                .map_err(|e| crate::failure::of_held("ray", e))?
                 .into_iter()
                 .filter(|h| h.distance.is_finite() && h.point.iter().all(|v| v.is_finite()))
                 .map(|h| {
@@ -1193,7 +1193,7 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
         let _span = solidcraft_profile::span("kernel", "classify_point");
         finite_point(p)?;
         if let Some(class) = body.held_answer(|h| h.classify([p.x, p.y, p.z])) {
-            return Ok(match class? {
+            return Ok(match class.map_err(|e| crate::failure::of_held("classify point", e))? {
                 solidcraft_kernel_api::ClassifiedPoint::Inside => PointClass::Inside,
                 solidcraft_kernel_api::ClassifiedPoint::Outside => PointClass::Outside,
                 solidcraft_kernel_api::ClassifiedPoint::On { .. } => PointClass::OnBoundary,
@@ -1201,7 +1201,7 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
         }
         // Its kernel's side of the point, with no face named, before its record is made.
         if let Some(class) = body.held_answer(|h| h.point_class([p.x, p.y, p.z])) {
-            return class.map_err(KernelError::from);
+            return class.map_err(|e| crate::failure::of_held("classify point", e));
         }
         let points = match &mut self.points {
             Some(points) => points,
@@ -1611,7 +1611,7 @@ impl Body {
             RecordCell::Held(cell) => cell.numbering(),
             RecordCell::Ready(_) | RecordCell::Moved(_) => None,
         };
-        Some(made.map_err(KernelError::from).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
+        Some(made.map_err(|e| crate::failure::of_held("mesh", e)).and_then(|m| crate::held::mesh_of(m, faces, numbering)))
     }
 
     /// Faces of a held body with no triangles at `t`, when its kernel gives its triangles and
@@ -1816,7 +1816,7 @@ impl Body {
         crate::guard(what, || {
             ask(&*cell.body, id).transpose().map_err(|e| match e.into_kind() {
                 solidcraft_kernel_api::BackendError::Cancelled(message) => KernelError::Stopped(message),
-                e => KernelError::from(e),
+                e => crate::failure::of_held(what, e),
             })
         })
         .transpose()
@@ -2249,7 +2249,7 @@ impl Body {
         let given = cell.body.history()?;
         let no_topology = || KernelError::Invalid("a held body gives a history but no topology to number it by".into());
         Some((|| {
-            let given = given.map_err(KernelError::from)?;
+            let given = given.map_err(|e| crate::failure::of_held("history", e))?;
             let result = cell.numbering().ok_or_else(no_topology)?;
             let kernel = cell.body.backend().0;
             let bodies = operands.unwrap_or_default();
@@ -3628,7 +3628,9 @@ impl Body {
     fn held_face_distances(&self, p: Vec3, reach: f64) -> Option<Result<Vec<(usize, f64)>>> {
         let RecordCell::Held(cell) = &self.record else { return None };
         let numbering = cell.numbering()?;
-        let given = match crate::guard("face distances", || cell.body.face_distances([p.x, p.y, p.z], reach).transpose().map_err(KernelError::from)) {
+        let given = match crate::guard("face distances", || {
+            cell.body.face_distances([p.x, p.y, p.z], reach).transpose().map_err(|e| crate::failure::of_held("face distances", e))
+        }) {
             Ok(given) => given?,
             Err(e) => return Some(Err(e)),
         };
@@ -3660,7 +3662,9 @@ impl Body {
             crate::Members::Faces(f) => (f.iter().map(|&i| numbering.face_id(i)).collect::<Option<_>>()?, Vec::new()),
             crate::Members::Edges(e) => (Vec::new(), e.iter().map(|&i| numbering.edge_id(i)).collect::<Option<_>>()?),
         };
-        match crate::guard("closest point", || cell.body.closest_to_point([p.x, p.y, p.z], &faces, &edges).transpose().map_err(KernelError::from)) {
+        match crate::guard("closest point", || {
+            cell.body.closest_to_point([p.x, p.y, p.z], &faces, &edges).transpose().map_err(|e| crate::failure::of_held("closest point", e))
+        }) {
             Ok(given) => Some(Ok(given?.map(|(at, d)| (Vec3::from(at), d)))),
             Err(e) => Some(Err(e)),
         }
@@ -3985,8 +3989,8 @@ impl Body {
             let at = std::panic::Location::caller();
             crate::held_kernel::fell_back(&format!("a solidcore operation on a body of {} ({}:{})", h.body.backend(), at.file(), at.line()));
             let _ = h.record(at);
-            if let Some(why) = h.failure() {
-                return Err(KernelError::Failed(format!("{what}: {why}")));
+            if let Some(refused) = h.refused(what) {
+                return Err(refused);
             }
         }
         if self.is_mesh() {
@@ -4029,10 +4033,7 @@ impl Body {
     /// Why a held body's record could not be made, when it was made and failed.
     pub(crate) fn record_failed(&self, what: &str) -> Result<()> {
         match &self.record {
-            RecordCell::Held(h) => match h.failure() {
-                Some(why) => Err(KernelError::Failed(format!("{what}: {why}"))),
-                None => Ok(()),
-            },
+            RecordCell::Held(h) => h.refused(what).map_or(Ok(()), Err),
             RecordCell::Ready(_) | RecordCell::Moved(_) => Ok(()),
         }
     }
@@ -5929,7 +5930,7 @@ impl Body {
             {
                 return Err(KernelError::Invalid("edge pick: invalid point, direction or tolerance".into()));
             }
-            let answer = held.edge_end(point, direction, tolerance).transpose().map_err(KernelError::from)?;
+            let answer = held.edge_end(point, direction, tolerance).transpose().map_err(|e| crate::failure::of_held("edge pick", e))?;
             let Some(EdgeEnd::Face(id)) = answer else { return Ok(answer) };
             // Without topology, the id is already a record index, as for a ray.
             // Check any supplied count without exporting a body just to count its faces.
@@ -6269,7 +6270,7 @@ impl Body {
         }
         // A body another kernel holds: its kernel's sides, before its record is made.
         if let Some(sides) = self.held_answer(|h| h.material_sides_at([p.x, p.y, p.z], [normal.x, normal.y, normal.z])) {
-            return sides.map_err(KernelError::from);
+            return sides.map_err(|e| crate::failure::of_held("material sides", e));
         }
         let Some(form) = self.ops_body() else { return Ok(crate::MaterialSides::default()) };
         let (ops, order) = &*form;
@@ -6959,7 +6960,7 @@ impl Body {
                 classes.len(),
                 points.len()
             ),
-            Some(Err(e)) => return Err(KernelError::from(e)),
+            Some(Err(e)) => return Err(crate::failure::of_held("classify point", e)),
             None => {}
         }
         let classes = self.smlib()?.classify_points(&at).map_err(|e| crate::smlib_error("SMLib point classification", e))?;
@@ -7226,7 +7227,7 @@ impl Body {
             unit.iter()
                 .map(|ray| {
                     ray.as_ref().map_err(Clone::clone)?;
-                    let Some(hit) = given.next().unwrap_or(Ok(None)).map_err(KernelError::from)? else { return Ok(None) };
+                    let Some(hit) = given.next().unwrap_or(Ok(None)).map_err(|e| crate::failure::of_held("ray", e))? else { return Ok(None) };
                     Ok(Some(RayPick {
                         face: index(&numbering.faces, hit.face, "face")?,
                         edge: hit.edge.map(|e| index(&numbering.edges, e, "edge")).transpose()?,
@@ -7466,7 +7467,7 @@ impl Body {
             return Ok(Vec::new());
         }
         if let Some(held) = self.held_body() {
-            match crate::guard("region contacts", || held.region_contacts().transpose().map_err(KernelError::from))? {
+            match crate::guard("region contacts", || held.region_contacts().transpose().map_err(|e| crate::failure::of_held("region contacts", e)))? {
                 Some(given) if given.iter().all(|c| c.regions[0] < c.regions[1] && c.regions[1] < lumps) => return Ok(given),
                 Some(_) => log::warn!("the body {} holds names a pair of lumps it does not have; its record answers", held.backend()),
                 None => {}
@@ -7530,7 +7531,9 @@ impl Body {
         if let Some(k) = groups.iter().flatten().find(|&&k| k >= lumps) {
             return Err(KernelError::Invalid(format!("no lump {k}")));
         }
-        let Some(made) = crate::guard("parts", || held.parts(groups).transpose().map_err(KernelError::from))? else { return Ok(None) };
+        let Some(made) = crate::guard("parts", || held.parts(groups).transpose().map_err(|e| crate::failure::of_held("parts", e)))? else {
+            return Ok(None);
+        };
         if made.len() != groups.len() {
             log::warn!("the body {} holds answers {} parts for {} groups; its record answers", held.backend(), made.len(), groups.len());
             return Ok(None);
@@ -7575,7 +7578,7 @@ impl Body {
                 && a.backend() == b.backend()
                 && let Some(meets) = a.meets(b, reach)
             {
-                return meets.map_err(KernelError::from);
+                return meets.map_err(|e| crate::failure::of_held(WHAT, e));
             }
             self.require_brep(WHAT)?;
             other.require_brep(WHAT)?;
