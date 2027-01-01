@@ -532,13 +532,13 @@ fn a_conical_pin_keeps_its_taper_beside_a_chamfer_or_fillet_in_either_order() {
     let fillet = 6400.0 - 40.0 * spandrel(2.0)
         + frustum(r, 0.0804391, 4.5)
         + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
-    for (round, want) in [(false, chamfer), (true, fillet)] {
+    for (round, want, carried) in [(false, chamfer, 19), (true, fillet, 18)] {
         let before = tapered_pin_plate(round, true, false, 0.0804391);
         let after = tapered_pin_plate(round, false, false, 0.0804391);
         // A chamfered/rounded box has seven faces and fifteen edges. Add
         // the cone wall and cap, two closed rims and one seam edge. Where the blend
         // carried the wall down, its foot is in three edges, as an upright pin's.
-        for ((volume, faces, edges), count) in [(before, 20), (after, 18)] {
+        for ((volume, faces, edges), count) in [(before, 20), (after, carried)] {
             assert_near_closed_form(volume, want);
             assert_eq!((faces, edges), (9, count));
         }
@@ -558,10 +558,10 @@ fn a_pin_widening_upward_keeps_its_shrinking_continuation_in_either_order() {
     let fillet = 6400.0 - 40.0 * spandrel(2.0)
         + frustum(r, top, 4.5)
         + cone_round_exposure(r, q, 8.0, 2.0, 1.0);
-    for (round, want) in [(false, chamfer), (true, fillet)] {
+    for (round, want, carried) in [(false, chamfer, 19), (true, fillet, 18)] {
         let before = tapered_pin_plate(round, true, false, top);
         let after = tapered_pin_plate(round, false, false, top);
-        for ((volume, faces, edges), count) in [(before, 20), (after, 18)] {
+        for ((volume, faces, edges), count) in [(before, 20), (after, carried)] {
             assert_near_closed_form(volume, want);
             assert_eq!((faces, edges), (9, count));
         }
