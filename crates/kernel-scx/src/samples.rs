@@ -10,9 +10,10 @@ use scx_brep::{Brep, Document, FaceId};
 use scx_make::{MakeError, Path, PathFrame, Piece, Screw, ScrewAxis, Shape};
 use scx_num::error::ErrorKind;
 use scx_num::frame::{Frame, Sense};
+use scx_num::units::Length;
 use scx_num::vector2d::Point2;
 use scx_planar::{Region, Segment};
-use solidcraft_kernel_api::{BackendError, HeldBody, Vec3};
+use solidcraft_kernel_api::{BackendError, HeldBody, Seg2, Vec3};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -54,6 +55,20 @@ pub fn twisted_bar() -> Result<Arc<dyn HeldBody>, BackendError> {
 /// scx does not make it.
 pub fn narrowing_bar() -> Result<Arc<dyn HeldBody>, BackendError> {
     bar("narrowing bar", Shape { end_scale: 0.5, ..Shape::PLAIN })
+}
+
+/// The outline `sides` in the world's xy plane, extruded from there to `height`. A wall for each side and two
+/// flat ends.
+///
+/// # Errors
+/// scx does not make it.
+pub fn extruded(sides: &[Seg2], height: f64) -> Result<Arc<dyn HeldBody>, BackendError> {
+    let what = "extruded outline";
+    let drawn = sides.iter().map(crate::drawn::segment).collect::<Result<Vec<_>, _>>()?;
+    sample(what, drawn, |region, plane, cx| {
+        let span = scx_make::Span::new(Length::from_mm(0.0), Length::from_mm(height));
+        scx_make::extrude(region, plane, span, cx).map(|made| made.body)
+    })
 }
 
 /// `sides` turned about the world's y axis, rising `pitch` a turn.

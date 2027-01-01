@@ -175,16 +175,26 @@ fn a_round_at_any_corner_of_earlier_rounds_is_refused() {
     refused(&*uneven, v(20.0, 16.0 + 4.0 * cos, 16.0 + 4.0 * sin), 1.0);
 }
 
-/// The edge between a shaft's wall and a flat on it: both faces lean alike, and solidcore goes by the way
-/// the wall was swept, so two distances are refused there. Equal ones are built.
+/// The edges between a shaft's wall and a flat on it: both faces lean alike, and the first distance goes by the
+/// way the wall was swept. It is on the shaft at one end of the flat and on the flat at the other, and the other
+/// way round for a shaft that was drawn downward and with `flip`. The expected sides are solidcore's in
+/// SolidCraft 0.77.0, as brett19 measured them.
 #[test]
-fn beside_a_curved_wall_the_first_distance_is_not_told() {
-    let shaft = Primitive::Cylinder { base: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, height: 20.0 };
-    let body = combined(shaft, Primitive::Box { a: v(-20.0, 6.0, -1.0), b: v(20.0, 20.0, 21.0) }, BoolOp::Cut).unwrap().unwrap();
-    for x in [8.0, -8.0] {
-        let e = sides(&*body, v(x, 6.0, 10.0), FirstFace::default()).unwrap_err();
-        assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{x}: {e:?}");
-        ScxKernel.chamfer(&*body, &[v(x, 6.0, 10.0)], 1.0, &BlendChoices::default()).expect("scx takes it").unwrap();
+fn beside_a_shafts_wall_the_first_distance_goes_by_its_axis() {
+    for (base, axis, at_right) in [(Vec3::ZERO, Vec3::Z, 3.0), (v(0.0, 0.0, 20.0), -Vec3::Z, 1.0)] {
+        let shaft = Primitive::Cylinder { base, axis, radius: 10.0, height: 20.0 };
+        let body = combined(shaft, Primitive::Box { a: v(-20.0, -20.0, -1.0), b: v(20.0, -6.0, 21.0) }, BoolOp::Cut).unwrap().unwrap();
+        for (x, on_the_flat) in [(8.0, at_right), (-8.0, 4.0 - at_right)] {
+            for flip in [false, true] {
+                let made = ScxKernel
+                    .chamfer_sides(&*body, &[v(x, -6.0, 10.0)], 1.0, ChamferSide::Distance(3.0), flip, &BlendChoices::default())
+                    .expect("scx takes it")
+                    .unwrap();
+                let want = if flip { 4.0 - on_the_flat } else { on_the_flat };
+                let at = corners(&*made);
+                assert!(has_at(&at, x - want * x.signum(), -6.0), "{axis:?} {x} flip {flip}: {at:?}");
+            }
+        }
     }
 }
 

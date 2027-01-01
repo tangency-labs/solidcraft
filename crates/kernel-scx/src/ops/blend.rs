@@ -19,7 +19,8 @@ use scx_blend::{
 };
 use scx_bodyq::{Tangency, edge_middle, tangent_all_along, tight_body_box};
 use scx_brep::op::{NotHonoured, WarningKind};
-use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin, VertexId};
+use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, Entity, FaceId, FaceSide, Origin, VertexId};
+use scx_curve::Curve;
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_num::vector3d::Point3;
@@ -140,28 +141,35 @@ pub(crate) fn chamfer_sides(
 /// leans most along the direction `first` names (up, where it names none), or the other one with `flip`.
 /// Along a chain of tangent edges, and across a face that edges with no such lean share, the distance
 /// stays on one side, and where nothing else says it, it goes to the first of an edge's two faces in
-/// scx's order. That is solidcore's between two flat faces, but for an enclosed hollow. Beside a curved
-/// wall solidcore goes by the way the wall was swept, which isn't read here.
+/// scx's order, or to the second where the edge [`runs_back`]. That is solidcore's, but for an enclosed hollow.
 fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<Vec<(EdgeId, FaceId)>, BackendError> {
     let FirstFace { along, flip, sewn_from } = first;
     if sewn_from.is_some() {
         return Err(not_asked(CHAMFER, "its first distance is to run along the surface a face was sewn from"));
     }
+    let alike = |(_, [(_, a), (_, b)]): &(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
     let (leans, kept) = with_cx(CHAMFER, &Document::default(), |cx| {
         let mut budget = cx.budget();
         let toward = vector(along.unwrap_or(Vec3::Z));
         let failed = |e: TraceError| sorted(CHAMFER, e.kind(), e);
         let lean = |e| Ok((e, scx_blend::edge_faces_along(body.brep(), e, toward, &mut budget, cx.stop).map_err(failed)?));
-        let leans = edges.into_iter().map(lean).collect::<Result<Vec<_>, BackendError>>()?;
+        let mut leans = edges.into_iter().map(lean).collect::<Result<Vec<_>, BackendError>>()?;
+        for (edge, faces) in leans.iter_mut().filter(|lean| alike(lean)) {
+            if runs_back(body.brep(), *edge) == Some(true) {
+                faces.reverse();
+            }
+            // scx takes the greater of the two, by however little.
+            faces[1].1 = faces[0].1;
+        }
+        // The edges whose faces lean apart lead, and the others follow them.
+        leans.sort_by_key(alike);
         let kept = scx_blend::sides_kept_along_chains(body.brep(), &leans).map_err(failed)?;
         Ok((leans, kept))
     })?;
     // Two faces that lean alike are told apart by the surfaces they were sewn from, where a direction is
-    // given, round an enclosed hollow by how solidcore's record lists the edge, and beside a curved wall by
-    // the way it was swept. None of them is read here.
-    let alike = |&&(_, [(_, a), (_, b)]): &&(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
-    let untold = |edge| along.is_some() || in_a_hollow(body.brep(), edge) || beside_a_curved_face(body.brep(), edge);
-    if leans.iter().filter(alike).any(|&(edge, _)| untold(edge)) {
+    // given, and round an enclosed hollow by how solidcore's record lists the edge. Neither is read here.
+    let untold = |edge| along.is_some() || in_a_hollow(body.brep(), edge) || runs_back(body.brep(), edge).is_none();
+    if leans.iter().filter(|lean| alike(lean)).any(|&(edge, _)| untold(edge)) {
         return Err(not_asked(CHAMFER, "both faces at an edge lean alike, so which of them takes the first distance can't be told"));
     }
     Ok(leans
@@ -171,10 +179,51 @@ fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<V
         .collect())
 }
 
-/// Whether a face at `edge` isn't flat.
-fn beside_a_curved_face(body: &Brep, edge: EdgeId) -> bool {
-    let mut faces = body.edge(edge).into_iter().flat_map(|e| e.fins()).filter_map(|fin| body.face(fin.face));
-    faces.any(|face| !matches!(face.surface(), Surface::Plane(_)))
+/// Whether `edge` runs the other way than solidcore has it, so that the second of its two faces comes first
+/// where they lean alike. Between two flat faces it never does. Along a wall swept from a curve, a cylinder or
+/// an extruded spline, solidcore goes the way the wall was swept, and which way scx runs the edge depends on the
+/// side of the wall it is at. From brett19's `chamfer_first.rs`.
+///
+/// `None` where it can't be told: for an edge beside a curved wall that isn't a straight line along the sweep,
+/// such as a shaft's rim, between two walls swept opposite ways, and beside any other wall.
+fn runs_back(body: &Brep, edge: EdgeId) -> Option<bool> {
+    let at = body.edge(edge)?;
+    let faces = at.fins().filter_map(|fin| body.face(fin.face));
+    let walls: Vec<&Surface> = faces.map(|face| face.surface()).filter(|s| !matches!(s, Surface::Plane(_))).collect();
+    if walls.is_empty() {
+        return Some(false);
+    }
+    let EdgeShape::Curve { curve: curve @ Curve::Line(_), interval } = at.shape() else { return None };
+    let along = curve.point(interval.max()) - curve.point(interval.min());
+    let back = |wall: &Surface| {
+        let sweep = swept_along(wall)?;
+        let cos = along.dot(sweep) / (along.length() * sweep.length());
+        (cos.abs() > 1.0 - 1e-9).then_some(cos < 0.0)
+    };
+    let first = back(walls.first()?)?;
+    walls.iter().all(|wall| back(wall) == Some(first)).then_some(first)
+}
+
+/// The way the curved wall `surface` was swept, where that is known: for a cylinder and an extruded spline.
+/// Beside an extruded ellipse solidcore follows no known rule.
+fn swept_along(surface: &Surface) -> Option<scx_num::vector3d::Vec3> {
+    match surface {
+        Surface::Cylinder(wall) => Some(wall.frame().z().into()),
+        // Both kernels keep an extruded spline as a net of two rows along the sweep, a step apart, and an
+        // ellipse as one with weights.
+        Surface::Nurbs(net) if !net.is_rational() && one_step(net.points().rows()) => {
+            let &[a, b] = net.points().row(0)? else { return None };
+            Some(scx_num::vector3d::Vec3::new(b[0] - a[0], b[1] - a[1], b[2] - a[2]))
+        }
+        _ => None,
+    }
+}
+
+/// Whether each of `rows` is two points, and the second is the same step from the first in all.
+fn one_step<'a>(rows: impl Iterator<Item = &'a [[f64; 3]]>) -> bool {
+    let mut steps = rows.map(|row| if let [a, b] = row { Some([b[0] - a[0], b[1] - a[1], b[2] - a[2]]) } else { None });
+    let Some(Some(first)) = steps.next() else { return false };
+    steps.all(|step| step.is_some_and(|step| step.iter().zip(first).all(|(a, b)| (a - b).abs() <= ALONG)))
 }
 
 /// Refuses a round at a corner where earlier rounds of `body` already meet. solidcore makes such a corner

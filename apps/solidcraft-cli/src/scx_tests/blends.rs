@@ -526,6 +526,138 @@ fn a_chamfer_bares_no_underside_on_a_round_or_a_lower_face() {
     assert!((taken - 2.0 * PI * 4.5 * 9.0).abs() < 1e-4, "{taken}");
 }
 
+/// The two edges of a flat beside a curved wall, by a chamfer of 1 and 3: the first distance is on the face
+/// solidcore gives it, on a part of either kernel. Beside a wall extruded from an ellipse scx refuses.
+#[test]
+fn beside_a_curved_wall_the_first_distance_goes_as_on_solidcore() {
+    use cad_values::{Loop2, Plane, Region2, Seg2, Vec2};
+    fn shaft(from: f64, axis: Vec3) -> solidcraft_kernel::Result<Body> {
+        less(cylinder(v(0.0, 6.0, from), axis, 10.0, 30.0), box_solid(v(-20.0, -20.0, -1.0), v(20.0, 0.0, 31.0)))
+    }
+    // A flat on y = 0 and the wall on the side of `out`.
+    fn spline(out: f64) -> Vec<Seg2> {
+        let p = |x: f64, y: f64| Vec2::new(x * out, y * out);
+        vec![Seg2::Line { a: p(-8.0, 0.0), b: p(8.0, 0.0) }, Seg2::Cubic { p0: p(8.0, 0.0), p1: p(6.0, 12.0), p2: p(-6.0, 12.0), p3: p(-8.0, 0.0) }]
+    }
+    fn ellipse(out: f64) -> Vec<Seg2> {
+        let p = |x: f64, y: f64| Vec2::new(x * out, y * out);
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        vec![
+            Seg2::Line { a: p(-8.0, 0.0), b: p(8.0, 0.0) },
+            Seg2::Conic { a: p(8.0, 0.0), apex: p(8.0, 12.0), b: p(0.0, 12.0), w },
+            Seg2::Conic { a: p(0.0, 12.0), apex: p(-8.0, 12.0), b: p(-8.0, 0.0), w },
+        ]
+    }
+    fn walled(segs: Vec<Seg2>) -> solidcraft_kernel::Result<Body> {
+        let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
+        Ok(solidcraft_kernel::extrude(&Plane::XY, &[region], 0.0, 30.0)?.remove(0))
+    }
+    let native = |make: fn() -> Made| WorkKernel::only(Arc::new(Sample(make))).run(|| box_solid(Vec3::ZERO, v(1.0, 1.0, 1.0))).unwrap();
+    let up: Build = || shaft(0.0, Vec3::Z);
+    let down: Build = || shaft(30.0, -Vec3::Z);
+    // The part by solidcore, the same by scx, and whether the face is told on each.
+    let parts: [(&str, Build, Body, [bool; 2]); 6] = [
+        ("shaft drawn upward", up, by_scx(up).unwrap(), [true, true]),
+        ("shaft drawn downward", down, by_scx(down).unwrap(), [true, true]),
+        ("spline", || walled(spline(1.0)), native(|| samples::extruded(&spline(1.0), 30.0)), [true, true]),
+        ("spline, the other way", || walled(spline(-1.0)), native(|| samples::extruded(&spline(-1.0), 30.0)), [true, true]),
+        ("ellipse", || walled(ellipse(1.0)), native(|| samples::extruded(&ellipse(1.0), 30.0)), [false, false]),
+        ("ellipse, the other way", || walled(ellipse(-1.0)), native(|| samples::extruded(&ellipse(-1.0), 30.0)), [false, false]),
+    ];
+    let mut wrong = Vec::new();
+    for (what, part, by_scx, told) in parts {
+        let own_part = WorkKernel::solidcore().run(part).unwrap();
+        for ((by, body), told) in [("solidcore", &own_part), ("scx", &by_scx)].into_iter().zip(told) {
+            for (x, flip) in [(8.0, false), (8.0, true), (-8.0, false), (-8.0, true)] {
+                let cut = |b: &Body, flip: bool| chamfer_sides(b, &[v(x, 0.0, 15.0)], 1.0, ChamferSide::Distance(3.0), flip);
+                let made = match asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || cut(body, flip))) {
+                    Ok(made) if told => made,
+                    Err(e) if !told && e.to_string().contains("lean alike") => continue,
+                    other => {
+                        wrong.push(format!("{what} by {by} at {x}, flip {flip}: {:?}", other.map(|_| "built")));
+                        continue;
+                    }
+                };
+                // How far the chamfer goes on the flat.
+                let on_the_flat = |b: &Body| {
+                    let ends = vertices(b).into_iter().filter(|at| at[1].abs() < 1e-6).map(|at| at[0] * x.signum());
+                    8.0 - ends.fold(f64::NEG_INFINITY, f64::max)
+                };
+                let own = on_the_flat(&WorkKernel::solidcore().run(|| cut(&own_part, flip)).unwrap());
+                let made = on_the_flat(&made);
+                // scx's is 1 or 3. solidcore's comes out up to 0.3 longer beside the spline.
+                if (made - own).abs() > 0.5 || (made - 1.0).abs().min((made - 3.0).abs()) > 1e-6 {
+                    wrong.push(format!("{what} by {by} at {x}, flip {flip}: {made} on the flat, {own} on solidcore"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Beside a curved wall, where the edge doesn't run along the sweep or two walls were swept opposite ways, the
+/// first distance is on solidcore's face, or scx refuses where the two faces lean alike: the rims of shafts lying
+/// along x and y, drawn either way, and the edges of a lens between two shafts.
+#[test]
+fn beside_any_other_curved_edge_the_first_distance_is_solidcores_or_refused() {
+    type Near = Box<dyn Fn([f64; 3]) -> Option<f64>>;
+    // A part, an edge of it, for a corner on one of the two faces there how far it is from the edge, and whether
+    // scx can tell the faces apart.
+    let mut parts: Vec<(String, Body, Vec3, Near, bool)> = Vec::new();
+    WorkKernel::solidcore().run(|| {
+        for (name, axis) in [("x", Vec3::X), ("y", Vec3::Y)] {
+            for (way, base, along) in [("up", Vec3::ZERO, axis), ("down", axis * 30.0, -axis)] {
+                let drawn = cylinder(base, along, 10.0, 30.0).unwrap();
+                // A rim's middle is across from its one corner. With both at the side, the wall leans up there no
+                // more than the flat end does.
+                let corner = vertices(&drawn)[0];
+                let to_the_side = if axis.x > 0.5 { -corner[2].atan2(corner[1]) } else { corner[2].atan2(corner[0]) };
+                for (seam, angle, told) in [("as drawn", 0.0, true), ("at one side", to_the_side, false), ("at the other", to_the_side + PI, false)] {
+                    let shaft = solidcraft_kernel::transform(&drawn, Vec3::ZERO, Vec3::ZERO, axis, angle).unwrap();
+                    for end in [0.0, 30.0] {
+                        let on_the_end: Near = Box::new(move |[x, y, z]| {
+                            let (height, across) = if axis.x > 0.5 { (x, y) } else { (y, x) };
+                            ((height - end).abs() < 1e-6).then(|| 10.0 - across.hypot(z))
+                        });
+                        parts.push((
+                            format!("rim at {end} of {name} {way}, {seam}"),
+                            shaft.clone(),
+                            axis * end + v(0.0, 0.0, 10.0),
+                            on_the_end,
+                            told,
+                        ));
+                    }
+                }
+            }
+        }
+        for (way, base, along, told) in [("the same way", v(12.0, 0.0, 0.0), Vec3::Z, true), ("opposite ways", v(12.0, 0.0, 30.0), -Vec3::Z, false)] {
+            let lens = boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).unwrap(), &cylinder(base, along, 10.0, 30.0).unwrap(), BoolOp::Intersect);
+            let lens = lens.unwrap().unwrap();
+            for side in [8.0, -8.0] {
+                let on_the_first: Near = Box::new(move |[x, y, _]| {
+                    let far = (x - 6.0).hypot(y - side);
+                    ((x.hypot(y) - 10.0).abs() < 1e-5 && y * side > 0.0 && far > 1e-3).then_some(far)
+                });
+                parts.push((format!("lens drawn {way} at {side}"), lens.clone(), v(6.0, side, 15.0), on_the_first, told));
+            }
+        }
+    });
+    let mut wrong = Vec::new();
+    for (what, part, edge, near, told) in &parts {
+        for flip in [false, true] {
+            let cut = || chamfer_sides(part, &[*edge], 1.0, ChamferSide::Distance(3.0), flip);
+            let length = |b: &Body| vertices(b).into_iter().filter_map(near).fold(f64::INFINITY, f64::min);
+            let own = length(&WorkKernel::solidcore().run(cut).unwrap());
+            match asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), cut)).map(|b| length(&b)) {
+                Ok(made) if *told && (made - own).abs() < 0.5 => {}
+                Err(e) if !told && e.to_string().contains("lean alike") => {}
+                other => wrong.push(format!("{what}, flip {flip}: {other:?}, {own} on solidcore")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// With edges kept, a chamfer wider than the shoulder of a stepped shaft ends at the thinner part's foot. On a
 /// shaft cut in half along its axis both kernels refuse that.
 #[test]
