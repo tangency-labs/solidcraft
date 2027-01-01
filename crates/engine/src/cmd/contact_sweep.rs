@@ -23,6 +23,8 @@ use crate::{Result, Session};
 pub(super) const MAX_SAMPLES: usize = 4096;
 const MAX_PLACEMENTS: usize = 4096;
 const MAX_BODIES: usize = 256;
+/// Pairs [`ContactGeometry::of_sets`] lists before it looks for those that several sets share.
+const MIN_PAIRS_SORTED: usize = 1024;
 const MAX_TRIANGLES: usize = 50_000;
 const MAX_WORK: usize = 50_000_000;
 /// Give each pair at a placement a short solid search. Keep this allowance
@@ -992,6 +994,7 @@ impl ContactGeometry {
         let mut out = Self { bodies, pairs: Vec::new(), step, measured: Measured::default(), cleared: Cleared::default() };
         let name = |id| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
         let mut pairs: Vec<Pair> = Vec::new();
+        let mut most = MIN_PAIRS_SORTED;
         for set in sets {
             let has_root = set.contains(&0);
             let tagged: Vec<(usize, Arc<Member>)> = out
@@ -1006,6 +1009,13 @@ impl ContactGeometry {
                     }
                 })
                 .collect();
+            // Two sets can hold the same pair. The repeats are dropped before the list could grow past twice
+            // the pairs there are, however many sets hold them.
+            if !pairs.is_empty() && pairs.len() + tagged.len() * tagged.len().saturating_sub(1) / 2 > most {
+                pairs.sort_unstable();
+                pairs.dedup();
+                most = MIN_PAIRS_SORTED.max(2 * pairs.len());
+            }
             for (i, (a, ma)) in tagged.iter().enumerate() {
                 for (b, mb) in tagged.iter().skip(i + 1) {
                     if ma.0 != mb.0 {
@@ -1013,8 +1023,10 @@ impl ContactGeometry {
                     }
                 }
             }
+            #[cfg(test)]
+            MOST_LISTED.with(|c| c.set(c.get().max(pairs.len())));
         }
-        // In order, each once: two sets can hold the same pair.
+        // In order, each once.
         pairs.sort_unstable();
         pairs.dedup();
         out.pairs = pairs;
@@ -2527,6 +2539,8 @@ thread_local! {
     static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
     /// Whether every search on curved faces is taken as out of steps, with half the gap found (tests).
     static CUT_SHORT: Cell<bool> = const { Cell::new(false) };
+    /// The most pairs [`ContactGeometry::of_sets`] held while it listed them (tests).
+    static MOST_LISTED: Cell<usize> = const { Cell::new(0) };
     /// Pairs [`ContactGeometry::overlaps`] decided on their outlines or solids (tests).
     static DECIDED: Cell<usize> = const { Cell::new(0) };
     /// Pairs [`ContactGeometry::overlaps`] left out where they were found clear before (tests).

@@ -2929,6 +2929,28 @@ fn the_pairs_of_sets_that_share_members_are_listed_once_in_order() {
     assert_eq!(listed, [(0, 1), (0, 2), (1, 2)].map(|(a, b)| (a, b, name(a), name(b))));
 }
 
+/// Many sets of the same bodies list their pairs in no more room than twice the pairs there are, and list
+/// them as one set of those bodies does.
+#[test]
+fn the_pairs_of_many_sets_of_the_same_bodies_are_not_held_for_each_set() {
+    let mut s = Session::default();
+    let all: Vec<u64> = (0..48)
+        .map(|i| {
+            let name = format!("Part{i}");
+            part(&mut s, &name, &[("solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [10 * i, 0, 0]}))]);
+            occurrence(&s, &name)
+        })
+        .collect();
+    let once = ContactGeometry::of_sets(&s, std::slice::from_ref(&all)).unwrap();
+    assert_eq!(once.pairs.len(), 48 * 47 / 2);
+    let sets: Vec<Vec<u64>> = (0..50).flat_map(|_| [all[..30].to_vec(), all.clone(), all[18..].to_vec()]).collect();
+    super::MOST_LISTED.with(|c| c.set(0));
+    let many = ContactGeometry::of_sets(&s, &sets).unwrap();
+    let (most, bound) = (super::MOST_LISTED.with(Cell::get), super::MIN_PAIRS_SORTED.max(2 * once.pairs.len()));
+    assert!(most <= bound, "{most} pairs held, at most {bound} expected");
+    assert!(many.pairs == once.pairs, "the same pairs in the same order, each once");
+}
+
 /// A block pressed into the plate it rests on, a little further each time, stops where it is: the gap
 /// that tells the two are at rest is measured once a drive.
 #[test]
