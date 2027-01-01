@@ -282,6 +282,37 @@ runtime controls such as `progressive`, `integrator`, `raytrace`, `lens`,
 values. They cannot silently override a setup. For legacy `job` absent/null, the
 existing runtime request API remains available; it has no inferred CPU/GPU method.
 
+### Exporting the lighting as a 360° map
+
+`render.environment.export {path: "studio.hdr", setup: "Studio"}` writes the light that
+reaches one point from every direction, environment and lights, as a 2:1
+latitude-longitude map. The path's ending is the format: `.hdr` (Radiance RGBE) or `.exr`
+(OpenEXR, 32-bit float). Nothing is rendered and the design doesn't change. Render ›
+Lighting › **Export lighting as HDR** is the same command with a preview.
+
+- **Point.** `origin_mm`, or the middle of the visible product. The map is exact there
+  only: further away, a nearby light comes from elsewhere and is stronger or weaker, so keep
+  the setup itself for close-ups.
+- **Content.** `include: "environment"` leaves the lights out, `lights` names the ones to
+  take, and `visibility` mutes or solos as in the Render workspace. The product, its
+  shadow, the background, exposure, bloom and display curve are never in it. The stage's
+  reflecting panels and the atmosphere are not either, and `not_in_map` says so.
+- **Values.** Linear sRGB/D65 at scale 1, and values above 1 stay. The environment's own
+  turn and intensity are already in the map: use it with no turn and an intensity of 1. RGBE
+  keeps each channel to 1/256 of the largest in its pixel; OpenEXR keeps every value.
+- **Axes.** The top row is +Z and the first column starts at +X. With
+  `orientation: "solidcraft"` the columns run towards +Y, as SolidCraft reads a map; with
+  `"openexr"` towards -Y, as someone at the point sees them and other programs expect.
+  SolidCraft reads `.hdr` files back, not `.exr`.
+- **Lights.** A panel or sun covers what it is seen to cover, nearer panels hide farther
+  ones, and a panel seen from behind hides what is behind it. A point, spot or directional
+  light has no size, so it becomes an even disc of at least 1° across that gives a surface
+  facing it the same light; `lights` gives each one's `disc_radius_deg`, or the `reason` it
+  is left out (muted, outside its cone, too bright for the file, ...).
+
+When you light a setup with the map, leave the lights it came from out of that setup, or
+they count twice. A cancelled or failed export leaves a file already at the path as it was.
+
 ### Explicit portability boundary
 
 External HDR paths, texture maps, temporary GPU clear-coat/texture body bindings and CPU

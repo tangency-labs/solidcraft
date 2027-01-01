@@ -493,6 +493,7 @@ pub(crate) use render::render_cancel_params;
 pub(crate) use render::render_form_refusal;
 pub(crate) use render::render_saved_job_refusal;
 pub(crate) use render::render_started;
+pub use render::{Lighting, LightingMap};
 pub(crate) use render_ui::{saved_batch_rows, shared_batch_request};
 mod render_ui;
 #[cfg(test)]

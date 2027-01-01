@@ -169,6 +169,7 @@ const ANSWERED_ON_A_COPY: &[&str] = &[
     "file.export_urdf_options",
     "file.save_mesh",
     "frame.export_cope_dxf",
+    "render.environment.export",
 ];
 
 /// Whether `id` is an export to a file its caller's folders (`scope`) don't let it write: it is

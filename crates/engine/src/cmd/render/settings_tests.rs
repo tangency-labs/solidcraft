@@ -1298,3 +1298,239 @@ fn gpu_spot_cone_hostile_edits_refuse_atomically_without_widening_or_ignoring_in
     s.execute("render.lights.set", &json!({"name":"Studio","id":"spot:0","set":{"kind":"point"}})).unwrap();
     assert!(s.execute("render.lights.set", &json!({"name":"Studio","id":"point:0","set":{"inner_half_angle_radians":0.1}})).is_err());
 }
+
+/// A folder of a test's own, removed with what is in it.
+struct Folder(std::path::PathBuf);
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("solidcraft-lighting-map-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn file(&self, name: &str) -> String {
+        self.0.join(name).to_string_lossy().into_owned()
+    }
+    fn names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0).unwrap().map(|f| f.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+}
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A plate of 20 x 20 x 2 mm with its top's middle at the origin, and the setup `Studio`: a red panel
+/// of 400 x 400 mm one metre above it, a point light beside it and an even environment of 0.5.
+fn lit_card() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":20,"width":20,"height":2,"center":[0,0,-1],"body_name":"Card"})).unwrap();
+    save(
+        &mut s,
+        json!({"width":8,"height":8,"job":{"method":"cpu_raytrace","options":{"lights":[],
+            "environment":{"color":[1,1,1],"intensity":0.5},
+            "punctual_lights":[{"position_mm":[500,0,0],"color":[0,0,1],"intensity":2,"reference_distance_mm":500,"minimum_distance_mm":1}],
+            "area_lights":[{"center_mm":[0,0,1000],"edge_u_mm":[0,400,0],"edge_v_mm":[400,0,0],"color":[1,0.25,0],"intensity":40}]}}}),
+    );
+    s
+}
+
+#[test]
+fn lighting_map_exports_the_shots_light_without_the_product() {
+    let folder = Folder::new("shot");
+    let mut s = lit_card();
+    let (doc, history) = (s.doc.clone(), (s.revision, s.undo.len(), s.redo.len()));
+    let path = folder.file("studio.HDR");
+    let r = s.execute("render.environment.export", &json!({"setup":"Studio","path":path,"width":256,"origin_mm":[0,0,0]})).unwrap();
+    assert_eq!((r["format"].as_str(), r["width"].as_u64(), r["height"].as_u64()), (Some("hdr"), Some(256), Some(128)), "{r}");
+    assert_eq!(r["bytes"].as_u64(), Some(std::fs::metadata(&path).unwrap().len()));
+    assert_eq!(r["environment"], json!({"kind":"even","radiance":[0.5,0.5,0.5]}));
+    assert_eq!((&r["up"], &r["seam"], &r["columns_towards"], &r["scale"]), (&json!("+Z"), &json!("+X"), &json!("+Y"), &json!(1.0)));
+    let shown: Vec<(&str, &str)> =
+        r["lights"].as_array().unwrap().iter().map(|l| (l["id"].as_str().unwrap(), l["shown"].as_str().unwrap())).collect();
+    assert_eq!(shown, [("point:0", "disc"), ("area:0", "as_seen")], "{r}");
+    // The checks as the app reads an environment: its own inspection, then the pixels.
+    let info = s.execute("render.hdr.inspect", &json!({"path":path})).unwrap();
+    assert_eq!(info["primaries"], json!(solidcraft_doc::render_resources::SRGB_D65_PRIMARIES));
+    let read = |path: &str| {
+        let source = solidcraft_render::lighting::environment::EnvironmentSource::hdr(std::fs::read(path).unwrap(), 0.0, 1.0, false).unwrap();
+        source.prepare(&solidcraft_render::job::CancelToken::default()).unwrap()
+    };
+    let map = read(&path);
+    let at = |map: &solidcraft_render::lighting::environment::PreparedEnvironment, d: [f64; 3]| map.evaluate(cad_values::Vec3::from(d)).unwrap().0;
+    // Above 1, the panel's 40 and 10; below, where the plate is, the environment and no product.
+    assert_eq!(at(&map, [0.0, 0.0, 1.0]), [40.0, 10.0, 0.0]);
+    assert_eq!(at(&map, [0.0, 0.0, -1.0]), [0.5; 3]);
+    assert_eq!(at(&map, [0.0, 1.0, 0.1]), [0.5; 3]);
+    assert!(at(&map, [1.0, 0.0, 0.0])[2] > 100.0, "{:?}", at(&map, [1.0, 0.0, 0.0]));
+    // From the plate's own middle by default, 1 mm down.
+    let r = s.execute("render.environment.export", &json!({"setup":"Studio","path":folder.file("a.exr"),"width":64})).unwrap();
+    assert_eq!((&r["origin_from"], &r["format"], &r["rounding"]), (&json!("product_center"), &json!("exr"), &json!(0.0)), "{r}");
+    assert!(r["origin_mm"].as_array().unwrap().iter().zip([0.0, 0.0, -1.0]).all(|(v, want)| (v.as_f64().unwrap() - want).abs() < 1e-9));
+    // Muting, choosing and the environment alone each take lights away and say so.
+    for (extra, lights, above) in [
+        (json!({"visibility":{"muted":["area:0"]}}), ["disc", "muted"], [0.5; 3]),
+        (json!({"visibility":{"solo":"area:0"}}), ["muted", "as_seen"], [40.0, 10.0, 0.0]),
+        (json!({"lights":["area:0"]}), ["not_chosen", "as_seen"], [40.0, 10.0, 0.0]),
+        (json!({"include":"environment"}), ["environment_only", "environment_only"], [0.5; 3]),
+    ] {
+        let mut p = json!({"setup":"Studio","path":path,"width":128,"origin_mm":[0,0,0],"overwrite":true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let r = s.execute("render.environment.export", &p).unwrap();
+        let said: Vec<&str> = r["lights"].as_array().unwrap().iter().map(|l| l["reason"].as_str().or(l["shown"].as_str()).unwrap()).collect();
+        assert_eq!(said, lights, "{extra}");
+        assert_eq!(at(&read(&path), [0.0, 0.0, 1.0]), above, "{extra}");
+    }
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!((s.revision, s.undo.len(), s.redo.len()), history);
+}
+
+#[test]
+fn lighting_map_takes_a_saved_hdrs_turn_and_intensity_once() {
+    let folder = Folder::new("hdr");
+    let mut s = Session::default();
+    // The +X quarter of the source is 8, the rest 1, all above and below the horizon.
+    let mut hdr = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for column in [0, 1, 2, 3, 0, 1, 2, 3] {
+        hdr.extend_from_slice(&if column == 0 { [128, 128, 128, 132] } else { [128, 128, 128, 129] });
+    }
+    let source = folder.file("source.hdr");
+    std::fs::write(&source, hdr).unwrap();
+    for (method, extra) in [("cpu_raytrace", json!({"lights":[]})), ("gpu_path", json!({}))] {
+        s.execute(
+            "render.settings.capture_hdr",
+            &json!({"name":method,"set":{"job":{"method":method,"options":extra}},"path":source,"rotation_rad":std::f64::consts::FRAC_PI_2,"intensity":3}),
+        )
+        .unwrap();
+        let path = folder.file(&format!("{method}.hdr"));
+        let r = s.execute("render.environment.export", &json!({"setup":method,"path":path,"width":64})).unwrap();
+        assert_eq!((&r["environment"]["kind"], &r["environment"]["intensity"]), (&json!("hdr"), &json!(3.0)), "{r}");
+        assert_eq!(r["peak_radiance"], json!([24.0, 24.0, 24.0]), "{method}: {r}");
+        let map = solidcraft_render::lighting::environment::EnvironmentSource::hdr(std::fs::read(&path).unwrap(), 0.0, 1.0, false).unwrap();
+        let map = map.prepare(&solidcraft_render::job::CancelToken::default()).unwrap();
+        // A quarter turn takes the bright quarter, 0° to 90°, to 90° to 180°.
+        for (degrees, want) in [(45.0_f64, 3.0), (135.0, 24.0), (225.0, 3.0), (315.0, 3.0)] {
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
+            assert_eq!(map.evaluate(cad_values::Vec3::new(cos, sin, 0.2)).unwrap().0, [want; 3], "{method} {degrees}");
+        }
+    }
+}
+
+#[test]
+fn lighting_map_refuses_and_cancels_without_touching_a_file() {
+    let folder = Folder::new("refused");
+    let mut s = lit_card();
+    let path = folder.file("kept.hdr");
+    std::fs::write(&path, b"mine").unwrap();
+    let call = |extra: Value| {
+        let mut p = json!({"setup":"Studio","path":path,"width":64,"overwrite":true});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for extra in [
+        json!({"overwrite":false}),
+        json!({"path":folder.file("map.png")}),
+        json!({"path":"","overwrite":false}),
+        json!({"path":folder.file("missing/map.hdr")}),
+        json!({"setup":"Missing"}),
+        json!({"settings":{}}),
+        json!({"width":63}),
+        json!({"width":4096}),
+        json!({"origin_mm":[1e300,0,0]}),
+        json!({"origin_mm":[0,0]}),
+        json!({"lights":["area:3"]}),
+        json!({"visibility":{"solo":"sun"}}),
+        json!({"include":"product"}),
+        json!({"with_product":true}),
+    ] {
+        let e = s.execute("render.environment.export", &call(extra.clone()));
+        assert!(e.is_err(), "{extra}: {e:?}");
+    }
+    let progress = Arc::new(solidcraft_doc::progress::Progress::default());
+    progress.cancel();
+    let e = solidcraft_doc::progress::watch(progress, || s.execute("render.environment.export", &call(json!({}))));
+    assert!(matches!(e, Err(crate::EngineError::Cancelled(_))), "{e:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    assert_eq!(folder.names(), ["kept.hdr"], "no part of a map is left behind");
+    s.execute("render.environment.export", &call(json!({}))).unwrap();
+    assert!(std::fs::read(&path).unwrap().starts_with(b"#?RADIANCE\n"));
+    assert_eq!(folder.names(), ["kept.hdr"]);
+}
+
+/// The plate rendered under the studio itself and under the map alone, straight from above.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_card_looks_the_same_under_the_studio_and_under_its_map() {
+    use solidcraft_render::job::{CancelToken, ImageRequest, Integrator};
+    use solidcraft_render::lighting::environment_input::EnvironmentInput;
+    use solidcraft_render::raytrace::image::{ImagePoll, ImageTask};
+    let folder = Folder::new("card");
+    let mut s = lit_card();
+    let path = folder.file("studio.hdr");
+    // The point light is at the card's own height and gives it nothing; the panel and environment do.
+    s.execute("render.environment.export", &json!({"setup":"Studio","path":path,"origin_mm":[0,0,0],"lights":["area:0"],"width":512})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies":["Card"],"color":"#ffffff","pbr":{"metallic":0,"roughness":1,"dielectric_ior":1}})).unwrap();
+    let camera =
+        solidcraft_viewport::Camera { target: cad_values::Vec3::ZERO, pitch: std::f64::consts::FRAC_PI_2, distance: 2.0, ..Default::default() };
+    let common = json!({"path":{"max_depth":1},"progressive":{"samples_per_pixel":64,"seed":5},"output":{"linear_exr":true},"lights":[]});
+    let mut studio = common.clone();
+    studio["environment"] = json!({"color":[1,1,1],"intensity":0.5});
+    studio["area_lights"] = json!([{"center_mm":[0,0,1000],"edge_u_mm":[0,400,0],"edge_v_mm":[400,0,0],"color":[1,0.25,0],"intensity":40}]);
+    studio["area_samples"] = json!(1);
+    let mut reused = common;
+    reused["environment_importance_sampling"] = json!(true);
+    let mut mean = |options: Value, hdr: bool| {
+        save(&mut s, json!({"width":32,"height":32,"camera":camera,"job":{"method":"cpu_raytrace","options":options}}));
+        let setup = s.doc.render.setups["Studio"].clone();
+        let Some(RenderJob::CpuRaytrace { options, .. }) = &setup.job else { panic!() };
+        let runtime = options.to_runtime(0.0).unwrap();
+        let scene = crate::product_scene::extract(&s).unwrap();
+        let request = ImageRequest {
+            integrator: Integrator::Raytrace,
+            raytrace: Some(runtime.clone()),
+            camera,
+            width: 32,
+            height: 32,
+            background: [0; 3],
+            transparent_background: false,
+            studio_weights: None,
+            environment: None,
+            textures: None,
+        };
+        let input = hdr.then(|| {
+            let source = solidcraft_doc::render_resources::HdrResource::new(std::fs::read(&path).unwrap()).unwrap();
+            EnvironmentInput::new(source.source(), 0.0, 1.0, 1).unwrap()
+        });
+        let mut task = ImageTask::new_with_environment(scene, request, CancelToken::default(), runtime, input).unwrap();
+        for _ in 0..2_000_000 {
+            if let ImagePoll::Complete(_) = task.step_with_previews(4096).unwrap() {
+                let exr = task.take_linear_exr().unwrap();
+                // 1024 pixels of four 32-bit planes a row at the end, 8 bytes before each row: A, B, G, R.
+                let rows = &exr[exr.len() - 32 * (8 + 32 * 16)..];
+                let channel = |plane: usize| {
+                    (0..1024).map(move |i| {
+                        let at = (i / 32) * (8 + 32 * 16) + 8 + (plane * 32 + i % 32) * 4;
+                        f64::from(f32::from_le_bytes(rows[at..at + 4].try_into().unwrap()))
+                    })
+                };
+                return [3, 2, 1].map(|plane| channel(plane).sum::<f64>() / 1024.0);
+            }
+        }
+        panic!("the card's render did not finish")
+    };
+    // A white matt card reflects the mean of what it receives. The panel fills the share of it that
+    // the closed form for a facing rectangle gives (4 corners of 0.2 x 0.2 at distance 1), and hides
+    // the environment there.
+    let corner = 0.2 / 1.04_f64.sqrt();
+    let share = 4.0 * corner * corner.det_atan() / std::f64::consts::PI;
+    let (studio, reused) = (mean(studio, false), mean(reused, true));
+    for (channel, panel) in [40.0, 10.0, 0.0].into_iter().enumerate() {
+        let want = panel * share + 0.5 * (1.0 - share);
+        // 65536 samples of a light whose spread is at most 1.6 of its mean: four times the error is 2.5 %.
+        for got in [studio[channel], reused[channel]] {
+            assert!((got - want).abs() < 0.025 * want, "{channel}: {got}, not {want} ({studio:?} {reused:?})");
+        }
+    }
+}

@@ -106,6 +106,7 @@ pub mod interval;
 pub mod isolated;
 pub mod junction;
 pub mod label_place;
+pub mod lat_long;
 pub mod lay_against;
 pub mod lead_in;
 pub mod leader_bend;

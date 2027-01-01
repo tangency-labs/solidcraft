@@ -58,6 +58,8 @@ pub(crate) mod assign;
 pub(crate) mod displayed;
 #[path = "render_workspace_light.rs"]
 pub(crate) mod light;
+#[path = "render_workspace_lighting_map.rs"]
+mod lighting_map;
 #[path = "render_workspace_live.rs"]
 pub(crate) mod live;
 #[cfg(not(target_arch = "wasm32"))]
@@ -146,6 +148,7 @@ mod tests;
 type PathFactory = Box<dyn FnOnce() -> Result<ImageHost, String> + Send>;
 
 pub struct State {
+    lighting_map: lighting_map::Panel,
     thumbnails: thumbnails::Cache,
     pending_setup: Option<PathFactory>,
     pub host: Option<ExecutorDescriptor>,
@@ -628,6 +631,7 @@ impl Default for ViewState {
 impl Default for State {
     fn default() -> Self {
         Self {
+            lighting_map: Default::default(),
             thumbnails: Default::default(),
             host: None,
             path_host: PathHost::default(),
@@ -1189,6 +1193,7 @@ pub(crate) fn invalidate_images(app: &mut SolveApp) {
 }
 
 pub fn invalidate_scene(app: &mut SolveApp) {
+    app.render_workspace.lighting_map = Default::default();
     app.render_workspace.thumbnails = Default::default();
     app.render_workspace.revision = u64::MAX;
     app.render_workspace.scene_signature = None;

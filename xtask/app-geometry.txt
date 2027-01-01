@@ -1745,7 +1745,6 @@ crates/render/src/raytrace/mod.rs:Triangle::new cross=1
 crates/render/src/raytrace/prepared.rs:PreparedScene::resolve_hit dot=2
 crates/render/src/raytrace/prepared.rs:SharedHit::spawn components=5,dot=1
 crates/render/src/raytrace/punctual.rs:PunctualSample::shadow_ray dot=1
-crates/render/src/raytrace/punctual.rs:SpotCone::weight dot=1
 crates/render/src/raytrace/reflection.rs:mirror dot=1
 crates/render/src/raytrace/reflection.rs:rough_specular cross=1
 crates/render/src/screen_sheet.rs:screen_sheet triangles=3

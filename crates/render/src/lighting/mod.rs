@@ -4,6 +4,8 @@ pub mod environment;
 pub mod environment_input;
 pub mod environment_sampling;
 mod hdr;
+pub mod panorama;
+mod rgbe;
 mod task;
 pub use hdr::HdrInfo;
 pub use hdr::HdrSource;

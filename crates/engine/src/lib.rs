@@ -105,6 +105,8 @@ pub use cmd::CommandInfo;
 pub use cmd::CommandSpec;
 pub use cmd::CopiedFeatures;
 pub use cmd::FromSelection;
+pub use cmd::Lighting;
+pub use cmd::LightingMap;
 pub use cmd::LinkProblem;
 pub use cmd::LinkState;
 pub use cmd::NotKept;

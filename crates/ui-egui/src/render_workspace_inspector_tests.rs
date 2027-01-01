@@ -1282,6 +1282,7 @@ fn ribbon_navigation_reuses_inspector_and_preserves_exact_unsaved_intent() {
         ("render.stage.ground", Editor::Environment),
         ("render.stage.clear", Editor::Environment),
         ("render.hdr.inspect", Editor::Environment),
+        ("render.environment.export", Editor::Lighting),
         ("render.environment.set", Editor::Environment),
         ("render.settings.capture_hdr", Editor::Environment),
         ("render.aging.describe", Editor::Wear),
@@ -4903,4 +4904,73 @@ fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_windo
 
     let no_camera_settings = h.app.run("render.preflight", json!({"settings": {"width": 64, "height": 48}})).unwrap();
     assert_eq!(no_camera_settings["request"]["camera"], json!(custom));
+}
+
+/// Draws frames until the lighting map's preview shows what the panel now asks for.
+fn lighting_preview(h: &mut Harness) -> solidcraft_engine::schema::render_lighting_map::LightingMapInfo {
+    for _ in 0..3000 {
+        h.frames(1);
+        if h.app.render_workspace.lighting_map.waits() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        } else if let Some(info) = h.app.render_workspace.lighting_map.info() {
+            return info.clone();
+        }
+    }
+    panic!("the lighting map's preview never came")
+}
+
+#[test]
+fn the_lighting_map_previews_and_exports_the_shots_light_without_changing_the_design() {
+    use solidcraft_engine::schema::render_lighting_map::{Include, LightShown, OriginFrom};
+    let mut h = fixture();
+    h.call("ui.resize", json!({"width":1440,"height":3000}));
+    let job = json!({"method":"cpu_raytrace","options":{"lights":[],"environment":{"color":[1,1,1],"intensity":0.5},
+        "punctual_lights":[{"position_mm":[500,0,0],"color":[0,0,1],"intensity":2,"reference_distance_mm":500,"minimum_distance_mm":1}],
+        "area_lights":[{"center_mm":[10,7.5,1000],"edge_u_mm":[0,400,0],"edge_v_mm":[400,0,0],"color":[1,0.25,0],"intensity":40}]}});
+    h.app.run("render.settings.set", json!({"name":"Studio","set":{"job":job}})).unwrap();
+    h.app.render_workspace.view.name = "Studio".into();
+    super::super::setups::load(&mut h.app);
+    let doc = h.app.session.doc.clone();
+    let history = (h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len());
+    // Closed until it is asked for, and the command without parameters opens it.
+    h.app.run("view.render_select", json!({"kind":"lighting"})).unwrap();
+    h.frames(20);
+    assert!(h.app.render_workspace.lighting_map.info().is_none() && !h.app.render_workspace.lighting_map.waits());
+    h.app.start("render.environment.export");
+    let info = lighting_preview(&mut h);
+    assert_eq!((info.include, info.origin_from, info.origin_mm), (Include::EnvironmentAndLights, OriginFrom::Given, [10.0, 7.5, 5.0]));
+    assert_eq!(info.lights.iter().map(|l| l.shown).collect::<Vec<_>>(), [LightShown::Disc, LightShown::AsSeen]);
+    h.frames(20);
+    let picture = crate::scenario::rect_of("render:lighting:map:preview").unwrap();
+    assert!((picture.width() - 2.0 * picture.height()).abs() < 1.0 && picture.width() > 100.0, "{picture:?}");
+    // The environment alone, then back: the lights go and come, and nothing is saved.
+    h.step(&json!({"click":{"handle":"render:lighting:map:environment"}})).unwrap();
+    let info = lighting_preview(&mut h);
+    assert_eq!((info.include, info.peak_radiance), (Include::Environment, [0.5; 3]));
+    h.step(&json!({"click":{"handle":"render:lighting:map:all"}})).unwrap();
+    assert!(lighting_preview(&mut h).peak_radiance[2] > 100.0);
+    // A muted light leaves the map too, as it leaves the picture.
+    h.app.render_workspace.view.lights.visibility.muted.insert("area:0".into());
+    assert_eq!(lighting_preview(&mut h).lights[1].shown, LightShown::LeftOut);
+    h.app.render_workspace.view.lights.visibility.muted.clear();
+    lighting_preview(&mut h);
+
+    let file = h.dir.join("studio.hdr");
+    let to = file.to_string_lossy().into_owned();
+    h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+        assert_eq!((name, extensions), ("lighting.hdr", ["hdr", "exr"].as_slice()));
+        Box::pin(std::future::ready(Some(to.clone())))
+    }));
+    h.step(&json!({"click":{"handle":"render:lighting:map:export"}})).unwrap();
+    for _ in 0..3000 {
+        h.frames(1);
+        if file.exists() && !h.app.file_load_holds() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let read = h.app.run("render.hdr.inspect", json!({"path":file.to_string_lossy()})).unwrap();
+    assert_eq!((&read["width"], &read["height"]), (&json!(1024), &json!(512)), "{read}");
+    assert!(Arc::ptr_eq(&doc, &h.app.session.doc));
+    assert_eq!((h.app.session.revision, h.app.session.undo.len(), h.app.session.redo.len()), history);
 }

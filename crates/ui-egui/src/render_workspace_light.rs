@@ -394,7 +394,7 @@ pub(crate) fn edited(app: &mut SolveApp, command: &str, params: &Value, reply: &
     app.render_workspace.view.selection = reply.get("id").and_then(Value::as_str).map_or(selection, |id| RenderSelection::Light(id.into()));
 }
 
-fn product_centre(app: &SolveApp) -> [f64; 3] {
+pub(super) fn product_centre(app: &SolveApp) -> [f64; 3] {
     let bounds = solidcraft_engine::view::product_bounds(&app.session).unwrap_or(solidcraft_engine::geom::Aabb3::EMPTY);
     let point = if bounds.is_empty() { app.cam.target } else { bounds.center() };
     [point.x, point.y, point.z]
@@ -763,6 +763,7 @@ pub(super) fn lighting(app: &mut SolveApp, ui: &mut egui::Ui) {
             shown.response.backing_on_hover_text(tip);
             add_menu(app, ui);
         });
+        super::lighting_map::section(app, ui);
     });
 }
 

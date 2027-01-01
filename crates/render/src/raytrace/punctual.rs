@@ -34,10 +34,7 @@ impl SpotCone {
     }
 
     fn weight(self, emitted_direction: Vec3) -> f64 {
-        let cosine = self.axis.dot(emitted_direction);
-        let t = ((cosine - self.outer_cos) / (self.inner_cos - self.outer_cos)).clamp(0.0, 1.0);
-        // Smoothstep in cosine space; zero slope at both cone boundaries.
-        t * t * (3.0 - 2.0 * t)
+        cad_geom::lat_long::cone_share(self.axis, emitted_direction, self.inner_cos, self.outer_cos)
     }
 }
 

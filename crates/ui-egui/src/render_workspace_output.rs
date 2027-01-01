@@ -1715,7 +1715,7 @@ pub(super) fn confirmation_open(app: &SolveApp) -> bool {
 pub(super) fn reveal(app: &mut SolveApp, section: &'static str) {
     app.render_workspace.view.inspector.reveal = Some(section);
 }
-fn reveal_section(app: &mut SolveApp, ui: &mut egui::Ui, section: &'static str) {
+pub(super) fn reveal_section(app: &mut SolveApp, ui: &mut egui::Ui, section: &'static str) {
     if app.render_workspace.view.inspector.reveal == Some(section) {
         let identity = ui.make_persistent_id(section);
         ui.ctx().data_mut(|data| data.insert_persisted(identity, true));

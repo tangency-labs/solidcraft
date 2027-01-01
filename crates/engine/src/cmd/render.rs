@@ -29,6 +29,8 @@ pub(crate) use jobs::{
 };
 mod library;
 mod library_data;
+mod lighting_map;
+pub use lighting_map::{Lighting, LightingMap};
 mod lights;
 mod optical_bindings;
 mod physical_library;
@@ -239,6 +241,10 @@ CommandSpec::new("render.hdr.inspect", "Inspect HDR Source", crate::checked!("re
     .contract(&resources::INSPECT_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_hdr::HdrInspected>)
     .params("path: scoped Radiance HDR file; validates the complete bounded source and returns sha256, width, height, encoded_bytes and primaries without saving or rendering"),
+CommandSpec::new("render.environment.export", "Export Lighting as HDR", crate::checked!("render.environment.export", lighting_map::export)).icon("export").noundo().doc_only()
+    .contract(&crate::schema::TypedContract::<crate::schema::render_lighting_map::LightingMapParams>::new())
+    .output(crate::schema::output_schema_for::<crate::schema::render_lighting_map::LightingMapExported>)
+    .params("path: .hdr or .exr destination; overwrite?:false; setup?: saved name OR settings?: complete RenderSetup; width?:1024 (even, 64..2048, 2:1); origin_mm?: default the visible product's middle; include?: environment or environment_and_lights (default); lights?: ids from render.lights.list; visibility?: {solo, muted}; orientation?: solidcraft (default, reads back here) or openexr (other programs). Writes the incoming light at one point as a latitude-longitude map in linear sRGB, without the product, stage, exposure or display curve. Reports the axes, each light's share or why it is left out, and the peak. Does not render or change the design. See docs/render-settings.md"),
 CommandSpec::new("render.settings.capture_hdr", "Save Render Settings with HDR", crate::checked!("render.settings.capture_hdr", resources::capture_settings)).icon("settings").doc_only()
     .contract(&resources::CAPTURE_CONTRACT)
     .output(crate::schema::output_schema_for::<crate::schema::render_hdr::HdrCaptured>)

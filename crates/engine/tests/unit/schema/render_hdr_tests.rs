@@ -142,3 +142,34 @@ fn the_set_schema_names_the_setup_fields() {
         "{set}"
     );
 }
+
+/// Exporting a shot's lighting replies as its schema says, and its contract takes exactly what the
+/// handler reads, refusing a misspelt key at every level.
+#[test]
+fn the_lighting_map_command_keeps_its_contract() {
+    use crate::schema::render_lighting_map::{LightingMapExported, LightingMapParams};
+    assert_keys(
+        input_schema_for::<LightingMapParams>(),
+        &["include", "lights", "orientation", "origin_mm", "overwrite", "path", "settings", "setup", "visibility", "width"],
+    );
+    let map = HdrFile::new("lighting-map", None);
+    let schema = output_schema_for::<LightingMapExported>();
+    let schema = schema.as_value();
+    for level in [ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = with_setups(level);
+        for extra in
+            [json!({"setup": "Cpu"}), json!({"settings": {"job": {"method": "gpu_path"}}}), json!({"orientation": "openexr", "lights": null})]
+        {
+            let mut p = json!({"path": map.0, "overwrite": true, "width": 64, "origin_mm": [0, 0, 0]});
+            if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+                p.extend(extra.clone());
+            }
+            let r = s.execute("render.environment.export", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+            assert!(r.get("param_warnings").is_none(), "{r}");
+        }
+        let p = json!({"path": map.0, "overwrite": true, "widht": 64});
+        let error = s.execute("render.environment.export", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("`widht`"), "{level:?}: {error}");
+    }
+}

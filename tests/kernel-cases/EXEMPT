@@ -607,6 +607,7 @@ render.coat.unbind                render settings only: crates/engine/src/cmd/re
 render.compare                    rendering: images, cameras, stages
 render.compare.divider            rendering: images, cameras, stages
 render.effects.describe           rendering: images, cameras, stages
+render.environment.export         rendering: images, cameras, stages
 render.environment.set            rendering: images, cameras, stages
 render.export                     rendering: images, cameras, stages
 render.hdr.inspect                rendering: images, cameras, stages

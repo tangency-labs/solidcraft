@@ -18,6 +18,7 @@ pub(super) fn handled(id: &str) -> bool {
             id,
             "render.aging.describe"
                 | "render.effects.describe"
+                | "render.environment.export"
                 | "render.environment.set"
                 | "render.preset.resolve"
                 | "render.preset.apply"
@@ -438,6 +439,10 @@ fn navigate(app: &mut SolveApp, id: &str) -> Result<(), String> {
         "render.library.studio.prepare" => focus(app, RenderSelection::Lighting, Some("rigs")),
         "render.library.studio.apply" => focus(app, RenderSelection::Lighting, None),
         "render.library.environment.apply" => focus(app, RenderSelection::Environment, Some("hdr")),
+        "render.environment.export" => {
+            focus(app, RenderSelection::Lighting, None);
+            inspector::reveal(app, super::lighting_map::SECTION);
+        }
         "render.environment.set" | "render.hdr.inspect" | "render.settings.capture_hdr" => focus(app, RenderSelection::Environment, None),
         "render.stage.backdrop" => focus(app, RenderSelection::Environment, None),
         "render.stage.ground" | "render.stage.clear" => {
