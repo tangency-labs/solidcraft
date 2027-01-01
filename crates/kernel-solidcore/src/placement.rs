@@ -588,7 +588,12 @@ fn reprove_offset_bounds(out: &mut Brep, drop_on_err: bool) -> crate::Result<()>
     for (i, f) in out.faces.iter_mut().enumerate() {
         let proved = match (&f.surface, &f.nurbs) {
             (Surface::Blend { definition }, Some(net)) => match definition.as_ref() {
-                BlendDefinition::Offset(o) => solidcore_ops::blend_definition::offset_bound(o, net),
+                BlendDefinition::Offset(o) => {
+                    if !drop_on_err && crate::watch::stopped() {
+                        return Err(crate::KernelError::Stopped(format!("face {i} of a moved record offset bound: cancelled")));
+                    }
+                    crate::watch::under_stop(|| solidcore_ops::blend_definition::offset_bound(o, net))
+                }
                 _ => continue,
             },
             _ => continue,
