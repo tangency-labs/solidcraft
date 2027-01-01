@@ -55,9 +55,7 @@ fn a_boss_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
                     edge_at(&part, [0.0, 3.0, 10.0]),
                     edge_at(&part, [20.0, 10.0, 0.0]),
                 ];
-                let _ = attempts::take_jsonl();
                 let made = blend(&part, kind, &picks, &[size], &[], Corners::Filled);
-                let log = attempts::take_jsonl();
                 let section = match kind {
                     Blend::Chamfer => size * size / 2.0,
                     _ => (1.0 - std::f64::consts::FRAC_PI_4) * size * size,
@@ -73,9 +71,34 @@ fn a_boss_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
                     }
                     Err(e) => wrong.push(format!("{what}: {e:?}")),
                 }
-                println!("== {what}\n{log}");
             }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A boss at each of the two edges, the lower one mirrored: each keeps what is under it at its own
+/// edge, and nothing at the other.
+#[test]
+fn a_boss_at_each_edge_keeps_its_own_part_only() {
+    all_fixes();
+    for kind in [Blend::Chamfer, Blend::Round] {
+        let under = make_cylinder([10.0, 10.0, -10.0], 6.0, 10.0).unwrap();
+        let part = boolean(plate_with_boss(10.0, 6.0), under, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let before = volume(&part);
+        let picks = [
+            edge_at(&part, [0.0, 3.0, 10.0]),
+            edge_at(&part, [20.0, 3.0, 0.0]),
+        ];
+        blend(&part, kind, &picks, &[6.0], &[], Corners::Filled).unwrap();
+        let section = match kind {
+            Blend::Chamfer => 18.0,
+            _ => (1.0 - std::f64::consts::FRAC_PI_4) * 36.0,
+        };
+        let want = 2.0 * (20.0 * section - kept_under(kind, 6.0, 10.0, 6.0));
+        let off = before - volume(&part);
+        assert!((off - want).abs() < 1e-4, "{kind:?}: {off}, not {want}");
+    }
 }

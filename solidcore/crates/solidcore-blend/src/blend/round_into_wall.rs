@@ -101,6 +101,7 @@
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
 //! | [`plan_bores`] | each bore beside a picked edge carried on below its floor, as a column |
 //! | [`turns`]     | the picked edges blended without the walls, and those blended after  |
+//! | [`sets_apart`] | the picked edges blended apart, where a column holds another's blend |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 //! | [`HalfSpace`] | one wall of an open run, carried on along its slope or its axis      |
@@ -350,6 +351,26 @@ impl WallColumn {
         }
         Ok(false)
     }
+
+    /// Whether a blend of `size` along the edge `e` can take off material under the column's face
+    /// that the column gives back: part of `e` lies under the face, no further than [`REACH`] sizes
+    /// from what the column holds.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edge.
+    fn reaches_under(&self, k: &Kernel, b: &Brep, e: EdgeId, size: f64) -> Result<bool> {
+        for i in 0..=2 * SAMPLES {
+            let p = edge_point(k, b, e, f64::from(i) / f64::from(2 * SAMPLES))?;
+            let over = (p - self.at).dot(self.up);
+            let deep = over < -self.tolerance && over > -(self.above + REACH * size);
+            // the outline is the loop's grown by one size already
+            if deep && self.covers(p, (REACH - 1.0) * size) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether a wall of the column leans over its face: a half-space whose slope is more than
     /// [`LEANS`] off square to the face. A column of walls all square to the face (a boss, a
     /// cavity's sides) does not. A round wall whose axis lies along the face counts as leaning:
@@ -2469,6 +2490,106 @@ pub struct Turns {
     pub second: Vec<usize>,
 }
 
+/// The edges whose ends are `ends_of` in groups linked through shared vertices that are not
+/// `parted`: each edge's group is the least place among the edges it is linked to. An edge without
+/// ends is linked to none.
+fn linked_groups(
+    ends_of: &[Option<[VertexId; 2]>],
+    parted: impl Fn(VertexId) -> bool,
+) -> Vec<usize> {
+    let mut group: Vec<usize> = (0..ends_of.len()).collect();
+    let linked = |i: usize, j: usize| {
+        let (Some(Some(a)), Some(Some(z))) = (ends_of.get(i), ends_of.get(j)) else {
+            return false;
+        };
+        a.iter().any(|v| z.contains(v) && !parted(*v))
+    };
+    // each pass lowers a group or is the last: at most one pass per edge and one more
+    for _ in 0..=ends_of.len() {
+        let mut moved = false;
+        for i in 0..ends_of.len() {
+            for j in 0..i {
+                if !linked(i, j) {
+                    continue;
+                }
+                let (Some(&gi), Some(&gj)) = (group.get(i), group.get(j)) else {
+                    continue;
+                };
+                let least = gi.min(gj);
+                for g in &mut group {
+                    if *g == gi || *g == gj {
+                        moved |= *g != least;
+                        *g = least;
+                    }
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    group
+}
+
+/// Not the fork's (tangency-labs/solidcraft#46312): the picked edges in sets to blend apart, each on
+/// the part as it is, the bodies intersected. What a column gives back is the part's material, all
+/// of it: within its outline it also undoes the blend of an edge under [`WallColumn::face`], such as
+/// the lower edge of a plate under a boss that stands at an upper one. So each set of linked edges on
+/// the face of such a column is one of its own, and all others are one together.
+///
+/// `None` where no column reaches another set's edge, where a column is not of a wall loop
+/// ([`WallColumn::open`], [`WallColumn::bore`]: [`turns`] orders those), and where the edge reached is
+/// linked to the column's own, as the two then meet in a corner that only one blend of both builds.
+///
+/// # Errors
+/// The kernel's errors reading the edges.
+pub fn sets_apart(
+    k: &Kernel,
+    b: &Brep,
+    picked: &[EdgeId],
+    columns: &[WallColumn],
+    size: f64,
+) -> Result<Option<Vec<Vec<usize>>>> {
+    if columns.iter().any(|c| c.open() || c.bore.is_some()) {
+        return Ok(None);
+    }
+    let mut ends_of = Vec::new();
+    for &e in picked {
+        ends_of.push(ends(b, e)?);
+    }
+    let group = linked_groups(&ends_of, |_| false);
+    let mut alone: Vec<usize> = Vec::new();
+    for column in columns {
+        let mut own = Vec::new();
+        for (&e, &g) in picked.iter().zip(&group) {
+            if edge::faces(b, e, None)?.contains(&column.face) {
+                own.push(g);
+            }
+        }
+        for (&e, g) in picked.iter().zip(&group) {
+            if !own.contains(g) && column.reaches_under(k, b, e, size)? {
+                alone.append(&mut own);
+                break;
+            }
+        }
+    }
+    if alone.is_empty() {
+        return Ok(None);
+    }
+    alone.sort_unstable();
+    alone.dedup();
+    let of = |keep: &dyn Fn(usize) -> bool| -> Vec<usize> {
+        let places = group.iter().enumerate();
+        places.filter(|&(_, &g)| keep(g)).map(|(i, _)| i).collect()
+    };
+    let mut sets: Vec<Vec<usize>> = alone.iter().map(|&a| of(&|g| g == a)).collect();
+    let rest = of(&|g| !alone.contains(&g));
+    if !rest.is_empty() {
+        sets.push(rest);
+    }
+    Ok((sets.len() > 1).then_some(sets))
+}
+
 /// Not the fork's (SolidCraft #18424): when each of the edges `picked` is blended, for the
 /// blend into the walls of `columns`.
 ///
@@ -2533,40 +2654,7 @@ pub fn turns(
         ends_of.push(ends(b, e)?);
         faces_of.push(edge::faces(b, e, None)?);
     }
-    // the picked edges in groups linked through shared vertices that are no foot's end: each
-    // edge's group is the least place among the edges it is linked to
-    let mut group: Vec<usize> = (0..picked.len()).collect();
-    let linked = |i: usize, j: usize| {
-        let (Some(Some(a)), Some(Some(z))) = (ends_of.get(i), ends_of.get(j)) else {
-            return false;
-        };
-        a.iter()
-            .any(|v| z.contains(v) && !steps.iter().any(|(s, _)| s == v))
-    };
-    // each pass lowers a group or is the last: at most one pass per edge and one more
-    for _ in 0..=picked.len() {
-        let mut moved = false;
-        for i in 0..picked.len() {
-            for j in 0..i {
-                if !linked(i, j) {
-                    continue;
-                }
-                let (Some(&gi), Some(&gj)) = (group.get(i), group.get(j)) else {
-                    continue;
-                };
-                let least = gi.min(gj);
-                for g in &mut group {
-                    if *g == gi || *g == gj {
-                        moved |= *g != least;
-                        *g = least;
-                    }
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
-    }
+    let group = linked_groups(&ends_of, |v| steps.iter().any(|(s, _)| *s == v));
     let on_a_flat_face = |i: usize| {
         faces_of
             .get(i)

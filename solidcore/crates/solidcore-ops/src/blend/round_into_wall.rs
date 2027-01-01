@@ -75,8 +75,8 @@ use solidcore::blend::blend_refusal::chain_continuation;
 use solidcore::blend::fillet_executive::session::BAND_CHAIN_TANGENCY;
 use solidcore::blend::round_into_wall::{
     any_on_an_edge, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
-    plan_bores, plan_on_spheres, run_no_further, sphere_faces, turns, SphereWall, WallColumn,
-    WallPiece,
+    plan_bores, plan_on_spheres, run_no_further, sets_apart, sphere_faces, turns, SphereWall,
+    WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::kernel::Kernel;
@@ -716,6 +716,7 @@ fn into_planned_walls(
     let square_runs = matches!(last, LastWalls::SquareRuns { .. });
     let square_only = last == LastWalls::SquareRuns { only: true };
     let round_walls = last == LastWalls::Round;
+    let mut apart = None;
     let planned = with_body("blend_into_walls", snapshot, |k, b| {
         let Some(picked) = convex_edges(k, b, copied_order, edges)? else {
             return Ok(Ok(None));
@@ -780,6 +781,8 @@ fn into_planned_walls(
                 }
             }
         }
+        // (#46312) a wall at one edge counts for that edge only
+        apart = sets_apart(k, b, &picked, &columns, size)?;
         let Some(mids) = middles(k, b, &picked)? else {
             return Ok(Ok(None));
         };
@@ -796,6 +799,23 @@ fn into_planned_walls(
     let Some((columns, spheres, picked, mids, order, ends, expect)) = planned else {
         return Ok(None);
     };
+    if let Some(sets) = apart {
+        let sets: Vec<Vec<usize>> = sets
+            .iter()
+            .map(|set| set.iter().filter_map(|&i| edges.get(i).copied()).collect())
+            .collect();
+        let made = crate::attempts::run_opt("ops.blend.sets_apart", || {
+            super::taken_whole::sets_apart(snapshot, copied_order, kind, &sets, size, options)
+        })?;
+        let Some((out, made)) = made else {
+            return Ok(None);
+        };
+        return if body.take_from_unchanged(&out, seen) {
+            Ok(Some(IntoWalls::Made(made)))
+        } else {
+            Err(Error::ChangedMeanwhile)
+        };
+    }
     let ends = ends.as_deref();
     let take = |out: &Body, made: Vec<usize>| {
         if body.take_from_unchanged(out, seen) {
