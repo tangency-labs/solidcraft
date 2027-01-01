@@ -34,6 +34,7 @@ use solidcore::math::Vec3;
 use solidcore::primitive::api_curves as curves;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
+use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::brep::p1::regions;
 use solidcore::topology::brep::p2::is_manifold_solid;
@@ -424,19 +425,8 @@ fn rounds_beside_a_face_of_many_holes_list_its_edges_once() {
 
 fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
     use std::f64::consts::PI;
-    let pitch = side / f64::from(n);
     let mut k = kernel();
-    let mut b = create_box(&mut k, Point3::ZERO, side, side, 10.0).unwrap();
-    let mut rims = Vec::new();
-    for i in 0..n {
-        for j in 0..n {
-            let (x, y) = (pitch * (f64::from(i) + 0.5), pitch * (f64::from(j) + 0.5));
-            let hole = create_cylinder(&mut k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
-            b = boolean_difference(&mut k, b, hole).unwrap();
-            rims.push(Point3::new(x + 2.0, y, 10.0));
-        }
-    }
-    let edges: Vec<EdgeId> = rims.iter().map(|&q| pick(&k, &b, q)).collect();
+    let (mut b, edges) = round_holed_plate(&mut k, n, side);
     k.work_counters.reset();
     let mut session = FilletSession::new(&mut k, &mut b).unwrap();
     session
@@ -451,6 +441,24 @@ fn chamfered_holed_plate(n: u32, side: f64) -> Kernel {
     let v = volume(&k, &mut b);
     assert!((v - want).abs() <= 1e-7 * want, "{n} x {n}: {v} vs {want}");
     k
+}
+
+/// A `side` x `side` x 10 plate with `n` x `n` holes of radius 2 at pitch `side / n`, and the
+/// holes' top rims.
+fn round_holed_plate(k: &mut Kernel, n: u32, side: f64) -> (Brep, Vec<EdgeId>) {
+    let pitch = side / f64::from(n);
+    let mut b = create_box(k, Point3::ZERO, side, side, 10.0).unwrap();
+    let mut rims = Vec::new();
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (pitch * (f64::from(i) + 0.5), pitch * (f64::from(j) + 0.5));
+            let hole = create_cylinder(k, Point3::new(x, y, -1.0), 2.0, 12.0).unwrap();
+            b = boolean_difference(k, b, hole).unwrap();
+            rims.push(Point3::new(x + 2.0, y, 10.0));
+        }
+    }
+    let edges = rims.iter().map(|&q| pick(k, &b, q)).collect();
+    (b, edges)
 }
 
 /// #6478: each round's rollover check asks every edge of the faces beside its rails whether
@@ -567,6 +575,53 @@ fn rounds_that_overlap_are_sized_from_the_bands_beside_each() {
         assert!(
             searched <= 25 * edges,
             "{n} x {n}: {searched} pairs searched, over 25 for each of the {edges} edges"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#44041: chamfered 2.5, the rims of two round holes 4 apart overlap:
+/// refused naming the size at which they meet, 2, less the fit margin. As for rounds, the meeting
+/// is searched for only between rims near enough to meet, a hole's eight neighbours at most, not
+/// between every two rims of the face (15 and 63 for each rim). So too where the rims are splines,
+/// as a boolean leaves them.
+#[test]
+fn chamfers_that_overlap_are_sized_from_the_bands_beside_each() {
+    for (n, splines) in [(4, false), (8, false), (4, true), (8, true)] {
+        let case = format!("{n} x {n}, splines {splines}");
+        let mut k = kernel();
+        let (mut b, edges) = round_holed_plate(&mut k, n, 8.0 * f64::from(n));
+        if splines {
+            for &e in &edges {
+                let rim = b.edge(e).unwrap().curve.clone().unwrap();
+                let spline = rim.bspline_part(&k).unwrap().unwrap().into_owned();
+                b.edge_mut(e).unwrap().curve = Some(Curve::from(spline));
+            }
+        }
+        k.work_counters.reset();
+        let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+        session
+            .prepare_chamfers(
+                &k,
+                &edges,
+                &vec![ChamferSize::Distances([2.5, 2.5]); edges.len()],
+            )
+            .unwrap();
+        assert!(session.do_fillet(&mut k).is_err(), "{case}: not refused");
+        assert_eq!(
+            session.error_info().no_room_reason(),
+            Some(NoRoomReason::BandsOverlap),
+            "{case}"
+        );
+        let size = session.fit_size().expect("a fit size").size;
+        drop(session);
+        let searched = k.work_counters.band_meet_searches();
+        let rims = u64::from(n * n);
+        eprintln!("{case}: fit {size}, {searched} pairs searched");
+        assert!((size - 2.0).abs() <= 0.02, "{case}: fit {size}");
+        assert!(searched > 0, "{case}: no pair was searched");
+        assert!(
+            searched <= 8 * rims,
+            "{case}: {searched} pairs searched, over 8 for each of the {rims} rims"
         );
     }
 }

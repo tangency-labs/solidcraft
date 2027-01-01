@@ -2640,7 +2640,8 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
     /// The contact size of each pair of blends sharing a face, with the size's kind,
     /// limiting edge and face. Planar constant-width chamfer bands use their exact
     /// bounded-curve separation, including endpoint contacts; the other constant-ball
-    /// classes use `SmFilletSolver::BandsMeetAt`.
+    /// classes use `SmFilletSolver::BandsMeetAt`. Only the least size limits the blend: a pair
+    /// whose own is no smaller than one before it may be left out.
     ///
     /// # Errors
     /// Those of the sizing and the face's interior-point query.

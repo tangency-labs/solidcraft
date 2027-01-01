@@ -1372,7 +1372,7 @@ fn is_rotationally_invariant(surface: &Surface, center: Point3, axis: Vec3) -> b
 /// Extracts the active NURB sub-curve of `curve` restricted to `ivl`, borrowing when `ivl`
 /// already matches the curve's full knot domain. Edges on composite sketches often share a
 /// multi-span B-spline whose individual edge spans are straight lines or circular arcs.
-fn bspline_segment_on<'a>(
+pub(super) fn bspline_segment_on<'a>(
     curve: &'a crate::nurbs::b_spline_curve::BSplineCurve,
     ivl: &Extent1d,
 ) -> Option<Cow<'a, crate::nurbs::crv_basic::Curve>> {
@@ -1437,11 +1437,12 @@ fn straight_nurb_direction(cur: &crate::nurbs::crv_basic::Curve) -> Option<Vec3>
 /// enclosed by `max_i |(P_i - plane_center) · axis|`. Likewise, the squared radial error
 /// `|C_perp(t)|^2 - R^2 = Q(t) / D(t)^2` is enclosed over the full span by the five
 /// degree-4 Bernstein coefficients of `Q(t)` divided by `min_i(w_i)^2`. Both enclosed
-/// deviations (including outward Higham rounding) must stay within `EFF_ZERO * (1 + R)`.
-fn nurb_is_coaxial_circle(
+/// deviations (including outward Higham rounding) must stay within `off * (1 + R)`.
+pub(super) fn nurb_is_coaxial_circle(
     cur: &crate::nurbs::crv_basic::Curve,
     center: Point3,
     axis: Vec3,
+    off: f64,
 ) -> bool {
     use crate::geom::certified::{gamma, next_down, next_up};
 
@@ -1493,7 +1494,7 @@ fn nurb_is_coaxial_circle(
         return false;
     }
     let r2 = radius * radius;
-    let limit = EFF_ZERO * (1.0 + radius);
+    let limit = off * (1.0 + radius);
     if !(r2.is_finite() && limit.is_finite()) {
         return false;
     }
@@ -1691,7 +1692,7 @@ pub(super) fn section_symmetry(
             let center = can.origin.origin();
             if is_rotationally_invariant(b0, center, axis)
                 && is_rotationally_invariant(b1, center, axis)
-                && nurb_is_coaxial_circle(seg, center, axis)
+                && nurb_is_coaxial_circle(seg, center, axis, EFF_ZERO)
             {
                 Ok(Some(SectionSymmetry::Rotational { center, axis }))
             } else {
@@ -3630,7 +3631,8 @@ mod tests {
         assert!(nurb_is_coaxial_circle(
             exact_std.nurb_ref().unwrap(),
             center,
-            axis
+            axis,
+            EFF_ZERO
         ));
 
         // Exact unit quarter circle in z = 0 with Mobius-reparameterized weights (1, 1, 2).
@@ -3650,7 +3652,8 @@ mod tests {
         assert!(nurb_is_coaxial_circle(
             exact_reparam.nurb_ref().unwrap(),
             center,
-            axis
+            axis,
+            EFF_ZERO
         ));
 
         // Weighted span with controls (1,0,0), (1,1,1e-9), (0,1,0) and weights (1, 1, 2):
@@ -3669,7 +3672,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !nurb_is_coaxial_circle(lifted.nurb_ref().unwrap(), center, axis),
+            !nurb_is_coaxial_circle(lifted.nurb_ref().unwrap(), center, axis, EFF_ZERO),
             "span rising 4e-10 off the section plane must not pass coaxial circle check"
         );
     }

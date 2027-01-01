@@ -7106,6 +7106,8 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
         }
         let mut open_ends = BTreeMap::new();
         let mut out = Vec::new();
+        // the least size of `out`, where its sizes are radii
+        let mut least: Option<f64> = None;
         for a in &paired {
             k.check_cancelled(OP)?;
             for b in &paired {
@@ -7138,9 +7140,6 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 .flatten()
                                 .any(|v| open.contains(v)),
                         };
-                        if !places.along && !places.past_an_end {
-                            continue;
-                        }
                         let planar = planar_bands::supports(
                             self.target,
                             self.solver(ia)?,
@@ -7148,6 +7147,10 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                             ka,
                             kb,
                         )?;
+                        // a planar contact names its size however far apart its bands are
+                        if !planar && !places.along && !places.past_an_end {
+                            continue;
+                        }
                         let mut corners = Vec::new();
                         if planar {
                             for &object in solvers {
@@ -7206,6 +7209,7 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 [ka, kb],
                                 &blended,
                                 places,
+                                least,
                             )?;
                             Ok(meet.map(|size| BandFit {
                                 size,
@@ -7245,6 +7249,9 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
                                 meet.size /= own;
                                 meet.kind = FitKind::Scale;
                             }
+                            if meet.kind == FitKind::Radius {
+                                least = Some(least.map_or(meet.size, |l| l.min(meet.size)));
+                            }
                             out.push(meet);
                         }
                     }
@@ -7263,7 +7270,8 @@ struct PairedBand {
     ends: [Option<VertexId>; 2],
     /// The face each rail lies on.
     faces: [Option<FaceId>; 2],
-    /// How far its band reaches, where that is known in closed form.
+    /// How far its band reaches in a ball's search ([`fit_size::bands_meet_at`]), where that is
+    /// known in closed form.
     reach: Option<band_reach::BandReach>,
 }
 
@@ -7290,22 +7298,17 @@ impl PairedBand {
                 *face = eu::face(target, edgeuse)?;
             }
         }
-        // a chamfer's bands may meet by their own construction (`planar_bands`), not a ball's
-        let reach = if solver.base().chamfer.is_none() {
-            band_reach::BandReach::of(k, target, solver)?
-        } else {
-            None
-        };
         Ok(Some(Self {
             solver: id,
             edge,
             ends: [start, end],
             faces,
-            reach,
+            reach: band_reach::BandReach::of(k, target, solver)?,
         }))
     }
 
-    /// Whether the two bands are proved not to meet abreast of their edges.
+    /// Whether a ball's search is proved to find no meeting of the two bands abreast of their
+    /// edges. It says nothing of a planar contact ([`planar_bands::contact`]).
     fn apart_from(&self, other: &Self) -> bool {
         matches!((&self.reach, &other.reach), (Some(a), Some(b)) if a.apart_from(b))
     }
