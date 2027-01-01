@@ -580,8 +580,8 @@ fn a_hole_over_a_pockets_corner_leaves_no_wall_round_that_corner() {
 /// The shell is right or refused.
 #[test]
 fn a_strip_a_hole_leaves_of_a_slot_keeps_the_wall_round_the_hole() {
-    all_fixes();
     type Plate<'a> = (f64, f64, &'a [[f64; 4]], &'a [[f64; 3]], f64);
+    all_fixes();
     let plates: [Plate; 3] = [
         (
             15.8,
