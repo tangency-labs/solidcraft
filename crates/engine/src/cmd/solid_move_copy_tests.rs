@@ -1671,6 +1671,39 @@ fn a_copy_turned_about_an_edge_goes_by_the_picked_one_of_several_placements() {
     }
 }
 
+/// Two placements that share an edge, the second turned half round about it: either one's edge is the
+/// block's own, and the copy stays when both move.
+#[test]
+fn a_copy_turned_about_an_edge_that_two_placements_share_stays_when_both_move() {
+    let (mut s, [first, second], _) = block_twice_beside_a_post();
+    shift(&mut s, second, [-100, 0, 0]);
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "space": "world", "origin": [10, 0, 0], "axis": [0, 0, 1], "angle": "180 deg"}));
+    let name = s.occurrence_bodies(&[second], true).unwrap().remove(0);
+    // The second block is at x 10 to 20, y -6 to 0: half a turn about (10, 0) takes it onto the first.
+    let copy = copy_about_edge(&mut s, &name, &name, [10, 0], "180 deg");
+    let at = [[0.0, 10.0], [0.0, 6.0], [0.0, 4.0]];
+    assert_copy_at(&s, &copy, at, "made");
+    shift(&mut s, first, [0, 30, 0]);
+    shift(&mut s, second, [0, 30, 0]);
+    assert_copy_at(&s, &copy, at, "both placements moved");
+}
+
+/// Edit Feature with the same edge picked again after its part moved far: where the edge was, the other
+/// placement's is now the nearest, and the copy still stays with its own.
+#[test]
+fn a_copy_turned_about_an_edge_keeps_its_placement_when_the_edge_is_picked_again_after_a_move() {
+    let (mut s, [first, _], names) = block_twice_beside_a_post();
+    let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+    let at = [[10.0, 20.0], [-6.0, 0.0], [0.0, 4.0]];
+    shift(&mut s, first, [0, 200, 0]);
+    assert_copy_at(&s, &copy, at, "its part moved");
+    let id = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Move { .. })).unwrap().id;
+    let about = json!({"edge": [10, 200, 2], "body": names[0]});
+    let params = json!({"bodies": ["Block"], "origin": [10, 200, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": about, "copy": true});
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": params}));
+    assert_copy_at(&s, &copy, at, "the edge picked again");
+}
+
 /// Edit Feature with the same edge of another placement: the turn goes about that one. An older copy
 /// keeps, without an `origin`, the line it turns about for when the edge is gone.
 #[test]

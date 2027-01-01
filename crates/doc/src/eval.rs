@@ -48785,8 +48785,8 @@ pub fn turn_seen_within(doc: &Document, st: &ModelState, f: &Feature, within: u6
 ///
 /// The edge is found again from the component's first placement, and a body can be placed in several
 /// places, so a component around both counts only where the line picked is the line found, as that
-/// component has them. Where the edge found is the very one picked, that component must also be at the
-/// same placement for both: edges of two placements can be on one line. The root is around everything.
+/// component has them. Where the edge found is the very one picked, they must also start at one point
+/// there: edges of two placements can be on one line. The root is around everything.
 #[allow(clippy::too_many_arguments)]
 pub fn turn_seen_from(
     doc: &Document,
@@ -48823,7 +48823,8 @@ pub fn turn_seen_from(
         off(a.0).max(off(a.0 + a.1 * 100.0)) <= 1e-5
     };
     // Edges of two placements can be on one line, as of parts in a stack, but don't start at one point.
-    let found_where_picked = one_line(line, found) && (line.0 - found.0).len() <= 1e-5;
+    let one_start = |a: (Vec3, Vec3), b: (Vec3, Vec3)| (a.0 - b.0).len() <= 1e-5;
+    let found_where_picked = one_line(line, found) && one_start(line, found);
     // The body's own component is not named: the body can be put in another one.
     let closest = component_around(doc, &on, own);
     let goes_with = |component: u64, frame: Mat| crate::document::TurnSeenFrom {
@@ -48835,10 +48836,10 @@ pub fn turn_seen_from(
         let Some(around) = on.get(..n) else { continue };
         let (Some(component), Some(here)) = (component_at(doc, around), designed_frame(doc, around)) else { continue };
         for path in &holders {
-            let Some(placement) = placement_around(shown, path, component).filter(|p| !found_where_picked || *p == around) else { continue };
-            let Some((_, picked)) = shown.path_placement(placement) else { continue };
+            let Some((_, picked)) = placement_around(shown, path, component).and_then(|p| shown.path_placement(p)) else { continue };
             if let (Some(a), Some(b)) = (as_seen_in(&picked, line), as_seen_in(&here, found))
                 && one_line(a, b)
+                && (!found_where_picked || one_start(a, b))
             {
                 return Some(goes_with(component, crate::mat_mul(&into_body, &picked)));
             }
@@ -48848,20 +48849,30 @@ pub fn turn_seen_from(
         return Some(goes_with(0, into_body));
     }
     // The edge picked is the one found, at another placement of its part: as far from it as the two
-    // placements are. With none of them there, the turn goes as a move's does.
+    // placements are. With none of them there, or that one not shown where the design has it, which can
+    // change without the edge, the turn goes as a move's does.
     let (of, here) = (component_at(doc, &on)?, designed_frame(doc, &on)?);
     let seen_here = as_seen_in(&here, found)?;
-    let (_, _, picked) =
+    let (_, path, picked) =
         shown.placements().into_iter().find(|(c, _, m)| *c == of && as_seen_in(m, line).is_some_and(|seen| one_line(seen, seen_here)))?;
+    if path == on {
+        return Some(goes_with(0, into_body));
+    }
+    if !same(&picked, &designed_frame(doc, &path)?) {
+        return None;
+    }
     Some(goes_with(0, crate::mat_mul(&into_body, &crate::mat_mul(&picked, &crate::mat_inverse(&here)?))))
 }
 
 /// Whether the edges or round faces `a` and `b`, of one name, are at the same placement of their part,
-/// as a feature of the component `comp` finds them in `st`. One that is not found tells nothing.
+/// as a feature of the component `comp` finds them in `st`. One that is not found tells nothing, and
+/// neither does `a`, the one saved before, once its part has moved: its point is on no edge then, and
+/// the nearest can be another placement's.
 pub fn at_same_placement(doc: &Document, st: &ModelState, comp: u64, a: &crate::construct::GeoRef, b: &crate::construct::GeoRef) -> bool {
     let Ok(cs) = construction_state(doc, st, comp) else { return true };
     let found = |about| crate::construct::model_axis_in(Some(doc), &cs, about, comp).is_ok();
-    !found(a) || !found(b) || placement_of_axis(doc, st, &cs, a, comp) == placement_of_axis(doc, st, &cs, b, comp)
+    let tells = crate::construct::lies_on_model_axis(&cs, a) && found(a) && found(b);
+    !tells || placement_of_axis(doc, st, &cs, a, comp) == placement_of_axis(doc, st, &cs, b, comp)
 }
 
 /// The line `about` gives a Move's turn in the model `st`, in the frame of the bodies it moves, as
