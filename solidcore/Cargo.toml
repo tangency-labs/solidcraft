@@ -85,13 +85,7 @@ incremental = true
 
 # The goldens crate itself (runners, fixtures, checks; ~300k lines) is glue: at opt-level
 # 3 it took ~5 of CI's ~6 build minutes, at 0 about 1.5, and a full run is ~4% slower in
-# total (the geometry crates stay fully optimised). Outputs are identical at either
+# total (the kernel, solidcore, stays fully optimised). Outputs are identical at either
 # level.
 [profile.goldens.package.goldens]
-opt-level = 0
-
-# The solidcore library re-exports the geometry crates. Skip optimisation for this
-# package's test programs and examples so a test edit is quicker to rebuild. The
-# geometry crates keep the profile's level 3, including in these tests.
-[profile.goldens.package.solidcore]
 opt-level = 0

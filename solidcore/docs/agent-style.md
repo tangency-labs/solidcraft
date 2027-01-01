@@ -18,18 +18,22 @@ nice -n 10 cargo test -p solidcore                     # every cargo command und
 
 ### Run one group while editing
 
-In the kernel workspace, name the test program before the filter. The first
-command runs the fillet session tests. The second runs the package's library
-and integration tests, including cases that need the [upstream test files](../README.md#goldens).
+In the kernel workspace, use `cargo test-group` when you keep editing a
+test. The first command runs just the fillet session tests in the blend
+group. The second runs the full package with the usual optimisations,
+including cases that need the [upstream test files](../README.md#goldens).
 
 ```sh
-nice -n 10 cargo test --profile goldens -p solidcore --test blend fillet_session::
+nice -n 10 cargo test-group blend fillet_session::
 nice -n 10 cargo test --profile goldens -p solidcore --lib --tests
 ```
 
-A filter on its own still builds every program. Find the group that includes
-your file in `crates/solidcore/tests/<group>/main.rs`. The panic fuzz tests
-run in their own program because they install a process-wide panic hook.
+A filter alone still builds every test program. Find your group in
+`crates/solidcore/tests/<group>/main.rs`. Omit the filter to run the whole group.
+The shortcut builds the solidcore package at level 0 and reuses the fully
+optimised geometry crates from the goldens profile. This saves time on test
+edits. The test binary can be larger and take longer to run. Use the usual
+profile for performance measurements and full runs.
 
 For build timings, add `--no-run --timings` to either command. Repeat once
 without an edit to check that Cargo reuses the result. After switching from
