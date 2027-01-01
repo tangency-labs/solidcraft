@@ -10324,7 +10324,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                         }
                         let new_faces = lazy_faces.get_or_insert_with(|| faces_soon(app, b, tol).and_then(Result::ok)).as_deref();
                         let Some(new) = new_faces.and_then(|faces| faces.get(i)) else { continue };
-                        if let Some(current_name) = current_face(app, now_body, &now_names, name, new, tol).and_then(|k| now_names.get(k)) {
+                        if let Some(current_name) = current_face(app, now_body, &now_names, name, new).and_then(|k| now_names.get(k)) {
                             current_names.push(current_name.as_str());
                         }
                     }
@@ -10348,8 +10348,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                             }
                             if let Some(&k) = now_index.get(name.as_str()) {
                                 current_names.push(now_names[k].as_str());
-                            } else if let Some(current_name) = current_face(app, now_body, &now_names, name, new, tol).and_then(|k| now_names.get(k))
-                            {
+                            } else if let Some(current_name) = current_face(app, now_body, &now_names, name, new).and_then(|k| now_names.get(k)) {
                                 current_names.push(current_name.as_str());
                             }
                         }
@@ -10387,7 +10386,7 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
                 let current_name = now_index
                     .get(name.as_str())
                     .copied()
-                    .or_else(|| current_face(app, now_body, &now_names, name, new, tol))
+                    .or_else(|| current_face(app, now_body, &now_names, name, new))
                     .and_then(|k| now_names.get(k));
                 if let Some(current_name) = current_name {
                     current_names.push(current_name.as_str());
@@ -10441,13 +10440,15 @@ fn current_face(
     names: &[String],
     name: &str,
     sample: &solidcraft_engine::kernel::FaceInfo,
-    tol: f64,
 ) -> Option<usize> {
     if let Some(index) = names.iter().position(|n| n == name) {
         return Some(index);
     }
     let normal = sample.plane_normal?;
-    let faces = faces_soon(app, now, tol)?.ok()?;
+    // At a tolerance of its own size, not of the step's body: however many steps are lit, a body is
+    // then asked at two, its own and that of the next step's body. One for each step would be more
+    // than a body keeps, and measuring them anew would never end.
+    let faces = faces_soon(app, now, (now.body.size() * 1e-3).max(1e-4))?.ok()?;
     // The same face, moved on by later edits: the nearest centre on a parallel plane, a face
     // still on the plane it was on winning over one that only faces the same way.
     let mut best: Option<(f64, f64, usize)> = None;
@@ -24321,6 +24322,25 @@ mod tests {
         (h, id)
     }
 
+    /// Blocks of one footprint, each on top of the one before, joined into the first one after
+    /// another. Returns the Combines.
+    fn joined_stack(blocks: usize) -> (crate::scenario::Harness, Vec<u64>) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.set_origin_shown(false);
+        for i in 0..blocks {
+            let block = json!({"length":20,"width":20,"height":10,"corner":[0,0,10 * i],"operation":"new","body_name":format!("B{i}")});
+            h.app.run("solid.box", block).unwrap();
+        }
+        let combines = (1..blocks)
+            .map(|i| {
+                h.app.run("solid.combine", json!({"target":"B0","tools":[format!("B{i}")],"operation":"join"})).unwrap();
+                h.app.session.doc.features.last().unwrap().id
+            })
+            .collect();
+        crate::timeline::finish_naming();
+        (h, combines)
+    }
+
     /// #34268: the row of a Combine lights the faces it changed, which measures every face of the
     /// body before and after it: a second a row on a converted mesh, in the frame that drew it.
     /// The window's highlight measures nothing: it is built, the thread measures, and it is built
@@ -24433,6 +24453,25 @@ mod tests {
         }
         h.app.session.selection = vec![Sel::Feature { id }];
         assert!(settled(&mut h, "undone to the Combine") == joined, "the first picture again");
+        // Many steps lit at once, more than a body keeps measurements. Each Combine makes one body
+        // larger and covers the top face the one before it left, so that face is looked for in the
+        // finished body.
+        for blocks in [7, 20] {
+            let (mut h, combines) = joined_stack(blocks);
+            h.app.session.selection = combines.iter().map(|id| Sel::Feature { id: *id }).collect();
+            assert!(!settled(&mut h, &format!("{} Combines", combines.len()))[0].is_empty());
+        }
+        // One body turned about its own middle again and again, then made larger and smaller.
+        let (mut h, _) = joined_pin();
+        for i in 0..20 {
+            let turn = json!({"bodies":["Block"],"origin":[10,10,0],"axis":[0,0,1],"angle":format!("{} deg", 3 + i)});
+            h.app.run("solid.move", turn).unwrap();
+        }
+        for factor in [1.5, 0.8].repeat(4) {
+            h.app.run("solid.scale", json!({"bodies":["Block"],"factor":factor})).unwrap();
+        }
+        h.app.session.selection = h.app.session.doc.features.iter().map(|f| Sel::Feature { id: f.id }).collect();
+        assert!(!settled(&mut h, "20 turns and 8 scales")[0].is_empty());
         // Another design: the same feature ids, a wider pin.
         h.app.run("file.new", json!({})).unwrap();
         h.app.set_origin_shown(false);
