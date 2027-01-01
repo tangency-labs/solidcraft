@@ -1259,6 +1259,28 @@ mod tests {
     }
 
     #[test]
+    fn mapped_array_values_are_elements_but_indices_stay_indices() {
+        let s = sites(
+            r#"
+            fn direct(a: &[f64]) { a.iter().copied().map(|x| x * x); }
+            fn mapped(a: &[f64]) { (0..a.len()).map(|i| a[i]).map(|x| x * x); }
+            fn pairs(a: &[f64]) {
+                for (i, x) in (0..a.len()).map((|i| { (i, &a[i]) })) { let _ = (i * i, *x * *x); }
+            }
+            fn indices(a: &[f64]) {
+                (0..a.len()).map(|i| i + 1).map(|j| j * j);
+                (0..a.len()).map(|i| { let _ = a[i]; i }).map(|j| j * j);
+            }
+            "#,
+        )
+        .unwrap();
+        for name in ["direct", "mapped", "pairs"] {
+            assert_eq!(s.get(name), Some(&ops(&[("arrays", 1)])), "{name}");
+        }
+        assert!(!s.contains_key("indices"));
+    }
+
+    #[test]
     fn array_elements_in_loops_exclude_indices_and_stay_in_scope() {
         let s = sites(
             r#"

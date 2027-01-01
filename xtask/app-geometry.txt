@@ -43,6 +43,7 @@ crates/cadmpeg/src/creo.rs:faces_read arrays=1
 crates/cadmpeg/src/decode.rs:drop_loose_shells arrays=2
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
 crates/cadmpeg/src/export_write.rs:mesh_only_rounds arrays=1
+crates/cadmpeg/src/freecad_storeys.rs:near arrays=1
 crates/cadmpeg/src/usd_meshes.rs:Reader::mesh triangles=2
 crates/cadmpeg/src/usd_meshes.rs:is_rigid arrays=5
 crates/cadmpeg/src/validation.rs:check arrays=2
@@ -249,6 +250,7 @@ crates/doc/src/eval_more.rs:extend_rib_ends normalized=1
 crates/doc/src/eval_more.rs:extrusion_tool_span cross=2,dot=3
 crates/doc/src/eval_more.rs:local_frame cross=1,dot=1,normalized=2
 crates/doc/src/eval_more.rs:plastic_eval cross=4,dot=1
+crates/doc/src/eval_more.rs:point_and_left_on_polyline arrays=1
 crates/doc/src/eval_more.rs:rib_tool arrays=3,normalized=1
 crates/doc/src/eval_more.rs:rib_tool_normal arrays=3,dot=1,normalized=3
 crates/doc/src/eval_more.rs:stops_inside cross=1,dot=2
@@ -328,6 +330,7 @@ crates/doc/src/frame_layout.rs:planned acos=2,arrays=1,components=1,dot=4,normal
 crates/doc/src/frame_layout.rs:squareness acos=1,dot=1
 crates/doc/src/frame_multi_trim.rs:diagonal dot=1
 crates/doc/src/frame_multi_trim.rs:fitted normalized=1
+crates/doc/src/frame_multi_trim.rs:highest_equal arrays=1
 crates/doc/src/frame_multi_trim.rs:meet cross=2
 crates/doc/src/frame_multi_trim.rs:tool arrays=1,dot=1
 crates/doc/src/frame_multi_trim.rs:zone cross=1
@@ -411,12 +414,14 @@ crates/doc/src/naming.rs:ray_hit cross=2,dot=4
 crates/doc/src/naming.rs:role_name cross=6,dot=6,normalized=2
 crates/doc/src/naming.rs:roomiest cross=1,triangles=1
 crates/doc/src/naming.rs:samples_up_to triangles=1
+crates/doc/src/occurrence_mirror.rs:Document::opposite_hands_follow_override arrays=1
 crates/doc/src/occurrence_mirror.rs:follow arrays=1
 crates/doc/src/occurrence_mirror.rs:moving_after_open arrays=1
 crates/doc/src/openscad.rs:Writer::row arrays=3
 crates/doc/src/openscad.rs:Writer::stays arrays=1
 crates/doc/src/pattern_pieces.rs:pattern_pieces arrays=1
 crates/doc/src/physical_material.rs:MaterialCard::directional_modulus arrays=2
+crates/doc/src/piece_axes.rs:same arrays=1
 crates/doc/src/placed_mesh.rs:mesh_outlines cross=1,dot=1,normalized=1
 crates/doc/src/placed_mesh.rs:proper_rigid cross=1,dot=5
 crates/doc/src/placed_mesh.rs:straight_runs dot=1,normalized=2
@@ -515,6 +520,7 @@ crates/doc/src/sheet_surface_convert.rs:bend_cut arrays=1,dot=4
 crates/doc/src/sheet_surface_convert.rs:bend_section dot=2,normalized=1
 crates/doc/src/sheet_surface_convert.rs:chart_way components=3
 crates/doc/src/sheet_surface_convert.rs:charted_on dot=2
+crates/doc/src/sheet_surface_convert.rs:clear_of_panels arrays=1
 crates/doc/src/sheet_surface_convert.rs:close_body_corners arrays=1
 crates/doc/src/sheet_surface_convert.rs:crossing cross=2
 crates/doc/src/sheet_surface_convert.rs:crossings_across dot=5
@@ -533,7 +539,6 @@ crates/doc/src/sheet_surface_convert.rs:rigid_seg cross=1
 crates/doc/src/sheet_surface_convert.rs:rip_plane cross=2,dot=1,normalized=1
 crates/doc/src/sheet_surface_convert.rs:settle arrays=2,dot=1,normalized=2
 crates/doc/src/sheet_surface_convert.rs:to_sharp cross=1,dot=3,normalized=3
-crates/doc/src/sheet_surface_cuts.rs:Slots::gone_with arrays=1
 crates/doc/src/sheet_surface_cuts.rs:arcs_near normalized=1
 crates/doc/src/sheet_surface_cuts.rs:curve_line_near dot=2,normalized=1
 crates/doc/src/sheet_surface_cuts.rs:drawn_depth cross=1,dot=1
@@ -547,7 +552,9 @@ crates/doc/src/sheet_surface_cuts.rs:near_each_other components=4
 crates/doc/src/sheet_surface_cuts.rs:on_panel components=5,cross=1,dot=2
 crates/doc/src/sheet_surface_cuts.rs:rational arrays=1
 crates/doc/src/sheet_surface_cuts.rs:ray_crossings components=8,powi=1,sqrt=1
+crates/doc/src/sheet_surface_cuts.rs:slanted arrays=1
 crates/doc/src/sheet_surface_cuts.rs:slots arrays=1
+crates/doc/src/sheet_surface_cuts.rs:taken_corner arrays=1
 crates/doc/src/sheet_surface_cuts.rs:times arrays=1
 crates/doc/src/sheet_surface_cuts.rs:to_segment components=1,dot=3
 crates/doc/src/sheet_surface_cuts.rs:untouched arrays=1
@@ -658,6 +665,7 @@ crates/dynamics/src/math.rs:Quat::rotate cross=2
 crates/dynamics/src/math.rs:cross2 cross=2
 crates/dynamics/src/model.rs:Model::validate normalized=1
 crates/dynamics/src/model.rs:marker_axes components=1,cross=1,dot=1,normalized=3
+crates/dynamics/src/motor.rs:integral arrays=2
 crates/dynamics/src/system.rs:Row::rate components=1,dot=2
 crates/dynamics/src/system.rs:System::accelerations arrays=2,components=1,dot=2
 crates/dynamics/src/system.rs:System::coord_row cross=1,dot=3
@@ -726,6 +734,8 @@ crates/engine/src/cmd/component.rs:move_occurrence normalized=1
 crates/engine/src/cmd/component.rs:same_placement arrays=1
 crates/engine/src/cmd/component_align.rs:align arrays=1,dot=1
 crates/engine/src/cmd/component_clone.rs:seed_cloned_capture_bases arrays=1
+crates/engine/src/cmd/component_extract.rs:lost_couplings arrays=1
+crates/engine/src/cmd/component_link.rs:face_numbers_in arrays=1
 crates/engine/src/cmd/component_link.rs:placement_transform normalized=1
 crates/engine/src/cmd/component_link.rs:tie_numbered_joint_warnings arrays=8
 crates/engine/src/cmd/component_matrix.rs:axis_angle arrays=9,dot=1,normalized=1
@@ -739,6 +749,7 @@ crates/engine/src/cmd/component_reparent.rs:reframe_captured_moves arrays=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::gaps triangles=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::samples_within arrays=1,components=6
 crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=2
+crates/engine/src/cmd/contact_sweep.rs:onto_source arrays=1
 crates/engine/src/cmd/contact_sweep.rs:placed_otherwise arrays=1
 crates/engine/src/cmd/contact_sweep.rs:segment_closest dot=5
 crates/engine/src/cmd/contact_sweep.rs:segment_hits_triangle arrays=2,cross=2,dot=4
@@ -789,7 +800,8 @@ crates/engine/src/cmd/file_import.rs:move_to_origin components=2
 crates/engine/src/cmd/file_import.rs:same_placement arrays=1
 crates/engine/src/cmd/generator.rs:measure arrays=3
 crates/engine/src/cmd/interference.rs:unchecked_overlap_out_of_bounds components=2
-crates/engine/src/cmd/joints.rs:add_joint arrays=1
+crates/engine/src/cmd/joint_settings.rs:same_side arrays=1
+crates/engine/src/cmd/joints.rs:add_joint arrays=2
 crates/engine/src/cmd/joints.rs:cams_left_behind arrays=1
 crates/engine/src/cmd/joints.rs:circle_centre dot=2
 crates/engine/src/cmd/joints.rs:coaxial_end arrays=1
@@ -842,6 +854,7 @@ crates/engine/src/cmd/motion.rs:stretch arrays=1
 crates/engine/src/cmd/motion_animation.rs:animation_palette arrays=1
 crates/engine/src/cmd/motion_animation.rs:is_dark_rgb arrays=2
 crates/engine/src/cmd/motion_load_case_math.rs:size arrays=5
+crates/engine/src/cmd/motion_motor_check.rs:axis_result arrays=2
 crates/engine/src/cmd/open_saved_model.rs:Target::with arrays=1
 crates/engine/src/cmd/open_saved_model.rs:centre_of arrays=3
 crates/engine/src/cmd/open_saved_model.rs:dist arrays=5
@@ -876,6 +889,8 @@ crates/engine/src/cmd/render/library.rs:rig_stage arrays=1
 crates/engine/src/cmd/render/lights.rs:canonical_id arrays=1
 crates/engine/src/cmd/render/staging.rs:backdrop components=2
 crates/engine/src/cmd/render/transmission.rs:certify_box arrays=1,triangles=2
+crates/engine/src/cmd/route_check.rs:branch_check_reply arrays=1
+crates/engine/src/cmd/routes.rs:CableJunctions::elsewhere arrays=1
 crates/engine/src/cmd/routes.rs:cable_lengths arrays=1
 crates/engine/src/cmd/routes.rs:reaches arrays=1
 crates/engine/src/cmd/scale_size.rs:measured arrays=1
@@ -951,13 +966,14 @@ crates/engine/src/cmd/sketch_modify.rs:mirror cross=1,dot=1,normalized=1
 crates/engine/src/cmd/sketch_modify.rs:offset_beyond dot=1,normalized=1
 crates/engine/src/cmd/sketch_modify.rs:offset_group components=3
 crates/engine/src/cmd/sketch_modify.rs:offset_piece normalized=3
-crates/engine/src/cmd/sketch_modify.rs:offset_side dot=1
+crates/engine/src/cmd/sketch_modify.rs:offset_side arrays=1,dot=1
 crates/engine/src/cmd/sketch_modify.rs:parallel_pair cross=2
 crates/engine/src/cmd/sketch_modify.rs:piece_dist dot=1
 crates/engine/src/cmd/sketch_modify.rs:rotate components=2
 crates/engine/src/cmd/sketch_modify.rs:round_corner cross=1,normalized=1
 crates/engine/src/cmd/sketch_modify.rs:seg_cross cross=3
 crates/engine/src/cmd/sketch_modify.rs:support_meets cross=3
+crates/engine/src/cmd/sketch_modify.rs:transform_in_place arrays=1
 crates/engine/src/cmd/sketch_modify.rs:twin_sides dot=1,normalized=1
 crates/engine/src/cmd/sketch_pattern.rs:line_direction normalized=1
 crates/engine/src/cmd/sketch_rational.rs:interval arrays=2
@@ -1043,6 +1059,11 @@ crates/engine/src/panels/commands.rs:CatalogueState::validate arrays=1
 crates/engine/src/pick_pieces.rs:grouped_with triangles=1
 crates/engine/src/point_cloud_pick.rs:pick_cloud_ray dot=1,normalized=1
 crates/engine/src/point_cloud_pick.rs:pick_cloud_screen dot=1,normalized=1
+crates/engine/src/render_decals.rs:encode_composited_map arrays=3
+crates/engine/src/render_decals.rs:encode_flat_map arrays=1
+crates/engine/src/render_decals.rs:place_cover arrays=6
+crates/engine/src/render_decals.rs:point_in_cover arrays=7
+crates/engine/src/render_decals.rs:sample_rgba_bilinear arrays=2
 crates/engine/src/render_lights.rs:patch cross=2
 crates/engine/src/render_lights.rs:position asin=1
 crates/engine/src/schema/check.rs:typo_distance arrays=1
@@ -1055,6 +1076,7 @@ crates/engine/src/snap.rs:axis_ends dot=1
 crates/engine/src/snap.rs:face_points normalized=1
 crates/engine/src/snap.rs:same_circle dot=1
 crates/engine/src/snap.rs:whole_arc dot=1,tangent_chain=1
+crates/engine/src/step_delta.rs:same_com arrays=1
 crates/engine/src/thumbnail.rs:framed arrays=5,components=5
 crates/engine/src/thumbnail.rs:read_grey arrays=1
 crates/engine/src/thumbnail.rs:scene triangles=1
@@ -1472,6 +1494,7 @@ crates/feature-plastic/src/emboss.rs:profile_interval_overlaps dot=5
 crates/feature-plastic/src/emboss.rs:rectangular_wall cross=1,dot=1
 crates/feature-plastic/src/emboss.rs:runs_on_from_flat arrays=1
 crates/feature-plastic/src/emboss.rs:span dot=1
+crates/feature-plastic/src/emboss.rs:strip_round arrays=2
 crates/feature-plastic/src/emboss.rs:turned_clear arrays=1,cross=2,dot=1
 crates/feature-plastic/src/emboss.rs:wall_angles cross=1,dot=1
 crates/feature-plastic/src/emboss.rs:wall_outline arrays=2,components=3,dot=1
@@ -1623,7 +1646,7 @@ crates/feature-sheet-metal/src/flat/layout.rs:JointFrame::from_a normalized=1
 crates/feature-sheet-metal/src/flat/layout.rs:JointFrame::from_b normalized=1
 crates/feature-sheet-metal/src/flat/layout.rs:Straight::of cross=1,normalized=1
 crates/feature-sheet-metal/src/flat/layout.rs:Straight::on cross=1
-crates/feature-sheet-metal/src/flat/layout.rs:add_zone arrays=14
+crates/feature-sheet-metal/src/flat/layout.rs:add_zone arrays=15
 crates/feature-sheet-metal/src/flat/layout.rs:apart dot=1,normalized=1
 crates/feature-sheet-metal/src/flat/layout.rs:band_extent dot=2
 crates/feature-sheet-metal/src/flat/layout.rs:carried dot=2
@@ -1665,6 +1688,8 @@ crates/feature-sheet-metal/src/flat/slit.rs:slit_side_across cross=2,dot=2,norma
 crates/feature-sheet-metal/src/flat/slit.rs:stretch_through cross=2,dot=3,normalized=2
 crates/feature-sheet-metal/src/flat/slit.rs:tear_slit dot=3,normalized=1
 crates/feature-sheet-metal/src/flat/slit.rs:wall_to_corner dot=1,normalized=1
+crates/feature-tolerance/src/study/rounding.rs:Rounding::at arrays=1
+crates/feature-tolerance/src/study/shared_effect.rs:Shared::of arrays=1
 crates/feature-weld/src/edge_place.rs:dot arrays=5
 crates/feature-weld/src/edge_place.rs:place arrays=6
 crates/feature-weld/src/edge_place.rs:same_place arrays=1
@@ -1836,12 +1861,13 @@ crates/geom/src/fill_iso.rs:Quilt::along arrays=2
 crates/geom/src/fill_iso.rs:Quilt::set arrays=1
 crates/geom/src/fill_iso.rs:Seam::gluing arrays=2
 crates/geom/src/fill_iso.rs:corner_agreement cross=2,dot=5,normalized=1
+crates/geom/src/fill_iso.rs:crease_free arrays=2
 crates/geom/src/fill_iso.rs:crowned dot=1
 crates/geom/src/fill_iso.rs:finished arrays=4
 crates/geom/src/fill_iso.rs:folds dot=1
 crates/geom/src/fill_iso.rs:gram arrays=1
 crates/geom/src/fill_iso.rs:halve arrays=1
-crates/geom/src/fill_iso.rs:knot_line_rows arrays=1
+crates/geom/src/fill_iso.rs:knot_line_ratio arrays=1
 crates/geom/src/fill_iso.rs:least_squares arrays=4,solve=1
 crates/geom/src/fill_iso.rs:linkage_rows arrays=4,cross=1,dot=2
 crates/geom/src/fill_iso.rs:loop_sides dot=1
@@ -1921,7 +1947,6 @@ crates/gpu/src/wavefront/closed_mesh.rs:plane_key arrays=16
 crates/gpu/src/wavefront/core.rs:cross arrays=9
 crates/gpu/src/wavefront/core.rs:dot arrays=1
 crates/gpu/src/wavefront/core.rs:sub arrays=1
-crates/gpu/src/wavefront/core/empty_tiles.rs:Bounds::empty arrays=10
 crates/gpu/src/wavefront/film.rs:FilmPlan::scanline_band_bytes arrays=1
 crates/gpu/src/wavefront/film.rs:FilmPlan::tile_count arrays=1
 crates/gpu/src/wavefront/film.rs:FilmPlan::with_tile arrays=1
@@ -2144,7 +2169,10 @@ crates/kernel-solidcore/src/cylinder_clear.rs:cylinder_slice_aabb arrays=3
 crates/kernel-solidcore/src/cylinder_clear.rs:dot arrays=5
 crates/kernel-solidcore/src/cylinder_clear.rs:sub arrays=3
 crates/kernel-solidcore/src/delete_face.rs:close cross=1,dot=1
-crates/kernel-solidcore/src/delete_face.rs:heal arrays=1
+crates/kernel-solidcore/src/delete_face.rs:form_on_new_boundary arrays=1
+crates/kernel-solidcore/src/delete_face/chamfer_run.rs:heal arrays=1
+crates/kernel-solidcore/src/delete_face/chamfer_run.rs:runs_on arrays=1
+crates/kernel-solidcore/src/delete_face/one_face.rs:heal_strip_with arrays=1
 crates/kernel-solidcore/src/distance.rs:apply_point arrays=9,components=6
 crates/kernel-solidcore/src/distance.rs:clip_segment_to_box components=3
 crates/kernel-solidcore/src/distance.rs:interior_candidates components=3
@@ -2164,6 +2192,7 @@ crates/kernel-solidcore/src/fair.rs:Net::fair solve=1
 crates/kernel-solidcore/src/fair.rs:Net::system arrays=1
 crates/kernel-solidcore/src/fair.rs:dist arrays=1
 crates/kernel-solidcore/src/fair.rs:dot arrays=1
+crates/kernel-solidcore/src/fair.rs:trim_holds arrays=1
 crates/kernel-solidcore/src/fill.rs:Beside::across cross=2,normalized=3
 crates/kernel-solidcore/src/fill.rs:Projection::pcurve arrays=5,dot=2
 crates/kernel-solidcore/src/fill.rs:Side::direction normalized=1
@@ -2174,6 +2203,7 @@ crates/kernel-solidcore/src/freeform.rs:segment arrays=2
 crates/kernel-solidcore/src/helix.rs:check_turns_clear cross=1,dot=4,normalized=1
 crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
 crates/kernel-solidcore/src/iges_in.rs:Net::of_record arrays=3
+crates/kernel-solidcore/src/iges_in.rs:Net::piece arrays=3
 crates/kernel-solidcore/src/iges_in.rs:Nurbs::eval arrays=3
 crates/kernel-solidcore/src/iges_in.rs:Nurbs::eval_h arrays=1
 crates/kernel-solidcore/src/iges_in.rs:Tr::arc arrays=4
@@ -2395,6 +2425,7 @@ crates/kernel-solidcore/src/splitface.rs:leaves arrays=1
 crates/kernel-solidcore/src/splitface.rs:sweep_of dot=2,normalized=2
 crates/kernel-solidcore/src/step_in/mod.rs:linear_det arrays=14
 crates/kernel-solidcore/src/step_in/mod.rs:mat_mul arrays=1
+crates/kernel-solidcore/src/step_in/mod.rs:metadata_bytes arrays=1
 crates/kernel-solidcore/src/step_in/mod.rs:placement_inverse arrays=10
 crates/kernel-solidcore/src/step_in/parallel.rs:faces_in_record_order arrays=2
 crates/kernel-solidcore/src/step_in/pmi.rs:Found::vertex arrays=1
@@ -2428,6 +2459,7 @@ crates/kernel-solidcore/src/surface_ruled.rs:planned dot=2,normalized=1
 crates/kernel-solidcore/src/surface_ruled.rs:uv_bounds arrays=2
 crates/kernel-solidcore/src/surface_ruled.rs:with_points arrays=3
 crates/kernel-solidcore/src/surface_trim.rs:boundary arrays=1
+crates/kernel-solidcore/src/surface_trim.rs:cut_edges_of arrays=1
 crates/kernel-solidcore/src/surface_trim.rs:lands_on arrays=1
 crates/kernel-solidcore/src/surface_trim.rs:nearest_faces triangles=1
 crates/kernel-solidcore/src/surface_trim.rs:unmet_cuts arrays=1
@@ -2451,6 +2483,7 @@ crates/kernel-solidcore/src/surfaces.rs:revolved_sheet cross=2,dot=1,normalized=
 crates/kernel-solidcore/src/surfaces.rs:smooth_runs dot=1
 crates/kernel-solidcore/src/surfaces.rs:swept_from arrays=1,dot=2
 crates/kernel-solidcore/src/surfaces.rs:uv_box arrays=2
+crates/kernel-solidcore/src/sweep_faces.rs:feet_on arrays=1
 crates/kernel-solidcore/src/sweep_path.rs:Station::apply arrays=2,components=2
 crates/kernel-solidcore/src/sweep_path.rs:controlled_stations arrays=5,components=2,cross=1,dot=5,normalized=1
 crates/kernel-solidcore/src/sweep_path.rs:crossing_check dot=3,normalized=2
@@ -2488,6 +2521,7 @@ crates/look/src/compass.rs:axis_tip_scaled normalized=1
 crates/mcp/src/batch_report.rs:invariants arrays=27
 crates/mcp/src/batch_report.rs:offset arrays=2
 crates/mcp/src/batch_report.rs:point arrays=8
+crates/mcp/src/batch_report.rs:tensors arrays=3
 crates/mcp/src/batch_report.rs:turned_or_mirrored arrays=4
 crates/mcp/src/conjure.rs:finalize_part arrays=3
 crates/mcp/src/conjure.rs:roundtrip_verify_step arrays=7
@@ -2685,6 +2719,7 @@ crates/render/src/raytrace/punctual.rs:PunctualSample::shadow_ray dot=1
 crates/render/src/raytrace/punctual.rs:SpotCone::weight dot=1
 crates/render/src/raytrace/reflection.rs:mirror dot=1
 crates/render/src/raytrace/reflection.rs:rough_specular cross=1
+crates/render/src/screen_sheet.rs:decal_sheet arrays=6
 crates/render/src/screen_sheet.rs:screen_sheet arrays=14,triangles=3
 crates/render/src/sheet_image.rs:SheetImage::average arrays=2
 crates/render/src/silhouette.rs:SilhouetteBuilder::advance cross=1,triangles=1
@@ -2777,7 +2812,7 @@ crates/sketch/src/linalg.rs:reduce arrays=2
 crates/sketch/src/linalg.rs:solve_unless arrays=1
 crates/sketch/src/link.rs:Sketch::keep_saved_arc_split normalized=1
 crates/sketch/src/link.rs:Sketch::saved_arcs arrays=2,dot=1,normalized=1
-crates/sketch/src/link.rs:Sketch::saved_halves normalized=1
+crates/sketch/src/link.rs:Sketch::saved_halves arrays=2,normalized=1
 crates/sketch/src/link.rs:flat cross=1,normalized=1
 crates/sketch/src/link.rs:layout normalized=1
 crates/sketch/src/link.rs:only_stations_gone arrays=1,components=1,dot=2
@@ -2815,7 +2850,7 @@ crates/sketch/src/offset.rs:DrivenPiece::signed dot=1,normalized=1
 crates/sketch/src/offset.rs:DrivenPiece::tangent normalized=2
 crates/sketch/src/offset.rs:Sketch::driven_offset cross=1,dot=1
 crates/sketch/src/offset.rs:Sketch::offset_dimension_points normalized=1
-crates/sketch/src/offset.rs:Sketch::refresh_analytic_offsets dot=3,normalized=3
+crates/sketch/src/offset.rs:Sketch::refresh_analytic_offsets arrays=1,dot=3,normalized=3
 crates/sketch/src/offset.rs:crosses_itself components=5,dot=1,normalized=1
 crates/sketch/src/offset_topology.rs:Boundary::build cross=2,dot=3,normalized=4
 crates/sketch/src/offset_topology.rs:Sketch::convex_boundary cross=2,dot=1
@@ -2853,10 +2888,6 @@ crates/sketch/src/profiles3d.rs:add_spanning_plane cross=2
 crates/sketch/src/profiles3d.rs:find_planar_3d_profiles components=6,dot=3
 crates/sketch/src/profiles3d.rs:push_plane cross=1,dot=2
 crates/sketch/src/profiling.rs:record_trial arrays=1
-crates/sketch/src/redundancy.rs:Direction::project_and_remove arrays=1
-crates/sketch/src/redundancy.rs:dot arrays=1
-crates/sketch/src/redundancy.rs:orthonormalize arrays=1
-crates/sketch/src/redundancy.rs:second_order_locks arrays=21
 crates/sketch/src/shape.rs:Shape::param dot=1
 crates/sketch/src/shape.rs:Shape::param_on dot=1
 crates/sketch/src/shape.rs:Shape::project normalized=1
@@ -3116,6 +3147,8 @@ crates/ui-egui/src/dialogs_assembly.rs:shown_offsets arrays=3
 crates/ui-egui/src/dialogs_assembly.rs:snap_of dot=2,normalized=8
 crates/ui-egui/src/dialogs_assembly.rs:straight_edge_axis cross=1,normalized=1
 crates/ui-egui/src/dialogs_assembly.rs:sync_joint_side_inputs arrays=1
+crates/ui-egui/src/dialogs_capture.rs:translated arrays=1
+crates/ui-egui/src/dialogs_capture.rs:turned arrays=1
 crates/ui-egui/src/dialogs_frame.rs:offset_of components=2
 crates/ui-egui/src/dialogs_frame.rs:same_locate arrays=2
 crates/ui-egui/src/dialogs_frame_plate.rs:for_feature dot=1
@@ -3278,6 +3311,7 @@ crates/ui-egui/src/mesh_lod.rs:make triangles=3
 crates/ui-egui/src/mesh_lod.rs:queue triangles=3
 crates/ui-egui/src/model_annotations.rs:box_rect components=3
 crates/ui-egui/src/model_gdt.rs:paint_plane components=2
+crates/ui-egui/src/model_gdt/zone.rs:Picture::light arrays=1
 crates/ui-egui/src/model_weld_symbols.rs:arrow_drag arrays=1
 crates/ui-egui/src/mouse_gesture.rs:entered dot=3
 crates/ui-egui/src/move_preview.rs:MovePreview::compute normalized=1,triangles=2
@@ -3520,6 +3554,7 @@ crates/ui-egui/src/viewport.rs:bead_images triangles=1
 crates/ui-egui/src/viewport.rs:bounds_of triangles=1
 crates/ui-egui/src/viewport.rs:box_select arrays=1,triangles=1
 crates/ui-egui/src/viewport.rs:build_block triangles=1
+crates/ui-egui/src/viewport.rs:build_grid_scene arrays=1
 crates/ui-egui/src/viewport.rs:build_shared_tris triangles=1
 crates/ui-egui/src/viewport.rs:current_face dot=2
 crates/ui-egui/src/viewport.rs:first_triangle_point triangles=1
@@ -3597,6 +3632,7 @@ crates/ui-kit/src/compare.rs:comparison_badge components=1
 crates/ui-kit/src/dash.rs:clip_segment components=2
 crates/ui-kit/src/dash.rs:dashed_line components=4,distance=1
 crates/ui-kit/src/disclosure.rs:strip_toggle components=1
+crates/ui-kit/src/fields.rs:paired_fields arrays=1
 crates/ui-kit/src/fields.rs:slider_with_clamping components=1
 crates/ui-kit/src/file_preview.rs:blurred arrays=1
 crates/ui-kit/src/file_preview.rs:shrink arrays=1
@@ -3660,6 +3696,7 @@ crates/ui-kit/src/radial.rs:contains components=6
 crates/ui-kit/src/search.rs:CommandSearch::key_with_padding components=2
 crates/ui-kit/src/search.rs:MenuItem::search_row components=2
 crates/ui-kit/src/shortcuts.rs:shortcut_binding components=1
+crates/ui-kit/src/shortcuts.rs:shortcut_binding_width arrays=1
 crates/ui-kit/src/sphere.rs:SphereTile::show components=1
 crates/ui-kit/src/sphere.rs:shade hypot=1
 crates/ui-kit/src/status.rs:steps components=5
@@ -3734,6 +3771,7 @@ crates/viewport-gpu/src/view/indirect.rs:Indirect::contents arrays=1,triangles=1
 crates/viewport-gpu/src/view/indirect.rs:Indirect::counted arrays=2,triangles=1
 crates/viewport-gpu/src/view/indirect.rs:Indirect::draw triangles=1
 crates/viewport-gpu/src/view/motions.rs:after arrays=1
+crates/viewport-gpu/src/view/slope_bias.rs:Scale::for_raster arrays=2
 crates/viewport/src/app_icon.rs:rgba arrays=3
 crates/viewport/src/arcball.rs:rotation atan2=1,cross=1,dot=1,normalized=1
 crates/viewport/src/arcball.rs:sheet_point hypot=1
@@ -3775,6 +3813,7 @@ crates/viewport/src/flakes.rs:FlakeLayer::at cross=1
 crates/viewport/src/flakes.rs:flake_tangent cross=2,dot=1,normalized=1
 crates/viewport/src/footprint.rs:fill arrays=9
 crates/viewport/src/footprint.rs:footprint components=12,triangles=1
+crates/viewport/src/grid.rs:stretch_in_picture arrays=2
 crates/viewport/src/hatch.rs:Rows::contains arrays=5,components=6
 crates/viewport/src/hatch.rs:segment_distance cross=1,dot=2
 crates/viewport/src/hatch.rs:touching arrays=1,components=4,cross=1,dot=2,normalized=1

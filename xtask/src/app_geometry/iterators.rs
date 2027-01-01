@@ -59,6 +59,29 @@ impl Item {
     }
 }
 
+/// A map over indices can yield data instead. Inspect only the returned value:
+/// reading an array earlier in the block does not make a returned index an element.
+fn mapped_value(expr: &Expr) -> Item {
+    match expr {
+        Expr::Index(_) => Item::Element,
+        Expr::Paren(p) => mapped_value(&p.expr),
+        Expr::Reference(r) => mapped_value(&r.expr),
+        Expr::Cast(c) => mapped_value(&c.expr),
+        Expr::Block(b) => match b.block.stmts.last() {
+            Some(syn::Stmt::Expr(tail, None)) => mapped_value(tail),
+            _ => Item::Index,
+        },
+        Expr::Tuple(t) => {
+            let mut fields = t.elems.iter();
+            match (fields.next(), fields.next(), fields.next()) {
+                (Some(a), Some(b), None) => Item::Pair(Box::new((mapped_value(a), mapped_value(b)))),
+                _ => Item::Index,
+            }
+        }
+        _ => Item::Index,
+    }
+}
+
 /// Require an iterator source. In particular, `zip` and `map` alone also work on Option.
 /// A terminal call such as `find` or `collect` ends the chain.
 fn item(expr: &Expr) -> Option<Item> {
@@ -74,7 +97,15 @@ fn item(expr: &Expr) -> Option<Item> {
             "copied" | "cloned" | "rev" | "take" | "skip" | "take_while" | "skip_while" | "step_by" | "cycle" | "chain" | "filter" | "inspect"
             | "peekable" | "fuse" | "by_ref" => item(&m.receiver),
             "map" | "filter_map" | "flat_map" | "flatten" | "map_while" | "scan" => {
-                item(&m.receiver).map(|source| if source.has_index() { Item::Index } else { Item::Element })
+                if !item(&m.receiver)?.has_index() {
+                    Some(Item::Element)
+                } else if m.method == "map"
+                    && let Some(c) = closure_arg(m)
+                {
+                    Some(mapped_value(&c.body))
+                } else {
+                    Some(Item::Index)
+                }
             }
             _ => None,
         },
@@ -89,8 +120,7 @@ pub(super) fn bind_loop(expr: &Expr, pat: &Pat, names: &mut Vec<Ident>) {
     }
 }
 
-/// The element names bound by the closure in the final argument of `call`.
-pub(super) fn elements(call: &ExprMethodCall) -> Option<(&ExprClosure, Vec<Ident>)> {
+fn closure_arg(call: &ExprMethodCall) -> Option<&ExprClosure> {
     let mut arg = call.args.last()?;
     while let Expr::Paren(p) = arg {
         arg = &p.expr;
@@ -98,6 +128,12 @@ pub(super) fn elements(call: &ExprMethodCall) -> Option<(&ExprClosure, Vec<Ident
     let Expr::Closure(closure) = arg else {
         return None;
     };
+    Some(closure)
+}
+
+/// The element names bound by the closure in the final argument of `call`.
+pub(super) fn elements(call: &ExprMethodCall) -> Option<(&ExprClosure, Vec<Ident>)> {
+    let closure = closure_arg(call)?;
     let skip = match call.method.to_string().as_str() {
         // The first parameter is an accumulator or state supplied by the caller.
         "fold" | "rfold" | "try_fold" | "try_rfold" | "scan" => 1,
