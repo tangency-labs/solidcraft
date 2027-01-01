@@ -22140,7 +22140,8 @@ fn nearest_face_through(st: &ModelState, p: Vec3, on: f64, reach: Option<f64>) -
             if reach.is_none() && kernel::face_label(&b.body, face) != kernel::FaceLabel::Plane {
                 continue;
             }
-            let (_, off, _) = surface_at(st, p, i, face);
+            // Only how far its surface is: the distance and the closest point's normal aren't known yet.
+            let (_, _, off, _) = face_through(st, p, (f64::INFINITY, i, face as u32, Vec3::ZERO));
             if off.is_some_and(|off| off <= on)
                 && let Some(near) = measure_face(b, i, face, p, far)
                 && best.is_none_or(|best| near.0.total_cmp(&best.0).is_lt())
@@ -22176,24 +22177,11 @@ type NearFace = (f64, usize, u32, Vec3);
 /// Classifying the surface is the costly part, so callers that stop at the first face that answers
 /// them ask for no more than that.
 fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>, bool) {
-    let (exact, off, curved) = surface_at(st, p, body, f as usize);
-    let n = match exact {
-        Some(n) if n.dot(facet) < 0.0 => -n,
-        Some(n) => n,
-        None => facet,
-    };
-    (d, n, off, curved)
-}
-
-/// The surface of face `face` of body `body` at `p`, without measuring the face: its own normal
-/// there, either way round, how far `p` is from it and whether it is curved, as [`face_through`]
-/// gives them.
-fn surface_at(st: &ModelState, p: Vec3, body: usize, face: usize) -> (Option<Vec3>, Option<f64>, bool) {
     #[cfg(test)]
     cost_tests::count(|c| c.surfaces += 1);
     // A lemon (a turned barrel's side, #34092) is read by its facet, as before it was read as a
     // torus: a hole placed on it drills the way it did then.
-    let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, face).filter(|s| !s.is_lemon()));
+    let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, f as usize).filter(|s| !s.is_lemon()));
     let curved = !matches!(exact, Some(kernel::FaceSurface::Plane { .. }));
     let (exact, off) = match exact {
         Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
@@ -22218,7 +22206,12 @@ fn surface_at(st: &ModelState, p: Vec3, body: usize, face: usize) -> (Option<Vec
         }
         _ => (None, None),
     };
-    (exact, off, curved)
+    let n = match exact {
+        Some(n) if n.dot(facet) < 0.0 => -n,
+        Some(n) => n,
+        None => facet,
+    };
+    (d, n, off, curved)
 }
 
 /// The faces near `p` a hole placed there goes by (as [`faces_near`]): those of the bodies in
