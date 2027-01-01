@@ -20,7 +20,7 @@ use crate::boolean::wall_strips::coaxial_circle_gap;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
-use crate::error::Result;
+use crate::error::{ignored, Result};
 use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
@@ -34,6 +34,7 @@ use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::query::face::p1::calculate_bounding_box as face_box;
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p1::edges as brep_edges;
 use crate::topology::brep::p2::{
     cover_widest_tolerance, create_missing_uv_trim_curves, set_tolerance as brep_set_tolerance,
     widest_tolerance,
@@ -42,7 +43,7 @@ use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{
-    check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel,
+    check_brep, tolerance_too_wide, update_tolerances_after_boolean, CheckLevel, GROWTH_PAST_RATIO,
 };
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::face::p4::vertices as face_vertices;
@@ -1697,6 +1698,82 @@ impl CoarserTolerance {
         }
         Ok(())
     }
+}
+
+/// The widest edge tolerance the operands of a boolean bring to it, for the edges of its result.
+/// An operand allows an edge up to [`GROWTH_PAST_RATIO`] times what its own tolerance does
+/// ([`LARGE_SMALL_SIZE_RATIO`] times it): building the UV trims of an edge that covers its gap
+/// raises it to twice the gap, and an operand may come with its trims built.
+#[derive(Debug, Clone, Copy)]
+pub struct CarriedEdges(f64);
+
+impl CarriedEdges {
+    /// What `operands` bring, as they go into the boolean.
+    ///
+    /// # Errors
+    /// Those of the entity walks.
+    pub fn of<'b>(operands: impl IntoIterator<Item = &'b Brep>) -> Result<Self> {
+        let mut most = 0.0_f64;
+        for b in operands {
+            let edge = widest_edge(b)?;
+            if edge < GROWTH_PAST_RATIO * LARGE_SMALL_SIZE_RATIO * b.tolerance() {
+                most = most.max(edge);
+            }
+        }
+        Ok(Self(most))
+    }
+
+    /// Raises the tolerance of a boolean's finished result `r` to allow its edges, where the
+    /// check would refuse one that an operand brought (`SmBrep` test #59: an edge as wide as
+    /// [`LARGE_SMALL_SIZE_RATIO`] times the body's tolerance).
+    ///
+    /// An edge that lies off its face, read with a tolerance that just covers its gap, is raised
+    /// to twice the gap once, when the face's UV trim is built on it: by the boolean, or by the
+    /// first check or export of the result. That can take it past what the result's tolerance
+    /// allows, as can the first operand's tolerance alone where it is the finer one, and with the
+    /// edge its vertices, which need up to the same width (tangency-labs/solidcraft#38224).
+    ///
+    /// The rule: with every UV trim built, the widest edge is past the limit, and is at most twice
+    /// the widest an operand brought. Then the body's tolerance goes to a thousandth of it with
+    /// 1 % room, as [`cover_widest_tolerance`] sets it, and the vertices are grown to what they
+    /// need ([`update_tolerances_after_boolean`]). The trims are built on a copy to ask, so every
+    /// other result is left exactly as it is: one whose edges are all under the limit, which needs
+    /// nothing, and one with a wider edge, which the boolean itself made and the check refuses.
+    /// A result this changes is thus always one whose record, which has every trim, the check
+    /// refuses unchanged.
+    ///
+    /// # Errors
+    /// Those of the copy, the entity walks, [`brep_set_tolerance`] and the update; an unported step
+    /// or a cancellation while the trims are built (another failure there is the check's to report).
+    pub fn allow_in(self, k: &mut Kernel, r: &mut Brep) -> Result<()> {
+        let limit = LARGE_SMALL_SIZE_RATIO * r.tolerance();
+        let brought = 2.0 * self.0;
+        if brought < limit {
+            return Ok(());
+        }
+        let mut trimmed = brep_copy(k, r)?;
+        ignored(create_missing_uv_trim_curves(k, &mut trimmed))?;
+        let widest = widest_edge(&trimmed)?;
+        if widest < limit || widest > brought {
+            return Ok(());
+        }
+        ignored(create_missing_uv_trim_curves(k, r))?;
+        brep_set_tolerance(k, r, widest * 1.01 / LARGE_SMALL_SIZE_RATIO, true, true)?;
+        update_tolerances_after_boolean(k, r)?;
+        Ok(())
+    }
+}
+
+/// The widest tolerance of `b`'s edges; 0 for a body with none.
+///
+/// # Errors
+/// Those of the entity walk.
+fn widest_edge(b: &Brep) -> Result<f64> {
+    let mut widest = 0.0_f64;
+    for e in brep_edges(b, None)? {
+        widest = widest.max(b.edge(e)?.tolerance);
+    }
+    Ok(widest)
 }
 
 #[cfg(test)]

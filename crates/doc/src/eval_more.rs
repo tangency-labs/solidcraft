@@ -2509,6 +2509,7 @@ fn convert_to_sheet(
     engrave: &[Vec3],
     direction: &str,
     keep_body: Option<bool>,
+    panel_clearance: bool,
 ) -> Result<()> {
     let mb = st.body(body).cloned().ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let r = doc.sheet_rule(rule.as_deref());
@@ -2568,6 +2569,7 @@ fn convert_to_sheet(
         direction == "outside",
         &to_world,
         require_all,
+        panel_clearance,
     )
     .and_then(|conversion| made(&conversion).map(|sheet| (conversion, sheet)));
     let (conversion, (sheet, solid)) = match read {
@@ -3164,6 +3166,42 @@ fn build_picked(front: SheetFront<'_>, st: &mut ModelState, twice: Option<String
         // A build that was stopped, or broke inside the kernel, says nothing of the part.
         Err(e @ DocError::Kernel(kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))) => Err(e),
         Err(_) => Err(DocError::Invalid(twice)),
+    }
+}
+
+/// The separate pieces a body is in. Only a body of several shells can be in more than one.
+fn lump_count(b: &Body) -> usize {
+    if b.shell_count() > 1 { b.lumps().map_or(1, |l| l.len()) } else { 1 }
+}
+
+/// What a flange says when it leaves its body in more pieces than the `had` it found: the bend
+/// reliefs of two set-back flanges cross at a corner and cut it off the base (#44787). Names the
+/// smallest piece's place.
+fn loose_pieces_note(mb: &ModelBody, had: usize) -> Option<String> {
+    let have = lump_count(&mb.body);
+    if have <= had {
+        return None;
+    }
+    let mut boxes: Vec<_> = mb.body.lumps().ok()?.iter().filter_map(|b| b.exact_bounds().ok()).collect();
+    boxes.sort_by(|a, b| a.size().len().total_cmp(&b.size().len()));
+    let at = boxes.first()?.center();
+    Some(format!(
+        "`{}` is left in {have} pieces, one of them loose near ({:.3}, {:.3}, {:.3}), cut off by a bend relief (where the reliefs \
+         of two flanges cross, they take a corner off the base); change a set-back or the relief depth",
+        mb.name, at.x, at.y, at.z
+    ))
+}
+
+/// In place of the kernel's words where a set-back flange would leave the part touching itself along
+/// an edge only: two bend reliefs that just meet at a corner (#44787).
+fn reliefs_meet(e: DocError) -> DocError {
+    match e {
+        DocError::Kernel(kernel::KernelError::Invalid(m)) if m == "sew: bodies touch only along an edge" => DocError::Invalid(
+            "the part would hold on by an edge only: the bend reliefs of two set-back flanges meet at a point at a corner of \
+             the base; change a set-back or the relief depth"
+                .into(),
+        ),
+        e => e,
     }
 }
 
@@ -4040,6 +4078,9 @@ fn mirror_y(r: &Region2) -> Region2 {
     Region2 { outer: m(&r.outer), holes: r.holes.iter().map(|h| m(h).reversed()).collect() }
 }
 
+/// Evaluates the sheet metal feature `f` (see [`sheet_eval_ending`]) and adds to its warning what the
+/// build found of a sheet's flat lying over itself, whichever feature doubles it. A sheet that lay
+/// so before the feature, as much or more, is not said again: the feature that did it says so.
 pub(super) fn sheet_eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -4047,7 +4088,20 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
-    sheet_eval_ending(doc, vals, f, None, st, warning)
+    // By the sheet's body and how much is doubled: a feature may reorder the sheets, and may lay
+    // the flat elsewhere, which moves the place the note names and doubles no more of it.
+    let before: Vec<(String, f64)> = st.surface_sheets.iter().filter_map(|s| Some((s.body.clone(), s.doubled?))).collect();
+    sheet_eval_ending(doc, vals, f, None, st, warning)?;
+    for sheet in &st.surface_sheets {
+        // To the three decimals the note gives.
+        let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && area < had + 1e-3);
+        if sheet.doubled.is_some_and(|area| !as_before(area)) {
+            for note in sheet.notes.iter().filter(|n| n.starts_with(crate::LIES_OVER_ITSELF)) {
+                append_warning(warning, note.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// [`sheet_eval`], an edge flange's ends as `copied` gives them for each of its edges, in place of
@@ -4577,9 +4631,22 @@ fn sheet_eval_ending(
                 append_warning(warning, note);
             }
             front.warn_hem_overruns(warning);
-            build_picked(front, st, twice, warning)?;
-            for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
+            let had = st.body(&before.body).map_or(1, |b| lump_count(&b.body));
+            let set_back = start_setback.is_some() || end_setback.is_some();
+            build_picked(front, st, twice, warning).map_err(|e| if set_back { reliefs_meet(e) } else { e })?;
+            // Reliefs cross only between two flanges, set back: a single one beside a cut may leave
+            // a strip loose as drawn (#37295).
+            if set_back
+                && before.sheet.joints.len() + made.len() >= 2
+                && let Some(note) = st.body(&before.body).and_then(|b| loose_pieces_note(b, had))
+            {
                 append_warning(warning, note);
+            }
+            for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
+                // That one `sheet_eval` says, for every feature.
+                if !note.starts_with(crate::LIES_OVER_ITSELF) {
+                    append_warning(warning, note);
+                }
             }
             Ok(())
         }
@@ -4950,22 +5017,22 @@ fn sheet_eval_ending(
         // every face a picked bend joins to them, however thin the body: each is a panel, and
         // the faces picked to engrave are engravings of the panels round them. Recognize alone
         // reads a body that is sheet metal already, one side of it.
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::AllBut(&skip);
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body), *panel_clearance)
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body, panel_clearance } => {
             let picked: Vec<Vec3> = std::iter::once(face.0).chain(faces.iter().map(|p| p.0)).collect();
             let engrave: Vec<Vec3> = engrave.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::Picked(&picked);
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body))
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &engrave, direction, Some(*keep_body), *panel_clearance)
         }
         FeatureKind::SheetRecognize { body, face, skip, bends, rule, keep_radii } => {
             let skip: Vec<Vec3> = skip.iter().map(|p| p.0).collect();
             let faces = crate::SheetFaces::Sheet { face: face.as_ref().map(|p| p.0), skip: &skip, keep_radii: *keep_radii };
-            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None)
+            convert_to_sheet(doc, vals, f, st, warning, body, rule, bends, faces, &[], "", None, false)
         }
         _ => Err(DocError::Invalid(format!("{} is not a sheet metal feature", f.name))),
     }
@@ -5315,11 +5382,13 @@ pub(super) fn surface_prism_cut(
                     if out.bores.iter().any(|b| b.panel == p) {
                         return Ok(Vec::new());
                     }
-                    let Ok((kept, origins, parted)) = crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
+                    let Ok((kept, origins, parted, ended)) =
+                        crate::sheet_surface_cuts::left_of_panel(sk, &out, p, std::slice::from_ref(&mapped), tol)
                     else {
                         return Ok(Vec::new());
                     };
                     out.set_panel_region(p, kept, origins)?;
+                    out.kept_ends.retain(|end| !ended.contains(end));
                     out.loose.extend(parted.into_iter().map(|region| crate::Loose { panel: p, region }));
                     continue;
                 }
