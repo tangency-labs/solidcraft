@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use solidcore::boolean::apart::{same_volume, union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
+use solidcore::boolean::merge::p1::ball_left_in_pieces;
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
     has_sunk_cylinder as kernel_has_sunk_cylinder, matched_tolerances,
@@ -40,7 +41,7 @@ use solidcore::query::boundary_points::boundary_points;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
 };
-use solidcore::surface::sphere::BallTurn;
+use solidcore::surface::sphere::{BallTurn, MergedPoles};
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::mirror::transform_matrix;
@@ -351,16 +352,24 @@ fn take(b: &Body) -> (Brep, Proof) {
 }
 
 /// Sets how the operation reads the spheres of `b`'s faces: how it takes a point's latitude
-/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis))
-/// and whether a face may grow up to a pole
-/// ([`Sphere::set_poles_in`](solidcore::surface::sphere::Sphere::set_poles_in)).
+/// ([`Sphere::set_latitude_from_axis`](solidcore::surface::sphere::Sphere::set_latitude_from_axis)),
+/// whether a face may grow up to a pole
+/// ([`Sphere::set_poles_in`](solidcore::surface::sphere::Sphere::set_poles_in)) and whether a merge
+/// places the poles
+/// ([`Sphere::set_merged_poles`](solidcore::surface::sphere::Sphere::set_merged_poles)).
 fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
+    let poles = if reading.places_poles {
+        MergedPoles::Place
+    } else {
+        MergedPoles::AsDropped
+    };
     for f in b.face_list().to_vec() {
         if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
             if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
                 if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
                     sphere.set_latitude_from_axis(reading.from_axis);
                     sphere.set_poles_in(reading.poles_in);
+                    sphere.set_merged_poles(poles);
                 }
             }
         }
@@ -398,9 +407,12 @@ pub fn turned_ball(ball: &Body, turn: BallTurn) -> Result<Option<Body>> {
     Ok(turned.then_some(copy))
 }
 
-/// `done` with its body's spheres read as every other body's are.
+/// `done` with its body's spheres read as every other body's are. Whether a placed pole left a
+/// ball in pieces ([`ball_left_in_pieces`]) is told to the session first, for
+/// [`settling_latitudes`](crate::session::settling_latitudes).
 fn balls_put_back(mut done: Done) -> KernelResult<Done> {
     if let Done::Body(b, _) = &mut done {
+        crate::session::note_ball_in_pieces(ball_left_in_pieces(b)?);
         read_balls(b, BallReading::USUAL)?;
     }
     Ok(done)
@@ -620,6 +632,7 @@ fn boolean_as_one(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Result
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
     let balls = crate::session::ball_reading();
+    crate::session::note_ball_in_pieces(false);
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
@@ -2430,6 +2443,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
     }
     usable("union_all", &bodies)?;
     let balls = crate::session::ball_reading();
+    crate::session::note_ball_in_pieces(false);
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;

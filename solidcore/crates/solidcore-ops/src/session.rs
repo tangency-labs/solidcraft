@@ -898,6 +898,9 @@ pub(crate) struct BallReading {
     /// A face may be grown over another up to a pole of its sphere
     /// ([`solidcore::surface::sphere::Sphere::set_poles_in`]).
     pub(crate) poles_in: bool,
+    /// The merges place the poles of the spheres they keep
+    /// ([`solidcore::surface::sphere::Sphere::set_merged_poles`]).
+    pub(crate) places_poles: bool,
 }
 
 impl BallReading {
@@ -905,20 +908,24 @@ impl BallReading {
     pub(crate) const USUAL: Self = Self {
         from_axis: false,
         poles_in: false,
+        places_poles: false,
     };
-    /// The readings tried after the usual one, in this order.
+    /// The readings tried after the usual one, in this order, before a merge places poles.
     const OTHERS: [Self; 3] = [
         Self {
             from_axis: true,
             poles_in: false,
+            places_poles: false,
         },
         Self {
             from_axis: false,
             poles_in: true,
+            places_poles: false,
         },
         Self {
             from_axis: true,
             poles_in: true,
+            places_poles: false,
         },
     ];
 }
@@ -938,14 +945,16 @@ impl BallReading {
 /// Where an attempt kept no face short of a pole ([`KeptShort`]), the same with faces that may
 /// reach a pole does the same work to the same answer: it is not run (tangency-labs/solidcraft#40550).
 ///
+/// Where that fails too, the merges are allowed to place the poles of the spheres they keep
+/// ([`solidcore::surface::sphere::Sphere::set_merged_poles`], tangency-labs/solidcraft#37410), with
+/// the latitudes taken one way and the other. Whatever builds without that is what it always was.
+/// With poles placed, an answer that stands is tried the other way as well where its last boolean
+/// left the face of one ball in pieces and rests on a placed pole
+/// ([`solidcore::boolean::merge::p1::ball_left_in_pieces`]): the merges stopped there for the same
+/// rounding. The other answer is then returned only where it stands and left none.
+///
 /// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    struct Restore(BallReading);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            BALLS.with(|b| b.set(self.0));
-        }
-    }
     let own = CONTACTS.with(|c| c.borrow().clone());
     // the attempt's answer, and whether it kept a face short of a pole
     let mut watched = || {
@@ -973,14 +982,28 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         if reading.poles_in && !*kept {
             continue;
         }
-        let (answer, short) = {
-            let _restore = Restore(BALLS.with(|b| b.replace(reading)));
-            trying_again(&mut watched)
-        };
+        let (answer, short) = reading_balls(reading, || trying_again(&mut watched));
         *kept = short;
         if stands(&answer) {
             return answer;
         }
+    }
+    let placing = |from_axis| BallReading {
+        from_axis,
+        places_poles: true,
+        ..BallReading::USUAL
+    };
+    let (placed, _) = reading_balls(placing(false), || trying_again(&mut watched));
+    let placed_stands = stands(&placed);
+    if placed_stands && !ball_in_pieces() {
+        return placed;
+    }
+    let (last, _) = reading_balls(placing(true), || trying_again(&mut watched));
+    if !(placed_stands && ball_in_pieces()) && stands(&last) {
+        return last;
+    }
+    if placed_stands {
+        return placed;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
@@ -1074,6 +1097,29 @@ pub fn settling_turned_balls<T>(
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));
     first
+}
+
+/// `attempt` with this thread's booleans reading spheres as `reading` says.
+fn reading_balls<T>(reading: BallReading, attempt: impl FnOnce() -> T) -> T {
+    struct Restore(BallReading);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BALLS.with(|b| b.set(self.0));
+        }
+    }
+    let _restore = Restore(BALLS.with(|b| b.replace(reading)));
+    attempt()
+}
+
+/// Says whether the boolean that ran last on this thread left a ball in pieces
+/// ([`settling_latitudes`]).
+pub(crate) fn note_ball_in_pieces(is: bool) {
+    BALL_IN_PIECES.with(|b| b.set(is));
+}
+
+/// What [`note_ball_in_pieces`] was told last.
+fn ball_in_pieces() -> bool {
+    BALL_IN_PIECES.with(Cell::get)
 }
 
 /// Runs `f`, a second try at a boolean that was refused, with the booleans of this thread's calls
@@ -1813,6 +1859,8 @@ thread_local! {
     static COMBINING: Cell<bool> = const { Cell::new(false) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
+    /// Whether the last boolean on this thread left a ball in pieces ([`note_ball_in_pieces`]).
+    static BALL_IN_PIECES: Cell<bool> = const { Cell::new(false) };
     /// When this thread's shells close their narrow gaps, and whether one was refused with them
     /// left open ([`settling_narrow_gaps`]).
     static GAPS: Cell<(GapClosing, bool)> = const { Cell::new((GapClosing::AfterRefusal, false)) };

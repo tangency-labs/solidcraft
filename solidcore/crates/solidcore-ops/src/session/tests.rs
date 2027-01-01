@@ -1713,8 +1713,22 @@ fn a_thin_strip_is_one_patch_only_where_no_try_before_stands() {
     assert_eq!(shared, (First, vec![First, Unsplit, Apart]));
 }
 
-/// Where no answer stands, a ball is read three more ways, each once: a point beside a pole is
-/// taken as on it there from the start, and is not first tried as off it again.
+/// The readings with the poles placed, in the order [`settling_latitudes`] tries them.
+const PLACED: [BallReading; 2] = [
+    BallReading {
+        places_poles: true,
+        ..BallReading::USUAL
+    },
+    BallReading {
+        from_axis: true,
+        places_poles: true,
+        ..BallReading::USUAL
+    },
+];
+
+/// Where no answer stands, a ball is read three more ways, then two with the poles placed, each
+/// once: a point beside a pole is taken as on it there from the start, and is not first tried as
+/// off it again.
 #[test]
 fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
     let tried = std::cell::RefCell::new(Vec::new());
@@ -1734,26 +1748,42 @@ fn the_other_readings_of_a_ball_do_not_try_its_poles_twice() {
         |&built| built,
     );
     assert!(!refused);
-    let later = BallReading::OTHERS.map(|b| (b, PoleReading::ByDerivatives));
+    let later = |b| (b, PoleReading::ByDerivatives);
     let first = (BallReading::USUAL, PoleReading::ByDistance);
-    assert_eq!(tried.take(), [&[first], &later[..]].concat());
+    let read = BallReading::OTHERS.map(later);
+    let placed = PLACED.map(later);
+    assert_eq!(tried.take(), [&[first], &read[..], &placed[..]].concat());
     assert!(!TRYING_AGAIN.with(Cell::get));
 }
 
 /// tangency-labs/solidcraft#40550: a refused operation on balls is done again with faces that may
 /// reach a pole only by a latitude with which some face was kept short of one: by the other it
-/// would do the same again. An answer that stands ends it, and one inside another tells it.
+/// would do the same again. An answer that stands ends it, and one inside another tells it. The two
+/// tries with the poles placed come last, with either latitude.
 #[test]
 fn balls_are_not_read_again_where_that_changes_nothing() {
     let usual = BallReading::USUAL;
     let [axis, poles, both] = BallReading::OTHERS;
     // which latitudes keep a face short, and what runs then
     for (short, stands_by, ran) in [
-        (vec![], None, vec![usual, axis]),
-        (vec![usual], None, vec![usual, axis, poles]),
-        (vec![axis], None, vec![usual, axis, both]),
-        (vec![usual, axis], None, vec![usual, axis, poles, both]),
+        (vec![], None, [&[usual, axis], &PLACED[..]].concat()),
+        (
+            vec![usual],
+            None,
+            [&[usual, axis, poles], &PLACED[..]].concat(),
+        ),
+        (
+            vec![axis],
+            None,
+            [&[usual, axis, both], &PLACED[..]].concat(),
+        ),
+        (
+            vec![usual, axis],
+            None,
+            [&[usual, axis, poles, both], &PLACED[..]].concat(),
+        ),
         (vec![usual, axis], Some(poles), vec![usual, axis, poles]),
+        (vec![], Some(PLACED[0]), vec![usual, axis, PLACED[0]]),
         (vec![usual], Some(usual), vec![usual]),
     ] {
         let runs = std::cell::RefCell::new(Vec::new());
