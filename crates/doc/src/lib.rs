@@ -18,6 +18,7 @@ pub mod bore_start;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub mod placement_order;
 pub use body_transfer::carried_between;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
@@ -31,6 +32,7 @@ pub use clipboard::clone_expression;
 pub use clipboard::copied_topology;
 pub use clipboard::named_on_copied_bodies;
 pub use clipboard::plane_expressions;
+pub use clipboard::remap_link_clone;
 pub use clipboard::remap_plane_clone;
 pub use clipboard::remap_topology;
 pub use clipboard::remap_topology_faces;
@@ -38,6 +40,7 @@ pub mod component_color;
 mod component_removal;
 pub use component_removal::RemovedTree;
 mod component_start;
+mod components;
 pub mod config;
 pub mod construct;
 pub mod csv;
@@ -64,7 +67,7 @@ pub mod face_anchor;
 pub mod face_numbers;
 mod feature_geometry;
 mod feature_refs;
-pub use feature_refs::LeftOn;
+mod features;
 mod flush_join;
 pub use face_anchor::After;
 pub use face_anchor::FaceAnchor;
@@ -104,9 +107,11 @@ pub mod json_layout;
 pub mod kernel_stamp;
 pub mod library_origin;
 mod lineage;
+pub mod linked_face_numbers;
 pub mod lost_edge;
 pub mod markup_image;
 pub mod measured_face;
+pub mod measurements;
 mod merged_side_names;
 mod mesh_reconstruct;
 pub mod metadata;
@@ -123,6 +128,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod old_cap_names;
+pub mod old_profile_places;
 mod params;
 pub mod parting_draft;
 mod pattern_pieces;
@@ -130,7 +136,9 @@ pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pat
 pub mod persistent_name;
 pub mod physical_material;
 mod pick_distances;
+mod piece_axes;
 mod piece_names;
+pub use piece_axes::{NumberedPieces, PieceAxis, counted_along, has_numbered_pieces, numbered_pieces_of};
 pub mod plugin_data;
 pub mod point_cloud;
 mod point_cloud_complex;
@@ -177,6 +185,7 @@ pub mod render_surface;
 pub mod render_texture_resources;
 pub mod saved_radii;
 pub mod saved_sections;
+mod scan_points;
 pub use saved_sections::{SavedSection, SavedSectionPlane};
 pub mod shaft_spline;
 pub mod sheet;
@@ -204,8 +213,10 @@ mod shell_outward;
 mod size_places;
 pub mod sketch_equation;
 pub mod sketch_pmi;
+mod sketch_point_users;
 pub use sheet_bend_hold::BendHold;
 pub use sheet_plain_threads::plain_threaded_holes;
+pub use sheet_surface::LIES_OVER_ITSELF;
 pub use sheet_surface_bead::MAX_BEADS;
 pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
@@ -269,6 +280,7 @@ pub use assembly::WorldNames;
 pub use assembly::apply_point;
 pub use assembly::apply_vector;
 pub use assembly::capture_sketch_plane_placement;
+pub use assembly::created_within;
 pub use assembly::eval_captured_joint;
 pub use assembly::exact_placement;
 pub use assembly::is_composed_placement;
@@ -286,8 +298,10 @@ pub use assembly::mat_volume_scale;
 pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
 pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
+pub use components::Components;
 pub use document::*;
 pub use eval::BodyStep;
+pub use eval::BoundarySide;
 pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
@@ -358,6 +372,7 @@ pub use eval::hole_start;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::keep_ruled_chain_side;
 pub use eval::living_hinge::HingeReport;
 pub use eval::living_hinge::MAX_CUT_SLOTS;
 pub use eval::living_hinge::SLOW_CUT_SLOTS;
@@ -377,6 +392,7 @@ pub use eval::pattern_instance_markers;
 pub use eval::pattern_matrices;
 pub use eval::pattern_row;
 pub use eval::pattern_row_shown;
+pub use eval::plane_in_component;
 pub use eval::reconcile_component_patterns;
 pub use eval::resent_edge_path_names;
 pub use eval::resolve_sketch_pattern_rows;
@@ -386,6 +402,7 @@ pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
 pub use eval::revolve_to_plane_point;
 pub use eval::same_extrude_from_face;
+pub use eval::same_loft_sections;
 pub use eval::saved_edge_path_names;
 pub use eval::second_side;
 pub use eval::select_profiles;
@@ -410,6 +427,7 @@ pub use eval::through_all_side;
 pub use eval::to_end_is_flat;
 pub use eval::to_object_body;
 pub use eval::trusted_edge_name;
+pub use eval::turned_axis_line;
 pub use eval::turned_profile_frame;
 pub use eval::with_placed_copies;
 pub use eval::world_axis_in_plane;
@@ -423,12 +441,14 @@ pub use eval::{BlendPick, blend_picks};
 pub use eval::{HOLE_ALLOWANCE_MODELLED, HoleDrilled, hole_bolt_follows, hole_recess_text};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
 pub use eval::{LooseLettersText, loose_letters_parts};
+pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_within};
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
+pub use eval::{ThreadStartAsk, thread_start_in};
+pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size, records_kept_piece};
-pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{patch_picks_kept, picks_to_keep, surface_edge_picks};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
@@ -436,7 +456,8 @@ pub use eval::{refined_symmetric_uses_half_walls, trying_faces_for};
 pub use eval::{sheet_walls, sheet_walls_in_use};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
-pub use lineage::SplitBody;
+pub use features::Features;
+pub use lineage::{SplitBody, forget_split_pick, split_pick_unrecorded};
 pub use name_lookup::pick_reach;
 pub use names::BodyName;
 pub use names::FeatureId;
@@ -506,6 +527,11 @@ pub enum DocError {
     /// more: the sketch fails, naming them as the user sees them. `feature` as for `Reselect`.
     #[error("{}", lost_projections_message(feature, links))]
     LostProjections { feature: String, links: Vec<LostProjection> },
+    /// A reference names a feature that was deleted: a `what` (say "construction point"), called
+    /// `name` when it was deleted (#28953). The feature using it fails, and another `pick` (say
+    /// "point") takes its place: no move in the timeline brings it back.
+    #[error("the {what} `{name}` was deleted; pick another {pick}")]
+    Deleted { what: &'static str, name: String, pick: &'static str },
     /// A loft connector's point on a section names a curve or an edge the section no longer has
     /// (deleted, or no longer part of the section): the loft fails rather than drop the
     /// connector, and the user moves or removes it (#16528). `connector` and `section` count from
@@ -764,6 +790,26 @@ pub fn reselect_parts(text: &str) -> Option<(&str, &str)> {
 /// The description of what is gone in a [`DocError::Reselect`] message, where it has one.
 pub fn reselect_lost(text: &str) -> Option<&str> {
     read_reselect(text)?.2
+}
+
+const MAKER: &str = ": it uses a face or edge made by `";
+const MAKER_FAILED: &str = "`, which failed; fix `";
+const MAKER_FIRST: &str = "` first, the pick is kept";
+
+/// What a feature says whose pick is on a face of the feature `maker`, where that one failed itself:
+/// said in place of a [`DocError::Reselect`], as picking again can't help until `maker` builds.
+pub fn maker_failed_message(feature: &str, maker: &str) -> String {
+    format!("{feature}{MAKER}{maker}{MAKER_FAILED}{maker}{MAKER_FIRST}")
+}
+
+/// The feature and the failed one of a [`maker_failed_message`], read back from its text: `None` for
+/// any other message.
+pub fn maker_failed_parts(text: &str) -> Option<(&str, &str)> {
+    let (feature, rest) = text.split_once(MAKER)?;
+    // The maker's name stands there twice, and may hold any words.
+    let names = rest.strip_suffix(MAKER_FIRST)?;
+    let maker = names.get(..names.len().checked_sub(MAKER_FAILED.len())? / 2)?;
+    (names.strip_prefix(maker)?.strip_prefix(MAKER_FAILED)? == maker).then_some((feature, maker))
 }
 
 const LOST_ONE: &str = " is lost; delete the projection or project it again";

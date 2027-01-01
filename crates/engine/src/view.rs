@@ -1203,6 +1203,8 @@ impl<'a> SketchPointVisibility<'a> {
             let interior = curve.kind.point_ids().into_iter().filter(|i| ends.is_none_or(|(a, b)| *i != a && *i != b));
             hidden.extend(interior.filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         }
+        // A lead-in round's helper points lie off it, beside and at the corner it rounds.
+        hidden.extend(sk.lead_in_own_points().into_iter().filter_map(|i| sk.points.get(i).map(|p| p.id.as_str())));
         // The points of a projected curve that pieces were cut from (#8979), where no other curve
         // uses them: the trimmed-away end of a projected edge is not there to snap to.
         let sources = sk.cut_sources();
@@ -1408,7 +1410,7 @@ pub fn scene_with_palette(
     sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, Guides::default(), sampler, p, false, None)
+    build_scene(s, cam, section, Guides::default(), sampler, p, false, SceneScope::Shown)
 }
 
 /// [`scene_with_palette`] with the ground grid and the origin's axes shown or left out.
@@ -1420,7 +1422,7 @@ pub fn scene_with_palette_and_guides(
     p: &Palette,
     guides: Guides,
 ) -> Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, false, None)
+    build_scene(s, cam, section, guides, sampler, p, false, SceneScope::Shown)
 }
 
 /// A picture of the view with cosmetic thread markings explicitly enabled or disabled.
@@ -1434,7 +1436,7 @@ pub fn scene_with_thread_markings(
     guides: Guides,
     cosmetic_threads: bool,
 ) -> crate::Result<Scene> {
-    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, None)
+    build_scene(s, cam, section, guides, sampler, p, cosmetic_threads, SceneScope::Shown)
 }
 
 /// An occurrence path tracked by a GPU motion-table slot during animation export.
@@ -1458,7 +1460,7 @@ pub fn scene_with_motion_slots(
     guides: Guides,
 ) -> Result<(Scene, Option<Vec<TrackedOccurrence>>)> {
     let mut tracked = None;
-    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, Some(&mut tracked))?;
+    let scene = build_scene(s, cam, section, guides, world_curve_parts, p, false, SceneScope::Track(&mut tracked))?;
     Ok((scene, tracked))
 }
 
@@ -1536,6 +1538,28 @@ pub(crate) fn picture_mesh(body: &solidcraft_doc::ModelBody) -> Result<Arc<solid
     body.try_mesh().map_err(|e| EngineError::Other(tessellation_error(body, &e)))
 }
 
+/// The selected bodies in their placed positions, without highlights, sketches, guides or
+/// other objects. A Browser pick may itself be hidden in the main view. The camera fits
+/// exactly the same bodies that are drawn, independently of visibility and isolation.
+pub fn selection_scene(s: &Session, cam: &mut Camera, bodies: &[String], palette: &Palette) -> Result<Scene> {
+    let names: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let world = s.world_state()?;
+    let selected: Vec<_> = world.bodies.iter().filter(|body| names.contains(body.name.as_str())).collect();
+    warm_visible_meshes(&selected);
+    let bounds = selected.iter().fold(Aabb3::EMPTY, |bounds, body| bounds.union(&body.mesh_bounds()));
+    if !cam.fit_aspect(&crate::render::view_bounds(&bounds), 1.0) {
+        return Err(crate::params::bad("tab.view.preview_selection", "nothing to frame"));
+    }
+    let guides = Guides { grid: false, axes: false, ..Default::default() };
+    build_scene(s, cam, &[], guides, world_curve_parts, palette, true, SceneScope::Preview { names, bounds })
+}
+
+enum SceneScope<'a> {
+    Shown,
+    Track(&'a mut Option<Vec<TrackedOccurrence>>),
+    Preview { names: std::collections::HashSet<&'a str>, bounds: Aabb3 },
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1544,13 +1568,18 @@ fn build_scene(
     mut sampler: impl FnMut(&Sketch, usize, &Plane) -> Vec<Vec<Vec3>>,
     p: &Palette,
     cosmetic_threads: bool,
-    tracked_out: Option<&mut Option<Vec<TrackedOccurrence>>>,
+    scope: SceneScope<'_>,
 ) -> Result<Scene> {
+    let (preview, tracked_out) = match scope {
+        SceneScope::Shown => (None, None),
+        SceneScope::Track(out) => (None, Some(out)),
+        SceneScope::Preview { names, bounds } => (Some((names, bounds)), None),
+    };
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
     let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
     // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
-    let st = s.drawn_world_state()?;
+    let st = if preview.is_some() { s.world_state()? } else { s.drawn_world_state()? };
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1561,10 +1590,13 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
+        analysis: if preview.is_some() { None } else { s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }) },
         ..Default::default()
     };
-    let b = bounds(s)?;
+    let b = match &preview {
+        Some((_, b)) => *b,
+        None => bounds(s)?,
+    };
     sc.radius = (b.diagonal() * 0.5).max(cam.half_height()).max(10.0) + b.center().dist(cam.target);
     // Grid on the ground plane (XY with Z up, XZ with Y up), drawn under the model as in the viewport.
     if guides.grid {
@@ -1638,8 +1670,8 @@ fn build_scene(
             });
         }
     }
-    let selected_occurrences: Vec<String> = s
-        .selection
+    let selection: &[Sel] = if preview.is_some() { &[] } else { &s.selection };
+    let selected_occurrences: Vec<String> = selection
         .iter()
         .filter_map(|x| match x {
             Sel::Occurrence { path } => s.occurrence_bodies(path, true).ok(),
@@ -1659,7 +1691,10 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
+    let visible_with_idx: Vec<_> = match &preview {
+        Some((names, _)) => st.bodies.iter().enumerate().filter(|(_, body)| names.contains(body.name.as_str())).collect(),
+        None => visible_body_meshes(s, &st).collect(),
+    };
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
@@ -1689,8 +1724,8 @@ fn build_scene(
             0
         };
         // How much of its opacity the body is shown with.
-        let shown = s.display_opacity(&body.name) as f32;
-        let selected = selected_occurrences.contains(&body.name) || s.selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
+        let shown = if preview.is_some() { 1.0 } else { s.display_opacity(&body.name) as f32 };
+        let selected = selected_occurrences.contains(&body.name) || selection.iter().any(|x| matches!(x, Sel::Body { name } if *name == body.name));
         let mesh = picture_mesh(body)?;
         // The body's appearance (or imported colour) and faces with looks of their own, as in
         // the viewport.
@@ -1817,6 +1852,9 @@ fn build_scene(
                 m.hatch = hatch;
             }
         }
+    }
+    if preview.is_some() {
+        return Ok(sc);
     }
     // Isocurve Analysis: the isoparametric curves of each face it shows, on the faces.
     for line in s.isocurve_lines(solidcraft_doc::display_quality::current()).iter().flat_map(|lines| lines.iter()) {
@@ -2215,7 +2253,6 @@ pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
 }
 
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
-    let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
@@ -2224,9 +2261,12 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
-    if placement_hidden || s.sketch_hidden(id, path) {
-        return false;
-    }
+    !placement_hidden && !s.sketch_hidden(id, path) && sketch_drawn_unless_hidden(s, id)
+}
+
+/// Is a sketch drawn where nothing hides it: shown on its own, used by no feature, or just before
+/// the history marker?
+pub(crate) fn sketch_drawn_unless_hidden(s: &Session, id: u64) -> bool {
     if s.doc
         .marker
         .and_then(|position| position.checked_sub(1))
@@ -2235,7 +2275,7 @@ fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     {
         return true;
     }
-    v.shown_sketches.contains(&id) || !sketch_consumed(s, id)
+    s.visibility.shown_sketches.contains(&id) || !sketch_consumed(s, id)
 }
 
 /// Is a sketch used by a later feature? A sheet metal base or contour flange, or a perforation's
@@ -2368,9 +2408,11 @@ fn plane_face_anchor<'a>(
     use solidcraft_doc::PlaneRef;
     match plane {
         PlaneRef::Face { anchor, .. } => anchor.as_deref(),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            plane_face_anchor(doc, base, depth + 1)
-        }
+        PlaneRef::Offset { base, .. }
+        | PlaneRef::Attached { base, .. }
+        | PlaneRef::ThroughPoint { base, .. }
+        | PlaneRef::AtAngle { base, .. }
+        | PlaneRef::Flipped { base, .. } => plane_face_anchor(doc, base, depth + 1),
         PlaneRef::Construction { feature, .. } if depth < 32 => match &doc.feature(feature.0)?.kind {
             solidcraft_doc::FeatureKind::ConstructionPlane { plane } => plane_face_anchor(doc, plane, depth + 1),
             _ => None,

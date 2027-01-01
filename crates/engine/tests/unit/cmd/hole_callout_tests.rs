@@ -655,6 +655,23 @@ fn a_tapped_holes_class_and_left_hand_are_in_its_callout() {
     assert_eq!(lines(&callout(&mut s, "UL")), ["1/4-20 UNC-2B-LH ↧ 15.00"]);
 }
 
+/// A G or Rp tapped hole in its one tolerance, which ISO 228-1 and ISO 7-1 give an internal thread
+/// with no class letter and the hole takes as `thread_class` `internal`: the callout keeps the
+/// feature's class but writes the size alone, as the standards designate such a thread (`G 1/4`),
+/// then `-LH` for a left-hand one.
+#[test]
+fn a_tapped_holes_class_with_no_letter_is_not_written_in_its_callout() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 20], "thread": "G 1/4", "thread_class": "internal", "depth": 15, "name": "G"}));
+    let g = callout(&mut s, "G");
+    assert_eq!((&g["callout"]["thread"], &g["callout"]["thread_class"]), (&json!("G 1/4"), &json!("internal")), "{g}");
+    assert_eq!(lines(&g), ["G 1/4 ↧ 15.00"]);
+    let rp = json!({"position": [45, 15, 20], "thread": "Rp 1/4", "thread_class": "internal", "hand": "left", "depth": 15, "name": "Rp"});
+    run(&mut s, "solid.hole", rp);
+    assert_eq!(lines(&callout(&mut s, "Rp")), ["Rp 1/4-LH ↧ 15.00"]);
+}
+
 /// BTUSALLC/solidcraft issue 20: a thread by its standard designation however it was typed (ISO
 /// 965-1 writes `M8x1`, and a coarse thread without its pitch, `M8`); a countersink's angle in
 /// degrees with decimals of its own, not the lengths'; a small hole never reads 0.
@@ -1042,6 +1059,41 @@ fn a_hole_whose_body_a_pattern_copies_is_not_supported_yet() {
     let c = callout(&mut s, "H");
     assert_eq!(c["status"], "failed", "{c}");
     assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("pattern or mirror")), "{c}");
+}
+
+/// A Pattern of picked faces copies the hole's shape without naming the copies after the hole,
+/// so they can't be counted: the callout says so rather than reading as one hole.
+#[test]
+fn a_hole_whose_faces_a_pattern_copies_is_not_supported_yet() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    // Another hole, its faces not picked: it still reads.
+    run(&mut s, "solid.hole", json!({"position": [30, 15, 8], "diameter": 4, "name": "Other"}));
+    let wall = json!([[-37, 15, 4]]);
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": wall, "dir1": [1, 0, 0], "count1": 3, "spacing1": 20}));
+    assert!(!solid_at(&s, -20.0, 15.0, 4.0) && !solid_at(&s, 0.0, 15.0, 4.0));
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.starts_with("not supported yet") && r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
+    run(&mut s, "timeline.suppress", json!({"feature": "RectangularPattern1", "suppressed": true}));
+    assert_eq!(callout(&mut s, "H")["status"], "resolved");
+}
+
+/// A hole moved after the pattern takes its wall away from the saved pick, which then lies
+/// nearer the plate's top: the check asks where the pattern itself put the pick.
+#[test]
+fn a_face_pattern_of_a_moved_hole_still_reads_as_copying_it() {
+    let mut s = crate::session();
+    plate_with_hole(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [40, 15, 8], "diameter": 4, "name": "Other"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"faces": [[-37, 15, 4]], "dir1": [1, 0, 0], "count1": 3, "spacing1": 25}));
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"position": [-25, 15, 8]}}));
+    assert!(!solid_at(&s, 0.0, 15.0, 4.0) && !solid_at(&s, 25.0, 15.0, 4.0), "the copies move too");
+    let c = callout(&mut s, "H");
+    assert_eq!(c["status"], "failed", "{c}");
+    assert!(c["reason"].as_str().is_some_and(|r| r.contains("picked faces")), "{c}");
+    assert_eq!(lines(&callout(&mut s, "Other")), ["⌀4.00 THRU"]);
 }
 
 #[test]

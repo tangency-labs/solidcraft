@@ -10,6 +10,7 @@ use solidcraft_doc::drawing::auto_marks::{
     CircularEdge, LineCandidate, MAX_GROUP_EDGES, MarkCandidate, arc_candidates, axis_lines, bolt_circles, circles_across, circular_edges,
     grid_lines, group_candidates, hole_marks, resolve_exclusions,
 };
+use solidcraft_doc::drawing::centre_circle::CentreCircle;
 use solidcraft_doc::drawing::centre_line::ENDS;
 use solidcraft_doc::drawing::centre_mark::{ARMS, CentreStyle};
 use solidcraft_doc::drawing::dimension::ModelEdge;
@@ -224,8 +225,7 @@ pub(super) fn centre_groups(
                             let paper = |p| frame.to_paper(p) + *at;
                             let scale = frame.scale().factor();
                             let holes: Vec<_> = round.holes.iter().map(|(centre, radius)| (paper(*centre), radius * scale)).collect();
-                            circle_group(circle.id, paper(round.centre), round.radius_mm * scale, &holes, circle.overshoot_mm, line_group, iso)
-                                .map_err(|e| e.to_string())
+                            circle_group(circle, paper(round.centre), round.radius_mm * scale, &holes, line_group, iso).map_err(|e| e.to_string())
                         }
                         None => Err(missing(found.status.clone())),
                     },
@@ -719,12 +719,50 @@ fn group_ends(
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }
 
+/// The strokes `mark`'s group draws before gaps are cut, when each is one straight piece.
+fn straight(mark: &Mark) -> Option<Vec<(Vec2, Vec2)>> {
+    use solidcraft_kernel::api::record::Seg2;
+    let line = |item: &Item| match item {
+        Item::Stroke { path, .. } => match path.as_slice() {
+            [Seg2::Line { a, b }] => Some((*a, *b)),
+            _ => None,
+        },
+        _ => None,
+    };
+    mark.group.as_ref()?.items.iter().map(line).collect()
+}
+
+/// The four arms of a centre mark drawn as `lines` ([`straight`]), in [`ARMS`] order: the outer end of
+/// each, then the end it is drawn from. None for a mark not drawn whole.
+fn arms(lines: &[(Vec2, Vec2)]) -> Option<[(Vec2, Vec2); 4]> {
+    match *lines {
+        // The cross: from the -x end to the +x end, then from -y to +y ([`drawing_centre_mark::strokes_ends`]).
+        [(nx, px), (ny, py)] => Some([(px, nx), (py, ny), (nx, px), (ny, py)]),
+        // A cross with a gap: its four arms first, each from its inner end out to the end a grip drags,
+        // then its small cross if it has one ([`drawing_centre_mark::styled_strokes`]).
+        [(px_in, px), (py_in, py), (nx_in, nx), (ny_in, ny), ref small @ ..] if matches!(small.len(), 0 | 2) => {
+            Some([(px, px_in), (py, py_in), (nx, nx_in), (ny, ny_in)])
+        }
+        _ => None,
+    }
+}
+
+/// Where the arms of a centre mark, manual or automatic, cross: the middle of what it marks, however
+/// long each arm is, with a gap or without, and turned along an edge or not. None for any other
+/// annotation, and for a mark not drawn whole.
+pub(super) fn middle(mark: &Mark) -> Option<Vec2> {
+    if mark.kind != ObjectKind::CentreMark {
+        return None;
+    }
+    let [(px, _), (py, _), (nx, _), (ny, _)] = arms(&straight(mark)?)?;
+    cad_geom::line_pair::crossing([nx, px], [ny, py], solidcraft_geom::LINEAR_TOL).ok()
+}
+
 /// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
 /// before gaps are cut, in its record's order: for the grips that drag them on the sheet. For a
 /// pitch circle, the ways of its radial lines instead, in its holes' order. None for an automatic
 /// mark or a GD&T frame, and for one not drawn whole (a detail window cut).
 pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
-    use solidcraft_kernel::api::record::Seg2;
     if mark.object == mark.view {
         return None;
     }
@@ -745,32 +783,10 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
         let rays = items.iter().filter(|item| arc_centre(item).is_none()).map(way).collect::<Option<_>>()?;
         return Some(CentreState { object: mark.object, kind: mark.kind, ends: Vec::new(), rays });
     }
-    let lines: Vec<(Vec2, Vec2)> = mark
-        .group
-        .as_ref()?
-        .items
-        .iter()
-        .map(|item| match item {
-            Item::Stroke { path, .. } => match path.as_slice() {
-                [Seg2::Line { a, b }] => Some((*a, *b)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let lines = straight(mark)?;
     let end = |key, end_mm, from_mm| CentreEnd { key, end_mm, from_mm };
     let ends = match (mark.kind, lines.as_slice()) {
-        // The cross: from the -x end to the +x end, then from -y to +y ([`drawing_centre_mark::strokes_ends`]).
-        (ObjectKind::CentreMark, &[(nx, px), (ny, py)]) => {
-            let [plus_x, plus_y, minus_x, minus_y] = ARMS;
-            vec![end(plus_x, px, nx), end(plus_y, py, ny), end(minus_x, nx, px), end(minus_y, ny, py)]
-        }
-        // A cross with a gap: its four arms first, in [`ARMS`] order, each from its inner end out to
-        // the end a grip drags, then its small cross if it has one ([`drawing_centre_mark::styled_strokes`]).
-        (ObjectKind::CentreMark, &[(px_in, px), (py_in, py), (nx_in, nx), (ny_in, ny), ref small @ ..]) if matches!(small.len(), 0 | 2) => {
-            let [plus_x, plus_y, minus_x, minus_y] = ARMS;
-            vec![end(plus_x, px, px_in), end(plus_y, py, py_in), end(minus_x, nx, nx_in), end(minus_y, ny, ny_in)]
-        }
+        (ObjectKind::CentreMark, lines) => ARMS.into_iter().zip(arms(lines)?).map(|(key, (end_mm, from_mm))| end(key, end_mm, from_mm)).collect(),
         (ObjectKind::CentreLine, &[(a, b)]) => {
             let [past_a, past_b] = ENDS;
             vec![end(past_a, a, b), end(past_b, b, a)]
@@ -781,10 +797,14 @@ pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
 }
 
 /// A pitch circle on paper ([`drawing_centre_mark::pitch_circle`]): its two halves chain-dashed as
-/// a bolt circle's are, and a centre line through each hole. Points and radii are paper mm.
-fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overshoot: f64, line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
+/// a bolt circle's are, and a centre line through each hole, from the circle's centre when `circle`
+/// says so. Points and radii are paper mm.
+fn circle_group(circle: &CentreCircle, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], line_group: impl Into<Pens>, iso: bool) -> Result<Group> {
     let pens = line_group.into();
-    let (halves, lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, overshoot).map_err(|e| bad(CMD, e.to_string()))?;
+    let (halves, mut lines) = drawing_centre_mark::pitch_circle(centre, radius, holes, circle.overshoot_mm).map_err(|e| bad(CMD, e.to_string()))?;
+    if circle.from_centre {
+        drawing_centre_mark::start_at(centre, &mut lines);
+    }
     let (d, line_group) = (pens.width_mm(Pen::Centre), pens.group);
     let round = halves.map(|half| Item::Stroke {
         path: vec![half],
@@ -793,7 +813,7 @@ fn circle_group(id: u64, centre: Vec2, radius: f64, holes: &[(Vec2, f64)], overs
         pattern: Some(chain(radius * std::f64::consts::PI, line_group, iso)),
     });
     let items = round.into_iter().chain(lines.into_iter().map(|line| stroke(line, pens, iso))).collect();
-    Ok(Group { object: id, kind: ObjectKind::CentreLine, items })
+    Ok(Group { object: circle.id, kind: ObjectKind::CentreLine, items })
 }
 
 /// The pitch circle of a bolt pattern as a chain-dashed stroke of two half circles, `radius`
