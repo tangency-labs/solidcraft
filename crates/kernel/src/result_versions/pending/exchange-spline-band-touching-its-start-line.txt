@@ -1,0 +1,1 @@
+exchange: keep a closed spline wall one face where a notch edge or a hole only touches its start line, by starting the wall's surface on a line both rims cross once (#43429)
