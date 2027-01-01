@@ -3028,10 +3028,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let mut unclassified = [None; 2];
         let mut short_at_same_vertex = false;
         let ends = [
-            (&ivl.start, ivl.interval.min(), false, &ivl.end),
-            (&ivl.end, ivl.interval.max(), true, &ivl.start),
+            (&ivl.start, ivl.interval.min(), &ivl.end),
+            (&ivl.end, ivl.interval.max(), &ivl.start),
         ];
-        for ((end, t, at_max, opposite), flag) in ends.into_iter().zip(unclassified.iter_mut()) {
+        for ((end, t, opposite), flag) in ends.into_iter().zip(unclassified.iter_mut()) {
             let on_edge = (end.point_class() == PointClassType::Edge && end.object() == Some(edge))
                 || (end.point_class() == PointClassType::Vertex
                     && end.object().is_some()
@@ -3053,11 +3053,10 @@ impl<O: ClassObject> CurveClassification<O> {
             if d.is_nan() || d >= xsect_tol_3d {
                 return Ok(None);
             }
-            let at_curve_end = if at_max {
-                index + 1 == self.size()
-            } else {
-                index == 0
-            };
+            // The stub is the whole curve. The first or last piece of a longer one is part of a
+            // cut that runs on across the face, and stays one: rounds that cross close to a
+            // chamfer's edge leave their vertex along the edge like that.
+            let whole_curve = self.size() == 1;
             let opposite_v = classified_edge_vertex(opposite);
             for v in [start_v, end_v].into_iter().flatten() {
                 let gap = topo_vertex::point(eb, v)?.distance(p);
@@ -3066,7 +3065,7 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
                 if gap <= xsect_tol_3d {
                     let same_vertex_stub =
-                        start_v != end_v && at_curve_end && opposite_v == Some(v) && d < gap;
+                        start_v != end_v && whole_curve && opposite_v == Some(v) && d < gap;
                     if !same_vertex_stub {
                         return Ok(None);
                     }
@@ -6646,6 +6645,39 @@ mod tests {
             assert_eq!(ivl.start.point_class(), PointClassType::Unknown, "{from:?}");
             assert_eq!(k.work_counters.curved_edge_runs(), 0, "{from:?}");
         }
+    }
+
+    #[test]
+    fn a_short_tangent_piece_of_a_longer_curve_is_left_alone() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        // Same 5e-6 tangent piece leaving vertex (1, 0, 1), but split into two intervals so
+        // it is an end piece of a longer curve (`size() > 1`) rather than the whole curve.
+        // Putting that end piece on the edge would leave the continuing cut open.
+        let len = 5e-6;
+        let pw = vec![
+            CPoint::new(1.0 - len, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - 2.0 * len / 3.0, 1e-11, 1.0, NOW),
+            CPoint::new(1.0 - len / 3.0, 0.0, 1.0, NOW),
+            CPoint::new(1.0, 0.0, 1.0, NOW),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let bezier =
+            BSplineCurve::from_nurb(NurbCurve::new(pw, 3, knots).expect("curve"), 3, false);
+        let (k, geo, mut cc, _) = along_top_edge_by(Curve::from(bezier));
+        let end_pt = cc.at(0).expect("interval").end;
+        cc.set_size(&k, 2).expect("size");
+        cc.at_mut(0).expect("i0").interval = Extent1d::from_min_max(0.0, 0.5);
+        let i1 = cc.at_mut(1).expect("i1");
+        i1.interval = Extent1d::from_min_max(0.5, 1.0);
+        i1.end = end_pt;
+        assert_eq!(cc.size(), 2);
+        cc.classify_edge_interval(&k, &geo, 1).expect("classify");
+        let ivl = cc.at(1).expect("interval");
+        assert_eq!(ivl.mid.point_class(), PointClassType::Unknown);
+        assert_eq!(ivl.start.point_class(), PointClassType::Unknown);
+        assert_eq!(k.work_counters.curved_edge_runs(), 0);
     }
 
     /// The cubic Bézier from (0.5, y0, 1) to the corner (1, 0, 1) whose control points lie at
