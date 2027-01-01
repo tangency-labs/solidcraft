@@ -1211,7 +1211,7 @@ fn random_see_through_triangles_match_their_layers_sorted_by_depth() {
         meshes.reverse();
         assert_eq!(draw(&meshes, tiles(width, height, 3, 4)), rows);
         let mut compared = 0;
-        for (i, pixel) in rows.chunks_exact(4).enumerate() {
+        for (i, pixel) in rows.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = ((i as u32 % width) as f64, (i as u32 / width) as f64);
             let mut over = Vec::new();
             let mut clear_cut = true;
@@ -1272,7 +1272,7 @@ fn a_picture_of_crossing_layers_larger_than_the_work_memory_is_in_depth_order_th
         picture(scene(meshes.clone()), PictureRequest { projection, tiles, supersample: Supersample::One, roles, background: BLACK })
     };
     let rows = draw(tiles(width, height, 1, 1));
-    for (i, pixel) in rows.chunks_exact(4).enumerate() {
+    for (i, pixel) in rows.as_chunks::<4>().0.iter().enumerate() {
         let (x, y) = (f64::from(i as u32 % width), f64::from(i as u32 / width));
         let mut over = [(1000.0 + x, [1.0, 0.0]), (2249.5 - 4.0 * y, [0.0; 2]), (1699.0 - x, [0.0, 1.0])];
         over.sort_by(|p, q| q.0.total_cmp(&p.0));
