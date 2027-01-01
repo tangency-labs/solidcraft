@@ -711,3 +711,45 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
         8,
     );
 }
+
+/// #42739: the shell tags each offset face whose source is a surface of revolution with its sources
+/// for the axis check after the merge, and removes the tags as the merge returns: no face of the
+/// shelled body carries one. A barrel, its side the cubic Bézier (5, 0), (7, 10/3), (7, 20/3),
+/// (5, 10) revolved about z, shelled 1 with its top open.
+#[test]
+fn a_shelled_barrel_keeps_no_revolved_source_tag() {
+    use solidcore::error::EntityRef;
+    use solidcore::geom::attribute::ids;
+    use solidcore_ops::sweep::revolve;
+
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let side = Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [5.0, 0.0, 0.0, 1.0],
+            [7.0, 0.0, 10.0 / 3.0, 1.0],
+            [7.0, 0.0, 20.0 / 3.0, 1.0],
+            [5.0, 0.0, 10.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = [
+        line([0.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+        side,
+        line([5.0, 0.0, 10.0], [0.0, 0.0, 10.0]),
+        line([0.0, 0.0, 10.0], [0.0, 0.0, 0.0]),
+    ];
+    let b = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+    let order = b.own_order();
+    let top = face_at_z(&b, &order, 10.0);
+    shell(&b, &order, &[top], -1.0).unwrap();
+    let brep = b.lock();
+    for &f in brep.face_list() {
+        assert!(
+            brep.entity_attributes(EntityRef::Face(f))
+                .into_iter()
+                .all(|(_, a)| a.attribute_id() != ids::OFFSET_REVOLVED_SOURCE),
+            "face {f:?} keeps a revolved-source tag"
+        );
+    }
+}
