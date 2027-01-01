@@ -10058,6 +10058,9 @@ mod view_key_tests {
         let after = h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll;
         assert!(((before - after).to_degrees().rem_euclid(360.0) - 15.0).abs() < 1e-6);
         assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "the Line tool is still there");
+        h.app.start("view.level");
+        assert_eq!(h.app.cam_anim.map_or(h.app.cam, |a| a.end()).roll, 0.0);
+        assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line"), "Level View leaves it too");
     }
 
     /// #43604: a roll during a glide goes on from where the glide ends, with the zoom made
