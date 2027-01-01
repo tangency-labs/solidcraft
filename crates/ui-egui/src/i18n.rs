@@ -974,6 +974,7 @@ impl LocaleNames for Locale {
             "diagnostic.blend_open_rim",
             "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
+            "diagnostic.shaft_spline_foot_step",
             "diagnostic.step_pmi_zero_length",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",
