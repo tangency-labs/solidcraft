@@ -8,9 +8,10 @@ use scx_num::frame::Sense;
 use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
+use solidcraft_kernel_api::neutral::Model;
 use solidcraft_kernel_api::{
-    BackendError, BackendId, Exported, HeldBody, HeldCurve, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology,
-    NeutralBody, Note, StoredBody,
+    BackendError, BackendId, DefinitionKind, Exported, HeldBody, HeldCurve, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell,
+    HeldTopology, Item, NeutralBody, NotKept, NotKeptReason, Note, StoredBody,
 };
 
 use crate::call::with_cx;
@@ -190,14 +191,13 @@ impl ScxBody {
     fn write_neutral(&self) -> Result<NeutralBody, BackendError> {
         let what = "write in the neutral model";
         let written = with_cx(what, &Document::default(), |cx| scx_cadir::write(&self.body, cx).map_err(|e| sorted(what, e.kind(), e.name())))?;
-        // No body made here has a surface the model holds only as a net. One that does must name it
-        // (`NeutralBody::not_kept`), so until that is written it is refused, never passed on in silence.
-        if !written.approximations.is_empty() {
-            return Err(not_asked(what, "the neutral model holds a surface of the body only as its net"));
-        }
-        let faces = written.faces.iter().map(|(f, name)| Ok((self.ids.face(*f)?, name.clone()))).collect::<Result<_, BackendError>>()?;
+        let faces = written.faces.iter().map(|(f, name)| Ok((self.ids.face(*f)?, name.clone()))).collect::<Result<Vec<_>, BackendError>>()?;
+        let nets =
+            written.approximations.iter().map(|a| Ok((self.ids.face(a.face)?, definition(a.of)?))).collect::<Result<Vec<_>, BackendError>>()?;
         let edges = written.edges.iter().map(|(e, name)| Ok((self.ids.edge(*e)?, name.clone()))).collect::<Result<_, BackendError>>()?;
-        Ok(NeutralBody { model: written.into_parts().0, faces, edges, not_kept: Vec::new() })
+        let model = written.into_parts().0;
+        let not_kept = not_carried(&model, &faces, &nets);
+        Ok(NeutralBody { model, faces, edges, not_kept })
     }
 
     fn placed(&self, by: &Affine) -> Result<ScxBody, BackendError> {
@@ -212,6 +212,30 @@ impl ScxBody {
         }
         Ok(moved)
     }
+}
+
+/// What a surface the neutral model holds only as its net is in scx. Refused where the interface has no
+/// name for it: it must not pass unsaid.
+fn definition(of: scx_cadir::Source) -> Result<DefinitionKind, BackendError> {
+    use scx_cadir::Source;
+    Ok(match of {
+        Source::Revolution => DefinitionKind::Revolution,
+        Source::Extrusion => DefinitionKind::Extrusion,
+        Source::Sweep => DefinitionKind::ScrewWall,
+        Source::Blend => DefinitionKind::Blend,
+        Source::Offset => DefinitionKind::Offset,
+        _ => return Err(not_asked("write in the neutral model", "the neutral model holds a surface of the body only as its net")),
+    })
+}
+
+/// Every face on a surface that crossed as a net: `nets` names the first face of each such surface.
+fn not_carried(model: &Model, faces: &[(u64, String)], nets: &[(u64, DefinitionKind)]) -> Vec<NotKept> {
+    let surface: HashMap<&str, &str> = model.faces.iter().map(|f| (f.id.as_str(), f.surface.as_str())).collect();
+    let names: HashMap<u64, &str> = faces.iter().map(|(id, name)| (*id, name.as_str())).collect();
+    let on = |name: &str| surface.get(name).copied();
+    let kinds: HashMap<&str, DefinitionKind> = nets.iter().filter_map(|(id, kind)| Some((on(names.get(id)?)?, *kind))).collect();
+    let lost = |(id, name): &(u64, String)| Some(NotKept { item: Item::Face(*id), kind: *kinds.get(on(name)?)?, reason: NotKeptReason::NotCarried });
+    faces.iter().filter_map(lost).collect()
 }
 
 impl HeldBody for ScxBody {
