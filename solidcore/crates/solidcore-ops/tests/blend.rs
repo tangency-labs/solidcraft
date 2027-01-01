@@ -49039,9 +49039,9 @@ mod round_into_wall {
     }
 
     /// A round of 4 of the step's top edge beside an arm, and of the upright edge at the step's end
-    /// with it, 6 or 10 from the arm. That one's round stays 2 and more clear of the arm, so the
-    /// arm's side still cuts the top edge's round off alone: 126.82 and 120.24 with the edge beyond
-    /// the arm.
+    /// with it, 4, 6 or 10 from the arm. That one's round stays 2 and more clear of the arm, or 4
+    /// away ends at its side, so the arm's side still cuts the top edge's round off alone: 133.40,
+    /// 126.82 and 120.24 with the edge beyond the arm.
     ///
     /// By hand: along the top edge as for
     /// [`a_round_larger_than_its_step_ends_at_an_arm_level_with_the_step`], and of the upright
@@ -49061,7 +49061,7 @@ mod round_into_wall {
             .sum::<f64>()
             * 4.0
             / f64::from(steps);
-        for (from, to) in [(30.0, 34.0), (24.0, 30.0)] {
+        for (from, to) in [(30.0, 34.0), (24.0, 30.0), (34.0, 36.0)] {
             let at = format!("the arm from {from} to {to}");
             let b = step_behind_arms(&[[from, to]], false);
             let before = volume(&b);

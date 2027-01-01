@@ -1523,7 +1523,9 @@ fn come_past(
         at_feet.extend(ends(b, g)?.into_iter().flatten());
         walls.push((edge_point(k, b, g, 0.0)?, into));
     }
-    // the chords of the other picked edges, each with how far its blend can reach from it
+    let tolerance = vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0));
+    // the chords of the other picked edges, each with how far its blend can reach from it; one that
+    // only touches a wall does not come past it
     let mut chords = Vec::new();
     for &q in picked {
         let on_a_foot = ends(b, q)?.is_some_and(|at| at.iter().any(|v| at_feet.contains(v)));
@@ -1534,7 +1536,8 @@ fn come_past(
         if straight(k, b, q)? {
             let to = edge_point(k, b, q, 1.0)?;
             let on = (to - from).unitize()? * (REACH * size);
-            chords.push((from - on, to + on, size * contact(k, b, f, up, q)?));
+            let reach = size * contact(k, b, f, up, q)? - tolerance;
+            chords.push((from - on, to + on, reach));
             continue;
         }
         for i in 1..=SAMPLES {
