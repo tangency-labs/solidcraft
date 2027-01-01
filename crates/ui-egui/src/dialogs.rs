@@ -1236,9 +1236,10 @@ pub struct Dialog {
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
-    /// The profiles of that sketch before and after the last Invert Profiles: inverting again
-    /// while they are still picked gives the first ones back.
-    profile_inverted: Option<[Vec<usize>; 2]>,
+    /// The sketch of the last Invert Profiles and its profiles picked before and after: inverting
+    /// again while they are still picked gives the first ones back. Its own sketch, since a pick
+    /// in another one moves `profile_invert_sketch` there.
+    profile_inverted: Option<(u64, [Vec<usize>; 2])>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
@@ -5015,9 +5016,9 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
         picked
     };
     let selected = sorted(selected);
-    let again = d.profile_inverted.take().filter(|[_, after]| d.profile_invert_sketch == Some(sketch) && *after == selected);
+    let again = d.profile_inverted.take().filter(|(of, [_, after])| *of == sketch && *after == selected);
     let swapped = match again {
-        Some([before, _]) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
+        Some((_, [before, _])) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
         None => {
             let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
             if candidates.is_empty() {
@@ -5028,7 +5029,7 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     };
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
     input.items.extend(swapped.iter().map(|&index| Sel::Profile { sketch, index }));
-    d.profile_inverted = Some([selected, swapped]);
+    d.profile_inverted = Some((sketch, [selected, swapped]));
     d.profile_invert_sketch = Some(sketch);
     d.profile_selection_changed = true;
     d.active = 0;
