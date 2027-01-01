@@ -357,6 +357,9 @@ fn segments_share_span(a: Vec3, b: Vec3, c: Vec3, d: Vec3, tol: f64) -> bool {
 /// that corner: the same point, to the chart's rounding.
 const AT_CORNER: f64 = 1e-9;
 
+/// A bend beside an edge, as [`SurfaceSheet::bends_beside`] has it.
+type BendBeside = (f64, ((f64, f64), (bool, bool)), f64, (bool, bool));
+
 /// How far (mm) a bend's ends, worked out from its joint, may lie off the edge it stands on.
 const ON_EDGE: f64 = 1e-6;
 
@@ -982,21 +985,22 @@ impl SurfaceSheet {
     /// `b` are set back (`kept_ends`).
     fn bends_along(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = ((f64, f64), (bool, bool))> + '_ {
         let t = self.sheet.thickness;
-        self.bends_beside(i, a, b, d).filter(move |(off, _, _)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, _)| bend)
+        self.bends_beside(i, a, b, d).filter(move |(off, ..)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, ..)| bend)
     }
 
     /// The bends of panel `i` parallel to its edge `a`–`b` (way `d`) that leave the panel on the same
     /// side as that edge (so not one on the edge across it), on or off the edge's line: how far off
-    /// it each is, its stretch as [`SurfaceSheet::bends_along`] has it, and how far its panels'
-    /// sharp lies from its start.
-    fn bends_beside(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = (f64, ((f64, f64), (bool, bool)), f64)> + '_ {
+    /// it each is, its stretch as [`SurfaceSheet::bends_along`] has it, how far its panels' sharp
+    /// lies from its start, and whether the panel on its other side runs past its two ends.
+    fn bends_beside(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = BendBeside> + '_ {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
             let bend = match &joint.kind {
                 JointKind::Bend(bend) => Some((bend.length, (bend.radius + t) * (0.5 * bend.angle).tan())),
                 _ => None,
             };
-            [(&joint.a, 1.0), (&joint.b, -1.0)].into_iter().filter(move |(an, _)| an.panel == i).filter_map(move |(an, side)| {
+            let sides = [(&joint.a, &joint.b, 1.0), (&joint.b, &joint.a, -1.0)];
+            sides.into_iter().filter(move |(an, ..)| an.panel == i).filter_map(move |(an, other, side)| {
                 let (length, sharp) = bend?;
                 let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
                 let (oa, ob) = (off(a), off(b));
@@ -1005,11 +1009,17 @@ impl SurfaceSheet {
                 if (oa - ob).abs() > 1e-6 || side * an.dir.dot(d) > 0.0 {
                     return None;
                 }
+                let (mut before, mut after) = (false, false);
+                for s in self.sheet.panels.get(other.panel).into_iter().flat_map(|p| &p.region.outer.segs) {
+                    let along = (s.start() - other.origin).dot(other.dir);
+                    before |= along < -ON_EDGE;
+                    after |= along > length + ON_EDGE;
+                }
                 let at = |along: f64| (an.origin + an.dir * along - a).dot(d);
                 let kept = |end: bool| self.kept_ends.contains(&(j, end));
-                let (near, far) = ((at(0.0), kept(false)), (at(length), kept(true)));
+                let (near, far) = ((at(0.0), kept(false), before), (at(length), kept(true), after));
                 let (lo, hi) = if near.0 <= far.0 { (near, far) } else { (far, near) };
-                Some((oa, ((lo.0, hi.0), (lo.1, hi.1)), sharp))
+                Some((oa, ((lo.0, hi.0), (lo.1, hi.1)), sharp, (lo.2, hi.2)))
             })
         })
     }
@@ -1044,7 +1054,9 @@ impl SurfaceSheet {
     /// How far inside the whole edge it is a part of the free edge `edge` starts and ends, as
     /// [`FlangeEnds`] has the two ends. The whole edge runs on past a set-back flange that stands
     /// on it, also where that flange moved its stretch of the outline out or in, to the next
-    /// corner: so it is the same however the other flange is bent.
+    /// corner: so it is the same however the other flange is bent. An end that flange runs past
+    /// the end of its bend (an extension) is taken for a corner: on a stepped outline the next
+    /// edge begins there.
     pub(crate) fn inside_whole_edge(&self, edge: &FreeEdge) -> (f64, f64) {
         let (a, b) = (edge.a, edge.b);
         let (Some(d), Some(panel)) = ((b - a).normalized(), self.sheet.panels.get(edge.panel)) else { return (0.0, 0.0) };
@@ -1063,7 +1075,9 @@ impl SurfaceSheet {
             })
             .collect();
         on.extend(
-            self.bends_beside(edge.panel, a, b, d).filter(|(off, _, sharp)| off.abs() <= sharp + ON_EDGE).map(|(_, (at, kept), _)| (at, kept, false)),
+            self.bends_beside(edge.panel, a, b, d)
+                .filter(|(off, _, sharp, _)| off.abs() <= sharp + ON_EDGE)
+                .map(|(_, (at, kept), _, past)| (at, (kept.0 && !past.0, kept.1 && !past.1), false)),
         );
         // From the place `from` up, or down where the stretches are turned round.
         let end = |from: f64, up: bool| {

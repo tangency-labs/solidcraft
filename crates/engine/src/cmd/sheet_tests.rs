@@ -22564,6 +22564,18 @@ fn a_second_edge_flanges_set_back_says_where_it_is_measured_from() {
     run(&mut s, "sheet.flange", json!({"edges": [[70, 0, 2]], "height": 30, "end_setback": 110, "position": "inside", "name": "First"}));
     run(&mut s, "sheet.flange", json!({"edges": [[150, 0, 2]], "height": 30, "start_setback": 60, "name": "Second"}));
     assert_eq!((flange_runs(&mut s, "First"), flange_runs(&mut s, "Second")), ((50.0, 90.0), (110.0, 200.0)));
+    // Nor is a flange on the next edge of a stepped outline, 1 mm further out, that is extended
+    // past the step.
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 3, "k_factor": 0.4, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 0], [50, 1], [200, 1], [200, 100], [0, 100]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[25, 0, 2]], "height": 30, "end_extension": 1, "position": "outside", "name": "Next"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[70, 1, 2]], "height": 30, "end_setback": 110, "position": "inside", "name": "First"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[150, 1, 2]], "height": 30, "start_setback": 60, "name": "Second"}));
+    assert_eq!((flange_runs(&mut s, "Next"), flange_runs(&mut s, "Second")), ((0.0, 51.0), (110.0, 200.0)));
     // A set-back no longer than the first flange never starts the second inside it.
     for (set_back, start) in [(10, 40.0), (40, 40.0), (41, 41.0)] {
         let mut s = plate_with_a_flange_on_part_of_its_edge("inside", true, (0.0, 40.0));
