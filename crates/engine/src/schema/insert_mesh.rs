@@ -249,11 +249,11 @@ impl<'de> Deserialize<'de> for InsertMeshParams {
             let ok = path.and_then(Value::as_str).is_some_and(|p| !p.trim().is_empty() && p.len() < 4096);
             if !ok {
                 let only = serde_json::json!({"path": path.cloned().unwrap_or(Value::Null)});
-                return serde_path_to_error::deserialize::<_, InsertMeshKeys>(&only).map(InsertMeshParams).map_err(|e| D::Error::custom(located(&e)));
+                return super::path_de::deserialize_value::<InsertMeshKeys>(&only).map(InsertMeshParams).map_err(|e| D::Error::custom(located(&e)));
             }
         }
         leave_unread(&mut value);
-        serde_path_to_error::deserialize(&value).map(InsertMeshParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(InsertMeshParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 
@@ -433,7 +433,7 @@ impl<'de> Deserialize<'de> for StlToStepParams {
         if let Some(message) = value.as_object().and_then(stl_to_step_refusal) {
             return Err(D::Error::custom(whole(message)));
         }
-        serde_path_to_error::deserialize(&value).map(StlToStepParams).map_err(|e| D::Error::custom(located(&e)))
+        super::path_de::deserialize_value(&value).map(StlToStepParams).map_err(|e| D::Error::custom(located(&e)))
     }
 }
 

@@ -1,0 +1,35 @@
+{
+  "en": {
+    "recovery.not_deleted": "The recovery copy could not be deleted: {path}"
+  },
+  "ar": {
+    "recovery.not_deleted": "تعذّر حذف نسخة الاسترداد: {path}"
+  },
+  "he": {
+    "recovery.not_deleted": "לא ניתן היה למחוק את עותק השחזור: {path}"
+  },
+  "ja": {
+    "recovery.not_deleted": "復元用のコピーを削除できませんでした: {path}"
+  },
+  "zh": {
+    "recovery.not_deleted": "无法删除恢复副本：{path}"
+  },
+  "de": {
+    "recovery.not_deleted": "Die Wiederherstellungskopie konnte nicht gelöscht werden: {path}"
+  },
+  "ko": {
+    "recovery.not_deleted": "복구 사본을 삭제할 수 없습니다: {path}"
+  },
+  "vi": {
+    "recovery.not_deleted": "Không thể xóa bản sao khôi phục: {path}"
+  },
+  "el": {
+    "recovery.not_deleted": "Δεν ήταν δυνατή η διαγραφή του αντιγράφου ανάκτησης: {path}"
+  },
+  "fa": {
+    "recovery.not_deleted": "نسخهٔ بازیابی حذف نشد: {path}"
+  },
+  "sk": {
+    "recovery.not_deleted": "Kópiu na obnovenie sa nepodarilo odstrániť: {path}"
+  }
+}

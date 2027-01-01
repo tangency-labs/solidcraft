@@ -1892,15 +1892,40 @@ impl crate::intersect::point_class::ClassGeometry<crate::topology::brep_cache::C
     }
 }
 
+/// (Not upstream, #42971) What [`is_inner_shell_of`] works out of a whole B-rep, kept from one
+/// question to the next: the search trees its rays walk, the length of a ray and whether the
+/// outer shell asked last is closed. Upstream keeps the trees on the B-rep
+/// (`SmSAGObject::CacheMakeOrValidate`). Good for one B-rep while its faces, edges and vertices
+/// stay as they are; the order of a region's shells may change, and so may the UV trim curves,
+/// which a solve makes where they are missing.
+pub struct NestingRays {
+    query: crate::query::brep::BrepQuery<'static>,
+    size: Option<f64>,
+    closed: Option<(ShellId, bool)>,
+}
+
+impl NestingRays {
+    /// For the shells of `b`. The trees are built for the first ray.
+    pub fn new(b: &Brep) -> Self {
+        Self {
+            query: crate::query::brep::BrepQuery::of_brep(b),
+            size: None,
+            closed: None,
+        }
+    }
+}
+
 /// `SmTopologySolver::BrepCurveSolve(pBrep, line, line.GetNaturalInterval(),
-/// SM_SO_INTERSECT, SM_SR_ALL, tol, 0.0, NULL, solutions)` on the B-rep's own cache.
+/// SM_SO_INTERSECT, SM_SR_ALL, tol, 0.0, NULL, solutions)` on the B-rep's own cache, which
+/// `query` keeps.
 fn ray_brep_solve(
     k: &Kernel,
     b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
     line: &crate::curve::curve::Curve,
     tol: f64,
 ) -> Result<crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>> {
-    ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
+    ray_brep_solve_counted(k, b, query, line, tol).map(|(solutions, _)| solutions)
 }
 
 /// The solutions of a ray and how many object pairs the solve's local solvers solved
@@ -1915,6 +1940,7 @@ type RaySolve = (
 fn ray_brep_solve_counted(
     k: &Kernel,
     b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
     line: &crate::curve::curve::Curve,
     tol: f64,
 ) -> Result<RaySolve> {
@@ -1924,7 +1950,6 @@ fn ray_brep_solve_counted(
     use crate::intersect::topology_solver::p1::{CurveRef, TopologySolver};
     use crate::intersect::topology_solver::p2::TopologySolveOptions;
     use crate::topology::brep_cache::CacheObject;
-    let query = crate::query::brep::BrepQuery::of_brep(b);
     let cache = query.cache(k, b)?;
     let identity = query.effective_identity();
     let objects = crate::query::brep::LiveBrepObjects::new(b, &identity, Some(cache))?;
@@ -1975,6 +2000,7 @@ fn limit_crossing<O>(
 fn starts_on_sliver(
     k: &Kernel,
     b: &mut Brep,
+    query: &crate::query::brep::BrepQuery<'_>,
     f: crate::FaceId,
     start: crate::math::Vec3,
     direction: crate::math::Vec3,
@@ -1994,7 +2020,7 @@ fn starts_on_sliver(
             ..BoundedLineOptions::default()
         },
     ));
-    let Checked::Value(crossings) = checked(ray_brep_solve(k, b, &line, tol))? else {
+    let Checked::Value(crossings) = checked(ray_brep_solve(k, b, query, &line, tol))? else {
         return Ok(false);
     };
     Ok(crossings
@@ -2163,9 +2189,26 @@ pub fn is_inner_shell_of(
     id: ShellId,
     outer: Option<ShellId>,
 ) -> Result<i32> {
+    let mut rays = NestingRays::new(b);
+    is_inner_shell_of_kept(k, b, id, outer, &mut rays)
+}
+
+/// [`is_inner_shell_of`] for a caller that asks it of several shells of `b`: `rays` keeps what
+/// it needs of the whole B-rep, so that is worked out once and not for every ray.
+///
+/// # Errors
+///
+/// Those of [`is_inner_shell_of`].
+pub fn is_inner_shell_of_kept(
+    k: &mut Kernel,
+    b: &mut Brep,
+    id: ShellId,
+    outer: Option<ShellId>,
+    rays: &mut NestingRays,
+) -> Result<i32> {
     // the first answer of a ray that starts on a sliver
     let mut doubtful = None;
-    let asked = is_inner_shell_of_holding(k, b, id, outer, &mut doubtful);
+    let asked = is_inner_shell_of_holding(k, b, id, outer, rays, &mut doubtful);
     // a held answer stands where a later face's sample, ray or crossing fails: without the
     // sliver's rays put last it was the answer, and no later face was asked
     match (asked, doubtful) {
@@ -2182,6 +2225,7 @@ fn is_inner_shell_of_holding(
     b: &mut Brep,
     id: ShellId,
     outer: Option<ShellId>,
+    rays: &mut NestingRays,
     doubtful: &mut Option<i32>,
 ) -> Result<i32> {
     use crate::curve::curve::Curve;
@@ -2199,7 +2243,12 @@ fn is_inner_shell_of_holding(
 
     // check state - if given pOptOuterShell needs to be a Faceuse_TYPE shell that is
     // closed
-    if let Some(outer) = outer {
+    let kept = |outer| rays.closed.filter(|(shell, _)| *shell == outer);
+    if let Some((_, is_closed)) = outer.and_then(kept) {
+        if !is_closed {
+            return Ok(SM_FALSE);
+        }
+    } else if let Some(outer) = outer {
         let mut is_closed = false;
         let outer_shell = b.shell(outer)?;
         if outer_shell.is_faceuse_shell() {
@@ -2228,26 +2277,31 @@ fn is_inner_shell_of_holding(
                 Checked::Decides => return Ok(SM_UNSURE),
             }
         }
+        rays.closed = Some((outer, is_closed));
         if !is_closed {
             return Ok(SM_FALSE);
         }
     }
 
     // get size based on Approx Brep bounding box
-    let bbox = checked(qbrep::calculate_bounding_box(
-        k,
-        &mut *b,
-        BoundingBoxOptions {
-            approx: true,
-            ..BoundingBoxOptions::default()
-        },
-    ))?;
-    let mut bbox = match bbox {
-        Checked::Value(x) => x,
-        Checked::Decides => return Ok(SM_UNSURE),
+    let size = if let Some(size) = rays.size {
+        size
+    } else {
+        let bbox = checked(qbrep::calculate_bounding_box(
+            k,
+            &mut *b,
+            BoundingBoxOptions {
+                approx: true,
+                ..BoundingBoxOptions::default()
+            },
+        ))?;
+        let mut bbox = match bbox {
+            Checked::Value(x) => x,
+            Checked::Decides => return Ok(SM_UNSURE),
+        };
+        bbox.expand_absolute(1.0);
+        *rays.size.insert(2.0 * bbox.size().length())
     };
-    bbox.expand_absolute(1.0);
-    let size = 2.0 * bbox.size().length();
     let tol = EFF_ZERO * (1.0 + size);
 
     // search the faceuses of the shells for likely ray casts (those that hit only faces)
@@ -2375,7 +2429,7 @@ fn is_inner_shell_of_holding(
             ));
 
             // intersect line with Brep
-            let mut solutions = match checked(ray_brep_solve(k, b, &line, tol))? {
+            let mut solutions = match checked(ray_brep_solve(k, b, &rays.query, &line, tol))? {
                 Checked::Value(s) => s,
                 Checked::Decides => continue,
             };
@@ -2555,7 +2609,7 @@ fn is_inner_shell_of_holding(
             };
             let answer = if inside { SM_TRUE } else { SM_FALSE };
             if let Some(f) = source {
-                if starts_on_sliver(k, b, f, line_pnt, line_vec, tol)? {
+                if starts_on_sliver(k, b, &rays.query, f, line_pnt, line_vec, tol)? {
                     *doubtful = doubtful.or(Some(answer));
                     found_solution = false;
                     continue;
@@ -2575,6 +2629,81 @@ fn is_inner_shell_of_holding(
 mod tests {
     use super::*;
     use crate::topology::Faceuse;
+
+    /// The super module's `ray_brep_solve_counted` on a new cache of `b`.
+    fn ray_brep_solve_counted(
+        k: &Kernel,
+        b: &mut Brep,
+        line: &crate::curve::curve::Curve,
+        tol: f64,
+    ) -> Result<RaySolve> {
+        let query = crate::query::brep::BrepQuery::of_brep(b);
+        super::ray_brep_solve_counted(k, b, &query, line, tol)
+    }
+
+    /// The super module's `ray_brep_solve` on a new cache of `b`.
+    fn ray_brep_solve(
+        k: &Kernel,
+        b: &mut Brep,
+        line: &crate::curve::curve::Curve,
+        tol: f64,
+    ) -> Result<crate::geom::solution_array::SolutionArray<crate::topology::brep_cache::CacheObject>>
+    {
+        ray_brep_solve_counted(k, b, line, tol).map(|(solutions, _)| solutions)
+    }
+
+    /// #42971: a block with three hollows (a box, a ball and a box with a loose box in it),
+    /// every pair of its shells asked both ways and against the infinite region. One
+    /// `NestingRays` for all questions answers each as new ones for each question do, also after
+    /// a region's shells are listed in another order, and the trees are those of the first ray.
+    #[test]
+    fn kept_nesting_rays_answer_as_new_ones() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_box, create_sphere};
+        for size in [30.0, 100.0, 400.0] {
+            let mut k = Kernel::default();
+            let at = |x: f64, y: f64, z: f64| Point3::new(x, y, z) * (size / 10.0);
+            let cube = |k: &mut Kernel, p, d: f64| {
+                let d = d * size / 10.0;
+                create_box(k, p, d, d, d).unwrap()
+            };
+            let mut b = cube(&mut k, Point3::ZERO, 10.0);
+            let hollow = cube(&mut k, at(1.0, 1.0, 1.0), 2.0);
+            b = boolean_difference(&mut k, b, hollow).unwrap();
+            let ball = create_sphere(&mut k, at(7.0, 7.0, 7.0), 0.15 * size).unwrap();
+            b = boolean_difference(&mut k, b, ball).unwrap();
+            let room = cube(&mut k, at(5.0, 1.0, 1.0), 3.0);
+            b = boolean_difference(&mut k, b, room).unwrap();
+            let loose = cube(&mut k, at(6.0, 2.0, 2.0), 1.0);
+            b = boolean_union(&mut k, b, loose).unwrap();
+
+            let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+            assert!(shells.len() >= 5, "{} shells", shells.len());
+            let mut rays = NestingRays::new(&b);
+            let (mut inside, mut trees) = (0, None);
+            for round in 0..2 {
+                for &s in &shells {
+                    for outer in std::iter::once(None).chain(shells.iter().copied().map(Some)) {
+                        if outer == Some(s) {
+                            continue;
+                        }
+                        let new = is_inner_shell_of(&mut k, &mut b, s, outer).unwrap();
+                        let kept =
+                            is_inner_shell_of_kept(&mut k, &mut b, s, outer, &mut rays).unwrap();
+                        assert_eq!(kept, new, "size {size}, shell {s:?} in {outer:?}");
+                        inside += u32::from(outer.is_some() && new == SM_TRUE);
+                    }
+                }
+                let now = std::ptr::from_ref(rays.query.cache(&k, &b).unwrap());
+                assert_eq!(*trees.get_or_insert(now), now, "round {round}");
+                for r in crate::topology::brep::p1::regions(&b, None).unwrap() {
+                    b.region_mut(r).unwrap().shells.reverse();
+                }
+            }
+            assert!(inside >= 8, "{inside} answers inside");
+        }
+    }
 
     /// A ray of `is_inner_shell_of` decides nothing when a crossing past its start is a
     /// limit root. Its start is the first solution where it is kept (a face use shell's

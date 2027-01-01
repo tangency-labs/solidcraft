@@ -1,0 +1,66 @@
+{
+  "en": {
+    "ui.midsurface.find_pairs_again_limits": "Min thickness or Tolerance changed: press Find Pairs again",
+    "ui.midsurface.min_aspect": "Min width ratio",
+    "ui.midsurface.min_aspect_tip": "How many times its thickness a wall must be wide. A pair below this needs a decision: its card starts unticked, with a note.\nFind Pairs uses a new value. A card already shown keeps its tick.",
+    "ui.midsurface.min_thickness": "Min thickness",
+    "ui.midsurface.min_thickness_tip": "Leaves out walls thinner than this. Empty: no limit.\nPress Find Pairs after changing it.",
+    "ui.midsurface.tolerance_tip": "How far the sheet of a freeform wall may lie from the middle of the wall. Flat, drafted and round walls are exact and don't use it.\nAutomatic: 1% of the wall's thickness, at most {limit}. Press Find Pairs after changing it."
+  },
+  "ar": {
+    "ui.midsurface.find_pairs_again_limits": "تغيّر أدنى سمك أو التفاوت: اضغط «البحث عن الأزواج» مرة أخرى",
+    "ui.midsurface.min_aspect": "أدنى نسبة عرض",
+    "ui.midsurface.min_aspect_tip": "كم مرة يجب أن يبلغ عرض الجدار سمكَه. الزوج الذي يقل عن ذلك يحتاج إلى قرار: تبدأ بطاقته غير محددة ومعها ملاحظة.\nيستخدم «البحث عن الأزواج» القيمة الجديدة. البطاقة المعروضة من قبل تحتفظ بتحديدها.",
+    "ui.midsurface.min_thickness": "أدنى سمك",
+    "ui.midsurface.min_thickness_tip": "يستبعد الجدران الأرق من هذا. فارغ: بلا حد.\nاضغط «البحث عن الأزواج» بعد تغييره.",
+    "ui.midsurface.tolerance_tip": "أقصى بُعد مسموح به لصفيحة الجدار الحر الشكل عن منتصف الجدار. الجدران المستوية والمائلة والدائرية دقيقة ولا تستخدمه.\nتلقائي: 1% من سمك الجدار، وبحد أقصى {limit}. اضغط «البحث عن الأزواج» بعد تغييره."
+  },
+  "de": {
+    "ui.midsurface.find_pairs_again_limits": "Kleinste Dicke oder Toleranz geändert: erneut „Paare suchen“ drücken",
+    "ui.midsurface.min_aspect": "Kleinstes Breitenverhältnis",
+    "ui.midsurface.min_aspect_tip": "Wievielmal so breit wie dick eine Wand sein muss. Ein Paar darunter braucht eine Entscheidung: Seine Karte ist anfangs nicht angehakt und trägt einen Hinweis.\n„Paare suchen“ verwendet einen neuen Wert. Eine schon gezeigte Karte behält ihr Häkchen.",
+    "ui.midsurface.min_thickness": "Kleinste Dicke",
+    "ui.midsurface.min_thickness_tip": "Lässt dünnere Wände weg. Leer: keine Grenze.\nNach einer Änderung „Paare suchen“ drücken.",
+    "ui.midsurface.tolerance_tip": "Wie weit die Fläche einer Freiformwand von der Wandmitte abweichen darf. Ebene, geschrägte und runde Wände sind exakt und verwenden den Wert nicht.\nAutomatisch: 1 % der Wanddicke, höchstens {limit}. Nach einer Änderung „Paare suchen“ drücken."
+  },
+  "he": {
+    "ui.midsurface.find_pairs_again_limits": "העובי המזערי או הסבולת השתנו: לחצו שוב על חיפוש זוגות",
+    "ui.midsurface.min_aspect": "יחס רוחב מזערי",
+    "ui.midsurface.min_aspect_tip": "פי כמה מעובייה דופן צריכה להיות רחבה. זוג שמתחת לכך דורש החלטה: הכרטיס שלו מתחיל לא מסומן, עם הערה.\nחיפוש זוגות משתמש בערך החדש. כרטיס שכבר מוצג שומר על הסימון שלו.",
+    "ui.midsurface.min_thickness": "עובי מזערי",
+    "ui.midsurface.min_thickness_tip": "משמיט דפנות דקות מזה. ריק: ללא מגבלה.\nלחצו על חיפוש זוגות אחרי שינוי.",
+    "ui.midsurface.tolerance_tip": "כמה רחוק מאמצע הדופן מותר למשטח של דופן חופשית להימצא. דפנות שטוחות, משופעות ועגולות מדויקות ואינן משתמשות בערך.\nאוטומטי: 1% מעובי הדופן, לכל היותר {limit}. לחצו על חיפוש זוגות אחרי שינוי."
+  },
+  "ja": {
+    "ui.midsurface.find_pairs_again_limits": "最小厚さまたは公差が変わりました。もう一度「ペアを検索」を押してください",
+    "ui.midsurface.min_aspect": "最小幅比",
+    "ui.midsurface.min_aspect_tip": "壁の幅が厚さの何倍以上必要か。これを下回るペアは判断が必要で、カードは最初チェックされず、注記が付きます。\n新しい値は「ペアを検索」で使われます。表示済みのカードのチェックは変わりません。",
+    "ui.midsurface.min_thickness": "最小厚さ",
+    "ui.midsurface.min_thickness_tip": "これより薄い壁を除きます。空欄: 制限なし。\n変更後は「ペアを検索」を押してください。",
+    "ui.midsurface.tolerance_tip": "自由曲面の壁のシートが壁の中央から離れてよい距離。平面、勾配付き、円筒の壁は正確なので使いません。\n自動: 壁の厚さの 1%、最大 {limit}。変更後は「ペアを検索」を押してください。"
+  },
+  "ko": {
+    "ui.midsurface.find_pairs_again_limits": "최소 두께 또는 공차가 바뀌었습니다. 쌍 찾기를 다시 누르세요",
+    "ui.midsurface.min_aspect": "최소 너비 비율",
+    "ui.midsurface.min_aspect_tip": "벽의 너비가 두께의 몇 배 이상이어야 하는지 정합니다. 이보다 작은 쌍은 결정이 필요하므로 카드가 처음에 체크되어 있지 않고 메모가 붙습니다.\n새 값은 쌍 찾기를 누를 때 쓰입니다. 이미 표시된 카드의 체크는 그대로입니다.",
+    "ui.midsurface.min_thickness": "최소 두께",
+    "ui.midsurface.min_thickness_tip": "이보다 얇은 벽을 제외합니다. 비워 두면 제한이 없습니다.\n바꾼 뒤 쌍 찾기를 누르세요.",
+    "ui.midsurface.tolerance_tip": "자유 곡면 벽의 시트가 벽의 가운데에서 벗어날 수 있는 거리입니다. 평평한 벽, 기울어진 벽, 원통 벽은 정확하므로 쓰지 않습니다.\n자동: 벽 두께의 1%, 최대 {limit}. 바꾼 뒤 쌍 찾기를 누르세요."
+  },
+  "vi": {
+    "ui.midsurface.find_pairs_again_limits": "Độ dày tối thiểu hoặc dung sai đã thay đổi: hãy nhấn Tìm cặp lần nữa",
+    "ui.midsurface.min_aspect": "Tỷ lệ rộng tối thiểu",
+    "ui.midsurface.min_aspect_tip": "Thành phải rộng gấp bao nhiêu lần độ dày của nó. Cặp dưới mức này cần quyết định: thẻ của nó ban đầu không được đánh dấu và có ghi chú.\nTìm cặp dùng giá trị mới. Thẻ đã hiển thị giữ nguyên dấu của nó.",
+    "ui.midsurface.min_thickness": "Độ dày tối thiểu",
+    "ui.midsurface.min_thickness_tip": "Bỏ qua các thành mỏng hơn mức này. Để trống: không giới hạn.\nHãy nhấn Tìm cặp sau khi thay đổi.",
+    "ui.midsurface.tolerance_tip": "Tấm của một thành tự do được phép lệch khỏi giữa thành bao xa. Thành phẳng, thành vát và thành tròn là chính xác nên không dùng giá trị này.\nTự động: 1% độ dày của thành, tối đa {limit}. Hãy nhấn Tìm cặp sau khi thay đổi."
+  },
+  "zh": {
+    "ui.midsurface.find_pairs_again_limits": "最小厚度或公差已更改：请再次点击“查找面对”",
+    "ui.midsurface.min_aspect": "最小宽厚比",
+    "ui.midsurface.min_aspect_tip": "壁的宽度至少应为其厚度的多少倍。低于此值的面对需要决定：其卡片初始未勾选，并附有说明。\n“查找面对”会使用新值。已显示的卡片保持其勾选状态。",
+    "ui.midsurface.min_thickness": "最小厚度",
+    "ui.midsurface.min_thickness_tip": "忽略比此值更薄的壁。留空：无限制。\n更改后请点击“查找面对”。",
+    "ui.midsurface.tolerance_tip": "自由曲面壁的片体可偏离壁中间的距离。平壁、带拔模的壁和圆柱壁是精确的，不使用此值。\n自动：壁厚的 1%，最多 {limit}。更改后请点击“查找面对”。"
+  }
+}

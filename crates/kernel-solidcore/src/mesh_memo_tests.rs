@@ -1,6 +1,6 @@
 use super::*;
 use crate::services::tess::EvaluateMesh as _;
-use crate::{BoolOp, boolean, box_solid, cylinder, measure};
+use crate::{BoolOp, boolean, box_solid, cylinder, measure, sphere, torus};
 use cad_geom::det::DetMath;
 
 /// A plate with a row of holes and a rounded rim along one edge (so that it is no prism the 2D
@@ -383,6 +383,48 @@ fn mesh_face_centres_read_the_meshes_triangles_without_its_edge_flags() {
     assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
 }
 
+/// `Body::mesh_face_centre_balls` holds the centre each face has on the mesh, on flat, round and
+/// doubly curved faces, narrow ones and partial ones, from parts of a few millimetres to metres,
+/// and gives none for a mesh body.
+#[test]
+fn a_faces_mesh_centre_lies_in_its_ball() {
+    let tol = 0.01;
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let mut held = 0;
+    for s in [0.3, 1.0, 10.0, 100.0] {
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x * s, y * s, z * s);
+        let rod = cylinder(at(-15.0, 0.0, 0.0), Vec3::X, 5.0 * s, 30.0 * s).unwrap();
+        let block = box_solid(at(1.0, -9.0, -3.0), at(9.0, 2.0, 9.0)).unwrap();
+        let bodies = [
+            // two pieces, each rod's end shaped like a saddle
+            cut(&rod, &cylinder(at(0.0, -15.0, 0.0), Vec3::Y, 5.001 * s, 30.0 * s).unwrap()),
+            cut(&rod, &block),
+            cut(&sphere(at(0.0, 0.0, 0.0), 7.0 * s).unwrap(), &block),
+            cut(
+                &crate::build::revolve_about_axis(at(0.0, 0.0, 0.0), -Vec3::Z, &[[0.0, 0.0], [8.0 * s, 0.0], [0.5 * s, 12.0 * s], [0.0, 12.0 * s]])
+                    .remove(0),
+                &block,
+            ),
+            cut(&torus(at(0.0, 0.0, 0.0), 8.0 * s, 2.0 * s).unwrap(), &block),
+            // a narrow ring, wide on one side
+            cut(&cylinder(at(0.0, 0.0, 0.0), Vec3::Z, 6.0 * s, s).unwrap(), &cylinder(at(0.3, 0.0, -1.0), Vec3::Z, 5.5 * s, 3.0 * s).unwrap()),
+        ];
+        for (k, body) in bodies.iter().enumerate() {
+            let centres = body.mesh_face_centres(tol).unwrap();
+            for (face, centre) in centres.iter().enumerate() {
+                let Some(ball) = body.mesh_face_centre_balls(&[face], tol) else { continue };
+                let (middle, reach) = ball[0];
+                let off = (*centre - middle).len();
+                assert!(off <= reach, "size {s}, body {k}, face {face}: {off} from its middle, past {reach}");
+                held += 1;
+            }
+        }
+    }
+    assert!(held > 80, "only {held} faces had a ball");
+    let facets = crate::mesh_body(&[Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z], &[[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]]).unwrap();
+    assert!(facets.mesh_face_centre_balls(&[0], tol).is_none());
+}
+
 #[test]
 fn face_list_measures_an_eccentric_bore_without_tessellating() {
     let stock = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 5.0).unwrap();
@@ -448,7 +490,7 @@ fn face_list_keeps_the_other_faces_when_one_trim_encloses_no_area() {
     for (i, edge) in edges.iter_mut().enumerate() {
         let [a, b] = record.edges[edge.edge as usize].interval;
         let points = if (i % 2 == 0) == edge.forward { vec![[u0, v], [u1, v]] } else { vec![[u1, v], [u0, v]] };
-        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points };
+        edge.pcurve = solidcore_record::brep::Curve2::Spline { knots: vec![a, a, b, b], points }.into();
     }
     let body = Body::from_record(record).unwrap().keeping_meshes();
     assert!(body.face_centroid(collapsed).unwrap().is_none());

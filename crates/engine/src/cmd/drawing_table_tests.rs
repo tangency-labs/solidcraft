@@ -128,11 +128,9 @@ fn a_table_draws_where_its_record_says() {
     assert!(near(bounds.unwrap().min, drawing.min), "{bounds:?} {drawing:?}");
     let d = s.drawing("test").unwrap().clone();
     let built = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap();
-    // A sheet's tables paint in id order, and ids don't follow the order the tables were added.
+    // A sheet's tables paint from its top down, whatever ids they have.
     let kinds: Vec<_> = built.objects.iter().filter(|o| o.object == list || o.object == revisions).map(|o| (o.object, o.kind)).collect();
-    let mut by_id = vec![(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)];
-    by_id.sort_by_key(|(id, _)| *id);
-    assert_eq!(kinds, by_id);
+    assert_eq!(kinds, [(list, ObjectKind::PartsList), (revisions, ObjectKind::RevisionTable)]);
 
     let schema = output_schema_for::<crate::schema::drawing_scene::SheetSceneResult>();
     let scene = s.execute("drawing.scene", &json!({"sheet": sheet})).unwrap();
@@ -142,6 +140,31 @@ fn a_table_draws_where_its_record_says() {
     let exported = s.execute("drawing.export", &json!({"sheet": sheet, "format": "svg"})).unwrap();
     assert_eq!(words(&exported), words(&scene), "{exported}");
     assert_eq!(exported["svg"], s.execute("drawing.export", &json!({"sheet": sheet, "format": "svg"})).unwrap()["svg"], "the same bytes");
+}
+
+/// Every kind of table a sheet saves is a table on the sheet (`ObjectKind::is_table`), so each
+/// snaps to the drawing border, the title block and the other tables when placed or dragged. The
+/// match names every kind with no catch-all: a table kind added later can't build until it is added
+/// here, and to `kinds`.
+#[test]
+fn every_kind_of_table_is_a_table_on_the_sheet() {
+    use solidcraft_doc::drawing::table::Kind;
+
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let kinds = ["parts_list", "revision"];
+    for kind in kinds {
+        run(&mut s, ADD, json!({"sheet": sheet, "kind": kind}));
+    }
+    let d = s.drawing("test").unwrap().clone();
+    assert_eq!(d.tables.len(), kinds.len());
+    for record in d.tables.iter() {
+        match record.kind {
+            Kind::PartsList(_) | Kind::Revision => {}
+        }
+        let kind = crate::drawing_table_paper::kind_of(record);
+        assert!(kind.is_table(), "{kind:?}");
+    }
 }
 
 /// A design of one part, with no component placed, lists that part (#19883): a row for it, item 1,
@@ -159,6 +182,23 @@ fn a_design_of_one_part_lists_the_part() {
     assert_eq!(rows.len(), 1, "{reply}");
     let bounds = on_sheet(&s, list).1.unwrap();
     assert!((bounds.size().y - 2.0 * 7.0).abs() < 1e-9, "a heading and one row: {bounds:?}");
+}
+
+/// A part too light for the column's decimals is listed with two significant digits, never as zero.
+#[test]
+fn a_parts_list_never_prints_a_small_part_as_weighing_nothing() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 8, "width": 8, "height": 8, "body_name": "Pin"})).unwrap();
+    s.execute("material.assign", &json!({"bodies": ["Pin"], "material": "Steel"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let sheet = sheet_of(&s);
+    let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let d = s.drawing("test").unwrap().clone();
+    let table = d.tables.by_id(list).unwrap();
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let placed = place(&s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let words: Vec<&str> = placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
+    assert!(words.contains(&"0.0040"), "{words:?}");
 }
 
 /// A new parts list has no FINISH column, so its width and columns are what they were; a column named
@@ -1127,6 +1167,34 @@ fn a_table_edits_moves_and_goes_with_its_sheet() {
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }
 
+/// A list's cells take the paddings it is given (#34899): its rows and columns grow by them, a new table and
+/// one of an older drawing have the 1 mm there always was, and a save and reopen keeps them.
+#[test]
+fn a_table_takes_its_cells_paddings() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let added = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let table = ids::encode(id_of(&added));
+    assert!(added["record"]["table"].get("padding_horizontal_mm").is_none(), "nothing new is saved: {added}");
+    let size = |s: &mut Session| {
+        let outline: Vec<f64> = serde_json::from_value(s.execute(INSPECT, &json!({"table": table})).unwrap()["outline_mm"].clone()).unwrap();
+        (outline[2] - outline[0], outline[3] - outline[1])
+    };
+    let printed = added["record"]["table"]["columns"].as_array().unwrap().iter().filter(|c| c.get("printed").is_none()).count() as f64;
+    let (width, height) = size(&mut s);
+    let steps = s.undo.len();
+    run(&mut s, EDIT, json!({"table": table, "set": {"padding_horizontal_mm": 1.0, "padding_vertical_mm": 1.0}}));
+    assert_eq!(s.undo.len(), steps, "the padding it has: no step");
+    let edited = run(&mut s, EDIT, json!({"table": table, "set": {"padding_horizontal_mm": 2.5, "padding_vertical_mm": 3.0}}));
+    assert_eq!(edited["record"]["table"]["padding_horizontal_mm"], json!(2.5), "{edited}");
+    let (wider, higher) = size(&mut s);
+    assert!((wider - width - 3.0 * printed).abs() < 1e-6, "{width} to {wider}, {printed} columns");
+    assert!(higher > height + 3.0, "{height} to {higher}");
+    let drawing = s.drawing("test").unwrap();
+    let back: Drawing = serde_json::from_value(serde_json::to_value(drawing).unwrap()).unwrap();
+    assert_eq!(back.tables, drawing.tables);
+}
+
 /// A table's id is drawn from the ids the drawing shares, and a damaged file's table is refused.
 #[test]
 fn hostile_tables_are_refused_with_nothing_changed() {
@@ -1155,6 +1223,9 @@ fn hostile_tables_are_refused_with_nothing_changed() {
         json!({"row_height_mm": 0.0}),
         json!({"row_height_mm": -7.0}),
         json!({"row_height_mm": 1e300}),
+        json!({"padding_horizontal_mm": -1.0}),
+        json!({"padding_vertical_mm": 1e300}),
+        json!({"padding_vertical_mm": null}),
         json!({"cap_mm": 8.0}),
         json!({"filter": {"text": [{"column": "nope", "contains": "x"}]}}),
         json!({"overrides": [{"row": "a", "column": "nope", "text": "x"}]}),

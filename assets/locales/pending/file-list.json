@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "cmd.file.list": "سرد المجلد"
+  },
+  "de": {
+    "cmd.file.list": "Ordner auflisten"
+  },
+  "en": {
+    "cmd.file.list": "List Folder"
+  },
+  "fr": {
+    "cmd.file.list": "Lister le dossier"
+  },
+  "he": {
+    "cmd.file.list": "רשימת תיקייה"
+  },
+  "ja": {
+    "cmd.file.list": "フォルダーを一覧表示"
+  },
+  "ko": {
+    "cmd.file.list": "폴더 목록"
+  },
+  "vi": {
+    "cmd.file.list": "Liệt kê thư mục"
+  },
+  "zh": {
+    "cmd.file.list": "列出文件夹"
+  }
+}

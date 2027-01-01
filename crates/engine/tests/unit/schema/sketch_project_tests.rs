@@ -44,7 +44,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<IntersectParams>(), &["construction", "projection_link", "ref", "refs", "strict_occurrence_references"]);
     assert_keys(input_schema_for::<Include3dParams>(), &["construction", "ref", "refs", "strict_occurrence_references"]);
-    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "past_edge"]);
+    assert_keys(input_schema_for::<ProjectToSurfaceParams>(), &["body", "curves", "direction", "face", "faces", "past_edge"]);
     assert_keys(input_schema_for::<IntersectionCurveParams>(), &["a", "b"]);
     assert_keys(input_schema_for::<SpunProfileParams>(), &["axis", "body"]);
     assert_keys(input_schema_for::<IsoCurveParams>(), &["body", "direction", "face"]);
@@ -116,6 +116,9 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.include_3d", json!({"refs": {"colour": "red"}})),
         ("sketch.include_3d", json!({"refs": null})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": 5})),
+        ("sketch.project_to_surface", json!({"faces": [], "curves": [{"sketch": "Src", "curve": "source"}]})),
+        ("sketch.project_to_surface", json!({"faces": [[1, 2, 3]], "curves": [{"sketch": "Src", "curve": "source"}]})),
+        ("sketch.project_to_surface", json!({"faces": null, "curves": [{"sketch": "Src", "curve": "source"}]})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": null})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": {"sketch": "Src", "curve": "source"}})),
         ("sketch.project_to_surface", json!({"face": [1, 2, 3], "curves": []})),
@@ -290,14 +293,18 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "curve"}), true),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "Sketch"}), true),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "cUrVe"}), true),
+            (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": "face_normal"}), true),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": 1}), false),
             (json!({"face": [0, 0, 20], "curves": [{"sketch": 4, "curve": "source"}], "direction": [0, 1, 0]}), false),
         ],
     );
-    // `conforms` skips patterns: pin the one that takes `sketch` and `curve` in any case, as the
+    // `conforms` skips patterns: pin the one that takes `sketch`, `curve` and `face_normal` in any case, as the
     // handler does (`up` is refused by the type, in `strict_keeps_todays_errors_in_a_sketch`).
     let surface = input_schema_for::<ProjectToSurfaceParams>().as_value().to_string();
-    assert!(surface.contains(r#""pattern":"^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE])$""#), "{surface}");
+    assert!(
+        surface.contains(r#""pattern":"^([sS][kK][eE][tT][cC][hH]|[cC][uU][rR][vV][eE]|[fF][aA][cC][eE]_[nN][oO][rR][mM][aA][lL])$""#),
+        "{surface}"
+    );
     check(
         input_schema_for::<IntersectionCurveParams>(),
         &[

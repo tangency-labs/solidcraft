@@ -116,7 +116,7 @@ pub const FOLD_BAND_DEG: f64 = 30.0;
 const FOLD_BAND_SIN: f64 = 0.5;
 
 /// Gauss–Legendre nodes and weights on `[−1, 1]`, 8 points (Abramowitz and Stegun, table 25.4).
-const GAUSS: [(f64, f64); 8] = [
+pub(super) const GAUSS: [(f64, f64); 8] = [
     (-0.960_289_856_497_536_3, 0.101_228_536_290_376_3),
     (-0.796_666_477_413_626_7, 0.222_381_034_453_374_5),
     (-0.525_532_409_916_329_0, 0.313_706_645_877_887_3),
@@ -439,6 +439,14 @@ pub fn rounded_corner(curve: &Curve) -> Result<Option<RoundedCorner>> {
         radius: length / turn.to_radians(),
         at,
     }))
+}
+
+/// The area of the flat view of a loop that shows most of it: the length of its [`loop_area`].
+///
+/// # Errors
+/// As [`loop_area`].
+pub fn view_area(curves: &[(&Curve, bool)]) -> Result<f64> {
+    Ok(loop_area(curves)?.length())
 }
 
 /// The vector area `½ ∮ x × dx` of a closed chain of curves (module notes), each with whether the

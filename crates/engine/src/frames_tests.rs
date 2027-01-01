@@ -1302,6 +1302,85 @@ fn an_explicit_sketch_plane_is_read_in_the_frame_asked_for() {
     }
 }
 
+/// #45065: a plane given without an origin (or with a null one) passes through the world's origin,
+/// as one with `[0, 0, 0]` does, in a moved and in a turned active component.
+#[test]
+fn a_plane_without_an_origin_passes_through_the_worlds_in_a_placed_component() {
+    let stl = std::env::temp_dir().join(format!("solidcraft-45065-{}.stl", std::process::id()));
+    let mut mesh = Session::default();
+    run(&mut mesh, "solid.box", json!({"length": 10, "width": 20, "height": 30, "corner": [0, 0, -10]}));
+    run(&mut mesh, "file.export", json!({"path": stl.to_str().unwrap()}));
+
+    let moved = json!({"occurrence": "Part:1", "translate": [0, 0, -4], "capture": true});
+    let turned = json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "30 deg", "capture": true});
+    for placement in [moved, turned] {
+        // The planes each command saves, in the component's frame, with `plane` as given.
+        let saved = |origin: Option<Value>| {
+            let with = |key: &str, direction: Value| {
+                let mut plane = json!({"x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+                if key == "normal" {
+                    plane = json!({ "normal": direction });
+                }
+                if let Some(origin) = &origin {
+                    plane["origin"] = origin.clone();
+                }
+                plane
+            };
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "activate": false, "grounded": false}));
+            run(&mut s, "occurrence.move", placement.clone());
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let plane = with("x_dir", Value::Null);
+
+            let sketch = run(&mut s, "sketch.create", json!({"plane": plane, "name": "Made"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let made = s.model.state().sketch(sketch).unwrap().plane;
+
+            let other = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Moved"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.redefine", json!({"sketch": other, "plane": plane}));
+            let redefined = s.model.state().sketch(other).unwrap().plane;
+
+            run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&png_1x1()), "plane": plane, "name": "Picture"}));
+            let (values, _) = s.doc.param_values();
+            let canvas = s.doc.canvases.iter().find(|c| c.name == "Picture").unwrap();
+            let canvas = s.doc.canvas_plane(&values, canvas, &s.model.state()).unwrap();
+
+            run(&mut s, "file.insert_mesh", json!({"path": stl.to_str().unwrap()}));
+            let body = s.model.state().bodies.last().unwrap().name.clone();
+            // Insert Mesh puts it in a component of its own, inside the placed one.
+            let scan = s.doc.components.last().unwrap().name.clone();
+            run(&mut s, "component.activate", json!({ "component": scan }));
+            let stack = run(&mut s, "mesh.section_stack", json!({"body": body, "plane": plane, "from": 1, "to": 3, "spacing": 2}));
+            let first = stack["sketches"][0].as_u64().unwrap();
+            let stacked = s.model.state().sketch(first).unwrap().plane;
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 5], "operation": "new", "body_name": "Block"}));
+            let normal = with("normal", json!([0, 0, 1]));
+            run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": normal}));
+            let mirrored = world_bbox(&s, &s.model.state().bodies.last().unwrap().name);
+
+            let own = run(&mut s, "sketch.create", json!({"plane": plane, "frame": "component", "name": "Own"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.finish", json!({}));
+            let own = s.model.state().sketch(own).unwrap().plane;
+
+            (vec![("sketch.create", made), ("sketch.redefine", redefined), ("canvas.insert", canvas), ("mesh.section_stack", stacked)], mirrored, own)
+        };
+        let (planes, mirrored, _) = saved(Some(json!([0, 0, 0])));
+        for omitted in [None, Some(Value::Null)] {
+            let (without, image, own) = saved(omitted.clone());
+            for ((id, given), (_, expected)) in without.iter().zip(&planes) {
+                assert!(near(given.origin, expected.origin), "{id} {placement} {omitted:?}: {:?} vs {:?}", given.origin, expected.origin);
+            }
+            assert!(near(image.0, mirrored.0) && near(image.1, mirrored.1), "solid.mirror {placement}: {image:?} vs {mirrored:?}");
+            // In the component's own coordinates the default is the component's own origin.
+            assert!(near(own.origin, Vec3::ZERO), "{placement}: {:?}", own.origin);
+        }
+    }
+    let _ = std::fs::remove_file(stl);
+}
+
 /// #3383: a root body joined into a body of a component turned a quarter turn about X stays where
 /// it is in the world: the join overlaps the plate by 10 x 5 x 5 and is one solid. When the
 /// component moves on, the join follows where both bodies are placed.
@@ -2198,6 +2277,43 @@ fn a_root_cut_splitting_a_placed_parts_body_leaves_both_pieces_where_the_part_is
     }
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
     assert_eq!(xs, [(-10.0, 8.0), (12.0, 30.0)]);
+}
+
+/// #45169: a root pattern of two slots splits a placed part's body, then splits one of its own new
+/// pieces again. Every piece stays in the part and where the part is shown: the piece split twice
+/// went to the root, at the part's unplaced place. The part is lifted 20 mm and its bar is
+/// 80 × 20 × 10 at x 0..80; slot A is at x 20..24 and slot B 10 mm to one side of it, both copied
+/// 30 mm along x, so B's copy cuts one of the two pieces A's copy left, on either side.
+#[test]
+fn a_root_pattern_that_splits_a_placed_parts_piece_twice_leaves_it_in_the_part() {
+    for (b, expected) in [
+        (10, [(0.0, 10.0), (14.0, 20.0), (24.0, 40.0), (44.0, 50.0), (54.0, 80.0)]),
+        (30, [(0.0, 20.0), (24.0, 30.0), (34.0, 50.0), (54.0, 60.0), (64.0, 80.0)]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let lift = json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "0 deg", "origin": [0, 0, 0], "translate": [0, 0, 20]});
+        run(&mut s, "occurrence.move", lift);
+        run(&mut s, "component.capture_position", json!({}));
+        for (name, x) in [("A", 20), ("B", b)] {
+            let slot = json!({"length": 4, "width": 40, "height": 20, "corner": [x, -10, 15], "operation": "cut", "targets": ["*"], "name": name});
+            run(&mut s, "solid.box", slot);
+        }
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["A", "B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let part = s.doc.components.iter().find(|c| c.name == "Part").map(|c| c.id).expect("Part");
+        let state = s.model.state();
+        let mut xs = Vec::new();
+        for body in &state.bodies {
+            let (min, max) = world_bbox(&s, &body.name);
+            assert_eq!(s.doc.model_body_component(body), part, "B at {b}: {} belongs to Part", body.name);
+            assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 30.0).abs() < 1e-6, "B at {b}: {} is at z {}..{}", body.name, min.z, max.z);
+            xs.push((min.x.round(), max.x.round()));
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, expected, "B at {b}");
+    }
 }
 
 /// Adding primitives after a Combine (which marks `placement_local` false) evaluates the timeline
@@ -3957,8 +4073,15 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let mut sweep = edge;
             sweep["sketch"] = json!("Prof");
             sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep.clone());
+            // Square to the block's underside, which the edge lies on (#40204): the face is found
+            // where the part is shown too, or the path would be off it and refused.
+            let under = shown(&frame, 20.0, 15.0, 0.0);
+            let under = if object { json!({"x": under[0], "y": under[1], "z": under[2]}) } else { under };
+            sweep["orientation"] = json!({"faces": [under], "body": "Block"});
+            sweep["body_name"] = json!("Square");
             run(&mut s, "solid.sweep", sweep);
-            for body in ["Tube", "Rail"] {
+            for body in ["Tube", "Rail", "Square"] {
                 let got = body_volume(&s, body);
                 assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
             }
@@ -3966,7 +4089,7 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let designed = Vec3::new(20.0, 0.0, 0.0);
             let shown_middle = solidcraft_doc::apply_point(&frame, designed);
             let lies_about = |s: &Session, about: Vec3| {
-                for body in ["Tube", "Rail"] {
+                for body in ["Tube", "Rail", "Square"] {
                     let (lo, hi) = world_bbox(s, body);
                     let middle = (lo + hi) * 0.5;
                     assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
@@ -4031,6 +4154,128 @@ fn a_barrels_side_gives_no_construction_axis_or_centre_as_before_it_was_a_torus(
     let centre = s.execute("construct.point.center", &json!({"of": {"face": [20, 0, 0]}, "name": "Middle"}));
     assert!(centre.is_err(), "{centre:?}");
     eprintln!("barrel side: axis {:?}; centre {:?}", axis.err().map(|e| e.to_string()), centre.err().map(|e| e.to_string()));
+}
+
+/// #40140: a redefine with the values a feature was made with, in the world, leaves it as it was.
+#[test]
+fn an_unchanged_edit_in_a_moved_or_turned_part_changes_nothing() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    };
+    let cylinder = |s: &mut Session| {
+        run(s, "solid.cylinder", json!({"base": [10, 10, 0], "diameter": 20, "height": 20, "body_name": "Cyl"}));
+    };
+    let profile = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let rib = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[0, 30], [40, 30]], "ids": ["a"]}));
+        run(s, "sketch.finish", json!({}));
+    };
+    let rib_params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2});
+    // The parameters with the points (`true`) and directions, in the part's own coordinates.
+    type Case<'a> = (&'static str, &'a dyn Fn(&mut Session), Value, Vec<(&'static str, bool, Vec3)>);
+    let v = Vec3::new;
+    let cases: Vec<Case> = vec![
+        ("surface.extrude", &profile, json!({"sketch": "S", "profiles": "all"}), vec![("/to", true, v(20.0, 15.0, 30.0))]),
+        ("solid.rib", &rib, rib_params.clone(), vec![("/pull", false, v(0.0, 0.0, 1.0))]),
+        ("solid.web", &rib, rib_params, vec![("/pull", false, v(0.0, 0.0, 1.0))]),
+        (
+            "construct.plane.tangent",
+            &cylinder,
+            json!({"face": {}}),
+            vec![("/face/face", true, v(20.0, 10.0, 10.0)), ("/at", true, v(20.0, 10.0, 10.0))],
+        ),
+        (
+            "construct.plane.midplane",
+            &block,
+            json!({"a": {}, "b": {}}),
+            vec![("/a/face", true, v(0.0, 15.0, 10.0)), ("/b/face", true, v(40.0, 15.0, 10.0))],
+        ),
+        ("construct.plane.along_path", &block, json!({"path": {}, "t": 0.25}), vec![("/path/edge", true, v(20.0, 0.0, 20.0))]),
+        (
+            "construct.plane.square_to_line",
+            &block,
+            json!({"line": {}, "point": {}}),
+            vec![("/line/edge", true, v(20.0, 0.0, 20.0)), ("/point/vertex", true, v(0.0, 30.0, 20.0))],
+        ),
+    ];
+    // The second one puts the block's back edge where its front edge is picked.
+    let placings =
+        [json!({"translate": [100, 0, 10]}), json!({"translate": [0, 30, 0]}), json!({"matrix": [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0]]})];
+    let mut failed = Vec::new();
+    for (command, build, params, values) in &cases {
+        for placing in &placings {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            build(&mut s);
+            let mut mv = placing.clone();
+            mv["occurrence"] = json!("Part:1");
+            run(&mut s, "occurrence.move", mv);
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let frame = s.active_component_frame();
+            let mut shown = params.clone();
+            for (at, point, value) in values {
+                let w = if *point { solidcraft_doc::apply_point(&frame, *value) } else { solidcraft_doc::apply_vector(&frame, *value) };
+                let (parent, key) = at.rsplit_once('/').unwrap();
+                shown.pointer_mut(parent).unwrap()[key] = json!([w.x, w.y, w.z]);
+            }
+            let id = run(&mut s, command, shown.clone())["feature"].as_u64().unwrap();
+            let before = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            let size = run(&mut s, "inspect.measure", json!({}));
+            let edit = s.execute("timeline.redefine", &json!({"feature": id, "command": command, "params": shown, "world": true}));
+            if let Err(e) = edit {
+                failed.push(format!("{command} {placing}: {e}"));
+                continue;
+            }
+            let after = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+            if !alike(&before, &after) {
+                failed.push(format!("{command} {placing}: {before} became {after}"));
+            }
+            let now = run(&mut s, "inspect.measure", json!({}));
+            if !alike(&size["total"], &now["total"]) {
+                failed.push(format!("{command} {placing}: {} became {}", size["total"], now["total"]));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "after an unchanged edit:\n{}", failed.join("\n"));
+}
+
+/// The same values, numbers to a millionth: a turned part's points come back with float dust.
+fn alike(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => (a.as_f64().unwrap() - b.as_f64().unwrap()).abs() < 1e-6,
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| alike(v, w))),
+        _ => a == b,
+    }
+}
+
+/// A Rib's pull sent back as `timeline.inspect` prints it, in the part's coordinates, is kept
+/// as saved, as a Draft's is; `world: true` reads it in the world.
+#[test]
+fn a_ribs_saved_pull_sent_back_stays_as_saved() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 15, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 30], [40, 30]], "ids": ["a"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let params = json!({"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, 0, 1]});
+    let id = run(&mut s, "solid.rib", params.clone())["feature"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "matrix": [[1, 0, 0, 0], [0, 0, -1, 0], [0, 1, 0, 0]]}));
+    let before = s.doc.feature(id).unwrap().kind.clone();
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.rib", "params": params}));
+    assert_eq!(s.doc.feature(id).unwrap().kind, before, "{reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("`pull`")), "{reply}");
+    let turned = json!({"feature": id, "command": "solid.rib", "world": true,
+        "params": {"sketch": "S", "curves": ["a"], "thickness": 3, "draft": 2, "pull": [0, -1, 0]}});
+    run(&mut s, "timeline.redefine", turned);
+    assert!(alike(&serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap(), &serde_json::to_value(&before).unwrap()));
 }
 
 /// A pattern in the root whose source stands in a moved component, ending To Object on the

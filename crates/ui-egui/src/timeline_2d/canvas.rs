@@ -638,7 +638,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let res = app.session.model.result(fid);
                             let err = res.and_then(|r| r.error.as_deref());
                             let warn = res.and_then(|r| r.warning.as_deref());
-                            let mut tip = crate::timeline::status_tip(&f.name, f.kind.type_name(), err, warn).plain();
+                            let mut tip =
+                                crate::timeline::status_tip(&f.name, &crate::timeline::type_label(f.kind.default_name_kind()), err, warn).plain();
                             if is_suppressed {
                                 tip.push_str("\nSuppressed (excluded from 3D solid geometry rebuild)");
                             }

@@ -1,11 +1,11 @@
 //! Plain reads and builds of record values that need no kernel: the record curve a sketch
-//! segment is on its plane, the edges a face uses, and the analytic surface a face lies on with
-//! its outward side ([`Surf`]), and the heap bytes a record curve holds
-//! ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
+//! segment, ellipse or control point spline is on its plane, the edges a face uses, and the
+//! analytic surface a face lies on with its outward side ([`Surf`]), and the heap bytes a record
+//! curve holds ([`record_curve_heap_bytes`]). Every kernel's adapter and the features
 //! that build faces themselves share them.
 
 use solidcore_record::brep::{self, Brep, Frame, Loop, Shell, Surface};
-use solidcore_record::{Plane, Vec3};
+use solidcore_record::{Plane, Vec2, Vec3};
 
 /// A sketch segment on `plane` as the record curve that is it, on its interval, running the
 /// segment's way: a line, a circle (an arc's; clockwise ones on the frame turned over), a cubic
@@ -49,6 +49,52 @@ pub fn sketch_record_curve(plane: &Plane, s: &solidcore_record::Seg2) -> Option<
         _ => false,
     };
     (ok && out.1.iter().all(|t| t.is_finite())).then_some(out)
+}
+
+/// A whole ellipse drawn on `plane` as the record curve that is it, on its interval: its centre,
+/// the end of its major axis and its minor radius. `None` where it is none: numbers that are not
+/// finite, or an axis with no length.
+pub fn sketch_record_ellipse(plane: &Plane, center: Vec2, major: Vec2, minor: f64) -> Option<(brep::Curve, [f64; 2])> {
+    let v = |v: Vec3| [v.x, v.y, v.z];
+    let axis = cad_geom::sketch::line_direction(center, major)?;
+    let reach = cad_geom::sketch::along(major - center, axis);
+    let frame = Frame {
+        origin: v(cad_geom::sketch::plane_to_world(plane, center)),
+        x_axis: v(cad_geom::sketch::plane_dir_to_world(plane, axis)),
+        y_axis: v(cad_geom::sketch::plane_dir_to_world(plane, Vec2::new(-axis.y, axis.x))),
+    };
+    let finite = frame.origin.iter().chain(&frame.x_axis).chain(&frame.y_axis).all(|x| x.is_finite());
+    let sized = [reach, minor].iter().all(|r| r.is_finite() && *r > 0.0);
+    (finite && sized).then_some((brep::Curve::Ellipse { frame, radii: [reach, minor] }, [0.0, std::f64::consts::TAU]))
+}
+
+/// A control point spline drawn on `plane` as the record curve that is it, on its domain: its
+/// degree, its full `knots`, a weight for each point and its control points. All weights alike
+/// make a plain B-spline; others are taken with the largest as 1, which leaves the curve as it is
+/// and keeps the weighted points finite. `None` where the counts do not fit, a weight is not positive or a number
+/// is not finite.
+pub fn sketch_record_spline(plane: &Plane, degree: usize, knots: &[f64], weights: &[f64], points: &[Vec2]) -> Option<(brep::Curve, [f64; 2])> {
+    let n = points.len();
+    let counts = degree >= 1 && n > degree && weights.len() == n && Some(knots.len()) == n.checked_add(degree)?.checked_add(1);
+    let finite = knots.iter().chain(weights).all(|x| x.is_finite()) && points.iter().all(|p| p.x.is_finite() && p.y.is_finite());
+    if !counts || !finite || weights.iter().any(|w| *w <= 0.0) {
+        return None;
+    }
+    let interval = [*knots.get(degree)?, *knots.get(n)?];
+    let knots = knots.to_vec();
+    let curve = if weights.windows(2).any(|w| matches!(w, [a, b] if a != b)) {
+        let largest = weights.iter().copied().fold(0.0, f64::max);
+        let homogeneous: Vec<[f64; 4]> =
+            points.iter().zip(weights).map(|(p, w)| cad_geom::sketch::plane_to_world_weighted(plane, *p, *w / largest)).collect();
+        if !homogeneous.iter().all(|q| q.iter().all(|x| x.is_finite()) && q[3] > 0.0) {
+            return None;
+        }
+        brep::Curve::RationalSpline { knots, homogeneous }
+    } else {
+        let on = |p: &Vec2| cad_geom::sketch::plane_to_world(plane, *p);
+        brep::Curve::Spline { knots, points: points.iter().map(on).map(|q| [q.x, q.y, q.z]).collect() }
+    };
+    (interval[0] < interval[1]).then_some((curve, interval))
 }
 
 /// The record edges each face of `b` uses.
@@ -137,5 +183,32 @@ mod tests {
         let frame = brep::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, -1.0, 0.0] };
         assert_eq!(sketch_record_curve(&plane, &arc), Some((brep::Curve::Circle { frame, radius: 2.0 }, [-0.5, 0.5])));
         assert_eq!(sketch_record_curve(&plane, &Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::new(1.0, 0.0) }), None);
+    }
+
+    /// An ellipse and a control point spline of a sketch are the record curves they are on its plane
+    /// (here YZ-like: x along world Y, y along world Z), weights carried where they differ.
+    #[test]
+    fn sketch_ellipses_and_splines_become_their_record_curves() {
+        let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::new(0.0, 1.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+        let v = Vec2::new;
+        let frame = brep::Frame { origin: [5.0, 1.0, 2.0], x_axis: [0.0, 0.0, 1.0], y_axis: [0.0, -1.0, 0.0] };
+        let ellipse = sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 3.0);
+        assert_eq!(ellipse, Some((brep::Curve::Ellipse { frame, radii: [6.0, 3.0] }, [0.0, std::f64::consts::TAU])));
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 2.0), 3.0), None);
+        assert_eq!(sketch_record_ellipse(&plane, v(1.0, 2.0), v(1.0, 8.0), 0.0), None);
+
+        let (knots, points) = ([0.0, 0.0, 0.0, 2.0, 2.0, 2.0], [v(0.0, 0.0), v(1.0, 2.0), v(3.0, 0.0)]);
+        let flat = brep::Curve::Spline { knots: knots.to_vec(), points: vec![[5.0, 0.0, 0.0], [5.0, 1.0, 2.0], [5.0, 3.0, 0.0]] };
+        assert_eq!(sketch_record_spline(&plane, 2, &knots, &[1.0; 3], &points), Some((flat, [0.0, 2.0])));
+        let homogeneous = vec![[5.0, 0.0, 0.0, 1.0], [2.5, 0.5, 1.0, 0.5], [5.0, 3.0, 0.0, 1.0]];
+        let weighted = brep::Curve::RationalSpline { knots: knots.to_vec(), homogeneous };
+        // The same curve whatever the scale of its weights, also where a weight times a coordinate
+        // is past the largest number.
+        for weights in [[1.0, 0.5, 1.0], [2.0, 1.0, 2.0], [1e308, 5e307, 1e308]] {
+            assert_eq!(sketch_record_spline(&plane, 2, &knots, &weights, &points), Some((weighted.clone(), [0.0, 2.0])), "{weights:?}");
+        }
+        for (degree, weights) in [(3, vec![1.0; 3]), (2, vec![1.0; 2]), (2, vec![1.0, 0.0, 1.0]), (usize::MAX, vec![1.0; 3])] {
+            assert_eq!(sketch_record_spline(&plane, degree, &knots, &weights, &points), None, "{degree} {weights:?}");
+        }
     }
 }

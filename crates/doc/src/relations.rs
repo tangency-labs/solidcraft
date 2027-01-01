@@ -140,6 +140,12 @@ impl Found<'_> {
             },
             PlaneRef::Face { name: Some(name), .. } => self.face(name, RelationKind::Face),
             PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => self.plane(base, d),
+            PlaneRef::Attached { base, attachment } => {
+                self.plane(base, d);
+                for g in attachment.refs() {
+                    self.geo(g, d);
+                }
+            }
             PlaneRef::ThroughPoint { base, point } => {
                 self.plane(base, d);
                 self.geo(point, d);
@@ -154,9 +160,14 @@ impl Found<'_> {
             | PlaneRef::TwoEdges { a, b }
             | PlaneRef::AxisPoint { axis: a, point: b }
             | PlaneRef::Perpendicular { plane: a, line: b }
-            | PlaneRef::SquareToLine { line: a, point: b } => {
+            | PlaneRef::SquareToLine { line: a, point: b, .. } => {
                 self.geo(a, d);
                 self.geo(b, d);
+            }
+            PlaneRef::BestFit { points } => {
+                for g in points {
+                    self.geo(g, d);
+                }
             }
             PlaneRef::ThreePoints { a, b, c } => {
                 for g in [a, b, c] {
@@ -196,6 +207,7 @@ impl Found<'_> {
             GeoRef::Plane { plane } => self.plane(plane, depth + 1),
             GeoRef::Snap { of, .. } => self.geo(of, depth + 1),
             GeoRef::Point { .. }
+            | GeoRef::CloudPoint { .. }
             | GeoRef::Datum { .. }
             | GeoRef::Vertex { edges: None, .. }
             | GeoRef::Edge { name: None, .. }
@@ -219,9 +231,10 @@ impl Found<'_> {
                 self.add(*sketch, RelationKind::Projection);
                 body(self, b);
             }
-            LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
-                self.add(*feature, RelationKind::Projection)
-            }
+            LinkSource::ConstructionPoint { feature }
+            | LinkSource::ConstructionAxis { feature }
+            | LinkSource::ConstructionPlane { feature }
+            | LinkSource::FeatureBodies { feature } => self.add(*feature, RelationKind::Projection),
             // An origin axis, or a component origin's, by its datum key: never a feature's name.
             LinkSource::Axis { name } => self.origin(name),
             // An origin plane or a component origin's, by its datum key.

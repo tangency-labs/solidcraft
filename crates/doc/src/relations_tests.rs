@@ -122,6 +122,68 @@ fn a_tangent_plane_at_a_point_names_the_point() {
     assert_eq!(parents(&r, tangent), vec![(base, kinds(&[RelationKind::Face])), (point, kinds(&[RelationKind::Construction]))]);
 }
 
+/// A sketch that projects the bodies of a feature, picked as a feature, has that feature as a
+/// parent, whatever its bodies are called.
+#[test]
+fn a_link_to_a_features_bodies_names_that_feature() {
+    use crate::sketch::{Link, LinkKind, LinkSource, Sketch};
+    let mut doc = Document::new("feature bodies");
+    let base = block(&mut doc, "Base", 0.0);
+    block(&mut doc, "Other", 20.0);
+    let mut sketch = Sketch::default();
+    sketch.links.push(Link::new("j1".into(), LinkKind::Project, LinkSource::FeatureBodies { feature: base }));
+    let outline = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Outline")).unwrap();
+    let r = Relations::of(&doc);
+    assert_eq!(parents(&r, outline), vec![(base, kinds(&[RelationKind::Projection]))]);
+}
+
+/// A plane attached to its support by a picked origin and direction has the support and what both
+/// picks are on as parents: here a curve of a sketch, by its centre, and a construction point.
+#[test]
+fn an_attached_plane_names_its_support_and_what_it_is_snapped_to() {
+    use crate::construct::{AttachmentDirection, PlaneAttachment, SnapAt};
+    use crate::sketch::Sketch;
+    let mut doc = Document::new("attached");
+    let base = block(&mut doc, "Base", 0.0);
+    let sketch =
+        doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::default() }, Some("S1")).unwrap();
+    let point = add(&mut doc, json!({"type": "construction_point", "def": {"type": "at", "point": {"type": "point", "p": [5, 5, 10]}}}), "Pt");
+    let support: PlaneRef = serde_json::from_value(json!({"type": "face", "plane": {}, "at": [5, 5, 10], "name": format!("F{base}:top")})).unwrap();
+    let origin = GeoRef::Snap {
+        of: Box::new(GeoRef::SketchCurve { sketch, curve: "c1".into() }),
+        kind: SnapAt::Centre,
+        at: cad_values::Vec3::ZERO,
+        end: None,
+    };
+    let attachment = PlaneAttachment {
+        origin: Some(origin),
+        direction: Some(AttachmentDirection::Toward(GeoRef::ConstructPoint { feature: FeatureId(point) })),
+        align_y: false,
+        offset: None,
+        rotation: None,
+    };
+    let plane = PlaneRef::Attached { base: Box::new(support), attachment: Box::new(attachment) };
+    let attached = doc.add_feature(FeatureKind::ConstructionPlane { plane }, Some("Attached")).unwrap();
+    let r = Relations::of(&doc);
+    assert_eq!(
+        parents(&r, attached),
+        vec![(base, kinds(&[RelationKind::Face])), (sketch, kinds(&[RelationKind::Sketch])), (point, kinds(&[RelationKind::Construction]))]
+    );
+}
+
+/// A best-fit plane has the feature under each of its points as a parent.
+#[test]
+fn a_best_fit_plane_names_what_its_points_are_on() {
+    let mut doc = Document::new("best fit");
+    let at = |p: [i32; 3]| json!({"type": "construction_point", "def": {"type": "at", "point": {"type": "point", "p": p}}});
+    let points: Vec<u64> = [("P1", [0, 0, 0]), ("P2", [10, 0, 0]), ("P3", [0, 10, 0])].map(|(name, p)| add(&mut doc, at(p), name)).to_vec();
+    let picks: Vec<_> = points.iter().map(|id| json!({"type": "construct_point", "feature": id})).collect();
+    let plane = add(&mut doc, json!({"type": "construction_plane", "plane": {"type": "best_fit", "points": picks}}), "Fit");
+    let r = Relations::of(&doc);
+    let construction = kinds(&[RelationKind::Construction]);
+    assert_eq!(parents(&r, plane), points.iter().map(|id| (*id, construction.clone())).collect::<Vec<_>>());
+}
+
 /// A body trimmed by planes has each of its planes as a parent, as a split by one plane has its
 /// plane.
 #[test]
@@ -156,6 +218,7 @@ fn a_trim_by_planes_is_a_child_of_each_of_its_planes() {
                 curves: Vec::new(),
                 extend: true,
                 whole_curves: false,
+                passed_by_once: true,
             },
             Some("Trim"),
         )

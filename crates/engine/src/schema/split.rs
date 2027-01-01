@@ -28,8 +28,15 @@ pub struct SplitBodyParams {
     /// The body to split, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
+    /// More bodies, by name, that the same tool splits, each by a split of its own in the
+    /// timeline, all in one undo step. All are split or none. The reply is the last split's, with
+    /// the bodies of all of them. Not with `keep_name_at`, `trim_piece`, `name` or the names of
+    /// new bodies, and not when a split is edited.
+    #[serde(default)]
+    pub more_bodies: Option<StringList>,
     /// The world point on or inside exactly one piece. That piece keeps the original body's name.
-    /// Omit this point to use the usual piece order. Use it when keeping all pieces.
+    /// Without it the largest piece keeps the name, or, where a whole solid cuts, the part inside
+    /// the solid. Use it when keeping all pieces.
     #[serde(default)]
     pub keep_name_at: Option<Point3>,
     /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs

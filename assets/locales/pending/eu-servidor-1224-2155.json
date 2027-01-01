@@ -23,7 +23,7 @@
     "step_export.edition_1": "1. edizioa (2014)",
     "step_export.edition_3": "3. edizioa (2022)",
     "step_export.edition_4": "4. edizioa (2025)",
-    "step_export.edition_help": "Fitxategiak aitortzen duen STEP AP242 estandarraren edizioa. Aukeratu 3 edo 4 hartzaileak eskatzen duenean. SolidCraft-en idazleak orduan eredu eta PMI berberak idazten ditu.",
+    "step_export.edition_help": "Fitxategiak aitortzen duen STEP AP242 estandarraren edizioa. Aukeratu 2, 3 edo 4 hartzaileak eskatzen duenean. SolidCraft-en idazleak orduan eredu eta PMI berberak idazten ditu.",
     "ui.agent_chat_replace_unsaved": "{command}: ordeztu diseinua eta baztertu gorde gabeko aldaketak",
     "ui.minimum_radius_unmeasured": "Gutxieneko erradioa: ezin izan da aurpegi hau neurtu"
   }

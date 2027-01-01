@@ -92,6 +92,14 @@
 //!   edges, once they have parted, have the face between them (`cusp_is_sliver`). A turn read
 //!   as nothing holds the directions inside it as upstream's does: a corner can be that thin
 //!   in the surface's parameters alone.
+//! - **Samples at one distance from the vertex (solidcore-native, #18804).** Where the curve
+//!   leaves a vertex along an edge, `GetLoopCrossings` tells the side it is on from the gap
+//!   between a point on the edge and one on the curve. Upstream steps the curve by the ratio of
+//!   its UV speed to the length of the edge's UV tangent, which is a unit vector, so the two
+//!   points are at different distances from the vertex. Where the edge only touches the curve
+//!   and bends away, the gap is then mostly the distance along them, and its side is that of
+//!   the farther point, not of the curve. The curve is read as far from the vertex as the
+//!   edge's point is.
 //! - **Recursion.** None.
 
 use super::p1::{missing_defect, EVAL_1ST};
@@ -2339,8 +2347,9 @@ impl<O: ClassObject> CurveClassification<O> {
                         let mut smp_pn = [Vec3::UNDEF; 2];
                         let mut bn_point = Vec3::UNDEF;
                         let mut bn_binormal = Vec3::UNDEF;
+                        let classify_speed = t1.length();
+                        let vertex_point = classify_crv_pn[0];
                         for _ in 0..10 {
-                            eval_pn_into(k, c.classify_crv, smp_classify_crv_param, &mut smp_pn)?;
                             edgeuse_evaluate_binormal(
                                 c.k,
                                 c.geometry,
@@ -2349,6 +2358,15 @@ impl<O: ClassObject> CurveClassification<O> {
                                 &mut bn_point,
                                 &mut bn_binormal,
                             )?;
+                            // solidcore-native (#18804): the curve as far from the vertex as
+                            // the edge's sample is (module docs)
+                            let along = (bn_point - vertex_point).length() / classify_speed;
+                            let curve_param = if along.is_finite() {
+                                this_param + if kk == 0 { along } else { -along }
+                            } else {
+                                smp_classify_crv_param
+                            };
+                            eval_pn_into(k, c.classify_crv, curve_param, &mut smp_pn)?;
                             let gap = smp_pn[0] - bn_point;
                             if !is_degenerate_vec3(c.k, gap, None) {
                                 let dir = if bn_binormal.dot(gap) > 0.0 {

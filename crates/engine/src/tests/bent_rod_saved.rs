@@ -18,6 +18,31 @@ fn shelled_bent_rod(s: &mut Session) {
     run(s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": 1}));
 }
 
+/// #37302: SolidCraft 0.70.0 saved `loft-shell-thick-at-a-seam-0.70.0.sc`: the issue's loft of an
+/// ellipse, a circle and a slot, shelled 0.772 with its top open. The inner edge between two sides
+/// ran on along another curve there, and the wall beside it came out too thick, 0.26 mm³ in all.
+/// Opened now, the design is shown as saved at first, the rebuild says the body came out
+/// differently, and Undo shows it with the right wall.
+///
+/// The volume runs smoothly with the wall. At 0.77 and 0.774 that release had the right walls,
+/// 1299.708 and 1306.056 mm³, so the right volume at 0.772 lies halfway between them.
+#[test]
+fn a_loft_shell_saved_by_0_70_0_with_a_thick_wall_at_a_seam_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shell-thick-at-a-seam-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = volume(&mut s);
+    assert!((saved - 1_303.146_19).abs() < 1e-4, "shown as saved: {saved}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently"), "{said}");
+    let kept = volume(&mut s);
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = volume(&mut s);
+    let halfway = 0.5 * (1_299.708_29 + 1_306.055_9);
+    assert!((rebuilt - halfway).abs() < 0.01, "rebuilt: {rebuilt} against {halfway}");
+}
+
 /// #33642: SolidCraft 0.69.0 saved `shelled-bent-rod-0.69.0.sc` from the design above. The sweep
 /// meets curves that coincide up to the second curve's end, where 0.69.0 trimmed the first curve's
 /// interval instead of the second's. No crossing was missed here, so 0.69.0's rod is right, and
