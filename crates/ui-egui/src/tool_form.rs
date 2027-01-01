@@ -239,8 +239,14 @@ fn show(
             }
             entered
         }
-        Element::Choice { label, selected, options, targets, picked, typed } => {
-            if let Some(typed) = typed {
+        Element::Choice { label, selected, options, targets, icons, picked, typed } => {
+            if !icons.is_empty() {
+                let response = kit::row(ui, label, |ui| ui.scope(|ui| kit::icon_options(ui, selected, options, icons)));
+                *control_rect = Some(response.response.rect);
+                if let Some(picked) = picked {
+                    *picked = response.inner;
+                }
+            } else if let Some(typed) = typed {
                 let (response, escaped) = kit::row(ui, label, |ui| kit::dropdown_typed(ui, id, selected, options, typed.value, typed.expression));
                 if escaped {
                     report::claim_escape(ui.ctx());

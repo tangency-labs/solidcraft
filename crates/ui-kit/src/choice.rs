@@ -1,6 +1,6 @@
 //! Choice elements for dense cards; see `docs/ui-kit.md` for tokens and usage.
 use super::{
-    layout::{label, section},
+    layout::{label, row_label_tooltip, section},
     metrics::*,
     text::paint_text,
 };
@@ -367,6 +367,126 @@ pub fn segmented_icons(ui: &mut Ui, selected: &mut usize, options: &[IconSegment
     }
     solidcraft_ui_registry::publish_target_as(&format!("dialog:{}", label(ui)), &format!("dialog:segments:{}", label(ui)), rect);
     clicked
+}
+
+/// One choice of a form whose options are icons standing side by side: every option is in view
+/// and one click away. `icons` go with `options` in their order; hovering an icon names its
+/// option, which is also its accessible name, and shows the row's help under the name. The row is
+/// one stop for Tab, at the chosen option, and the arrow keys choose the option beside it. True when an option was chosen, the one
+/// already chosen included. The handle `dialog:<row>` stands on the chosen option, and
+/// `dialog:<row>:<option>` on each. Tokens: `segmented tokens, space_2/4/12, form_primary; icon palette`.
+pub fn icon_options(ui: &mut Ui, selected: &mut usize, options: &[&str], icons: &[&str]) -> bool {
+    let t = Tokens::get();
+    let row = label(ui).to_string();
+    let help = row_label_tooltip(ui).map(str::to_owned);
+    let (rect, _) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::hover());
+    ui.painter().rect_filled(rect, t.control_radius, t.control_fill);
+    let last = options.len().saturating_sub(1);
+    let width = rect.width() / options.len().max(1) as f32;
+    let rtl = ui.layout().main_dir() == egui::Direction::RightToLeft;
+    let column_of = |index: usize| if rtl { last.saturating_sub(index) } else { index };
+    let segment_of = |index: usize| egui::Rect::from_min_size(rect.min + vec2(column_of(index) as f32 * width, 0.0), vec2(width, rect.height()));
+    let mut picked = false;
+    // An arrow chooses before the row is drawn, so the whole row shows the new choice.
+    let mut current = (*selected).min(last);
+    let id = ui.make_persistent_id(("icon_option", current));
+    if ui.is_enabled()
+        && ui.memory(|memory| memory.has_focus(id))
+        && let Some(next) = arrow_choice(ui, id, current, last, rtl)
+    {
+        let chosen = ui.make_persistent_id(("icon_option", next));
+        ui.memory_mut(|memory| memory.request_focus(chosen));
+        ui.ctx().request_repaint();
+        (*selected, current, picked) = (next, next, true);
+    }
+    let mut focused = false;
+    for (index, option) in options.iter().enumerate() {
+        let column = column_of(index);
+        let segment = segment_of(index);
+        // Only the chosen option takes the focus, so Tab goes on to the next row.
+        let sense = if index == current { egui::Sense::click() } else { egui::Sense::CLICK };
+        let response = ui.interact(segment, ui.make_persistent_id(("icon_option", index)), sense);
+        let on = *selected == index;
+        let rounding = egui::CornerRadius {
+            nw: if column == 0 { t.control_radius } else { 0 },
+            sw: if column == 0 { t.control_radius } else { 0 },
+            ne: if column == last { t.control_radius } else { 0 },
+            se: if column == last { t.control_radius } else { 0 },
+        };
+        if on || response.hovered() {
+            ui.painter().rect_filled(segment, rounding, if on { t.selected_bg } else { t.hover });
+        }
+        if column > 0 {
+            ui.painter().vline(segment.left(), segment.y_range(), t.control_border_stroke(t.control_border));
+        }
+        if let Some(icon) = icons.get(index) {
+            let side = (segment.width().min(segment.height()) - t.space_4).max(t.space_12);
+            let dim = if ui.is_enabled() { 1.0 } else { 0.35 };
+            let at = egui::Rect::from_center_size(segment.center(), vec2(side, side));
+            crate::icons::paint_icon(ui.painter(), at, icon, dim * f32::from(t.icon.a()) / 255.0);
+        }
+        t.button_bevel_with_radius(ui, &response, on, rounding);
+        if response.has_focus() {
+            ui.painter().rect_stroke(segment.shrink(t.space_2), t.control_radius, t.control_border_stroke(t.form_primary), egui::StrokeKind::Inside);
+        }
+        let name = solidcraft_ui_text::tr_label(option);
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, name));
+        solidcraft_ui_registry::publish_target(&format!("dialog:{row}:{option}"), segment);
+        if index == current {
+            focused = response.has_focus();
+        }
+        let response = match &help {
+            Some(help) => response.backing_on_hover_text(format!("{name}\n\n{help}")),
+            None => response.backing_on_hover_text(name),
+        };
+        if response.clicked() {
+            *selected = index;
+            picked = true;
+            // Enter on an option chooses it and leaves the form open.
+            if !response.clicked_by(egui::PointerButton::Primary) {
+                ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            }
+        }
+    }
+    solidcraft_ui_registry::publish_handle(&format!("dialog:{row}"), segment_of((*selected).min(last)).center());
+    // The focus goes with a clicked choice. egui takes it back from an option drawn as not chosen, so it
+    // moves once the whole row is drawn.
+    if focused && *selected != current {
+        let chosen = ui.make_persistent_id(("icon_option", *selected));
+        ui.memory_mut(|memory| memory.request_focus(chosen));
+        ui.ctx().request_repaint();
+    }
+    if t.borders.bevel.is_none() {
+        ui.painter().rect_stroke(rect, t.control_radius, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+    }
+    solidcraft_ui_registry::publish_rect(&format!("dialog:segments:{row}"), rect);
+    picked
+}
+
+/// The option an arrow key moves to from `current` in a focused row of [`icon_options`], whose
+/// focused option is `id`; None without an arrow key or at the row's end. In a right-to-left row
+/// Left goes on and Right goes back.
+fn arrow_choice(ui: &Ui, id: egui::Id, current: usize, last: usize, rtl: bool) -> Option<usize> {
+    use egui::{Key, Modifiers};
+    // The arrows act on the row here, where egui would move the focus to another control.
+    let arrows = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(id, arrows));
+    let (onward, back) = if rtl { (Key::ArrowLeft, Key::ArrowRight) } else { (Key::ArrowRight, Key::ArrowLeft) };
+    let (forward, backward) = ui.input_mut(|input| {
+        let mut pressed = |key| input.consume_key(Modifiers::NONE, key);
+        (pressed(onward) | pressed(Key::ArrowDown), pressed(back) | pressed(Key::ArrowUp))
+    });
+    if forward || backward {
+        // The filter holds from the frame after the focus arrives. An arrow before that has
+        // already started a move of the focus, which stops here.
+        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+    }
+    let next = match (forward, backward) {
+        (true, false) => current.saturating_add(1).min(last),
+        (false, true) => current.saturating_sub(1),
+        _ => current,
+    };
+    (next != current).then_some(next)
 }
 
 /// How many columns of a checkbox grid fit their labels: `wanted`, or fewer, down to one,

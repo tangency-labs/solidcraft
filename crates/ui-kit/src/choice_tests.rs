@@ -294,6 +294,158 @@ fn segmented_click_changes_selection_and_keeps_all_choices_visible() {
     }
 }
 
+/// A click chooses an option of an icon row, and choosing the current one again is reported too.
+#[test]
+fn icon_options_choose_on_a_click_and_report_the_current_one_again() {
+    let ctx = context();
+    let (mut selected, mut picks) = (0, 0);
+    let mut draw = |ui: &mut Ui| {
+        picks += usize::from(row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"])));
+    };
+    frame(&ctx, vec![], &mut draw);
+    let pos = registry::handle_at("dialog:Side:Two").unwrap();
+    for _ in 0..2 {
+        frame(&ctx, pointer(pos, true), &mut draw);
+        frame(&ctx, pointer(pos, false), &mut draw);
+    }
+    frame(&ctx, vec![], &mut draw);
+    let row = registry::rect_of("dialog:segments:Side").unwrap();
+    for option in ["One", "Two", "Three"] {
+        assert!(row.contains(registry::handle_at(&format!("dialog:Side:{option}")).unwrap()), "{option} is in view");
+    }
+    assert_eq!(registry::handle_at("dialog:Side"), Some(pos), "the row's handle stands on the chosen option");
+    assert_eq!((selected, picks), (1, 2));
+}
+
+/// An icon row is one stop for Tab, at the chosen option; the arrows choose the option beside it
+/// and stop at the ends, and Tab goes on to the next control.
+#[test]
+fn icon_options_are_one_tab_stop_and_the_arrows_choose() {
+    use egui::Key;
+    let ctx = context();
+    let mut selected = 1;
+    let mut after = None;
+    let mut press = |key: Option<Key>| {
+        let events = key
+            .map(|key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE })
+            .into_iter()
+            .collect();
+        // The frame of the key, and one more for the focus it moves. Both draw one chosen option.
+        for events in [events, vec![]] {
+            let output = frame_output(&ctx, events, |ui| {
+                row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
+                after = Some(ui.button("After").id);
+            });
+            assert_eq!(chosen_fills(&output), 1, "{key:?} draws one option as chosen");
+        }
+        (selected, ctx.memory(|memory| memory.focused()), after)
+    };
+    press(None);
+    let (_, focused, button) = press(Some(Key::Tab));
+    assert!(focused.is_some() && focused != button, "Tab stops at the row");
+    for (key, want) in [(Key::ArrowRight, 2), (Key::ArrowRight, 2), (Key::ArrowLeft, 1), (Key::ArrowUp, 0), (Key::ArrowLeft, 0), (Key::ArrowDown, 1)]
+    {
+        let (chosen, focused, button) = press(Some(key));
+        assert_eq!(chosen, want, "{key:?}");
+        assert!(focused.is_some() && focused != button, "{key:?} keeps the focus in the row");
+    }
+    let (chosen, focused, button) = press(Some(Key::Tab));
+    assert_eq!((chosen, focused), (1, button), "the next Tab leaves the row");
+}
+
+/// How many options of an icon row a frame drew as chosen.
+fn chosen_fills(output: &egui::FullOutput) -> usize {
+    let chosen = solidcraft_theme::Tokens::get().selected_bg;
+    output.shapes.iter().filter(|clipped| matches!(&clipped.shape, egui::Shape::Rect(rect) if rect.fill == chosen)).count()
+}
+
+/// Arrows in frames that follow each other directly stay in the row, at its end too, and the
+/// row's handle stands on the new choice in the frame that makes it.
+#[test]
+fn icon_options_keep_the_focus_when_arrows_come_in_consecutive_frames() {
+    let ctx = context();
+    let mut selected = 1;
+    let mut below = None;
+    let mut step = |events| {
+        frame(&ctx, events, |ui| {
+            row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two", "Three"], &["one", "two", "three"]));
+            // As wide as the row, so it is straight below the last option.
+            below = Some(ui.add_sized([ui.available_width(), 20.0], egui::Button::new("Below")).id);
+        });
+        assert_eq!(
+            registry::handle_at("dialog:Side"),
+            registry::handle_at(&format!("dialog:Side:{}", ["One", "Two", "Three"][selected])),
+            "the row's handle stands on the chosen option"
+        );
+        (selected, ctx.memory(|memory| memory.focused()), below)
+    };
+    step(vec![]);
+    step(key(egui::Key::Tab));
+    step(vec![]);
+    let (chosen, on_last, _) = step(key(egui::Key::ArrowDown));
+    assert_eq!(chosen, 2);
+    for _ in 0..2 {
+        let (chosen, focused, below) = step(key(egui::Key::ArrowDown));
+        assert_eq!((chosen, focused), (2, on_last), "the focus stays on the last option");
+        assert_ne!(focused, below);
+    }
+}
+
+/// Hovering an icon of a row that has help shows the help too, under the name.
+#[test]
+fn icon_options_show_the_help_of_their_row_on_hover() {
+    let ctx = context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut selected = 0;
+    let mut at = egui::Pos2::ZERO;
+    let mut texts = Vec::new();
+    for pass in 0..8 {
+        let events = if pass == 0 { vec![] } else { vec![egui::Event::PointerMoved(at)] };
+        let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            crate::with_row_label_tooltip(ui, "What each side does.", |ui| {
+                row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two"], &["one", "two"]));
+            });
+        });
+        at = registry::handle_at("dialog:Side:Two").unwrap();
+        texts.clear();
+        for clipped in &output.shapes {
+            each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            });
+        }
+    }
+    assert!(texts.iter().any(|text| text == "Two\n\nWhat each side does."), "{texts:?}");
+}
+
+/// Hovering an icon shows the name of its option.
+#[test]
+fn icon_options_name_themselves_on_hover() {
+    let ctx = context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut selected = 0;
+    let mut at = egui::Pos2::ZERO;
+    let mut texts = Vec::new();
+    for pass in 0..8 {
+        let events = if pass == 0 { vec![] } else { vec![egui::Event::PointerMoved(at)] };
+        let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+            row(ui, "Side", |ui| icon_options(ui, &mut selected, &["One", "Two"], &["one", "two"]));
+        });
+        at = registry::handle_at("dialog:Side:Two").unwrap();
+        texts.clear();
+        for clipped in &output.shapes {
+            each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Text(text) = shape {
+                    texts.push(text.galley.text().to_string());
+                }
+            });
+        }
+    }
+    assert!(texts.iter().any(|text| text == "Two"), "{texts:?}");
+    assert!(!texts.iter().any(|text| text == "One"), "only the hovered option is named: {texts:?}");
+}
+
 #[test]
 fn optional_field_keeps_empty_default_and_options_use_two_columns() {
     let ctx = crate::test_support::context();

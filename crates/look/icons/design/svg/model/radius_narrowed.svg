@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Narrowed radius</title>
+  <path d="M8 57L8 26M26 8L48 8" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8 26A18 18 0 0 1 26 8" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M50 24L38 24M24 52L24 38" fill="none" stroke="currentColor" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M25 24L38 16.5L38 31.5Z" fill="currentColor"/>
+  <path d="M24 25L16.5 38L31.5 38Z" fill="currentColor"/>
+  <path d="M56 5L56 33" fill="none" stroke="#6f879c" stroke-width="5.6" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>
