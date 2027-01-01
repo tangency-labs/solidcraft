@@ -6,10 +6,12 @@ use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
 
 use crate::aabb2::Aabb2;
 use crate::rigid::{Rigid2, Rigid3};
+use crate::values::Aabb3;
 use crate::vec_geom::{Vec2Geom, Vec3Geom};
 
 /// A straight segment translated in a given direction, with thickness measured
 /// perpendicular to the plane swept out by the segment.
+#[derive(Clone, Copy)]
 pub struct DirectedWall {
     /// The plane of the wall, with the original segment on its x axis.
     pub plane: Plane,
@@ -18,6 +20,8 @@ pub struct DirectedWall {
     pub start: Plane,
     end: Vec2,
     step: Vec2,
+    /// Where a drafted wall has its thickness, if not at its segment.
+    thickness_at: Option<Vec3>,
 }
 
 impl DirectedWall {
@@ -37,7 +41,38 @@ impl DirectedWall {
             start,
             end: Vec2::new((b - a).len(), 0.0),
             step,
+            thickness_at: None,
         })
+    }
+
+    /// The ends of the segment the wall starts from.
+    #[must_use]
+    pub fn line(&self) -> [Vec3; 2] {
+        [Vec2::ZERO, self.end].map(|at| self.plane.to_world(at))
+    }
+
+    /// The unit direction of the travel.
+    #[must_use]
+    pub fn along(&self) -> Vec3 {
+        self.start.normal()
+    }
+
+    /// This wall with its thickness on the plane through `at` square to the pull of its draft,
+    /// not on the one through its segment.
+    #[must_use]
+    pub fn with_thickness_at(self, at: Vec3) -> Self {
+        Self {
+            thickness_at: Some(at),
+            ..self
+        }
+    }
+
+    /// The neutral plane and the pull its sides lean about. `None` for a pull without a direction.
+    #[must_use]
+    pub fn draft_plane(&self, pull: Vec3) -> Option<(Plane, Vec3)> {
+        let (neutral, pull) = self.draft_section().draft_plane(&self.plane, Some(pull))?;
+        let origin = self.thickness_at.unwrap_or(neutral.origin);
+        Some((Plane { origin, ..neutral }, pull))
     }
 
     /// Draft about the original sketch line, against the specified travel.
@@ -74,7 +109,7 @@ impl DirectedWall {
         // Square to the travel in the plane of the wall, out of it at the end of the run.
         let square = Vec2::new(self.step.y, -self.step.x);
         WallPlanes {
-            along: self.start.normal(),
+            along: self.along(),
             planes: [
                 (WallFace::Start, out(Vec2::ZERO, Vec2::new(0.0, -1.0))),
                 (WallFace::Far, out(self.step * travel, Vec2::new(0.0, 1.0))),
@@ -109,6 +144,12 @@ pub struct WallPlanes {
     pub along: Vec3,
     /// What each plane bounds, with a point of it and its unit normal out of the wall.
     pub planes: [(WallFace, [Vec3; 2]); 6],
+}
+
+/// Whether a unit direction `dir` runs along `plane` (perpendicular to its normal within `tol`).
+#[must_use]
+pub fn direction_in_plane(plane: &Plane, dir: Vec3, tol: f64) -> bool {
+    dir.is_finite() && dir.dot(plane.normal()).abs() <= tol
 }
 
 /// The geometry of a sketch plane ([`Plane`]): made from directions, and mapping points to and
@@ -250,6 +291,13 @@ impl PlaneGeom for Plane {
         let t = (self.origin - o).dot(n) / den;
         t.is_finite().then(|| o + dir * t)
     }
+}
+
+/// A run of length `run` along the unit direction `across`, found from `inset`, a point just in from
+/// the curve's end `tip`, measured from the end itself; never behind it.
+#[must_use]
+pub fn run_from_tip(run: f64, tip: Vec2, inset: Vec2, across: Vec2) -> f64 {
+    (run + (inset - tip).dot(across)).max(0.0)
 }
 
 /// World points comparing a run across a sketch plane at a curve's tip and just in from it.
@@ -500,6 +548,58 @@ pub fn normal_towards(normal: Vec3, dir: Vec3, tol: f64, was_flipped: bool) -> (
 pub fn same_cut(a: (Vec3, Vec3), b: (Vec3, Vec3)) -> bool {
     let tol = 1e-9 * (1.0 + a.0.len().max(b.0.len()));
     (a.0 - b.0).len() <= tol && (a.1 - b.1).len() <= 1e-9
+}
+
+/// A box square to the world axes as the three slabs that leave it, along X, Y and Z: each a point
+/// of its middle plane on that axis, the axis and its thickness. A side shorter than `thinnest`
+/// (a flat body's) grows to it about its middle.
+#[must_use]
+pub fn box_slabs(b: &Aabb3, thinnest: f64) -> [(Vec3, Vec3, f64); 3] {
+    let (middle, size) = (b.center(), b.size());
+    [
+        (Vec3::X, middle.x, size.x),
+        (Vec3::Y, middle.y, size.y),
+        (Vec3::Z, middle.z, size.z),
+    ]
+    .map(|(axis, at, thickness)| (axis * at, axis, thickness.max(thinnest)))
+}
+
+/// The box three slabs leave ([`box_slabs`] the other way), each a point of its middle plane, its
+/// unit normal and its thickness: `None` unless there is one square to each world axis (its normal
+/// within 1e-9 of the axis, either way round), all finite. Squaring the faces to their axes
+/// must move them by at most 1e-6 mm across the box (the section join tolerance).
+#[must_use]
+pub fn box_of_slabs(slabs: &[(Vec3, Vec3, f64)]) -> Option<Aabb3> {
+    let &[a, b, c] = slabs else { return None };
+    let along = |axis: Vec3| {
+        let mut on = [a, b, c].into_iter().filter(|(_, n, _)| {
+            (n.dot(axis).abs() - 1.0).abs() <= 1e-9 && n.cross(axis).len() <= 1e-9
+        });
+        let (at, n, thickness) = on.next()?;
+        // Intersect both faces with the axis. The given point can be far from that axis.
+        let alignment = n.dot(axis);
+        let middle = n.dot(at) / alignment;
+        let half = thickness / (2.0 * alignment.abs());
+        let (lo, hi) = (middle - half, middle + half);
+        (on.next().is_none() && lo.is_finite() && hi.is_finite() && half >= 0.0).then_some((
+            lo,
+            hi,
+            n / alignment - axis,
+        ))
+    };
+    let (x0, x1, dx) = along(Vec3::X)?;
+    let (y0, y1, dy) = along(Vec3::Y)?;
+    let (z0, z1, dz) = along(Vec3::Z)?;
+    let bounds = Aabb3 {
+        min: Vec3::new(x0, y0, z0),
+        max: Vec3::new(x1, y1, z1),
+    };
+    // Away from the axis each intercept shifts by -d·p. Bound this over all eight corners.
+    let reach = bounds.max.max(-bounds.min);
+    [dx, dy, dz]
+        .into_iter()
+        .all(|d| d.max(-d).dot(reach) <= 1e-6)
+        .then_some(bounds)
 }
 
 /// Whether two planes (point, unit normal) keep the same half-space. Unlike
@@ -1301,6 +1401,39 @@ mod outline_tests {
 mod turned_tests {
     use super::*;
 
+    /// On the plane through (1, 2, 3) with x = (0.6, 0.8, 0) and y = Z the normal is
+    /// x × y = (0.8, -0.6, 0), so 5 along it is (1 + 4, 2 - 3, 3) = (5, -1, 3). 2 along x and 3
+    /// along y from there is (6.2, 0.6, 6), which lies at (2, 3) in the first plane, 5 above it.
+    /// Both maps keep to the plain component sums, bit for bit: callers' results rest on them.
+    #[test]
+    fn an_offset_plane_moves_along_its_normal_and_keeps_its_coordinates() {
+        let base = Plane {
+            origin: Vec3::new(1.0, 2.0, 3.0),
+            x: Vec3::new(0.6, 0.8, 0.0),
+            y: Vec3::Z,
+        };
+        let moved = base.offset(5.0);
+        assert!((moved.origin - Vec3::new(5.0, -1.0, 3.0)).len() < 1e-12);
+        assert_eq!((moved.x, moved.y), (base.x, base.y));
+        let p = Vec3::new(6.2, 0.6, 6.0);
+        for plane in [base, moved] {
+            let at = plane.to_local(p);
+            assert!((at.x - 2.0).abs() < 1e-12 && (at.y - 3.0).abs() < 1e-12);
+        }
+        assert!((base.height(p) - 5.0).abs() < 1e-12);
+
+        let skew = base.turned(0.3);
+        let (o, x, y, n) = (skew.origin, skew.x, skew.y, skew.normal());
+        let by = Vec3::new(o.x + n.x * 0.7, o.y + n.y * 0.7, o.z + n.z * 0.7);
+        assert_eq!(skew.offset(0.7).origin, by);
+        let d = [p.x - o.x, p.y - o.y, p.z - o.z];
+        let local = Vec2::new(
+            d[0] * x.x + d[1] * x.y + d[2] * x.z,
+            d[0] * y.x + d[1] * y.y + d[2] * y.z,
+        );
+        assert_eq!(skew.to_local(p), local);
+    }
+
     /// `turned(a)` turns the frame about its normal from x towards y:
     /// x' = x·cos a + y·sin a, y' = y·cos a − x·sin a. On XY (x = X, y = Y, normal Z):
     /// a = 90° gives x' = Y, y' = −X; a = 30° gives x' = (√3/2, 1/2, 0), y' = (−1/2, √3/2, 0).
@@ -1580,6 +1713,58 @@ mod dir_to_local_tests {
 mod same_cut_tests {
     use super::*;
 
+    /// A 20 x 10 x 10 box is three slabs and back; two slabs, a leaning one and two along one axis
+    /// are no box.
+    #[test]
+    fn a_box_is_three_slabs_square_to_the_axes() {
+        let b = Aabb3 {
+            min: Vec3::new(20.0, 15.0, 10.0),
+            max: Vec3::new(40.0, 25.0, 20.0),
+        };
+        let slabs = box_slabs(&b, 0.01);
+        assert_eq!(slabs[0], (Vec3::new(30.0, 0.0, 0.0), Vec3::X, 20.0));
+        assert_eq!(slabs[1], (Vec3::new(0.0, 20.0, 0.0), Vec3::Y, 10.0));
+        assert_eq!(slabs[2], (Vec3::new(0.0, 0.0, 15.0), Vec3::Z, 10.0));
+        // in any order, turned over, and through any other point of the middle plane
+        let [x, y, z] = slabs;
+        assert_eq!(
+            box_of_slabs(&[z, (y.0 + Vec3::new(3.0, 0.0, 9.0), -y.1, y.2), x]),
+            Some(b)
+        );
+        assert_eq!(box_of_slabs(&[x, y]), None);
+        assert_eq!(box_of_slabs(&[x, y, (z.0, y.1, z.2)]), None);
+        assert_eq!(
+            box_of_slabs(&[x, y, (z.0, Vec3::new(0.0, 0.6, 0.8), z.2)]),
+            None
+        );
+        assert_eq!(box_of_slabs(&[x, y, (z.0, z.1, f64::NAN)]), None);
+        // a flat side is `thinnest` thick, about where it lies
+        let flat = Aabb3 {
+            max: Vec3::new(40.0, 25.0, 10.0),
+            ..b
+        };
+        assert_eq!(
+            box_slabs(&flat, 0.01)[2],
+            (Vec3::new(0.0, 0.0, 10.0), Vec3::Z, 0.01)
+        );
+    }
+
+    #[test]
+    fn almost_axial_slabs_keep_their_intercepts_only_when_the_faces_stay_close() {
+        let y = (Vec3::ZERO, Vec3::Y, 10.0);
+        let z = (Vec3::ZERO, Vec3::Z, 10.0);
+        // x + 1e-10 y = 0.01, whichever way the normal faces.
+        let n = Vec3::new(1.0, 1e-10, 0.0);
+        for normal in [n, -n] {
+            let x = (Vec3::new(0.0, 1e8, 0.0), normal, 10.0);
+            let b = box_of_slabs(&[x, y, z]).unwrap();
+            assert!((b.min.x + 4.99).abs() < 1e-12);
+            assert!((b.max.x - 5.01).abs() < 1e-12);
+            // At y = 1e8, snapping to the intercept would move the face by 0.01 mm.
+            assert!(box_of_slabs(&[x, (y.0, y.1, 2e8), z]).is_none());
+        }
+    }
+
     #[test]
     fn a_half_space_allows_a_different_point_on_the_plane_only() {
         let a = (Vec3::new(0.0, 15.0, 0.0), Vec3::Y);
@@ -1845,5 +2030,15 @@ mod swept_through_tests {
         ));
         assert!(swept_through(&plane, &[], &to, tol) && swept_through(&plane, &from, &[], tol));
         assert!(swept_through(&plane, &from, &[v(f64::NAN, 0.0, 0.0)], tol));
+    }
+
+    #[test]
+    fn direction_in_plane_checks_orthogonality_and_finiteness() {
+        let p = Plane::XY;
+        assert!(direction_in_plane(&p, Vec3::X, 1e-6));
+        assert!(direction_in_plane(&p, Vec3::Y, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::Z, 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(1.0, 0.0, 1e-4), 1e-6));
+        assert!(!direction_in_plane(&p, Vec3::new(f64::NAN, 0.0, 0.0), 1e-6));
     }
 }

@@ -726,6 +726,154 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     assert!(band.is_some_and(|b| b.min.x < 0.0 && (b.max.y - 4.0).abs() < 1e-9), "{band:?}");
     let sb = bounds(slot);
     assert!((sb.min.x - 80.0).abs() < 1e-9 && (sb.max.x - 82.0).abs() < 1e-9 && (sb.max.y - 5.0).abs() < 1e-9 && sb.min.y < 0.0, "{sb:?}");
+    // What the band takes of the base past the end at x = 20 is a corner, held by the base beside its
+    // tangent line (#42857). The end with the slot leaves none.
+    let corners: Vec<_> = dev.corners.iter().filter(|c| c.panel == 0).collect();
+    let [corner] = corners.as_slice() else { panic!("one corner: {:?}", dev.corners) };
+    let (cb, holds) = (bounds(&corner.region), corner.slot.as_ref().map(bounds).unwrap_or_else(|| panic!("nothing holds the corner")));
+    assert!(cb.min.x.abs() < 1e-9 && (cb.max.x - 20.0).abs() < 1e-9 && cb.min.y < 0.0 && (cb.max.y - 4.0).abs() < 1e-9, "{cb:?}");
+    assert!(holds.min.x.abs() < 1e-9 && (holds.max.x - 20.0).abs() < 1e-9 && (holds.min.y - 4.0).abs() < 1e-9 && holds.max.y > 4.0, "{holds:?}");
+}
+
+/// Two strips on a panel: x = 20..40 and x = 40 + gap..60 + gap reach the sharp at y = 0.
+/// Between them the panel ends at `edge`; the first strip bends on its top, tangent at y = 4.
+fn strips_beside_a_bend(edge: f64, gap: f64, relief: Relief) -> Sheet {
+    let points = [
+        (0.0, edge),
+        (20.0, edge),
+        (20.0, 0.0),
+        (40.0, 0.0),
+        (40.0, edge),
+        (40.0 + gap, edge),
+        (40.0 + gap, 0.0),
+        (60.0 + gap, 0.0),
+        (60.0 + gap, edge),
+        (100.0, edge),
+        (100.0, 60.0),
+        (0.0, 60.0),
+    ];
+    let mut b = bend(FRAC_PI_2, Datum::Sharp, (20.0, 40.0));
+    b.relief = (Relief::None, relief);
+    Sheet {
+        thickness: T,
+        k_factor: K,
+        panels: vec![
+            Panel { region: Region2 { outer: Loop2::polygon(&points.map(|(x, y)| Vec2::new(x, y))).ccw(), holes: Vec::new() }, ..Panel::default() },
+            Panel { region: rect(20.0, -15.0, 40.0, 0.0), ..Panel::default() },
+        ],
+        joints: vec![Joint {
+            a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+            b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+            kind: JointKind::Bend(b),
+        }],
+        ..Sheet::default()
+    }
+}
+
+#[test]
+fn a_distant_strip_does_not_cut_a_relief_on_a_tangent_line_edge() {
+    for relief in [
+        Relief::Slot { width: 2.0, depth: 1.0 },
+        Relief::Obround { width: 2.0, depth: 1.0 },
+        Relief::Lean { width: 2.0, depth: 1.0, round: false },
+        Relief::Slot { width: 0.0, depth: 1.0 },
+    ] {
+        let sheet = strips_beside_a_bend(4.0, 20.0, relief);
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+        assert!(reliefs(&dev).is_empty(), "{relief:?}: {:?}", dev.trims);
+        assert!(dev.unrelieved.is_empty() && dev.trimmed_corners.is_empty() && dev.overhangs.is_empty(), "{relief:?}: {dev:?}");
+        // The band takes just the first strip's 20 x 4 mm. The distant strip is untouched;
+        // no relief removes the 2 x 1 x T = 4 mm³ under the tangent line beside the bend.
+        let band = dev.trims.iter().find(|t| t.panel == 0).unwrap();
+        assert!((bounds(&band.region).max.x - 40.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn an_arm_beyond_the_band_keeps_the_relief_that_clears_it() {
+    // The second strip runs down to y = -10, well past the band, beside the 15 mm wall. Straight,
+    // it stays clear of the slot at x = 40..42. With an arm back to x = 41 at y = -10..-5, it
+    // lies in the slot's far part only, and the slot still has to clear it.
+    for (arm, cuts) in [(false, 0), (true, 1)] {
+        let mut sheet = strips_beside_a_bend(4.0, 20.0, Relief::Slot { width: 2.0, depth: 1.0 });
+        let mut points = vec![(0.0, 4.0), (20.0, 4.0), (20.0, 0.0), (40.0, 0.0), (40.0, 4.0), (60.0, 4.0)];
+        if arm {
+            points.extend([(60.0, -5.0), (41.0, -5.0), (41.0, -10.0)]);
+        } else {
+            points.push((60.0, -10.0));
+        }
+        points.extend([(80.0, -10.0), (80.0, 4.0), (100.0, 4.0), (100.0, 60.0), (0.0, 60.0)]);
+        let points: Vec<Vec2> = points.into_iter().map(|(x, y)| Vec2::new(x, y)).collect();
+        sheet.panels[0].region.outer = Loop2::polygon(&points).ccw();
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+        let found = reliefs(&dev);
+        assert_eq!(found.len(), cuts, "arm {arm}: {:?}", dev.trims);
+        assert!(found.iter().all(|r| bounds(r).min.y < -10.0), "arm {arm}: {found:?}");
+    }
+}
+
+#[test]
+fn a_strip_half_a_millimetre_inside_the_band_keeps_its_relief() {
+    let sheet = strips_beside_a_bend(3.5, 20.0, Relief::Slot { width: 2.0, depth: 1.0 });
+    let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+    let cuts = reliefs(&dev);
+    let [slot] = cuts.as_slice() else { panic!("one relief: {:?}", dev.trims) };
+    let b = bounds(slot);
+    // The same slot as before: x = 40..42 and y up to 5. It removes 2 x (0.5 + 1) x T
+    // = 6 mm³, including the half millimetre of the panel inside the band.
+    assert!((b.min.x - 40.0).abs() < 1e-9 && (b.max.x - 42.0).abs() < 1e-9 && (b.max.y - 5.0).abs() < 1e-9);
+    assert!(dev.unrelieved.is_empty() && dev.trimmed_corners.is_empty());
+}
+
+#[test]
+fn reliefs_still_reach_material_after_a_narrow_gap_and_inside_a_deeper_gap() {
+    for (edge, gap, top, volume) in [(4.0, 1.0, 5.0, 12.0), (4.5, 20.0, 5.0, 2.0), (6.0, 20.0, 5.0, 0.0)] {
+        let sheet = strips_beside_a_bend(edge, gap, Relief::Slot { width: 2.0, depth: 1.0 });
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+        let cuts = reliefs(&dev);
+        let [slot] = cuts.as_slice() else { panic!("edge {edge}, gap {gap}: {:?}", dev.trims) };
+        let b = bounds(slot);
+        assert!((b.min.x - 40.0).abs() < 1e-9 && (b.max.x - 42.0).abs() < 1e-9 && (b.max.y - top).abs() < 1e-9);
+        // A 1 mm gap leaves one mm of the second strip in the slot: (1 x 1 + 1 x 5) x T
+        // = 12 mm³. A gap 0.5 deeper than the tangent still loses 2 x 0.5 x T = 2 mm³
+        // to the inward part of the old slot. At y = 6 the whole slot is in air (0 mm³).
+        // All three existing trims stay unchanged.
+        let removed = if gap < 2.0 {
+            (gap * (b.max.y - edge) + (b.max.x - b.min.x - gap) * b.max.y) * T
+        } else {
+            (b.max.x - b.min.x) * (b.max.y - edge).max(0.0) * T
+        };
+        assert!((removed - volume).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn a_curved_or_partly_deeper_gap_keeps_the_existing_relief() {
+    for curved in [false, true] {
+        for relief in [
+            Relief::Slot { width: 2.0, depth: 1.0 },
+            Relief::Obround { width: 2.0, depth: 1.0 },
+            Relief::Lean { width: 2.0, depth: 1.0, round: false },
+            Relief::Lean { width: 2.0, depth: 1.0, round: true },
+        ] {
+            let mut sheet = strips_beside_a_bend(4.0, 20.0, relief);
+            let segs = &mut sheet.panels[0].region.outer.segs;
+            if curved {
+                // The gap's ends lie on the tangent line, but the cubic enters the band:
+                // at t = 0.1 it is (40.56, 3.73), strictly inside the 40..42 slot.
+                segs[4] = Seg2::Cubic { p0: Vec2::new(40.0, 4.0), p1: Vec2::new(40.0, 3.0), p2: Vec2::new(60.0, 3.0), p3: Vec2::new(60.0, 4.0) };
+            } else {
+                // Half the rectangular slot lies on the tangent-line edge, half over a
+                // floor 0.5 deeper. The old cut takes (1 x 1 + 1 x 0.5) x T = 3 mm³.
+                // A tangent-line edge over only part of a slot must not cancel that cut.
+                let pts = [Vec2::new(40.0, 4.0), Vec2::new(41.0, 4.0), Vec2::new(41.0, 4.5), Vec2::new(60.0, 4.5), Vec2::new(60.0, 0.0)];
+                segs.splice(4..6, pts.windows(2).map(|p| Seg2::Line { a: p[0], b: p[1] }));
+            }
+            let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap();
+            assert_eq!(reliefs(&dev).len(), 1, "curved {curved}, {relief:?}: {:?}", dev.trims);
+            assert!(dev.unrelieved.is_empty() && dev.trimmed_corners.is_empty(), "{dev:?}");
+        }
+    }
 }
 
 /// A torn end follows its plane tight all the way round the bend. At the corner of the floor of
