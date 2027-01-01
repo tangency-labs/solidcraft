@@ -197,11 +197,13 @@ app it measures beside the window: Esc, or the X of its row in the operations li
   and the closest point of the body, with a line between them.
 - **Details.** The status row's card edits the tolerance and the end of the colors, turns the way
   back on, and lists the share within tolerance, the mean, RMS and largest distance, the vertices
-  sampled and those not measured. The way back and the area of the body without scan have rows of
-  their own.
+  sampled and those not measured. The way back and the share of the body's area without scan have
+  rows of their own.
 
 The map is a view: it is no part of the design and no undo step. It belongs to the two bodies as
-they stand. When either changes or moves, the old colors go at once and the scan is measured again.
+they stand. When either changes or moves, the old colors go at once and the scan is measured again. The command
+answers at once in the app, with `measuring: true`; ask for the same map again to read the numbers
+once they are there.
 
 What the numbers do and do not say:
 

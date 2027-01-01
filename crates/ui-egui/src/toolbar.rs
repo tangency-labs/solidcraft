@@ -11474,11 +11474,23 @@ mod persistent_ribbon_tests {
     }
 
     #[test]
-    fn persistent_commands_derive_all_seven_programmatic_effects_and_clear_without_residue() {
+    fn persistent_commands_derive_every_programmatic_effect_and_clear_without_residue() {
         let mut h = harness();
+        let path = h.dir.join("Scan.obj");
+        std::fs::write(&path, "v 1 1 1\nv 2 1 1\nv 1 2 1\nf 1 2 3\n").unwrap();
+        h.app.session.execute("file.insert_mesh", &json!({"path":path,"units":"mm"})).unwrap();
+        let state = h.app.session.world_state().unwrap();
+        let named = |mesh: bool| state.bodies.iter().find(|b| b.body.is_mesh() == mesh).unwrap().name.clone();
+        let (scan, body) = (named(true), named(false));
         for id in PERSISTENT_COMMANDS {
             assert!(!persistent_pressed(&h.app, id));
-            h.app.session.execute(id, &if *id == "inspect.section" { json!({"plane":"XY"}) } else { json!({}) }).unwrap();
+            let on = match *id {
+                "inspect.section" => json!({"plane":"XY"}),
+                "inspect.scan_deviation" => json!({"mesh":scan,"body":body}),
+                "inspect.continuity" => json!({"body":body}),
+                _ => json!({}),
+            };
+            h.app.session.execute(id, &on).unwrap();
             h.frame(); // Exactly the first output following the engine mutation.
             assert_eq!(h.app.session.status_items().iter().map(|s| s.command.as_str()).collect::<Vec<_>>(), [*id]);
             for c in PERSISTENT_COMMANDS {

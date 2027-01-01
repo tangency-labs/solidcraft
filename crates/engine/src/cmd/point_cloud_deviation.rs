@@ -486,7 +486,7 @@ fn deviation(s: &mut Session, p: &Value) -> Result<Value> {
     let outcomes = target.measure(cmd, &indices, &|i| samples.point(i), &|_| {})?;
     let reverse = match (reverse, &samples) {
         (true, Samples::Mesh { scan, .. }) => {
-            Some(super::scan_deviation::measure_reverse(cmd, scan, body, faces.as_deref())?.report(tolerance))
+            Some(super::scan_deviation::measure_reverse(cmd, scan, body, faces.as_deref(), &|_| {})?.report(tolerance))
         }
         _ => None,
     };

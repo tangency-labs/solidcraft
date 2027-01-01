@@ -8304,6 +8304,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
     app.dialog.as_ref().is_some_and(|d| d.refuses_sketch_origins()).hash(&mut h);
     picking_member_ends(app).hash(&mut h);
+    crate::scan_deviation::picking_mesh(app).hash(&mut h);
     let coplanar_profiles = app.dialog.as_ref().and_then(|d| d.coplanar_face_profiles(d.active));
     coplanar_profiles.is_some().hash(&mut h);
     if let Some(input) = coplanar_profiles {
@@ -9214,6 +9215,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // While the Endplate Connector picks ends, only member end faces are: every other body, and a
     // member's other faces, let the ray through.
     let ends = if picking_member_ends(app) { member_ends(app, &st) } else { None };
+    // A scan lies on the body it is measured to, or just inside it: the one not asked for lets the
+    // ray through.
+    let meshes = crate::scan_deviation::picking_mesh(app);
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
@@ -9228,6 +9232,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         // A ghosted frame member's faces don't stop a click: it goes through to what is behind.
         // Nor do the faces of what an Isolate hid shown as wireframe: only its edges are drawn.
         if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) {
+            continue;
+        }
+        if meshes.is_some_and(|mesh| mesh != b.body.is_mesh()) {
             continue;
         }
         let end_faces = match &ends {
@@ -12223,6 +12230,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     // A surface analysis colours the faces itself: a whole hovered body is then drawn again,
     // not lit in the model's draw (`hovered_in_model`).
     app.session.analysis.is_some().hash(&mut h);
+    app.session.scan_deviation_kept().is_some().hash(&mut h);
     crate::render_workspace::assign::preview_key(app).hash(&mut h);
     crate::selection_mode::picks(app).hash(&mut h);
     crate::render_workspace::active(app).hash(&mut h);
@@ -13857,7 +13865,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         let bead = whole && (app.session.weld_of_body(&b.name).is_some() || dragged.contains(&b.name));
         let hover_col = if bead { c4(t.weld_lit) } else { lift(base) };
         let selected_body = selected_whole.contains(b.name.as_str());
-        if !selected_body && !use_outlines {
+        // Scan Deviation's colours stay to read where the pointer rests: its edges alone light.
+        if !selected_body && !use_outlines && crate::scan_deviation::map_of(app, &b.name).is_none() {
             // A whole body the model draws from a plan is lit by redrawing the plan's own
             // evaluated triangles, not by building every triangle again (see `highlight_plan`).
             let lit = WholeBody { selected: false, colour: hover_col, alone: hovered_whole.len() == 1 };
@@ -13965,6 +13974,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             if !crate::selection_mode::lights_whole(app)
                 && body_hover.as_ref() != Some(body)
                 && !replaced(body)
+                && crate::scan_deviation::map_of(app, body).is_none()
                 && app.session.weld_of_body(body).is_none() =>
         {
             if let Some(b) = st.body(body).filter(|_| app.display_opacity(body) > 0.0) {

@@ -438,7 +438,9 @@ fn a_deviation_has_a_neutral_band_and_even_steps() {
     let flat = |v: f32| at(&square(v, v), 0.0);
     let middle = flat(0.0);
     let grey = |p: [u8; 4]| p[0].abs_diff(p[2]) < 12;
-    assert!(grey(middle), "{middle:?}");
+    // The square faces the view, so the light leaves the ramp's own middle colour as it is.
+    let neutral = AnalysisColors::DEFAULT.curvature[1].map(|v| (v * 255.0).round() as u8);
+    assert!((0..3).all(|k| middle[k].abs_diff(neutral[k]) < 4), "{middle:?}, {neutral:?}");
     assert_eq!((flat(0.099), flat(-0.099), flat(0.1)), (middle, middle, middle), "one colour within the tolerance");
     // Four even steps of 0.1 to 0.5: each a colour of its own, the same all through it.
     let plus: Vec<_> = [0.15, 0.25, 0.35, 0.45].into_iter().map(flat).collect();

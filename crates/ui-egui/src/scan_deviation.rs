@@ -241,18 +241,14 @@ pub(crate) fn describe(app: &SolveApp, tolerance: f64, end: Option<f64>, details
     let m = map.measured(tolerance);
     let mut row = |label: &str, value: Option<String>| details.readout.extend(value.map(|v| (label.to_owned(), v)));
     let mm = |v: Option<f64>| v.map(|v| crate::prefs::show_mm(app, v, 1));
-    row(tr!("ui.scan_deviation_within"), m.within_tolerance_fraction.map(|f| format!("{} ({} / {})", percent(f), m.within_tolerance, m.measured)));
+    row(tr!("ui.scan_deviation_within"), m.within_tolerance_fraction.map(|f| format!("{} ({})", percent(f), m.within_tolerance)));
     row(tr!("ui.scan_deviation_mean"), mm(m.mean_abs_mm));
     row(tr!("ui.scan_deviation_rms"), mm(m.rms_mm));
     row(tr!("ui.scan_deviation_largest"), mm(m.max_abs_mm));
     row(tr!("ui.scan_deviation_sampled"), Some(format!("{} / {}", m.sampled, map.vertex_count())));
     row(tr!("ui.scan_deviation_failed"), Some(m.failed.to_string()));
     let Some(r) = &m.reverse else { return };
-    row(
-        tr!("ui.scan_deviation_not_scanned"),
-        (r.area_mm2 > 0.0)
-            .then(|| format!("{} ({})", crate::prefs::show_mm(app, r.not_scanned_area_mm2, 2), percent(r.not_scanned_area_mm2 / r.area_mm2))),
-    );
+    row(tr!("ui.scan_deviation_not_scanned"), (r.area_mm2 > 0.0).then(|| percent(r.not_scanned_area_mm2 / r.area_mm2)));
     row(tr!("ui.scan_deviation_reverse_within"), r.within_tolerance_fraction.map(percent));
     row(tr!("ui.scan_deviation_reverse_mean"), mm(r.mean_abs_mm));
     row(tr!("ui.scan_deviation_reverse_rms"), mm(r.rms_mm));
@@ -265,6 +261,17 @@ pub(crate) fn describe(app: &SolveApp, tolerance: f64, end: Option<f64>, details
 /// A length in mm as a parameter: a bare number would be read in the design's unit.
 fn mm(value: f64) -> Value {
     json!(format!("{value} mm"))
+}
+
+/// Whether the box of `d` that waits for a pick takes the scan (a mesh body) or what it is measured
+/// to (any other); None in another dialog.
+pub(crate) fn takes_mesh(d: &crate::dialogs::Dialog) -> Option<bool> {
+    matches!(d.kind, crate::dialogs::Kind::ScanDeviation { .. }).then_some(d.active == 0)
+}
+
+/// [`takes_mesh`] of the open dialog, while it picks.
+pub(crate) fn picking_mesh(app: &SolveApp) -> Option<bool> {
+    app.dialog.as_ref().filter(|d| d.wants_picks()).and_then(takes_mesh)
 }
 
 /// The parameters the dialog's picks and values stand for: the scan, and the one body or the faces

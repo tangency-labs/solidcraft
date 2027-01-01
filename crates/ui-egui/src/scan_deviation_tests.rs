@@ -72,7 +72,7 @@ fn the_dialog_colours_a_scan() {
     assert_eq!(rows[8], format!("\u{2212}{} … \u{2212}{}", mm(0.2125), mm(0.25)));
     let card = card(&h);
     let read = |label: &str| card.readout.iter().find(|(l, _)| l == label).map(|(_, v)| v.as_str());
-    assert_eq!(read("Within tolerance"), Some("33.3% (1 / 3)"));
+    assert_eq!(read("Within tolerance"), Some("33.3% (1)"));
     assert_eq!(read("Largest distance"), Some(mm(0.25).as_str()));
     assert_eq!(read("Mean distance"), Some(mm(0.5 / 3.0).as_str()));
     assert_eq!(read("RMS distance"), Some(mm((0.125_f64 / 3.0).sqrt()).as_str()));
@@ -99,6 +99,42 @@ fn the_dialog_measures_to_a_body_or_to_faces_of_one() {
     assert!(params(&[body("Scan")], &[]).is_err() && params(&[], &[body("Box")]).is_err());
 }
 
+/// #36509: the scan lies on the body, here half of it just under the top: the first box takes the
+/// scan alone and the second the body alone, whichever is in front.
+#[test]
+fn each_box_takes_its_own_kind_of_body() {
+    let mut h = box_and_scan();
+    let name = scan(&h);
+    h.app.start(COMMAND);
+    let hit = |body: &str| crate::viewport::Hit::Face { body: body.into(), index: 0, point: Vec3::ZERO };
+    let d = h.app.dialog.as_mut().unwrap();
+    let mut taken = |active: usize, body: &str| {
+        d.active = active;
+        d.candidate_on(&h.app.session, &hit(body), None)
+    };
+    assert!(matches!(taken(0, &name), Some(Sel::Body { name: n }) if n == name));
+    assert_eq!(taken(0, "Box"), None);
+    assert!(matches!(taken(1, "Box"), Some(Sel::Face { body, .. }) if body == "Box"));
+    assert_eq!(taken(1, &name), None);
+
+    // Clicked where the scan is at 4.79 mm, under the top at 5 mm, and where it is at 5.21 mm.
+    for x in [-1.7, 1.7] {
+        for (active, over) in [(0, &name), (1, &"Box".to_string())] {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.inputs.iter_mut().for_each(|i| i.items.clear());
+            d.active = active;
+            h.run(&json!([{"frames": 2}, {"click": {"world": [x, -0.9, 5]}}, {"frames": 2}])).unwrap();
+            let items = &h.app.dialog.as_ref().unwrap().inputs[active].items;
+            let body = match items.as_slice() {
+                [Sel::Body { name }] => name,
+                [Sel::Face { body, .. }] => body,
+                other => panic!("box {active} at {x}: {other:?}"),
+            };
+            assert_eq!(body, over);
+        }
+    }
+}
+
 /// #36509: resting on the scan shows its nearest vertex's distance and the body's closest point,
 /// also where the see-through body lies in front of it.
 #[test]
@@ -123,11 +159,39 @@ fn the_pointer_reads_the_distance_and_the_closest_point() {
     assert_eq!(super::probe_lines(&h.app, &Probe { at: found.at, vertex: ScanVertex::Skipped })[0], "Not sampled");
     assert_eq!(line(&h, [6.0, 0.0, 0.0]), None, "off the scan");
 
-    h.run(&json!([{"move": {"world": [1.7, -0.9, 5.2]}}, {"frames": 3}])).unwrap();
+    // A tip waits half a second.
+    h.run(&json!([{"move": {"world": [1.7, -0.9, 5.2]}}, {"frames": 60}])).unwrap();
     assert!(crate::scenario::rect_of("scan_deviation:probe").is_some(), "marked on the scan");
     assert!(crate::scenario::rect_of("kit:tooltip").is_some(), "and read beside the pointer");
     h.run(&json!([{"move": {"world": [7, 0, 5]}}, {"frames": 3}])).unwrap();
     assert!(crate::scenario::rect_of("scan_deviation:probe").is_none());
+}
+
+/// #36509: the colours stay to read under the pointer: a scan with a map is not lit over when it is
+/// pointed at, whole or by its face, and it is again once the map is off.
+#[test]
+fn the_pointer_leaves_the_colours_to_read() {
+    let mut h = box_and_scan();
+    let name = scan(&h);
+    let filled = |h: &mut Harness| {
+        let whole = {
+            h.app.viewport.hover = None;
+            h.app.viewport.hover_bodies = vec![name.clone()];
+            crate::viewport::build_highlight(&h.app)
+        };
+        h.app.viewport.hover_bodies.clear();
+        h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: name.clone(), index: 0, point: Vec3::new(0.0, 0.0, 5.0) });
+        let face = crate::viewport::build_highlight(&h.app);
+        [whole, face].map(|lit| {
+            let drawn = lit.hover_planned.len() + lit.hover_blocks.len() + lit.hover_instanced.len() + lit.hover_face_instanced.len();
+            drawn + usize::from(lit.hover_body.is_some()) + lit.merged().tris.len()
+        })
+    };
+    assert!(filled(&mut h).iter().all(|n| *n > 0), "lit as any body without a map");
+    show(&mut h, json!({}));
+    assert_eq!(filled(&mut h), [0, 0]);
+    show(&mut h, json!({"clear": true}));
+    assert!(filled(&mut h).iter().all(|n| *n > 0));
 }
 
 /// #36509: a change of either body takes the old colours away at once and measures again.

@@ -87,9 +87,9 @@ pub(super) struct Reverse {
     slack: f64,
 }
 
-/// Measure from the faces `faces` of `body` (all without a list) to the triangles of the scan. Stops
-/// with the work over this thread.
-pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: Option<&[usize]>) -> Result<Reverse> {
+/// Measure from the faces `faces` of `body` (all without a list) to the triangles of the scan; `done`
+/// is told how many of [`REVERSE_POINTS`] are. Stops with the work over this thread.
+pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: Option<&[usize]>, done: &dyn Fn(usize)) -> Result<Reverse> {
     let count = body.face_count();
     let wanted: Vec<bool> = faces.map_or_else(|| vec![true; count], |list| (0..count).map(|f| list.contains(&f)).collect());
     let mut area = 0.0;
@@ -126,6 +126,8 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
         let back = solidcraft_kernel::point_closest(closest, body, Members::Faces(&every)).ok()??.distance;
         (distance.is_finite() && back.is_finite()).then_some(ToScan { distance, closest, back })
     };
+    // About as many points as asked for: the share of them, not their number.
+    let (total, mut solved) = (out.points.len().max(1), 0);
     for chunk in out.points.chunks_mut(CHUNK) {
         if super::caller_cancelled() {
             return Err(EngineError::Cancelled(cmd.into()));
@@ -133,6 +135,8 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
         let at: Vec<Vec3> = chunk.iter().map(|p| p.point).collect();
         let found = solidcraft_kernel::map_on_threads(&at, THREADS, |p| measure(*p));
         chunk.iter_mut().zip(found).for_each(|(p, found)| p.to_scan = found.flatten());
+        solved += chunk.len();
+        done(solved.saturating_mul(REVERSE_POINTS) / total);
     }
     if super::caller_cancelled() {
         return Err(EngineError::Cancelled(cmd.into()));
@@ -450,7 +454,10 @@ fn turn_on(s: &mut Session, p: &Value) -> Result<ScanDeviationResult> {
     let faces = measuring::face_list(COMMAND, p, measuring::nominal(COMMAND, &st, &body)?.face_count())?;
     let asked = Arc::new(ScanAsked { mesh, body, faces, max_samples, reverse });
     static ASKED: AtomicU64 = AtomicU64::new(1);
-    let ask = ScanAsk { what: asked.clone(), serial: ASKED.fetch_add(1, Ordering::Relaxed) };
+    // Asked again while it is measured, as by a script waiting for it or with another tolerance, it is
+    // the same asking: another would start the measuring over.
+    let going = s.scan_ask().filter(|ask| ask.what == asked && s.scan_ended(ask).is_none()).cloned();
+    let ask = going.unwrap_or_else(|| ScanAsk { what: asked.clone(), serial: ASKED.fetch_add(1, Ordering::Relaxed) });
     let map = s
         .scan_map_of(&asked)
         .map_or_else(|| if crate::on_window_thread() { Ok(None) } else { s.measure_scan(&ask, &|_| {}).map(Some) }, |m| Ok(Some(m)))?;
@@ -480,7 +487,14 @@ fn scan<'a>(st: &'a solidcraft_doc::ModelState, name: &str) -> Result<(&'a Model
     Ok((scan, vertices, triangles))
 }
 
-/// Measure the map `asked` of the bodies of `st`; `done` is told how many vertices are.
+/// How many points the map `asked` measures: the vertices sampled, and the body's on the way back.
+fn points_of(st: &solidcraft_doc::ModelState, asked: &ScanAsked) -> usize {
+    let vertices = st.body(&asked.mesh).and_then(|b| b.body.triangle_mesh()).map_or(0, |(v, _)| v.len());
+    let sampled = vertices.div_ceil(measuring::sample_step(vertices, asked.max_samples));
+    sampled + if asked.reverse { REVERSE_POINTS } else { 0 }
+}
+
+/// Measure the map `asked` of the bodies of `st`; `done` is told how many of [`points_of`] are.
 fn measure(st: &solidcraft_doc::ModelState, asked: &Arc<ScanAsked>, done: &dyn Fn(usize)) -> Result<ScanMap> {
     let (scan, vertices, triangles) = scan(st, &asked.mesh)?;
     let nominal = st.body(&asked.body).ok_or_else(|| bad(COMMAND, format!("no body `{}`", asked.body)))?;
@@ -497,7 +511,8 @@ fn measure(st: &solidcraft_doc::ModelState, asked: &Arc<ScanAsked>, done: &dyn F
     let outcomes = target.measure(COMMAND, &indices, &|i| vertices.get(i).copied(), done)?;
     let mesh = scan.mesh();
     let vertex_at = vertex_at(vertices.len(), triangles, &mesh)?;
-    let reverse = asked.reverse.then(|| measure_reverse(COMMAND, scan, body, asked.faces.as_deref())).transpose()?;
+    let reverse = |n: usize| done(indices.len() + n);
+    let reverse = asked.reverse.then(|| measure_reverse(COMMAND, scan, body, asked.faces.as_deref(), &reverse)).transpose()?;
     let sampled = Sampled {
         source: DeviationSource::Mesh { mesh: asked.mesh.clone(), mesh_vertices: vertices.len() },
         body: asked.body.clone(),
@@ -660,8 +675,7 @@ impl Session {
         }
         let st = self.world_state().ok()?;
         let of = self.scan_stands(&ask.what).ok()?;
-        let total = st.body(&ask.what.mesh).and_then(|b| b.body.triangle_mesh()).map_or(0, |(v, _)| v.len());
-        let total = total.div_ceil(measuring::sample_step(total, ask.what.max_samples));
+        let total = points_of(&st, &ask.what);
         ScanDeviationJob::start(st, ask.clone(), of, total, self.scan_map.clone())
     }
 }
@@ -720,7 +734,7 @@ impl ScanDeviationJob {
         s.scan_ask() == Some(&self.ask) && s.scan_stands(&self.ask.what).is_ok_and(|now| stand(&self.of, &now))
     }
 
-    /// Vertices measured of how many.
+    /// Points measured of how many.
     #[must_use]
     pub fn steps(&self) -> (usize, usize) {
         (self.done.load(Ordering::Relaxed).min(self.total), self.total)

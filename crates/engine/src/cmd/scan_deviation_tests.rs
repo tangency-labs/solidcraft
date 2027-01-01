@@ -231,6 +231,19 @@ fn a_stopped_measuring_leaves_no_result() {
     s.execute("solid.move", &json!({"bodies": ["Box"], "translate": [0, 0, 1]})).unwrap();
     let job = s.start_scan_deviation_job().expect("measures the moved body");
     assert!(job.wanted(&s) && job.steps().1 == 3);
+    // Asked for again meanwhile, also with another tolerance, it goes on: a script that waits for it
+    // would never see it measured otherwise. Asked for something else, it is not wanted any more.
+    std::thread::scope(|on| {
+        on.spawn(|| {
+            crate::mark_window_thread();
+            assert_eq!(show(&mut s, json!({"tolerance": 0.2})).unwrap()["tolerance_mm"], json!(0.2));
+            assert!(job.wanted(&s));
+            show(&mut s, json!({"reverse": true})).unwrap();
+            assert!(!job.wanted(&s));
+            assert_eq!(s.start_scan_deviation_job().unwrap().steps().1, 3 + super::REVERSE_POINTS, "the way back counts too");
+            show(&mut s, json!({})).unwrap();
+        });
+    });
     while !job.finished() {
         std::thread::yield_now();
     }

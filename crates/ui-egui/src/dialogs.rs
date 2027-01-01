@@ -3667,6 +3667,12 @@ impl Dialog {
         {
             return Some(Sel::Vertex { body: body.clone(), point: *point });
         }
+        // The scan is a mesh body, and what it is measured to is not.
+        if let Hit::Face { body, .. } = h
+            && crate::scan_deviation::takes_mesh(self).is_some_and(|mesh| mesh != is_mesh_body(s, body))
+        {
+            return None;
+        }
         // The snap looked the face under the cursor up already, planar or not.
         let sketch = matches!(self.kind, Kind::Sketch);
         let sel = inp.accepts(h, s.active_sketch, |body, face| {
