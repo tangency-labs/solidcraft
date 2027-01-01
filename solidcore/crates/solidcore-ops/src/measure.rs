@@ -124,7 +124,7 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
+pub(crate) fn centroidal_properties(
     measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
 ) -> solidcore::Result<EstimatedMassProperties> {
     let store = AttributeStore::default();
@@ -1384,6 +1384,18 @@ pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
     solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
 }
 
+/// How far two round bars that join have to be lengthened, both by as much, for their flat ends to
+/// stand a wall apart, where the edge the ends share lies in a hollow's `wall` alone; `None` for any
+/// other two ends. Each end is its centre, the unit axis out of the bar and the bar's radius
+/// (`query::edge_turn::bar_ends_part_after`).
+#[must_use]
+pub fn bar_ends_part_after(ends: [([f64; 3], [f64; 3], f64); 2], wall: f64) -> Option<f64> {
+    let end = |(centre, axis, radius): ([f64; 3], [f64; 3], f64)| {
+        (Vec3::from(centre), Vec3::from(axis), radius)
+    };
+    solidcore::query::edge_turn::bar_ends_part_after(ends.map(end), wall)
+}
+
 /// How far point `p` lies from the line through `origin` along the direction `dir`
 /// (`query::edge_turn::distance_to_line`).
 #[must_use]
@@ -2456,8 +2468,10 @@ impl Body {
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
     /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
     /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
-    /// different regions, which the point classification refuses: the start's region is not
-    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// different regions, and a ray that reaches an edge along one of the edge's faces, or tangent
+    /// to the edge, names the edge. The point classification refuses those rays: the start's
+    /// region is not read here. A ray that runs along a face it starts on is answered with what it
+    /// meets next, not with that face. The kernel's solve may add UV trim curves to the body, as a point
     /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
@@ -2477,8 +2491,8 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
-    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start); any
-    /// other kernel error.
+    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start) and runs
+    /// along none of the faces there; any other kernel error.
     pub fn fire_ray(
         &self,
         order: &Order,

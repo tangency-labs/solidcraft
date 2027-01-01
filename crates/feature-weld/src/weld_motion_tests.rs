@@ -63,11 +63,34 @@ pub(crate) fn sheet(z: f64, t: f64) -> Body {
     block([-20.0, -20.0, z], [20.0, 20.0, z + t])
 }
 
-/// The record face of `b` that is a plane square to `n` through `p`.
+/// The record face of `b` that is a plane square to `n` through `p`: of several level with each other (the tops
+/// of three tabs of one sheet) the one nearest `p`, the first where they are as near.
 pub(crate) fn face_at(b: &Body, n: [f64; 3], p: [f64; 3]) -> usize {
-    (0..b.face_count())
-        .find(|&f| b.face_square_level(f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9))
-        .unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+    let level = |f: &usize| b.face_square_level(*f, n.into(), p.into()).unwrap().is_some_and(|l| l.level.abs() < 1e-9);
+    let off = |f: &usize| b.closest_to_point(&[*f], &[], p).unwrap().map_or(f64::INFINITY, |c| c.distance);
+    (0..b.face_count()).filter(level).min_by(|f, g| off(f).total_cmp(&off(g))).unwrap_or_else(|| panic!("no face square to {n:?} through {p:?}"))
+}
+
+/// Runs the cases of a table one after another and fails at its end with all that came out wrong, so that one does
+/// not hide the next.
+#[derive(Default)]
+pub(crate) struct Cases {
+    run: usize,
+    wrong: Vec<String>,
+}
+
+impl Cases {
+    pub(crate) fn case(&mut self, what: &str, check: impl FnOnce()) {
+        self.run += 1;
+        if let Err(why) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)) {
+            let text = why.downcast_ref::<String>().cloned().or_else(|| why.downcast_ref::<&str>().map(|s| (*s).to_owned()));
+            self.wrong.push(format!("{what}: {}", text.unwrap_or_default()));
+        }
+    }
+
+    pub(crate) fn done(self) {
+        assert!(self.wrong.is_empty(), "{} of {} cases came out wrong:\n{}", self.wrong.len(), self.run, self.wrong.join("\n"));
+    }
 }
 
 /// The lower (1.5) and upper (1.0) sheet, here or moved.
@@ -282,6 +305,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             if there { [&web, &base].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [web, base] };
         let weld = FilletWeld {
             part: &web,
+            way: None,
             others: vec![&base],
             picks: vec![
                 FilletPick::Faces([at([-4.0, 0.0, 20.0], there), at([-15.0, 0.0, 8.0], there)]),
@@ -299,6 +323,7 @@ fn a_fillet_weld_between_two_parts_follows_them_read_back() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -317,6 +342,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             if there { [&rod, &plate].map(|b| Body::from_record(moved_body(b).try_record().unwrap().clone()).unwrap()) } else { [rod, plate] };
         let weld = FilletWeld {
             part: &rod,
+            way: None,
             others: vec![&plate],
             picks: vec![FilletPick::Faces([at([10.0, 0.0, 20.0], there), at([20.0, 0.0, 8.0], there)])],
             size: FilletSize::Legs([4.0, 4.0]),
@@ -331,6 +357,7 @@ fn a_fillet_weld_round_a_rod_on_a_plate_follows_them_read_back() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]
@@ -350,6 +377,7 @@ fn a_fillet_weld_follows_its_part() {
         let tee = if there { moved_body(&tee) } else { tee };
         let weld = FilletWeld {
             part: &tee,
+            way: None,
             others: Vec::new(),
             picks: vec![FilletPick::Edge(at([-4.0, 0.0, 8.0], there)), FilletPick::Faces([at([4.0, 0.0, 20.0], there), at([15.0, 0.0, 8.0], there)])],
             size: FilletSize::Throat(4.0),
@@ -364,6 +392,7 @@ fn a_fillet_weld_follows_its_part() {
             family: crate::weld_tolerance::Family::Iso,
             level: crate::weld_tolerance::Level::C,
             concavity: None,
+            convexity: None,
             second: None,
         };
         vec![fillet_weld(&weld).unwrap().body]

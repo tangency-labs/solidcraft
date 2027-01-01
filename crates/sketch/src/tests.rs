@@ -1656,6 +1656,52 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
     }
 }
 
+/// A circle of radius 5 whose top lies a hair over a line crosses it twice, about 0.004 mm apart.
+/// Where the cap between the two is thinner than the merge tolerance, it is no region of its own:
+/// the disc and what is around it are, they still make up the whole plate, and the disc is found by
+/// the curves it was picked by. A cap that is wider stays a region of 2/3 of its width times its
+/// height. The rectangle's top is the line, or the line divides a taller rectangle.
+#[test]
+fn a_circle_a_hair_over_a_line_leaves_no_region_without_width() {
+    let disc = 25.0 * PI;
+    for (rise, cap) in [(5e-7, false), (1e-6, false), (1e-5, true), (1e-4, true)] {
+        for (height, circle_first) in [(15.0, false), (15.0, true), (20.0, false), (20.0, true)] {
+            let divided = height > 15.0;
+            let mut sk = Sketch::new();
+            let circle = |sk: &mut Sketch| sk.add_circle(v(10.0, 10.0 + rise), 5.0, None, None).unwrap();
+            if circle_first {
+                circle(&mut sk);
+            }
+            rect(&mut sk, [v(0.0, height), v(0.0, 0.0), v(20.0, 0.0), v(20.0, height)]);
+            if divided {
+                sk.add_line(v(0.0, 15.0), v(20.0, 15.0), None, None, None).unwrap();
+            }
+            if !circle_first {
+                circle(&mut sk);
+            }
+            let case = format!("rise {rise:e}, height {height}, circle first {circle_first}");
+            let ps = find_profiles(&sk);
+            let areas = sorted_areas(&ps);
+            assert_eq!(areas.len(), 2 + usize::from(divided) + usize::from(cap), "{case}: {areas:?}");
+            assert_areas_at(&sk, &[(v(10.0, 10.0), disc), (v(1.0, 1.0), 300.0 - disc)], &case);
+            if cap {
+                let want = 2.0 / 3.0 * 2.0 * (10.0 * rise - rise * rise).sqrt() * rise;
+                assert!((areas[0] - want).abs() < 1e-4 * want, "{case}: cap {} not {want}", areas[0]);
+                continue;
+            }
+            let whole = merge_regions(&ps.iter().map(|p| p.region.clone()).collect::<Vec<_>>());
+            assert_eq!(whole.len(), 1, "{case}");
+            assert!(whole[0].holes.is_empty() && (whole[0].area() - 20.0 * height).abs() < 1e-7, "{case}: {}", whole[0].area());
+            let id = |wanted: &dyn Fn(&CurveKind) -> bool| sk.curves.iter().rev().find(|c| wanted(&c.kind)).map(|c| c.id.clone()).unwrap();
+            if divided {
+                let picked = [id(&|k| matches!(k, CurveKind::Circle { .. })), id(&|k| matches!(k, CurveKind::Line { .. }))];
+                let found = profile_by_curves(&ps, &picked).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!((ps[found].area - disc).abs() < 1e-4, "{case}: {}", ps[found].area);
+            }
+        }
+    }
+}
+
 /// A curve of [`rectangle_with`]: a line from point to point, or a circle's centre and radius.
 #[derive(Clone, Copy)]
 enum Drawn {
@@ -9036,4 +9082,84 @@ fn areas_a_rounding_apart_are_of_one_size() {
     let (middle_three, two) = (1..4, 2..4);
     assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [middle_three]);
     assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [two], "a millionth wider is another size");
+}
+
+/// Closing an offset's ends with half circles leaves its source where it is when the distance
+/// changes (#14925): the half circles go along with the ends, and the solve has nothing to do.
+#[test]
+fn half_circles_on_an_offsets_ends_leave_its_source_where_it_is() {
+    let line = |sk: &mut Sketch, p: usize, q: usize| sk.add_line_pts(p, q, None).unwrap();
+    // Each case: the source's corners, or the centre and ends of an arc.
+    for (what, at) in [
+        ("line", vec![v(5., 5.), v(35., 12.)]),
+        ("corner", vec![v(5., 5.), v(35., 12.), v(30., 40.)]),
+        ("arc", vec![v(3., -20.), v(23., -5.), v(-12., 0.)]),
+    ] {
+        let mut sk = Sketch::new();
+        let (mut sources, mut outputs, mut centre) = (Vec::new(), Vec::new(), None);
+        // The offset is drawn anywhere: its refresh places it.
+        for (own, by) in [(true, v(0., 0.)), (false, v(1., 3.))] {
+            let p: Vec<usize> = at.iter().map(|p| sk.add_point(*p + by, None).unwrap()).collect();
+            let list = if own { &mut sources } else { &mut outputs };
+            if what == "arc" {
+                // Round the source's own centre.
+                let c = *centre.get_or_insert(p[0]);
+                list.push(sk.add_arc(at[0], at[1], at[2], [Some(c), Some(p[1]), Some(p[2])], None).unwrap());
+            } else {
+                list.extend(p.windows(2).map(|w| line(&mut sk, w[0], w[1])));
+            }
+        }
+        let id = |sk: &Sketch, c: &usize| sk.curves[*c].id.clone();
+        let distance = if what == "arc" { -2. } else { 2. };
+        sk.offsets.push(crate::OffsetChain {
+            sources: sources.iter().map(|c| (id(&sk, c), true)).collect(),
+            outputs: outputs.iter().map(|c| id(&sk, c)).collect(),
+            distance,
+            closed: false,
+            free_ends: false,
+            topology: None,
+            left_out: Default::default(),
+        });
+        let output = id(&sk, &outputs[0]);
+        sk.add_constraint(ConstraintKind::OffsetDistance { output, value: 2., reverse: distance < 0. }, None).unwrap();
+        sk.refresh_offsets().unwrap();
+        let ends = |sk: &Sketch, list: &[usize]| {
+            let (first, last) = (sk.curves[list[0]].kind.ends().unwrap(), sk.curves[*list.last().unwrap()].kind.ends().unwrap());
+            [first.0, last.1]
+        };
+        let (from, to) = (ends(&sk, &sources), ends(&sk, &outputs));
+        let mut caps = Vec::new();
+        for (k, curve) in [outputs[0], *outputs.last().unwrap()].into_iter().enumerate() {
+            let (p, q) = (sk.points[from[k]].pos, sk.points[to[k]].pos);
+            // Counter-clockwise round the end, away from the source.
+            let (p, q, own, other) = if (k == 0) == (distance > 0.) { (q, p, to[k], from[k]) } else { (p, q, from[k], to[k]) };
+            let arc = sk.add_arc(p.lerp(q, 0.5), p, q, [None, Some(own), Some(other)], None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: curve, b: arc }, None).unwrap();
+            caps.push(arc);
+        }
+        let source_points: Vec<usize> = sources.iter().flat_map(|c| sk.curves[*c].kind.point_ids()).collect();
+        let before: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+        for wanted in [3., 0.5, 8.] {
+            let old = sk.driving_values();
+            let stored: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+            for c in &mut sk.constraints {
+                if matches!(c.kind, ConstraintKind::OffsetDistance { .. }) {
+                    c.kind.set_value(wanted);
+                }
+            }
+            sk.refresh_offsets().unwrap();
+            let report = solve_after_edit(&mut sk, &old, Some(&stored));
+            assert!(report.keeps_orientation(), "{what} {wanted}: {report:?}");
+            let now: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+            assert!(before.iter().zip(&now).all(|(a, b)| a.dist(*b) < 1e-9), "{what} {wanted}: {before:?} became {now:?}");
+            for (arc, own) in caps.iter().zip([sources[0], *sources.last().unwrap()]) {
+                assert!((sk.radius(*arc).unwrap() - wanted / 2.).abs() < 1e-9, "{what} {wanted}: {:?}", sk.radius(*arc));
+                // It goes round outside the end.
+                let [c, a, _] = sk.curves[*arc].kind.point_ids()[..] else { panic!("an arc") };
+                let (c, a, (p, q)) = (sk.points[c].pos, sk.points[a].pos, sk.curves[own].kind.ends().unwrap());
+                let middle = sk.points[p].pos.lerp(sk.points[q].pos, 0.5);
+                assert!((c + (a - c).perp()).dist(middle) > c.dist(middle), "{what} {wanted}");
+            }
+        }
+    }
 }

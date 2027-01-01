@@ -1,0 +1,1 @@
+sketch: a circle that rises over a line by about a millionth of a millimetre no longer leaves a region without width between the two; an extrude that the kernel refused because of one, and that took hairline slivers along instead, now covers just the picked regions
