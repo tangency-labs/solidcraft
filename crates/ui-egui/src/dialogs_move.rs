@@ -2594,7 +2594,7 @@ fn rotate_pivot(app: &SolveApp, d: &Dialog) -> Result<Option<(Vec3, Value)>, Str
         && let Some(origin) = d.extra.get("origin")
         && let Ok([x, y, z]) = serde_json::from_value::<[String; 3]>(origin.clone())
     {
-        let at = |e: &str| app.session.doc.eval(e, ValueKind::Length).map_err(|e| e.to_string());
+        let at = |e: &str| app.session.doc.eval_in_design_unit(e, ValueKind::Length).map_err(|e| e.to_string());
         return Ok(Some((Vec3::new(at(&x)?, at(&y)?, at(&z)?), origin.clone())));
     }
     let text = typed.map(|t| crate::length_input::expression(&app.session.doc, if t.is_empty() { "0 mm" } else { &t }, ValueKind::Length));
@@ -2632,7 +2632,7 @@ fn pivot_changed(inputs: &[SelInput], extra: &serde_json::Map<String, Value>) ->
 /// picked then runs where it is.
 fn show_saved_pivot(doc: &solidcraft_engine::doc::Document, d: &mut Dialog, origin: [String; 3], mode: usize) {
     let texts = origin.map(|e| crate::length_input::stored(doc, &e));
-    if mode == ROTATE && texts.iter().all(|t| doc.eval(t, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)) {
+    if mode == ROTATE && texts.iter().all(|t| doc.eval_in_design_unit(t, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12)) {
         return;
     }
     for (key, text) in PIVOT_KEYS.into_iter().zip(&texts) {
@@ -3395,7 +3395,7 @@ pub fn for_feature(
             }
         } else if angle.is_some() || origin.is_some() {
             let origin = origin.unwrap_or_else(|| solidcraft_engine::doc::point_expr(Vec3::ZERO));
-            let pivot = origin.iter().map(|e| doc.eval(e, solidcraft_engine::doc::expr::Kind::Length)).collect::<Result<Vec<_>, _>>();
+            let pivot = origin.iter().map(|e| doc.eval_in_design_unit(e, ValueKind::Length)).collect::<Result<Vec<_>, _>>();
             if let Ok(pivot) = pivot {
                 d.extra.insert("pivot".into(), json!(pivot));
             }

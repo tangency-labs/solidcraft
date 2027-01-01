@@ -126,6 +126,57 @@ fn a_hole_is_placed_by_its_distances_from_two_edges() {
     assert!(!solid_at(&h, Vec3::new(20.0, 30.0, 8.0)) && solid_at(&h, Vec3::new(10.0, 12.0, 8.0)), "the edit moved the hole to (20, 30)");
 }
 
+/// In an inch design a distance typed without a unit is in inches, beside the parameter `w` (1/8 in)
+/// too: the window holds the hole a quarter of an inch from the edge, where OK drills it, and Edit
+/// Feature opens it there.
+#[test]
+fn a_hole_is_shown_at_the_inches_typed_from_its_edge() {
+    let mut h = plate();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let at = screen(&mut h, Vec3::new(30.0, 25.0, 10.0));
+    h.step(&json!({"click": at})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Reference 1"}})).unwrap();
+    let left = screen(&mut h, Vec3::new(0.0, 20.0, 10.0));
+    h.step(&json!({"click": left})).unwrap();
+    h.frames(2);
+    for text in ["0.25", "1/4", "w + 1/8"] {
+        type_into(&mut h, "dialog:Distance 1", "10 mm");
+        assert!((place(&h).x - 10.0).abs() < 1e-6, "{:?}", place(&h));
+        type_into(&mut h, "dialog:Distance 1", text);
+        assert_eq!(distances(&h)[0], text);
+        assert!((place(&h).x - 6.35).abs() < 1e-6, "{text}: {:?}", place(&h));
+    }
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    let FeatureKind::Hole { position, .. } = &f.kind else { panic!("the last feature is a hole: {}", f.kind.type_name()) };
+    assert!((position.0.x - 6.35).abs() < 1e-6, "{position:?}");
+    assert!(!solid_at(&h, Vec3::new(6.35, position.0.y, 9.0)), "drilled there");
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    assert!((place(&h).x - 6.35).abs() < 1e-6, "{:?}", place(&h));
+}
+
+/// A saved offset from a round edge's centre is read as the model reads it: `1/4 - w` in an inch
+/// design with `w` at 1/8 in puts the hole 3.175 mm from the centre when it is edited.
+#[test]
+fn an_edited_circle_offset_beside_a_parameter_is_in_the_designs_unit() {
+    let mut h = plate();
+    h.app.run("solid.cylinder", json!({"base": [20, 15, 10], "axis": [0, 0, 1], "radius": 8, "height": 5, "operation": "join"})).unwrap();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "w", "expression": "1/8"})).unwrap();
+    let references = json!([{"circle": [28, 15, 15], "offset": ["1/4 - w", 0]}]);
+    h.app.run("solid.hole", json!({"position": [23.175, 15, 15], "diameter": "5 mm", "depth": "4 mm", "references": references})).unwrap();
+    h.settle();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+    assert_eq!(offsets(&h)[0], "1/4 - w");
+    assert!(place(&h).dist(Vec3::new(23.175, 15.0, 15.0)) < 1e-6, "{:?}", place(&h));
+}
+
 /// #10693: a measured distance reads at the document's precision, while OK still sends the
 /// measured value, not the rounded one.
 #[test]
