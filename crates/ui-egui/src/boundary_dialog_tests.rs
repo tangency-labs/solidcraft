@@ -7,6 +7,7 @@ use crate::boundary_curves::{CurveSetting, chosen, sent, set};
 use crate::dialogs::Kind;
 use crate::dialogs_surface::Surf;
 use crate::scenario::Harness;
+use cad_geom::det::DetMath as _;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
@@ -160,7 +161,7 @@ fn curves_that_meet_are_one_chain() {
     h.app.run("sketch.line", json!({"points":[[10,0],[10,8]],"ids":["d"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let sketch = h.app.session.doc.find_feature("Net").unwrap().id;
-    let k = Surf::Boundary { continuity: Continuity::G0, crown: 0.0, join: false, curves: Vec::new() };
+    let k = Surf::Boundary { continuity: Continuity::G0, crown: 0.0, join: false, curves: Vec::new(), mirrors: Vec::new() };
     let (_, mut inputs) = crate::dialogs_surface::start(&h.app, "surface.boundary").unwrap();
     inputs[0].items = ["a2", "b", "a1"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
     inputs[1].items = ["c", "d"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
@@ -219,8 +220,8 @@ fn body_of(x: &Sel) -> String {
 }
 
 /// The open list shows a row per curve, named as the command's messages name it: a chain of two
-/// edges is one row (U1) with its own continuity and strength, a sketch curve a row without
-/// controls, and each curve's name is a tag in the view while a list is open. A row's remove
+/// edges is one row (U1) with its own continuity and strength, a sketch curve a row with the
+/// choice of a mirror plane, and each curve's name is a tag in the view while a list is open. A row's remove
 /// button takes its whole curve out.
 #[test]
 fn the_list_shows_a_named_row_per_curve_and_tags_the_curves() {
@@ -262,9 +263,10 @@ fn the_list_shows_a_named_row_per_curve_and_tags_the_curves() {
         crate::test_support::capture_tool_panel(&mut h.app, path);
         h.frames(2);
     }
-    // The edge curve has its continuity and (Tangent, the row's) its strength; the sketch curve none.
+    // The edge curve has its continuity and (Tangent, the row's) its strength; the sketch curve, with
+    // no face beside it, the choice of a mirror plane alone (#40202), so no strength at Position.
     assert!(shown("dialog:U1 continuity") && shown("dialog:U1 tangent strength"));
-    assert!(!shown("dialog:U2 continuity") && !shown("dialog:U2 tangent strength"));
+    assert!(shown("dialog:U2 continuity") && !shown("dialog:U2 tangent strength"));
     // Every curve of the network is tagged, the other input's too.
     for name in ["U1", "U2", "V1"] {
         assert!(crate::scenario::rect_of(&format!("viewport:curve_tag:{name}")).is_some(), "{name}'s tag");
@@ -406,7 +408,7 @@ fn the_continuity_row_leaves_a_curve_its_own() {
     let (_, mut inputs) = crate::dialogs_surface::start(&h.app, "surface.boundary").unwrap();
     inputs[0].items = vec![a.clone(), b.clone()];
     let u = |global: Continuity, curves: &[CurveSetting]| -> Vec<Value> {
-        let k = Surf::Boundary { continuity: global, crown: 0.0, join: false, curves: curves.to_vec() };
+        let k = Surf::Boundary { continuity: global, crown: 0.0, join: false, curves: curves.to_vec(), mirrors: Vec::new() };
         let p = &crate::dialogs_surface::commands(&h.app, &k, &inputs, &Map::new()).unwrap()[0].1;
         p["u"].as_array().unwrap().iter().map(|c| json!([c.get("continuity"), c.get("strength")])).collect()
     };
@@ -627,4 +629,94 @@ fn a_curves_pieces_join_end_to_end_for_its_tag() {
     let line = crate::boundary_curves::joined(vec![vec![p(1.0), p(2.0)], vec![p(3.0), p(2.0)], vec![p(1.0), p(0.0)]]);
     assert_eq!((line.first().copied(), line.last().copied()), (Some(p(0.0)), Some(p(3.0))), "{line:?}");
     assert_eq!(crate::selection::polyline_mid(&line), p(1.5));
+}
+
+/// The Mirror Plane input's picks; none while the dialog does not show it.
+fn mirror_planes(h: &mut Harness) -> Option<&mut Vec<Sel>> {
+    h.app.dialog.as_mut().unwrap().inputs.iter_mut().find(|i| i.label == "Mirror Plane").map(|i| &mut i.items)
+}
+
+/// The Boundary Surface of #40202: from the edge of the cylinder sheet `Side` (radius 20 about y,
+/// 0° to 45°, 30 long) to the line x = 0, z = 20 of the sketch `Middle` in the plane x = 0. The
+/// line's row offers Position and Mirror Plane; chosen, the Mirror Plane input takes the plane a
+/// straight line needs. Edit Feature brings the choice, its strength and its plane back and saves
+/// the feature as it was; Position takes the input away again.
+#[test]
+fn a_sketch_curve_in_a_mirror_plane_is_chosen_in_its_row_and_comes_back() {
+    let mut h = Harness::new();
+    let d = 10.0 * 2.0f64.sqrt();
+    let at = |deg: f64| [20.0 * deg.to_radians().det_sin(), 20.0 * deg.to_radians().det_cos()];
+    // sketch x is z, sketch y is x, so the sketch's normal is +y
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": "Arc"})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start": at(0.0), "end": at(45.0), "through": at(22.5)})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let arc = arc["created"]["curves"][0].clone();
+    h.app.run("surface.extrude", json!({"sketch": "Arc", "curves": [arc], "distance": 30, "body_name": "Side"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Middle"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, 20], [30, 20]], "ids": ["m"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(d, 15.0, d)).unwrap();
+    let middle = h.app.session.doc.find_feature("Middle").unwrap().id;
+    started(&mut h, vec![edge, Sel::SketchCurve { id: "m".into(), sketch: None }], vec![]);
+    let plain = sent_list(&h, "u");
+    assert_eq!(plain[1], json!({"sketch": middle, "curves": ["m"]}));
+    assert!(mirror_planes(&mut h).is_none(), "no curve in a mirror plane, no input for one");
+
+    click(&mut h, "dialog:list_toggle:Curves");
+    click(&mut h, "dialog:U2 continuity");
+    assert!(shown("dialog:U2 continuity:Position (G0)") && !shown("dialog:U2 continuity:Tangent (G1)"), "a sketch curve has no face beside it");
+    click(&mut h, "dialog:U2 continuity:Mirror Plane");
+    assert_eq!(sent_list(&h, "u")[1], json!({"sketch": middle, "curves": ["m"], "continuity": "mirror"}), "no plane picked yet");
+    mirror_planes(&mut h).expect("the Mirror Plane input").push(Sel::Plane { name: "YZ".into(), feature: None });
+    h.frames(2);
+    click(&mut h, "dialog:U2 tangent strength");
+    h.step(&json!({"text": "1.5"})).unwrap();
+    h.frames(2);
+    let u = sent_list(&h, "u");
+    assert_eq!(u[0], plain[0], "the edge beside it keeps its own");
+    assert_eq!(u[1], json!({"sketch": middle, "curves": ["m"], "continuity": "mirror", "plane": "YZ", "strength": "1.5"}));
+    ok(&mut h);
+    let saved = |h: &Harness| h.app.session.doc.features.last().unwrap().clone();
+    let made = saved(&h);
+    let FeatureKind::SurfaceNetwork { u: curves, .. } = &made.kind else { panic!("{:?}", made.kind) };
+    assert!(curves[0].mirror.is_none() && curves[1].mirror.as_ref().is_some_and(|m| m.plane.is_some()), "{curves:?}");
+
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": made.name}})).unwrap();
+    h.frames(8);
+    assert_eq!(sent_list(&h, "u"), u);
+    assert_eq!(mirror_planes(&mut h).cloned(), Some(vec![Sel::Plane { name: "YZ".into(), feature: None }]));
+    ok(&mut h);
+    assert_eq!(saved(&h).kind, made.kind);
+
+    h.step(&json!({"call":"ui.editFeature","params":{"feature": made.name}})).unwrap();
+    h.frames(8);
+    click(&mut h, "dialog:list_toggle:Curves");
+    click(&mut h, "dialog:U2 continuity");
+    click(&mut h, "dialog:U2 continuity:Position (G0)");
+    assert_eq!(sent_list(&h, "u"), plain);
+    assert!(mirror_planes(&mut h).is_none());
+}
+
+/// Two edges in different mirror planes, as the quarter of a part has them: each is sent the picked
+/// plane it lies in, whichever was picked first.
+#[test]
+fn each_mirrored_curve_takes_the_picked_plane_it_lies_in() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Two"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0, 5], [0, 15]],"ids":["y"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[5, 0], [15, 0]],"ids":["x"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // Cross curves too, so the two are no loop patch of one sketch's curves.
+    started(&mut h, vec![Sel::SketchCurve { id: "y".into(), sketch: None }], vec![Sel::SketchCurve { id: "x".into(), sketch: None }]);
+    for (list, curve) in [("Curves", "U1"), ("Cross curves", "V1")] {
+        click(&mut h, &format!("dialog:list_toggle:{list}"));
+        click(&mut h, &format!("dialog:{curve} continuity"));
+        click(&mut h, &format!("dialog:{curve} continuity:Mirror Plane"));
+    }
+    let plane = |name: &str| Sel::Plane { name: name.into(), feature: None };
+    for picks in [["XZ", "YZ"], ["YZ", "XZ"]] {
+        *mirror_planes(&mut h).unwrap() = picks.map(plane).to_vec();
+        h.frames(2);
+        assert_eq!((&sent_list(&h, "u")[0]["plane"], &sent_list(&h, "v")[0]["plane"]), (&json!("YZ"), &json!("XZ")), "{picks:?}");
+    }
 }

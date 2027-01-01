@@ -4,10 +4,14 @@
 //!
 //! Upstream: none (not upstream; solidcore-native).
 //!
-//! | Rust               | Upstream |
-//! |--------------------|----------|
-//! | [`WithinFit`]      | none     |
-//! | [`refit_within`]   | none     |
+//! | Rust                            | Upstream |
+//! |---------------------------------|----------|
+//! | [`WithinFit`]                   | none     |
+//! | [`refit_within`]                | none     |
+//! | [`refit_within_on_unit`]        | none     |
+//! | [`refit_to_count`]              | none     |
+//! | [`closed_curvature_continuous`] | none     |
+//! | [`own_end_directions`]          | none     |
 //!
 //! The search starts with one span (two even spans for degree 2 with both directions given:
 //! one span of degree 2 has a single inner control point, which cannot lie on both end
@@ -23,8 +27,10 @@
 //! its knots are among the tighter one's. The search stops when every span is within the
 //! tolerance and every reach is positive, or when the next knots would need more control
 //! points than allowed, or a middle has no floating-point room inside its span. It makes one
-//! fit and one certificate for every span it adds. A tolerance below what the certificate's
-//! rounding terms come to for the source ([`certified_distance_floor`]) is one no span's
+//! fit and one certificate for every span it adds. [`refit_within_on_unit`] runs the same search
+//! with the tolerance held by the fit as it is mapped onto `[0, 1]`. [`refit_to_count`] runs the
+//! same search with no tolerance, until the fit has the control points asked. A tolerance below
+//! what the certificate's rounding terms come to for the source ([`certified_distance_floor`]) is one no span's
 //! bound can come within: the search then stops after its first fit.
 //!
 //! A held end's leg is formed along its direction, `P_0 + s T_0`, and stored in floating
@@ -55,10 +61,10 @@ use std::f64::consts::PI;
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
 use crate::limits;
-use crate::math::{Vec3, EFF_ZERO_RAD};
+use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{
-    certified_distance_by_span, certified_distance_floor, SpanDistance,
+    certified_distance_by_span, certified_distance_floor, onto_unit_interval, SpanDistance,
 };
 use crate::nurbs::crv_fit::end_directions::approx_end_directions;
 use crate::nurbs::knots::{KnotVector, Side, MAX_DEGREE};
@@ -146,6 +152,131 @@ pub fn refit_within(
             "a tolerance not finite and positive",
         ));
     }
+    search(source, p, Some(tolerance), false, start, end, most)
+}
+
+/// [`refit_within`] for a caller that maps the fit onto `[0, 1]` ([`onto_unit_interval`]): the
+/// rounding of the mapped knots counts, so a fit within `tolerance` only before the mapping does
+/// not end the search, and the next one is tried. The result is the fit on `source`'s own domain
+/// with its bound there. The search also stops where that rounding alone is past `tolerance`,
+/// which a smaller distance on the source's own domain does not make up for, and, as
+/// [`refit_within`], on a fit within it whose knots `[0, 1]` cannot keep apart.
+///
+/// # Errors
+///
+/// Those of [`refit_within`] and of [`onto_unit_interval`].
+pub fn refit_within_on_unit(
+    source: &Curve,
+    p: usize,
+    tolerance: f64,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+    most: usize,
+) -> Result<WithinFit> {
+    if !positive(tolerance) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a tolerance not finite and positive",
+        ));
+    }
+    search(source, p, Some(tolerance), true, start, end, most)
+}
+
+/// Whether a curve whose two ends have the derivatives `lo` (at its start) and `hi` (at its
+/// end), each the position first, is closed and curvature-continuous at that seam: its ends one
+/// point (within the kernel's numeric zero, [`EFF_ZERO`], of the larger end's distance from the
+/// origin, or of 1), its end tangents one direction within the kernel's angle zero
+/// ([`EFF_ZERO_RAD`]), and its two curvature vectors κ = (d1 × d2) × d1 / |d1|⁴ apart by at most
+/// that angle's share of the larger, the same resolution in the curvature's turn and length. A
+/// seam where either tangent vanishes is not judged here (the end then has no curvature of
+/// its own). A rebuild that holds only the seam's tangent ([`refit_within`] with end
+/// directions) would lower such a seam to tangent-continuous.
+#[must_use]
+pub fn closed_curvature_continuous(lo: &[Vec3], hi: &[Vec3]) -> bool {
+    let (Some(&a), Some(&b)) = (lo.first(), hi.first()) else {
+        return false;
+    };
+    if a.distance(b) > EFF_ZERO * a.length().max(b.length()).max(1.0) {
+        return false;
+    }
+    let curvature = |d: &[Vec3]| -> Option<(Vec3, Vec3)> {
+        let d1 = *d.get(1)?;
+        let d2 = d.get(2).copied().unwrap_or_default();
+        let (length, unit) = d1.length_and_unit()?;
+        // As (u × (d2 / |d1|)) × u / |d1| with u the unit tangent, so that no power of the
+        // speed is formed: |d1|⁴ leaves the floating-point range at speeds whose curvature is
+        // an ordinary number (a domain scaled by 1e80 scales d1 by 1e-80 and d2 by 1e-160).
+        Some((unit, unit.cross(d2 / length).cross(unit) / length))
+    };
+    let (Some((ta, ka)), Some((tb, kb))) = (curvature(lo), curvature(hi)) else {
+        return false;
+    };
+    ta.dot(tb) > 0.0
+        && ta.cross(tb).length() <= EFF_ZERO_RAD
+        && (ka - kb).length() <= EFF_ZERO_RAD * ka.length().max(kb.length())
+}
+
+/// The directions in which `source`, a clamped spline, leaves its start and reaches its end,
+/// for a rebuild that holds them ([`refit_within`]'s `start` and `end`): from the end's control
+/// point to the first one that differs from it at the start, and from the last one that differs
+/// from it to the end's at the end. That is the limiting direction: with
+/// `P_0 = ... = P_(k-1)`, derivatives 1 to `k - 1` vanish at a clamped start and the k-th is a
+/// positive multiple of `P_k - P_0` (each derivative's control points are positive multiples
+/// of the previous ones' differences), so the curve leaves along it, and the end is the same
+/// curve run backwards. It is read from the control points, not from the derivatives: one that
+/// vanishes comes out of an evaluation as rounding, which has a direction of its own, and the
+/// kernel evaluates none past its fourth. None at an end where every control point is the
+/// end's (a curve of one point).
+#[must_use]
+pub fn own_end_directions(source: &Curve) -> (Option<Vec3>, Option<Vec3>) {
+    // from `from` to the first of `rest` that differs from it
+    fn away(from: Vec3, mut rest: impl Iterator<Item = Vec3>) -> Option<Vec3> {
+        rest.find_map(|q| Some(q - from).filter(|d| d.length_and_unit().is_some()))
+    }
+    let points: Vec<Vec3> = source.cpts().iter().map(|c| c.to_euclid()).collect();
+    let start = points
+        .split_first()
+        .and_then(|(&first, rest)| away(first, rest.iter().copied()));
+    let end = points
+        .split_last()
+        .and_then(|(&last, rest)| away(last, rest.iter().rev().copied()))
+        .map(|d| -d);
+    (start, end)
+}
+
+/// `source` refitted as [`refit_within`] refits it, with no tolerance: the same halving search
+/// run until the fit has `count` control points (the first fit's when `count` is below what
+/// the next round needs), and the certified bound that fit reaches. A looser count's knots are
+/// the first knots a larger count takes, as a looser tolerance's are a tighter one's. The
+/// search stops short of `count` only where a middle has no floating-point room inside its
+/// span or the samples outgrow what the kernel allocates.
+///
+/// # Errors
+///
+/// Those of [`refit_within`] but the tolerance's; `InvalidInput` for a `count` below the first
+/// fit's control points (`p + 1`, or four for degree 2 with both directions).
+pub fn refit_to_count(
+    source: &Curve,
+    p: usize,
+    count: usize,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+) -> Result<WithinFit> {
+    search(source, p, None, false, start, end, count)
+}
+
+/// The search of the module docs, to `tolerance` where it is given (else until `most` control
+/// points), for [`refit_within`], [`refit_within_on_unit`] (`on_unit`: the fit mapped onto `[0, 1]`
+/// is held to the tolerance) and [`refit_to_count`].
+fn search(
+    source: &Curve,
+    p: usize,
+    tolerance: Option<f64>,
+    on_unit: bool,
+    start: Option<Vec3>,
+    end: Option<Vec3>,
+    most: usize,
+) -> Result<WithinFit> {
     if p == 0 || p > MAX_DEGREE {
         return Err(SolidError::invalid_input(
             OP,
@@ -282,13 +413,22 @@ pub fn refit_within(
         // Within the tolerance with every reach positive: the search is over. A leg that the
         // rounding of its end point's coordinates has taken off its direction stays as it is
         // (`ends_held` tells): more knots would only shorten it.
-        if !start_short && !end_short && worst.iter().all(|&w| w <= tolerance) {
-            return Ok(done);
-        }
-        // Under the floor of the source's own rounding no span's bound comes within the
-        // tolerance, whatever is halved.
-        if floor > tolerance {
-            return Ok(done);
+        if let Some(tolerance) = tolerance {
+            if !start_short && !end_short && worst.iter().all(|&w| w <= tolerance) {
+                let mapped = if on_unit {
+                    onto_unit_interval(&done.curve, bound)?.map_or(bound, |(_, b)| b)
+                } else {
+                    bound
+                };
+                if mapped <= tolerance || mapped - bound > tolerance {
+                    return Ok(done);
+                }
+            }
+            // Under the floor of the source's own rounding no span's bound comes within the
+            // tolerance, whatever is halved.
+            if floor > tolerance {
+                return Ok(done);
+            }
         }
         // The span to halve: the first when the start's reach is not positive, else the last
         // when the end's is not, else the span with the largest bound (the first of equals).
@@ -683,6 +823,93 @@ mod tests {
         assert!(few.curve.cpts().len() <= 9);
         assert!(few.bound > tolerance, "{}", few.bound);
         holds(&source, &few, 3);
+    }
+
+    /// The seam test does not depend on the domain's length: knots scaled by `s` scale the first
+    /// derivative by `1/s` and the second by `1/s²`, and leave the curvature. The seam (3, 0, 0),
+    /// (0, 6, 0) has the curvature 6/9 on +y at both ends at every scale, and with (0, 12, 0) at
+    /// one end 12/9 there: the first is curvature-continuous and the second is not, also where
+    /// `|d1|⁴` is below the smallest `f64` (`s` = 1e80) or past the largest (1e-80).
+    #[test]
+    fn the_seam_s_curvature_is_judged_the_same_on_a_scaled_domain() {
+        for s in [1.0, 1e-3, 1e3, 1e-80, 1e80, 1e-150, 1e150] {
+            let jet = |second: f64| {
+                let (d1, d2) = (3.0 / s, second / s / s);
+                [v(0.0, 0.0, 0.0), v(d1, 0.0, 0.0), v(0.0, d2, 0.0)]
+            };
+            assert!(closed_curvature_continuous(&jet(6.0), &jet(6.0)), "{s}");
+            assert!(!closed_curvature_continuous(&jet(6.0), &jet(12.0)), "{s}");
+        }
+    }
+
+    /// The end directions of a degree-7 Bézier, past the kernel's fourth derivative: with
+    /// `P_0 = ... = P_(k-1)` the k-th derivative at a clamped start is `7!/(7-k)! (P_k - P_0)`,
+    /// so over (0,0) five times, (3,4), (5,0), (5,0) the start's derivatives 1 to 4 vanish and
+    /// the curve leaves along `P_5 - P_0` = (3, 4); the end's first derivative `7 (P_7 - P_6)`
+    /// vanishes, its second `42 (P_7 - 2 P_6 + P_5)` = 42 (-2, 4) does not, and near its end the
+    /// curve runs as `P_7 + 21 s^2 (-2, 4)`, so it arrives along (2, -4), towards `P_7` from
+    /// `P_5`. The line (0,0) (3,4) leaves and arrives along (3, 4); a curve of one point has no
+    /// direction.
+    #[test]
+    fn own_end_directions_reach_past_the_fourth_derivative() {
+        let o = v(0.0, 0.0, 0.0);
+        let bezier = |points: &[Vec3]| {
+            let p = points.len() - 1;
+            let knots = std::iter::repeat_n(0.0, p + 1)
+                .chain(std::iter::repeat_n(1.0, p + 1))
+                .collect();
+            curve(points, p, knots)
+        };
+        let seventh = bezier(&[
+            o,
+            o,
+            o,
+            o,
+            o,
+            v(3.0, 4.0, 0.0),
+            v(5.0, 0.0, 0.0),
+            v(5.0, 0.0, 0.0),
+        ]);
+        let (start, end) = own_end_directions(&seventh);
+        let along = |d: Option<Vec3>, want: Vec3| {
+            let (_, got) = d.and_then(Vec3::length_and_unit).unwrap();
+            let (_, want) = want.length_and_unit().unwrap();
+            assert!(got.distance(want) < 1e-12, "{got:?} {want:?}");
+        };
+        along(start, v(3.0, 4.0, 0.0));
+        along(end, v(2.0, -4.0, 0.0));
+        let line = bezier(&[o, v(3.0, 4.0, 0.0)]);
+        let (start, end) = own_end_directions(&line);
+        along(start, v(3.0, 4.0, 0.0));
+        along(end, v(3.0, 4.0, 0.0));
+        let point = bezier(&[o, o, o, o, o, o]);
+        assert_eq!(own_end_directions(&point), (None, None));
+    }
+
+    /// A count is reached exactly: each round adds one break, so a fit of degree `p` stops on
+    /// `count` control points (`count - p` spans), and the knots of a smaller count are the
+    /// first a larger count takes (the halving choice does not look at the count). Each bound is
+    /// the certificate's, at least the same-parameter gap sampled inside every span (`holds`).
+    #[test]
+    fn a_count_is_reached_exactly_and_a_smaller_counts_knots_come_first() {
+        let source = through(involute, 0.0, 1.5, 30);
+        let small = refit_to_count(&source, 3, 7, None, None).unwrap();
+        let large = refit_to_count(&source, 3, 12, None, None).unwrap();
+        assert_eq!(small.curve.cpts().len(), 7);
+        assert_eq!(large.curve.cpts().len(), 12);
+        for k in small.curve.knots() {
+            assert!(
+                large.curve.knots().contains(k),
+                "{k} of the smaller count is not taken by the larger"
+            );
+        }
+        assert!(large.bound < small.bound, "{} {}", large.bound, small.bound);
+        holds(&source, &small, 3);
+        holds(&source, &large, 3);
+        assert!(
+            refit_to_count(&source, 3, 3, None, None).is_err(),
+            "below the first fit's four control points"
+        );
     }
 
     /// Degree 2 with both directions starts on two spans: it is refitted, its reaches positive.

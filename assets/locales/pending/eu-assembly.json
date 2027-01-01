@@ -10,7 +10,7 @@
     "ai.prefs.allowed_folders_add": "Gehitu karpeta…",
     "ai.prefs.allowed_folders_clear": "Garbitu guztiak",
     "ai.prefs.allowed_folders_none": "Ez da karpeta gehigarririk gehitu.",
-    "ai.prefs.allowed_folders_note": "Laguntzaileak estekatutako diseinuak ireki, gorde eta irakur ditzakeen karpeta gehigarriak (irekitako diseinuaren karpetaz gain). Konektatu berriro edo hasi txat berri bat, CLI aldeko tresnek aldaketak jaso ditzaten.",
+    "ai.prefs.allowed_folders_note": "API baten bidez erabilitako eredu batek diseinuak ireki eta gorde eta estekatutako diseinuak irakur ditzakeen karpetak, irekitako diseinuaren karpetaz gain. Ordenagailu honetan instalatutako agenteek zuk atzitu ditzakezun karpeta guztietan ireki eta gorde ditzakete diseinuak; hemen zerrendatutako karpetak dira Claude Code-k bere tresnekin irakur ditzakeenak ere.",
     "ai.prefs.allowed_folders_remove": "Kendu karpeta",
     "ai.prefs.availability": "Erabilgarritasuna",
     "ai.prefs.background_commands": "Exekutatu komando motelak atzeko planoan",

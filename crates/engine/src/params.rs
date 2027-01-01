@@ -147,6 +147,15 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
     }
 }
 
+/// The places listed under `k`: none when it is left out (or null), and nothing when it isn't a
+/// list or an entry isn't a place, so a slip is refused rather than skipped or read as "all".
+pub fn listed_points(p: &Value, k: &str) -> Option<Vec<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(v) => v.as_array()?.iter().map(vec3).collect(),
+    }
+}
+
 /// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
 /// numbers is refused rather than read as zero.
 pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {

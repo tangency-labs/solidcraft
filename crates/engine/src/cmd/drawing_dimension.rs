@@ -223,8 +223,8 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Whether body `name`, placed through `path`, counts when a corner is named on `drawn`: every
 /// body when the view could not be resolved, otherwise the bodies that view draws (#25952).
-fn body_is_drawn(drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
-    drawn.is_none_or(|view| crate::drawing_view::left_out(view, path, name).is_none())
+fn body_is_drawn(s: &Session, drawn: Option<&crate::drawing_view::DrawnView>, path: &[u64], name: &str) -> bool {
+    drawn.is_none_or(|view| crate::drawing_view::left_out_named(s, view, path, name).is_none())
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -241,6 +241,18 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The dimension `request` asks for, added to the open drawing of `s`, and what inspect answers for it.
 fn added(s: &mut Session, request: AddParams) -> Result<Value> {
+    let (_, dimension) = new_dimension(s, request)?;
+    let id = dimension.id;
+    s.edit_drawing(ADD, |d| {
+        d.add_dimensions([Arc::new(dimension)]);
+        Ok(())
+    })?;
+    answer(s, ADD, id)
+}
+
+/// The dimension `request` asks for, placed on the open drawing of `s` but not added to it, and a copy of
+/// that drawing as it is: what `drawing.dimension.add` adds and a preview shows ([`previewed`]).
+fn new_dimension(s: &mut Session, request: AddParams) -> Result<(Drawing, Dimension)> {
     let mut record = Drawing::clone(s.drawing(ADD)?);
     let view = request.view.resolve(s, ADD)?;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
@@ -395,7 +407,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let new = NewDimension {
         view,
         kind,
-        offset_mm: request.offset_mm,
+        // A drag puts the line at an offset of its own: no side or fit is worked out for it to replace.
+        offset_mm: request.offset_mm.or_else(|| drag.is_some().then(|| record.dimension_spacing().offset_mm)),
         text: request.text,
         decimals: request.decimals,
         override_text,
@@ -412,18 +425,13 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         clear_face_ends,
     };
     let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
-    let id = dimension.id;
     // Placed where the pointer puts its text, by the drag that moves a placed one.
     if let Some(drag) = drag {
         let mut staged = record.clone();
         staged.add_dimensions([Arc::new(dimension.clone())]);
-        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, id, ADD)?.at(drag, None)?;
+        (dimension.offset_mm, dimension.text) = Ready::of(s, &staged, dimension.id, ADD)?.at(drag, None)?;
     }
-    s.edit_drawing(ADD, |d| {
-        d.add_dimensions([Arc::new(dimension)]);
-        Ok(())
-    })?;
-    answer(s, ADD, id)
+    Ok((record, dimension))
 }
 
 /// Refuses, for `cmd`, a centre annotation `named` `id` that the drawing doesn't have (`on`, its
@@ -547,7 +555,7 @@ impl Names<'_> {
     }
 
     fn corner(&self, c: &CornerParam) -> Result<ModelPoint> {
-        let drawn = |name: &str| body_is_drawn(self.drawn, &c.path, name);
+        let drawn = |name: &str| body_is_drawn(self.s, self.drawn, &c.path, name);
         let view = self.drawn.map(|d| &d.view);
         self.s.doc.corner_reference_along(&self.s.model, &c.pick, &c.path, view, drawn, self.along).map_err(|why| bad(self.cmd, why.to_string()))
     }
@@ -697,6 +705,7 @@ pub(crate) fn placed(
         first_end: new.first_end,
         second_end: new.second_end,
         extension_from_point: false,
+        extension_beside_round: false,
     };
     // Read before it is added: a dimension its view can't measure would show nothing. Its id is the
     // newest, so taking it out again leaves the record as it was.
@@ -872,7 +881,7 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
         slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
-        if drawn.as_ref().is_none_or(|drawn| !still_sketched(s, record, request.slot, &drawn.view.basis)) {
+        if drawn.as_ref().is_none_or(|drawn| !still_sketched(s, record, request.slot, drawn)) {
             left = record.tolerance_from.take();
         }
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
@@ -907,16 +916,16 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Whether the reference `at` of `dimension`, just repaired, is what the sketch dimension whose
 /// tolerance it follows measures there: what Model Dimensions finds for that one now ([`shown_as`]),
-/// on a view looking along `basis`. The value can't tell, as another hole of the size reads the
-/// same. A circle, or its centre, is also found at the other rim of a cylinder the sketch made
-/// ([`one_wall`]); on a cone, a loft between two circles say, only where that one measures it.
-fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, basis: &cad_values::Plane) -> bool {
+/// on `view`. The value can't tell, as another hole of the size reads the same. A circle, or its
+/// centre, is also found at the other rim of a cylinder the sketch made ([`one_wall`]); on a cone, a
+/// loft between two circles say, only where that one measures it.
+fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, view: &crate::drawing_view::DrawnView) -> bool {
     let Some(ModelDimension::Sketch { sketch, constraint }) = &dimension.tolerance_from else { return false };
     let mut kind = dimension.kind.clone();
     let Ok(repaired) = slot(&mut kind, at) else { return false };
     let radial = matches!(dimension.kind, DimensionKind::Radial { .. });
     let circle = repaired.circle(radial);
-    shown_as(s, *sketch, constraint, basis).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
+    shown_as(s, *sketch, constraint, view).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
         (Some(a), Some(b)) => a == *b || one_wall(s, *sketch, &a, b),
         _ => found == repaired,
     })
@@ -1061,8 +1070,9 @@ impl Slot<'_> {
                         }
                         ModelPoint::Centre(_) => return Err(bad(cmd, CENTRE_REFERENCE)),
                     };
-                    *point =
-                        doc.corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+                    *point = doc
+                        .corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(s, drawn, &path, name))
+                        .map_err(named)?;
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
@@ -1436,7 +1446,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                         &c.pick,
                         &c.path,
                         drawn.as_ref().map(|d| &d.view),
-                        |body| body_is_drawn(drawn.as_ref(), &c.path, body),
+                        |body| body_is_drawn(s, drawn.as_ref(), &c.path, body),
                         along,
                     )
                     .map_err(|why| bad(EDIT, why.to_string())),
@@ -2127,7 +2137,11 @@ fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let d: &Drawing = moved.as_ref().unwrap_or(&*open);
+    snaps_of(s, moved.as_ref().unwrap_or(&*open), id)
+}
+
+/// What `drawing.dimension.snaps` answers for dimension `id` of `d`, where `d` has it now.
+fn snaps_of(s: &Session, d: &Drawing, id: u64) -> Result<Value> {
     let dimension = d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
     let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, d, dimension)? } else { None };
     let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();
@@ -2469,16 +2483,27 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
     Ok(alone)
 }
 
-/// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and
-/// drawn exactly as the sheet will draw it once placed: the same group, at the same size, from the
-/// same layout. Added on a copy of the session, so nothing is added, no id taken and no undo step
-/// made. What a Dimension tool previews while the dimension follows the pointer.
-pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
+/// A copy of `s`, its open drawing with the dimension `params` (as `drawing.dimension.add` takes them)
+/// would add, and that dimension's id: what a Dimension tool's preview reads at each step of the pointer.
+/// The drawing stays beside the copy, not in its design: a design with another drawing in it is another
+/// design, whose bodies would be placed, and its views measured and drawn, again at every step (#32755).
+fn previewed(s: &Session, params: &Value) -> Result<(Session, Drawing, u64)> {
     let request: AddParams = crate::schema::read(ADD, params)?;
     let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let d = copy.drawing(ADD)?.clone();
+    let (mut d, dimension) = new_dimension(&mut copy, request)?;
+    let id = dimension.id;
+    d.add_dimensions([Arc::new(dimension)]);
+    // Refused as adding it is ([`Session::edit_drawing`]).
+    d.validate().map_err(|e| bad(ADD, e.to_string()))?;
+    Ok((copy, d, id))
+}
+
+/// The dimension `params` (as `drawing.dimension.add` takes them) would add, alone on its sheet and
+/// drawn exactly as the sheet will draw it once placed: the same group, at the same size, from the
+/// same layout. Worked out on a copy of the session ([`previewed`]), so nothing is added, no id taken
+/// and no undo step made. What a Dimension tool previews while the dimension follows the pointer.
+pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
+    let (copy, d, id) = previewed(s, params)?;
     let dimension = d.dimension(id).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
     let resolved = crate::drawing_view::ViewSessions::new(&copy)
         .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
@@ -2488,13 +2513,11 @@ pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
 }
 
 /// Where the text of the dimension `params` would add snaps, as `drawing.dimension.snaps` answers
-/// for it once placed: for a Dimension tool placing it. Added on a scratch copy as [`preview_scene`]
-/// does, so nothing here changes.
+/// for it once placed: for a Dimension tool placing it. Worked out on a copy as [`preview_scene`] is,
+/// so nothing here changes.
 pub fn preview_snaps(s: &Session, params: &Value) -> Result<Value> {
-    let request: AddParams = crate::schema::read(ADD, params)?;
-    let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    snaps(&mut copy, &json!({"dimension": reply["dimension"]}))
+    let (copy, d, id) = previewed(s, params)?;
+    snaps_of(&copy, &d, id)
 }
 
 /// A line a view draws as the outline (silhouette) of a curved face, read for a Dimension tool: the
