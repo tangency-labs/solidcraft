@@ -7,7 +7,7 @@
     "ai.prefs.allowed_folders_add": "Lägg till mapp…",
     "ai.prefs.allowed_folders_clear": "Rensa alla",
     "ai.prefs.allowed_folders_none": "Inga extra mappar har lagts till.",
-    "ai.prefs.allowed_folders_note": "Extra mappar där assistenten får öppna, spara och läsa länkade konstruktioner (utöver mappen för den öppna konstruktionen). Återanslut eller starta en ny chatt för att CLI-verktyg ska hämta ändringarna.",
+    "ai.prefs.allowed_folders_note": "Mappar där en modell som används via ett API får öppna och spara konstruktioner och läsa länkade konstruktioner, utöver mappen för den öppna konstruktionen. Agenter som är installerade på den här datorn får öppna och spara konstruktioner i alla mappar som du har åtkomst till; mapparna i listan är också de som Claude Code får läsa med sina egna verktyg.",
     "ai.prefs.allowed_folders_remove": "Ta bort mapp",
     "ai.prefs.control_failed": "Kontrollkanalen kunde inte starta: {error}",
     "ai.prefs.control_from_launch": "Startad med --control på port {port} för denna körning. Ändringar här träder i kraft nästa gång SolidCraft startar utan --control.",

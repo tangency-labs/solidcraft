@@ -3789,7 +3789,6 @@
   "sketch_text.formula": "Mulai dengan = untuk menyusun kata dari parameter: ='W' + number(Width)",
   "sketch_text.italic": "Miring",
   "sketch_text.loading_fonts": "Mencari font terpasang…",
-  "sketch_text.no_bold": "Font bawaan tidak memiliki varian tebal: pilih font yang terpasang",
   "sketch_text.on_path": "Teks mengikuti jalurnya: kurva yang menempatkannya",
   "sketch_text.path_clear": "Lepaskan teks dari kurvanya",
   "sketch_text.path_hint": "Kurva sketsa yang diikuti teks: klik di sini, lalu kurvanya",

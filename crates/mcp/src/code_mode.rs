@@ -150,6 +150,8 @@ struct Steps {
     /// One row per command that can change geometry: `{step, line, command, delta?, expectation?}`.
     rows: Vec<Value>,
     reads: usize,
+    /// How many of them a rollback takes back, for the reply's `undone` ([`counts_as_undone`]).
+    undoes: usize,
     /// Whether a non-read command reached execution, even if it failed after mutating session state.
     attempted_write: bool,
     /// The step that stopped the run, with why.
@@ -242,6 +244,7 @@ fn command(
         }
     };
     steps.ran.push(id.to_owned());
+    steps.undoes += usize::from(counts_as_undone(id, &params));
     // A command error the script caught is not what stopped it.
     steps.failed = None;
     steps.failed_is_pure_read = false;
@@ -436,32 +439,49 @@ pub(crate) fn is_pure_read(id: &str) -> bool {
     solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
 }
 
-/// `run_script {source, dry_run?, rollback?, rollback_on_read_error?, deltas?, report?, allow_invalid?, timeout_ms?}`.
+/// Whether a rollback takes back what `id` with `params` did: any step with an undo step, and one
+/// without that changes the design or what is being edited (`edit.undo`, `sketch.edit`). Not a
+/// check that only reads: most have no [`is_pure_read`] declaration, so a rollback still follows
+/// them, but there is nothing of theirs to undo.
+fn counts_as_undone(id: &str, params: &Value) -> bool {
+    use solidcraft_engine::control_pending::command_effect;
+    crate::step_delta::applies_to(id) || (!is_pure_read(id) && command_effect(id, params) != solidcraft_control::Effect::ReadsOnly)
+}
+
+/// Whether a step's row says something to look at: it left the design invalid, its delta has a
+/// problem or a warning or could not be measured, or its expectation did not hold.
+fn needs_a_look(row: &Value) -> bool {
+    let delta = &row["delta"];
+    delta["valid"] == false || ["problems", "warnings", "unavailable"].iter().any(|k| !delta[*k].is_null()) || row["expectation"]["ok"] == false
+}
+
+/// `run_script {source, dry_run?, rollback?, rollback_on_read_error?, steps?, deltas?, report?, allow_invalid?, timeout_ms?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
         return text_result(&json!("run_script: `source` is required: the TypeScript, as text"), true, opts);
     };
-    let read = || -> Result<(bool, bool, bool, bool, bool, bool), String> {
+    let read = || -> Result<(bool, bool, bool, bool, bool, bool, bool), String> {
         Ok((
             flag(a, "dry_run", false)?,
             flag(a, "rollback", true)?,
             flag(a, "rollback_on_read_error", true)?,
+            flag(a, "steps", true)?,
             flag(a, "deltas", true)?,
             flag(a, "report", false)?,
             flag(a, "allow_invalid", false)?,
         ))
     };
-    let (dry_run, rollback, rollback_on_read_error, deltas, report, allow_invalid) = match read() {
+    let (dry_run, rollback, rollback_on_read_error, list_steps, deltas, report, allow_invalid) = match read() {
         Ok(f) => f,
         Err(e) => return text_result(&json!(e), true, opts),
     };
-    const ARGUMENTS: [&str; 9] =
-        ["source", "dry_run", "rollback", "rollback_on_read_error", "deltas", "report", "allow_invalid", "timeout_ms", "document"];
+    const ARGUMENTS: [&str; 10] =
+        ["source", "dry_run", "rollback", "rollback_on_read_error", "steps", "deltas", "report", "allow_invalid", "timeout_ms", "document"];
     if let Some(k) = a.keys().find(|k| !ARGUMENTS.contains(&k.as_str())) {
         let k: String = k.chars().take(64).collect();
         return text_result(
             &json!(format!(
-                "run_script: unknown argument `{k}`; it takes source, dry_run, rollback, rollback_on_read_error, deltas, report, allow_invalid, timeout_ms"
+                "run_script: unknown argument `{k}`; it takes source, dry_run, rollback, rollback_on_read_error, steps, deltas, report, allow_invalid, timeout_ms"
             )),
             true,
             opts,
@@ -481,6 +501,10 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let commands = steps.ran.len().saturating_sub(steps.reads);
     let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
     let needs_rollback = rollback_steps > 0 || steps.attempted_write;
+    if !list_steps {
+        // The steps were checked all the same; `commands` counts them.
+        steps.rows.retain(needs_a_look);
+    }
     let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
@@ -517,8 +541,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         && matches!(&result, Err(ScriptError::Command { command, .. }) if is_pure_read(command));
     let go_back = dry_run || (result.is_err() && rollback && !skip_read_rollback);
     if go_back && needs_rollback {
-        let (went_back, undone, refused) =
-            if rollback_steps == 0 && matches!(start, Undo::None) { (false, 0, None) } else { start.rollback(b, rollback_steps, &steps.own) };
+        // With nothing that remembers the design, a write that ran or failed halfway stays.
+        let (went_back, undone, refused) = if matches!(start, Undo::None) { (false, 0, None) } else { start.rollback(b, steps.undoes, &steps.own) };
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
         if let Some(why) = refused {
@@ -530,7 +554,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
             is_error = true;
         }
     } else {
-        start.finish(b);
+        start.finish(b, &mut reply);
         if go_back || skip_read_rollback {
             reply["rolled_back"] = json!(false);
             reply["undone"] = json!(0);
@@ -552,6 +576,6 @@ commands, its own maths, loops and checks, in one call. Commands are functions t
 height: 8})`; a failure throws (`e.error.message`). Checked steps: `solid.extrude({...}, {expect: {bodies: 1, volume_mm3: 48000}})`, \
 `expect({...})` anywhere, `check(ok, \"what\")`. The run stops at the first wrong step (uncaught error, failed expectation, a step \
 that leaves a feature failing), names its line in `error` and `failed_step`, and rolls the design back. The reply lists each step's \
-line and delta, `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. With `rollback_refused` the design did not go back, or that is not known: \
+line and delta (`steps: false`: only steps with a problem or warning), `value` (last expression) and `output` (console.log). `dry_run: true` measures, then puts the design back. With `rollback_refused` the design did not go back, or that is not known: \
 inspect it before running the script again. Guide and \
 examples: skill_reference {skill: \"solidcraft-modeling\", file: \"code-mode.md\"}; typed signatures: engine.script_types.";

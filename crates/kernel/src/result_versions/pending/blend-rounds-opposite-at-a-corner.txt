@@ -1,1 +1,0 @@
-blend: Two rounds on outside edges opposite each other at a corner are built one after the other where the corner of the two was refused (#42477).

@@ -32,6 +32,7 @@ mod linalg;
 pub mod loads;
 pub mod math;
 mod model;
+pub mod motor;
 mod system;
 
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,7 @@ pub use endstop::ImpactOn;
 pub use endstop::MAX_IMPACTS;
 pub use endstop::StopLaw;
 pub use integrate::simulate;
+pub use integrate::simulate_monitored;
 pub use math::Mat3;
 pub use math::Quat;
 pub use model::Anchor;
@@ -75,6 +77,8 @@ pub use model::Stop;
 /// Why a simulation could not run or stopped.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum DynamicsError {
+    #[error("the simulation was cancelled")]
+    Cancelled,
     #[error("invalid model: {0}")]
     InvalidModel(String),
     #[error("invalid settings: {0}")]
@@ -218,5 +222,7 @@ pub struct Trajectory {
 mod endstop_tests;
 #[cfg(test)]
 mod loads_tests;
+#[cfg(test)]
+mod motor_tests;
 #[cfg(test)]
 mod tests;

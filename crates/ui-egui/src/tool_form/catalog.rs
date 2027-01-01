@@ -105,30 +105,36 @@ pub(super) fn show(
     if label.is_empty() { draw(ui) } else { kit::row(ui, label, draw) }
 }
 
-pub(super) fn list(ui: &mut egui::Ui, id: &str, items: &[CatalogItem], selected: Option<&str>, chosen: &mut Option<String>, visible_rows: usize) {
+/// `chosen` and `activated`: the row clicked, and whether by a double-click. The list is as
+/// tall as its rows, up to `visible_rows`, and scrolls past that.
+pub(super) fn list(
+    ui: &mut egui::Ui,
+    id: &str,
+    items: &[CatalogItem],
+    selected: Option<&str>,
+    (chosen, activated): (&mut Option<String>, &mut bool),
+    visible_rows: usize,
+) {
     let height = kit::row_height();
     kit::list_frame(ui, id, |ui| {
-        egui::ScrollArea::vertical().id_salt(id).max_height(height * visible_rows.clamp(1, 24) as f32).show_rows(
-            ui,
-            height,
-            items.len(),
-            |ui, range| {
-                for index in range {
-                    let Some(item) = items.get(index) else { continue };
-                    ui.horizontal(|ui| {
-                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                        if let Some([r, g, b]) = item.color {
-                            kit::color_thumbnail(ui, ui.scope_id().with((&item.key, "sample")), Color32::from_rgb(r, g, b), &item.label, ());
-                        }
-                        let button =
-                            kit::list_picker(ui, &item.key, &item.label, selected == Some(item.key.as_str())).backing_on_hover_text(&item.tip);
-                        crate::scenario::publish_target(&item.target, button.rect);
-                        if button.clicked() {
-                            *chosen = Some(item.key.clone());
-                        }
-                    });
-                }
-            },
-        );
+        // The gaps between the rows count too, else the last ones are out of sight.
+        let (rows, gap) = (visible_rows.clamp(1, 24) as f32, ui.spacing().item_spacing.y);
+        egui::ScrollArea::vertical().id_salt(id).max_height((height + gap) * rows - gap).show_rows(ui, height, items.len(), |ui, range| {
+            for index in range {
+                let Some(item) = items.get(index) else { continue };
+                ui.horizontal(|ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    if let Some([r, g, b]) = item.color {
+                        kit::color_thumbnail(ui, ui.scope_id().with((&item.key, "sample")), Color32::from_rgb(r, g, b), &item.label, ());
+                    }
+                    let button = kit::list_picker(ui, &item.key, &item.label, selected == Some(item.key.as_str())).backing_on_hover_text(&item.tip);
+                    crate::scenario::publish_target(&item.target, button.rect);
+                    if button.clicked() {
+                        *chosen = Some(item.key.clone());
+                        *activated = button.double_clicked();
+                    }
+                });
+            }
+        });
     });
 }

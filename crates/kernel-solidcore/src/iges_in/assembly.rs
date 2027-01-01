@@ -153,6 +153,30 @@ impl Assembly {
         Ok(height)
     }
 
+    /// The groups and definitions that are shown somewhere: reached from the top of the file without
+    /// passing one that is hidden. A hidden group hides its members unless it leaves that to them
+    /// (hierarchy 1). [`Assembly::read`] has limited the placements this walks.
+    fn shown(&self, f: &Iges, seqs: &[usize]) -> HashSet<usize> {
+        let mut shown = HashSet::new();
+        let mut stack: Vec<usize> = seqs.iter().copied().filter(|s| !self.referenced.contains(s)).collect();
+        while let Some(child) = stack.pop() {
+            let definition = self.definition(child);
+            if hides(f, child) || hides(f, definition) {
+                continue;
+            }
+            let Some(group) = self.indices.get(&definition).and_then(|i| self.groups.get(*i)) else { continue };
+            if shown.insert(definition) {
+                stack.extend(group.members.iter().copied());
+            }
+        }
+        shown
+    }
+
+    /// The definition a subfigure instance places; any other entity itself.
+    fn definition(&self, seq: usize) -> usize {
+        self.instances.get(&seq).map_or(seq, |i| i.definition)
+    }
+
     pub(super) fn write(&self, t: &mut Tr, seqs: &[usize], solids: &HashMap<usize, u64>, styles: &mut Vec<(u64, [f32; 3])>, ctx: u64) -> R<()> {
         let app = t.o.add("APPLICATION_CONTEXT('mechanical design')");
         let pc = t.o.add(format!("PRODUCT_CONTEXT('',#{app},'mechanical')"));
@@ -163,6 +187,9 @@ impl Assembly {
         let mut list = String::new();
         let mut fallback = String::new();
         let mut made = 0usize;
+        // A body in a shown group that is not hidden itself is shown, wherever else it is.
+        let shown = self.shown(t.f, seqs);
+        let (mut visible, mut hidden) = (HashSet::new(), Vec::new());
         let f = t.f;
         let mut faces = Vec::new();
         let mut sewer = Sewer { tol: t.tol, verts: Vec::new(), grid: HashMap::new(), edges: Vec::new(), by_ends: HashMap::new() };
@@ -184,7 +211,20 @@ impl Assembly {
             };
             items.clear();
             let members = group.map(|g| g.members.as_slice()).unwrap_or(seqs);
-            items.extend(members.iter().filter(|s| seq != 0 || !self.referenced.contains(*s)).filter_map(|s| solids.get(s).copied()));
+            let group_shown = seq == 0 || shown.contains(&seq);
+            let mut place = |item: u64, blank: bool| {
+                if group_shown && !blank {
+                    visible.insert(item);
+                } else {
+                    hidden.push(item);
+                }
+                items.push(item);
+            };
+            for s in members.iter().filter(|s| seq != 0 || !self.referenced.contains(*s)) {
+                if let Some(&item) = solids.get(s) {
+                    place(item, f.des.get(s).is_some_and(|d| d.blank));
+                }
+            }
             let mut surfaces = Vec::new();
             for &s in members.iter().filter(|s| seq != 0 || !self.referenced.contains(*s)) {
                 let Some(d) = f.des.get(&s) else { continue };
@@ -202,7 +242,9 @@ impl Assembly {
                     _ => {}
                 }
             }
-            items.extend(sew_surfaces(t, surfaces.into_iter(), if seq == 0 { "Body1" } else { name }, styles, &mut faces, &mut sewer)?);
+            for (item, blank) in sew_surfaces(t, surfaces.into_iter(), if seq == 0 { "Body1" } else { name }, styles, &mut faces, &mut sewer)? {
+                place(item, blank);
+            }
             made += items.len();
             list.clear();
             let _ = write!(list, "#{origin}");
@@ -222,6 +264,13 @@ impl Assembly {
             let why = t.warnings.first().map(String::as_str).unwrap_or("no solids or trimmed surfaces");
             return Err(format!("IGES import: nothing to read ({why})"));
         }
+        hidden.retain(|item| !visible.contains(item));
+        if !hidden.is_empty() {
+            let list = hidden.iter().map(|item| format!("#{item}")).collect::<Vec<_>>().join(",");
+            t.o.add(format!("INVISIBILITY(({list}))"));
+        }
+        // Copies share their bodies, so a hidden copy of a part that is shown elsewhere is shown too.
+        let mut copies = 0usize;
         for group in std::iter::once(None).chain(self.groups.iter().map(Some)) {
             let parent = group.map(|g| g.seq).unwrap_or(0);
             let members = group.map(|g| g.members.as_slice()).unwrap_or(seqs);
@@ -237,6 +286,9 @@ impl Assembly {
                     None if self.indices.contains_key(&child) => (child, t.own_xf(child as i64, 0)?),
                     _ => continue,
                 };
+                if shown.contains(&definition) && (hides(f, child) || (parent != 0 && !shown.contains(&parent))) {
+                    copies += 1;
+                }
                 let (parent_pd, parent_rep) = products.get(&parent).copied().ok_or("missing IGES assembly parent")?;
                 let (child_pd, child_rep) = products.get(&definition).copied().ok_or("missing IGES assembly child")?;
                 let label = entity_name(f, child).unwrap_or("").replace('\'', "''");
@@ -247,8 +299,16 @@ impl Assembly {
                 t.o.add(format!("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{rr},#{shape})"));
             }
         }
+        if copies > 0 {
+            t.warn(format!("hidden copies of parts that come in shown, as another copy of the same part is shown: {copies}"));
+        }
         Ok(())
     }
+}
+
+/// Whether a group, a subfigure definition or an instance of one hides what belongs to it.
+fn hides(f: &Iges, seq: usize) -> bool {
+    f.des.get(&seq).is_some_and(|d| d.blank && d.hierarchy != 1)
 }
 
 fn transformation(out: &mut Out, xf: Xf) -> R<u64> {

@@ -13,12 +13,17 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 use cad_geom::det::DetMath;
+use cad_geom::profile_rounds::{ShortLine, line_short_of_its_rounds};
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
 use cad_values::Seg2;
 use cad_values::Vec2;
 use solidcraft_math::prelude::*;
+
+/// How much shorter than its bends need a contour's line may be: a size rounded to a few decimals
+/// may fall short by up to a micrometre, as an edge flange beside another bend may (#28156).
+const LINE_ROOM_TOL: f64 = 1e-3;
 
 /// Why a contour profile has no surfaces at the depth asked: an application words it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +50,9 @@ pub enum ContourRefusal {
 /// than `smooth` radians the shifted pieces meet on the common normal; at a sharper corner they
 /// meet where the shifted curves cross (two lines: `corner + depth·(n1+n2)/(1+n1·n2)`; a line or
 /// an arc beside an arc: the crossing of the shifted line and circle, or of the two circles,
-/// nearest the corner), and an arc there ends at that crossing. A depth of zero gives the profile
-/// back. A free-form piece is given back as it is: a contour flange refuses one before this.
+/// nearest the corner), and an arc there ends at that crossing. At zero depth the profile stays
+/// as drawn if each arc leaves room for the sheet. A free-form piece is given back as it is:
+/// a contour flange refuses one before this.
 ///
 /// # Errors
 /// A [`ContourRefusal`] naming why the shifted profile does not hold together.
@@ -67,9 +73,39 @@ pub fn offset_closed_contour(segs: &[Seg2], depth: f64, thickness: f64, flip: bo
     offset_profile(segs, depth, thickness, flip, smooth, true)
 }
 
+/// The first line of a contour flange's drawn profile `segs` that is too short for the bends at its
+/// ends, which would run through each other; `None` where every line has room. The profile lies
+/// `depth` into the sheet, `thickness` thick, its material on the right of the travel or on the left
+/// when `flip`, as [`offset_contour`] takes it, and every corner between two lines that turns by
+/// more than `smooth` radians is a bend of inside radius `radius`.
+///
+/// A bend takes `rho·tan(turn / 2)` off each drawn line beside it, `rho` its radius at the profile's
+/// depth: `radius + depth` where the profile turns away from the material, which then lies outside
+/// the bend's inner face, and `radius + thickness - depth` where it turns toward it. A line at the
+/// profile's free end has one bend. A tangent arc takes nothing off the line beside it, and a sharp
+/// corner at an arc has no bend to count: a contour flange refuses it.
+#[must_use]
+pub fn contour_line_too_short(segs: &[Seg2], depth: f64, thickness: f64, radius: f64, flip: bool, smooth: f64) -> Option<ShortLine> {
+    let (away, toward) = (radius + depth, radius + thickness - depth);
+    // The material on the right of the travel, a left turn is away from it.
+    let radii = if flip { [toward, away] } else { [away, toward] };
+    line_short_of_its_rounds(segs, radii, smooth, LINE_ROOM_TOL)
+}
+
 /// [`offset_contour`] for an open profile, [`offset_closed_contour`] for a `closed` one.
 fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth: f64, closed: bool) -> Result<Vec<Seg2>, ContourRefusal> {
+    let checked_radius = |radius, sweep| {
+        let (inward, radius) = shifted_radius(radius, sweep, depth, flip);
+        let inner = if inward { radius - thickness } else { radius };
+        if radius.is_finite() && inner > 1e-9 { Ok(radius) } else { Err(ContourRefusal::RadiusTooSmall) }
+    };
     if depth == 0.0 {
+        // The drawn face stays put, but the other face can still reach or cross the axis.
+        for seg in segs {
+            if let Seg2::Arc { radius, sweep, .. } = *seg {
+                checked_radius(radius, sweep)?;
+            }
+        }
         return Ok(segs.to_vec());
     }
     let side = if flip { -1.0 } else { 1.0 };
@@ -138,10 +174,7 @@ fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth:
                 Seg2::Line { a: from, b: to }
             }
             Seg2::Arc { center, radius, start, sweep } => {
-                let (inward, radius) = shifted_radius(radius, sweep, depth, flip);
-                if !(radius.is_finite() && radius - if inward { thickness } else { 0.0 } > 1e-9) {
-                    return Err(ContourRefusal::RadiusTooSmall);
-                }
+                let radius = checked_radius(radius, sweep)?;
                 // An arc beside a sharp corner now ends where the shifted curves cross there.
                 let angle = |p: Vec2| (p - center).angle();
                 let begin = if sharp.contains(&i) { angle(from) } else { start };
@@ -301,6 +334,72 @@ mod tests {
         let thin = [Seg2::Arc { center: Vec2::ZERO, radius: 1.5, start: 0.0, sweep: -PI / 2.0 }];
         assert_eq!(offset_contour(&thin, 0.4, 2.0, false, SMOOTH), Err(ContourRefusal::RadiusTooSmall));
         assert_eq!(offset_contour(&[], 1.0, 2.0, false, SMOOTH), Err(ContourRefusal::ZeroLength));
+    }
+
+    /// Lines (0, 20) (0, 0) (m, 0) (m, ∓20) under T 1.5, R 2.5, right angles, so a bend takes its
+    /// radius at the profile's depth off each line. Material on the right: the first corner turns
+    /// left, away from it (2.5 + depth), and the second right in the Z (4 - depth), left in the U.
+    /// The other way round in the flipped ones.
+    #[test]
+    fn a_contour_line_needs_the_length_its_bends_take_at_the_profiles_depth() {
+        let short = |m: f64, end: f64, depth: f64, flip: bool| {
+            let p = [Vec2::new(0.0, 20.0), Vec2::ZERO, Vec2::new(m, 0.0), Vec2::new(m, end)];
+            let segs: Vec<Seg2> = p.windows(2).map(|p| Seg2::Line { a: p[0], b: p[1] }).collect();
+            contour_line_too_short(&segs, depth, 1.5, 2.5, flip, SMOOTH)
+        };
+        for (end, depth, flip, need) in [
+            (-20.0, 0.0, false, 6.5),
+            (-20.0, 0.75, false, 6.5),
+            (-20.0, 1.5, true, 6.5),
+            (20.0, 0.0, false, 5.0),
+            (20.0, 0.75, false, 6.5),
+            (20.0, 1.5, false, 8.0),
+            (20.0, 0.0, true, 8.0),
+            (20.0, 1.5, true, 5.0),
+        ] {
+            assert_eq!(short(need, end, depth, flip), None, "{end} {depth} {flip}");
+            let found = short(need - 0.1, end, depth, flip).unwrap();
+            assert!(found.at == 1 && (found.length - (need - 0.1)).abs() < 1e-12 && (found.needed - need).abs() < 1e-12, "{found:?}");
+        }
+    }
+
+    /// A quarter turn of radius 8 runs on into a line 0.5 long: no bend, nothing taken. A bend at
+    /// the line's other end, turning right toward the material, takes 2.5 + 1.5 = 4 of it.
+    #[test]
+    fn a_tangent_arc_takes_nothing_off_the_contour_line_beside_it() {
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 8.0), radius: 8.0, start: -PI / 2.0, sweep: PI / 2.0 };
+        let on = |m: f64| Seg2::Line { a: Vec2::new(8.0, 8.0), b: Vec2::new(8.0, 8.0 + m) };
+        let last = |m: f64| Seg2::Line { a: Vec2::new(8.0, 8.0 + m), b: Vec2::new(28.0, 8.0 + m) };
+        let short = |segs: &[Seg2]| contour_line_too_short(segs, 0.0, 1.5, 2.5, false, SMOOTH);
+        assert_eq!(short(&[arc, on(0.5)]), None);
+        assert_eq!(short(&[arc, on(4.0), last(4.0)]), None);
+        let found = short(&[arc, on(3.5), last(3.5)]).unwrap();
+        assert!(found.at == 1 && (found.needed - 4.0).abs() < 1e-12, "{found:?}");
+    }
+
+    /// With the sheet inside a drawn R2 arc, its other face reaches the axis at thickness 2
+    /// and passes it at 2.5. Even 5e-10 of clearance is within the 1e-9 limit.
+    #[test]
+    fn a_zero_depth_contour_still_needs_a_positive_inner_radius() {
+        for (sweep, flip) in [(PI / 2.0, true), (-PI / 2.0, false)] {
+            let arc = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep }];
+            for thickness in [2.5, 2.0, 2.0 - 5e-10] {
+                assert_eq!(offset_contour(&arc, 0.0, thickness, flip, SMOOTH), Err(ContourRefusal::RadiusTooSmall));
+            }
+        }
+    }
+
+    #[test]
+    fn zero_depth_keeps_arcs_that_fit_as_drawn() {
+        for (sweep, flip) in [(PI / 2.0, true), (-PI / 2.0, false)] {
+            let arc = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep }];
+            // On the outside even 2.5 fits. On the inside 1.5 leaves a radius of 0.5.
+            assert_eq!(offset_contour(&arc, 0.0, 2.5, !flip, SMOOTH), Ok(arc.to_vec()));
+            assert_eq!(offset_contour(&arc, 0.0, 1.5, flip, SMOOTH), Ok(arc.to_vec()));
+        }
+        // A lip's closed rim has no sheet thickness.
+        let circle = [Seg2::Arc { center: Vec2::ZERO, radius: 2.0, start: 0.0, sweep: TAU }];
+        assert_eq!(offset_closed_contour(&circle, 0.0, 0.0, false, SMOOTH), Ok(circle.to_vec()));
     }
 
     /// A quarter disc of radius 10 run counter-clockwise, its arc first: from (10, 0) round the

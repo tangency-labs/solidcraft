@@ -1,1 +1,0 @@
-offset: closed planar cylinder rims grow along rulings for target extensions instead of stopping at a geodesic offset's fold (#42095)

@@ -1,1 +1,0 @@
-exchange: a face past both poles of a turned surface keeps its side beside flat faces written as splines, where it was read as the rest of the turn (#42823)

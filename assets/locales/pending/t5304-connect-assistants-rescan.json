@@ -30,7 +30,7 @@
     "help.connect_state_unreadable": "Einstellungsdatei nicht lesbar"
   },
   "ar": {
-    "help.connect_found_note": "مساعدو الذكاء الاصطناعي الموجودون على هذا الكمبيوتر. يضيف «اتصال» خادم SolidCraft إلى إعدادات المساعد ويحتفظ بالملف القديم باسم .bak. أعد تشغيل المساعد بعد ذلك لتحميله.",
+    "help.connect_found_note": "مساعدو الذكاء الاصطناعي الموجودون على هذا الكمبيوتر. يضيف «اتصال» خادم SolidCraft إلى إعدادات المساعد ويحتفظ بالملف القديم باسم ‎.bak. أعد تشغيل المساعد بعد ذلك لتحميله.",
     "help.connect_assistant": "المساعد",
     "help.connect_state": "الحالة",
     "help.connect_none": "لم يُعثر على أي مساعد مدعوم على هذا الكمبيوتر.",

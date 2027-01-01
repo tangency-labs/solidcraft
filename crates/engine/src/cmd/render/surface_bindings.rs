@@ -91,9 +91,12 @@ pub(super) fn resolve(s: &Session, scene: &ProductScene, bindings: &SurfaceBindi
         {
             return Err(bad(command, "saved surface version or SHA-256 differs from installed source; explicit rebinding required"));
         }
-        let name =
-            identities.get(&binding.target).ok_or_else(|| bad(command, "saved surface target is missing or changed; explicit rebinding required"))?;
-        let ordinal = *visible.get(name.as_str()).ok_or_else(|| bad(command, "saved surface target is hidden or absent from this render"))?;
+        let name = identities
+            .get(&binding.target)
+            .ok_or_else(|| super::stale_target(command, "surface", &binding.target, "is missing or changed; explicit rebinding required"))?;
+        let ordinal = *visible
+            .get(name.as_str())
+            .ok_or_else(|| super::stale_target(command, "surface", &binding.target, "is hidden or absent from this render"))?;
         let body = world_by_name.get(name.as_str()).ok_or_else(|| bad(command, "saved surface world target disappeared"))?;
         if body.definition_name() != binding.target.definition {
             return Err(bad(command, "surface definition/world mapping disagrees"));
@@ -207,8 +210,10 @@ pub(super) fn unbind(s: &mut Session, params: &Value) -> Result<Value> {
     input.target.validate().map_err(|e| bad(command, e.to_string()))?;
     let mut setup = super::patched_settings(s, &input.name, &input.set, command)?;
     super::require_saved_setup(s, &input.name, command)?;
-    setup.surfaces.remove(&input.target);
-    publish(s, input.name, setup, command)
+    let removed = setup.surfaces.remove(&input.target);
+    let mut reply = publish(s, input.name, setup, command)?;
+    reply["removed"] = json!(removed);
+    Ok(reply)
 }
 
 /// The image textures render setup `name` gives the design's bodies, for an export: one plan per

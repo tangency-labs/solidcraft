@@ -106,6 +106,9 @@
 //!   chord lies in its section's plane) the face's binormal decides as before, and where
 //!   neither does no piece is deleted, as upstream. A rail with no candidate piece at all
 //!   (its edge uses on none of the faces the main rail names) deletes none, as upstream.
+//!   For a chamfer with a nonpositive opposite offset, or on the other exact offset
+//!   crossing on its original support, the chord towards the selected edge decides instead:
+//!   the chord to the other rail can point into the retained piece there.
 //!   [`chosen_piece`] holds the choice.
 //! - **Statuses.** `SER`/`NER` failures are errors (`SM_ERR`, `SM_ERR_NULL_POINTER`);
 //!   ignored upstream statuses (curve and surface copies, `SetMinMax`, `Unitize`,
@@ -578,6 +581,9 @@ pub struct TrimOriginalSurfacesEnv<'a> {
     /// The index in the mark locks of the target B-rep's context
     /// (`pMatchedOrigFace->GetContext()`, found with `sm_FindMarkForContext2`).
     pub target_context: Option<usize>,
+    /// Not upstream (solidcraft#43194): faces of the target no rail may have rolled onto over a
+    /// sharp edge. Where one has, the trim ends as a leak.
+    pub not_beyond: &'a [FaceId],
 }
 
 impl core::fmt::Debug for TrimOriginalSurfacesEnv<'_> {
@@ -3332,6 +3338,10 @@ impl FilletBrep {
         let mut del_faces: Vec<FaceId> = Vec::new();
         let mut collected_faces: Vec<FaceId> = Vec::new();
         let pieces_wanted = !self.any_rail_mated(geom, env)?;
+        // A rail rolled onto a sharp far edge names the face beyond that edge as its own. With
+        // one side rolled the other rail's piece reaches the faces the round swallows; with both
+        // rolled neither rail names one, and the piece is the one across its edge.
+        let both_on_edges = fs.rolled_edges.iter().all(Option::is_some);
 
         // For both Fillet sides (both rails):
         for ii in 0..2usize {
@@ -3459,6 +3469,14 @@ impl FilletBrep {
                     continue;
                 }
 
+                // Not upstream (#16948): a side that rides an edge up to a point takes nothing off
+                // the face beyond the edge, the rail's own here. What goes lies on the face the
+                // ball rolled off, between that edge and the round's: the other side's walk reaches
+                // it across the round's edge
+                if crate::blend::ride_to_point::riding_side(fs) == Some(ii) {
+                    continue;
+                }
+
                 // Get the m_pFilletBrep->Edge binormal pointing into the fillet
                 let ivl = edge::interval(fillet_brep, fb_edge)?;
                 let fillet_eval = evaluate_binormal(
@@ -3508,11 +3526,17 @@ impl FilletBrep {
                 let mut pieces = Vec::new();
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
-                    if !(eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f))) {
+                    let on_rail_face = eu_face == orig_face
+                        || eu_face.is_some_and(|f| splt_faces.contains(&f))
+                        || coplanar_rolled_neighbour(target, fs, ii, orig_face, eu_face)?;
+                    if !(both_on_edges || on_rail_face) {
                         continue;
                     }
                     // Not upstream (solidcraft#40901): nothing beyond a sharp edge is covered.
-                    if beyond_rolled_edge(fs, ii, orig_face) {
+                    // With both rails on such edges the piece across the edge is.
+                    if on_rail_face && beyond_rolled_edge(fs, ii, orig_face) {
+                        // Not upstream (solidcraft#43194): but not onto a face the caller bars.
+                        bad_trim |= orig_face.is_some_and(|f| env.not_beyond.contains(&f));
                         continue;
                     }
                     // Get OrigBrep->Edge->Binormal evaluation
@@ -3535,13 +3559,28 @@ impl FilletBrep {
                 // this one ([`fillet_side_at_rail`]); where the chord has no side, the
                 // fillet face's binormal as before ([`chosen_piece`]).
                 let inside = chosen_piece(&pieces, fillet_eval.binormal, || {
-                    // On an acute edge the chord may point into the retained face. Its
-                    // projection towards the piece to remove has the sign of the opposite
-                    // offset (see fillet_side_at_rail). The selected edge bounds that piece.
+                    // On the local crossing the chord's projection towards the piece to
+                    // remove has the sign of the opposite offset. On the other crossing,
+                    // the support normals have reversed their relative orientation, so a
+                    // positive opposite offset can also point into the retained piece.
+                    // The original edge bounds the piece to remove in both cases. Use that
+                    // witness only on the original support (or its splits), not on a face
+                    // reached by rollover, whose section has its own other-rail chord.
                     if let Some(chamfer) = fs.chamfer {
                         let [r0, r1] = chamfer.offsets()?;
                         let opposite = if ii == 0 { r1 } else { r0 };
-                        if opposite <= 0.0 {
+                        let remote_support = if fs.chamfer_section_feet.is_some() {
+                            if let Some(seed_use) = fs.edgeuse(ii)? {
+                                eu1::face(target, seed_use)?.is_some_and(|f| {
+                                    Some(f) == orig_face || splt_faces.contains(&f)
+                                })
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if opposite <= 0.0 || remote_support {
                             let seed_use = fs.edgeuse(ii)?.ok_or_else(|| {
                                 invalid(OP_TRIM, "a chamfer rail has no selected edge use")
                             })?;
@@ -3985,6 +4024,45 @@ fn beyond_rolled_edge(solver: &FilletSolver, rail: usize, face: Option<FaceId>) 
         && face.is_some()
         && solver.rolled_edges.get(rail).is_some_and(Option::is_some)
         && solver.rolled_faces.get(rail).copied().flatten() == face
+}
+
+/// Whether `eu_face` lies on the same plane as `orig_face` across a split edge that rail `rail`
+/// of `solver` rolled onto (`FilletSolver::rolled_faces`, not onto a sharp edge): when the
+/// rolled rail coincides with an existing coplanar split edge, `orig_face` is not split so the
+/// covered coplanar piece across that edge is not in `splt_faces`, yet must still be eligible for
+/// deletion by [`chosen_piece`] so the covered floor pieces and low wall are removed cleanly.
+fn coplanar_rolled_neighbour(
+    target: &Brep,
+    solver: &FilletSolver,
+    rail: usize,
+    orig_face: Option<FaceId>,
+    eu_face: Option<FaceId>,
+) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    let (Some(orig), Some(other)) = (orig_face, eu_face) else {
+        return Ok(false);
+    };
+    if orig == other
+        || solver.rolled_edges.get(rail).is_some_and(Option::is_some)
+        || solver.rolled_faces.get(rail).copied().flatten() != Some(orig)
+    {
+        return Ok(false);
+    }
+    let (Some(s0), Some(s1)) = (
+        crate::topology::face::p2::surface(target, orig)?,
+        crate::topology::face::p2::surface(target, other)?,
+    ) else {
+        return Ok(false);
+    };
+    let (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1)) = (s0.kind(), s1.kind()) else {
+        return Ok(false);
+    };
+    let (o0, n0, _) = p0.is_planar();
+    let (o1, n1, _) = p1.is_planar();
+    let (Ok(u0), Ok(u1)) = (n0.unitize(), n1.unitize()) else {
+        return Ok(false);
+    };
+    Ok(u0.cross(u1).length() <= 1e-6 && (o1 - o0).dot(u0).abs() <= target.tolerance())
 }
 
 /// The piece the trim deletes along a rail, of `pieces` ([`inside_piece`]): the one on
@@ -5162,6 +5240,7 @@ mod tests {
             brep_mate: &dangling_mate,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let mut kept = Vec::new();
         let mut deleted = Vec::new();
@@ -5254,6 +5333,7 @@ mod tests {
             brep_mate: &unmated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let leaked = fb
             .trim_original_surfaces_with_solver(
@@ -5283,6 +5363,7 @@ mod tests {
             brep_mate: &mated,
             fillet_edge_key: &key,
             target_context: Some(0),
+            not_beyond: &[],
         };
         let err = fb
             .trim_original_surfaces_with_solver(

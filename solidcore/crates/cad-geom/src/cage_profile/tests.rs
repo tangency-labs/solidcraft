@@ -50,7 +50,7 @@ fn settings(segments: usize, corner_angle: f64, caps: bool) -> Extrusion {
 
 /// The volume the faces enclose when they face outward (the divergence theorem, each face as a
 /// fan of triangles).
-fn volume(cage: &Extruded) -> f64 {
+pub(super) fn volume(cage: &ProfileCage) -> f64 {
     let at = |index: usize| cage.points[index];
     let fan = |face: &Vec<usize>| {
         (1..face.len() - 1)
@@ -62,7 +62,7 @@ fn volume(cage: &Extruded) -> f64 {
 
 /// How many edges have a face on one side only. Panics when two faces run along an edge the
 /// same way, or more than two share it.
-fn open_edges(cage: &Extruded) -> usize {
+pub(super) fn open_edges(cage: &ProfileCage) -> usize {
     let mut uses = BTreeMap::<(usize, usize), usize>::new();
     for face in &cage.faces {
         assert_eq!(face.len(), 4);
@@ -229,7 +229,7 @@ fn the_faces_point_outward_whichever_way_the_profile_runs_and_goes() {
     let mut paths = rectangle();
     paths.reverse();
     let backward = polylines(&paths, false);
-    let z_range = |cage: &Extruded| {
+    let z_range = |cage: &ProfileCage| {
         let z = cage.points.iter().map(|point| point.z);
         [
             z.clone().fold(f64::MAX, f64::min),
@@ -255,7 +255,7 @@ fn the_faces_point_outward_whichever_way_the_profile_runs_and_goes() {
 }
 
 /// Whether every face is a flat quad without a corner that turns back.
-fn convex_quads(cage: &Extruded) -> bool {
+fn convex_quads(cage: &ProfileCage) -> bool {
     cage.faces.iter().all(|face| {
         let at: Vec<Vec3> = face.iter().map(|&index| cage.points[index]).collect();
         let normal = (at[2] - at[0]).cross(at[3] - at[1]);
@@ -270,7 +270,7 @@ fn convex_quads(cage: &Extruded) -> bool {
 
 /// The controls of the first ring that are a corner of the grid on that end: each is in one
 /// of its quads only. `layers` is the number of layers the cage was made with.
-fn grid_corners(cage: &Extruded, layers: usize) -> Vec<Vec3> {
+fn grid_corners(cage: &ProfileCage, layers: usize) -> Vec<Vec3> {
     let sides = layers * cage.around;
     let cap = &cage.faces[sides..sides + (cage.faces.len() - sides) / 2];
     (0..cage.around)
@@ -467,7 +467,7 @@ fn a_profile_has_corners_only_where_the_directions_of_two_pieces_differ() {
     // Eight stations on a circle: the neighbours of a control add up to 2 cos 45 degrees of
     // it, so the controls lie at 10 * 6 / (4 + 2 cos 45 degrees) from the centre.
     let radius = 60.0 / (4.0 + 2.0_f64.sqrt());
-    let round = |cage: &Extruded| {
+    let round = |cage: &ProfileCage| {
         let from_centre = |control: &Vec3| p(control.x, control.y).len();
         cage.creases.is_empty()
             && cage

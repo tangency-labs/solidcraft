@@ -268,4 +268,4 @@ pub fn exact_exported(body: &Body) -> Result<ExactExported> {
 
 #[cfg(test)]
 #[path = "exact_tests.rs"]
-mod tests;
+pub(crate) mod tests;

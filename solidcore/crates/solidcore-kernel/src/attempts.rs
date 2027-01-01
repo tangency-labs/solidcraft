@@ -61,13 +61,13 @@ pub const fn enabled() -> bool {
 impl Attempt {
     /// Notes `key = value` on the try (a parameter of the path, a feature of the geometry).
     #[inline]
-    pub fn note(&mut self, key: &'static str, value: &dyn core::fmt::Display) {
+    pub fn note<V: core::fmt::Display + ?Sized>(&mut self, key: &'static str, value: &V) {
         #[cfg(feature = "attempts")]
         if let Some(o) = self.open.as_mut() {
             o.notes.push((key, value.to_string()));
         }
         #[cfg(not(feature = "attempts"))]
-        let _ = (key, value);
+        let _ = (self, key, value);
     }
 
     /// The try built its result.
@@ -83,7 +83,7 @@ impl Attempt {
 
     /// The try failed with `reason`.
     #[inline]
-    pub fn failed(mut self, reason: &dyn core::fmt::Debug) {
+    pub fn failed<E: core::fmt::Debug + ?Sized>(mut self, reason: &E) {
         #[cfg(feature = "attempts")]
         if let Some(o) = self.open.take() {
             enabled::close(o, "failed", Some(format!("{reason:?}")));
@@ -106,20 +106,26 @@ impl Attempt {
     /// Closes the try by `r`: `built` on `Ok`, `failed` with the error on `Err`.
     #[inline]
     pub fn end<T, E: core::fmt::Debug>(self, r: &Result<T, E>) {
+        #[cfg(feature = "attempts")]
         match r {
             Ok(_) => self.built(),
             Err(e) => self.failed(e),
         }
+        #[cfg(not(feature = "attempts"))]
+        let _ = (self, r);
     }
 
     /// Closes the try by `r`: `built` on `Ok(Some)`, `none` on `Ok(None)`, `failed` on `Err`.
     #[inline]
     pub fn end_opt<T, E: core::fmt::Debug>(self, r: &Result<Option<T>, E>) {
+        #[cfg(feature = "attempts")]
         match r {
             Ok(Some(_)) => self.built(),
             Ok(None) => self.none(""),
             Err(e) => self.failed(e),
         }
+        #[cfg(not(feature = "attempts"))]
+        let _ = (self, r);
     }
 
     /// Closes the try by `r`, an outcome inside a fault: `built` on `Ok(Ok)`, `failed` with the
@@ -129,20 +135,26 @@ impl Attempt {
         self,
         r: &Result<Result<T, R>, E>,
     ) {
+        #[cfg(feature = "attempts")]
         match r {
             Ok(Ok(_)) => self.built(),
             Ok(Err(refused)) => self.failed(refused),
             Err(e) => self.failed(e),
         }
+        #[cfg(not(feature = "attempts"))]
+        let _ = (self, r);
     }
 
     /// Closes the try by `r`: `built` on `Some`, `none` on `None`.
     #[inline]
     pub fn end_some<T>(self, r: &Option<T>) {
+        #[cfg(feature = "attempts")]
         match r {
             Some(_) => self.built(),
             None => self.none(""),
         }
+        #[cfg(not(feature = "attempts"))]
+        let _ = (self, r);
     }
 }
 
