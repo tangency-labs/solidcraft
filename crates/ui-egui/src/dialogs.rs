@@ -8245,7 +8245,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 if used || pressed {
                     crate::dialog_drag_undo::on_list(d, ctx, pressed);
                 }
-                ring_refused(app, list, &hovered);
+                ring_refused(app, d, list, &hovered);
                 // a click on a feature's row opens or closes it
                 let mut toggled = false;
                 for (g, (group, choice)) in list.groups.iter().zip(&chosen).enumerate() {
@@ -8321,8 +8321,12 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
 }
 
 /// Rings in the view the face of the `list` row under the pointer (`hovered`, by group), or every
-/// face of a feature's row.
-fn ring_refused(app: &mut SolveApp, list: &RefusedList, hovered: &[Option<usize>]) {
+/// face of a feature's row: on the placement of the body that the dialog `d` has picked.
+fn ring_refused(app: &mut SolveApp, d: &Dialog, list: &RefusedList, hovered: &[Option<usize>]) {
+    if hovered.iter().all(Option::is_none) {
+        return;
+    }
+    let body = picked_placement(app, d, &list.body);
     for (group, hover) in list.groups.iter().zip(hovered) {
         let now = match hover.and_then(|i| group.entries.get(i)) {
             Some(RefusedEntry::Feature { faces, .. }) => refused_faces_now(app, &list.body, faces.iter().filter_map(|k| group.faces.get(*k))),
@@ -8332,9 +8336,29 @@ fn ring_refused(app: &mut SolveApp, list: &RefusedList, hovered: &[Option<usize>
             None => continue,
         };
         for face in now {
-            crate::refused_part::ring_listed(app, &list.body, face);
+            crate::refused_part::ring_listed(app, &body, face);
         }
     }
+}
+
+/// The name the view shows the model's body `body` under where the dialog `d` has picked it, else where it
+/// has picked a face or an edge of it: a component placed more than once shows it under a name for each
+/// placement. Its own name, which its first placement has, where nothing of it is picked, and where a
+/// Parting Draft has no Body: that drafts the first one, and its parting plane may be a face of another.
+pub(crate) fn picked_placement(app: &SolveApp, d: &Dialog, body: &str) -> String {
+    let world = app.session.world_state().ok();
+    let shows_it = |name: &&String| world.as_ref().and_then(|w| w.body(name)).is_some_and(|b| b.definition_name() == body);
+    let picked = || d.inputs.iter().flat_map(|input| &input.items);
+    let bodies = picked().filter_map(|sel| match sel {
+        Sel::Body { name } => Some(name),
+        _ => None,
+    });
+    let has_body_field = matches!(d.kind, Kind::PartingDraft { .. });
+    let on_bodies = picked().filter(|_| !has_body_field).filter_map(|sel| match sel {
+        Sel::Face { body, .. } | Sel::Edge { body, .. } => Some(body),
+        _ => None,
+    });
+    bodies.chain(on_bodies).find(shows_it).cloned().unwrap_or_else(|| body.to_string())
 }
 
 /// What the `list` puts into Keep undrafted of the dialog's Body, `target`: the face whose own row was

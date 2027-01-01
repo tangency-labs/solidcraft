@@ -315,17 +315,32 @@ type Job = Result<Built, String>;
 /// What the preview worker sends back: the built scene or error, and whether a refusal came from
 /// a fast preview pass that was not retried certified (`EngineError::is_unretried`, #29568).
 pub(crate) struct WorkerResult {
-    job: Job,
+    pub(crate) job: Job,
     unretried: bool,
 }
 
 impl WorkerResult {
-    fn settled(job: Job) -> Self {
+    pub(crate) fn settled(job: Job) -> Self {
         Self { job, unretried: false }
     }
 
     fn err(error: solidcraft_engine::EngineError) -> Self {
         Self { unretried: error.is_unretried(), job: Err(error.to_string()) }
+    }
+
+    /// A refusal that names its faces keeps them, for the dialog to list: the design is shown as it is,
+    /// `st` (nothing changed), with the error. `None` for any other error. A fast preview's refusal
+    /// still waits for its certified retry (#29568).
+    pub(crate) fn refused_faces(st: &ModelState, error: &solidcraft_engine::EngineError, colors: Colors) -> Option<Self> {
+        let refused = error.refused_faces()?.clone();
+        Some(match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build(st, st, colors))) {
+            Ok(mut b) => {
+                b.refused = Some(refused);
+                b.error = Some(error.to_string());
+                Self { job: Ok(b), unretried: error.is_unretried() }
+            }
+            Err(_) => Self::settled(Err("the preview failed".to_string())),
+        })
     }
 }
 
@@ -1916,9 +1931,9 @@ fn compute_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Wor
     // Joints and drives move occurrences: shown on the placed model. For trim pieces use
     // the whole preview below, which also draws them where the view shows them.
     if !cmds.iter().any(|(command, params)| offers_trim_pieces(command, params))
-        && let Some(job) = crate::dialogs_assembly::world_preview(s, cmds, colors)
+        && let Some(outcome) = crate::dialogs_assembly::world_preview_outcome(s, cmds, colors)
     {
-        return WorkerResult::settled(job);
+        return outcome;
     }
     if let Some(p) = mirror_of(cmds) {
         // The reflected body alone can look like a second pocket where Join actually
@@ -1969,20 +1984,7 @@ fn compute_whole_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors, 
             .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
     } {
         Ok(pair) => pair,
-        // A refusal that names its faces keeps them, for the dialog to list: the model is shown
-        // as it is (nothing changed), with the error. A fast preview's refusal still waits for
-        // its certified retry (#29568), as any other does.
-        Err(e) if e.refused_faces().is_some() => {
-            let st = s.model.state();
-            let mut b = match guard(&|| build(&st, &st, colors)) {
-                Ok(b) => b,
-                Err(failed) => return WorkerResult::settled(Err(failed)),
-            };
-            b.refused = e.refused_faces().cloned();
-            b.error = Some(e.to_string());
-            return WorkerResult { job: Ok(b), unretried: e.is_unretried() };
-        }
-        Err(e) => return WorkerResult::err(e),
+        Err(e) => return WorkerResult::refused_faces(&s.model.state(), &e, colors).unwrap_or_else(|| WorkerResult::err(e)),
     };
     let mut combine = combine_of(s, &p.before, cmds);
     // A placed tool's ghost is drawn where the placement puts its copy, not where the
@@ -5525,6 +5527,36 @@ mod tests {
             assert!(!retried.unretried, "the certified refusal is settled");
             let Ok(again) = &retried.job else { panic!("{:?}", retried.job.as_ref().err()) };
             assert_eq!(again.refused.as_deref(), Some(&*listed), "the same faces, listed again");
+        });
+    }
+
+    /// The same of a body in a moved component, whose preview is of the placed design: its refusal
+    /// keeps its faces too, and waits for the certified pass.
+    #[test]
+    fn a_fast_preview_refusal_in_a_moved_component_keeps_its_list_and_its_retry() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            s.execute("component.create", &json!({"name": "Stand", "grounded": false})).unwrap();
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+            let boss = json!({"radius": 2, "height": 5, "base": [5, 5, 50], "axis": [0, 0, 1], "operation": "join", "targets": ["Post"]});
+            s.execute("solid.cylinder", &boss).unwrap();
+            s.execute("component.activate", &json!({"component": "root"})).unwrap();
+            s.execute("occurrence.move", &json!({"occurrence": "Stand:1", "translate": [100, 0, 0]})).unwrap();
+            let draft =
+                json!({"faces": [[110, 5, 25], [100, 5, 25], [105, 10, 25], [105, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+            let cmds = vec![("solid.draft".to_string(), draft)];
+            assert!(crate::dialogs_assembly::world_preview(&s, &cmds, colors()).is_some(), "the setup: the placed design's preview");
+            let fast = compute_outcome(&s, &cmds, colors());
+            assert!(fast.unretried, "the fast refusal waits for its certified retry");
+            let Ok(shown) = &fast.job else { panic!("the design is shown with the refusal: {:?}", fast.job.as_ref().err()) };
+            let listed = shown.refused.clone().unwrap_or_else(|| panic!("no faces listed: {:?}", shown.error));
+            assert_eq!(listed.body, "Post");
+            assert!(shown.error.is_some());
+            let mut certified = s.scratch();
+            certified.model.set_preview_certified(true);
+            let retried = compute_outcome(&certified, &cmds, colors());
+            assert!(!retried.unretried, "the certified refusal is settled");
+            assert_eq!(retried.job.ok().and_then(|b| b.refused).as_deref(), Some(&*listed), "the same faces, listed again");
         });
     }
 }

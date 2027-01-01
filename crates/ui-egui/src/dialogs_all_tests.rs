@@ -9810,6 +9810,68 @@ fn double_click_over_the_part(side_by_side: bool) {
     assert_eq!(kept_undrafted(&h).len(), 2, "the setup: the part is behind the list");
 }
 
+/// A refused draft of a body in a moved component lists its faces too. They ring, and go into Keep
+/// undrafted, where the view shows them, on the placement the dialog drafts, so the draft finds them
+/// there: with all twelve bores kept undrafted it builds.
+#[test]
+fn a_placed_body_s_listed_faces_are_kept_where_the_view_shows_them() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1708.0, "height": 1030.0}));
+    h.app.run("component.create", json!({"name": "Housing", "grounded": false})).unwrap();
+    block_with_twelve_bores(&mut h);
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Housing:1", "translate": [100, 0, 0]})).unwrap();
+    h.app.run("component.capture_position", json!({})).unwrap();
+    h.app.run("occurrence.copy", json!({"component": "Housing", "translate": [0, 60, 0]})).unwrap();
+    for (placement, offset) in [("Part", Vec3::new(100.0, 0.0, 0.0)), ("Part (Housing:2)", Vec3::new(100.0, 60.0, 0.0))] {
+        let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+        d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+        d.inputs[1].items = vec![Sel::Body { name: placement.into() }];
+        h.app.dialog = Some(d);
+        first_heading_shown(&mut h, 12);
+        let refused = h.app.preview.refused.as_ref().unwrap_or_else(|| panic!("{placement}: refused, not {:?}", h.app.preview.error));
+        let (body, faces) = (refused.body.clone(), refused.groups[0].faces.iter().map(|f| (f.face, f.name.clone())).collect::<Vec<_>>());
+        let picks = crate::dialogs::listed_face_picks(&h.app, &body, Some(placement), &faces);
+        assert_eq!(picks.len(), 12, "{placement}: {picks:?}");
+        for pick in &picks {
+            let Sel::Face { body, point, .. } = pick else { panic!("{pick:?}") };
+            assert_eq!(body, placement);
+            let own = *point - offset;
+            assert!(own.x.abs() <= 20.0 && own.y.abs() <= 15.0 && own.z.abs() <= 10.0, "{placement}: {point:?} is on the placed block");
+        }
+        let row = scenario::handle_at("dialog:pick:0:0").expect("the first bore's row");
+        h.frame_with(vec![egui::Event::PointerMoved(row)]);
+        h.frames(3);
+        assert_eq!(h.app.viewport.refused_ring, [(placement.to_string(), faces[0].0, true)], "its row rings it on the placement drafted");
+        let plus = scenario::rect_of("dialog:refused_add:0").expect("the holes' heading has its +");
+        h.call("ui.click", json!({"x": plus.center().x, "y": plus.center().y}));
+        h.frames(2);
+        assert_eq!(kept_undrafted(&h), picks, "{placement}: the + keeps them");
+        for _ in 0..12 {
+            h.app.preview.wait_for_worker();
+            h.frame();
+        }
+        assert!(h.app.preview.refused.is_none() && h.app.preview.error.is_none(), "{placement}: the draft finds them: {:?}", h.app.preview.error);
+        h.app.dialog = None;
+        h.frame();
+    }
+    // The Body says which placement it is, also where the parting plane is a face of the other one.
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Face { body: "Part".into(), index: 0, point: Vec3::new(100.0, 0.0, 10.0) }];
+    d.inputs[1].items = vec![Sel::Body { name: "Part (Housing:2)".into() }];
+    assert_eq!(crate::dialogs::picked_placement(&h.app, &d, "Part"), "Part (Housing:2)");
+    // Without one, Parting Draft drafts the first placement, whichever one its plane is a face of.
+    let on_second = Sel::Face { body: "Part (Housing:2)".into(), index: 0, point: Vec3::new(100.0, 60.0, 10.0) };
+    d.inputs[0].items = vec![on_second.clone()];
+    d.inputs[1].items.clear();
+    assert_eq!(crate::dialogs::picked_placement(&h.app, &d, "Part"), "Part");
+    // Draft has no Body: the faces picked say which placement it is.
+    let mut d = Dialog::for_command(&h.app, "solid.draft").unwrap();
+    d.inputs[0].items = vec![on_second];
+    assert_eq!(crate::dialogs::picked_placement(&h.app, &d, "Part"), "Part (Housing:2)");
+}
+
 /// A listed face the kernel gives no point inside is picked at the point `model.faces` lists for it,
 /// and the others keep their own: for one such face, and for all of them where the kernel's answer
 /// failed as a whole. So a click or a + always has a face to keep undrafted.

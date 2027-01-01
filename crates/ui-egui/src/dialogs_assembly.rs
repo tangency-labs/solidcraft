@@ -25,7 +25,7 @@ use solidcraft_engine::geom::{Aabb3, Mesh};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::preview::{Built, Colors};
+use crate::preview::{Built, Colors, WorkerResult};
 use crate::selection::{
     AXES, BODIES, CONSTRUCTION_POINTS, EDGES, FACES, ORIGIN, PLANAR_FACES, PLANES, POINTS, PROFILES, SelInput, SelectionExt as _, VERTICES,
     items as sel_items, point_value as pt, polyline_mid, same_item,
@@ -4618,7 +4618,13 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
 /// Joint and drive previews: the commands run on a scratch copy and the placed model before and
 /// after is compared, so the components that move show where they go (`None`: not such
 /// commands).
+#[cfg(test)]
 pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
+    Some(world_preview_outcome(s, cmds, colors)?.job)
+}
+
+/// [`world_preview`], with whether a refusal that names its faces waits for a certified run.
+pub(crate) fn world_preview_outcome(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Option<WorkerResult> {
     // Any feature, when components are placed away from their frames: the preview must show
     // the world the viewport shows.
     // An edited Capture Position too, renamed or not: it only places occurrences (#28548).
@@ -4634,7 +4640,11 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     }
     let mut preview = match s.preview_visible_world(cmds) {
         Ok(preview) => preview,
-        Err(error) => return Some(Err(error.to_string())),
+        Err(error) => {
+            let shown = s.world_state().unwrap_or_else(|_| s.model.state());
+            let refused = WorkerResult::refused_faces(&shown, &error, colors);
+            return refused.or_else(|| Some(WorkerResult::settled(Err(error.to_string()))));
+        }
     };
     let stopped = cmds
         .iter()
@@ -4677,7 +4687,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         WorldScene::Feature
     };
-    Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+    Some(WorkerResult::settled(build_world_scene(&mut preview, colors, scene).map(|mut built| {
         // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
         // their cut here instead.
         built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
@@ -4739,7 +4749,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         built.centrelines = centrelines;
         crate::preview::finish_placed_mirror(s, cmds, preview, &mut built);
         built
-    }))
+    })))
 }
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
