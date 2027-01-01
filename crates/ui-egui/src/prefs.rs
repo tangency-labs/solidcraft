@@ -1310,6 +1310,16 @@ pub fn dimension_text_scale(p: &Prefs) -> f32 {
     if accepted::dimension_text_scale(p) { p.dimension_text_scale } else { 1.0 }
 }
 
+/// How near the pointer must be to an edge to pick it: the preference, or the usual distance when
+/// a saved value is outside the accepted range (a hand edit).
+pub fn selection_distance(p: &Prefs) -> f32 {
+    if accepted::selection_distance(p) { p.selection_distance } else { SELECTION_DISTANCE_DEFAULT }
+}
+
+/// The range of [`Prefs::selection_distance`], in pixels at 100% scaling, and its default.
+pub(crate) const SELECTION_DISTANCE: std::ops::RangeInclusive<f32> = 1.0..=20.0;
+pub(crate) const SELECTION_DISTANCE_DEFAULT: f32 = 6.0;
+
 /// The factor sketch curves are drawn thicker by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit).
 fn sketch_line_scale(p: &Prefs) -> f32 {
@@ -5059,6 +5069,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::dimension_text_scale(&p) {
         p.dimension_text_scale = Prefs::default().dimension_text_scale;
     }
+    if !accepted::selection_distance(&p) {
+        p.selection_distance = SELECTION_DISTANCE_DEFAULT;
+    }
     if !accepted::sketch_line_scale(&p) {
         p.sketch_line_scale = Prefs::default().sketch_line_scale;
     }
@@ -5511,6 +5524,9 @@ fn prepare_preferences(
     }
     if !accepted::dimension_text_scale(&new) {
         return Err("`dimension_text_scale` must be 0.5…2.5".into());
+    }
+    if !accepted::selection_distance(&new) {
+        return Err("`selection_distance` must be 1…20".into());
     }
     if !accepted::sketch_line_scale(&new) {
         return Err("`sketch_line_scale` must be 1…3".into());
@@ -9236,6 +9252,7 @@ mod tests {
             ("dimension_colour", json!([18, 52, 86]), PAGE_SKETCH),
             ("select_other_hidden", json!(false), PAGE_SKETCH),
             ("select_hidden_edges", json!(true), PAGE_SKETCH),
+            ("selection_distance", json!(3.0), PAGE_SKETCH),
             ("sketch_conflict_colour", json!(false), PAGE_SKETCH),
             ("hide_constraint_glyphs_zoomed_out", json!(false), PAGE_SKETCH),
             ("constraint_glyph_scale", json!(2.0), PAGE_SKETCH),
