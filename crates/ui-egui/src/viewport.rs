@@ -616,6 +616,8 @@ pub struct ViewportState {
     pub edit_feature: Option<u64>,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
+    /// The box a sketch curve's or point's note is read and written in (`sketch_notes`).
+    pub(crate) sketch_note: Option<crate::sketch_notes::Open>,
     /// Single sketch curve selected by a pen or finger: its quick size label.
     pub(crate) tap_size: Option<(u64, String)>,
     /// The centre or midpoint most recently hovered for visual H/V tracking.
@@ -1877,6 +1879,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     preview_plane.map(|p| [p.origin, p.x, p.y].map(|v| [v.x, v.y, v.z].map(f64::to_bits))).hash(&mut h);
     // Conflicting curves in their own colour, or as before (#7244).
     app.preferences.sketch_conflict_colour.hash(&mut h);
+    crate::sketch_notes::hash_marks(app, &mut h);
     // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
     // not edit it sees which one is.
     app.session.active_sketch.hash(&mut h);
@@ -6513,6 +6516,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // them, before the virtual corners and 3D curves: `owners` names each part's curve.
         let conflict = if active { Conflict::of(app, &ss.sketch, &ss.report) } else { Conflict::default() };
         let mut owners = Vec::new();
+        let noted = crate::sketch_notes::marked(app, sid);
+        let mut marks = Vec::new();
         // The sketch's own colour (#18115) is read from the design: the solved copy may hold an
         // older one, as a colour rebuilds nothing. None while the sketch is edited, in any view.
         let own = app.session.doc.sketch_color(sid).filter(|_| app.session.active_sketch != Some(sid));
@@ -6542,6 +6547,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let colour = if conflicting { c4(tk.sketch_conflict) } else { ink };
             // Lost projections and constraint conflicts keep their diagnostic colour while another sketch is edited.
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
+            if noted.is_some_and(|notes| owners.get(k).and_then(|&curve| ss.sketch.curves.get(curve)).is_some_and(|c| notes.contains_key(&c.id))) {
+                marks.push(pts);
+            }
             strokes.push((segs, sc.color(colour), if cons { thin } else { solid }, haloed));
         }
         // A shown sketch's curves are drawn on top of the model, x-rayed through every body, the
@@ -6549,7 +6557,18 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // or on the plane a feature's preview grows from, stays in sight. Its profile fill stays
         // depth-tested.
         let halo = sc.color(c4(tk.sketch_halo));
+        // What has a note, drawn as a highlighter does: under the curve, which keeps the colour
+        // that tells its state.
+        let wires = ss.sketch.wires.iter().filter(|w| solidcraft_engine::view::wire_visible(&ss.sketch, w));
+        marks.extend(wires.filter(|w| noted.is_some_and(|notes| notes.contains_key(&w.id))).map(|w| w.pts.clone()));
+        let mark = sc.color(c4(tk.sketch_note));
+        let mark_width = crate::prefs::sketch_highlight_width(&app.preferences, SKETCH_NOTE_WIDTH);
         for m in &frames {
+            for pair in marks.iter().flat_map(|pts| pts.windows(2)) {
+                if let [a, b] = pair {
+                    sc.line(at(m, *a), at(m, *b), mark, mark_width, true);
+                }
+            }
             for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
                 for (a, b) in segs {
                     sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, true);
@@ -11738,6 +11757,8 @@ pub(crate) fn mesh_faces(m: &solidcraft_engine::geom::Mesh, takes: impl Fn(u32) 
 
 /// How much wider a sketch curve's halo is than the curve (#4862): a 1 px rim each side.
 const SKETCH_HALO_WIDTH: f32 = 2.0;
+/// How wide the mark under a sketch curve with a note is (logical pixels).
+const SKETCH_NOTE_WIDTH: f32 = 8.0;
 
 /// The preview bodies lit with a dialog row: an Endplate Connector's plate and a Frame Member's
 /// members of the row under the pointer (or marked by a click), and the one under the pointer in
@@ -15064,6 +15085,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Surface Types: what the kernel holds for the face under a resting pointer.
     if inside && !navigating && !held {
         crate::surface_types_view::face_tooltip(app, &resp);
+        crate::sketch_notes::tooltip(app, &resp);
     }
     let rotating = app.preferences.navigation.prefer_option_drag_rotation && option_only(mods);
     // Sample the current pointer before publishing the frame's sketch and highlight layers.
@@ -17002,6 +17024,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::model_weld_symbols::draw(app, &painter, &proj);
     crate::model_gdt::show(app, &painter, &proj, hover.filter(|_| inside));
     crate::model_notes::show(app, ui, &painter, &proj, hover.filter(|_| inside));
+    crate::sketch_notes::show(app, ui, &painter, &proj);
     if !primary_down && !ui.input(|i| i.pointer.primary_pressed()) {
         crate::dim_view::clear_consumed_outside_press(ui.ctx().viewport_id());
     }
@@ -18971,11 +18994,23 @@ pub(crate) fn standalone_points(app: &SolveApp) -> Vec<Vec3> {
 /// [`standalone_points`], each with the sketch it belongs to, so the view can fade the points of
 /// another component's sketch as it fades that sketch's curves ([`standalone_point_colour`]).
 pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
+    standalone_points_of(app, false)
+}
+
+/// [`standalone_sketch_points`], or of them only those `inspect.sketch_notes` marks.
+pub(crate) fn standalone_points_of(app: &SolveApp, only_noted: bool) -> Vec<(u64, Vec3)> {
+    if only_noted && !app.session.sketch_notes {
+        return Vec::new();
+    }
     let st = crate::open_meshing::shown_world(app);
     let own: std::collections::HashSet<u64> = visible_sketches(app).into_iter().collect();
     let move_points = app.dialog.as_ref().is_some_and(|d| d.inputs.iter().any(|input| crate::dialogs_move::placement_input(input.accept)));
-    // Only the sketches shown now are kept for the next frame.
-    let mut last = app.viewport.loose_points.lock().map(|mut kept| std::mem::take(&mut *kept)).unwrap_or_default();
+    // Only the sketches shown now are kept for the next frame. Reading the noted points keeps nothing
+    // and leaves what is kept alone.
+    let mut last = match app.viewport.loose_points.lock() {
+        Ok(mut kept) if !only_noted => std::mem::take(&mut *kept),
+        _ => LoosePoints::new(),
+    };
     let mut kept = LoosePoints::new();
     let mut out = Vec::new();
     for ss in &st.sketches {
@@ -18987,6 +19022,11 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
         if sk.view.hide_points {
             continue;
         }
+        let noted = crate::sketch_notes::marked(app, sid).filter(|_| only_noted);
+        if only_noted && noted.is_none() {
+            continue;
+        }
+        let takes = |id: &str| noted.is_none_or(|notes| notes.contains_key(id));
         // On every copy of its part shown, too.
         let frames = sketch_frames(app, &st, sid, own.contains(&sid));
         if frames.is_empty() {
@@ -18998,7 +19038,8 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
         points.extend(
             sk.wires
                 .iter()
-                .filter(|wire| wire.ink_diameter.is_none() && (app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1)))
+                .filter(|wire| takes(&wire.id) && wire.ink_diameter.is_none())
+                .filter(|wire| app.preferences.select_3d_curve_points || (move_points && wire.fit.len() == 1))
                 .flat_map(|wire| wire.fit.iter().copied()),
         );
         if !sk.view.hide_projected {
@@ -19006,7 +19047,8 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                 sk.wires
                     .iter()
                     .filter(|wire| {
-                        wire.ink_diameter.is_none()
+                        takes(&wire.id)
+                            && wire.ink_diameter.is_none()
                             && wire.fit.is_empty()
                             && wire.pts.len() == 1
                             && !wire.link.as_deref().and_then(|l| sk.link(l)).is_some_and(|l| l.hidden)
@@ -19014,15 +19056,20 @@ pub(crate) fn standalone_sketch_points(app: &SolveApp) -> Vec<(u64, Vec3)> {
                     .filter_map(|wire| wire.pts.first().copied()),
             );
         }
-        let loose = match last.remove(&sid) {
-            Some((of, loose)) if std::ptr::eq(of.as_ptr(), std::sync::Arc::as_ptr(ss)) => loose,
-            _ => sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)).collect(),
-        };
-        points.extend_from_slice(&loose);
-        kept.insert(sid, (std::sync::Arc::downgrade(ss), loose));
+        if only_noted {
+            let drawn = sk.points.iter().zip(finished_points_drawn(sk)).filter(|(p, drawn)| *drawn && takes(&p.id));
+            points.extend(drawn.map(|(p, _)| ss.plane.to_world(p.pos)));
+        } else {
+            let loose = match last.remove(&sid) {
+                Some((of, loose)) if std::ptr::eq(of.as_ptr(), std::sync::Arc::as_ptr(ss)) => loose,
+                _ => sk.points.iter().zip(finished_points_drawn(sk)).filter(|(_, drawn)| *drawn).map(|(p, _)| ss.plane.to_world(p.pos)).collect(),
+            };
+            points.extend_from_slice(&loose);
+            kept.insert(sid, (std::sync::Arc::downgrade(ss), loose));
+        }
         out.extend(frames.iter().flat_map(|m| points.iter().map(|p| (sid, solidcraft_engine::doc::apply_point(m, *p)))));
     }
-    if let Ok(mut slot) = app.viewport.loose_points.lock() {
+    if !only_noted && let Ok(mut slot) = app.viewport.loose_points.lock() {
         *slot = kept;
     }
     out
@@ -19123,6 +19170,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));
         }
     }
+    for sp in standalone_points_of(app, true).into_iter().filter_map(|(_, p)| proj.to_screen(p)) {
+        painter.circle_filled(sp, SKETCH_NOTE_WIDTH, t.sketch_note);
+    }
     for (sketch, p) in standalone_sketch_points(app) {
         if let Some(sp) = proj.to_screen(p) {
             let [r, g, b, a] = standalone_point_colour(app, sketch);
@@ -19178,8 +19228,10 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.rect_filled(Rect::from_center_size(end, vec2(5.0, 5.0)), 0.0, t.sketch_point_free);
         }
     }
+    let noted = crate::sketch_notes::marked(app, sid);
     for (i, p) in sk.points.iter().enumerate() {
-        if !visible.takes(p) && !selected_handles.contains(&i) {
+        let noted = noted.is_some_and(|notes| notes.contains_key(&p.id));
+        if !visible.takes(p) && !selected_handles.contains(&i) && !noted {
             continue;
         }
         let hidden = (sk.view.hide_points && i != 0) || (sk.view.hide_projected && p.link.is_some());
@@ -19199,6 +19251,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         } else {
             t.sketch_point_free
         };
+        if noted {
+            painter.circle_filled(sp, SKETCH_NOTE_WIDTH, t.sketch_note);
+        }
         if i == 0 {
             painter.circle(sp, 3.5, Color32::from_rgb(240, 200, 60), Stroke::new(1.0, t.body_edge));
         } else if virtual_corners.binary_search(&i).is_ok() || p.construction {
@@ -35098,6 +35153,10 @@ mod standalone_point_tests {
         for _ in 0..3 {
             assert_eq!(drawn(&app), (vec![[5.0, 4.0]], 0), "nothing changed");
         }
+        app.session.sketch_notes = true;
+        assert!(standalone_points_of(&app, true).is_empty(), "no point has a note");
+        assert_eq!(drawn(&app), (vec![[5.0, 4.0]], 0), "the marks of Sketch Notes leave what is kept alone");
+        app.session.sketch_notes = false;
 
         app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
         app.run("sketch.point", json!({"point": [7, 6]})).unwrap();

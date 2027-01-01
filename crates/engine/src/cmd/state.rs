@@ -47,7 +47,7 @@ pub const SURFACE_TYPES: &str = "inspect.surface_types";
 pub const WELD_CHECK: &str = "inspect.weld_check";
 
 pub fn persistent_command(id: &str) -> bool {
-    id == COMPONENT_COLORS || id == SURFACE_TYPES || id == WELD_CHECK || PERSISTENT_COMMANDS.contains(&id)
+    id == COMPONENT_COLORS || id == SURFACE_TYPES || id == WELD_CHECK || id == super::sketch_note::HIGHLIGHTED || PERSISTENT_COMMANDS.contains(&id)
 }
 
 pub fn persistent_available(id: &str, section_status: bool) -> bool {
@@ -64,6 +64,7 @@ pub fn command_state(session: &Session, overlay: &StateOverlay, id: &str) -> Com
         COMPONENT_COLORS => Some(session.colored_components.is_some()),
         SURFACE_TYPES => Some(session.surface_types),
         WELD_CHECK => Some(session.weld_check()),
+        super::sketch_note::HIGHLIGHTED => Some(session.sketch_notes),
         "view.shots_strip" => Some(overlay.open.contains(id)),
         _ if PERSISTENT_COMMANDS.contains(&id) => Some(session.status_items().iter().any(|item| item.command == id)),
         _ => None,

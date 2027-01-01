@@ -689,6 +689,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
     let ss = state.sketch(id)?;
     let plane = world.sketch(id).map(|w| w.plane).unwrap_or(ss.plane);
     let sk = &ss.sketch;
+    // From the design: a new note evaluates nothing, so the evaluated sketch may not have it.
+    let note = |entity: &str| super::sketch_store::read(&s.doc, id).ok()?.notes.get(entity).cloned();
     let curves: Vec<SketchCurve> = sk
         .curves
         .iter()
@@ -748,6 +750,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                 fixed: sk.curve_locked(i),
                 fully_constrained: det,
                 link: c.link.clone(),
+                note: note(&c.id),
             }
         })
         .collect();
@@ -765,6 +768,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             link: p.link.clone(),
             fixed_by: p.exprs.as_deref().map(|e| PointFixedBy { x: e.x.clone(), y: e.y.clone() }),
             fully_constrained: ss.report.point_determined.get(i).copied().unwrap_or(false),
+            note: note(&p.id),
         })
         .collect();
     let constraints: Vec<SketchConstraint> = sk
@@ -849,6 +853,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                 sweep_deg: solidcraft_sketch::arc_sweep(&a).to_degrees(),
             }),
             control: w.control.map(|c| WireControlInfo { degree: c.degree, points: w.fit.iter().map(|&p| p.into()).collect() }),
+            note: note(&w.id),
         })
         .collect();
     Some(SketchInspected {
@@ -1168,6 +1173,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 wires_ok: ss.report.wires_ok(),
                 curves: ss.sketch.curves.len(),
                 profiles: ss.profiles.len(),
+                notes: Some(super::sketch_note::count(&s.doc, ss.feature)).filter(|n| *n > 0),
                 visible: crate::view::sketch_shown(s, ss.feature),
                 plane: None,
                 points: None,

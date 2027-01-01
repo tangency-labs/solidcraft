@@ -1268,6 +1268,10 @@ pub struct Sketch {
     /// formulas, so this display choice has no effect on solving or its fingerprint.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub diametral_tapers: std::collections::BTreeSet<String>,
+    /// What people wrote on curves, points and 3D curves, by id: for reading only, so it has no
+    /// effect on solving or its fingerprint. A note whose entity is not here is kept, not shown.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub notes: std::collections::BTreeMap<String, String>,
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
@@ -1299,6 +1303,7 @@ impl Sketch {
             counters: _,
             offset_leftovers: _,
             diametral_tapers: _,
+            notes: _,
             view: _,
             frame,
         } = self;
@@ -1360,6 +1365,7 @@ impl Sketch {
             counters: Default::default(),
             offset_leftovers: Default::default(),
             diametral_tapers: Default::default(),
+            notes: Default::default(),
             view: SketchView::default(),
         }
     }

@@ -71,10 +71,16 @@ pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sket
     Ok(read(&s.doc, target(s, p, cmd)?)?.clone())
 }
 
-/// Keep `sk` as sketch `id`.
-pub(super) fn write(doc: &mut Document, id: u64, sk: Sketch) -> Result<()> {
+/// Keep `sk` as sketch `id`. The note on a curve or point the edit took away goes with it.
+pub(super) fn write(doc: &mut Document, id: u64, mut sk: Sketch) -> Result<()> {
     sk.validate_spline_handles()?;
-    *doc.sketch_mut(id)? = sk;
+    let kept = doc.sketch_mut(id)?;
+    if !sk.notes.is_empty() {
+        let mut notes = std::mem::take(&mut sk.notes);
+        notes.retain(|entity, _| super::sketch_note::kind(&sk, entity).is_some() || super::sketch_note::kind(kept, entity).is_none());
+        sk.notes = notes;
+    }
+    *kept = sk;
     Ok(())
 }
 

@@ -8494,6 +8494,50 @@ fn every_reply_carries_the_selection_and_none_when_nothing_is_selected() {
     assert_eq!(r["result"]["content"].as_array().unwrap().len(), 1, "{r}");
 }
 
+/// A person's note on sketch geometry reaches the agent with whatever it asks next: once, again
+/// when it changes, and never the agent's own.
+#[test]
+fn a_reply_carries_each_sketch_note_the_agent_has_not_seen() {
+    use solidcraft_mcp_server::Tools;
+    let mut s = server();
+    let sketch = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "Base"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [0, 0], "p1": [20, 10]}},
+    ]});
+    tool(&mut s, "batch", sketch);
+    let blocks = |s: &mut Server, name: &str, args: Value| -> Vec<String> {
+        let r = raw_tool(s, name, args);
+        assert_ne!(r["result"]["isError"], true, "{r}");
+        r["result"]["content"].as_array().unwrap().iter().skip(1).map(|c| c["text"].as_str().unwrap().to_owned()).collect()
+    };
+    let list = |s: &mut Server| blocks(s, "list_commands", json!({}));
+    let set = |text: &str| json!({"command": "sketch.note.set", "params": {"entity": "l1", "text": text}});
+    assert_eq!(blocks(&mut s, "execute", set("Mine")), Vec::<String>::new(), "it wrote that one");
+    assert!(list(&mut s).is_empty());
+
+    // Someone else's: written past the server, as in the window.
+    s.backend().call("engine.execute", set("Sits on the \"rail\"")).unwrap();
+    let [block] = list(&mut s).try_into().unwrap_or_else(|b| panic!("one block: {b:?}"));
+    assert!(block.contains("Base") && block.contains(r#"line l1: "Sits on the \"rail\"""#), "{block}");
+    assert!(list(&mut s).is_empty(), "once");
+
+    // Read by the agent itself in the reply: nothing to add.
+    s.backend().call("engine.execute", set("Sits on the frame")).unwrap();
+    assert!(blocks(&mut s, "execute", json!({"command": "sketch.inspect"})).is_empty());
+    assert!(list(&mut s).is_empty());
+
+    // Each client of a shared server is shown it, once; one that left and is back is new.
+    for client in ["a", "b"] {
+        s.clients().set_session(client);
+        assert_eq!(list(&mut s).len(), 1, "{client}");
+        assert!(list(&mut s).is_empty(), "{client}");
+    }
+    s.clients().keep_sessions(&|client| client == "b");
+    assert!(list(&mut s).is_empty());
+    s.clients().set_session("a");
+    assert_eq!(list(&mut s).len(), 1);
+}
+
 /// `solidcraft://selection` reads `document.selection`, and bridged tool replies automatically
 /// carry picked Assistant composer context returned by `document.selection`.
 #[test]

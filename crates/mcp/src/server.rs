@@ -692,6 +692,10 @@ struct Agent {
     subscriptions: ResourceSubscriptions,
     /// Last observed active design identity, revision, and optional structural inventory.
     last_design: Option<DesignState>,
+    /// The sketch notes each client has been shown, by its HTTP session.
+    notes_shown: std::collections::HashMap<String, solidcraft_engine::cmd::sketch_note::Shown>,
+    /// The HTTP session this call is from; empty for the one client of another transport.
+    client: String,
     /// Bridged to the app: the `document_id` of the tab this client last turned to, as the app's
     /// reply named it (#27584): a new design in a new tab, or `document.activate`. A call that names
     /// no `document` acts on it, not on whichever tab another client or the person showed since.
@@ -813,25 +817,31 @@ impl Agent {
         Some(self.observe_design_state(current))
     }
 
-    /// The selection block for a reply (`None` when nothing is selected or the backend cannot say),
-    /// plus any piggybacked `(document_id, revision)` if the backend included them.
-    fn selection(&mut self, tool: &str, result: &Value, document: Option<&Value>) -> (Option<String>, Option<DesignState>) {
+    /// The blocks that end a reply: what is selected, and the sketch notes this client has not been
+    /// shown (none when there are none or the backend cannot say). Then any piggybacked
+    /// `(document_id, revision)` if the backend included them.
+    fn selection(&mut self, tool: &str, args: &Value, result: &Value, document: Option<&Value>) -> (Vec<String>, Option<DesignState>) {
         // `running` and `pending` ask how an earlier request is getting on: they never wait for
         // another question to the app. Neither does a reply that says a request is still running,
         // or one that never reached the app.
         if matches!(tool, "running" | "pending") || Self::result_unavailable(result) || result["isError"] == true {
-            return (None, None);
+            return (Vec::new(), None);
         }
         let params = match document {
             Some(doc) if crate::tools::is_document_targeted_tool(tool) => json!({"document": doc}),
             _ => json!({}),
         };
-        let Ok(reply) = self.backend.call("document.selection", params) else {
-            return (None, None);
+        let Ok(mut reply) = self.backend.call("document.selection", params) else {
+            return (Vec::new(), None);
         };
         let state = DesignState::from_revision_reply(&reply);
-        let selection = reply["selection"].as_str().map(str::to_owned);
-        (selection, state)
+        let design = reply["sketch_notes_design"].as_str().unwrap_or_default().to_owned();
+        let notes = reply.get_mut("sketch_notes").map(Value::take).and_then(|notes| serde_json::from_value(notes).ok()).and_then(|notes| {
+            let texts = result["content"].as_array().into_iter().flatten().filter_map(|c| c["text"].as_str());
+            let exchange = texts.fold(args.to_string(), |all, text| all + text);
+            self.notes_shown.entry(self.client.clone()).or_default().block(&design, notes, &exchange)
+        });
+        (reply["selection"].as_str().map(str::to_owned).into_iter().chain(notes).collect(), state)
     }
 
     /// The options tools use now: the server's own, with what the app's Preferences turn on. The
@@ -950,10 +960,12 @@ impl Tools for Agent {
 
     fn set_session(&mut self, session: &str) {
         self.shared.set_client(session);
+        session.clone_into(&mut self.client);
     }
 
     fn keep_sessions(&mut self, open: &dyn Fn(&str) -> bool) {
         self.shared.keep_clients(open);
+        self.notes_shown.retain(|client, _| open(client));
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
@@ -1119,11 +1131,9 @@ impl Tools for Agent {
         }
         // What the user has selected goes with every reply, so "this" and "these" mean something.
         let sel_state = if !ctx.is_cancelled() {
-            let (block, sel_state) = self.selection(name, &result, doc_arg);
-            if let Some(block) = block
-                && let Some(content) = result.get_mut("content").and_then(Value::as_array_mut)
-            {
-                content.push(json!({"type": "text", "text": block}));
+            let (blocks, sel_state) = self.selection(name, args, &result, doc_arg);
+            if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+                content.extend(blocks.iter().map(|block| json!({"type": "text", "text": block})));
             }
             sel_state
         } else {
@@ -1413,6 +1423,8 @@ impl Server {
             initialized: false,
             subscriptions: ResourceSubscriptions::new(MAX_RESOURCE_SUBSCRIPTIONS),
             last_design: None,
+            notes_shown: Default::default(),
+            client: String::new(),
             own_document: None,
             own_tabs: true,
             notification_sink: None,
@@ -1490,6 +1502,10 @@ impl Server {
     /// Resource URIs currently subscribed to in this session, in sorted order.
     pub fn subscribed_resources(&mut self) -> Vec<String> {
         self.inner.tools().subscriptions.uris()
+    }
+    #[cfg(test)]
+    pub(crate) fn clients(&mut self) -> &mut impl Tools {
+        self.inner.tools()
     }
     #[cfg(test)]
     pub(crate) fn set_max_subscriptions(&mut self, limit: usize) {

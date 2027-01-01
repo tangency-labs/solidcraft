@@ -287,6 +287,30 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "inspect.sketch_notes",
+            reason: "colours the sketch curves and points that have a note, on or off, and opens nothing",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.note.delete",
+            reason: "takes the note off the curve or point it names",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.note.list",
+            reason: "lists the notes on sketch curves and points",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "sketch.note.set",
+            reason: "writes the note it is given; its button opens a text box beside the selection, not a tool or dialog",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "ui.dialog_apply",
             reason: "presses Apply in the dialog that is open and opens none",
         })

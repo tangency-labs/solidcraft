@@ -517,6 +517,7 @@ mod sketch_modify_ui_tests;
 mod sketch_move_ui;
 #[cfg(test)]
 mod sketch_moving_click_tests;
+pub(crate) mod sketch_notes;
 mod sketch_notice;
 pub mod sketch_palette;
 mod sketch_pattern_tree;
@@ -4517,7 +4518,10 @@ impl SolveApp {
             }
             return;
         }
-        if matches!(id, "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check") {
+        if matches!(
+            id,
+            "inspect.colored_components" | "inspect.surface_types" | "inspect.weld_check" | solidcraft_engine::cmd::sketch_note::HIGHLIGHTED
+        ) {
             drop(self.run(id, serde_json::json!({})));
             return;
         }
@@ -4781,6 +4785,10 @@ impl SolveApp {
         }
         if id == "sketch.inspect" {
             sketch_report::open(self);
+            return;
+        }
+        if id == solidcraft_engine::cmd::sketch_note::WRITE {
+            sketch_notes::start(self);
             return;
         }
         if id == "document.inspect" {
@@ -5753,6 +5761,9 @@ impl SolveApp {
 
     /// Successful UI and programmatic exits share the same window cleanup.
     fn sketch_closed(&mut self, open: Option<u64>, finished: bool) {
+        if !finished {
+            sketch_notes::cancelled(self, open);
+        }
         // Capture the actual editing tile before the existing exit preference restores
         // its earlier camera. A cancelled new sketch has no surviving feature to remember.
         if let Some(sketch) = open.filter(|sketch| self.session.doc.feature(*sketch).is_some())

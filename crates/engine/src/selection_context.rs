@@ -690,7 +690,12 @@ fn entry(session: &mut Session, sel: &Sel, listings: &mut HashMap<(&'static str,
                 None => kind,
             };
             let label: String = label.chars().take(60).collect();
-            Entry::new(Kind::Other, capitalised(&label), String::new())
+            // What a person wrote on a sketch curve or point goes with it.
+            let own = value["sketch"].as_u64().or(session.active_sketch);
+            let at = value["id"].as_str().and_then(|id| Sel::point_sketch(id).or_else(|| own.map(|sketch| (sketch, id))));
+            let note = at.and_then(|(sketch, id)| session.doc.sketch(sketch).ok()?.notes.get(id));
+            let detail = note.map_or_else(String::new, |note| format!("note: {}", json!(note.chars().take(300).collect::<String>())));
+            Entry::new(Kind::Other, capitalised(&label), detail)
         }
     }
 }
@@ -751,6 +756,18 @@ fn point3(v: &Value) -> String {
 fn capitalised(s: &str) -> String {
     let mut chars = s.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+}
+
+/// The reply to `document.selection`, which the MCP server asks for after every tool call: what is
+/// selected, and the design's sketch notes, of which it adds those its agent has not been shown.
+pub fn document_reply(session: &mut Session) -> Value {
+    let mut reply = json!({ "selection": selection_reply(session) });
+    let notes = crate::cmd::sketch_note::all(&session.doc);
+    if !notes.is_empty() {
+        reply["sketch_notes"] = json!(notes);
+        reply["sketch_notes_design"] = json!(session.document_id);
+    }
+    reply
 }
 
 /// What the session has selected, as the block of text a tool reply carries ([`Context::reply_block`]);
