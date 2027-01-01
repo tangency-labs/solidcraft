@@ -5114,6 +5114,59 @@ pub fn plan_past_the_floor(
     Ok(Some(plans))
 }
 
+/// Whether any of `edges` ends on a floor ([`floors_at`]): a few lookups that tell most edges from
+/// those [`plan_past_the_floor`] may plan, before the part is copied for it. An edge is taken by its
+/// chord; the plan itself asks whether it is straight and its ends square.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and the normals.
+pub fn any_ends_on_a_floor(k: &Kernel, b: &Brep, edges: &[EdgeId]) -> Result<bool> {
+    let zone = brep_zone_tol_3d(k, b, SmallTopoType::default());
+    for &e in edges {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            continue;
+        };
+        let span = vertex::point(b, t)? - vertex::point(b, s)?;
+        let length = span.length();
+        if !(length > 0.0 && length.is_finite()) {
+            continue;
+        }
+        let along = span * (1.0 / length);
+        let own = edge::faces(b, e, None)?;
+        for (v, way_out) in [(s, along * -1.0), (t, along)] {
+            if !floors_at(k, b, &own, v, way_out, zone)?.is_empty() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The faces at the vertex `v` of an edge, other than its `own`, that face back along it: against
+/// `way_out`, the edge's direction out past `v`, by more than they face to its side.
+///
+/// # Errors
+/// The kernel's errors from the topology lookups and the normals.
+fn floors_at(
+    k: &Kernel,
+    b: &Brep,
+    own: &[FaceId],
+    v: VertexId,
+    way_out: Vec3,
+    zone: f64,
+) -> Result<Vec<FaceId>> {
+    let at = vertex::point(b, v)?;
+    let mut floors = Vec::new();
+    for f in vertex::faces(b, v)? {
+        if !own.contains(&f)
+            && face_normal_at(k, b, f, at, zone)?.is_some_and(|n| n.dot(way_out) < -0.5)
+        {
+            floors.push(f);
+        }
+    }
+    Ok(floors)
+}
+
 /// Whether the convex edge of `w` ends on a floor, a face across its end that faces back along it,
 /// and a contact point of its blend there, `reach` in along one of its faces, lies off that floor on
 /// a face of the part in the same plane that faces the other way, out past the end. The faces at the
@@ -5132,14 +5185,7 @@ fn ends_past_the_floor(
     let zone = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     let ways_out = [w.along * -1.0, w.along];
     for ((v, at), way_out) in w.vertices.into_iter().zip([w.start, w.end]).zip(ways_out) {
-        let mut floors = Vec::new();
-        for f in vertex::faces(b, v)? {
-            if !w.faces.contains(&f)
-                && face_normal_at(k, b, f, at, zone)?.is_some_and(|n| n.dot(way_out) < 0.0)
-            {
-                floors.push(f);
-            }
-        }
+        let floors = floors_at(k, b, &w.faces, v, way_out, zone)?;
         if floors.is_empty() {
             continue;
         }

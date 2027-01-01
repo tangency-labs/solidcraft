@@ -7756,6 +7756,22 @@ fn has_all_picked_corner(
     })?
 }
 
+/// Whether any picked edge ends on a floor, read off `body` without a copy
+/// ([`solidcore::blend::run_out::any_ends_on_a_floor`]).
+fn any_ends_on_a_floor(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> Result<bool> {
+    read_body("any_ends_on_a_floor", body, |k, b| {
+        let all = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let picked: Vec<EdgeId> = edges
+            .iter()
+            .filter_map(|&i| all.get(i).copied())
+            .filter(|e| b.edge_list().contains(e))
+            .collect();
+        Ok(Ok::<_, Error>(
+            solidcore::blend::run_out::any_ends_on_a_floor(k, b, &picked)?,
+        ))
+    })?
+}
+
 /// The routes of [`blend_impl_in`], without the split's last try.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_routes(
@@ -8087,6 +8103,9 @@ fn blend_routes(
         && !any_swept(turn, edge_turns)
     {
         match crate::attempts::run_opt("ops.blend.past_the_floor", || {
+            if !any_ends_on_a_floor(body, order, edges)? {
+                return Ok(None);
+            }
             blend_running_out(
                 body,
                 order,
