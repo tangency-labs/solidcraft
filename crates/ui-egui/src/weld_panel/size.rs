@@ -379,6 +379,7 @@ fn rows_along(sink: &mut FieldsSink<'_>, state: &WeldPanelState, event: &mut cra
             detail: None,
             tone: None,
             missing: 0,
+            locates: false,
             lit: None,
             turn: None,
             flip: false,

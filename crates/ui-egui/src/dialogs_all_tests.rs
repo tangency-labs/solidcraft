@@ -5036,6 +5036,7 @@ fn coloured_pick_box_and_list_are_whole_low_in_a_dense_form_w531() {
                 detail: None,
                 tone: None,
                 missing: 0,
+                locates: false,
                 lit: None,
                 turn: None,
                 flip: false,
