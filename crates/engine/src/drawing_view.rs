@@ -46,7 +46,7 @@ pub(crate) fn edge_piece_segs(piece: &solidcraft_kernel::PlanarPiece) -> Option<
 }
 #[cfg(test)]
 pub(crate) use hatch::part_names_made;
-pub(crate) use hatch::polygonal;
+pub(crate) use hatch::{flattened, polygonal};
 #[path = "drawing_view_lines.rs"]
 mod lines;
 #[path = "drawing_view_threads.rs"]

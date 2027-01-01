@@ -367,7 +367,7 @@ pub(crate) fn polygonal(region: &Region2) -> Region2 {
 
 /// `region` with all non-full-circle loops flattened to within [`FLATTEN_MM`], used as a
 /// per-face fallback when exact arc clipping cannot decide a doubtful contact.
-fn flattened(region: &Region2) -> Region2 {
+pub(crate) fn flattened(region: &Region2) -> Region2 {
     region.flatten_non_circles(FLATTEN_MM, EPS)
 }
 
@@ -1761,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_bherbruck_3d_section_plates() {
+    fn round_plate_half_round_hole_and_slotted_plate_3d_sections_hatch() {
         use serde_json::json;
         let mut s = crate::Session::default();
         for (cmd, params) in [

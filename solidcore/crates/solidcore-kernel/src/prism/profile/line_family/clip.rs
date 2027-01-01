@@ -2169,6 +2169,15 @@ enum Site {
     /// A contact with a non-concentric circular hole, ordered by its enclosure
     /// (and left-before-right root identity within the same circle).
     Enclosed,
+    /// An interior crossing of a minor circular arc (`0 < |sweep| <= PI`), carrying
+    /// the arc geometry so overlapping crossings near a shared vertex with a straight
+    /// edge can be ordered exactly against `Site::Crossing`.
+    Arc {
+        a: Vec2,
+        b: Vec2,
+        center: Vec2,
+        ccw: bool,
+    },
 }
 
 const UNORDERED: Invalid = Invalid("unresolved boundary contact ordering");
@@ -2186,13 +2195,62 @@ fn before_on_line(p: Vec2, q: Vec2, tangent: Vec2) -> bool {
 /// The side of the directed line `below -> above` that `site`'s contact lies on: the side of
 /// its point, or the one its edge keeps to. `None` when the edge reaches both sides.
 fn side_of(site: Site, below: Vec2, above: Vec2) -> Result<Option<i8>> {
-    let (p, q) = match site {
-        Site::Point(p) => (p, p),
-        Site::Crossing { below: p, above: q } => (p, q),
-        Site::Circle(_) | Site::Enclosed => return Err(UNORDERED),
-    };
-    let (sp, sq) = (orient(below, above, p)?, orient(below, above, q)?);
-    Ok((sp * sq >= 0 && sp + sq != 0).then(|| (sp + sq).signum()))
+    match site {
+        Site::Point(p) => {
+            let s = orient(below, above, p)?;
+            Ok((s != 0).then_some(s))
+        }
+        Site::Crossing { below: p, above: q } => {
+            let (sp, sq) = (orient(below, above, p)?, orient(below, above, q)?);
+            Ok((sp * sq >= 0 && sp + sq != 0).then(|| (sp + sq).signum()))
+        }
+        Site::Arc { a, b, center, ccw } => {
+            let (sp, sq) = (orient(below, above, a)?, orient(below, above, b)?);
+            if sp == 0 && sq == 0 {
+                // Both arc endpoints lie on `below -> above` (e.g. a semicircle closing
+                // along its diameter): the entire open minor arc lies strictly on one side.
+                let dx1 = above.x - below.x;
+                let dy1 = above.y - below.y;
+                let dx2 = b.x - a.x;
+                let dy2 = b.y - a.y;
+                let same_dir = if dx1.abs() >= dy1.abs() {
+                    (dx2 > 0.0) == (dx1 > 0.0)
+                } else {
+                    (dy2 > 0.0) == (dy1 > 0.0)
+                };
+                let arc_side = if ccw { -1i8 } else { 1i8 };
+                return Ok(Some(if same_dir { arc_side } else { -arc_side }));
+            }
+            if sp == 0 || sq == 0 {
+                // One endpoint lies on `below -> above` (shared vertex): use the exact
+                // arc tangent at that endpoint to decide which side of `below -> above`
+                // the arc leaves into.
+                let (v, tan_ccw) = if sp == 0 { (a, ccw) } else { (b, !ccw) };
+                let dx = difference(v.x, center.x)?;
+                let dy = difference(v.y, center.y)?;
+                let (tx, ty) = if tan_ccw {
+                    (dy.neg(), dx)
+                } else {
+                    (dy, dx.neg())
+                };
+                let lx = difference(above.x, below.x)?;
+                let ly = difference(above.y, below.y)?;
+                let cross = lx.mul(ty)?.sub(ly.mul(tx)?)?;
+                if let Ok(s) = cross.sign() {
+                    if s != 0 {
+                        return Ok(Some(s));
+                    }
+                }
+                let other = if sp == 0 { sq } else { sp };
+                return Ok((other != 0).then_some(other));
+            }
+            if sp == sq {
+                return Ok(Some(sp));
+            }
+            Err(UNORDERED)
+        }
+        Site::Circle(_) | Site::Enclosed => Err(UNORDERED),
+    }
 }
 
 /// Whether `a`'s contact strictly precedes `b`'s along the frame tangent, decided

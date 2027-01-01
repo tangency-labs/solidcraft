@@ -223,10 +223,54 @@ impl ArcEdge {
             .div(norm_squared.mul(norm_squared)?)?;
         budget.work(1)?;
         match discriminant.sign()? {
-            -1 => Ok(()),
+            -1 => {
+                // If endpoint rounding placed `a` and `b` on strictly opposite sides of a
+                // near-tangent line while the exact supporting circle misses by ~1 ULP,
+                // preserve half-open crossing parity at the closest point `center_t`.
+                if a_sign != 0 && b_sign != 0 && (a_sign > 0) != (b_sign > 0) {
+                    event(
+                        events,
+                        Event {
+                            at: center_t,
+                            key: Key::Arc(self.arc_id, 0),
+                            toggle: true,
+                            boundary: 0,
+                            site: Site::Arc {
+                                a: self.a,
+                                b: self.b,
+                                center: self.center,
+                                ccw: self.ccw,
+                            },
+                        },
+                        budget,
+                    )?;
+                }
+                Ok(())
+            }
             0 => {
                 if a_sign == 0 || b_sign == 0 {
                     // The unique tangent point is already accounted for at the on-line endpoint.
+                    return Ok(());
+                }
+                if (a_sign > 0) != (b_sign > 0) {
+                    // Endpoints lie on opposite sides of the tangent line due to 1-ULP
+                    // endpoint rounding; emit one crossing at `center_t` to preserve parity.
+                    event(
+                        events,
+                        Event {
+                            at: center_t,
+                            key: Key::Arc(self.arc_id, 0),
+                            toggle: true,
+                            boundary: 0,
+                            site: Site::Arc {
+                                a: self.a,
+                                b: self.b,
+                                center: self.center,
+                                ccw: self.ccw,
+                            },
+                        },
+                        budget,
+                    )?;
                     return Ok(());
                 }
                 let (px, py) = line_point_bound(line.frame, offset, center_t)?;
@@ -238,7 +282,12 @@ impl ArcEdge {
                             key: Key::Arc(self.arc_id, 0),
                             toggle: false,
                             boundary: 0,
-                            site: Site::Enclosed,
+                            site: Site::Arc {
+                                a: self.a,
+                                b: self.b,
+                                center: self.center,
+                                ccw: self.ccw,
+                            },
                         },
                         budget,
                     )?;
@@ -354,7 +403,12 @@ impl ArcEdge {
                                 key: Key::Arc(self.arc_id, root_idx as u8),
                                 toggle: true,
                                 boundary: 0,
-                                site: Site::Enclosed,
+                                site: Site::Arc {
+                                    a: self.a,
+                                    b: self.b,
+                                    center: self.center,
+                                    ccw: self.ccw,
+                                },
                             },
                             budget,
                         )?;

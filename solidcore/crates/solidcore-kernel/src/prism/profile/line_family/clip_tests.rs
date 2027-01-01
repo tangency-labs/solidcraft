@@ -3141,7 +3141,121 @@ fn perforated_saw_blade_with_semicircle_teeth_validates_and_clips() {
 }
 
 #[test]
-fn bherbruck_round_plate_half_round_hole_and_slotted_plate() {
+fn rounded_rect_with_circle_hole_and_half_circle_clip_analytically() {
+    // Shape 1: Rounded rectangle (20,20)..(100,80) r=5 with circular hole r=8 at (60,50),
+    // level lines 5 mm apart (angle=0, origin=(0,0), delta_y=5), including 1-ULP tangent
+    // endpoint rounding on y = 20.
+    let make_rounded_rect = |eps_y: f64| Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: p(25.0, 20.0 + eps_y),
+                    b: p(95.0, 20.0),
+                },
+                Seg2::Arc {
+                    center: p(95.0, 25.0),
+                    radius: 5.0,
+                    start: -FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(100.0, 25.0),
+                    b: p(100.0, 75.0),
+                },
+                Seg2::Arc {
+                    center: p(95.0, 75.0),
+                    radius: 5.0,
+                    start: 0.0,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(95.0, 80.0),
+                    b: p(25.0, 80.0),
+                },
+                Seg2::Arc {
+                    center: p(25.0, 75.0),
+                    radius: 5.0,
+                    start: FRAC_PI_2,
+                    sweep: FRAC_PI_2,
+                },
+                Seg2::Line {
+                    a: p(20.0, 75.0),
+                    b: p(20.0, 25.0),
+                },
+                Seg2::Arc {
+                    center: p(25.0, 25.0),
+                    radius: 5.0,
+                    start: PI,
+                    sweep: FRAC_PI_2,
+                },
+            ],
+        },
+        holes: vec![single_turn_circle(p(60.0, 50.0), 8.0)],
+    };
+    let f1 = [LineFamily {
+        angle: 0.0,
+        origin: Vec2::ZERO,
+        delta_x: 0.0,
+        delta_y: 5.0,
+        dashes: vec![],
+    }];
+    for eps_y in [0.0, -1e-15, 1e-15] {
+        let marks = clip(&f1, &make_rounded_rect(eps_y)).unwrap();
+        assert_eq!(marks.len(), 14, "eps_y={eps_y} produced {}", marks.len());
+    }
+
+    // Shape 2: Half circle r=10 at (60,50) from (50,50) through (60,40) to (70,50),
+    // closed by straight line (70,50)->(50,50), angle=45 deg, origin=(0,0), delta_y=2 and 3.175.
+    let half_circle = Region2 {
+        outer: Loop2 {
+            segs: vec![
+                Seg2::Arc {
+                    center: p(60.0, 50.0),
+                    radius: 10.0,
+                    start: PI,
+                    sweep: PI,
+                },
+                Seg2::Line {
+                    a: p(70.0, 50.0),
+                    b: p(50.0, 50.0),
+                },
+            ],
+        },
+        holes: vec![],
+    };
+    for (dy, expected_min) in [(2.0, 8usize), (3.175, 5usize)] {
+        let f2 = [LineFamily {
+            angle: FRAC_PI_4,
+            origin: Vec2::ZERO,
+            delta_x: 0.0,
+            delta_y: dy,
+            dashes: vec![],
+        }];
+        let marks = clip(&f2, &half_circle).unwrap();
+        assert!(
+            marks.len() >= expected_min,
+            "dy={dy} produced {} marks",
+            marks.len()
+        );
+        for m in &marks {
+            let Mark::Line { a, b } = *m else {
+                panic!("expected line mark");
+            };
+            for ep in [a, b] {
+                let on_flat =
+                    (ep.y - 50.0).abs() < 1e-6 && ep.x >= 50.0 - 1e-6 && ep.x <= 70.0 + 1e-6;
+                let on_arc = ep.y <= 50.0 + 1e-6 && (ep.dist(p(60.0, 50.0)) - 10.0).abs() < 1e-6;
+                assert!(
+                    on_flat || on_arc,
+                    "endpoint {ep:?} off half-circle boundary"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn round_plate_half_round_hole_and_slotted_plate_clip_analytically() {
     // Plate 1: Round plate R=55 at (55, 55) with half-round hole R=6 at (52, 52),
     // arc from (58, 52) over (52, 58) to (46, 52) and closing line.
     let plate1 = Region2 {
