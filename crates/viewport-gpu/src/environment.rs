@@ -384,38 +384,62 @@ fn maps(light: Light) -> (Vec<Equirect>, Equirect) {
     (levels, diffuse)
 }
 
-/// The split-sum environment BRDF at (`nv`, perceptual `roughness`): the scale A and bias B on
-/// F0 (Khronos glTF-IBL-Sampler `LUT`, GGX with height-correlated Smith visibility), `samples`
-/// Hammersley GGX half vectors.
-fn dfg_at(nv: f32, roughness: f32, samples: u32) -> [f32; 2] {
-    let v = [(1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv];
-    let alpha = roughness * roughness;
-    let a2 = alpha * alpha;
-    let (mut a, mut b) = (0.0f32, 0.0f32);
-    for i in 0..samples {
-        let (e1, e2) = hammersley(i, samples);
-        let phi = 2.0 * PI * e1;
-        let cos = ((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)).sqrt();
-        let sin = (1.0 - cos * cos).max(0.0).sqrt();
-        let h = [sin * phi.cos(), sin * phi.sin(), cos];
-        let vh = dot(v, h);
-        let nl = (2.0 * vh * h[2] - v[2]).clamp(0.0, 1.0);
-        if nl > 0.0 {
-            let visibility = 0.5 / (nl * (nv * nv * (1.0 - a2) + a2).sqrt() + nv * (nl * nl * (1.0 - a2) + a2).sqrt());
-            let v_pdf = visibility * vh.clamp(0.0, 1.0) * nl / cos.max(1e-6);
-            let fc = (1.0 - vh.clamp(0.0, 1.0)).powi(5);
-            a += (1.0 - fc) * v_pdf;
-            b += fc * v_pdf;
+/// A row of the split-sum environment BRDF table (Khronos glTF-IBL-Sampler `LUT`). The GGX
+/// half vectors depend on roughness alone, so all the view angles in a row share one set.
+struct DfgRow {
+    a2: f32,
+    half_vectors: Vec<[f32; 3]>,
+}
+
+impl DfgRow {
+    fn new(roughness: f32, samples: u32) -> Self {
+        let alpha = roughness * roughness;
+        let a2 = alpha * alpha;
+        let mut half_vectors = Vec::with_capacity(samples as usize);
+        for i in 0..samples {
+            let (e1, e2) = hammersley(i, samples);
+            let phi = 2.0 * PI * e1;
+            let cos = ((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)).sqrt();
+            let sin = (1.0 - cos * cos).max(0.0).sqrt();
+            half_vectors.push([sin * phi.cos(), sin * phi.sin(), cos]);
         }
+        Self { a2, half_vectors }
     }
-    [4.0 * a / samples as f32, 4.0 * b / samples as f32]
+
+    /// Scale A and bias B on F0 at n·v, with height-correlated Smith visibility.
+    fn at(&self, nv: f32) -> [f32; 2] {
+        let v = [(1.0 - nv * nv).max(0.0).sqrt(), 0.0, nv];
+        let a2 = self.a2;
+        let (mut a, mut b) = (0.0f32, 0.0f32);
+        for &h in &self.half_vectors {
+            let vh = dot(v, h);
+            let nl = (2.0 * vh * h[2] - v[2]).clamp(0.0, 1.0);
+            if nl > 0.0 {
+                let visibility = 0.5 / (nl * (nv * nv * (1.0 - a2) + a2).sqrt() + nv * (nl * nl * (1.0 - a2) + a2).sqrt());
+                let v_pdf = visibility * vh.clamp(0.0, 1.0) * nl / h[2].max(1e-6);
+                let fc = (1.0 - vh.clamp(0.0, 1.0)).powi(5);
+                a += (1.0 - fc) * v_pdf;
+                b += fc * v_pdf;
+            }
+        }
+        let samples = self.half_vectors.len() as f32;
+        [4.0 * a / samples, 4.0 * b / samples]
+    }
 }
 
 /// The environment-BRDF table: row `y` at roughness `(y + ½) / DFG_SIZE`, column `x` at n·v
 /// `(x + ½) / DFG_SIZE`, (A, B, 0) per texel.
 fn dfg() -> Vec<[f32; 3]> {
     let at = |i: usize| (i as f32 + 0.5) / DFG_SIZE as f32;
-    (0..DFG_SIZE).flat_map(|y| (0..DFG_SIZE).map(move |x| (x, y))).map(|(x, y)| dfg_at(at(x), at(y), DFG_SAMPLES)).map(|[a, b]| [a, b, 0.0]).collect()
+    let mut table = Vec::with_capacity(DFG_SIZE * DFG_SIZE);
+    for y in 0..DFG_SIZE {
+        let row = DfgRow::new(at(y), DFG_SAMPLES);
+        for x in 0..DFG_SIZE {
+            let [a, b] = row.at(at(x));
+            table.push([a, b, 0.0]);
+        }
+    }
+    table
 }
 
 /// The IEEE half-float bits nearest `f` (non-negative radiance; past the largest half, the
@@ -445,8 +469,8 @@ pub(crate) struct Tables {
     dfg: Vec<[f32; 3]>,
 }
 
-/// Draw and prefilter the studio and build the environment-BRDF table: about 0.23 s of CPU (M-series,
-/// release), so the renderer builds them beside its pipelines ([`Environment::set`]).
+/// Draw and prefilter the studio and build the environment-BRDF table. The renderer builds
+/// these beside its pipelines ([`Environment::set`]).
 pub(crate) fn tables() -> Tables {
     let light = if CLASSIC_FIRST.load(std::sync::atomic::Ordering::Relaxed) { Light::Classic } else { Light::Studio };
     let (levels, diffuse) = maps(light);
@@ -782,12 +806,12 @@ mod tests {
     fn the_brdf_table_matches_known_values() {
         // Mirror: Schlick's Fresnel exactly, A + B = 1.
         for nv in [0.1f32, 0.25, 0.5, 1.0] {
-            let [a, b] = dfg_at(nv, 0.0, 64);
+            let [a, b] = DfgRow::new(0.0, 64).at(nv);
             assert!((a + b - 1.0).abs() < 1e-3 && (b - (1.0 - nv).powi(5)).abs() < 1e-3, "{nv}: {a} {b}");
         }
         // Roughness 1: A + B = 1 - n·v ln((1 + n·v) / n·v), height-correlated Smith's closed form.
         for nv in [0.25f32, 0.5, 1.0] {
-            let [a, b] = dfg_at(nv, 1.0, DFG_SAMPLES);
+            let [a, b] = DfgRow::new(1.0, DFG_SAMPLES).at(nv);
             let want = 1.0 - nv * ((1.0 + nv) / nv).ln();
             assert!((a + b - want).abs() < 0.01, "{nv}: {} want {want}", a + b);
         }
@@ -799,10 +823,18 @@ mod tests {
             (1.0, 1.0, [0.306, 0.0]),
             (0.0625, 0.75, [0.827, 0.063]),
         ] {
-            let got = dfg_at(nv, r, DFG_SAMPLES);
+            let got = DfgRow::new(r, DFG_SAMPLES).at(nv);
             assert!((got[0] - want[0]).abs() < 0.01 && (got[1] - want[1]).abs() < 0.01, "({nv}, {r}): {got:?} want {want:?}");
         }
-        assert!(dfg().iter().all(|p| p.iter().all(|c| c.is_finite() && *c >= 0.0) && p[0] + p[1] <= 1.001));
+        // The first row is nearly a mirror at every view angle. Check the row layout and
+        // the texel centres in the table the shader actually reads.
+        let table = dfg();
+        assert_eq!(table.len(), DFG_SIZE * DFG_SIZE);
+        for (x, &[a, b, _]) in table[..DFG_SIZE].iter().enumerate() {
+            let nv = (x as f32 + 0.5) / DFG_SIZE as f32;
+            assert!((a + b - 1.0).abs() < 1e-3 && (b - (1.0 - nv).powi(5)).abs() < 1e-3, "{x}: {a} {b}");
+        }
+        assert!(table.iter().all(|p| p.iter().all(|c| c.is_finite() && *c >= 0.0) && p[0] + p[1] <= 1.001));
     }
 
     #[test]
