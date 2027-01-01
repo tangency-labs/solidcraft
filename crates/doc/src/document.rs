@@ -2156,6 +2156,10 @@ pub enum FeatureKind {
     /// Alternating rectangular cuts in the intersection of two crossing rectangular blocks.
     FingerJoint {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        features_first: bool,
         count: usize,
         #[walk(length = "Clearance")]
         clearance: Expr,
@@ -5056,6 +5060,10 @@ pub enum FeatureKind {
         edges: Vec<Position>,
         #[serde(default = "match_order")]
         order: Continuity,
+        /// The picked edges lie in a mirror plane, which the rebuilt face leaves square in place of
+        /// repeating the target's shape (#40202); `order` is then G1, and `target` may be `body`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mirror: Option<MirrorSide>,
         /// The rebuilt face takes the side of a target turned over by Reverse Normal (#42459).
         /// Designs saved before have none, and keep the side of the target's surface.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -6041,8 +6049,9 @@ pub struct BlendSide {
 /// sketch's `curves` (planar or 3D, meeting end to end), a chain of `body`'s edges picked by points
 /// on them (`edges`), or a side collapsed to the point `point` (the apex of a three-sided patch).
 /// A chain of a surface's open edges may carry `continuity` with the face beside it (G0, the
-/// default, G1 or G2), and with G1 or G2 a tangent `strength`: a unit-less expression, a factor
-/// on the length of the surface's tangent across the curve (none: 1, the kernel's own length).
+/// default, G1 or G2). Any curve but a point may instead lie in a `mirror` plane, which the surface
+/// leaves square to it. With either, a tangent `strength`: a unit-less expression, a factor on the
+/// length of the surface's tangent across the curve (none: 1, the kernel's own length).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6060,6 +6069,30 @@ pub struct NetworkCurve {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[walk(unitless = "Tangent strength")]
     pub strength: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorSide>,
+}
+
+/// The mirror plane an edge of a surface lies in, which the surface leaves square to it, so that
+/// its mirror image carries on from it smoothly (#40202): `plane`, or with none the plane the edge
+/// lies in itself, found again on each evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct MirrorSide {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane: Option<PlaneRef>,
+}
+
+impl crate::FeatureKind {
+    /// The mirror planes picked for this surface's edges (#40202).
+    pub fn mirror_planes(&self) -> Vec<&PlaneRef> {
+        let sides: Vec<&MirrorSide> = match self {
+            crate::FeatureKind::Patch { continuity, .. } => continuity.edges.iter().filter_map(|e| e.mirror.as_ref()).collect(),
+            crate::FeatureKind::SurfaceNetwork { u, v, .. } => u.iter().chain(v).filter_map(|c| c.mirror.as_ref()).collect(),
+            crate::FeatureKind::SurfaceMatch { mirror, .. } => mirror.iter().collect(),
+            _ => Vec::new(),
+        };
+        sides.into_iter().filter_map(|side| side.plane.as_ref()).collect()
+    }
 }
 
 /// How a patch on a loop of edges meets the faces beside the loop: every edge with `all`, but the
@@ -6072,11 +6105,14 @@ pub struct PatchContinuity {
     pub edges: Vec<EdgeContinuity>,
 }
 
-/// One edge of a patch's loop (a point on it) and how the patch meets the face beside it.
+/// One edge of a patch's loop (a point on it) and how the patch meets the face beside it, or with
+/// `mirror` the mirror plane the edge lies in (`g` is then G0: the face beside it asks nothing).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct EdgeContinuity {
     pub edge: Position,
     pub g: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror: Option<MirrorSide>,
 }
 
 impl Default for PatchContinuity {
@@ -6088,7 +6124,7 @@ impl Default for PatchContinuity {
 impl PatchContinuity {
     /// G0 everywhere: the patch only meets its edges.
     pub fn is_g0(&self) -> bool {
-        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
+        self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0 && e.mirror.is_none())
     }
 }
 
@@ -7738,7 +7774,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => !body_features.is_empty(),
             FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
             FeatureKind::TabSlot { tab_plate_features, slot_plate_features, .. } => !tab_plate_features.is_empty() || !slot_plate_features.is_empty(),
             FeatureKind::Extrude { target_features, .. }
@@ -7785,7 +7822,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => body_features.clone(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => body_features.clone(),
             FeatureKind::Thicken { body_features, target_features, .. } => {
                 let mut ids = body_features.clone();
                 for id in target_features {

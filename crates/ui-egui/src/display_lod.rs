@@ -656,7 +656,7 @@ impl Lod {
                 continue;
             }
             let (tx, rx) = std::sync::mpsc::channel();
-            let spawned = std::thread::Builder::new().name("display-refine".into()).spawn(move || {
+            let spawned = solidcraft_engine::kernel::kernel_thread("display-refine").spawn(move || {
                 let t0 = std::time::Instant::now();
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step.refine(&body, q))).ok().flatten();
                 log::debug!(
