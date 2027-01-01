@@ -491,7 +491,16 @@ impl Wall {
                     up,
                     seen: [see(along), see(out)],
                 };
-                let lean = normal.normalized()?.dot(up).abs() * (high - low);
+                let normal = normal.normalized()?;
+                let mut lean = normal.dot(up).abs() * (high - low);
+                // A flat wall leans by next to nothing, a piece by any angle: it goes by the slope.
+                if matches!(patch.shape, Shape::Piece { .. }) {
+                    let level = normal.cross(up).len();
+                    if !(level.is_finite() && level > 0.0) {
+                        return None;
+                    }
+                    lean /= level;
+                }
                 (course, edges, from, to, lean)
             }
             Shape::Cylinder {
@@ -1805,9 +1814,29 @@ pub(super) mod tests {
             // All of its lean. The corners are on the curved face, but between them it may still lie as far
             // in as its error, so none of the lean is taken off for that.
             if faces == up {
-                near(got.lean, 0.5, 1e-4);
+                near(got.lean, 0.5, 1e-9);
             }
         }
+    }
+
+    /// The lean goes by the slope: a plane with the normal (1, 0, -0.5) moves out by 0.5 for each 1 up, so
+    /// by 50 over 100. By the sine of its angle it would be 0.5 / √1.25 × 100 = 44.72.
+    #[test]
+    fn a_steeply_leaning_piece_tells_how_far_it_moves_out() {
+        let corners = [
+            v(0.0, 0.0, 0.0),
+            v(0.0, 10.0, 0.0),
+            v(50.0, 10.0, 100.0),
+            v(50.0, 0.0, 100.0),
+        ];
+        let normal = v(1.0, 0.0, -0.5).normalized().unwrap();
+        let faces = v(0.0, 0.0, 1.0);
+        let piece = Patch {
+            shape: Shape::Piece { normal, faces },
+            error: 0.05,
+            ..flat(normal, &corners)
+        };
+        near(measure(&piece, &[]).lean, 50.0, 1e-9);
     }
 
     #[test]
