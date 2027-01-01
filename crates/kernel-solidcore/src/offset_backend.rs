@@ -166,6 +166,15 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
                 fitting_degrees(largest)
             ))
         }
+        // A flank carried along its thread past the flat beside it. No distance is named: one just short of
+        // where the flat closes may be refused for another reason (#42106).
+        SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. })
+            if op == "transform face" =>
+        {
+            KernelError::Invalid(format!(
+                "{op}: the face can't be moved this far along its thread, as the flat beside it would close on the way; a shorter distance may work"
+            ))
+        }
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {
             KernelError::Invalid(format!("{op}: {why}"))
         }
