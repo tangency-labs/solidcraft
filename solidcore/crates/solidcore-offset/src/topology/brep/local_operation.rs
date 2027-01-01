@@ -2272,9 +2272,9 @@ pub(crate) struct Moves {
 
 /// A corner that opens by this much (mm) or less beside a smooth edge that stays, along that edge, is
 /// left on it where a local operation is refused with it open. What can then stand in front of the
-/// moved wall is less than 0.0004 high where the two walls turn by 14 degrees, as in solidcraft#46116,
-/// and less than 0.003 where they turn by 2. Of 2,000 parts, those built right only so opened by 0.0055
-/// at most.
+/// moved wall, where both faces beside the edge are flat, is less than 0.0004 high where the two walls
+/// turn by 14 degrees, as in solidcraft#46116, and less than 0.003 where they turn by 2. Of 2,000
+/// parts, those built right only so opened by 0.0055 at most.
 const SLIGHTLY_OPENED: f64 = 0.01;
 
 /// [`local_operation`], and whether it moved a skin of the body over another whole

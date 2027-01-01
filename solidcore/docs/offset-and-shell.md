@@ -1100,8 +1100,9 @@ on to the last of them. Nothing is changed there
 Where a wall moves by a few microns at the corner, the edge between the two vertices can be too short
 for the final checks. If the operation is refused with a corner opened by 0.01 mm or less along its
 line, it is run again with such corners left on their lines, as at any other kept tangent edge
-(`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees, the strip
-above is less than 0.0004 mm high then. Corners that open wider open in that run too
+(`SLIGHTLY_OPENED`, `topology/brep/local_operation.rs`). Where the walls turn by 14 degrees and both
+halves are flat, the strip above is less than 0.0004 mm high then. Corners that open wider open in
+that run too
 (`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`,
 `a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor`).
 
