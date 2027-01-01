@@ -517,19 +517,30 @@ fn a_boss_over_a_slanted_or_nearly_open_hole_from_below_is_covered_whole() {
     use under_a_blend_of_8::{blend, covered, step};
     let boss = (true, 10.0, 9.0, 2.0, 1.0);
     let solid = 40.0 * 420.0 - 48.0 + PI;
+    // every case is run, so that one run shows all that fail
+    let mut wrong = Vec::new();
     for round in [false, true] {
         let mut s = step(&[boss, (false, 7.4, 0.0, 10.7, 0.4)], [0.25, 0.0, 1.0]);
         let before = volume(&mut s);
-        blend(&mut s, round).unwrap_or_else(|e| panic!("slanted, round {round}: {e}"));
-        let (made, want) = (volume(&mut s), before + covered(round) - solid);
-        assert!((made - want).abs() < 1e-5, "slanted, round {round}: {made} against {want}");
+        match blend(&mut s, round) {
+            Err(e) => wrong.push(format!("slanted, round {round}: {e}")),
+            Ok(()) => {
+                let (made, want) = (volume(&mut s), before + covered(round) - solid);
+                if (made - want).abs() >= 1e-5 || made.is_nan() {
+                    wrong.push(format!("slanted, round {round}: {made} against {want}"));
+                }
+            }
+        }
 
         let mut s = step(&[boss, (false, 10.0, 0.0, 10.99999, 0.5)], [0.0, 0.0, 1.0]);
         let before = volume(&mut s);
         let blended = blend(&mut s, round).is_ok();
         let (made, want) = (volume(&mut s), if blended { before + covered(round) - solid } else { before });
-        assert!((made - want).abs() < 1e-4, "nearly open, round {round}, blended {blended}: {made} against {want}");
+        if (made - want).abs() >= 1e-4 || made.is_nan() {
+            wrong.push(format!("nearly open, round {round}, blended {blended}: {made} against {want}"));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// `chamfer-cut-open-over-a-closed-boss-0.72.0.sc`, saved by SolidCraft 0.72.0 (`solidcraft-cli run
