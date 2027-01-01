@@ -1151,6 +1151,8 @@ pub struct Dialog {
     /// The list of kept measurements in the Measure window.
     pub(crate) kept_measurements: crate::kept_measurements::Draft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
+    /// Convert Mesh's face groups.
+    pub(crate) mesh_groups: crate::dialogs_mesh_groups::Draft,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
     pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
     /// A spacing-and-extent option for each independent rectangular pattern direction.
@@ -1747,6 +1749,7 @@ impl Dialog {
             saved_section_draft: Default::default(),
             kept_measurements: Default::default(),
             boundary_groups: Default::default(),
+            mesh_groups: Default::default(),
             personal_presets: None,
             standard_sheet_rules: None,
             rect_copy_at_end: [None; 2],
@@ -14080,6 +14083,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let method = MESH_CONVERT_METHODS.get(*method).map_or("standard", |(_, value)| value);
             // `repair` only when ticked: off is the command's default, so the call is as before.
             let mut params = json!({"body": body, "tolerance": tolerance, "method": method});
+            // Groups changed by hand, which the standard method has none of.
+            if method == "reconstruct"
+                && let Some(groups) = d.mesh_groups.params()
+            {
+                params["groups"] = groups;
+            }
             if *repair {
                 params["repair"] = json!(true);
             }
@@ -19211,6 +19220,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.inputs.push(more);
                 }
             }
+            d
+        }
+        // By the Standard method a conversion keeps its own editor: it saves how it was made of parts apart.
+        FeatureKind::MeshConvert { body, tolerance, method: solidcraft_engine::doc::MeshConvertMethod::Reconstruct, repair, keep_mesh, groups, .. } => {
+            let mut d = start("mesh.convert")?;
+            d.kind = Kind::MeshConvert { tolerance: tolerance.to_string(), method: 1, repair: *repair, replace_source: !*keep_mesh };
+            if let Some(inp) = d.inputs.first_mut() {
+                inp.items = body_and_feature_sels(std::slice::from_ref(body), &[]);
+            }
+            d.mesh_groups = crate::dialogs_mesh_groups::Draft::of_feature(groups.as_deref());
             d
         }
         FeatureKind::Scale { bodies, body_features, origin, about, .. } => {

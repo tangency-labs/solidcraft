@@ -14697,7 +14697,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::has_payload_of_type::<solidcraft_engine::doc::appearance::Look>(ui.ctx());
     let freehand = crate::brush_3d::active(app);
     let ink_color_pick = crate::brush_3d::edit_picking(app);
-    let brush_pointer = freehand || ink_color_pick;
+    let mesh_groups = crate::dialogs_mesh_groups::picking(app);
+    let brush_pointer = freehand || ink_color_pick || mesh_groups;
     let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(mods, crate::tool_modifiers::Platform::of(ui.ctx())));
     app.viewport.holding_points = crate::snap_wake::holding(app, keep);
     let picking_pivot = crate::snap_wake::pivot_face(app).is_some();
@@ -14746,7 +14747,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             point
         };
-        let hit = crate::brush_3d::depth_hover(app, &proj, point, ui.ctx());
+        let hit = if mesh_groups { None } else { crate::brush_3d::depth_hover(app, &proj, point, ui.ctx()) };
         (hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None)), false)
     } else if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. } | Hit::TsplineMarker { .. })) {
         (Some((hit.clone(), None)), false)
@@ -15090,7 +15091,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
     }
     let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
-    if brush_pointer {
+    if mesh_groups {
+        crate::dialogs_mesh_groups::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
+    } else if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.

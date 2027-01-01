@@ -7,8 +7,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use solidcraft_feature_mesh_fit::groups::{Edit, Error, Grow, Groups, Kind, Regrouped, Stage, Wanted, Watch};
+use solidcraft_feature_mesh_fit::groups::{Edit, Error, Groups, Grow, Kind, Regrouped, Stage, Wanted, Watch};
 use solidcraft_feature_mesh_fit::untessellator::brep::{Brep, EdgeCurve, FaceSurface, Frame};
+use solidcraft_geom::Mesh;
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::faces;
 use solidcraft_kernel::{Body, KernelError, MAX_TRIANGLES};
@@ -40,8 +41,7 @@ pub use solidcraft_feature_mesh_fit::groups;
 pub struct MeshReading {
     made: Result<Reconstructed, KernelError>,
     fitted: Regrouped,
-    positions: Vec<Vec3>,
-    triangles: Vec<[u32; 3]>,
+    mesh: Mesh,
 }
 
 impl MeshReading {
@@ -54,7 +54,7 @@ impl MeshReading {
     /// The mesh fitted: its corners (mm) and its triangles, those the groups' numbers are of.
     #[must_use]
     pub fn mesh(&self) -> (&[Vec3], &[[u32; 3]]) {
-        (&self.positions, &self.triangles)
+        (&self.mesh.positions, self.mesh.triangle_indices())
     }
 
     /// The tolerance the surfaces were fitted to (mm), after the fitter's limits.
@@ -66,7 +66,7 @@ impl MeshReading {
     /// How many triangles were left as facets by hand, each a face of its own.
     pub(crate) fn facets_by_hand(&self) -> usize {
         use solidcraft_feature_mesh_fit::groups::State;
-        self.groups().groups.iter().filter(|g| g.state == State::Faceted).map(|g| g.triangles.len()).sum()
+        self.groups().groups.iter().filter(|g| g.state == State::Faceted).map(|g| g.members.len()).sum()
     }
 
     /// Why no solid can be made of these groups.
@@ -88,7 +88,13 @@ impl MeshReading {
 ///
 /// # Errors
 /// A mesh the repair or the fitter refuses, or a group no surface holds.
-pub fn read_mesh(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, repair: bool, edits: &[MeshGroupEdit]) -> crate::Result<Arc<MeshReading>> {
+pub fn read_mesh(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tolerance: f64,
+    repair: bool,
+    edits: &[MeshGroupEdit],
+) -> crate::Result<Arc<MeshReading>> {
     if repair {
         let (positions, triangles) = crate::eval::repaired_mesh(positions, triangles)?;
         return Ok(read(&positions, &triangles, tolerance, edits)?);
@@ -170,14 +176,14 @@ fn fit(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, edits: &[Mesh
         Error::Cancelled => stopped(),
         Error::Refused(why) => KernelError::Invalid(why),
     };
-    let mut fitted =
-        solidcraft_kernel::guard("mesh fitting", || Regrouped::first(&points, triangles, tolerance, &edits, &watch).map_err(refused))?;
+    let mut fitted = solidcraft_kernel::guard("mesh fitting", || Regrouped::first(&points, triangles, tolerance, &edits, &watch).map_err(refused))?;
     // The kernel's check refuses some solids of the right shape: a round read by the rows of facets
     // beside it, or a wall read as a cone. The mesh is then built without such a reading, as it was
     // before there was one, so that what converted still does. The bar has run its course.
     let quiet = |_: Stage, _: usize, _: usize| {};
     let again = Watch::new(&cancelled, &quiet);
-    let reading = |made, fitted| MeshReading { made, fitted, positions: positions.to_vec(), triangles: triangles.to_vec() };
+    let mesh = || Mesh { positions: positions.to_vec(), triangles: triangles.to_vec(), ..Default::default() };
+    let reading = |made, fitted| MeshReading { made, fitted, mesh: mesh() };
     // the first choice is the likeliest, so what is said of it is what the user reads
     let mut refusal = None;
     loop {
@@ -203,7 +209,7 @@ fn fit(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, edits: &[Mesh
 /// `edit`, its runs of triangles read one by one, of a mesh of `count` triangles.
 fn edit(edit: &MeshGroupEdit, count: usize) -> Result<Edit, KernelError> {
     let mut triangles = Vec::new();
-    for &[first, last] in &edit.triangles {
+    for &[first, last] in &edit.runs {
         if first > last || usize::try_from(last).map_or(true, |l| l >= count) {
             return Err(KernelError::Invalid(format!("a group names triangles {first} to {last}, and the mesh has {count}")));
         }
@@ -221,13 +227,27 @@ fn edit(edit: &MeshGroupEdit, count: usize) -> Result<Edit, KernelError> {
         MeshGroupAs::Torus => Wanted::On(Kind::Torus),
         MeshGroupAs::Facets => Wanted::Facets,
     };
-    Ok(Edit { triangles, wanted })
+    Ok(Edit { members: triangles, wanted })
 }
 
 /// Digest of all a run is made from.
 fn run_digest(positions: &[Vec3], triangles: &[[u32; 3]], tolerance: f64, edits: &[MeshGroupEdit]) -> String {
     let mesh = crate::lineage::mesh_digest(positions, triangles);
-    format!("{mesh}{:x}{}", tolerance.to_bits(), crate::lineage::groups_digest(edits))
+    format!("{mesh}{:x}{}", tolerance.to_bits(), groups_digest(edits))
+}
+
+/// Digest of face groups made by hand.
+pub(crate) fn groups_digest(groups: &[MeshGroupEdit]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for group in groups {
+        hash.update([group.wanted as u8]);
+        hash.update((group.runs.len() as u64).to_le_bytes());
+        for end in group.runs.iter().flatten() {
+            hash.update(end.to_le_bytes());
+        }
+    }
+    format!("{:x}", hash.finalize())
 }
 
 /// `triangles`, ascending, as runs of [first, last].

@@ -506,6 +506,28 @@ near the mesh; the feature's warning counts the facets of both kinds. It rebuild
 body; a mesh of several separate bodies is refused. The painting and fitting come from
 [untessellator-rs](https://github.com/romanjumper/untessellator-rs) (`crates/feature-mesh-fit/src/untessellator`).
 
+With **Reconstruct**, open **Face groups** to see the triangles behind each face before you convert.
+Every group has its own colour in the view, its number, and a row with its surface and its largest
+deviation from the mesh. `#` before a number marks a group left as facets, `?` one that becomes
+facets because its surface does not meet its neighbours. **Go to Largest Deviation** zooms to the
+worst place. Select triangles with a click, a brush or a window, then choose what they become:
+
+- Part of a group splits it off as a face of its own.
+- Whole groups together join into one face. Triangles that no single surface holds within the
+  tolerance, such as those of a bore and of the plane it goes through, are refused, and the groups
+  stay as they were.
+- **Facets** keeps the triangles as they are; the other faces stay the same.
+
+The groups are saved with the conversion, so editing it shows them again. When the triangles of the
+source mesh have changed, the conversion asks for the groups to be selected again. Moving the mesh
+keeps them.
+
+Scripts read the same groups with `mesh.groups` and `{"body":"Scan"}` (or `feature`, a saved
+conversion): each group's triangles, surface, largest deviation and shared edges. Its `groups.edits`,
+such as `[{"triangles":[[0,59]],"as":"cylinder"}]`, try a change without saving it; `mesh.convert`
+takes the same `groups` with `method: "reconstruct"`. `select` grows a selection from a triangle
+over connected triangles, an angle, a distance or its group.
+
 **Repair mesh first** (`repair: true`) repairs the mesh, without moving it, before either method
 runs: holes filled over their own corners, doubled, flipped and stray facets put right. A mesh
 the repair cannot close is refused, naming the edges left.

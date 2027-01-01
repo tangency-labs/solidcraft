@@ -65,7 +65,7 @@ fn read((points, tris): &Soup, edits: &[Edit]) -> Result<Regrouped, String> {
 }
 
 fn edit(triangles: Vec<u32>, wanted: Wanted) -> Edit {
-    Edit { triangles, wanted }
+    Edit { members: triangles, wanted }
 }
 
 /// The groups on cylinders, as (their axis' x, their triangles).
@@ -73,7 +73,7 @@ fn walls(r: &Regrouped) -> Vec<(f64, Vec<u32>)> {
     let on = r.groups.groups.iter().filter_map(|g| match g.surface {
         Some(Surface::Cylinder { point, radius, .. }) => {
             assert!((radius - 3.0).abs() < 1e-6, "{radius}");
-            Some((point[0], g.triangles.clone()))
+            Some((point[0], g.members.clone()))
         }
         _ => None,
     });
@@ -82,7 +82,7 @@ fn walls(r: &Regrouped) -> Vec<(f64, Vec<u32>)> {
 
 /// Every triangle in one place, and none twice.
 fn covers(r: &Regrouped, count: usize) {
-    let mut all: Vec<u32> = r.groups.groups.iter().flat_map(|g| g.triangles.iter().copied()).collect();
+    let mut all: Vec<u32> = r.groups.groups.iter().flat_map(|g| g.members.iter().copied()).collect();
     all.extend(r.groups.excluded.iter().chain(&r.groups.unassigned));
     all.sort_unstable();
     assert_eq!(all, (0..count as u32).collect::<Vec<_>>());
@@ -153,16 +153,16 @@ fn a_join_no_surface_holds_is_refused_and_says_what_it_loses() {
     let groups = read(&soup, &[]).unwrap().groups.groups;
     let refused = |a: &[u32], b: &[u32], wanted| read(&soup, &[edit([a, b].concat(), wanted)]).err().unwrap();
     // The bore and the corner have one radius and do not touch.
-    let apart = refused(&groups[0].triangles, &groups[1].triangles, Wanted::Fit);
+    let apart = refused(&groups[0].members, &groups[1].members, Wanted::Fit);
     assert!(apart.contains("2 pieces"), "{apart}");
     // Over the shoulder between the bore and the top.
-    let top = &groups[groups[0].borders[0].group].triangles;
+    let top = &groups[groups[0].borders[0].group].members;
     for wanted in [Wanted::Fit, Wanted::On(Kind::Cylinder), Wanted::On(Kind::Plane)] {
-        let shoulder = refused(&groups[0].triangles, top, wanted);
+        let shoulder = refused(&groups[0].members, top, wanted);
         assert!(shoulder.contains("90.0°") && shoulder.contains("mm"), "{shoulder}");
     }
     // As facets anything goes.
-    let both = read(&soup, &[edit([groups[0].triangles.as_slice(), top].concat(), Wanted::Facets)]).unwrap();
+    let both = read(&soup, &[edit([groups[0].members.as_slice(), top].concat(), Wanted::Facets)]).unwrap();
     assert_eq!(both.brep.surface_faces(), 6);
 }
 
@@ -183,7 +183,7 @@ fn a_group_left_as_facets_leaves_the_others_as_they_were() {
 fn thin_moved_and_reordered_plates_group_alike() {
     let thick = plate(10.0);
     let sizes = |r: &Regrouped| {
-        let mut s: Vec<usize> = r.groups.groups.iter().map(|g| g.triangles.len()).collect();
+        let mut s: Vec<usize> = r.groups.groups.iter().map(|g| g.members.len()).collect();
         s.sort_unstable();
         s
     };

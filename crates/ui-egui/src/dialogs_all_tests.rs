@@ -1824,6 +1824,180 @@ fn mesh_convert_sends_replace_source_only_when_unticked() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["replace_source"], json!(false));
 }
 
+/// The issue's plate (#37829) imported as a mesh, 40 × 24 × 10 with a ⌀6 bore and a corner of R3, in Convert Mesh
+/// by Reconstruct with its Face groups open and fitted.
+fn plate_with_face_groups() -> Harness {
+    plate_placed(None)
+}
+
+/// [`plate_with_face_groups`], inserted in a component that stands by `place` when there is one.
+fn plate_placed(place: Option<serde_json::Value>) -> Harness {
+    let path = std::env::temp_dir().join(format!("solidcraft-face-groups-{}-{:?}.stl", std::process::id(), std::thread::current().id()));
+    let mut s = solidcraft_engine::Session::default();
+    for (id, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"Section"})),
+        ("sketch.rectangle.two_point", json!({"p0":[-20,-12],"p1":[20,12]})),
+        ("sketch.circle.center", json!({"center":[0,0],"radius":3})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch":"Section","profiles":[{"point":[15,0]}],"distance":10,"body_name":"Plate"})),
+        ("solid.fillet", json!({"body":"Plate","edges":[[20,12,5]],"radius":3})),
+        ("file.save_mesh", json!({"path":path})),
+        ("doc.open", json!({"path":path})),
+    ] {
+        s.execute(id, &params).unwrap();
+    }
+    if let Some(place) = place {
+        s = solidcraft_engine::Session::default();
+        s.execute("file.insert_mesh", &json!({"path":path})).unwrap();
+        let occurrence = s.doc.occurrences[0].name.clone();
+        s.execute("occurrence.ground", &json!({"occurrence":occurrence,"grounded":false})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence":occurrence,"to_matrix":place,"capture":true})).unwrap();
+    }
+    std::fs::remove_file(&path).unwrap();
+    let mesh = s.world_state().unwrap().bodies[0].name.clone();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.session = s;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: mesh }];
+    // Tall enough for the whole form: a click by its name does not scroll it.
+    h.call("ui.resize", json!({"width": 1600, "height": 1600}));
+    h.app.start("mesh.convert");
+    if let Some(Dialog { kind: Kind::MeshConvert { method, .. }, mesh_groups, .. }) = &mut h.app.dialog {
+        *method = 1;
+        mesh_groups.open = true;
+    }
+    until_fitted(&mut h);
+    h
+}
+
+fn until_fitted(h: &mut Harness) {
+    for _ in 0..3000 {
+        h.frames(1);
+        if h.app.dialog.as_ref().is_some_and(|d| d.mesh_groups.is_settled()) {
+            return h.frames(3);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the groups are never fitted: {:?}", h.app.dialog.as_ref().map(|d| &d.mesh_groups));
+}
+
+fn face_groups(h: &Harness) -> &crate::dialogs_mesh_groups::Draft {
+    &h.app.dialog.as_ref().unwrap().mesh_groups
+}
+
+fn groups_mut(h: &mut Harness) -> &mut crate::dialogs_mesh_groups::Draft {
+    &mut h.app.dialog.as_mut().unwrap().mesh_groups
+}
+
+/// The mesh stays as it is shown while its groups are picked, split and joined; OK sends what the view showed, and
+/// Cancel leaves the design.
+#[test]
+fn convert_mesh_shows_and_changes_the_triangles_behind_each_face() {
+    let mut h = plate_with_face_groups();
+    let before = h.app.session.doc.to_json();
+    assert_eq!(face_groups(&h).states(), "FFFFFFFF", "six planes and two cylinders");
+    assert_eq!(h.app.preview.replaced.len(), 1, "the groups are drawn in the mesh's place");
+    // The top's group by a click on it; the triangle under the pointer alone.
+    groups_mut(&mut h).grow = 4;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    let top = face_groups(&h).selected.clone();
+    assert!(top.len() > 2, "{top:?}");
+    // Taking the same group out again leaves nothing.
+    groups_mut(&mut h).remove = 1;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    assert!(face_groups(&h).selected.is_empty());
+    groups_mut(&mut h).remove = 0;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    assert_eq!(face_groups(&h).selected, top);
+    // Left as facets, the other seven faces stay.
+    groups_mut(&mut h).makes = 6;
+    h.step(&json!({"click":{"handle":"mesh_groups_apply"}})).unwrap();
+    until_fitted(&mut h);
+    let states = face_groups(&h).states();
+    assert_eq!((states.matches('F').count(), states.matches('#').count()), (7, 1), "{states}");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing is saved before OK");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!((commands[0].0.as_str(), &commands[0].1["groups"]["edits"][0]["as"]), ("mesh.convert", &json!("facets")));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+}
+
+/// A placed copy of the mesh is picked where it stands, and its groups are those of the mesh it is a copy of.
+#[test]
+fn face_groups_of_a_placed_mesh_are_picked_where_it_stands() {
+    // A quarter turn about z and a shift: (x, y, z) goes to (100 − y, 50 + x, 7 + z).
+    let mut h = plate_placed(Some(json!([[0, -1, 0, 100], [1, 0, 0, 50], [0, 0, 1, 7]])));
+    let middle = h.app.preview.bounds.center();
+    assert!((middle - cad_values::Vec3::new(100.0, 50.0, 12.0)).len() < 1e-6, "drawn where it stands: {middle:?}");
+    groups_mut(&mut h).grow = 4;
+    h.app.fit_bounds(h.app.preview.bounds);
+    h.frames(3);
+    h.step(&json!({"click":{"world":[108,35,17]}})).unwrap();
+    let placed = face_groups(&h).selected.clone();
+    let mut h = plate_with_face_groups();
+    groups_mut(&mut h).grow = 4;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    assert_eq!(placed, face_groups(&h).selected);
+}
+
+/// Groups a surface cannot hold together are refused in the dialog, and those shown stay.
+#[test]
+fn convert_mesh_refuses_to_join_groups_over_a_sharp_edge() {
+    let mut h = plate_with_face_groups();
+    groups_mut(&mut h).grow = 1;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    assert_eq!(face_groups(&h).selected.len(), face_groups(&h).triangles(), "the whole mesh is connected");
+    h.step(&json!({"click":{"handle":"mesh_groups_apply"}})).unwrap();
+    until_fitted(&mut h);
+    assert!(face_groups(&h).refused.is_some());
+    assert_eq!(face_groups(&h).states(), "FFFFFFFF");
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1.get("groups").is_none());
+}
+
+/// A brush takes the triangles that show under it; through the part it takes those behind them too.
+#[test]
+fn a_window_takes_hidden_triangles_only_when_asked() {
+    let mut h = plate_with_face_groups();
+    (groups_mut(&mut h).by, groups_mut(&mut h).through) = (2, false);
+    let window = json!({"drag":[{"world":[-24,-16,12]},{"world":[24,16,-2]}],"steps":4});
+    h.step(&window).unwrap();
+    let shown = face_groups(&h).selected.clone();
+    assert!(!shown.is_empty());
+    (groups_mut(&mut h).by, groups_mut(&mut h).through) = (2, true);
+    h.step(&window).unwrap();
+    let all = face_groups(&h).selected.clone();
+    assert!(all.is_superset(&shown) && all.len() > shown.len(), "{} and {}", shown.len(), all.len());
+    h.frames(2);
+    assert!(face_groups(&h).hidden.is_some_and(|(_, hidden)| hidden > 0), "those not in sight are counted");
+}
+
+/// Editing a conversion shows the groups it was saved with, and OK keeps them.
+#[test]
+fn editing_a_conversion_brings_its_face_groups_back() {
+    let mut h = plate_with_face_groups();
+    groups_mut(&mut h).grow = 4;
+    h.step(&json!({"click":{"world":[-15,-8,10]}})).unwrap();
+    groups_mut(&mut h).makes = 6;
+    h.step(&json!({"click":{"handle":"mesh_groups_apply"}})).unwrap();
+    until_fitted(&mut h);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let groups = commands[0].1["groups"].clone();
+    h.app.dialog = None;
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::MeshConvert { .. })).unwrap().id;
+    let again = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let commands = apply_commands(&h.app, &again).unwrap();
+    assert_eq!((commands[0].0.as_str(), &commands[0].1["params"]["groups"]), ("timeline.redefine", &groups));
+    h.app.dialog = Some(again);
+    until_fitted(&mut h);
+    assert_eq!(face_groups(&h).states().matches('#').count(), 1);
+    h.app.dialog = None;
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
+}
+
 form_case!(axis_two_planes, "construct.axis.two_planes", []);
 form_case!(point_along_path, "construct.point.along_path", ["Position (0 to 1)"]);
 form_case!(angle_plane, "construct.plane.at_angle", ["Angle"]);

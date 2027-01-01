@@ -31,7 +31,7 @@ fn edits(param: &MeshGroupsParam, cmd: &str) -> Result<Vec<MeshGroupEdit>> {
         return Err(bad(cmd, format!("`groups` has {} edits, more than {MOST_EDITS}", param.edits.len())));
     }
     let edit = |e: &crate::schema::mesh::MeshGroupEditParam| MeshGroupEdit {
-        triangles: e.triangles.clone(),
+        runs: e.runs.clone(),
         wanted: match e.wanted {
             MeshGroupAsParam::Fit => MeshGroupAs::Fit,
             MeshGroupAsParam::Plane => MeshGroupAs::Plane,
@@ -169,7 +169,7 @@ fn selected(reading: &MeshReading, select: &MeshSelectParam, distance: Option<f6
         Some(MeshGrow::Group) => Some(Grow::Group),
     };
     let mut taken = vec![false; count];
-    for &[first, last] in &select.triangles {
+    for &[first, last] in &select.runs {
         if first > last || last as usize >= count {
             return Err(bad(cmd, format!("`select` names triangles {first} to {last}, and the mesh has {count}")));
         }
@@ -186,7 +186,7 @@ fn selected(reading: &MeshReading, select: &MeshSelectParam, distance: Option<f6
         }
     }
     let triangles: Vec<u32> = (0u32..).zip(&taken).filter(|(_, t)| **t).map(|(k, _)| k).collect();
-    let holds = |g: &FaceGroup| g.triangles.iter().any(|&t| taken.get(t as usize) == Some(&true));
+    let holds = |g: &FaceGroup| g.members.iter().any(|&t| taken.get(t as usize) == Some(&true));
     let groups = reading.groups().groups.iter().enumerate().filter(|(_, g)| holds(g)).map(|(k, _)| k).collect();
     Ok(MeshSelected { triangles: runs(&triangles), triangle_count: triangles.len(), groups })
 }
@@ -200,8 +200,8 @@ fn item(g: &FaceGroup) -> MeshGroupItem {
         Surface::Torus { axis, center, major, minor } => MeshGroupSurface::Torus { center, axis, major_radius: major, minor_radius: minor },
     });
     MeshGroupItem {
-        triangles: runs(&g.triangles),
-        triangle_count: g.triangles.len(),
+        triangles: runs(&g.members),
+        triangle_count: g.members.len(),
         state: match g.state {
             State::Fitted => MeshGroupState::Fitted,
             State::Faceted => MeshGroupState::Faceted,

@@ -1228,22 +1228,8 @@ pub(crate) fn reconstructed_primitives_tool(
     if groups.is_empty() {
         return mesh_faces_named(body, b"solidcraft-mesh-untessellate-v1", 1, 0, positions, triangles, tolerance);
     }
-    let prefix = format!("solidcraft-mesh-untessellate-groups-v1{}", groups_digest(groups));
+    let prefix = format!("solidcraft-mesh-untessellate-groups-v1{}", crate::mesh_reconstruct::groups_digest(groups));
     mesh_faces_named(body, prefix.as_bytes(), 1, 0, positions, triangles, tolerance)
-}
-
-/// Digest of face groups made by hand.
-pub(crate) fn groups_digest(groups: &[crate::MeshGroupEdit]) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hash = Sha256::new();
-    for group in groups {
-        hash.update([group.wanted as u8]);
-        hash.update((group.triangles.len() as u64).to_le_bytes());
-        for end in group.triangles.iter().flatten() {
-            hash.update(end.to_le_bytes());
-        }
-    }
-    format!("{:x}", hash.finalize())
 }
 
 /// Each face of a body rebuilt from a mesh named `mesh:<digest>:face:<k>`, the digest of the
@@ -1352,7 +1338,7 @@ impl MeshInputs {
         };
         hash.update([method, u8::from(repair)]);
         if !groups.is_empty() {
-            hash.update(groups_digest(groups));
+            hash.update(crate::mesh_reconstruct::groups_digest(groups));
         }
         // 64 bits of it: a piece's name lists the faces around it in a bounded length.
         Some(format!("{:x}", hash.finalize()).chars().take(16).collect())

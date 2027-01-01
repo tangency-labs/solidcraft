@@ -86,6 +86,15 @@ impl Analytic {
         }
     }
 
+    /// The one of `points` farthest from the surface, with its signed distance.
+    #[must_use]
+    pub fn farthest(&self, points: impl IntoIterator<Item = [f64; 3]>) -> Option<([f64; 3], f64)> {
+        points
+            .into_iter()
+            .map(|p| (p, self.signed_distance(p)))
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+    }
+
     /// The unit normal at (the point of the surface nearest) `q`.
     #[must_use]
     pub fn unit_normal(&self, q: [f64; 3]) -> [f64; 3] {

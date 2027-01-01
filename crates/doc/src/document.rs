@@ -590,7 +590,8 @@ pub enum MeshGroupAs {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeshGroupEdit {
     /// Triangle numbers, as runs of [first, last].
-    pub triangles: Vec<[u32; 2]>,
+    #[serde(rename = "triangles")]
+    pub runs: Vec<[u32; 2]>,
     #[serde(rename = "as")]
     pub wanted: MeshGroupAs,
 }

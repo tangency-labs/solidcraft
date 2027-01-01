@@ -2405,6 +2405,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             let notice = crate::i18n::tr_diagnostic(&grown.notice());
             render(host, [Field::warning("delete_face_grown", &notice)]);
         }
+        if matches!(d.kind, Kind::MeshConvert { .. }) {
+            crate::dialogs_mesh_groups::fields(host, app, d);
+        }
         return enter;
     }
     if crate::dialogs_move::several_destinations(d) {

@@ -43,7 +43,8 @@ pub struct MeshGroupEditParam {
     /// Triangle numbers, counted from 0, as runs of `[first, last]`. For one face they must hang
     /// together over edges.
     #[schemars(length(min = 1))]
-    pub triangles: Vec<[u32; 2]>,
+    #[serde(rename = "triangles")]
+    pub runs: Vec<[u32; 2]>,
     /// What they become. One face on a surface that is farther than the tolerance from their corners
     /// is refused, with how far off the nearest is and the sharpest angle between them.
     #[serde(rename = "as")]
@@ -86,7 +87,8 @@ pub enum MeshGrow {
 pub struct MeshSelectParam {
     /// Triangle numbers, counted from 0, as runs of `[first, last]`.
     #[schemars(length(min = 1))]
-    pub triangles: Vec<[u32; 2]>,
+    #[serde(rename = "triangles")]
+    pub runs: Vec<[u32; 2]>,
     /// Default: not at all.
     #[serde(default)]
     pub grow: Option<MeshGrow>,

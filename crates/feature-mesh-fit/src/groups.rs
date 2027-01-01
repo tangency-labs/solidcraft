@@ -36,7 +36,7 @@ pub enum Wanted {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     /// Triangle numbers of the mesh given, in any order.
-    pub triangles: Vec<u32>,
+    pub members: Vec<u32>,
     pub wanted: Wanted,
 }
 
@@ -66,7 +66,7 @@ pub struct Border {
 #[derive(Clone, Debug)]
 pub struct FaceGroup {
     /// Triangle numbers of the mesh given, ascending. Groups are in the order of their first one.
-    pub triangles: Vec<u32>,
+    pub members: Vec<u32>,
     /// The surface fitted to them, also where the solid does not keep it.
     pub surface: Option<Surface>,
     pub state: State,
@@ -239,7 +239,7 @@ const FACETS_BY_HAND: &str = "by hand: facets";
 /// Puts the triangles of `edit` in a group of their own.
 fn apply(mesh: &Mesh, painted: &mut Painted, edit: &Edit) -> Result<(), Error> {
     let mut chosen = BTreeSet::new();
-    for &t in &edit.triangles {
+    for &t in &edit.members {
         let at = usize::try_from(t).ok().filter(|t| *t < mesh.count).ok_or_else(|| format!("the mesh has no triangle {t}: it has {}", mesh.count))?;
         if !chosen.insert(at) {
             return Err(format!("triangle {t} is given twice").into());
@@ -250,7 +250,8 @@ fn apply(mesh: &Mesh, painted: &mut Painted, edit: &Edit) -> Result<(), Error> {
     if tris.is_empty() {
         return Err(String::from("a group needs at least one triangle with an area").into());
     }
-    let from: Vec<usize> = (0..painted.groups.len()).filter(|&g| painted.groups.get(g).is_some_and(|g| g.tris.iter().any(|t| chosen.contains(t)))).collect();
+    let from: Vec<usize> =
+        (0..painted.groups.len()).filter(|&g| painted.groups.get(g).is_some_and(|g| g.tris.iter().any(|t| chosen.contains(t)))).collect();
     let mut made = Group {
         id: 0,
         tris,
@@ -407,7 +408,7 @@ fn report(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Groups {
             let measured = off.groups.get(at).zip(surface).and_then(|(d, s)| {
                 let far = |t: usize| off.triangle.get(t).copied().unwrap_or(f64::NAN);
                 let worst = g.tris.iter().copied().max_by(|&a, &b| far(a).total_cmp(&far(b)).then(b.cmp(&a)))?;
-                let at = (0..3).map(|k| mesh.corner(worst, k)).max_by(|a, b| s.distance(*a).abs().total_cmp(&s.distance(*b).abs()))?;
+                let (at, _) = s.analytic().farthest((0..3).map(|k| mesh.corner(worst, k)))?;
                 let middles = refine::middle_off(&g.tris, mesh, &s);
                 Some(Deviation { max: d.max, rms: d.rms, triangle: u32::try_from(worst).ok()?, at, middles })
             });
@@ -425,7 +426,7 @@ fn report(mesh: &Mesh, painted: &Painted, brep: &Brep) -> Groups {
                 (false, _) => State::Unresolved,
             };
             Some(FaceGroup {
-                triangles: numbers(g.tris.iter().copied()),
+                members: numbers(g.tris.iter().copied()),
                 surface,
                 state,
                 edited: g.typed_by == BY_HAND || g.typed_by == FACETS_BY_HAND,
@@ -507,16 +508,18 @@ fn grown(mesh: &Mesh, groups: &Groups, seed: u32, by: Grow) -> Vec<u32> {
     };
     // Past the widest angle two triangles can turn by.
     const ANY: f64 = 181.0;
-    let own = groups.groups.iter().find(|g| g.triangles.binary_search(&seed).is_ok());
+    let own = groups.groups.iter().find(|g| g.members.binary_search(&seed).is_ok());
+    let limit = if let Grow::Tolerance(limit) = by { limit } else { 0.0 };
+    let holds = |t: usize, s: &Surface| s.analytic().farthest((0..3).map(|k| mesh.corner(t, k))).is_some_and(|(_, off)| off.abs() <= limit);
     match by {
         Grow::Connected => whole(ANY, &mut |_| true),
         Grow::Angle(limit) if limit.is_finite() => whole(limit, &mut |_| true),
         Grow::Angle(_) => vec![seed],
-        Grow::Tolerance(limit) => match own.and_then(|g| g.surface) {
-            Some(s) => whole(ANY, &mut |t| (0..3).all(|k| s.distance(mesh.corner(t, k)).abs() <= limit) && faces_along_coarse(&[t], mesh, &s)),
+        Grow::Tolerance(_) => match own.and_then(|g| g.surface) {
+            Some(s) => whole(ANY, &mut |t| holds(t, &s) && faces_along_coarse(&[t], mesh, &s)),
             None => vec![seed],
         },
-        Grow::Group => own.map_or_else(|| vec![seed], |g| g.triangles.clone()),
+        Grow::Group => own.map_or_else(|| vec![seed], |g| g.members.clone()),
     }
 }
 

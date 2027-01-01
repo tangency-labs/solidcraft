@@ -201,6 +201,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "drawing.scene",
     "drawing.view.snapshot",
     "model.mesh",
+    // Fits the faces of a mesh: seconds on a large scan.
+    "mesh.groups",
     "model.edges",
     "model.faces",
     "model.select",

@@ -843,6 +843,18 @@ impl PreviewState {
         self.apply(key, Ok(built));
     }
 
+    /// Whether the mesh face groups drawn under `key` are the preview.
+    pub(crate) fn shows_groups(&self, key: u64) -> bool {
+        self.active && self.shown_key == Some(key)
+    }
+
+    /// Show a mesh body's face groups, drawn in `scene`, in the place of the body `replaced`.
+    pub(crate) fn show_groups(&mut self, key: u64, scene: GpuScene, bounds: Aabb3, replaced: String, revision: u64) {
+        self.detach();
+        self.set_source(None, revision);
+        self.show(key, Ok(Built { bounds, replaced: vec![replaced], ..preview_scene(scene) }));
+    }
+
     /// The pose a completed preview shows: the joints it posed. A preview that poses no joint
     /// leaves no pose: what it shows is the design as it was.
     fn set_pose(&mut self, joints: Vec<solidcraft_engine::schema::joints::ReachedJoint>) {
@@ -1356,6 +1368,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
         app.preview.clear();
+        return;
+    }
+    // Convert Mesh's face groups are the preview while they are shown.
+    if crate::dialogs_mesh_groups::preview(app, ctx) {
         return;
     }
     if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {

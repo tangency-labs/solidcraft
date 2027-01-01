@@ -685,6 +685,9 @@ pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::
     if let Some(legend) = crate::surface_types_view::legend(app) {
         descriptions.push(("surface_types:legend", legend));
     }
+    if let Some(legend) = crate::dialogs_mesh_groups::legend(app) {
+        descriptions.push(("mesh_groups:legend", legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }
