@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use solidcore::Vec3;
 
 use super::edges::QUARTER_TURN;
-use super::size::{SizeAt, Turn};
+use super::size::{Rules, SizeAt, Turn};
 use spade::handles::FixedVertexHandle;
 use spade::{
     AngleLimit, ConstrainedDelaunayTriangulation, Intersection, LineIntersectionIterator, Point2, PositionInTriangulation, RefinementParameters,
@@ -67,6 +67,15 @@ pub(crate) struct Sag<'a> {
     /// off it by more than the tolerance though its middle does not ([`super::knots`]), on the mesh
     /// path.
     pub strays: Option<Strays<'a>>,
+    /// The box `tol` and `turn` hold in, and what holds outside it ([`Rules::at`]).
+    pub focus: Option<super::size::Focus>,
+}
+
+impl Sag<'_> {
+    /// The rules of the size of the triangles, as [`Rules`] by place.
+    fn rules(&self) -> Rules {
+        Rules { tol: self.tol, max_len: self.h, turn: self.turn, focus: self.focus }
+    }
 }
 
 /// What [`Sag::strays`] asks of a side: its ends' parameters and its ends in 3D, for the
@@ -1455,7 +1464,9 @@ fn refine_sag(
                 let uv = from(q);
                 (sag.eval)(uv[0], uv[1]).map_or(0.0, |(s, _)| s.dist(chord))
             };
-            let off = |q: Point2<f64>, chord: Vec3| gap(q, chord) > sag.tol;
+            let rules = sag.rules();
+            let off = |q: Point2<f64>, [x, y]: [Vec3; 2]| gap(q, (x + y) * 0.5) > rules.along(x, y).tol;
+            let Rules { tol, turn, .. } = rules.over([a, b, d]);
             let (middle, folds) = {
                 let uv = from(c);
                 match (sag.eval)(uv[0], uv[1]) {
@@ -1473,10 +1484,9 @@ fn refine_sag(
             // the surface under them is the far side of the cylinder, a diameter off. With a
             // tolerance under the diameter that sag split them; at or past it (a 16 mm chord on a
             // 16 mm rod, #26953) nothing did, and the face's triangles had no area.
-            if middle > sag.tol
+            if middle > tol
                 || folds
-                || sag
-                    .turn
+                || turn
                     .is_some_and(|t| t.exceeds(spread([na, nb, nd], face.adjacent_edges().map(|e| e.is_constraint_edge())), middle))
             {
                 // A triangle's centroid is inside it, but for a sliver whose corners lie on one line
@@ -1519,7 +1529,7 @@ fn refine_sag(
                 let m = Point2::new(0.5 * (p.x + q.x), 0.5 * (p.y + q.y));
                 let split = *edge_split.entry(ekey).or_insert_with(|| {
                     if pa.dist(pb) > LONG * super::size::local(sag.h, size_at, (pa + pb) * 0.5)
-                        || off(m, (pa + pb) * 0.5)
+                        || off(m, [pa, pb])
                     {
                         return Some(m);
                     }
@@ -1939,6 +1949,7 @@ mod tests {
                     turn: None,
                     scale: [2.0, 1.0],
                     strays: None,
+                    focus: None,
                 },
                 2000,
             ));
@@ -2255,6 +2266,7 @@ mod tests {
             turn: None,
             scale: [1.0, 1.0],
             strays: None,
+            focus: None,
         };
         let Some((extra, tris)) = triangulate(
             &b,

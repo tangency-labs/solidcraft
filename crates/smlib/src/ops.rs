@@ -73,7 +73,8 @@ pub enum Overflow {
     #[default]
     RollPast,
     /// As [`Overflow::KeepEdges`], and a concave round whose contact line leaves its face partway
-    /// across a sharp edge and comes back across it rolls on that edge between the two
+    /// across a sharp edge and comes back across it rolls on that edge between the two, or up to
+    /// the point where its face closes at the end of the picked edges
     /// ([`solidcore_ops::EdgeOverflow::RideEdges`], #16948).
     RideEdges,
 }
@@ -371,6 +372,12 @@ impl Brep {
     /// as [`solidcore_ops::boolean::right_at_every_point`] tells it.
     pub fn right_at_every_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<bool> {
         core::boolean::right_at_every_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
+    /// Whether a cylinder of one of `self` and `other` lies along a flat face of the other body,
+    /// sunk into it by a hair ([`solidcore_ops::boolean::has_sunk_cylinder`]).
+    pub fn has_sunk_cylinder(&self, other: &Brep) -> Result<bool> {
+        core::boolean::has_sunk_cylinder(self.core(), other.core())
     }
 
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
@@ -1031,27 +1038,33 @@ impl Brep {
     /// Hollow the solid as in [`Brep::shell`], opening the faces at the given indices in this
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
-        self.shell_faces_with_walls(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
+        self.shell_faces_noted(open, thickness, crate::ShellRules::Usual).map(|(made, _)| made)
     }
 
-    /// [`Brep::shell_faces`], with each place where a feature the shell left solid leaves the
-    /// wall thicker than asked (its faces cannot be offset by the wall): none for most shells. The
-    /// offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
+    /// [`Brep::shell_faces`], with what the shell made otherwise than asked: nothing for most
+    /// shells. The offset is made by `rules`; [`crate::ShellRules::TouchingWalls`] is for a shell the usual
     /// rules refused on a body with [`Brep::curved_wall_at_four_face_corner`].
-    pub fn shell_faces_with_walls(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, Vec<crate::ThickWall>)> {
-        let mut walls = Vec::new();
-        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, thick)| {
-            walls = thick;
+    pub fn shell_faces_noted(&self, open: &[usize], thickness: f64, rules: crate::ShellRules) -> Result<(Brep, crate::ShellNotes)> {
+        let mut notes = crate::ShellNotes::default();
+        let r = core::offset::shell_faces(self.core(), open, thickness, rules).map(|(made, said)| {
+            notes = said;
             Brep::made_core(made)
         });
         trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
-        r.map(|made| (made, walls))
+        r.map(|made| (made, notes))
     }
 
     /// Whether four faces or more meet at a corner of this body, one of them curved: only then can
     /// [`crate::ShellRules::TouchingWalls`] shell it otherwise than the usual rules.
     pub fn curved_wall_at_four_face_corner(&self) -> Result<bool> {
         core::offset::curved_wall_at_four_face_corner(self.core())
+    }
+
+    /// The flat faces that are parts of the ends opened by the faces at the given indices in this
+    /// body's face order, but are not among them, meeting them at corners only; and whether an
+    /// inward wall of `wall` can hold no lid over those parts, whatever way the shell is made.
+    pub fn rest_of_flat_ends(&self, open: &[usize], wall: f64) -> Result<(Vec<usize>, bool)> {
+        core::offset::rest_of_flat_ends(self.core(), open, wall)
     }
 
     /// The solid with the faces nearest to `faces` (each within `tolerance`) moved `distance`
@@ -1117,6 +1130,26 @@ impl Brep {
         let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
+    }
+
+    /// [`Brep::thicken`], or (`by_joints`) [`Brep::thicken_by_joints`], its offsets made by `rules`;
+    /// [`crate::ShellRules::TouchingWalls`] is for a sheet with
+    /// [`Brep::faces_touch_at_edge_end`] the usual rules gave no wall that stands.
+    pub fn thicken_with(&self, thickness: f64, symmetric: bool, by_joints: bool, rules: crate::ShellRules) -> Result<Brep> {
+        let r = core::offset::thicken_with(self.core(), thickness, symmetric, by_joints, rules).map(Brep::made_core);
+        trace::made(
+            "thicken_with",
+            &[self],
+            &r,
+            || json!({"thickness": thickness, "symmetric": symmetric, "by_joints": by_joints, "touching_walls": rules == crate::ShellRules::TouchingWalls}),
+        );
+        r
+    }
+
+    /// Whether two faces touch at an end of an edge they meet sharply along: only then can
+    /// [`crate::ShellRules::TouchingWalls`] thicken this sheet otherwise than the usual rules.
+    pub fn faces_touch_at_edge_end(&self) -> Result<bool> {
+        core::offset::faces_touch_at_edge_end(self.core())
     }
 
     /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.

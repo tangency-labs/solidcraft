@@ -1,6 +1,6 @@
 //! An export's provenance stamp (owner request 2026-12-04): what design, and which version of it,
-//! a drawing PDF, SVG or PNG or a STEP file was made from, so the file can be checked against the
-//! design later (`file.verify_export`).
+//! a drawing PDF, SVG or PNG, a STEP file or an OBJ mesh was made from, so the file can be checked
+//! against the design later (`file.verify_export`).
 //!
 //! - **What it says:** the design's name, the drawing revision, the design's content fingerprint
 //!   ([`crate::design_content_sha256`]: SHA-256 of its document and every authoritative part, the
@@ -9,8 +9,9 @@
 //!   the SolidCraft version. Every digest is lowercase hex.
 //! - **Where:** a PDF carries it as an XMP packet (ISO 16684-1) in the catalog's `Metadata` stream
 //!   and as Info dictionary entries; an SVG in its `<metadata>`; a STEP file as extra
-//!   `FILE_DESCRIPTION` strings (ISO 10303-21 allows a list), each `solidcraft:<key>=<value>`. A
-//!   PNG carries only the visible line. All of them are read back by [`read`].
+//!   `FILE_DESCRIPTION` strings (ISO 10303-21 allows a list), each `solidcraft:<key>=<value>`; an
+//!   OBJ file as leading `# solidcraft:<key>=<value>` comment lines. A PNG carries only the
+//!   visible line. All of them are read back by [`read`].
 //! - **What it is not:** a signature of the export. Anyone can edit the stamp; a check compares
 //!   the stamped fingerprint with the design's own, and the design's signature says who signed
 //!   that content. Nothing is fetched or sent anywhere, and the design itself is never embedded.
@@ -27,6 +28,8 @@ const MAX_TEXT_CHARS: usize = 120;
 pub const MAX_STAMPED_BYTES: usize = 512 << 20;
 /// How far into a STEP file its header may run before the stamp is no longer looked for.
 const STEP_HEADER_BYTES: usize = 64 << 10;
+/// How far into an OBJ file its leading comments and records are checked when recognising an OBJ.
+const OBJ_HEADER_BYTES: usize = 64 << 10;
 
 /// What an export was made from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,6 +192,20 @@ impl ExportStamp {
         }
         out.push_str(&step[close..]);
         Ok(out)
+    }
+
+    /// `obj` with the stamp written as `# solidcraft:<key>=<value>` comment lines at its head.
+    /// Control characters in any value are replaced with spaces so a stamp entry is always one
+    /// comment line.
+    #[must_use]
+    pub fn into_obj(&self, obj: &str) -> String {
+        let mut out = String::with_capacity(obj.len() + 512);
+        for (key, value) in self.entries() {
+            let clean: String = value.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let _ = writeln!(out, "# solidcraft:{key}={clean}");
+        }
+        out.push_str(obj);
+        out
     }
 }
 
@@ -358,6 +375,7 @@ pub enum StampedKind {
     Pdf,
     Svg,
     Step,
+    Obj,
 }
 
 impl StampedKind {
@@ -366,12 +384,13 @@ impl StampedKind {
             StampedKind::Pdf => "pdf",
             StampedKind::Svg => "svg",
             StampedKind::Step => "step",
+            StampedKind::Obj => "obj",
         }
     }
 }
 
 /// The stamp an exported file carries: its kind, and the stamp when it has one. None for a file
-/// that is no PDF, SVG or STEP file.
+/// that is no PDF, SVG, STEP or OBJ file.
 pub fn read(bytes: &[u8]) -> Option<(StampedKind, Option<ExportStamp>)> {
     if bytes.starts_with(b"%PDF-") {
         let packet = find(bytes, b"<?xpacket begin").and_then(|start| find(&bytes[start..], b"<?xpacket end").map(|end| &bytes[start..start + end]));
@@ -384,13 +403,72 @@ pub fn read(bytes: &[u8]) -> Option<(StampedKind, Option<ExportStamp>)> {
             text.find("FILE_DESCRIPTION((").and_then(|at| strings(&text[at + "FILE_DESCRIPTION((".len()..])).map(|(list, _)| from_step(&list));
         return Some((StampedKind::Step, found.flatten()));
     }
-    let head = &bytes[..bytes.len().min(4096)];
-    if find(head, b"<svg").is_some() {
+    let head = crate::without_byte_order_mark(&bytes[..bytes.len().min(4096)]);
+    if head.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') && find(head, b"<svg").is_some() {
         let text = String::from_utf8_lossy(bytes);
         let block = text.find("<metadata>").and_then(|start| text[start..].find("</metadata>").map(|end| &text[start..start + end]));
         return Some((StampedKind::Svg, block.and_then(from_elements)));
     }
-    None
+    read_obj(bytes).map(|stamp| (StampedKind::Obj, stamp))
+}
+
+fn read_obj(bytes: &[u8]) -> Option<Option<ExportStamp>> {
+    let raw = crate::without_byte_order_mark(bytes);
+    let window = if raw.len() <= OBJ_HEADER_BYTES {
+        raw
+    } else {
+        let slice = &raw[..OBJ_HEADER_BYTES];
+        let nl = slice.iter().rposition(|b| *b == b'\n')?;
+        &slice[..=nl]
+    };
+    if window.is_empty() || window.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(window).ok()?;
+    let mut stamp = ExportStamp::default();
+    let mut saw_record = false;
+    let mut continuing = false;
+    for line in crate::text_lines(text) {
+        if continuing {
+            let code = line.split('#').next().unwrap_or("").trim_end();
+            continuing = code.ends_with('\\');
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(comment) = trimmed.strip_prefix('#') {
+            if !saw_record
+                && let Some((key, value)) = comment.trim_start().strip_prefix("solidcraft:").and_then(|rest| rest.split_once('='))
+                && KEYS.contains(&key)
+            {
+                stamp.set(key, value.to_owned());
+            }
+            continue;
+        }
+        let code = trimmed.split('#').next().unwrap_or("").trim_end();
+        let kw = code.split_whitespace().next()?;
+        let has_args = code.len() > kw.len();
+        match (kw, has_args) {
+            (
+                "v" | "vt" | "vn" | "vp" | "f" | "l" | "p" | "s" | "mg" | "usemtl" | "mtllib" | "cstype" | "deg" | "bmat" | "step" | "curv" | "curv2"
+                | "surf" | "parm" | "trim" | "hole" | "scrv" | "sp" | "con" | "bevel" | "c_interp" | "d_interp" | "lod" | "shadow_obj" | "trace_obj"
+                | "ctech" | "stech" | "call" | "csh",
+                true,
+            )
+            | ("g" | "o", _) => {
+                saw_record = true;
+            }
+            ("end", false) => {}
+            _ => return None,
+        }
+        continuing = matches!(kw, "v" | "vn" | "vt" | "vp" | "f" | "l" | "p") && code.ends_with('\\');
+    }
+    if !saw_record {
+        return None;
+    }
+    Some((!stamp.design_hash.is_empty()).then_some(stamp))
 }
 
 fn from_elements(text: &str) -> Option<ExportStamp> {
@@ -562,5 +640,31 @@ mod tests {
         let info = stamp().info();
         assert!(info.iter().any(|(key, value)| key == "SolidCraftDesignHash" && value == &stamp().design_hash));
         assert!(info.iter().any(|(key, _)| key == "SolidCraftSignerFingerprint"));
+    }
+
+    #[test]
+    fn obj_comments_read_back_sanitize_newlines_and_reject_non_obj_files() {
+        let obj = "# SolidCraft OBJ export (m)\nv 0 0 0\nv 0.1 0 0\nv 0 0.2 0\ng inlet\nf 1 2 3\n";
+        let stamped = stamp().into_obj(obj);
+        assert_eq!(read(stamped.as_bytes()), Some((StampedKind::Obj, Some(stamp()))));
+        assert_eq!(read(obj.as_bytes()), Some((StampedKind::Obj, None)));
+
+        let mut injected = stamp();
+        injected.design = "Manifold\nv 9 9 9\nf 1 1 1".into();
+        let safe = injected.into_obj(obj);
+        assert!(!safe.contains("\nv 9 9 9"), "{safe}");
+        let (_, parsed) = read(safe.as_bytes()).expect("recognised as OBJ");
+        assert_eq!(parsed.expect("stamped").design, "Manifold v 9 9 9 f 1 1 1");
+
+        let mut svg_named = stamp();
+        svg_named.design = "Panel <svg> frame".into();
+        let svg_in_comment = svg_named.into_obj(obj);
+        assert_eq!(read(svg_in_comment.as_bytes()), Some((StampedKind::Obj, Some(svg_named))));
+
+        // Non-OBJ text and binary payloads are never misclassified as OBJ.
+        assert_eq!(read(b"# solidcraft:design-hash=0123456789abcdef\n# comment only\n"), None);
+        assert_eq!(read(b"solid Box\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n    endloop\n  endfacet\nendsolid Box\n"), None);
+        assert_eq!(read(b"ply\nformat ascii 1.0\nelement vertex 3\nend_header\n"), None);
+        assert_eq!(read(b"v 0 0 0\0f 1 2 3\n"), None);
     }
 }

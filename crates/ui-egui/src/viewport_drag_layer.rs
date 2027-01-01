@@ -155,7 +155,7 @@ fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
     if let Some(now_boxes) = moved_boxes(&boxes, &moved) {
         super::known_body_bounds(app, &now, now_boxes);
     }
-    let key = layer_key(&from, &moved.moving);
+    let key = layer_key(app, &from, &moved.moving);
     let statics = before.filter(|l| l.key == key).and_then(|l| l.statics);
     Some(DragLayer { from, shown: now, boxes, moving: moved.moving, key, delta: moved.delta, statics })
 }
@@ -240,12 +240,36 @@ fn same_move(a: &Mat, b: &Mat) -> bool {
     a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= SAME_MOVE)
 }
 
-fn layer_key(from: &SceneWorld, moving: &[bool]) -> u64 {
+fn layer_key(app: &SolveApp, from: &SceneWorld, moving: &[bool]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     from.base.hash(&mut h);
+    super::lod_generation(app).hash(&mut h);
     (Arc::as_ptr(&from.world) as usize).hash(&mut h);
     moving.hash(&mut h);
     h.finish()
+}
+
+/// What a drag drawn as a layer is drawn from: the world and boxes its scenes are built from, and the
+/// places in it of the bodies it draws moved.
+pub(super) struct DrawnFrom {
+    pub world: Arc<ModelState>,
+    pub boxes: Arc<Vec<(String, Aabb3)>>,
+    pub moved: std::collections::HashSet<usize>,
+}
+
+/// [`DrawnFrom`] of the drag under way, when a layer draws it.
+pub(super) fn drawn_from(app: &SolveApp) -> Option<DrawnFrom> {
+    let layer = app.viewport.drag.as_ref()?;
+    let moved = layer.moving.iter().enumerate().filter_map(|(i, m)| m.then_some(i)).collect();
+    Some(DrawnFrom { world: layer.from.world.clone(), boxes: layer.boxes.clone(), moved })
+}
+
+/// A body is drawn at another step than the layer was built with: its scenes are built again.
+pub(super) fn refinement_changed(app: &mut SolveApp) {
+    let Some(mut layer) = app.viewport.drag.take() else { return };
+    layer.key = layer_key(app, &layer.from, &layer.moving);
+    layer.statics = None;
+    app.viewport.drag = Some(layer);
 }
 
 /// This frame's model scene and moving layer, for a drag drawn as a layer: its scenes are built
@@ -387,6 +411,52 @@ mod tests {
             .filter_map(|v| v.get(..4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])))
             .collect();
         assert!(xs.iter().all(|x| *x > 23.9), "lit where the drag put it: {xs:?}");
+    }
+
+    /// A dragged body drawn from a plan that is fine in one box alone leaves that box as it moves: the
+    /// layer draws it at the chosen level (#42225 review), built again once, and the steps after build
+    /// nothing. A drag that found every body at the chosen level builds its layer once, as before.
+    #[test]
+    fn a_dragged_body_is_not_drawn_from_a_plan_of_one_part() {
+        let q = solidcraft_engine::doc::display_quality::DisplayQuality::Fine;
+        for part_only in [true, false] {
+            let (s, dragged) = two_parts();
+            let mut app = SolveApp::new(s, crate::Services::default());
+            app.preferences.display_quality = "fine".into();
+            with_gpu(&mut app);
+            let _ = super::super::build_scene(&app);
+            whole_scene_built(&mut app);
+            let before = app.session.world_state().unwrap();
+            let base = app.session.doc.occurrences.iter().find(|o| o.id == dragged).map(|o| o.transform).unwrap();
+            let (mut keys, mut built) = (Vec::new(), Vec::new());
+            for step in 1..4 {
+                let by = json!({"occurrence": dragged, "base_transform": base, "translate": [f64::from(step), 0, 0], "capture": false});
+                app.run("occurrence.move", by).unwrap();
+                assert!(follow(&mut app), "step {step}: drawn as a layer");
+                if step == 1 && part_only {
+                    // The plan it was drawn from before the drag, and the layer with it.
+                    let body = before.bodies.iter().find(|b| dragged_names(&app).contains(b.name.as_str())).unwrap();
+                    let corner = body.mesh_bounds();
+                    app.viewport
+                        .lod
+                        .lock()
+                        .unwrap()
+                        .force_part(body, &Aabb3 { min: corner.min, max: corner.min + cad_values::Vec3::new(1.0, 1.0, 1.0) });
+                    assert_eq!(app.viewport.lod.lock().unwrap().coarser_rests(q).len(), 1);
+                }
+                let moving = scenes(&mut app).unwrap();
+                let _ = moving.slot.lock().unwrap().take();
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+                let proj = super::super::projection(&app, rect);
+                super::super::leave_coarser_rests(&mut app, &proj, rect, q);
+                assert!(app.viewport.lod.lock().unwrap().coarser_rests(q).is_empty(), "step {step}: no plan of a part is left");
+                let moving = scenes(&mut app).unwrap();
+                built.push(moving.slot.lock().unwrap().take().is_some());
+                keys.push(moving.key);
+            }
+            assert_eq!(built, [part_only, false, false], "built again once, for the step it left");
+            assert!(keys[0] == keys[1] && keys[1] == keys[2], "{keys:?}");
+        }
     }
 
     /// While the triad drags a component drawn as a layer, the pointer picks nothing; "Highlight

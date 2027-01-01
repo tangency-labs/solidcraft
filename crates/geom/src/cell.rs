@@ -423,6 +423,20 @@ pub fn value_box(cell: Aabb2, label_cap_mm: Option<f64>) -> Aabb2 {
 /// under it. The box lies within the paper's coordinates ([`MAX_COORDINATE_MM`]), so the anchor is
 /// always finite.
 pub fn place_lines(value_box: Aabb2, lines: usize, cap_mm: f64, pitch_mm: f64, align: HAlign, wrap: bool) -> Result<(Vec2, Option<Warning>)> {
+    place_lines_over(value_box, lines, cap_mm, pitch_mm, align, wrap, PADDING_MM)
+}
+
+/// [`place_lines`] where `below_mm` of padding is under the box, not [`PADDING_MM`]: a sheet table has
+/// its own ([`crate::table::Table::padding_vertical_mm`]).
+pub(crate) fn place_lines_over(
+    value_box: Aabb2,
+    lines: usize,
+    cap_mm: f64,
+    pitch_mm: f64,
+    align: HAlign,
+    wrap: bool,
+    below_mm: f64,
+) -> Result<(Vec2, Option<Warning>)> {
     let Aabb2 { min, max } = value_box;
     let on_paper = [min.x, min.y, max.x, max.y].into_iter().all(|v| v.abs() <= MAX_COORDINATE_MM);
     require(on_paper && min.x <= max.x && min.y <= max.y, "a value box is not inside out and lies within the paper's coordinates")?;
@@ -435,7 +449,7 @@ pub fn place_lines(value_box: Aabb2, lines: usize, cap_mm: f64, pitch_mm: f64, a
     let y = if lines == 1 && !wrap { value_box.center().y - cap_mm / 2.0 } else { max.y - cap_mm };
     let last = y - lines.saturating_sub(1) as f64 * pitch_mm;
     // How far above the box's bottom the last baseline must be for its descenders to stay in the padding.
-    let reach = (cap_mm * DESCENDER_OF_CAP - PADDING_MM).max(0.0);
+    let reach = (cap_mm * DESCENDER_OF_CAP - below_mm).max(0.0);
     let overflows = lines > 0 && last - reach < min.y - EPS;
     Ok((Vec2::new(x, y), overflows.then_some(Warning::Height)))
 }

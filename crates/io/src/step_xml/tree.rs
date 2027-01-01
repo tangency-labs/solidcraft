@@ -236,8 +236,8 @@ impl Tree {
                     return Err(Error::Syntax { at, why: "there is more after the end of the file's root element".into() });
                 };
                 let name = std::str::from_utf8(element.local_name().into_inner()).unwrap_or_default();
-                let kept = match &inspection {
-                    Some(binding) => Some(binding.element(&element, at)?),
+                let kept = match &mut inspection {
+                    Some(binding) => Some(binding.element(&element, at, open.len())?),
                     None => KEPT.binary_search(&name).ok().and_then(|i| KEPT.get(i)).copied(),
                 };
                 match kept {
@@ -458,7 +458,7 @@ pub(super) fn count(kinds: &mut BTreeMap<String, usize>, kind: &str) {
 /// prefix of its value left out, another by its name without a prefix.
 pub(super) fn attributes(e: &BytesStart, at: u64, mut take: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
     raw_attributes(e, at, |key, value| match key.split_once(':') {
-        Some((_, "type")) => take("xsi:type", value.rsplit(':').next().unwrap_or_default()),
+        Some((prefix, "type")) if prefix != "xmlns" => take("xsi:type", value.rsplit(':').next().unwrap_or_default()),
         _ => take(key, value),
     })
 }

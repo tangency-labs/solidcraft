@@ -21,6 +21,6 @@
     "plugin_error.memory_most_stopped": "此插件所需内存超过 {allowed} MiB，这是任何插件可用的上限，任何设置或请求都无法提高。请尝试较小的文件或其他插件，或告知插件作者。"
   },
   "fr": {
-    "plugin_error.memory_most_stopped": "Ce module complémentaire a eu besoin de plus de {allowed} Mio de mémoire, le maximum pour tout module complémentaire ; aucun réglage ni aucune demande ne peut l’augmenter. Essayez un fichier plus petit ou un autre module complémentaire, ou prévenez son auteur."
+    "plugin_error.memory_most_stopped": "Ce plugin a eu besoin de plus de {allowed} Mio de mémoire, le maximum pour tout plugin. Aucun réglage ni aucune demande ne permet d’augmenter cette limite. Essayez un fichier plus petit ou un autre plugin, ou prévenez son auteur."
   }
 }

@@ -94,7 +94,8 @@ pub fn written_face_surface(
 /// puts in an offset face's place). Where no certificate is made (an offset of an offset, a base
 /// with no B-spline form, a pole) and for every other kind, `SmSurface::ApproximateSurface`
 /// fits it to `tol`, splitting its spans up to 5 times and checking it at sampled points only;
-/// its failure to reach `tol` fails the export, as does no surface, which would leave the arrays
+/// its failure to reach `tol` (twice `tol` along a knot where the surface steps, the face's own
+/// tolerance) fails the export, as does no surface, which would leave the arrays
 /// without this face's NURBS: the face's tolerance in the record cannot be raised to cover a
 /// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
 /// face is not where it says.

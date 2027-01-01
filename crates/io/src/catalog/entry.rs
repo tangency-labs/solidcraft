@@ -54,6 +54,9 @@ pub struct LibraryLook {
 }
 impl LibraryLook {
     pub fn from_look(look: &Look) -> Result<Self> {
+        if look.emissive.is_some() {
+            return Err(invalid(format!("the appearance `{}` glows, which a library cannot hold; take its glow away first", look.name)));
+        }
         let out = Self::of(look);
         out.validate()?;
         Ok(out)
@@ -63,7 +66,7 @@ impl LibraryLook {
         Self { name: look.name.clone(), color: look.color, opacity: look.opacity, pbr: look.pbr }
     }
     pub fn to_look(&self) -> Look {
-        Look { name: self.name.clone(), color: self.color, opacity: self.opacity, pbr: self.pbr, origin: None }
+        Look { name: self.name.clone(), color: self.color, opacity: self.opacity, pbr: self.pbr, emissive: None, origin: None }
     }
     fn validate(&self) -> Result<()> {
         if !text(&self.name, 128) || !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) {

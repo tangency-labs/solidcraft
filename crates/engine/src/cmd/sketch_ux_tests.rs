@@ -102,6 +102,70 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
 }
 
+/// #44833: two nearly parallel lines cross far below their ends. The angle's label stays where it
+/// was put when the value changes, as the dimension is made and later by its parameter, though the
+/// crossing runs far away.
+#[test]
+fn an_angles_label_stays_in_place_while_its_lines_crossing_runs_away() {
+    use cad_values::Vec2;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 60]], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [30, 60]], "connect": false}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1"]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["l2.start"]}));
+    // Where the label is drawn, and the lines' crossing.
+    let label = |s: &Session| {
+        let sk = sketch(s);
+        let c = sk.constraints.iter().find(|c| c.kind.is_dimension()).cloned().expect("dimension");
+        let f = solidcraft_sketch::dim_frame_at(&sk, &c.kind, c.text).expect("frame");
+        let DimFrame::Angular { vertex, .. } = f else { panic!("{f:?}") };
+        (dim_layout(&f, c.text, 0.1, Vec2::ZERO).text, vertex)
+    };
+    let at = Vec2::new(8.0, -12.0);
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["l1", "l2"], "type": "angle", "value": 6, "text_at": [at.x, at.y]}));
+    let (text, vertex) = label(&s);
+    assert!(text.dist(at) < 1e-6, "made at another value: {text:?}");
+    assert!(vertex.y < -150.0, "{vertex:?}");
+    let param = d["param"].as_str().expect("a driving dimension").to_string();
+    for angle in ["1 deg", "0.2 deg", "9 deg"] {
+        run(&mut s, "parameters.change", json!({"name": param, "expression": angle}));
+        let (text, vertex) = label(&s);
+        assert!(text.dist(at) < 1e-6, "{angle}: {text:?}, the lines cross at {vertex:?}");
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(label(&s).0.dist(at) < 1e-6);
+}
+
+/// An edge a line follows moved, and with it that line, before the solve: the label is taken from the
+/// lines as they are stored, so it stays beside them though the solve moves nothing (#44833).
+#[test]
+fn an_angles_label_stays_when_a_linked_line_moved_before_the_solve() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::ConstraintKind;
+    let mut stored = Sketch::new();
+    let a = stored.add_line(Vec2::ZERO, Vec2::new(10.0, 0.0), None, None, None).unwrap();
+    let b = stored.add_line(Vec2::new(0.0, 10.0), Vec2::new(10.0, 11.0), None, None, None).unwrap();
+    for p in &mut stored.points {
+        p.fixed = true;
+    }
+    stored.add_constraint(ConstraintKind::Angle { a, b, value: 0.1, flip: false }, None).unwrap();
+    stored.constraints[0].driven = true;
+    let vertex = |sk: &Sketch| {
+        let Some(DimFrame::Angular { vertex, .. }) = dim_frame(sk, &sk.constraints[0].kind) else { panic!("no frame") };
+        vertex
+    };
+    stored.constraints[0].text = Some(Vec2::new(5.0, 5.0) - vertex(&stored));
+    let mut sk = stored.clone();
+    let CurveKind::Line { a: b0, b: b1 } = sk.curves[b].kind else { panic!() };
+    for p in [b0, b1] {
+        sk.points[p].pos.y += 10.0;
+    }
+    Session::default().doc.solve_sketch(&Default::default(), &mut sk, &stored.driving_values(), Some(&stored)).unwrap();
+    assert!(vertex(&sk).dist(vertex(&stored)) > 50.0, "the crossing ran away");
+    let at = vertex(&sk) + sk.constraints[0].text.unwrap();
+    assert!(at.dist(Vec2::new(5.0, 5.0)) < 1e-6, "{at:?}");
+}
+
 /// Two lines that meet at a corner divide the plane around it into four sectors (the lines
 /// taken as extended past their ends): the text placed in one dimensions that sector's angle,
 /// and the arc is drawn there, in either of the two sectors past the corner that measure the
@@ -1390,6 +1454,41 @@ fn a_dragged_arc_end_never_wraps_through_its_start() {
     eprintln!("free arc, CCW 30° calls: sweeps {log:.1?}");
     assert!(log.windows(2).all(|w| w[1] >= w[0] - 1e-9) && log.iter().all(|&x| x < 360.0), "CCW calls: {log:?}");
     assert!(log.last().is_some_and(|&x| x > 330.0), "CCW calls: {log:?}");
+}
+
+/// #39568: a drag step that would wrap an arc is undone together with what the driven angle
+/// between the arc's radii read there. The end goes 70° on along the chord, in 5 steps of at most
+/// a quarter of the radius. From 330° the second ends at atan2(-0.43, 8.26) = -3.0°, a sweep of
+/// 357.0°, and the third would end at atan2(1.86, 8.06) = 13.0°, past the start: the drag stops at
+/// 357.0°. An angle left at the undone 13.0° would count as one below half a turn, so the next
+/// solve would swap its lines and read 3.0°. From 30° it is the same turned over: 3.0° stays, and
+/// the undone step reads 347.0°.
+#[test]
+fn a_driven_angle_stays_as_it_was_when_a_drag_undoes_a_step() {
+    for (sweep, to, stops) in [(330.0, 400.0, 357.0), (30.0, -40.0, 3.0)] {
+        let mut s = free_arc(sweep);
+        for (line, end) in [("la", "a1.start"), ("lb", "a1.end")] {
+            let at = pt(&s, end);
+            run(&mut s, "sketch.line", json!({"points": [[50, 50], [at.x, at.y]], "ids": [line], "connect": false}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "a1.center", "b": format!("{line}.start")}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": end, "b": format!("{line}.end")}));
+        }
+        let id = s.active_sketch.unwrap();
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        let lines = (sk.curve_index("la").unwrap(), sk.curve_index("lb").unwrap());
+        let angle = solidcraft_sketch::ConstraintKind::Angle { a: lines.0, b: lines.1, value: f64::to_radians(sweep), flip: false };
+        let k = sk.add_constraint(angle, None).unwrap();
+        sk.constraints.iter_mut().find(|c| c.id == k).unwrap().driven = true;
+        s.refresh();
+        drag(&mut s, "a1.end", on_arc(sweep), on_arc(to));
+        let left = sweep_deg(&s, "a1");
+        assert!((left - stops).abs() < 0.1, "from {sweep}°: the drag stops at {left}°");
+        let sk = sketch(&s);
+        let kind = &sk.constraints.iter().find(|c| c.id == k).unwrap().kind;
+        let solidcraft_sketch::ConstraintKind::Angle { a, b, value, .. } = *kind else { panic!("{kind:?}") };
+        assert_eq!((a, b), lines, "from {sweep}°: its lines keep their order");
+        assert!((value.to_degrees() - left).abs() < 1e-6, "from {sweep}°: it reads {}° on a sweep of {left}°", value.to_degrees());
+    }
 }
 
 /// A fillet (radius 5, tangent to both legs) whose second leg is dragged round the corner

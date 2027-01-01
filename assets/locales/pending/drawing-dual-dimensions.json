@@ -64,7 +64,7 @@
     "ui.drawing_settings.second_unit_help": "第二个值由测得的长度换算，而不是由取整后的第一个值换算。角度不显示。"
   },
   "fr": {
-    "ui.drawing_panel.as_drawing": "Comme le dessin",
+    "ui.drawing_panel.as_drawing": "Comme le plan",
     "ui.drawing_panel.second_unit": "Seconde unité",
     "ui.drawing_panel.second_unit_after": "Après",
     "ui.drawing_panel.second_unit_below": "Dessous",
