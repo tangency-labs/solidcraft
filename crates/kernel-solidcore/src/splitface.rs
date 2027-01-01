@@ -1394,6 +1394,12 @@ pub(crate) fn split_if_crossed_as_it_is(body: &Body, faces: &[usize], tool: &Spl
     split_or_none(body, faces, tool, Continued::AsItIs).map(|s| s.map(|(b, map, _)| (b, map)))
 }
 
+/// [`split_if_crossed_as_it_is`], with why nothing is cut where nothing is: for a question asked of
+/// the face as it is (Mutual Trim's probes of a sheet of several surfaces).
+pub(crate) fn split_as_it_is_or_why(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<std::result::Result<Body, Uncut>> {
+    Ok(split_or_why(body, faces, tool, Continued::AsItIs)?.map(|(split, _, _)| split))
+}
+
 /// [`split_if_crossed`], with for each listed face how many faces it became besides itself (0:
 /// the tool missed it).
 pub(crate) fn split_counted_if_crossed(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {

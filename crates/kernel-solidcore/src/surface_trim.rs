@@ -1258,7 +1258,11 @@ pub fn mutual_trim_part(
             return Ok((acted(part, &on_tool, met, keep, extend, "first")?, false, Vec::new()));
         }
     } else {
-        match meet(part, tool, one, keep, "first")? {
+        let met = match meet(part, tool, one, keep, "first") {
+            Err(KernelError::Invalid(_)) if !one && only_touched(part, tool)? => Meet::Ends,
+            met => met?,
+        };
+        match met {
             Meet::Cut(cut) => return Ok((*cut, false, Vec::new())),
             Meet::Ends => return Ok((whole(part), false, Vec::new())),
             Meet::Reaches | Meet::Short => {}
@@ -1600,6 +1604,25 @@ fn miss(x: &Body, other: &Body, one: bool) -> Result<Miss> {
     })
 }
 
+/// Whether each face of `sheet` that comes to `x` only touches it along a line, as it stands: such
+/// a sheet parts nothing of `x`.
+fn only_touched(x: &Body, sheet: &Body) -> Result<bool> {
+    let all: Vec<usize> = (0..x.face_count()).collect();
+    let touch = touch_of(x);
+    let mut any = false;
+    for (face, (gap, _)) in gaps(x, sheet)?.into_iter().enumerate() {
+        if gap > touch {
+            continue;
+        }
+        match crate::splitface::split_as_it_is_or_why(x, &all, &SplitTool::Face { body: sheet, face }) {
+            Ok(Err(Uncut::OnlyTouches)) => any = true,
+            Ok(_) | Err(KernelError::Invalid(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(any)
+}
+
 /// For each face of `sheet`, its exact distance from `x`, and the point of `x` nearest it.
 fn gaps(x: &Body, sheet: &Body) -> Result<Vec<(f64, Vec3)>> {
     let own: Vec<usize> = (0..x.face_count()).collect();
@@ -1715,7 +1738,8 @@ fn trimmed(
 /// short of the other is grown up to it first, and the other is then cut by it as grown (a
 /// B-spline grown is no longer the surface it was, so the other is cut where the grown one
 /// actually crosses it), grown on at every other side the other is cut along
-/// ([`every_short_side`]). Two that both reach are each cut by the other as it is. An extended
+/// ([`every_short_side`]). Two that both reach are each cut by the other as it is, and refused where
+/// neither is, and one only touches the other along a line. An extended
 /// face is the face it was ([`crate::extend_surface`]), so the grown surface is still one face.
 fn mutual_trim_faces(
     a: &Body,
@@ -1752,6 +1776,14 @@ fn mutual_trim_faces(
         let (gb, ta, further) =
             every_short_side(b, &gb, &Target { one: true, tool: &on_b, sheet: a }, a, ta, Some(&recut), second.sides(sides), "second")?;
         return Ok((ta, gb, further.into_iter().collect()));
+    }
+    if matches!((&ra, &rb), (Relation::Ends, Relation::Ends)) {
+        let touched = |x: &Body, tool: &SplitTool| -> Result<bool> {
+            Ok(matches!(crate::splitface::split_apart_or_why(x, &[0], tool, None)?, Err(Uncut::OnlyTouches)))
+        };
+        if touched(a, &on_a)? || touched(b, &on_b)? {
+            return Err(KernelError::Invalid("the two surfaces only touch, so neither cuts the other: they are left as they were".into()));
+        }
     }
     Ok((acted(a, &on_a, ra, keep_a, extend, "first")?, acted(b, &on_b, rb, keep_b, second.extend, "second")?, Vec::new()))
 }
@@ -1897,18 +1929,21 @@ enum FaceMeet {
 /// [`touch_of`]) and the faces that share it lie on both sides of the tool (it runs along that
 /// join: `x` as it is, each face its own; a fold whose faces stay on one side parts nothing,
 /// whatever other faces lie beyond); ending on it where the middle or an end (a corner) of a
-/// boundary edge of `x` lies on it; else short of it. A tool that stops inside `x` is refused ([`crate::splitface::split_if_crossed`]);
+/// boundary edge of `x` lies on it, or where it only touches `x` along a line, which parts nothing;
+/// else short of it. A tool that stops inside `x` is refused ([`crate::splitface::split_if_crossed`]);
 /// where only how they meet is asked (`probe`), it parts nothing.
 fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
     let all: Vec<usize> = (0..x.face_count()).collect();
     // A probe asks of the face as it stands: the path it serves cuts by the sheet as it is, or
     // as Surface Extend grows it, never by one face continued.
-    let split = if probe { crate::splitface::split_if_crossed_as_it_is(x, &all, tool) } else { crate::splitface::split_if_crossed(x, &all, tool) };
+    let split =
+        if probe { crate::splitface::split_as_it_is_or_why(x, &all, tool) } else { crate::splitface::split_apart_or_why(x, &all, tool, None) };
     let split = match split {
-        Err(KernelError::Invalid(_)) if probe => None,
+        Err(KernelError::Invalid(_)) if probe => Err(Uncut::Misses),
         split => split?,
     };
-    if let Some((split, _)) = split
+    let touched = matches!(split, Err(Uncut::OnlyTouches));
+    if let Ok(split) = split
         && split.face_count() > x.face_count()
     {
         return Ok(FaceMeet::Split(Box::new(split)));
@@ -1925,7 +1960,7 @@ fn face_meet(x: &Body, tool: &SplitTool, probe: bool) -> Result<FaceMeet> {
     }
     let (gap, _) = nearest_of(&rim.edges, |p| Ok(side.at(p).abs()))?;
     let corner = rim.ends.iter().any(|p| side.at(*p).abs() <= touch);
-    Ok(if gap <= touch || corner { FaceMeet::Ends } else { FaceMeet::Short })
+    Ok(if gap <= touch || corner || touched { FaceMeet::Ends } else { FaceMeet::Short })
 }
 
 /// `x` (the `name` surface) extended to meet `other` where it stops short of it (`m`), `None`
@@ -4994,6 +5029,35 @@ mod tests {
             let e = trim_keep(&sheet, &SplitTool::Face { body: &trough, face: 0 }, TrimKeep::Side(Vec3::new(5.0, y, 0.0))).unwrap_err().to_string();
             assert!(e.contains("it only touches them, so they are left as they were"), "{e}");
             assert!(rel(area(&sheet), 1600.0) < 1e-6 && sheet.face_count() == 1, "{} in {} faces", area(&sheet), sheet.face_count());
+        }
+    }
+
+    /// In a trim of several surfaces, one that only touches the sheet is left out, and two alone that only
+    /// touch are refused. The square of 1600 stays whole beside the trough above, which touches it along
+    /// y = 20, and beside a sheet of two surfaces: the circle of radius 10 about (y, z) = (20, 10) from its
+    /// left side down through its lowest point, (20, 0), and the line on from its end at 45°.
+    #[test]
+    fn a_surface_that_only_touches_is_left_out_of_a_trim_of_several() {
+        let sheet = holed(&[]);
+        let low = -10.0 / 3.0;
+        let cubic = Seg2::Cubic { p0: Vec2::new(5.0, 10.0), p1: Vec2::new(15.0, low), p2: Vec2::new(25.0, low), p3: Vec2::new(35.0, 10.0) };
+        let trough = extrude_sheet(&Plane::YZ, &[vec![cubic]], -5.0, 45.0).unwrap();
+        let end = Vec2::new(20.0 + 50.0_f64.sqrt(), 10.0 - 50.0_f64.sqrt());
+        let bowl = vec![
+            Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: PI, sweep: 0.75 * PI },
+            Seg2::Line { a: end, b: end + Vec2::new(8.0, 8.0) },
+        ];
+        let bowl = extrude_sheet(&Plane::YZ, &[bowl], -5.0, 45.0).unwrap();
+        assert_eq!((trough.face_count(), bowl.face_count()), (1, 2));
+        let (near, over) = (Vec3::new(5.0, 5.0, 0.0), Vec3::new(5.0, 8.0, 20.0));
+        for tool in [&trough, &bowl] {
+            let (kept, extended, _) =
+                mutual_trim_part(&sheet, &sheet, tool, TrimKeep::Side(near), TrimKeep::Side(over), false, ShortSides::Every).unwrap();
+            assert!(rel(area(&kept), 1600.0) < 1e-6 && kept.face_count() == 1 && !extended, "{} in {} faces", area(&kept), kept.face_count());
+        }
+        for (a, b, at) in [(&sheet, &trough, [near, over]), (&trough, &sheet, [over, near])] {
+            let e = mutual_trim(a, b, TrimKeep::Side(at[0]), TrimKeep::Side(at[1]), false).unwrap_err().to_string();
+            assert!(e.contains("the two surfaces only touch"), "{e}");
         }
     }
 

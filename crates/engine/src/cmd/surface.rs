@@ -15960,6 +15960,37 @@ mod tests {
         assert!(error.contains("one entry per surface") || error.contains("each surface"), "{error}");
     }
 
+    /// A floor of 40 x 28 trimmed at once by a wall at y = 14 and a pipe of radius 3.2 that rests on it
+    /// along x = -4: the wall cuts and the pipe only touches, so half the floor is kept, 40 * 14 = 560.
+    /// The wall cuts the pipe in half too, 2 * pi * 3.2 * 14, and the wall keeps its part below the floor,
+    /// 40 * 10, which the pipe doesn't reach.
+    #[test]
+    fn mutual_trim_leaves_out_a_surface_that_only_touches() {
+        for pipe_first in [false, true] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [-20.0, 0.0], [20.0, 28.0]);
+            run(&mut s, "sketch.create", json!({"name": "Wall line", "plane": {"origin": [0, 14, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+            run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Wall line", "curves": ["l1"], "distance": 20, "body_name": "Wall"}));
+            // The sketch's x runs down, so that the pipe's seam is the line it rests on.
+            run(&mut s, "sketch.create", json!({"name": "Round", "plane": {"origin": [0, 0, 0], "x_dir": [0, 0, -1], "y_dir": [1, 0, 0]}}));
+            run(&mut s, "sketch.circle.center", json!({"center": [-3.2, -4], "radius": 3.2}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Round", "distance": -28, "body_name": "Pipe"}));
+            let mut with = [("Wall", [10.0, 14.0, -5.0]), ("Pipe", [-4.0, 4.0, 6.4])];
+            if pipe_first {
+                with.reverse();
+            }
+            let trim = json!({"body": "Floor", "keep": [-12, 4, 0], "with": with.map(|w| w.0), "keep_with": with.map(|w| w.1)});
+            run(&mut s, "surface.trim", trim);
+            let half_pipe = 2.0 * std::f64::consts::PI * 3.2 * 14.0;
+            for (name, want) in [("Floor", 560.0), ("Pipe", half_pipe), ("Wall", 400.0)] {
+                assert!((area(&s, name) - want).abs() < want * 1e-6, "pipe first {pipe_first}: {name} {} not {want}", area(&s, name));
+            }
+        }
+    }
+
     /// An upright sheet 10 high over the line from `a` to `b`.
     fn fence(s: &mut Session, name: &str, a: [f64; 2], b: [f64; 2]) {
         run(s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
