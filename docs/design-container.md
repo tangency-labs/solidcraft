@@ -337,6 +337,8 @@ What a feature says on its timeline row beside warnings and errors is kept in th
 (`feature_notes`, a list of `[feature, notes]`): the pieces a cut split a body into, how the
 bodies touch that a join kept apart, and how far a hole's start moved to the face. The list is
 left out when no feature says any. A cache without it reads as before, with none of the three.
+Up to 0.80.0 the copies a pattern made of a body with a cut counted among the pieces; they are
+left out when such a cache is read.
 When the rest of the
 manifest (the bodies' table, the slices) then leaves too little room, the choice
 is made again within that much less, and the final state alone is always tried.

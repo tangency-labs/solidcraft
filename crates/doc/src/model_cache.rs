@@ -1694,8 +1694,14 @@ impl SavedModel {
         let mut feature_notes: Vec<(u64, FeatureNotes)> = Vec::new();
         let mut feature_note_weight = vec![0usize];
         if records.get("feature_notes").is_some() {
+            // Until 0.80.0 the copies a pattern made of a body with a cut counted as pieces of it.
+            let copies: std::collections::HashSet<(u64, &str)> =
+                model_bodies.iter().filter(|b| b.is_copy()).map(|b| (b.feature, b.name.as_str())).collect();
             for r in list("feature_notes")? {
-                let (feature, notes): (u64, FeatureNotes) = decode(r).map_err(|_| bad("saved model: feature notes"))?;
+                let (feature, mut notes): (u64, FeatureNotes) = decode(r).map_err(|_| bad("saved model: feature notes"))?;
+                if !copies.is_empty() {
+                    notes.cut_split = notes.cut_split.and_then(|split| split.without_copies(|name| copies.contains(&(feature, name))));
+                }
                 if notes.hole_start_moved.is_some_and(|moved| !moved.is_finite()) {
                     return Err(bad("saved model: feature notes"));
                 }
@@ -3145,7 +3151,6 @@ impl Model {
         // Last, with the bodies each feature made filled in above.
         crate::eval::note_loose_letters(doc, &mut model.results);
         crate::eval::note_left_behind(doc, &mut model.results);
-        crate::eval::note_pieces_left(doc, &mut model.results);
         Ok(model)
     }
 }

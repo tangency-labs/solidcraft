@@ -187,9 +187,10 @@ pub(super) fn held_in_place(doc: &Document, component: u64) -> bool {
 /// feature the face is named after made or changed, under its name of now or the one it was made with.
 /// Where that feature has several bodies and one of them is used up, it can't be told which had the face.
 fn was_in_component(doc: &Document, st: &ModelState, component: u64, body: &ModelBody, name: &str) -> bool {
+    let along = crate::body_transfer::took_along(doc, st, body);
     let given_away = |f: &crate::Feature| match &f.kind {
         crate::FeatureKind::BodyTransfer { bodies, from, .. } => {
-            !f.suppressed && *from == component && (bodies.iter().any(|b| b.0 == body.name) || crate::body_transfer::took_along(doc, st, f, body))
+            !f.suppressed && *from == component && (bodies.iter().any(|b| b.0 == body.name) || along.contains(&f.id))
         }
         _ => false,
     };

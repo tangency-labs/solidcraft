@@ -2718,10 +2718,23 @@ fn raised_bar(combined: bool, depth: &str) -> (Session, u64) {
         run(&mut s, "solid.box", slot.into());
         run(&mut s, "component.from_bodies", json!({"bodies": ["Bar"]}))["components"][0]["component"].as_u64().unwrap()
     };
-    let occurrence = s.doc.occurrence_of(component).unwrap().id;
-    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
-    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 100]}));
+    raise(&mut s, component);
     (s, component)
+}
+
+/// Move `component` up by 100 mm.
+fn raise(s: &mut Session, component: u64) {
+    let occurrence = s.doc.occurrence_of(component).unwrap().id;
+    run(s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(s, "occurrence.move", json!({"occurrence": occurrence, "translate": [0, 0, 100]}));
+}
+
+/// Create Components from Bodies of `body`, and the component moved up by 100 mm: returned.
+fn raised(s: &mut Session, body: &str) -> u64 {
+    let created = run(s, "component.from_bodies", json!({"bodies": [body]}));
+    let component = created["components"][0]["component"].as_u64().unwrap();
+    raise(s, component);
+    component
 }
 
 /// Each body where the design shows it: its name, component, height above the ground and volume.
@@ -2766,6 +2779,16 @@ fn pieces_left(s: &Session) -> Option<Vec<String>> {
     pieces_left.clone()
 }
 
+/// What the timeline says of step `feature` beside its warning. Both commands that read it say the same.
+fn note(s: &mut Session, feature: u64) -> Option<String> {
+    let one = run(s, "timeline.inspect", json!({"feature": feature}));
+    let all = run(s, "document.inspect", json!({"bodies": false, "timeline": "summary"}));
+    let rows = all["timeline"].as_array().or_else(|| all["timeline"]["features"].as_array()).unwrap();
+    let row = rows.iter().find(|row| row["id"] == json!(feature)).unwrap();
+    assert_eq!(one["note"].as_str(), row["note"].as_str(), "{one} {row}");
+    one["note"].as_str().map(str::to_string)
+}
+
 /// The two scripts of #46122: made deeper, the slot cuts the bar into 30 x 20 x 10 = 6000 and
 /// 20 x 20 x 10 = 4000 mm³, and both are in the component, 100 mm up. Made shallow again it is the
 /// one body of 11000 mm³.
@@ -2783,7 +2806,8 @@ fn a_piece_split_off_later_goes_into_the_component_too() {
         let volume = properties["total"]["volume_mm3"].as_f64().unwrap();
         assert!((volume - 10_000.0).abs() < 1e-6, "the component has both pieces: {properties}");
         is_shown(&reopened(&s), &both, "saved and opened");
-        assert_eq!(s.model.result(transfer_id(&s)).unwrap().warning, None);
+        let step = transfer_id(&s);
+        assert_eq!((s.model.result(step).unwrap().warning.clone(), note(&mut s, step)), (None, None));
         run(&mut s, "parameters.change", json!({"name": "depth", "expression": "5 mm"}));
         is_shown(&s, &whole, "made shallow again");
         run(&mut s, "edit.undo", json!({}));
@@ -2791,8 +2815,26 @@ fn a_piece_split_off_later_goes_into_the_component_too() {
     }
 }
 
-/// With two pieces there, a component made of one of them has only that one, whatever the slot does
-/// afterwards. The step records the piece it was not given.
+/// A join that only touches its body along an edge, once a value has changed, leaves a body of its
+/// own: 20 x 20 x 20 = 8000 and 10 x 20 x 20 = 4000 mm³ of one that had 12000.
+#[test]
+fn a_piece_that_a_join_keeps_apart_later_goes_into_the_component_too() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "along", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    let second = json!({"corner": [20, "along", 0], "length": 10, "width": 20, "height": 20, "operation": "join", "targets": ["Block"]});
+    run(&mut s, "solid.box", second);
+    let part = raised(&mut s, "Block");
+    for _ in 0..2 {
+        is_shown(&s, &[("Block", part, 100, 12_000)], "side by side");
+        run(&mut s, "parameters.change", json!({"name": "along", "expression": "20 mm"}));
+        is_shown(&s, &[("Block", part, 100, 8_000), ("Block (1)", part, 100, 4_000)], "edge to edge");
+        run(&mut s, "parameters.change", json!({"name": "along", "expression": "10 mm"}));
+    }
+}
+
+/// With two pieces there, a component made of one of them has only that one, before and after the
+/// slot was shallow. The step records the piece it was not given.
 #[test]
 fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
     for command in ["component.from_bodies", "component.move_bodies"] {
@@ -2808,6 +2850,7 @@ fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
             run(&mut s, command, json!({"bodies": ["Bar"], "component": part}));
             part
         };
+        let step = transfer_id(&s);
         let apart = [("Bar", part, 0, 6_000), ("Bar (1)", 0, 0, 4_000)];
         is_shown(&s, &apart, command);
         assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]), "{command}");
@@ -2816,17 +2859,210 @@ fn a_piece_left_out_of_a_component_on_purpose_stays_out() {
         run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
         is_shown(&s, &apart, command);
         is_shown(&reopened(&s), &apart, command);
-        assert_eq!(s.model.result(transfer_id(&s)).unwrap().warning, None, "{command}: it was meant");
+        assert_eq!(note(&mut s, step), None, "{command}: it was meant");
 
         // Renamed, the piece is still the one that was left.
         run(&mut s, "body.rename", json!({"body": "Bar (1)", "name": "Stub"}));
         assert_eq!(pieces_left(&s), Some(vec!["Stub".to_string()]), "{command}");
         is_shown(&s, &[("Bar", part, 0, 6_000), ("Stub", 0, 0, 4_000)], command);
+        assert_eq!(note(&mut s, step), None, "{command}: it was meant");
+    }
+}
+
+/// The copies a pattern makes of a body with a cut are numbered after it and are no pieces of it: a
+/// leg of 20 x 20 x 10 - 5 x 5 x 10 = 3750 mm³ put into a component takes no other leg along, nor one
+/// that the pattern makes later. A model saved by 0.80.0 counts the copies as pieces, and is read
+/// without that.
+#[test]
+fn the_copies_of_a_body_are_not_its_pieces() {
+    for older in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "2", "unit": "none"}));
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Leg"}));
+        let bore = json!({"corner": [5, 5, 0], "length": 5, "width": 5, "height": 10, "operation": "cut", "targets": ["Leg"], "name": "Bore"});
+        run(&mut s, "solid.box", bore);
+        let pattern = json!({"features": ["Block", "Bore"], "count1": "n", "spacing1": 40, "dir1": [1, 0, 0]});
+        let pattern = run(&mut s, "solid.pattern.rectangular", pattern)["feature"].as_u64().unwrap();
+        if older {
+            let mut saved = s.model.saved(&s.doc).unwrap();
+            saved.records["feature_notes"] = json!([[pattern, {"cut_split": [["Leg", ["Leg", "Leg (2)"]]]}]]);
+            for state in saved.records["states"].as_array_mut().unwrap() {
+                state["feature_notes"] = json!([[0, 1]]);
+            }
+            s = Session::opened((*s.doc).clone(), Some(&saved));
+            assert_eq!(s.model.last_recomputed, 0, "taken from the file");
+        }
+        assert_eq!(note(&mut s, pattern), None, "older: {older}");
+        let part = raised(&mut s, "Leg");
+        assert_eq!(pieces_left(&s), Some(Vec::new()), "older: {older}");
+        let two = [("Leg", part, 100, 3_750), ("Leg (2)", 0, 0, 3_750)];
+        is_shown(&s, &two, "two legs");
+        run(&mut s, "parameters.change", json!({"name": "n", "expression": "3"}));
+        is_shown(&s, &[two[0], two[1], ("Leg (3)", 0, 0, 3_750)], "three legs");
+        let step = transfer_id(&s);
+        assert_eq!(note(&mut s, step), None, "older: {older}");
+    }
+}
+
+/// A component made of one piece of a bar: when a cut then leaves more pieces, their names are handed
+/// out anew, and which of them was part of the piece that was moved isn't known. All that the
+/// component did not get stay where they are, and the step names them.
+///
+/// Two slots through a bar of 100 x 20 x 10 mm leave it in three: with a third at x = 70 to 75, the
+/// piece at x = 25 to 45 changes from `Bar (2)` to `Bar (3)`. And where one slot goes through the
+/// bar, a slot before it cut through as well makes the piece at x = 70 to 100 `Bar (2)`, which was
+/// `Bar (1)`.
+#[test]
+fn a_new_piece_of_a_body_already_in_pieces_stays_and_is_named() {
+    let slot = |x: i32, length: u32, height: &str, name: &str| {
+        let corner = [x, -5, 0];
+        json!({"corner": corner, "length": length, "width": 30, "height": height, "operation": "cut", "targets": ["Bar"], "name": name})
+    };
+    let bar = json!({"corner": [0, 0, 0], "length": 100, "width": 20, "height": 10, "body_name": "Bar"});
+    for patterned in [true, false] {
+        let mut s = Session::default();
+        let value = if patterned { json!({"name": "v", "expression": "2", "unit": "none"}) } else { json!({"name": "v", "expression": "5 mm"}) };
+        run(&mut s, "parameters.add", value);
+        run(&mut s, "solid.box", bar.clone());
+        let (before, left, more, after): (&[(&str, i64)], &[&str], _, &[(&str, i64)]) = if patterned {
+            run(&mut s, "solid.box", slot(20, 5, "10 mm", "Slot"));
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["Slot"], "count1": "v", "spacing1": 25, "dir1": [1, 0, 0]}));
+            (
+                &[("Bar", 10_000), ("Bar (1)", 4_000), ("Bar (2)", 4_000)],
+                &["Bar (1)", "Bar (2)"],
+                "3",
+                &[("Bar", 4_000), ("Bar (1)", 4_000), ("Bar (2)", 5_000), ("Bar (3)", 4_000)],
+            )
+        } else {
+            run(&mut s, "solid.box", slot(20, 5, "v", "Early"));
+            run(&mut s, "solid.box", slot(60, 10, "10 mm", "Late"));
+            (&[("Bar", 11_500), ("Bar (1)", 6_000)], &["Bar (1)"], "10 mm", &[("Bar", 7_000), ("Bar (1)", 4_000), ("Bar (2)", 6_000)])
+        };
+        let part = raised(&mut s, "Bar");
+        let step = transfer_id(&s);
+        // The piece that has the bar's name is in the component, and the others where they were.
+        let stand = |bodies: &[(&'static str, i64)]| -> Vec<(&str, u64, i64, i64)> {
+            bodies.iter().map(|(name, volume)| if *name == "Bar" { (*name, part, 100, *volume) } else { (*name, 0, 0, *volume) }).collect()
+        };
+        is_shown(&s, &stand(before), "as made");
+        assert_eq!(pieces_left(&s).unwrap(), left);
+        assert_eq!(note(&mut s, step), None, "these were left on purpose");
+
+        run(&mut s, "parameters.change", json!({"name": "v", "expression": more}));
+        is_shown(&s, &stand(after), "with one piece more");
+        is_shown(&reopened(&s), &stand(after), "saved and opened");
+        assert_eq!(s.model.result(step).unwrap().warning, None);
+        let said = note(&mut s, step).unwrap();
+        let others: Vec<&str> = after.iter().map(|(name, _)| *name).filter(|name| *name != "Bar").collect();
+        assert!(said.starts_with("pieces of the moved bodies left where they were: "), "{said}");
+        assert!(others.iter().all(|name| said.contains(&format!("`{name}`"))) && !said.contains("`Bar`"), "{said}");
+
+        // What the step says to do: one more goes along, and the others are left on purpose.
+        let (one, rest) = others.split_last().unwrap();
+        run(&mut s, "timeline.edit", json!({"feature": step, "set": {"bodies": ["Bar", one], "pieces_left": rest}}));
+        let moved = stand(after).into_iter().map(|b| if b.0 == *one { (b.0, part, 100, b.3) } else { b });
+        is_shown(&s, &moved.collect::<Vec<_>>(), "with the edit the step names");
+        assert_eq!(note(&mut s, step), None);
+    }
+}
+
+/// A piece that a step between used up, before a component was made of the bar, comes back where it
+/// was when that step is switched off: it was not part of what was moved. So does one of a bar that
+/// a Combine cut, which uses up its tool and leaves as many bodies as there were. A model saved by
+/// 0.80.0 has no record that this Combine cut the bar in two.
+#[test]
+fn a_piece_used_up_before_the_component_was_made_comes_back_where_it_was() {
+    for (joined, combined, older) in [(false, false, false), (true, false, false), (false, true, false), (false, true, true)] {
+        let what = format!("joined: {joined}, combined: {combined}, older: {older}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
+        let mut slot = json!({"corner": [30, -5, 0], "length": 10, "width": 30, "height": 10});
+        if combined {
+            slot["body_name"] = json!("Tool");
+            run(&mut s, "solid.box", slot);
+            let cut = run(&mut s, "solid.combine", json!({"target": "Bar", "tools": ["Tool"], "operation": "cut", "name": "Cut"}));
+            let cut = cut["feature"].as_u64().unwrap();
+            assert!(note(&mut s, cut).unwrap().contains("split `Bar` into 2 bodies"), "{what}");
+        } else {
+            slot["operation"] = json!("cut");
+            slot["targets"] = json!(["Bar"]);
+            run(&mut s, "solid.box", slot);
+        }
+        // (the block the piece is joined to: 4000 mm³ of its own)
+        let (mut before, mut after) = (Vec::new(), vec![("Bar (1)", 0, 0, 4_000)]);
+        if joined {
+            run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 20, "width": 20, "height": 10, "body_name": "Stop"}));
+            run(&mut s, "solid.combine", json!({"target": "Stop", "tools": ["Bar (1)"], "operation": "join", "name": "Use up"}));
+            before.push(("Stop", 0, 0, 8_000));
+            after.push(("Stop", 0, 0, 4_000));
+        } else {
+            run(&mut s, "solid.remove", json!({"bodies": ["Bar (1)"], "name": "Use up"}));
+        }
+        if older {
+            let mut saved = s.model.saved(&s.doc).unwrap();
+            saved.records.as_object_mut().unwrap().remove("feature_notes");
+            for state in saved.records["states"].as_array_mut().unwrap() {
+                state.as_object_mut().unwrap().remove("feature_notes");
+            }
+            s = Session::opened((*s.doc).clone(), Some(&saved));
+            assert_eq!(s.model.last_recomputed, 0, "taken from the file");
+        }
+        let part = raised(&mut s, "Bar");
+        assert_eq!(pieces_left(&s), Some(vec!["Bar (1)".to_string()]), "{what}");
+        before.insert(0, ("Bar", part, 100, 6_000));
+        after.insert(0, ("Bar", part, 100, 6_000));
+        is_shown(&s, &before, &what);
+        run(&mut s, "timeline.suppress", json!({"feature": "Use up", "suppressed": true}));
+        is_shown(&s, &after, &what);
+        let step = transfer_id(&s);
+        assert_eq!(note(&mut s, step), None, "{what}");
+    }
+}
+
+/// A step made once the piece is in the component finds it there: a hole that is now in the piece is
+/// repeated and mirrored in it, and an edge of it is rounded, as where both pieces were put into the
+/// component by name. Each 4 mm hole takes 40π of the 4000 mm³, and the 2 mm round 40 - 10π.
+#[test]
+fn a_step_made_later_finds_the_piece_in_the_component() {
+    let hole = 40.0 * std::f64::consts::PI;
+    let steps = [
+        ("solid.pattern.rectangular", json!({"features": ["Hole"], "count1": 2, "spacing1": 8, "dir1": [0, 1, 0]}), hole),
+        ("solid.mirror", json!({"features": ["Hole"], "plane": {"origin": [0, 10, 0], "normal": [0, 1, 0]}}), hole),
+        ("solid.fillet", json!({"edges": [[60, 20, 105]], "radius": 2, "body": "Bar (1)"}), 40.0 - hole / 4.0),
+    ];
+    for (command, params, taken) in steps {
+        for named in [true, false] {
+            let what = format!("{command}, both pieces named: {named}");
+            let mut s = Session::default();
+            let depth = if named { "10 mm" } else { "5 mm" };
+            run(&mut s, "parameters.add", json!({"name": "depth", "expression": depth}));
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 20, "height": 10, "body_name": "Bar"}));
+            let slot =
+                json!({"corner": [30, -5, "10 - depth"], "length": 10, "width": 30, "height": "depth", "operation": "cut", "targets": ["Bar"]});
+            run(&mut s, "solid.box", slot);
+            run(&mut s, "solid.hole", json!({"position": [50, 5, 10], "direction": [0, 0, -1], "diameter": 4, "name": "Hole"}));
+            let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+            let bodies = if named { json!(["Bar", "Bar (1)"]) } else { json!(["Bar"]) };
+            run(&mut s, "component.move_bodies", json!({"bodies": bodies, "component": part}));
+            raise(&mut s, part);
+            if !named {
+                run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
+            }
+            run(&mut s, command, params.clone());
+            for r in &s.model.results {
+                assert!(r.error.is_none(), "{what}, {}: {:?}", r.name, r.error);
+            }
+            let state = s.world_state().unwrap();
+            let piece = state.body("Bar (1)").unwrap();
+            let (low, volume) = (piece.body.exact_bounds().unwrap().min.z, solidcraft_kernel::measure(&piece.body).unwrap().volume);
+            assert_eq!(piece.component, part, "{what}");
+            assert!((low - 100.0).abs() < 1e-6 && (volume - (4_000.0 - hole - taken)).abs() < 1e-3, "{what}: at z {low}, {volume} mm³");
+        }
     }
 }
 
 /// A design saved without the list of pieces opens as it was, with the piece where it was left. Its
-/// step names the piece, and the edit it gives takes the piece along.
+/// step names the piece, as information and not as a warning, and either edit it gives is taken.
 #[test]
 fn a_saved_transfer_says_which_piece_it_leaves() {
     let (mut s, part) = raised_bar(false, "5 mm");
@@ -2836,17 +3072,28 @@ fn a_saved_transfer_says_which_piece_it_leaves() {
     }
     assert!(!s.doc.to_json().contains("pieces_left"));
     let mut s = reopened(&s);
-    assert_eq!(s.model.result(step).unwrap().warning, None, "there is no piece yet");
+    assert_eq!(note(&mut s, step), None, "there is no piece yet");
     run(&mut s, "parameters.change", json!({"name": "depth", "expression": "10 mm"}));
     let apart = [("Bar", part, 100, 6_000), ("Bar (1)", 0, 0, 4_000)];
     is_shown(&s, &apart, "made deeper");
-    for s in [&s, &reopened(&s)] {
-        is_shown(s, &apart, "nothing is moved");
-        let said = s.model.result(step).unwrap().warning.clone().unwrap();
-        assert!(said.starts_with("pieces of the moved bodies left where they were: `Bar (1)` ("), "{said}");
-        assert!(said.contains("set `pieces_left` of this step to [] with timeline.edit"), "{said}");
+    for opened in [false, true] {
+        if opened {
+            s = reopened(&s);
+        }
+        is_shown(&s, &apart, "nothing is moved");
+        assert_eq!(s.model.result(step).unwrap().warning, None, "a check for warnings passes as before");
+        let said = note(&mut s, step).unwrap();
+        assert!(said.starts_with("pieces of the moved bodies left where they were: `Bar (1)`. "), "{said}");
+        assert!(said.contains("set its `pieces_left` to [] to take them, or to their names to keep them there"), "{said}");
     }
-    run(&mut s, "timeline.edit", json!({"feature": step, "set": {"pieces_left": []}}));
-    is_shown(&s, &[("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)], "with the edit the step names");
-    assert_eq!(s.model.result(step).unwrap().warning, None);
+    let both = [("Bar", part, 100, 6_000), ("Bar (1)", part, 100, 4_000)];
+    for (left, expected) in [(json!(["Bar (1)"]), &apart), (json!([]), &both)] {
+        run(&mut s, "timeline.edit", json!({"feature": step, "set": {"pieces_left": left}}));
+        is_shown(&s, expected, "with the edit the step names");
+        assert_eq!(note(&mut s, step), None);
+    }
+    for refused in [json!(["  "]), json!(["Bar\n(1)"])] {
+        assert!(s.execute("timeline.edit", &json!({"feature": step, "set": {"pieces_left": refused}})).is_err());
+        is_shown(&s, &both, "the step is as it was");
+    }
 }

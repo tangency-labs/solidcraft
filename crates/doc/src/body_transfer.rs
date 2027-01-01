@@ -48,17 +48,16 @@ pub(crate) fn profile_frame(doc: &Document, feature: &crate::Feature, sketch: u6
 /// transfer when `bodies` is empty), and the component the last of them moved into. A pattern
 /// placed after a transfer finds the hole it copies in the carried frame, not at its authored
 /// spot. `st`, a state after the transfers, tells which of `bodies` are pieces that a transfer
-/// took along ([`took_along`]).
+/// moved without naming them ([`took_along`]).
 pub fn carried_between(doc: &Document, st: &ModelState, source: u64, until: u64, bodies: &[String]) -> (Mat, Option<u64>) {
     let (Some(from), Some(to)) = (doc.feature_index(source), doc.feature_index(until)) else { return (crate::IDENTITY, None) };
     let mut carried = crate::IDENTITY;
     let mut component = None;
-    let pieces: Vec<&ModelBody> = bodies.iter().filter_map(|name| st.body(name)).filter(|b| st.split_off_from(b).is_some()).collect();
+    let along: HashSet<u64> = bodies.iter().filter_map(|name| st.body(name)).flat_map(|body| took_along(doc, st, body)).collect();
     for step in doc.features.iter().take(to).skip(from.saturating_add(1)).filter(|step| !step.suppressed) {
         let crate::FeatureKind::BodyTransfer { bodies: moved, to, transform, .. } = &step.kind else { continue };
         let named = || moved.iter().any(|m| bodies.iter().any(|b| b == m.as_ref()));
-        let piece = || pieces.iter().any(|b| took_along(doc, st, step, b));
-        if valid_transfer_matrix(transform) && (bodies.is_empty() || named() || piece()) {
+        if valid_transfer_matrix(transform) && (bodies.is_empty() || named() || along.contains(&step.id)) {
             carried = crate::mat_mul(transform, &carried);
             component = Some(*to);
         }
@@ -105,53 +104,139 @@ impl<'a> Pieces<'a> {
     }
 }
 
-/// The pieces split off body `name` in `st`, and off those pieces, which a transfer made there
-/// keeps as the ones it leaves ([`crate::FeatureKind::BodyTransfer`]).
-pub fn pieces_split_off(st: &ModelState, name: &str) -> Vec<String> {
-    let Some(pieces) = Pieces::of(st) else { return Vec::new() };
-    pieces.along(&[name], |_| true).into_iter().filter_map(|i| st.bodies.get(i)).map(|b| b.name.clone()).collect()
+/// What a transfer of body `name` of `st`, the model of `doc`, keeps as `pieces_left`
+/// ([`crate::FeatureKind::BodyTransfer`]): the pieces split off it, and off those pieces. One that
+/// a step between used up (a Remove, a Join) counts too: with that step switched off it comes back
+/// where it was. Of a body that is a piece itself, also the name of the one it was split off.
+/// Empty for a body that nothing was split off: it is moved whole.
+pub fn pieces_split_off(doc: &Document, st: &ModelState, name: &str) -> Vec<String> {
+    let split = st.split_from_each(doc);
+    let mut found: BTreeSet<&str> = BTreeSet::new();
+    let mut from = vec![name];
+    while let Some(of) = from.pop() {
+        for &piece in split.get(of).into_iter().flatten() {
+            if piece != name && found.insert(piece) {
+                from.push(piece);
+            }
+        }
+    }
+    found.extend(st.body(name).and_then(|body| st.split_off_from(body)));
+    found.into_iter().map(str::to_string).collect()
+}
+
+/// Whether a transfer with this `pieces_left` takes along the pieces split off its bodies since:
+/// only one that moved them whole, for then each was part of what it moved.
+///
+/// A change of a cut hands the names out anew. Where a transfer left `Bar (1)` and a slot before
+/// that cut goes through too, the piece it left is `Bar (2)`, and `Bar (1)` is a piece of the bar
+/// it moved. Which is which isn't known, so both stay where they were, and the transfer says so
+/// ([`pieces_left_notes`]).
+fn takes_later_pieces(pieces_left: Option<&[String]>) -> bool {
+    pieces_left.is_some_and(<[String]>::is_empty)
 }
 
 /// The pieces that a transfer of `bodies` from component `from` takes along in `st`, the state
-/// before it, by their place there: those split off them that were not there when it was made. They
-/// were part of the body it moved, so leaving them would take the part apart when a value changes
-/// (#46122). None for a transfer saved without `pieces_left`.
+/// before it, by their place there: those split off them since it was made. They were part of the
+/// body it moved, so leaving them would take the part apart when a value changes (#46122). None
+/// where that isn't known ([`takes_later_pieces`]), as in a transfer saved without `pieces_left`.
 pub(crate) fn later_pieces(doc: &Document, st: &ModelState, bodies: &[impl AsRef<str>], from: u64, pieces_left: Option<&[String]>) -> Vec<usize> {
-    let Some(left) = pieces_left else { return Vec::new() };
-    let Some(pieces) = Pieces::of(st) else { return Vec::new() };
-    let left: HashSet<&str> = left.iter().map(String::as_str).collect();
-    pieces.along(bodies, |piece| !left.contains(piece.name.as_str()) && doc.model_body_component(piece) == from)
+    let pieces = takes_later_pieces(pieces_left).then(|| Pieces::of(st)).flatten();
+    pieces.map(|pieces| pieces.along(bodies, |piece| doc.model_body_component(piece) == from)).unwrap_or_default()
 }
 
-/// Whether transfer `step` moved `body` of `st`, a state after it, without naming it: a piece that
-/// it took along ([`later_pieces`]). (A piece that a later Join separates has the feature of the
-/// body it was part of, and was moved as part of it.)
-pub fn took_along(doc: &Document, st: &ModelState, step: &crate::Feature, body: &ModelBody) -> bool {
-    let crate::FeatureKind::BodyTransfer { bodies, from: source, pieces_left: Some(left), .. } = &step.kind else { return false };
-    let named = |name: &str| bodies.iter().any(|b| b.0 == name);
-    if named(&body.name) {
-        return false;
-    }
+/// A body that [`took_along`] follows through the timeline: the place of the step that split it
+/// off, and the component it is in by then, once that is known.
+struct Followed<'a> {
+    name: &'a str,
+    split: usize,
+    at: Option<u64>,
+}
+
+/// The transfers that moved `body` of `st`, a state after them, without naming it, by id: those of
+/// a body it was split off that took it along ([`later_pieces`]). None for a body that is no piece.
+pub fn took_along(doc: &Document, st: &ModelState, body: &ModelBody) -> Vec<u64> {
+    // The piece, the one it was split off if that is a piece too, and so on up to a whole body. No
+    // body is split off itself, so there are no more steps up than there are bodies.
+    let mut line: Vec<Followed<'_>> = Vec::new();
+    let mut whole = body.name.as_str();
     let mut at = Some(body);
-    // No body is split off itself, so there are no more steps up than there are bodies.
     for _ in &st.bodies {
-        let Some(piece) = at.filter(|piece| !left.contains(&piece.name)) else { return false };
-        let Some(from) = st.split_off_from(piece) else { return false };
-        if named(from) {
-            // A cut after the transfer splits the body where it is by then, and a transfer before it
-            // that names the piece may have put it in another component.
-            let between = doc.feature_index(body.feature).zip(doc.feature_index(step.id)).and_then(|(made, moved)| doc.features.get(made..moved));
-            return between.is_some_and(|steps| {
-                let put = steps.iter().rev().filter(|g| !g.suppressed).find_map(|g| match &g.kind {
-                    crate::FeatureKind::BodyTransfer { bodies, to, .. } if bodies.iter().any(|b| b.0 == body.name) => Some(to),
-                    _ => None,
-                });
-                put.is_none_or(|to| to == source)
-            });
-        }
+        let Some((piece, from)) = at.and_then(|piece| Some((piece, st.split_off_from(piece)?))) else { break };
+        let Some(split) = doc.feature_index(st.split_by(piece)) else { break };
+        line.push(Followed { name: &piece.name, split, at: None });
+        whole = from;
         at = st.body(from);
     }
-    false
+    let Some(first) = line.last().map(|piece| piece.split) else { return Vec::new() };
+    line.push(Followed { name: whole, split: first, at: None });
+    line.reverse();
+    let mut along = Vec::new();
+    for (i, step) in doc.features.iter().enumerate().skip(first.saturating_add(1)).filter(|(_, step)| !step.suppressed) {
+        let crate::FeatureKind::BodyTransfer { bodies, from, to, pieces_left, .. } = &step.kind else { continue };
+        let named = |name: &str| bodies.iter().any(|b| b.0 == name);
+        if !line.iter().any(|body| named(body.name)) {
+            continue;
+        }
+        let takes = takes_later_pieces(pieces_left.as_deref());
+        // Where the one each was split off is before this step, and whether the step moves that.
+        // Until one of them is moved they are all in one component: where it is moved from.
+        let (mut before, mut moved) = (Some(*from), false);
+        for body in &mut line {
+            // A piece is first where the body it was split off is.
+            if body.split < i && body.at.is_none() {
+                body.at = before;
+            }
+            before = body.at;
+            moved = before == Some(*from) && (named(body.name) || (moved && takes));
+            if moved {
+                body.at = Some(*to);
+            }
+        }
+        if moved && !named(&body.name) {
+            along.push(step.id);
+        }
+    }
+    along
+}
+
+/// What each transfer of the timeline says of the pieces of its bodies that are still where it
+/// moved those from in `st`, the finished model, when it does not list them all as left: it isn't
+/// known then which were part of what it moved ([`takes_later_pieces`]). By the transfer's id.
+/// Information, not a warning: such a piece is where it always was, and may be meant to be.
+pub fn pieces_left_notes(doc: &Document, st: &ModelState) -> BTreeMap<u64, String> {
+    let mut notes = BTreeMap::new();
+    let Some(pieces) = Pieces::of(st) else { return notes };
+    let steps = doc.features.iter().enumerate().take(doc.marker.unwrap_or(usize::MAX)).filter(|(_, step)| !step.suppressed);
+    for (i, step) in steps {
+        let crate::FeatureKind::BodyTransfer { bodies, from, pieces_left, .. } = &step.kind else { continue };
+        let listed: HashSet<&str> = pieces_left.iter().flatten().map(String::as_str).collect();
+        // (one split off after the transfer was not there to be taken)
+        let stayed = |piece: &&ModelBody| {
+            doc.model_body_component(piece) == *from
+                && doc.feature_index(st.split_by(piece)).is_some_and(|split| split < i)
+                && !took_along(doc, st, piece).contains(&step.id)
+        };
+        // A listed piece keeps its own pieces with it: those are not told of.
+        let unlisted = pieces.along(bodies, |piece| !listed.contains(piece.name.as_str()));
+        if !unlisted.into_iter().filter_map(|at| st.bodies.get(at)).any(|piece| stayed(&piece)) {
+            continue;
+        }
+        let all = pieces.along(bodies, |_| true);
+        let left: Vec<&str> = all.into_iter().filter_map(|at| st.bodies.get(at)).filter(stayed).map(|b| b.name.as_str()).collect();
+        let why = match pieces_left {
+            None => {
+                "This step was saved before a transfer took such pieces along. With timeline.edit, set its `pieces_left` to [] to take them, or to \
+                 their names to keep them there."
+            }
+            Some(_) => {
+                "The body was in pieces already when this step was made, and a change of the cuts hands out the names of the pieces anew, so which of \
+                 these were part of what it moved isn't known. With timeline.edit, add those to `bodies` of this step to take them, and list the \
+                 others in its `pieces_left` to keep them there."
+            }
+        };
+        notes.insert(step.id, format!("pieces of the moved bodies left where they were: {}. {why}", crate::eval::quoted_bodies(&left)));
+    }
+    notes
 }
 
 pub fn valid_transfer_matrix(m: &Mat) -> bool {
@@ -168,6 +253,18 @@ pub fn validate_body_transfer(doc: &Document, bodies: &[String], from: u64, to: 
         || [from, to].iter().any(|id| *id != 0 && !doc.components.iter().any(|c| c.id == *id))
     {
         return Err(DocError::Invalid("invalid body transfer boundary".into()));
+    }
+    Ok(())
+}
+
+/// Validate the names a transfer keeps as `pieces_left` before they are allocated or loaded. A cut
+/// can leave many more pieces than one transfer moves, and a piece's name is a little longer than
+/// that of the body it was split off, so neither may refuse a transfer that used to be made. A name
+/// may stand there twice: that of a piece used up, which another was given since.
+pub fn validate_pieces_left(pieces_left: Option<&[String]>) -> Result<()> {
+    let names = pieces_left.unwrap_or_default();
+    if names.len() > 100_000 || names.iter().any(|name| name.trim().is_empty() || name.len() > 1024 || name.chars().any(char::is_control)) {
+        return Err(DocError::Invalid("invalid list of the pieces a body transfer leaves".into()));
     }
     Ok(())
 }
@@ -205,6 +302,7 @@ pub(crate) fn evaluate(
     warning: &mut Option<String>,
 ) -> Result<()> {
     validate_body_transfer(doc, bodies, from, to, &transform)?;
+    validate_pieces_left(pieces_left)?;
     let later = later_pieces(doc, st, bodies, from, pieces_left);
     let carried = |old: &ModelBody| -> Result<ModelBody> {
         let shape = if crate::is_identity(&transform) { old.body.clone() } else { solidcraft_kernel::transform_matrix(&old.body, transform)? };
@@ -254,16 +352,14 @@ pub(crate) fn evaluate(
 }
 
 #[cfg(test)]
-#[path = "body_transfer_pieces_tests.rs"]
-mod pieces_tests;
-
-#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{BodyName, FeatureKind, IDENTITY, Model};
+    use serde_json::json;
 
     #[test]
     fn a_transferred_coil_keeps_its_recorded_profile_frame() {
-        use crate::{AxisRef, BodyName, FeatureKind, Model, PlaneRef, rigid, world_state};
+        use crate::{AxisRef, PlaneRef, rigid, world_state};
         use cad_values::{Vec2, Vec3};
 
         for use_sketch_axis in [false, true] {
@@ -473,6 +569,302 @@ mod tests {
                 .is_err()
             );
             assert_eq!(doc.to_json(), before);
+        }
+    }
+
+    // The pieces that a size change splits off a body after the body was moved (#46122).
+    //
+    // A bar of 60 x 20 x 10 mm has a slot 10 mm wide at x = 30 to 40. Cut 10 mm deep it leaves pieces
+    // of 30 x 20 x 10 = 6000 and 20 x 20 x 10 = 4000 mm³; 5 mm deep, one body of 11000 mm³.
+
+    /// The list of a transfer that moved a body whole: a piece that comes later goes along.
+    const WHOLE: &[&str] = &[];
+
+    fn box_kind(corner: [f64; 3], size: [f64; 3], operation: &str) -> FeatureKind {
+        let [length, width, height] = size.map(|v| v.to_string());
+        let kind = json!({"type": "box", "corner": corner, "length": length, "width": width, "height": height, "operation": operation});
+        serde_json::from_value(kind).unwrap()
+    }
+
+    /// A step that cuts `body` only. Where it splits it, the largest piece keeps the name, as with a
+    /// cut made in the program now.
+    fn cut(doc: &mut Document, name: &str, kind: FeatureKind, body: &str) -> u64 {
+        let id = doc.add_feature(kind, Some(name)).unwrap();
+        let f = doc.feature_mut(id).unwrap();
+        f.participants = vec![body.into()];
+        f.name_kept_by = Some(Vec::new());
+        id
+    }
+
+    fn slot(depth: f64) -> FeatureKind {
+        box_kind([30.0, -5.0, 10.0 - depth], [10.0, 30.0, depth], "cut")
+    }
+
+    /// The bar and its slot, `depth` deep, with the slot's id.
+    fn bar(depth: f64) -> (Document, u64) {
+        let mut doc = Document::new("a bar cut in two");
+        let bar = doc.add_feature(box_kind([0.0; 3], [60.0, 20.0, 10.0], "new_body"), Some("Bar")).unwrap();
+        doc.feature_mut(bar).unwrap().body_names = vec!["Bar".into()];
+        let id = cut(&mut doc, "Slot", slot(depth), "Bar");
+        (doc, id)
+    }
+
+    fn up(z: f64) -> Mat {
+        let mut up = IDENTITY;
+        up[3][2] = z;
+        up
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    /// A transfer of `bodies` between components that puts them `z` higher.
+    fn transfer(doc: &mut Document, bodies: &[&str], from: u64, to: u64, z: f64, pieces_left: Option<&[&str]>) -> u64 {
+        let bodies = bodies.iter().map(|b| BodyName(b.to_string())).collect();
+        let kind = FeatureKind::BodyTransfer { bodies, from, to, transform: up(z), pieces_left: pieces_left.map(names) };
+        let id = doc.add_feature(kind, None).unwrap();
+        doc.feature_mut(id).unwrap().component = to;
+        id
+    }
+
+    /// The bar with its slot `depth` deep, put into a component, Part, 100 mm up. Returned with the
+    /// slot, the component and the transfer.
+    fn moved_bar(depth: f64, pieces_left: Option<&[&str]>) -> (Document, u64, u64, u64) {
+        let (mut doc, slot) = bar(depth);
+        let part = doc.add_component(Some("Part"), 0).unwrap();
+        let moved = transfer(&mut doc, &["Bar"], 0, part, 100.0, pieces_left);
+        (doc, slot, part, moved)
+    }
+
+    /// Each body of `state`: where it belongs, how high it lies and its volume.
+    fn told(doc: &Document, state: &ModelState) -> Vec<String> {
+        let mut told: Vec<_> = state
+            .bodies
+            .iter()
+            .map(|b| {
+                let owner = match doc.model_body_component(b) {
+                    0 => "the design",
+                    id => doc.components.iter().find(|c| c.id == id).unwrap().name.as_str(),
+                };
+                // (+ 0.0 makes a zero of either sign the same)
+                let z = (b.body.exact_bounds().unwrap().min.z * 1e3).round() / 1e3 + 0.0;
+                format!("{} in {owner} at z {z}: {}", b.name, b.body.volume_at(0.0).unwrap().round())
+            })
+            .collect();
+        told.sort();
+        told
+    }
+
+    /// The bodies `model` has once it is brought up to `doc`, which are those of a model built anew.
+    /// No step has an error, and no transfer a warning.
+    fn built(model: &mut Model, doc: &Document) -> Vec<String> {
+        model.evaluate(doc);
+        for r in &model.results {
+            assert!(r.error.is_none(), "{}: {:?}", r.name, r.error);
+            let transfer = matches!(doc.feature(r.id).unwrap().kind, FeatureKind::BodyTransfer { .. });
+            assert!(!transfer || r.warning.is_none(), "{}: {:?}", r.name, r.warning);
+        }
+        let now = told(doc, &model.state());
+        let mut anew = Model::new();
+        anew.evaluate(doc);
+        assert_eq!(now, told(doc, &anew.state()), "as built anew");
+        now
+    }
+
+    /// What step `id` says of the pieces it leaves.
+    fn said(doc: &Document, model: &Model, id: u64) -> Option<String> {
+        pieces_left_notes(doc, &model.state()).remove(&id)
+    }
+
+    /// The transfer takes the piece along, and the slot made shallow again gives the one body back.
+    #[test]
+    fn a_piece_split_off_later_goes_with_its_body() {
+        let (mut doc, id, _, moved) = moved_bar(5.0, Some(WHOLE));
+        let mut model = Model::new();
+        for _ in 0..2 {
+            doc.feature_mut(id).unwrap().kind = slot(5.0);
+            assert_eq!(built(&mut model, &doc), ["Bar in Part at z 100: 11000"]);
+            doc.feature_mut(id).unwrap().kind = slot(10.0);
+            assert_eq!(built(&mut model, &doc), ["Bar (1) in Part at z 100: 4000", "Bar in Part at z 100: 6000"]);
+            assert_eq!(said(&doc, &model, moved), None);
+        }
+    }
+
+    /// A piece that was there and not taken stays where it is, before and after the slot was shallow.
+    #[test]
+    fn a_piece_left_out_on_purpose_stays() {
+        let (mut doc, id, _, moved) = moved_bar(10.0, Some(&["Bar (1)"]));
+        let mut model = Model::new();
+        let apart = ["Bar (1) in the design at z 0: 4000", "Bar in Part at z 100: 6000"];
+        assert_eq!(built(&mut model, &doc), apart);
+        doc.feature_mut(id).unwrap().kind = slot(5.0);
+        assert_eq!(built(&mut model, &doc), ["Bar in Part at z 100: 11000"]);
+        doc.feature_mut(id).unwrap().kind = slot(10.0);
+        assert_eq!(built(&mut model, &doc), apart);
+        assert_eq!(said(&doc, &model, moved), None, "it was meant");
+    }
+
+    /// A second slot cuts the 4000 mm³ piece into 10 x 20 x 10 = 2000 and 8 x 20 x 10 = 1600 mm³, and a
+    /// notch takes 4 x 20 x 5 = 400 mm³ off the last. That piece goes where the one it was split off
+    /// goes, also once the notch has changed it.
+    #[test]
+    fn a_piece_of_a_piece_goes_where_that_piece_goes() {
+        let pieces = || {
+            let (mut doc, _) = bar(10.0);
+            cut(&mut doc, "Second slot", box_kind([50.0, -5.0, 0.0], [2.0, 30.0, 10.0], "cut"), "Bar (1)");
+            cut(&mut doc, "Notch", box_kind([54.0, -5.0, 5.0], [4.0, 30.0, 5.0], "cut"), "Bar (1) (1)");
+            doc
+        };
+        for (left, expected) in [
+            (WHOLE, ["Bar (1) (1) in Part at z 100: 1200", "Bar (1) in Part at z 100: 2000", "Bar in Part at z 100: 6000"]),
+            (&["Bar (1)"][..], ["Bar (1) (1) in the design at z 0: 1200", "Bar (1) in the design at z 0: 2000", "Bar in Part at z 100: 6000"]),
+        ] {
+            let mut doc = pieces();
+            let part = doc.add_component(Some("Part"), 0).unwrap();
+            let moved = transfer(&mut doc, &["Bar"], 0, part, 100.0, Some(left));
+            let mut model = Model::new();
+            assert_eq!(built(&mut model, &doc), expected, "left: {left:?}");
+            assert_eq!(said(&doc, &model, moved), None, "left: {left:?}");
+        }
+        // What a transfer made of each keeps: also the body that a piece was split off.
+        let doc = pieces();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let left = |name: &str| pieces_split_off(&doc, &model.state(), name);
+        assert_eq!(left("Bar"), ["Bar (1)", "Bar (1) (1)"]);
+        assert_eq!(left("Bar (1)"), ["Bar", "Bar (1) (1)"]);
+        assert_eq!(left("Bar (1) (1)"), ["Bar (1)"]);
+    }
+
+    /// Moved on into another component, the bar takes the later piece along there too. One that
+    /// either transfer left stays where that one left it, and only the steps that moved the piece count
+    /// as having carried it.
+    #[test]
+    fn a_second_transfer_takes_the_later_piece_on() {
+        let here = "Bar (1) in the design at z 0: 4000";
+        for (first, second, piece, carried) in [
+            (Some(WHOLE), WHOLE, "Bar (1) in Other at z 110: 4000", 2),
+            (Some(WHOLE), &["Bar (1)"][..], "Bar (1) in Part at z 100: 4000", 1),
+            (Some(&["Bar (1)"][..]), WHOLE, here, 0),
+            (None, WHOLE, here, 0),
+        ] {
+            let (mut doc, id, part, one) = moved_bar(10.0, first);
+            let other = doc.add_component(Some("Other"), 0).unwrap();
+            let two = transfer(&mut doc, &["Bar"], part, other, 10.0, Some(second));
+            let last = doc.add_feature(box_kind([200.0, 0.0, 0.0], [5.0; 3], "new_body"), Some("Last")).unwrap();
+            let mut model = Model::new();
+            let what = format!("the transfers leave {first:?} and {second:?}");
+            let bodies = built(&mut model, &doc);
+            assert!(bodies.iter().any(|b| b == piece), "{what}: {bodies:?}");
+            assert!(bodies.iter().any(|b| b == "Bar in Other at z 110: 6000"), "{what}: {bodies:?}");
+
+            let state = model.state();
+            assert_eq!(took_along(&doc, &state, state.body("Bar (1)").unwrap()), [one, two][..carried], "{what}");
+            assert!(took_along(&doc, &state, state.body("Bar").unwrap()).is_empty(), "{what}: the steps name it");
+            let at = |name: &str| carried_between(&doc, &state, id, last, &names(&[name]));
+            assert_eq!(at("Bar"), (up(110.0), Some(other)), "{what}");
+            let to = [(IDENTITY, None), (up(100.0), Some(part)), (up(110.0), Some(other))][carried];
+            assert_eq!(at("Bar (1)"), to, "{what}");
+            assert_eq!(doc.body_component_in(&state, "Bar (1)", id), to.1.unwrap_or(0), "{what}");
+        }
+    }
+
+    /// A design saved before the list was kept moves no body it did not move, and its transfer names
+    /// the piece it leaves: as long as it is left, and also in a model read from the file.
+    #[test]
+    fn a_transfer_saved_without_the_list_leaves_the_piece_and_says_so() {
+        let note = "pieces of the moved bodies left where they were: `Bar (1)`. This step was saved before a transfer took such pieces along. \
+                    With timeline.edit, set its `pieces_left` to [] to take them, or to their names to keep them there.";
+        let (doc, id, part, moved) = moved_bar(5.0, None);
+        assert!(!doc.to_json().contains("pieces_left"), "nothing is added to such a design");
+        let mut doc = Document::from_json(&doc.to_json()).unwrap();
+        let mut model = Model::new();
+        assert_eq!(built(&mut model, &doc), ["Bar in Part at z 100: 11000"]);
+        assert_eq!(said(&doc, &model, moved), None);
+
+        doc.feature_mut(id).unwrap().kind = slot(10.0);
+        let apart = ["Bar (1) in the design at z 0: 4000", "Bar in Part at z 100: 6000"];
+        assert_eq!(built(&mut model, &doc), apart);
+        assert_eq!(said(&doc, &model, moved).as_deref(), Some(note));
+        let opened = Model::adopt(&doc, &model.saved(&doc).unwrap()).unwrap();
+        assert_eq!((told(&doc, &opened.state()), said(&doc, &opened, moved).as_deref()), (names(&apart), Some(note)));
+
+        // Shallow again, there is no piece to name.
+        let mut shallow = doc.clone();
+        shallow.feature_mut(id).unwrap().kind = slot(5.0);
+        assert_eq!(built(&mut model, &shallow), ["Bar in Part at z 100: 11000"]);
+        assert_eq!(said(&shallow, &model, moved), None);
+
+        // A later step that moves the piece has dealt with it.
+        let mut followed = doc.clone();
+        transfer(&mut followed, &["Bar (1)"], 0, part, 100.0, Some(&["Bar"]));
+        let both = ["Bar (1) in Part at z 100: 4000", "Bar in Part at z 100: 6000"];
+        assert_eq!(built(&mut model, &followed), both);
+        assert_eq!(said(&followed, &model, moved), None);
+
+        // So has either thing the note says to do.
+        for (list, expected) in [(&["Bar (1)"][..], apart), (WHOLE, both)] {
+            let FeatureKind::BodyTransfer { pieces_left, .. } = &mut doc.feature_mut(moved).unwrap().kind else { panic!("a transfer") };
+            *pieces_left = Some(names(list));
+            assert_eq!(built(&mut model, &doc), expected);
+            assert_eq!(said(&doc, &model, moved), None);
+        }
+    }
+
+    /// A piece cut off in the component, after the transfer, was not left by it: nothing is said of it.
+    #[test]
+    fn a_piece_cut_off_after_an_older_transfer_is_not_named() {
+        let (mut doc, _, part, moved) = moved_bar(5.0, None);
+        let id = cut(&mut doc, "Through", box_kind([30.0, -5.0, 100.0], [10.0, 30.0, 10.0], "cut"), "Bar");
+        doc.feature_mut(id).unwrap().component = part;
+        let mut model = Model::new();
+        assert_eq!(built(&mut model, &doc), ["Bar (1) in Part at z 100: 4000", "Bar in Part at z 100: 6000"]);
+        assert_eq!(said(&doc, &model, moved), None);
+    }
+
+    /// The list of pieces left is written to the file and read from it, an empty one too.
+    #[test]
+    fn the_pieces_left_are_saved() {
+        for (left, expected) in [
+            (WHOLE, ["Bar (1) in Part at z 100: 4000", "Bar in Part at z 100: 6000"]),
+            (&["Bar (1)"][..], ["Bar (1) in the design at z 0: 4000", "Bar in Part at z 100: 6000"]),
+        ] {
+            let (doc, _, _, moved) = moved_bar(10.0, Some(left));
+            let opened = Document::from_json(&doc.to_json()).unwrap();
+            assert_eq!(opened.feature(moved).unwrap().kind, doc.feature(moved).unwrap().kind);
+            assert_eq!(opened.to_json(), doc.to_json());
+            assert_eq!(built(&mut Model::new(), &opened), expected);
+        }
+    }
+
+    /// The list is checked where a step is added and where one from a file is built. More pieces than
+    /// one step moves, and a name numbered after the longest a step takes, are let through.
+    #[test]
+    fn a_list_of_pieces_left_that_no_model_gives_is_refused() {
+        let (long, numbered) = ("x".repeat(1025), format!("{} (1)", "x".repeat(512)));
+        let many: Vec<String> = (1..=2000).map(|n| format!("Bar ({n})")).collect();
+        for (left, fine) in [
+            (names(&["Bar (1)", "Bar (1)"]), true),
+            (vec![numbered], true),
+            (many, true),
+            (names(&["Bar (1)", "  "]), false),
+            (names(&["Bar (1)\n"]), false),
+            (vec![long], false),
+            (vec!["Bar (1)".to_string(); 100_001], false),
+        ] {
+            let what = format!("{} names, the first {:?}", left.len(), left.first());
+            let (mut doc, _, part, moved) = moved_bar(5.0, Some(WHOLE));
+            let FeatureKind::BodyTransfer { pieces_left, .. } = &mut doc.feature_mut(moved).unwrap().kind else { panic!("a transfer") };
+            *pieces_left = Some(left);
+            let kind = doc.feature(moved).unwrap().kind.clone();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert_eq!(model.result(moved).unwrap().error.is_none(), fine, "{what}");
+            let before = doc.to_json();
+            assert_eq!(doc.add_feature(kind, None).is_ok(), fine, "{what}");
+            assert!(fine || doc.to_json() == before, "{what}: the design is as it was");
+            assert_eq!(doc.feature(moved).unwrap().component, part);
         }
     }
 }

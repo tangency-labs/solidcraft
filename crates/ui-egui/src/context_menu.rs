@@ -1393,10 +1393,10 @@ pub(crate) fn face_feature_named(app: &SolveApp, body: &ModelBody, index: usize,
 fn moved_from(app: &SolveApp, body: &str, component: u64) -> bool {
     let doc = &app.session.doc;
     let state = app.session.model.state();
+    let along = state.body(body).map(|piece| solidcraft_engine::doc::took_along(doc, &state, piece)).unwrap_or_default();
     doc.features.iter().any(|f| {
-        matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, .. } if *from == component
-            && (bodies.iter().any(|b| b == body)
-                || state.body(body).is_some_and(|piece| solidcraft_engine::doc::took_along(doc, &state, f, piece))))
+        matches!(&f.kind, FeatureKind::BodyTransfer { bodies, from, .. }
+            if *from == component && (bodies.iter().any(|b| b == body) || along.contains(&f.id)))
     })
 }
 
