@@ -2093,6 +2093,23 @@ impl ShortEnds<'_> {
     }
 }
 
+/// Whether `curve` has [`short_ends`] within any of [`SHORT_END_REACH`] of `tol`. Every one is
+/// looked at: a longer one can take in all the knots, and then there is none.
+fn has_short_ends(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    edge: &Curve,
+    ivl: Extent1d,
+    tol: f64,
+) -> Result<bool> {
+    for times in SHORT_END_REACH {
+        if short_ends(k, curve, edge, ivl, times * tol)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The short ends of `curve` within each of [`SHORT_END_REACH`] of `tol`, with the knots of each,
 /// each once. Only those at an end where one of `fails`, the parameters at which `curve` turns too
 /// sharply, lies in the spans that are made anew without them.
@@ -2174,8 +2191,7 @@ fn heal_short_ended_edge_curve(
     };
     let ivl = b.edge(e)?.interval;
     let edge_tol = edge::tolerance(b, e)?;
-    let [.., most] = SHORT_END_REACH;
-    if orig_bs.dim() != 3 || short_ends(k, orig_bs, &orig_curve, ivl, most * edge_tol)?.is_none() {
+    if orig_bs.dim() != 3 || !has_short_ends(k, orig_bs, &orig_curve, ivl, edge_tol)? {
         return Ok(None);
     }
     let ends = edge_ends(k, b, e)?;
@@ -2413,13 +2429,13 @@ fn heal_2d_uv_trim_cusps(
                 continue;
             };
             let ivl = b.edge(e)?.interval;
-            let short_within = |times: f64| match b.edge(e)?.curve.as_ref() {
-                Some(c) => short_ends(k, orig_bs, c, ivl, times * edge::tolerance(b, e)?),
-                None => Ok(None),
-            };
-            let short = short_within(1.0)?;
-            let [.., most] = SHORT_END_REACH;
-            if short_only && short.is_none() && short_within(most)?.is_none() {
+            let (mut short, mut reached) = (None, false);
+            if let Some(c) = b.edge(e)?.curve.as_ref() {
+                let tol = edge::tolerance(b, e)?;
+                short = short_ends(k, orig_bs, c, ivl, tol)?;
+                reached = short.is_some() || has_short_ends(k, orig_bs, c, ivl, tol)?;
+            }
+            if short_only && !reached {
                 continue;
             }
             let ends = edge_ends(k, b, e)?;
@@ -3271,6 +3287,21 @@ mod tests {
             let most = if i == 0 || i > 80 { 1.0e-12 } else { 1.01e-7 };
             assert!(gap <= most, "{t}: {gap}");
         }
+
+        // within 0.02 of an end of this curve lie only the two short steps, and within 1.28 every
+        // knot does: the longest reach finds no short end, and the shortest does
+        let (k, edge) = (
+            Kernel::new(&crate::kernel::KernelOptions::default()),
+            Curve::from(curve.clone()),
+        );
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        assert!(short_ends(&k, &curve, &edge, ivl, 1.28).unwrap().is_none());
+        assert!(has_short_ends(&k, &curve, &edge, ivl, 0.02).unwrap());
+        let found = short_ends_in_reach(&k, &curve, &edge, ivl, 0.02, &[0.0]).unwrap();
+        assert_eq!(found.first().map(|(_, knots)| *knots), Some([2, 0]));
+        // nothing is taken out at an end where the curve passes
+        let none = short_ends_in_reach(&k, &curve, &edge, ivl, 0.02, &[0.5]).unwrap();
+        assert!(none.is_empty());
     }
 
     #[test]
