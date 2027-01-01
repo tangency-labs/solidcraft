@@ -507,10 +507,15 @@ fn strict_keeps_todays_errors_with_joints() {
         ("joint.as_built", json!({"type": "rigid", "a": "LeafA", "b": "Missing"})),
         ("joint.inspect", json!({"joint": "Missing"})),
     ];
+    let base = hinged(ParamCheck::Off);
     for (id, p) in cases {
-        let off = hinged(ParamCheck::Off).execute(id, &p).err().map(|e| e.to_string());
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        let off = s_off.execute(id, &p).err().map(|e| e.to_string());
         assert!(off.is_some(), "{id} {p} should fail today");
-        assert_eq!(hinged(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        assert_eq!(s_strict.execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
     }
 }
 
@@ -1107,8 +1112,17 @@ fn inspect_names_what_edges_and_swept_faces_refer_to() {
 /// a call the handler ignores a wrong-typed key in is refused (the stricter reading).
 #[test]
 fn strict_may_name_another_problem_first_and_refuses_ignored_wrong_types() {
-    let strict = |id: &str, p: Value| hinged(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string());
-    let off = |id: &str, p: Value| hinged(ParamCheck::Off).execute(id, &p).err().map(|e| e.to_string());
+    let base = hinged(ParamCheck::Off);
+    let strict = |id: &str, p: Value| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Strict;
+        s.execute(id, &p).err().map(|e| e.to_string())
+    };
+    let off = |id: &str, p: Value| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        s.execute(id, &p).err().map(|e| e.to_string())
+    };
     for (id, p) in
         [("joint.drive", json!({"joint": "nope", "index": "x", "value": 1})), ("joint.limits", json!({"joint": "Hinge", "index": 9, "min": 0}))]
     {
@@ -1121,7 +1135,11 @@ fn strict_may_name_another_problem_first_and_refuses_ignored_wrong_types() {
         ("joint.delete", json!({"joint": "Hinge", "link": "x"})),
         ("joint.delete", json!({"joint": "Hinge", "origin": 5})),
     ] {
-        let works = |level| hinged(level).execute(id, &p).is_ok();
+        let works = |level| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, &p).is_ok()
+        };
         assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{id} {p}");
     }
 }
@@ -2005,12 +2023,25 @@ fn strict_refuses_wrong_types_the_handlers_ignore_in_the_rest() {
         ("joint.rack_pinion", json!({"a": "P", "b": "Rack", "radius": 10, "quiet": 1})),
         ("joint.screw", json!({"joint": "Nut", "pitch": 2, "reverse": "x"})),
     ];
+    let (base, cam_base) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| cam_rig(ParamCheck::Off));
+        let base = rig(ParamCheck::Off);
+        (base, h.join().unwrap())
+    });
     for (id, p) in cases {
-        let works = |level| rig(level).execute(id, &p).is_ok();
+        let works = |level| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, &p).is_ok()
+        };
         assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{id} {p}");
     }
     let cam = json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}, "follower": 5});
-    let works = |level| cam_rig(level).execute("joint.cam", &cam).is_ok();
+    let works = |level| {
+        let mut s = cam_base.scratch();
+        s.param_check = level;
+        s.execute("joint.cam", &cam).is_ok()
+    };
     assert!(works(ParamCheck::Off) && !works(ParamCheck::Strict), "{cam}");
 }
 

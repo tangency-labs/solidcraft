@@ -88,17 +88,23 @@ fn a_loft_connector_moved_by_a_hair_does_not_change_the_surface() {
     let sections = json!([
         {"sketch": "A", "curves": curves(4)}, {"sketch": "B", "curves": curves(2)}, {"sketch": "C", "curves": curves(4)}
     ]);
-    let (mut new, mut saved) = (Vec::new(), Vec::new());
-    for by in [0.0, 1e-9, -1e-9, 1e-7] {
+    let cases = [0.0, 1e-9, -1e-9, 1e-7];
+    let pairs = crate::run_parallel(cases.len(), |i| {
+        let by = cases[i];
         let mut s = Session::default();
         for (command, params) in &drawn {
             run(&mut s, command, params.clone());
         }
         let connector = json!([{"curve": "w2", "at": 0.989 + by}, {"curve": "w2", "at": 0.141 + by}, {"curve": "w3", "at": 0.22 + by}]);
         run(&mut s, "surface.loft", json!({"sections": sections, "connectors": [connector], "body_name": "L"}));
-        new.push(area(&mut s, "L"));
-        saved.push(area(&mut unmarked(&s), "L"));
-    }
+        let mut u = unmarked(&s);
+        std::thread::scope(|sc| {
+            let h = sc.spawn(|| area(&mut u, "L"));
+            let n = area(&mut s, "L");
+            (n, h.join().unwrap())
+        })
+    });
+    let (new, saved): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
     assert!(alike(&new), "{new:?}");
     assert!((saved[0] - 2694.12).abs() < 0.01, "a saved loft keeps its shape: {saved:?}");
     assert!(!alike(&saved), "it still falls to the rounding: {saved:?}");
@@ -155,14 +161,15 @@ fn sections() -> Value {
 /// to give 928.64 mm2 in place of 918.65, whichever way its walls face.
 #[test]
 fn a_loft_moved_by_a_hair_does_not_change_the_surface() {
-    for faced in [true, false] {
-        let (mut new, mut saved) = (Vec::new(), Vec::new());
-        for by in [0.0, 1e-8, -1e-8] {
-            let mut s = moved(by);
-            run(&mut s, "surface.loft", json!({"sections": sections(), "faced": faced, "body_name": "L"}));
-            new.push(area(&mut s, "L"));
-            saved.push(area(&mut unmarked(&s), "L"));
-        }
+    let cases = [(true, 0.0), (true, 1e-8), (true, -1e-8), (false, 0.0), (false, 1e-8), (false, -1e-8)];
+    let results = crate::run_parallel(cases.len(), |i| {
+        let (faced, by) = cases[i];
+        let mut s = moved(by);
+        run(&mut s, "surface.loft", json!({"sections": sections(), "faced": faced, "body_name": "L"}));
+        (area(&mut s, "L"), area(&mut unmarked(&s), "L"))
+    });
+    for (idx, faced) in [(0, true), (3, false)] {
+        let (new, saved): (Vec<_>, Vec<_>) = results[idx..idx + 3].iter().copied().unzip();
         assert!(alike(&new), "faced {faced}: {new:?}");
         assert!((saved[0] - 918.65).abs() < 0.01 && (saved[1] - 928.64).abs() < 0.01, "a saved loft keeps its shape: {saved:?}");
     }

@@ -59,15 +59,15 @@ fn check_centered(s: &Session, opposed: bool) {
 
 #[test]
 fn new_symmetric_revolves_center_material_for_both_axis_signs_and_negative_angles() {
-    for sign in [-1.0, 1.0] {
-        for angle in ["90 deg", "-90 deg"] {
-            let mut s = crate::session();
-            profile(&mut s, false);
-            turn(&mut s, sign, json!({"angle":angle}));
-            assert!(matches!(s.doc.find_feature("Turn").unwrap().kind, FeatureKind::Revolve { convention: RevolveConvention::SketchNormal, .. }));
-            check_centered(&s, false);
-        }
-    }
+    let cases = [(-1.0, "90 deg"), (-1.0, "-90 deg"), (1.0, "90 deg"), (1.0, "-90 deg")];
+    crate::run_parallel(cases.len(), |i| {
+        let (sign, angle) = cases[i];
+        let mut s = crate::session();
+        profile(&mut s, false);
+        turn(&mut s, sign, json!({"angle":angle}));
+        assert!(matches!(s.doc.find_feature("Turn").unwrap().kind, FeatureKind::Revolve { convention: RevolveConvention::SketchNormal, .. }));
+        check_centered(&s, false);
+    });
 }
 
 #[test]
@@ -238,24 +238,31 @@ fn centered_coplanar_cut_uses_the_actual_angular_interval() {
 
 #[test]
 fn one_sided_and_full_revolves_keep_the_existing_material() {
-    for angle in ["90 deg", "360 deg"] {
-        for sign in [-1.0, 1.0] {
-            for convention in ["legacy_axis_start", "sketch_normal"] {
-                let mut s = crate::session();
-                profile(&mut s, false);
-                turn(&mut s, sign, json!({"angle":angle,"direction":"positive","convention":convention}));
-                let state = s.model.state();
-                let body = &state.bodies[0].body;
-                assert_eq!(body.classify_point(Vec3::new(3.0 / SQRT_2, 5.0, 3.0 / SQRT_2)).unwrap(), solidcraft_kernel::PointClass::Inside);
-                assert_eq!(
-                    body.classify_point(Vec3::new(-3.0 / SQRT_2, 5.0, -3.0 / SQRT_2)).unwrap() == solidcraft_kernel::PointClass::Inside,
-                    angle == "360 deg"
-                );
-                let expected = if angle == "360 deg" { 120.0 * PI } else { 30.0 * PI };
-                assert!((solidcraft_kernel::measure(body).unwrap().volume - expected).abs() < 0.08);
-            }
-        }
-    }
+    let cases = [
+        ("90 deg", -1.0, "legacy_axis_start"),
+        ("90 deg", -1.0, "sketch_normal"),
+        ("90 deg", 1.0, "legacy_axis_start"),
+        ("90 deg", 1.0, "sketch_normal"),
+        ("360 deg", -1.0, "legacy_axis_start"),
+        ("360 deg", -1.0, "sketch_normal"),
+        ("360 deg", 1.0, "legacy_axis_start"),
+        ("360 deg", 1.0, "sketch_normal"),
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (angle, sign, convention) = cases[i];
+        let mut s = crate::session();
+        profile(&mut s, false);
+        turn(&mut s, sign, json!({"angle":angle,"direction":"positive","convention":convention}));
+        let state = s.model.state();
+        let body = &state.bodies[0].body;
+        assert_eq!(body.classify_point(Vec3::new(3.0 / SQRT_2, 5.0, 3.0 / SQRT_2)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(
+            body.classify_point(Vec3::new(-3.0 / SQRT_2, 5.0, -3.0 / SQRT_2)).unwrap() == solidcraft_kernel::PointClass::Inside,
+            angle == "360 deg"
+        );
+        let expected = if angle == "360 deg" { 120.0 * PI } else { 30.0 * PI };
+        assert!((solidcraft_kernel::measure(body).unwrap().volume - expected).abs() < 0.08);
+    });
 }
 
 #[test]
@@ -325,40 +332,40 @@ fn a_turn_of_no_size_or_past_a_full_turn_is_refused_saying_a_negative_angle_turn
 
 #[test]
 fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
-    for sign in [-1.0, 1.0] {
-        for opposed in [false, true] {
-            let mut s = crate::session();
-            run(&mut s, "solid.cylinder", json!({"base":[0,14,-5],"radius":4,"height":15,"body_name":"Post"}));
-            run(&mut s, "sketch.create", json!({"name":"Profile","plane":"XZ"}));
-            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[15,5]}));
-            if opposed {
-                run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-15,0],"p1":[-10,5]}));
-            }
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"origin":[0,0,0],"dir":[0,0,sign]},"to":[4,14,2],"body_name":"Arc"}));
-            let state = s.model.state();
-            let post = &state.body("Post").unwrap().body;
-            let arcs: Vec<_> = state.bodies.iter().filter(|mb| mb.name != "Post").collect();
-            assert_eq!(arcs.len(), if opposed { 2 } else { 1 });
-            for side in if opposed { vec![1.0, -1.0] } else { vec![1.0] } {
-                let probe = Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5);
-                let arc = &arcs.iter().find(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside).unwrap().body;
-                assert_eq!(
-                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5)).unwrap(),
-                    solidcraft_kernel::PointClass::Outside
-                );
-                assert_eq!(
-                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), -6.0, -2.5)).unwrap(),
-                    solidcraft_kernel::PointClass::Outside
-                );
-                let full = PI * (225.0 - 100.0) * 5.0;
-                let angle = solidcraft_kernel::measure(arc).unwrap().volume / full * 360.0;
-                assert!(angle > 60.0 && angle < 90.0, "{angle}");
-                let overlap = solidcraft_kernel::boolean(arc, post, solidcraft_kernel::BoolOp::Intersect).unwrap();
-                assert!(overlap.is_none_or(|b| solidcraft_kernel::measure(&b).unwrap().volume < 1e-3));
-            }
+    let cases = [(-1.0, false), (-1.0, true), (1.0, false), (1.0, true)];
+    crate::run_parallel(cases.len(), |i| {
+        let (sign, opposed) = cases[i];
+        let mut s = crate::session();
+        run(&mut s, "solid.cylinder", json!({"base":[0,14,-5],"radius":4,"height":15,"body_name":"Post"}));
+        run(&mut s, "sketch.create", json!({"name":"Profile","plane":"XZ"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[15,5]}));
+        if opposed {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-15,0],"p1":[-10,5]}));
         }
-    }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":{"origin":[0,0,0],"dir":[0,0,sign]},"to":[4,14,2],"body_name":"Arc"}));
+        let state = s.model.state();
+        let post = &state.body("Post").unwrap().body;
+        let arcs: Vec<_> = state.bodies.iter().filter(|mb| mb.name != "Post").collect();
+        assert_eq!(arcs.len(), if opposed { 2 } else { 1 });
+        for side in if opposed { vec![1.0, -1.0] } else { vec![1.0] } {
+            let probe = Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5);
+            let arc = &arcs.iter().find(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside).unwrap().body;
+            assert_eq!(
+                arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5)).unwrap(),
+                solidcraft_kernel::PointClass::Outside
+            );
+            assert_eq!(
+                arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), -6.0, -2.5)).unwrap(),
+                solidcraft_kernel::PointClass::Outside
+            );
+            let full = PI * (225.0 - 100.0) * 5.0;
+            let angle = solidcraft_kernel::measure(arc).unwrap().volume / full * 360.0;
+            assert!(angle > 60.0 && angle < 90.0, "{angle}");
+            let overlap = solidcraft_kernel::boolean(arc, post, solidcraft_kernel::BoolOp::Intersect).unwrap();
+            assert!(overlap.is_none_or(|b| solidcraft_kernel::measure(&b).unwrap().volume < 1e-3));
+        }
+    });
 }
 
 /// The construction-axis points of a feature's JSON moved along x by `dx`.
@@ -845,8 +852,9 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
         [14.2315, 79.1857],
         [0.0, 80.0]
     ]);
-    let mut volumes = Vec::new();
-    for second in [11.3852, 33.8079] {
+    let seconds = [11.3852, 33.8079];
+    let volumes = crate::run_parallel(seconds.len(), |i| {
+        let second = seconds[i];
         let mut points = vec![json!([100.0, 0.0]), json!([98.9821, second])];
         points.extend(tail.as_array().unwrap().iter().cloned());
         let mut s = crate::session();
@@ -857,8 +865,8 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
         run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "X", "operation": "new", "name": "F", "body_name": "A", "angle": "90 deg"}));
         let body = s.model.state().body("A").unwrap().body.clone();
         assert!(body.validity().is_empty(), "second point y {second}: {:?}", body.validity());
-        volumes.push(exact_volume(&s, "A"));
-    }
+        exact_volume(&s, "A")
+    });
     let (control, bumped) = (volumes[0], volumes[1]);
     assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
     assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");

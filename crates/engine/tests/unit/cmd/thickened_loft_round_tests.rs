@@ -42,19 +42,50 @@ fn measured(s: &mut Session) -> (f64, u64) {
 /// Its short edge takes a round at each of `radii`. A round of radius `r` along an edge takes off a
 /// volume that grows as `r^2`; each of these does to 2 parts in 100 of the 0.1 mm one's, which was
 /// never refused (the edge's two faces are slightly curved).
-fn rounded_at(radii: &[f64]) {
-    let (sharp, faces) = measured(&mut thickened());
-    let share = |r: f64| {
-        let mut s = thickened();
-        run(&mut s, "solid.fillet", json!({"edges": [{"body": "Body2", "index": 0}], "radius": r}));
-        let (volume, now) = measured(&mut s);
-        assert_eq!(now, faces + 1, "{r} mm: the round is one face more");
-        (sharp - volume) / (r * r)
-    };
-    let least = share(0.1);
+fn rounded_at(radii: &[f64], follow_designs: bool) {
+    let mut base = if follow_designs { solidcraft_kernel::rigor::following_designs(thickened) } else { thickened() };
+    let (sharp, faces) = measured(&mut base);
+    let mut all_radii = Vec::with_capacity(radii.len() + 1);
+    all_radii.push(0.1_f64);
+    all_radii.extend_from_slice(radii);
+    let results: Vec<std::sync::Mutex<Option<f64>>> = (0..all_radii.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(all_radii.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let work = || {
+                            loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(&r) = all_radii.get(idx) else { break };
+                                let mut s = base.scratch();
+                                run(&mut s, "solid.fillet", json!({"edges": [{"body": "Body2", "index": 0}], "radius": r}));
+                                let (volume, now) = measured(&mut s);
+                                assert_eq!(now, faces + 1, "{r} mm: the round is one face more");
+                                *results[idx].lock().unwrap() = Some((sharp - volume) / (r * r));
+                            }
+                        };
+                        if follow_designs {
+                            solidcraft_kernel::rigor::following_designs(work);
+                        } else {
+                            work();
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+    let shares: Vec<f64> = results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+    let least = shares[0];
     assert!(least > 0.1, "a round takes something off: {least}");
-    for r in radii {
-        let got = share(*r);
+    for (&r, &got) in radii.iter().zip(&shares[1..]) {
         assert!((got - least).abs() < 0.02 * least, "{r} mm: {got} against {least}");
     }
 }
@@ -62,11 +93,11 @@ fn rounded_at(radii: &[f64]) {
 /// As the app builds a design, with "Certify geometry" off.
 #[test]
 fn the_short_edge_of_a_thickened_loft_is_rounded() {
-    solidcraft_kernel::rigor::following_designs(|| rounded_at(&[0.3, 0.4, 0.54, 0.6, 0.9, 1.0, 1.5, 2.0]));
+    rounded_at(&[0.3, 0.4, 0.54, 0.6, 0.9, 1.0, 1.5, 2.0], true);
 }
 
 /// With "Certify geometry" on.
 #[test]
 fn the_short_edge_of_a_thickened_loft_is_rounded_with_certified_geometry() {
-    rounded_at(&[0.3, 0.54, 0.7, 0.9, 1.1, 1.5, 2.0]);
+    rounded_at(&[0.3, 0.54, 0.7, 0.9, 1.1, 1.5, 2.0], false);
 }

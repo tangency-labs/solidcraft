@@ -50,21 +50,40 @@ fn a_comparison_replies_with_its_schema() {
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
     run(&mut s, "solid.move", json!({"bodies": ["A"], "translate": [0, 0, 0], "copy": true}));
-    let r = run(&mut s, "inspect.compare", json!({}));
-    matches(&r, false);
-    assert!(r["identical"] == true && r["regions"] == json!([]) && r.get("colored_faces").is_none(), "{r}");
+    let base_identical = s.scratch();
     run(&mut s, "solid.box", json!({"length": 6, "width": 5, "height": 2, "corner": [5, 5, 10], "operation": "join", "targets": ["A (2)"]}));
-    let r = run(
-        &mut s,
-        "inspect.compare",
-        json!({"a": "A", "b": "A (2)", "tolerance": 0.01, "spacing": 0.5, "max_points": 1e6, "max_regions": 10, "color": true}),
-    );
-    matches(&r, false);
-    assert_eq!((r["regions"][0]["side"].as_str(), r["identical"].as_bool()), (Some("only_in_b"), Some(false)), "{r}");
-    assert!(r["colored_faces"].as_u64().is_some_and(|n| n > 0), "{r}");
-    let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "color": {"only_in_b": "#123456", "only_in_a": null}}));
-    matches(&r, false);
-    matches(&run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)", "color": false, "tolerence": 1})), true);
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let mut s0 = base_identical.scratch();
+            s0.param_check = ParamCheck::Warn;
+            let r = run(&mut s0, "inspect.compare", json!({}));
+            matches(&r, false);
+            assert!(r["identical"] == true && r["regions"] == json!([]) && r.get("colored_faces").is_none(), "{r}");
+        }
+        1 => {
+            let mut s1 = s.scratch();
+            s1.param_check = ParamCheck::Warn;
+            let r = run(
+                &mut s1,
+                "inspect.compare",
+                json!({"a": "A", "b": "A (2)", "tolerance": 0.01, "spacing": 0.5, "max_points": 1e6, "max_regions": 10, "color": true}),
+            );
+            matches(&r, false);
+            assert_eq!((r["regions"][0]["side"].as_str(), r["identical"].as_bool()), (Some("only_in_b"), Some(false)), "{r}");
+            assert!(r["colored_faces"].as_u64().is_some_and(|n| n > 0), "{r}");
+        }
+        2 => {
+            let mut s2 = s.scratch();
+            s2.param_check = ParamCheck::Warn;
+            let r = run(&mut s2, "inspect.compare", json!({"a": "A", "b": "A (2)", "color": {"only_in_b": "#123456", "only_in_a": null}}));
+            matches(&r, false);
+        }
+        _ => {
+            let mut s3 = s.scratch();
+            s3.param_check = ParamCheck::Warn;
+            matches(&run(&mut s3, "inspect.compare", json!({"a": "A", "b": "A (2)", "color": false, "tolerence": 1})), true);
+        }
+    });
 }
 
 /// A `color` string in the published schema carries the same pattern the handler checks.
@@ -88,14 +107,18 @@ fn measure_regions_is_a_boolean() {
     let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "A"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "B"}));
-    for flag in [json!(true), json!(false), Value::Null] {
-        let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "B", "measure_regions": flag.clone()}));
+    let flags = [json!(true), json!(false), Value::Null];
+    crate::run_parallel(flags.len(), |i| {
+        let flag = &flags[i];
+        let mut s_run = s.scratch();
+        s_run.param_check = ParamCheck::Warn;
+        let r = run(&mut s_run, "inspect.compare", json!({"a": "A", "b": "B", "measure_regions": flag.clone()}));
         let schema = schema.as_value();
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{r}");
         let measured = r["regions"][0]["measured_by"].as_str();
-        assert_eq!(measured, Some(if flag == false { "not measured" } else { "boolean" }), "{flag}: {r}");
-    }
+        assert_eq!(measured, Some(if *flag == false { "not measured" } else { "boolean" }), "{flag}: {r}");
+    });
 }
 
 /// `MeasuredBy::Sampled` serializes as `"sampled"` and matches the output schema.

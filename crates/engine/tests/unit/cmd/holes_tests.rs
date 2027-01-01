@@ -986,42 +986,75 @@ fn through_all_counterbore_and_countersink_head_clearance_past_exit_build_the_wi
     let volume = |s: &Session| s.model.state().body("Plate").unwrap().volume().unwrap();
     let cbore = |depth: f64| json!({"position": [15, 20, 10], "diameter": 3, "type": "counterbore", "cb_diameter": 6, "cb_depth": depth});
     let csink = |depth: f64| json!({"position": [45, 20, 10], "diameter": 3, "type": "countersink", "cs_diameter": 7, "head_clearance": depth});
-    for (hole, key, name, d) in
-        [(&cbore as &dyn Fn(f64) -> Value, "hole.cb_depth", "Counterbore", 6.0), (&csink, "hole.head_clearance", "Countersink", 7.0)]
-    {
-        let want = plate_volume - wide(d);
+    let mut base = crate::session();
+    plate(&mut base);
+    let mut jobs: Vec<(usize, Option<f64>)> = Vec::with_capacity(8);
+    for kind_idx in 0..2usize {
         for deep in [10.0, 20.0, 5000.0] {
-            let check = |s: &Session, how: &str| {
-                let v = volume(s);
-                assert!((v - want).abs() < 1e-6, "{name} {deep} by {how}: {v}, not {want}");
-            };
-            let mut s = crate::session();
-            plate(&mut s);
-            run(&mut s, "solid.hole", hole(deep));
-            check(&s, "solid.hole");
-
-            let mut s = crate::session();
-            plate(&mut s);
-            let mut p = hole(4.0);
-            p["name"] = json!("H");
-            run(&mut s, "solid.hole", p);
-            assert!(volume(&s) > want + 1.0, "{name}: a shallow recess leaves the narrow bore");
-            run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: deep}}));
-            check(&s, "timeline.edit");
-            run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: 4}}));
-            run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole(deep)}));
-            check(&s, "timeline.redefine");
+            jobs.push((kind_idx, Some(deep)));
         }
-        // A set depth cleared to through all.
-        let mut s = crate::session();
-        plate(&mut s);
-        let mut p = hole(10.0);
-        p["name"] = json!("H");
-        p["depth"] = json!(12);
-        run(&mut s, "solid.hole", p);
-        run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"depth": null}}));
-        assert!((volume(&s) - want).abs() < 1e-6, "{name}: clearing the depth: {}", volume(&s));
+        jobs.push((kind_idx, None));
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let jobs = &jobs;
+                let base = &base;
+                let cbore = &cbore;
+                let csink = &csink;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(kind_idx, deep_opt)) = jobs.get(idx) else { break };
+                            let (hole, key, name, d): (&dyn Fn(f64) -> Value, &str, &str, f64) = if kind_idx == 0 {
+                                (cbore, "hole.cb_depth", "Counterbore", 6.0)
+                            } else {
+                                (csink, "hole.head_clearance", "Countersink", 7.0)
+                            };
+                            let want = plate_volume - wide(d);
+                            if let Some(deep) = deep_opt {
+                                let check = |s: &Session, how: &str| {
+                                    let v = volume(s);
+                                    assert!((v - want).abs() < 1e-6, "{name} {deep} by {how}: {v}, not {want}");
+                                };
+                                let mut s = base.scratch();
+                                run(&mut s, "solid.hole", hole(deep));
+                                check(&s, "solid.hole");
+
+                                let mut s = base.scratch();
+                                let mut p = hole(4.0);
+                                p["name"] = json!("H");
+                                run(&mut s, "solid.hole", p);
+                                assert!(volume(&s) > want + 1.0, "{name}: a shallow recess leaves the narrow bore");
+                                run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: deep}}));
+                                check(&s, "timeline.edit");
+                                run(&mut s, "timeline.edit", json!({"feature": "H", "set": {key: 4}}));
+                                run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": hole(deep)}));
+                                check(&s, "timeline.redefine");
+                            } else {
+                                // A set depth cleared to through all.
+                                let mut s = base.scratch();
+                                let mut p = hole(10.0);
+                                p["name"] = json!("H");
+                                p["depth"] = json!(12);
+                                run(&mut s, "solid.hole", p);
+                                run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"depth": null}}));
+                                assert!((volume(&s) - want).abs() < 1e-6, "{name}: clearing the depth: {}", volume(&s));
+                            }
+                        }
+                    })
+                    .expect("spawn through-all hole worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A 60 x 40 x 25 block at `scale`, and the parameters of a hole of diameter 10 right through it
@@ -1040,37 +1073,73 @@ fn scaled_block(scale: f64, hole: Value) -> (Session, Value) {
 #[test]
 fn a_counterbore_as_deep_as_a_through_hole_builds_the_wide_hole_at_every_size() {
     let pi = std::f64::consts::PI;
+    enum Case {
+        Through { scale: f64, depth: f64, csink: bool },
+        Floor { scale: f64, short: f64 },
+    }
+    let mut cases = Vec::with_capacity(15);
     for scale in [0.01, 1.0, 1000.0] {
-        let want = (60_000.0 - 1600.0 * pi) * scale * scale * scale;
         for depth in [25.0, 30.0] {
-            for hole in [
-                json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": depth * scale}),
-                json!({"type": "countersink", "cs_diameter": 16.0 * scale, "head_clearance": depth * scale}),
-            ] {
-                let (mut s, p) = scaled_block(scale, hole);
-                s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale} {p}: {e}"));
-                let m = run(&mut s, "inspect.measure", json!({}));
-                let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-                assert!((volume - want).abs() <= 1e-9 * want, "scale {scale} {p}: {volume}, not {want}");
-                assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale} {p}: {m}");
-            }
+            cases.push(Case::Through { scale, depth, csink: false });
+            cases.push(Case::Through { scale, depth, csink: true });
         }
     }
-    // The floor lies 2e-5 mm above the exit in each, clear of the bodies' tolerance, and the ring
-    // under it stays: at 1000 times the size it was cut through, the floor taken to lie on the
-    // exit face (#38449). Its volume is too small to tell there, its two faces are not.
     for (scale, short) in [(0.01, 0.002), (1.0, 0.00002), (1000.0, 0.00000002)] {
-        let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - short) * scale}));
-        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
-        let m = run(&mut s, "inspect.measure", json!({}));
-        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
-        let want = (60_000.0 - 1600.0 * pi + (64.0 - 25.0) * pi * short) * scale * scale * scale;
-        assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}: {volume}, not {want}");
-        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 2}), "scale {scale}: {m}");
-        let area = m["total"]["area_mm2"].as_f64().unwrap();
-        let want = (9800.0 + 350.0 * pi - 6.0 * pi * short) * scale * scale;
-        assert!((area - want).abs() <= 1e-9 * want, "scale {scale}: area {area}, not {want}");
+        cases.push(Case::Floor { scale, short });
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let cases = &cases;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(case) = cases.get(idx) else { break };
+                            match *case {
+                                Case::Through { scale, depth, csink } => {
+                                    let want = (60_000.0 - 1600.0 * pi) * scale * scale * scale;
+                                    let hole = if csink {
+                                        json!({"type": "countersink", "cs_diameter": 16.0 * scale, "head_clearance": depth * scale})
+                                    } else {
+                                        json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": depth * scale})
+                                    };
+                                    let (mut s, p) = scaled_block(scale, hole);
+                                    s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale} {p}: {e}"));
+                                    let m = run(&mut s, "inspect.measure", json!({}));
+                                    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+                                    assert!((volume - want).abs() <= 1e-9 * want, "scale {scale} {p}: {volume}, not {want}");
+                                    assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale} {p}: {m}");
+                                }
+                                Case::Floor { scale, short } => {
+                                    let (mut s, p) = scaled_block(
+                                        scale,
+                                        json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - short) * scale}),
+                                    );
+                                    s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+                                    let m = run(&mut s, "inspect.measure", json!({}));
+                                    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+                                    let want = (60_000.0 - 1600.0 * pi + (64.0 - 25.0) * pi * short) * scale * scale * scale;
+                                    assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}: {volume}, not {want}");
+                                    assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 2}), "scale {scale}: {m}");
+                                    let area = m["total"]["area_mm2"].as_f64().unwrap();
+                                    let want = (9800.0 + 350.0 * pi - 6.0 * pi * short) * scale * scale;
+                                    assert!((area - want).abs() <= 1e-9 * want, "scale {scale}: area {area}, not {want}");
+                                }
+                            }
+                        }
+                    })
+                    .expect("spawn scaled counterbore worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A blind hole keeps the floor it leaves above the far face, at every size of part: one 2e-5

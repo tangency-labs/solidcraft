@@ -133,14 +133,20 @@ fn against_limits_the_pairs_to_bodies_and_occurrences() {
     let mut s = two_blocks();
     block(&mut s, "C", "BC", -40.0);
     let b = occurrence(&s, "B");
-    let all = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10}));
-    assert_eq!(all["pairs_tested"], 2, "{all}");
-    let named = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "against": ["BC"]}));
-    assert_eq!(named["pairs"].as_array().map(Vec::len), Some(1), "{named}");
-    let _ = pair(&named, "BB", "BC");
-    let by_occurrence = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "against": "A"}));
-    assert_eq!(by_occurrence["pairs"].as_array().map(Vec::len), Some(1), "{by_occurrence}");
-    let _ = pair(&by_occurrence, "BB", "BA");
+    let calls = [
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "against": ["BC"]}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "against": "A"}),
+    ];
+    let results = crate::run_parallel(calls.len(), |i| {
+        let mut s_run = s.scratch();
+        run(&mut s_run, SWEEP, calls[i].clone())
+    });
+    assert_eq!(results[0]["pairs_tested"], 2, "{}", results[0]);
+    assert_eq!(results[1]["pairs"].as_array().map(Vec::len), Some(1), "{}", results[1]);
+    let _ = pair(&results[1], "BB", "BC");
+    assert_eq!(results[2]["pairs"].as_array().map(Vec::len), Some(1), "{}", results[2]);
+    let _ = pair(&results[2], "BB", "BA");
 }
 
 /// `bodies` limits the moving side to some bodies of the occurrence: the others still move with it,
@@ -164,16 +170,19 @@ fn bodies_limits_the_moving_side_to_some_bodies_of_the_occurrence() {
         names.dedup();
         names
     };
-    let all = run(&mut s, SWEEP, call(None));
-    assert_eq!(moving(&all), ["BB", "BX"], "{all}");
-    let some = run(&mut s, SWEEP, call(Some(json!(["BB"]))));
-    assert_eq!(moving(&some), ["BB"], "{some}");
+    let call_args = [None, Some(json!(["BB"])), Some(json!("B"))];
+    let results = crate::run_parallel(call_args.len(), |i| {
+        let mut s_run = s.scratch();
+        run(&mut s_run, SWEEP, call(call_args[i].clone()))
+    });
+    let (all, some, by_occurrence) = (&results[0], &results[1], &results[2]);
+    assert_eq!(moving(all), ["BB", "BX"], "{all}");
+    assert_eq!(moving(some), ["BB"], "{some}");
     assert_eq!(some["not_checked"], json!(["BX"]), "the body left out is named: {some}");
     assert!(all.get("not_checked").is_none(), "nothing left out: {all}");
     assert_eq!(some["pairs"].as_array().map(Vec::len), Some(1), "BX is not a body BB is checked against: {some}");
-    assert_eq!(f(&pair(&some, "BB", "BA")["min_clearance"]), f(&pair(&all, "BB", "BA")["min_clearance"]), "{some}");
-    let by_occurrence = run(&mut s, SWEEP, call(Some(json!("B"))));
-    assert_eq!(moving(&by_occurrence), ["BB", "BX"], "{by_occurrence}");
+    assert_eq!(f(&pair(some, "BB", "BA")["min_clearance"]), f(&pair(all, "BB", "BA")["min_clearance"]), "{some}");
+    assert_eq!(moving(by_occurrence), ["BB", "BX"], "{by_occurrence}");
     // A body of another occurrence, or none at all, is refused.
     for bodies in [json!(["BA"]), json!(["Nope"]), json!([1]), json!([])] {
         assert!(s.execute(SWEEP, &call(Some(bodies.clone()))).is_err(), "{bodies}");
@@ -183,20 +192,32 @@ fn bodies_limits_the_moving_side_to_some_bodies_of_the_occurrence() {
 /// A pair in `ignore_after_contact` is not followed after its first contact.
 #[test]
 fn ignore_after_contact_stops_following_a_pair() {
-    let mut s = two_blocks();
+    let s = two_blocks();
     let b = occurrence(&s, "B");
     let call = |ignore: Value| json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5, "ignore_after_contact": ignore});
-    let followed = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5}));
-    assert_eq!(intervals(pair(&followed, "BB", "BA")), vec![[15.0, 25.0]], "{followed}");
-    for ignore in [json!(["BA"]), json!(["BB"]), json!([["BB", "BA"]]), json!([["A", "B"]]), json!("A")] {
-        let r = run(&mut s, SWEEP, call(ignore.clone()));
+    let ignores = [
+        (None, vec![[15.0, 25.0]], None),
+        (Some(json!(["BA"])), vec![[15.0, 15.0]], Some(15.0)),
+        (Some(json!(["BB"])), vec![[15.0, 15.0]], Some(15.0)),
+        (Some(json!([["BB", "BA"]])), vec![[15.0, 15.0]], Some(15.0)),
+        (Some(json!([["A", "B"]])), vec![[15.0, 15.0]], Some(15.0)),
+        (Some(json!("A")), vec![[15.0, 15.0]], Some(15.0)),
+        (Some(json!([["BB", "BB"]])), vec![[15.0, 25.0]], None),
+    ];
+    crate::run_parallel(ignores.len(), |i| {
+        let (ignore, want_intervals, want_first) = &ignores[i];
+        let mut s_run = s.scratch();
+        let params = match ignore {
+            Some(v) => call(v.clone()),
+            None => json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5}),
+        };
+        let r = run(&mut s_run, SWEEP, params);
         let p = pair(&r, "BB", "BA");
-        assert_eq!(intervals(p), vec![[15.0, 15.0]], "{ignore}: {p}");
-        assert_eq!(f(&p["first_contact"]), 15.0, "{ignore}: {p}");
-    }
-    // A pair that was not listed is followed.
-    let r = run(&mut s, SWEEP, call(json!([["BB", "BB"]])));
-    assert_eq!(intervals(pair(&r, "BB", "BA")), vec![[15.0, 25.0]], "{r}");
+        assert_eq!(&intervals(p), want_intervals, "{ignore:?}: {p}");
+        if let Some(first) = want_first {
+            assert_eq!(f(&p["first_contact"]), *first, "{ignore:?}: {p}");
+        }
+    });
 }
 
 /// Driving a slider through its mate: the cubes touch at 0 and overlap below it.
@@ -206,7 +227,13 @@ fn a_joint_sweep_drives_the_joint_on_a_copy() {
     let b = occurrence(&s, "B");
     let value = |s: &Session| s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0];
     let before = value(&s);
-    let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 5, "contact_tolerance": 0.5}));
+    let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+    let (r, by_id) = std::thread::scope(|scope| {
+        let mut s_id = s.scratch();
+        let h = scope.spawn(move || run(&mut s_id, SWEEP, json!({"occurrence": "B", "joint": id, "from": 10, "to": -10, "step": 5})));
+        let r = run(&mut s, SWEEP, json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 5, "contact_tolerance": 0.5}));
+        (r, h.join().unwrap())
+    });
     assert_eq!(r["steps"], 5, "{r}");
     let p = pair(&r, "BB", "BA");
     assert!(f(&p["min_clearance"]).abs() < 1e-6, "{p}");
@@ -215,8 +242,6 @@ fn a_joint_sweep_drives_the_joint_on_a_copy() {
     assert!(f(&p["first_contact"]).abs() <= 0.5, "{p}");
     assert_eq!(value(&s), before, "the design's joint was not driven");
     // By id as by name.
-    let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
-    let by_id = run(&mut s, SWEEP, json!({"occurrence": "B", "joint": id, "from": 10, "to": -10, "step": 5}));
     assert_eq!(intervals(pair(&by_id, "BB", "BA")), vec![[-5.0, -10.0]], "{by_id}");
 }
 

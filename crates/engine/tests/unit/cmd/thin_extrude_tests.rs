@@ -256,18 +256,21 @@ fn bad_thin_walls_are_refused_and_change_nothing() {
 #[test]
 fn hostile_thin_params_never_panic() {
     let keys = ["curves", "thickness", "thickness2", "side", "distance", "taper", "direction", "to", "operation"];
-    for v in crate::tests::hostile_values().into_iter().chain([json!(1e9), json!(1e-9), json!("1e6 m"), json!(["l1", "l1", "l1"])]) {
-        for k in keys {
-            let mut s = Session::default();
-            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
-            rectangle(&mut s);
-            let mut p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": "two_sides", "thickness2": 1, "distance": 5});
-            p[k] = v.clone();
-            if let Err(crate::EngineError::Internal(id, msg)) = s.execute("solid.extrude", &p) {
-                panic!("{id} {p}: {msg}");
-            }
+    let values: Vec<Value> =
+        crate::tests::hostile_values().into_iter().chain([json!(1e9), json!(1e-9), json!("1e6 m"), json!(["l1", "l1", "l1"])]).collect();
+    let mut base = Session::default();
+    run(&mut base, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    rectangle(&mut base);
+    let jobs: Vec<(usize, &str)> = (0..values.len()).flat_map(|vi| keys.into_iter().map(move |k| (vi, k))).collect();
+    crate::run_parallel(jobs.len(), |ji| {
+        let (vi, k) = jobs[ji];
+        let mut s = base.scratch();
+        let mut p = json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": "two_sides", "thickness2": 1, "distance": 5});
+        p[k] = values[vi].clone();
+        if let Err(crate::EngineError::Internal(id, msg)) = s.execute("solid.extrude", &p) {
+            panic!("{id} {p}: {msg}");
         }
-    }
+    });
 }
 
 // #1519: sketches on a thin extrude's caps. A thin wall's caps are bounded by offset curves the
@@ -589,20 +592,48 @@ fn a_thin_groove_with_spline_corner_walls_chamfers_past_its_rim() {
         let body = &s.model.state().bodies[0].body;
         solidcraft_kernel::tangent_chain(body, &[pick]).and_then(|chain| solidcraft_kernel::chamfer(body, &chain, d))
     };
-    let mut s = Session::default();
-    rod_with_slanted_groove(&mut s, 20.0, 0.25);
-    let before = volume(&mut s);
-    assert!(plain(&s).is_err());
-    chamfer(&mut s);
-    let added = volume(&mut s) - before;
-    assert_eq!(body_count(&mut s), 1);
-    let mut deep = Session::default();
-    rod_with_slanted_groove(&mut deep, 21.0, 1.25);
-    let by_plain = solidcraft_kernel::measure(&plain(&deep).unwrap()).unwrap().volume;
-    chamfer(&mut deep);
-    close(volume(&mut deep), by_plain);
-    run(&mut deep, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, -55], "operation": "intersect", "targets": ["Main"]}));
-    let want = volume(&mut deep) - before;
+    let ((before, added), deep_vol) = std::thread::scope(|scope| {
+        let h_deep = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn_scoped(scope, || {
+                let mut deep = Session::default();
+                rod_with_slanted_groove(&mut deep, 21.0, 1.25);
+                let mut deep_chamfer = deep.scratch();
+                let (by_plain, chamfer_vol) = std::thread::scope(|inner| {
+                    let h_plain = std::thread::Builder::new()
+                        .stack_size(8 << 20)
+                        .spawn_scoped(inner, || solidcraft_kernel::measure(&plain(&deep).unwrap()).unwrap().volume)
+                        .expect("spawn deep plain worker");
+                    chamfer(&mut deep_chamfer);
+                    let chamfer_vol = volume(&mut deep_chamfer);
+                    (h_plain.join().expect("deep plain panicked"), chamfer_vol)
+                });
+                close(chamfer_vol, by_plain);
+                run(
+                    &mut deep_chamfer,
+                    "solid.cylinder",
+                    json!({"radius": 20, "height": 60, "base": [0, 0, -55], "operation": "intersect", "targets": ["Main"]}),
+                );
+                volume(&mut deep_chamfer)
+            })
+            .expect("spawn deep rod worker");
+
+        let mut s = Session::default();
+        rod_with_slanted_groove(&mut s, 20.0, 0.25);
+        let before = volume(&mut s);
+        let mut s_chamfer = s.scratch();
+        let (plain_is_err, after) = std::thread::scope(|inner| {
+            let h_plain =
+                std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(inner, || plain(&s).is_err()).expect("spawn shallow plain worker");
+            chamfer(&mut s_chamfer);
+            let after = volume(&mut s_chamfer);
+            assert_eq!(body_count(&mut s_chamfer), 1);
+            (h_plain.join().expect("shallow plain panicked"), after)
+        });
+        assert!(plain_is_err);
+        ((before, after - before), h_deep.join().expect("deep rod worker panicked"))
+    });
+    let want = deep_vol - before;
     assert!(added > 0.0 && (added - want).abs() <= 1e-9 * want, "added {added}, want {want}");
     let bound = d * d / 2.0 * (island_floor_loop_length(19.75) + std::f64::consts::TAU * d);
     assert!(added < bound, "added {added}, bound {bound}");
@@ -668,20 +699,38 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
     // (18 + x to 20 + x) it is pi (3040 + 3200 tan), outside (20 + x to 22 + x) pi (3360 + 3200 tan).
     // 30 degrees was refused before ("the taper closes the profile": the inner side leaning in
     // reached the axis); a negative taper leans both sides in.
-    for (side, inner, taper) in [
-        ("center", 19.0, 5.0_f64),
-        ("center", 19.0, 10.0),
-        ("center", 19.0, 30.0),
-        ("center", 19.0, -5.0),
-        ("inside", 18.0, 5.0),
-        ("outside", 20.0, 5.0),
-    ] {
+    let mut base_outline = Session::default();
+    run(&mut base_outline, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut base_outline, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut base_outline, "sketch.finish", json!({}));
+
+    let sides = ["center", "inside", "outside"];
+    let straight_names: Vec<Vec<String>> = crate::run_parallel(sides.len(), |si| {
+        let mut straight = base_outline.scratch();
+        run(
+            &mut straight,
+            "solid.extrude",
+            json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": sides[si], "distance": 40, "name": "Funnel"}),
+        );
+        let world = straight.world_state().unwrap();
+        let mut want: Vec<String> = solidcraft_doc::naming::face_names(world.bodies.first().unwrap()).to_vec();
+        want.sort();
+        want
+    });
+
+    let cases = [
+        (0usize, "center", 19.0, 5.0_f64),
+        (0, "center", 19.0, 10.0),
+        (0, "center", 19.0, 30.0),
+        (0, "center", 19.0, -5.0),
+        (1, "inside", 18.0, 5.0),
+        (2, "outside", 20.0, 5.0),
+    ];
+    crate::run_parallel(cases.len(), |ci| {
+        let (side_idx, side, inner, taper) = cases[ci];
         let at = format!("{side} at {taper} deg");
         let t = taper.to_radians().det_tan();
-        let mut s = Session::default();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
-        run(&mut s, "sketch.finish", json!({}));
+        let mut s = base_outline.scratch();
         run(
             &mut s,
             "solid.extrude",
@@ -734,21 +783,9 @@ fn a_taper_leans_both_sides_of_a_closed_wall_the_same_way() {
         // it runs beside (its left is its inside) or lies on.
         let mut names: Vec<String> = solidcraft_doc::naming::face_names(body).to_vec();
         names.sort();
-        let mut straight = Session::default();
-        run(&mut straight, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
-        run(&mut straight, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
-        run(&mut straight, "sketch.finish", json!({}));
-        run(
-            &mut straight,
-            "solid.extrude",
-            json!({"sketch": "Outline", "thin": true, "thickness": 2, "side": side, "distance": 40, "name": "Funnel"}),
-        );
-        let world = straight.world_state().unwrap();
-        let mut want: Vec<String> = solidcraft_doc::naming::face_names(world.bodies.first().unwrap()).to_vec();
-        want.sort();
-        assert_eq!(names, want, "{at}");
+        assert_eq!(names, straight_names[side_idx], "{at}");
         assert_eq!(names.iter().filter(|name| name.contains(":wall:c1:") || name.contains(":side:c1")).count(), 2, "{at}: {names:?}");
-    }
+    });
 
     // A wall along a closed chain of lines: the 40 x 20 rectangle from (5, 5), 2 thick about it
     // and 10 tall at 5 degrees. The section lies between the rectangles 38 + 2 x by 18 + 2 x and

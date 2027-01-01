@@ -63,11 +63,14 @@ fn finger_joint_cuts_long_overlap_without_removing_surrounding_material() {
     use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
-    for clearance in [0.0, 0.2] {
-        let mut s = crate::session();
-        run(&mut s, "solid.box", &json!({"corner":[-200,0,0],"length":450,"width":9.5,"height":254,"body_name":"A","operation":"new"}));
-        run(&mut s, "solid.box", &json!({"corner":[148,-100,0],"length":14,"width":254,"height":254,"body_name":"B","operation":"new"}));
-        let before = (volume(&s, "A"), volume(&s, "B"));
+    let mut base = crate::session();
+    run(&mut base, "solid.box", &json!({"corner":[-200,0,0],"length":450,"width":9.5,"height":254,"body_name":"A","operation":"new"}));
+    run(&mut base, "solid.box", &json!({"corner":[148,-100,0],"length":14,"width":254,"height":254,"body_name":"B","operation":"new"}));
+    let before = (volume(&base, "A"), volume(&base, "B"));
+    let clearances = [0.0, 0.2];
+    crate::run_parallel(clearances.len(), |i| {
+        let clearance = clearances[i];
+        let mut s = base.scratch();
         let feature = run(&mut s, "solid.finger_joint", &json!({"bodies":["A","B"],"count":3,"clearance":clearance}));
         assert!(s.model.result(feature["feature"].as_u64().unwrap()).unwrap().warning.is_none());
         let width = 254.0 / 7.0;
@@ -88,7 +91,7 @@ fn finger_joint_cuts_long_overlap_without_removing_surrounding_material() {
         assert_eq!(a.classify_point(Vec3::new(147.0, 4.75, 1.5 * width)).unwrap(), Inside);
         assert_eq!(b.classify_point(Vec3::new(155.0, 10.5, 0.5 * width)).unwrap(), Inside);
         no_overlap_after(&s);
-    }
+    });
 }
 
 #[test]
@@ -432,11 +435,14 @@ fn finger_joint_patterns_separate_overlap_regions_independently() {
     use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
-    for (clearance, expected_a, expected_b) in [(0.0, 126.0, 189.0), (0.2, 142.08, 209.28)] {
-        let mut s = crossing_blocks();
-        run(&mut s, "solid.box", &json!({"corner":[48,-2,15],"length":4,"width":6,"height":15,"operation":"cut","targets":["B"]}));
-        let before_a = volume(&s, "A");
-        let before_b = volume(&s, "B");
+    let mut base = crossing_blocks();
+    run(&mut base, "solid.box", &json!({"corner":[48,-2,15],"length":4,"width":6,"height":15,"operation":"cut","targets":["B"]}));
+    let before_a = volume(&base, "A");
+    let before_b = volume(&base, "B");
+    let cases = [(0.0, 126.0, 189.0), (0.2, 142.08, 209.28)];
+    crate::run_parallel(cases.len(), |i| {
+        let (clearance, expected_a, expected_b) = cases[i];
+        let mut s = base.scratch();
         let feature = run(&mut s, "solid.finger_joint", &json!({"bodies":["A","B"],"count":2,"clearance":clearance}));
         let state = s.model.state();
         assert!(s.model.result(feature["feature"].as_u64().unwrap()).unwrap().warning.is_none());
@@ -451,7 +457,7 @@ fn finger_joint_patterns_separate_overlap_regions_independently() {
         }
         assert_eq!(state.body("A").unwrap().body.classify_point(Vec3::new(50.0, 1.5, 25.0)).unwrap(), Inside);
         no_overlap_after(&s);
-    }
+    });
 }
 
 #[test]
@@ -459,33 +465,41 @@ fn finger_joint_handles_stepped_overlap_without_cutting_the_gap() {
     use cad_values::Vec3;
     use solidcraft_kernel::PointClass::{Inside, Outside};
 
-    for (bodies, inverted, a_retains_ends) in
-        [(["A", "B"], false, true), (["A", "B"], true, false), (["B", "A"], false, false), (["B", "A"], true, true)]
-    {
-        for clearance in [0.0, 0.2] {
-            let mut s = crossing_blocks();
-            run(&mut s, "solid.box", &json!({"corner":[48,-2,20],"length":4,"width":3.5,"height":10,"operation":"cut","targets":["B"]}));
-            let before = (volume(&s, "A"), volume(&s, "B"));
-            run(&mut s, "solid.finger_joint", &json!({"bodies":bodies,"count":2,"clearance":clearance,"inverted":inverted}));
-            let state = s.model.state();
-            let a = &state.body("A").unwrap().body;
-            let b = &state.body("B").unwrap().body;
-            if clearance == 0.0 {
-                // The notch removes 1.5 mm of the overlap across 10 mm of one slot. When A
-                // owns that slot, clipping therefore removes 3 mm × 1.5 mm × 10 mm less from A.
-                let expected = if a_retains_ends { (180.0, 225.0) } else { (225.0, 180.0) };
-                assert!((before.0 - volume(&s, "A") - expected.0).abs() < 0.005, "{bodies:?} inverted={inverted}");
-                assert!((before.1 - volume(&s, "B") - expected.1).abs() < 0.005, "{bodies:?} inverted={inverted}");
-            }
-            let outside_footprint = if clearance == 0.0 || a_retains_ends { Inside } else { Outside };
-            assert_eq!(a.classify_point(Vec3::new(50.0, 0.75, 25.0)).unwrap(), outside_footprint);
-            assert_eq!(b.classify_point(Vec3::new(50.0, 0.75, 25.0)).unwrap(), Outside);
-            let overlap_point = Vec3::new(50.0, 2.25, 25.0);
-            assert_eq!(a.classify_point(overlap_point).unwrap(), if a_retains_ends { Inside } else { Outside });
-            assert_eq!(b.classify_point(overlap_point).unwrap(), if a_retains_ends { Outside } else { Inside });
-            no_overlap_after(&s);
+    let mut base = crossing_blocks();
+    run(&mut base, "solid.box", &json!({"corner":[48,-2,20],"length":4,"width":3.5,"height":10,"operation":"cut","targets":["B"]}));
+    let before = (volume(&base, "A"), volume(&base, "B"));
+    let combos = [
+        (["A", "B"], false, true, 0.0),
+        (["A", "B"], false, true, 0.2),
+        (["A", "B"], true, false, 0.0),
+        (["A", "B"], true, false, 0.2),
+        (["B", "A"], false, false, 0.0),
+        (["B", "A"], false, false, 0.2),
+        (["B", "A"], true, true, 0.0),
+        (["B", "A"], true, true, 0.2),
+    ];
+    crate::run_parallel(combos.len(), |i| {
+        let (bodies, inverted, a_retains_ends, clearance) = combos[i];
+        let mut s = base.scratch();
+        run(&mut s, "solid.finger_joint", &json!({"bodies":bodies,"count":2,"clearance":clearance,"inverted":inverted}));
+        let state = s.model.state();
+        let a = &state.body("A").unwrap().body;
+        let b = &state.body("B").unwrap().body;
+        if clearance == 0.0 {
+            // The notch removes 1.5 mm of the overlap across 10 mm of one slot. When A
+            // owns that slot, clipping therefore removes 3 mm × 1.5 mm × 10 mm less from A.
+            let expected = if a_retains_ends { (180.0, 225.0) } else { (225.0, 180.0) };
+            assert!((before.0 - volume(&s, "A") - expected.0).abs() < 0.005, "{bodies:?} inverted={inverted}");
+            assert!((before.1 - volume(&s, "B") - expected.1).abs() < 0.005, "{bodies:?} inverted={inverted}");
         }
-    }
+        let outside_footprint = if clearance == 0.0 || a_retains_ends { Inside } else { Outside };
+        assert_eq!(a.classify_point(Vec3::new(50.0, 0.75, 25.0)).unwrap(), outside_footprint);
+        assert_eq!(b.classify_point(Vec3::new(50.0, 0.75, 25.0)).unwrap(), Outside);
+        let overlap_point = Vec3::new(50.0, 2.25, 25.0);
+        assert_eq!(a.classify_point(overlap_point).unwrap(), if a_retains_ends { Inside } else { Outside });
+        assert_eq!(b.classify_point(overlap_point).unwrap(), if a_retains_ends { Outside } else { Inside });
+        no_overlap_after(&s);
+    });
 }
 
 #[test]
@@ -508,20 +522,30 @@ fn finger_joint_zero_clearance_does_not_cut_outside_a_stepped_overlap_footprint(
 
 #[test]
 fn finger_joint_accepts_sloped_overlap_with_rectangular_cuts() {
-    for (bodies, inverted) in [(["A", "B"], false), (["A", "B"], true), (["B", "A"], false), (["B", "A"], true)] {
-        for clearance in [0.0, 0.2] {
-            let mut s = crate::session();
-            run(&mut s, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
-            run(&mut s, "solid.box", &json!({"center":[0,0,25],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
-            run(&mut s, "solid.move", &json!({"bodies":["B"],"axis":[0,1,0],"angle":"20 deg"}));
-            run(&mut s, "solid.move", &json!({"bodies":["B"],"translate":[50,1.5,0]}));
-            let before = (volume(&s, "A"), volume(&s, "B"));
-            run(&mut s, "solid.finger_joint", &json!({"bodies":bodies,"count":3,"clearance":clearance,"inverted":inverted}));
-            assert!(volume(&s, "A") < before.0);
-            assert!(volume(&s, "B") < before.1);
-            no_overlap_after(&s);
-        }
-    }
+    let mut base = crate::session();
+    run(&mut base, "solid.box", &json!({"length":100,"width":3,"height":50,"body_name":"A","operation":"new"}));
+    run(&mut base, "solid.box", &json!({"center":[0,0,25],"length":3,"width":100,"height":50,"body_name":"B","operation":"new"}));
+    run(&mut base, "solid.move", &json!({"bodies":["B"],"axis":[0,1,0],"angle":"20 deg"}));
+    run(&mut base, "solid.move", &json!({"bodies":["B"],"translate":[50,1.5,0]}));
+    let before = (volume(&base, "A"), volume(&base, "B"));
+    let combos = [
+        (["A", "B"], false, 0.0),
+        (["A", "B"], false, 0.2),
+        (["A", "B"], true, 0.0),
+        (["A", "B"], true, 0.2),
+        (["B", "A"], false, 0.0),
+        (["B", "A"], false, 0.2),
+        (["B", "A"], true, 0.0),
+        (["B", "A"], true, 0.2),
+    ];
+    crate::run_parallel(combos.len(), |i| {
+        let (bodies, inverted, clearance) = combos[i];
+        let mut s = base.scratch();
+        run(&mut s, "solid.finger_joint", &json!({"bodies":bodies,"count":3,"clearance":clearance,"inverted":inverted}));
+        assert!(volume(&s, "A") < before.0);
+        assert!(volume(&s, "B") < before.1);
+        no_overlap_after(&s);
+    });
 }
 
 #[test]
@@ -640,7 +664,9 @@ fn finger_joint_multiple_bodies_only_joins_each_later_body_to_the_anchor() {
 
 #[test]
 fn finger_joint_multiple_bodies_restore_failed_pairs_and_continue() {
-    for short_last in [false, true] {
+    let cases = [false, true];
+    crate::run_parallel(cases.len(), |i| {
+        let short_last = cases[i];
         let mut s = three_plate_joint(short_last);
         let short = if short_last { "C" } else { "B" };
         let long = if short_last { "B" } else { "C" };
@@ -675,7 +701,7 @@ fn finger_joint_multiple_bodies_restore_failed_pairs_and_continue() {
         run(&mut s, "edit.undo", &json!({}));
         assert!((volume(&s, "A") - before_a).abs() < 1e-6);
         assert!((volume(&s, long) - before_long).abs() < 1e-6);
-    }
+    });
 }
 
 #[test]

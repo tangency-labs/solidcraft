@@ -367,9 +367,10 @@ fn a_taper_that_closes_before_a_slanted_or_curved_to_face_says_so() {
 #[test]
 fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
-    for (file, was, right) in
-        [("taper-slots-crossing-0.71.0.sc", 267_639.0797328142, 246_989.621), ("taper-round-past-a-side-0.71.0.sc", 35_708.30100975355, 1_318.596)]
-    {
+    let cases =
+        [("taper-slots-crossing-0.71.0.sc", 267_639.0797328142, 246_989.621), ("taper-round-past-a-side-0.71.0.sc", 35_708.30100975355, 1_318.596)];
+    crate::run_parallel(cases.len(), |i| {
+        let (file, was, right) = cases[i];
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = crate::session();
         opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
@@ -383,7 +384,7 @@ fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
         run(&mut opened, "edit.undo", json!({}));
         let rebuilt = volume(&opened);
         assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
-    }
+    });
 }
 
 /// Two plates with a keyhole slot, extruded with a deep inward taper, each saved by a SolidCraft
@@ -399,8 +400,9 @@ fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
 #[test]
 fn tapered_keyhole_plates_saved_wrong_open_as_saved_and_say_so() {
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
-    for (file, was, right) in [("taper-keyhole-0.72.0.sc", 5_254.554523, 5_286.637_7), ("taper-keyhole-turned-0.71.0.sc", 3_148.431345, 3_400.493_6)]
-    {
+    let cases = [("taper-keyhole-0.72.0.sc", 5_254.554523, 5_286.637_7), ("taper-keyhole-turned-0.71.0.sc", 3_148.431345, 3_400.493_6)];
+    crate::run_parallel(cases.len(), |i| {
+        let (file, was, right) = cases[i];
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut opened = crate::session();
         opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
@@ -414,5 +416,5 @@ fn tapered_keyhole_plates_saved_wrong_open_as_saved_and_say_so() {
         run(&mut opened, "edit.undo", json!({}));
         let rebuilt = volume(&opened);
         assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
-    }
+    });
 }

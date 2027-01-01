@@ -1057,23 +1057,64 @@ fn grooved_disc() -> Value {
 #[test]
 fn split_pieces_keep_their_numbers_across_evaluations() {
     let torus: Value = serde_json::from_str(include_str!("../../../../examples/regressions/closed_sweep_torus_cut.json")).unwrap();
-    for (script, pieces) in [(torus, false), (grooved_disc(), true)] {
-        let mut s = crate::session();
-        s.run_script(&script).unwrap();
-        let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
-        let named = |s: &mut Session| -> Vec<(String, [i64; 3])> {
-            let mut faces: Vec<(String, [i64; 3])> = listed(s, &body).into_iter().map(|(n, _, c)| (n, c.map(|x| x.round() as i64))).collect();
-            faces.sort();
-            faces
-        };
-        let first = named(&mut s);
-        assert_eq!(first.iter().any(|(n, _)| n.contains('#')), pieces, "split pieces: {first:?}");
-        for run in 0..10 {
-            let mut fresh = crate::session_new(solidcraft_doc::Document::clone(&s.doc));
-            fresh.refresh();
-            assert_eq!(named(&mut fresh), first, "evaluation {run}");
+    let named = |s: &mut Session, body: &str| -> Vec<(String, [i64; 3])> {
+        let mut faces: Vec<(String, [i64; 3])> = listed(s, body).into_iter().map(|(n, _, c)| (n, c.map(|x| x.round() as i64))).collect();
+        faces.sort();
+        faces
+    };
+    let scripts = [(torus, false), (grooved_disc(), true)];
+    let bases: Vec<(std::sync::Arc<solidcraft_doc::Document>, String, Vec<(String, [i64; 3])>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = scripts
+            .into_iter()
+            .map(|(script, pieces)| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        let mut s = crate::session();
+                        s.run_script(&script).unwrap();
+                        let body = s.model.state().bodies.first().map(|b| b.name.clone()).expect("a body");
+                        let first = named(&mut s, &body);
+                        assert_eq!(first.iter().any(|(n, _)| n.contains('#')), pieces, "split pieces: {first:?}");
+                        (s.doc, body, first)
+                    })
+                    .expect("spawn split-pieces base worker")
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut jobs = Vec::with_capacity(bases.len() * 10);
+    for base_idx in 0..bases.len() {
+        for run in 0..10usize {
+            jobs.push((base_idx, run));
         }
     }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(jobs.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let next = &next;
+                let jobs = &jobs;
+                let bases = &bases;
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(base_idx, run)) = jobs.get(idx) else { break };
+                            let (doc, body, first) = &bases[base_idx];
+                            let mut fresh = crate::session_new(solidcraft_doc::Document::clone(doc));
+                            fresh.refresh();
+                            assert_eq!(named(&mut fresh, body), *first, "evaluation {run}");
+                        }
+                    })
+                    .expect("spawn split-pieces eval worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #32314: two sizes changed in one `parameters.change` left a slot arc's end within the sketch
@@ -3732,7 +3773,7 @@ fn rounded_combine_corner_patches_keep_their_own_names() {
     assert!(faces.iter().any(|f| f["name"] == floor), "the unsplit pocket floor keeps {floor}: {after}");
 }
 
-fn symmetric_thicken_skin_copy() -> Session {
+fn symmetric_thicken_loft() -> Session {
     let mut s = Session::default();
     for (command, params) in [
         ("sketch.create", json!({"plane": "XY", "name": "Low"})),
@@ -3742,6 +3783,15 @@ fn symmetric_thicken_skin_copy() -> Session {
         ("sketch.line", json!({"points": [[0, 20], [0, -20]]})),
         ("sketch.finish", json!({})),
         ("surface.loft", json!({"sections": [{"sketch": "Low", "curves": ["l1"]}, {"sketch": "High", "curves": ["l1"]}]})),
+    ] {
+        run(&mut s, command, params);
+    }
+    s
+}
+
+fn symmetric_thicken_skin_copy() -> Session {
+    let mut s = symmetric_thicken_loft();
+    for (command, params) in [
         ("surface.thicken", json!({"bodies": ["Body1"], "thickness": "3 mm", "symmetric": true, "body_name": "Vane"})),
         ("solid.move", json!({"bodies": ["Vane"], "angle": "90 deg", "origin": [0, 0, 25], "copy": true})),
     ] {
@@ -3812,43 +3862,66 @@ fn saved_symmetric_thicken_skin_names_survive_a_copy_and_reopen() {
 /// An inner copy suffix belongs to the source face; only the outer one is an instance.
 #[test]
 fn saved_symmetric_thicken_skin_names_nested_copy() {
-    let mut doc = (*symmetric_thicken_skin_copy().doc).clone();
-    doc.features.truncate(3);
-    let mut s = Session::new(doc);
+    let mut s = symmetric_thicken_loft();
     run(&mut s, "solid.move", json!({"bodies": ["Body1"], "angle": "90 deg", "copy": true}));
     run(&mut s, "surface.thicken", json!({"bodies": ["Body1 (2)"], "thickness": "3 mm", "symmetric": true, "body_name": "Nested"}));
     run(&mut s, "solid.move", json!({"bodies": ["Nested"], "angle": "90 deg", "copy": true}));
     let copy = s.doc.features[3].id;
     let thicken = s.doc.features[4].id;
     let outer = s.doc.features[5].id;
-    for format in ["solidcraft/83", "solidcraft/85"] {
-        for (body, suffix) in [("Nested", String::new()), ("Nested (2)", format!("@F{outer}.1"))] {
-            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
-            saved["features"].as_array_mut().unwrap().push(json!({
-                "id": 100, "name": "SavedShell", "type": "shell", "suppressed": false,
-                "body": body, "thickness": "3 mm", "faces": [[0, 0, 25], [0, 0, 25]],
-                "face_names": [format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#1{suffix}"),
-                               format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#2{suffix}")]
-            }));
-            saved["next_id"] = json!(101);
-            saved.as_object_mut().unwrap().remove("format_pending");
-            saved["format"] = json!(format);
-            let reopened = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
-            let migrated: Value = serde_json::from_str(&reopened.to_json()).unwrap();
-            let refs = &migrated["features"].as_array().unwrap().last().unwrap()["face_names"];
-            let mut actual: Vec<_> = refs.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect();
-            actual.sort();
-            let mut expected = vec![format!("F3:side:l1@F{copy}.1{suffix}"), format!("F{thicken}:inner(F3:side:l1@F{copy}.1){suffix}")];
-            expected.sort();
-            assert_eq!(actual, expected, "{format}: {body}");
-            let mut cold = Session::new(reopened);
-            run(&mut cold, "model.faces", json!({"body": body}));
-            assert_eq!(error(&cold, "SavedShell"), None, "{format}: {body}");
-            let state = cold.model.state();
-            let built = state.body(body).unwrap();
-            assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
+    let base_json = s.doc.to_json();
+    let cases = [
+        ("solidcraft/83", "Nested", String::new()),
+        ("solidcraft/83", "Nested (2)", format!("@F{outer}.1")),
+        ("solidcraft/85", "Nested", String::new()),
+        ("solidcraft/85", "Nested (2)", format!("@F{outer}.1")),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((format, body, suffix)) = cases.get(idx) else { break };
+                            let mut saved: Value = serde_json::from_str(&base_json).unwrap();
+                            saved["features"].as_array_mut().unwrap().push(json!({
+                                "id": 100, "name": "SavedShell", "type": "shell", "suppressed": false,
+                                "body": body, "thickness": "3 mm", "faces": [[0, 0, 25], [0, 0, 25]],
+                                "face_names": [format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#1{suffix}"),
+                                               format!("F{thicken}:inner(F3:side:l1@F{copy}.1)#2{suffix}")]
+                            }));
+                            saved["next_id"] = json!(101);
+                            saved.as_object_mut().unwrap().remove("format_pending");
+                            saved["format"] = json!(format);
+                            let reopened = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
+                            let migrated: Value = serde_json::from_str(&reopened.to_json()).unwrap();
+                            let refs = &migrated["features"].as_array().unwrap().last().unwrap()["face_names"];
+                            let mut actual: Vec<_> = refs.as_array().unwrap().iter().map(|name| name.as_str().unwrap().to_owned()).collect();
+                            actual.sort();
+                            let mut expected =
+                                vec![format!("F3:side:l1@F{copy}.1{suffix}"), format!("F{thicken}:inner(F3:side:l1@F{copy}.1){suffix}")];
+                            expected.sort();
+                            assert_eq!(actual, expected, "{format}: {body}");
+                            let mut cold = Session::new(reopened);
+                            run(&mut cold, "model.faces", json!({"body": body}));
+                            assert_eq!(error(&cold, "SavedShell"), None, "{format}: {body}");
+                            let state = cold.model.state();
+                            let built = state.body(body).unwrap();
+                            assert!(solidcraft_kernel::measure(&built.body).unwrap().volume > 0.0);
+                        }
+                    })
+                    .unwrap(),
+            );
         }
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// #7595: old offset-cut names numbered both the wall and the two `top` caps.
@@ -4494,29 +4567,40 @@ fn dogbones_stay_on_their_named_edges_when_two_edits_leave_the_bodys_box_as_it_w
         solidcraft_kernel::measure(&state.body("Mount").unwrap().body).unwrap().volume
     };
     let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
-    let want = volume(&build(10.0, 13.0, 8.0));
     // four reliefs down the pocket's 4 mm depth take less than the plain pocket's part
     let plain = 120.0 * 80.0 * 10.0 + std::f64::consts::PI * 225.0 * 13.0 - 2400.0;
+    let built: Vec<(Option<f64>, Option<Session>, Option<f64>)> = crate::run_parallel(3, |i| match i {
+        0 => (Some(volume(&build(10.0, 13.0, 8.0))), None, None),
+        1 => (None, Some(build(8.0, 15.0, 6.0)), None),
+        _ => {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-dogbones-0.64.0.sc");
+            let mut opened = crate::session();
+            opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+            run(&mut opened, "doc.open", json!({"path": path}));
+            let saved = volume(&opened);
+            assert!(near(saved, 102_572.466_223_204), "shown as 0.64.0 saved it at first: {saved}");
+            let said = opened.settle_recheck(true).join(" ");
+            assert!(said.contains("Mount came out differently"), "{said}");
+            assert!(near(volume(&opened), saved), "kept as saved: {}", volume(&opened));
+            run(&mut opened, "edit.undo", json!({}));
+            (None, None, Some(volume(&opened)))
+        }
+    });
+    let want = built[0].0.unwrap();
+    let base_8 = built[1].1.as_ref().unwrap();
+    let reopened = built[2].2.unwrap();
     assert!(want < plain && want > plain - 4.0 * 4.0 * std::f64::consts::PI * 9.0, "{want}");
-    for order in [["T", "H"], ["H", "T"]] {
-        let mut s = build(8.0, 15.0, 6.0);
+    assert!(near(reopened, want), "rebuilt: {reopened} against {want}");
+    let orders = [["T", "H"], ["H", "T"]];
+    crate::run_parallel(orders.len(), |i| {
+        let order = orders[i];
+        let mut s = base_8.scratch();
         for name in order {
             change(&mut s, name, if name == "T" { "10 mm" } else { "13 mm" });
         }
         assert_eq!(error(&s, "Reliefs"), None, "{order:?}");
         assert!(near(volume(&s), want), "{order:?}: {} against {want}", volume(&s));
-    }
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pocket-corner-dogbones-0.64.0.sc");
-    let mut opened = crate::session();
-    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut opened, "doc.open", json!({"path": path}));
-    let saved = volume(&opened);
-    assert!(near(saved, 102_572.466_223_204), "shown as 0.64.0 saved it at first: {saved}");
-    let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Mount came out differently"), "{said}");
-    assert!(near(volume(&opened), saved), "kept as saved: {}", volume(&opened));
-    run(&mut opened, "edit.undo", json!({}));
-    assert!(near(volume(&opened), want), "rebuilt: {} against {want}", volume(&opened));
+    });
 }
 
 /// One piece of a split face pushed: the name its sketch found it by finds the other piece too,

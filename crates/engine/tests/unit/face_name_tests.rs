@@ -522,23 +522,28 @@ fn a_modelled_thread_saved_under_a_numbered_bore_wall_is_found_at_its_pick() {
     let volume_whole = volume(&mut s, "Boss");
 
     let old_index = format!("{}:1", whole[0].strip_suffix(":0").unwrap_or(&whole[0]));
-    for piece in [format!("{}#1", whole[0]), old_index.clone()] {
-        let mut saved = (*s.doc).clone();
-        saved.features[thread].face_names = vec![piece.clone()];
-        let mut reopened = crate::session_opened_at(saved, None, None);
-        let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
-        assert!(result.error.is_none(), "{piece}: {:?}", result.error);
-        assert!((volume(&mut reopened, "Boss") - volume_whole).abs() < 1e-6, "{piece}");
-    }
-
-    let mut off = (*s.doc).clone();
-    off.features[thread].face_names = vec![format!("{}#1", whole[0])];
-    if let solidcraft_doc::FeatureKind::Thread { face, .. } = &mut off.features[thread].kind {
-        face.0 = Vec3::new(50.0, 0.0, 20.0);
-    }
-    let reopened = crate::session_opened_at(off, None, None);
-    let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
-    assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
+    let pieces = [format!("{}#1", whole[0]), old_index];
+    let doc = (*s.doc).clone();
+    crate::run_parallel(3, |i| {
+        if i < 2 {
+            let piece = &pieces[i];
+            let mut saved = doc.clone();
+            saved.features[thread].face_names = vec![piece.clone()];
+            let mut reopened = crate::session_opened_at(saved, None, None);
+            let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
+            assert!(result.error.is_none(), "{piece}: {:?}", result.error);
+            assert!((volume(&mut reopened, "Boss") - volume_whole).abs() < 1e-6, "{piece}");
+        } else {
+            let mut off = doc.clone();
+            off.features[thread].face_names = vec![format!("{}#1", whole[0])];
+            if let solidcraft_doc::FeatureKind::Thread { face, .. } = &mut off.features[thread].kind {
+                face.0 = Vec3::new(50.0, 0.0, 20.0);
+            }
+            let reopened = crate::session_opened_at(off, None, None);
+            let result = reopened.model.result(reopened.doc.features[thread].id).unwrap();
+            assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
+        }
+    });
 }
 
 /// The recovery is a thread's alone (#16602): any other feature saved under the same numbered piece
@@ -1351,23 +1356,27 @@ fn picks_saved_on_the_spans_of_a_railed_loft_wall_build_on_the_one_wall() {
     let link = &mut saved.sketch_mut(trace).unwrap().links[0];
     link.edge_name = Some(format!("{wall}#1|{wall}#2"));
     link.source = solidcraft_sketch::LinkSource::Edge { body: "Fuselage".into(), at: between };
-    let mut reopened = Session::opened_at(saved.clone(), None, None);
-    let result = reopened.model.result(saved.features[split].id).unwrap();
-    assert!(result.error.is_none(), "{:?}", result.error);
-    assert_eq!(faces(&mut reopened, "Fuselage").len(), split_faces);
-    let sketch = reopened.model.result(trace).unwrap();
-    assert!(sketch.error.is_none(), "{:?}", sketch.error);
-    let note = format!("projected edge `{wall}#1|{wall}#2` now lies inside face `{wall}`");
-    assert!(sketch.warning.as_deref().is_some_and(|w| w.contains(&note)), "{:?}", sketch.warning);
-    assert_eq!(reopened.model.state().sketch(trace).unwrap().sketch.curves.len(), curves);
-
-    let mut off = saved;
+    let mut off = saved.clone();
     for p in off.features[split].kind.face_points_mut() {
         *p = Vec3::new(91.1, 20.11, 80.0);
     }
-    let reopened = Session::opened_at(off.clone(), None, None);
-    let result = reopened.model.result(off.features[split].id).unwrap();
-    assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
+    crate::run_parallel(2, |i| {
+        if i == 0 {
+            let mut reopened = Session::opened_at(saved.clone(), None, None);
+            let result = reopened.model.result(saved.features[split].id).unwrap();
+            assert!(result.error.is_none(), "{:?}", result.error);
+            assert_eq!(faces(&mut reopened, "Fuselage").len(), split_faces);
+            let sketch = reopened.model.result(trace).unwrap();
+            assert!(sketch.error.is_none(), "{:?}", sketch.error);
+            let note = format!("projected edge `{wall}#1|{wall}#2` now lies inside face `{wall}`");
+            assert!(sketch.warning.as_deref().is_some_and(|w| w.contains(&note)), "{:?}", sketch.warning);
+            assert_eq!(reopened.model.state().sketch(trace).unwrap().sketch.curves.len(), curves);
+        } else {
+            let reopened = Session::opened_at(off.clone(), None, None);
+            let result = reopened.model.result(off.features[split].id).unwrap();
+            assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
+        }
+    });
 }
 
 /// The fuselage of [`picks_saved_on_the_spans_of_a_railed_loft_wall_build_on_the_one_wall`]:

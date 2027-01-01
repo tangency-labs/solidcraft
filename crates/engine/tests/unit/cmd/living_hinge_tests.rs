@@ -146,12 +146,17 @@ fn a_living_hinge_refuses_no_plate_or_several() {
 
 #[test]
 fn a_living_hinge_warns_when_its_slots_are_no_longer_than_its_bridges() {
-    let mut s = wall();
-    let reply = hinge(&mut s, json!({"bridge": 20})).unwrap();
-    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("no longer than the bridges")), "{reply}");
-    let mut s = wall();
-    let reply = hinge(&mut s, json!({})).unwrap();
-    assert!(!reply["warning"].as_str().is_some_and(|w| w.contains("no longer than the bridges")), "{reply}");
+    let base = wall();
+    crate::run_parallel(2, |i| {
+        let mut s = base.scratch();
+        if i == 0 {
+            let reply = hinge(&mut s, json!({"bridge": 20})).unwrap();
+            assert!(reply["warning"].as_str().is_some_and(|w| w.contains("no longer than the bridges")), "{reply}");
+        } else {
+            let reply = hinge(&mut s, json!({})).unwrap();
+            assert!(!reply["warning"].as_str().is_some_and(|w| w.contains("no longer than the bridges")), "{reply}");
+        }
+    });
 }
 
 /// The agent run of design 3.6, exactly.
@@ -178,21 +183,25 @@ fn with_no_angle_the_slots_run_along_the_areas_longer_side() {
         let solidcraft_doc::FeatureKind::LivingHinge { angle, .. } = &f.kind else { panic!("{f:?}") };
         angle.clone()
     };
-    let mut s = wall();
-    let reply = hinge(&mut s, json!({"angle": null})).unwrap();
-    assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), Some(solidcraft_doc::Expr::new("90 deg")));
-    assert_eq!(reply["slots"].as_u64(), Some(95), "{reply}");
-    assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
-    assert!((volume(&s) - 27737.685930).abs() < 1e-5, "{}", volume(&s));
-
-    let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [120, 60]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let reply = hinge(&mut s, json!({"angle": null})).unwrap();
-    assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), None);
-    assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
+    crate::run_parallel(2, |i| {
+        if i == 0 {
+            let mut s = wall();
+            let reply = hinge(&mut s, json!({"angle": null})).unwrap();
+            assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), Some(solidcraft_doc::Expr::new("90 deg")));
+            assert_eq!(reply["slots"].as_u64(), Some(95), "{reply}");
+            assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
+            assert!((volume(&s) - 27737.685930).abs() < 1e-5, "{}", volume(&s));
+        } else {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [120, 60]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let reply = hinge(&mut s, json!({"angle": null})).unwrap();
+            assert_eq!(angle_of(&s, reply["feature"].as_u64().unwrap()), None);
+            assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
+        }
+    });
 }
 
 /// A hinge bends only where every row is cut through to the plate's edge: Whole and Shorten,
@@ -201,22 +210,33 @@ fn with_no_angle_the_slots_run_along_the_areas_longer_side() {
 #[test]
 fn slots_stopped_short_of_the_plates_edge_warn() {
     let short = |r: &Value| r["warning"].as_str().is_some_and(|w| w.contains("stop short of the plate's edge"));
-    for clip in ["whole", "shorten"] {
-        let mut s = wall();
-        let reply = hinge(&mut s, json!({"clip": clip})).unwrap();
-        assert!(short(&reply), "{clip}: {reply}");
-    }
-    let mut s = wall();
-    let reply = hinge(&mut s, json!({"clip": "run_out"})).unwrap();
-    assert!(!short(&reply), "{reply}");
-
-    let mut s = crate::session();
-    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [80, 70]}));
-    run(&mut s, "sketch.finish", json!({}));
-    let reply = hinge(&mut s, json!({"clip": "whole"})).unwrap();
-    assert!(!short(&reply), "{reply}");
+    let base = wall();
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let mut s = base.scratch();
+            let reply = hinge(&mut s, json!({"clip": "whole"})).unwrap();
+            assert!(short(&reply), "whole: {reply}");
+        }
+        1 => {
+            let mut s = base.scratch();
+            let reply = hinge(&mut s, json!({"clip": "shorten"})).unwrap();
+            assert!(short(&reply), "shorten: {reply}");
+        }
+        2 => {
+            let mut s = base.scratch();
+            let reply = hinge(&mut s, json!({"clip": "run_out"})).unwrap();
+            assert!(!short(&reply), "{reply}");
+        }
+        _ => {
+            let mut s = crate::session();
+            run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [80, 70]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let reply = hinge(&mut s, json!({"clip": "whole"})).unwrap();
+            assert!(!short(&reply), "{reply}");
+        }
+    });
 }
 
 /// Slots shorter than the bridges are still cut (design 6.9), with the warning of design 3.1.

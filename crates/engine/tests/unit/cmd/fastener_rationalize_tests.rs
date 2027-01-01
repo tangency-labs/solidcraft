@@ -89,24 +89,26 @@ fn a_rare_length_folds_into_the_common_one_through_a_hole() {
 /// consolidation is proposed. In a hole 25 mm deep it fits and is.
 #[test]
 fn a_blind_hole_floor_blocks_the_longer_screw() {
-    let mut s = crate::session();
-    let rims = plate(&mut s);
-    screws(&mut s, 20, json!(rims[..6]));
-    let rim = block(&mut s, 30.0, 18.0);
-    screws(&mut s, 16, rim);
-    let r = run(&mut s, "inspect.fastener_rationalize", json!({}));
-    assert_eq!(r["unique_skus"].as_u64(), Some(2), "{r}");
-    assert!(candidates(&r).is_empty() && r["potential_sku_reduction"] == 0, "{r}");
-
-    let mut s = crate::session();
-    let rims = plate(&mut s);
-    screws(&mut s, 20, json!(rims[..6]));
-    let rim = block(&mut s, 30.0, 25.0);
-    screws(&mut s, 16, rim);
-    let r = run(&mut s, "inspect.fastener_rationalize", json!({}));
-    let found = candidates(&r);
-    assert_eq!((found.len(), found.first().and_then(|c| c["safe_verified"].as_bool())), (1, Some(true)), "{r}");
-    assert_eq!(r["potential_sku_reduction"].as_u64(), Some(1), "{r}");
+    let mut base = crate::session();
+    let rims = plate(&mut base);
+    screws(&mut base, 20, json!(rims[..6]));
+    crate::run_parallel(2, |i| {
+        let mut s = base.scratch();
+        if i == 0 {
+            let rim = block(&mut s, 30.0, 18.0);
+            screws(&mut s, 16, rim);
+            let r = run(&mut s, "inspect.fastener_rationalize", json!({}));
+            assert_eq!(r["unique_skus"].as_u64(), Some(2), "{r}");
+            assert!(candidates(&r).is_empty() && r["potential_sku_reduction"] == 0, "{r}");
+        } else {
+            let rim = block(&mut s, 30.0, 25.0);
+            screws(&mut s, 16, rim);
+            let r = run(&mut s, "inspect.fastener_rationalize", json!({}));
+            let found = candidates(&r);
+            assert_eq!((found.len(), found.first().and_then(|c| c["safe_verified"].as_bool())), (1, Some(true)), "{r}");
+            assert_eq!(r["potential_sku_reduction"].as_u64(), Some(1), "{r}");
+        }
+    });
 }
 
 /// An imported mesh far beside the plate is a body without holes: the rare M6x16 still folds into the

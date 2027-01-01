@@ -95,12 +95,18 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.auto_constrain_from_datum", json!({"sketch": -1})),
         ("sketch.finish_auto_constrain", json!({"sketch": {}})),
     ];
-    for (index, (id, p)) in cases.iter().enumerate() {
-        let error = |level: ParamCheck| editing(level).execute(id, p).err().map(|e| e.to_string());
+    let base = editing(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |index| {
+        let (id, ref p) = cases[index];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{index} {id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{index} {id} {p}");
-    }
+    });
 }
 
 /// What strict adds on purpose: a value of the wrong type the handlers read as if the key were

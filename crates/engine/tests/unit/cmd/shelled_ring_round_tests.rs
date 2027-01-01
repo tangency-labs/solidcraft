@@ -49,9 +49,12 @@ fn open(file: &str) -> (Session, String) {
 /// ring turned 120 degrees, whose start-wall round 0.72.0 builds. It rebuilds as it was saved.
 #[test]
 fn a_start_wall_round_saved_by_0_72_0_rebuilds_as_saved() {
-    let (mut s, said) = open("shelled-ring-start-wall-round-0.72.0.sc");
-    assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
-    let (got, want) = (volume(&mut s), mirror_image(120.0));
+    let (got, want) = std::thread::scope(|sc| {
+        let h = sc.spawn(|| mirror_image(120.0));
+        let (mut s, said) = open("shelled-ring-start-wall-round-0.72.0.sc");
+        assert!(said.is_empty() && !s.is_dirty(), "{said:?}");
+        (volume(&mut s), h.join().unwrap())
+    });
     assert!((got - want).abs() < 1e-3, "{got}, its mirror image {want}");
 }
 

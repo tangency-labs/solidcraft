@@ -89,7 +89,7 @@ fn design(level: ParamCheck) -> (Session, Value, Value, Value) {
 /// every missing key.
 #[test]
 fn strict_keeps_todays_errors() {
-    let (_, cuts, ring, _) = design(ParamCheck::Off);
+    let (base, cuts, ring, _) = design(ParamCheck::Off);
     let cases = [
         ("solid.split_body", json!({})),
         ("solid.split_body", json!({"plane": "XY"})),
@@ -145,12 +145,17 @@ fn strict_keeps_todays_errors() {
         ("solid.split_face", json!({"faces": [[10, 15, 20]], "sketch": true})),
         ("solid.split_face", json!({"faces": [[10, 15, 20]], "sketch": "Nope"})),
     ];
-    for (id, p) in cases {
-        let error = |level: ParamCheck| design(level).0.execute(id, &p).err().map(|e| e.to_string());
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
-    }
+    });
 }
 
 /// #28993: a sketch tool with neither `line` nor `curves` names both ways of giving one. The

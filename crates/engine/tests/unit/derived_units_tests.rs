@@ -125,36 +125,41 @@ fn extent(s: &Session, body: &str) -> f64 {
 #[test]
 fn coil_pitch_and_revolutions_keep_their_size_when_the_units_change() {
     use std::f64::consts::TAU;
-    let mut s = crate::session();
-    // Height and revolutions give the pitch.
-    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 2, "height": 16, "section_size": 4, "body_name": "A"}));
-    // Height and pitch give the revolutions: a height with its unit next to a bare pitch, both
-    // millimetres here.
-    run(&mut s, "solid.coil", json!({"diameter": 40, "height": "16 mm", "pitch": 8, "section_size": 4, "base": [100, 0, 0], "body_name": "B"}));
-    let made = shapes(&mut s);
-    let want = PI * 4.0 * TAU * 20.0 * 2.0;
-    for (body, x) in &made {
-        assert!(rel(x.volume, want) < 1e-3, "{body}: {x:?}");
-        assert!((x.size(2) - made[0].1.size(2)).abs() < 1e-6, "{body} is as tall as A: {made:?}");
-    }
-    assert_eq!(inputs(&s, 0)[1], "(16 mm) / (2)", "A's pitch");
-    assert_eq!(inputs(&s, 1)[2], "(16 mm) / (8 mm)", "B's revolutions");
-    let sizes = |s: &Session| [extent(s, "A"), extent(s, "B")];
-    let before = sizes(&s);
-    for u in ["in", "cm", "mm"] {
-        run(&mut s, "document.units", json!({ "units": u }));
-        let now = sizes(&s);
-        assert!(now.iter().zip(&before).all(|(a, b)| rel(*a, *b) < 1e-9), "{u}: {before:?} became {now:?}");
-    }
-    // In an inch design the same bare numbers are inches.
-    let mut s = crate::session();
-    run(&mut s, "document.units", json!({"units": "in"}));
-    run(&mut s, "solid.coil", json!({"diameter": 2, "revolutions": 2, "height": 0.8, "section_size": 0.2, "body_name": "A"}));
-    let a = shape(&mut s, "A");
-    assert!(rel(a.volume, PI * 2.54f64.det_powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
-    let before = extent(&s, "A");
-    run(&mut s, "document.units", json!({"units": "mm"}));
-    assert!(rel(extent(&s, "A"), before) < 1e-9, "{before} became {}", extent(&s, "A"));
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            // In an inch design the same bare numbers are inches.
+            let mut s = crate::session();
+            run(&mut s, "document.units", json!({"units": "in"}));
+            run(&mut s, "solid.coil", json!({"diameter": 2, "revolutions": 2, "height": 0.8, "section_size": 0.2, "body_name": "A"}));
+            let a = shape(&mut s, "A");
+            assert!(rel(a.volume, PI * 2.54f64.det_powi(2) * TAU * 25.4 * 2.0) < 1e-3, "{a:?}");
+            let before = extent(&s, "A");
+            run(&mut s, "document.units", json!({"units": "mm"}));
+            assert!(rel(extent(&s, "A"), before) < 1e-9, "{before} became {}", extent(&s, "A"));
+        });
+        let mut s = crate::session();
+        // Height and revolutions give the pitch.
+        run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 2, "height": 16, "section_size": 4, "body_name": "A"}));
+        // Height and pitch give the revolutions: a height with its unit next to a bare pitch, both
+        // millimetres here.
+        run(&mut s, "solid.coil", json!({"diameter": 40, "height": "16 mm", "pitch": 8, "section_size": 4, "base": [100, 0, 0], "body_name": "B"}));
+        let made = shapes(&mut s);
+        let want = PI * 4.0 * TAU * 20.0 * 2.0;
+        for (body, x) in &made {
+            assert!(rel(x.volume, want) < 1e-3, "{body}: {x:?}");
+            assert!((x.size(2) - made[0].1.size(2)).abs() < 1e-6, "{body} is as tall as A: {made:?}");
+        }
+        assert_eq!(inputs(&s, 0)[1], "(16 mm) / (2)", "A's pitch");
+        assert_eq!(inputs(&s, 1)[2], "(16 mm) / (8 mm)", "B's revolutions");
+        let sizes = |s: &Session| [extent(s, "A"), extent(s, "B")];
+        let before = sizes(&s);
+        for u in ["in", "cm", "mm"] {
+            run(&mut s, "document.units", json!({ "units": u }));
+            let now = sizes(&s);
+            assert!(now.iter().zip(&before).all(|(a, b)| rel(*a, *b) < 1e-9), "{u}: {before:?} became {now:?}");
+        }
+        h.join().unwrap();
+    });
 }
 
 #[test]

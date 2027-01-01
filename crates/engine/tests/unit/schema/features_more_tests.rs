@@ -305,11 +305,18 @@ fn coil_reverse_contract_is_independent_of_clockwise() {
 /// As `assert_strict_keeps_todays_errors`, on the design `fixture` makes: for the calls that need
 /// the sketch's curve or the bodies to get past the handler's first checks.
 fn assert_strict_keeps_errors_on(fixture: fn(ParamCheck) -> Session, cases: &[(&str, Value)]) {
-    for (id, p) in cases {
-        let off = fixture(ParamCheck::Off).execute(id, p).err().map(|e| e.to_string());
+    let base = fixture(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
+        let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
-        assert_eq!(fixture(ParamCheck::Strict).execute(id, p).err().map(|e| e.to_string()), off, "{id} {p}");
-    }
+        assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    });
 }
 
 /// #12655: a `null` or empty `curves`, `bodies`, `tools` or `cells`, which the handlers refuse,
@@ -407,24 +414,34 @@ fn strict_keeps_todays_errors() {
 /// works, with a warning naming the key.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
+    let bases = crate::run_parallel(2, |i| if i == 0 { bracket(ParamCheck::Off) } else { boxes(ParamCheck::Off) });
     let fill = json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]});
-    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (bracket, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
-        (bracket, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
-        (boxes, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
-        (boxes, "solid.boundary_fill", with(&fill, "operation", json!(5)), "operation"),
+    let cases: Vec<(usize, &str, Value, &str)> = vec![
+        (0, "solid.rib", with(&rib(), "flip", json!("yes")), "flip"),
+        (0, "solid.web", with(&rib(), "direction", json!(5)), "direction"),
+        (1, "solid.boundary_fill", with(&fill, "remove_tools", json!("yes")), "remove_tools"),
+        (1, "solid.boundary_fill", with(&fill, "operation", json!(5)), "operation"),
     ];
-    for (fixture, id, p, key) in cases {
-        assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
-        let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    crate::run_parallel(cases.len(), |i| {
+        let (fi, id, ref p, key) = cases[i];
+        let mut s_off = bases[fi].scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{id} {p} works today");
+        let mut s_warn = bases[fi].scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = bases[fi].scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
-    }
+    });
     // A depth of the wrong kind is refused by the handler too, never read as left out.
     let p = with(&rib(), "depth", json!(true));
     for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
-        let error = bracket(level).execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s = bases[0].scratch();
+        s.param_check = level;
+        let error = s.execute("solid.rib", &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("`depth`"), "{p}: {error}");
     }
 }
@@ -505,93 +522,105 @@ fn emboss_contract_keeps_the_handlers_errors() {
 /// and the handler, with the check off, so the two can't drift apart.
 #[test]
 fn the_schemas_take_what_the_handlers_take() {
-    let agree = |fixture: fn(ParamCheck) -> Session, id: &str, schema: schemars::Schema, calls: &[Value]| {
-        let schema = schema.as_value();
-        for p in calls {
-            let takes = fixture(ParamCheck::Off).execute(id, p).is_ok();
-            assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
-        }
-    };
-    agree(
-        bracket,
-        "solid.rib",
-        input_schema_for::<RibParams>(),
-        &[
-            rib(),
-            with(&rib(), "curves", json!("l1")),
-            with(&rib(), "thickness", json!("4 mm")),
-            with(&rib(), "depth", json!(2)),
-            with(&with(&rib(), "draft", json!("2 deg")), "pull", json!("Z")),
-            with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
-            with(&rib(), "curves", json!([])),
-            with(&rib(), "thickness", json!("")),
-            with(&rib(), "sketch", json!([1])),
-        ],
-    );
+    let bases = crate::run_parallel(5, |i| match i {
+        0 => bracket(ParamCheck::Off),
+        1 => boxes(ParamCheck::Off),
+        2 => badge(ParamCheck::Off),
+        3 => coil_section(ParamCheck::Off),
+        _ => above_plate(ParamCheck::Off),
+    });
+    let rib_schema = input_schema_for::<RibParams>();
+    let fill_schema = input_schema_for::<BoundaryFillParams>();
+    let remove_schema = input_schema_for::<RemoveParams>();
+    let emboss_schema = input_schema_for::<EmbossParams>();
+    let coil_schema = input_schema_for::<CoilParams>();
     let custom = with(&rib(), "direction", json!("custom"));
     // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
     let down = with(&custom, "flip", json!(true));
-    for command in ["solid.rib", "solid.web"] {
-        agree(
-            above_plate,
-            command,
-            input_schema_for::<RibParams>(),
-            &[
-                with(&custom, "growth", json!([0, 3, -4])),
-                with(&down, "growth", json!({"axis":"Z"})),
-                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+    let above_plate_calls = vec![
+        with(&custom, "growth", json!([0, 3, -4])),
+        with(&down, "growth", json!({"axis":"Z"})),
+        with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+    ];
+    let cases: Vec<(usize, &str, &Value, Value)> = [
+        (
+            3,
+            "solid.coil",
+            coil_schema.as_value(),
+            vec![coil(), with(&coil(), "section", json!("hexagon")), with(&coil(), "section_position", json!("middle"))],
+        ),
+        (
+            2,
+            "solid.emboss",
+            emboss_schema.as_value(),
+            vec![
+                emboss(),
+                with(&emboss(), "depth", json!("1 mm")),
+                with(&emboss(), "mode", json!("emboss")),
+                with(&emboss(), "profiles", json!("all")),
+                with(&emboss(), "targets", json!(["Sleeve"])),
+                with(&emboss(), "face", json!({"x": 0, "y": 10, "z": 7.5})),
+                with(&emboss(), "offset_x", json!(1)),
+                with(&emboss(), "offset_y", json!("2 mm")),
+                with(&emboss(), "angle", json!("10 deg")),
+                with(&emboss(), "offset_x", json!(null)),
+                with(&emboss(), "offset_x", json!(true)),
+                with(&emboss(), "offset_y", json!({"mm": 2})),
+                with(&emboss(), "angle", json!("")),
+                with(&emboss(), "depth", json!("")),
+                with(&emboss(), "mode", json!("glue")),
+                with(&emboss(), "face", json!([0, 10])),
             ],
-        );
-    }
-    agree(
-        boxes,
-        "solid.boundary_fill",
-        input_schema_for::<BoundaryFillParams>(),
-        &[
-            json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]}),
-            json!({"tools": ["A", "B"], "cells": [{"x": 5, "y": 10, "z": 10}, [25, 10, 10]], "remove_tools": true}),
-            json!({"tools": "A", "cells": [[5, 10, 10]], "operation": "new", "body_name": "Fill"}),
-            json!({"tools": [], "cells": [[15, 10, 10]]}),
-            json!({"tools": ["A", "B"], "cells": []}),
-            json!({"tools": ["A", "B"], "cells": [[15, 10]]}),
-            json!({"tools": ["A", "B"], "cells": [[15, 10, 10]], "operation": "glue"}),
-        ],
-    );
-    agree(
-        boxes,
-        "solid.remove",
-        input_schema_for::<RemoveParams>(),
-        &[json!({"bodies": "B"}), json!({"bodies": ["A", "B"], "name": "Gone"}), json!({"bodies": []}), json!({"bodies": [5]}), json!({})],
-    );
-    agree(
-        badge,
-        "solid.emboss",
-        input_schema_for::<EmbossParams>(),
-        &[
-            emboss(),
-            with(&emboss(), "depth", json!("1 mm")),
-            with(&emboss(), "mode", json!("emboss")),
-            with(&emboss(), "profiles", json!("all")),
-            with(&emboss(), "targets", json!(["Sleeve"])),
-            with(&emboss(), "face", json!({"x": 0, "y": 10, "z": 7.5})),
-            with(&emboss(), "offset_x", json!(1)),
-            with(&emboss(), "offset_y", json!("2 mm")),
-            with(&emboss(), "angle", json!("10 deg")),
-            with(&emboss(), "offset_x", json!(null)),
-            with(&emboss(), "offset_x", json!(true)),
-            with(&emboss(), "offset_y", json!({"mm": 2})),
-            with(&emboss(), "angle", json!("")),
-            with(&emboss(), "depth", json!("")),
-            with(&emboss(), "mode", json!("glue")),
-            with(&emboss(), "face", json!([0, 10])),
-        ],
-    );
-    agree(
-        coil_section,
-        "solid.coil",
-        input_schema_for::<CoilParams>(),
-        &[coil(), with(&coil(), "section", json!("hexagon")), with(&coil(), "section_position", json!("middle"))],
-    );
+        ),
+        (
+            0,
+            "solid.rib",
+            rib_schema.as_value(),
+            vec![
+                rib(),
+                with(&rib(), "curves", json!("l1")),
+                with(&rib(), "thickness", json!("4 mm")),
+                with(&rib(), "depth", json!(2)),
+                with(&with(&rib(), "draft", json!("2 deg")), "pull", json!("Z")),
+                with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
+                with(&rib(), "curves", json!([])),
+                with(&rib(), "thickness", json!("")),
+                with(&rib(), "sketch", json!([1])),
+            ],
+        ),
+        (4, "solid.rib", rib_schema.as_value(), above_plate_calls.clone()),
+        (4, "solid.web", rib_schema.as_value(), above_plate_calls),
+        (
+            1,
+            "solid.boundary_fill",
+            fill_schema.as_value(),
+            vec![
+                json!({"tools": ["A", "B"], "cells": [[15, 10, 10]]}),
+                json!({"tools": ["A", "B"], "cells": [{"x": 5, "y": 10, "z": 10}, [25, 10, 10]], "remove_tools": true}),
+                json!({"tools": "A", "cells": [[5, 10, 10]], "operation": "new", "body_name": "Fill"}),
+                json!({"tools": [], "cells": [[15, 10, 10]]}),
+                json!({"tools": ["A", "B"], "cells": []}),
+                json!({"tools": ["A", "B"], "cells": [[15, 10]]}),
+                json!({"tools": ["A", "B"], "cells": [[15, 10, 10]], "operation": "glue"}),
+            ],
+        ),
+        (
+            1,
+            "solid.remove",
+            remove_schema.as_value(),
+            vec![json!({"bodies": "B"}), json!({"bodies": ["A", "B"], "name": "Gone"}), json!({"bodies": []}), json!({"bodies": [5]}), json!({})],
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(fi, id, schema, calls)| calls.into_iter().map(move |p| (fi, id, schema, p)))
+    .collect();
+    crate::run_parallel(cases.len(), |i| {
+        let (fi, id, schema, ref p) = cases[i];
+        let mut s = bases[fi].scratch();
+        s.param_check = ParamCheck::Off;
+        let takes = s.execute(id, p).is_ok();
+        assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
+    });
 }
 
 /// #12655: each command replies as a feature command does, in Warn without warnings: a rib and a

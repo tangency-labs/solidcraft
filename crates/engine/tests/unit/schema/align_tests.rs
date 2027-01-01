@@ -126,12 +126,18 @@ fn strict_keeps_todays_errors() {
         call(json!({"from_plane": 7.5, "to_plane": true})),
         call(json!({"from": [0, 0, 0], "to": [1, 1, 1], "body_names": [7]})),
     ];
-    for p in &cases {
-        let error = |level: ParamCheck| scene(level).execute("solid.align", p).err().map(|e| e.to_string());
+    let base = scene(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |i| {
+        let p = &cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.align", p).err().map(|e| e.to_string())
+        };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
+    });
     // The ones that fail before any body is looked up, with the shared helper's session.
     assert_strict_keeps_todays_errors(&[
         ("solid.align", json!({})),
@@ -162,13 +168,20 @@ fn keys_the_handler_does_not_read_are_not_checked() {
         // `axes` and `angle` may be `null`.
         call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "axes": null, "angle": null, "flip": null})),
     ];
-    for p in &calls {
-        assert!(scene(ParamCheck::Off).execute("solid.align", p).is_ok(), "{p} works today");
+    let base = scene(ParamCheck::Off);
+    crate::run_parallel(calls.len(), |i| {
+        let p = &calls[i];
+        let run = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.align", p)
+        };
+        assert!(run(ParamCheck::Off).is_ok(), "{p} works today");
         assert!(messages(p).is_empty(), "{p}: {:?}", messages(p));
-        let reply = scene(ParamCheck::Warn).execute("solid.align", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let reply = run(ParamCheck::Warn).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
-        assert!(scene(ParamCheck::Strict).execute("solid.align", p).is_ok(), "{p}");
-    }
+        assert!(run(ParamCheck::Strict).is_ok(), "{p}");
+    });
     // With a plane or a frame the point and face are not read: the handler refuses the call, in
     // its own words, and the contract leaves that to it.
     for p in [
@@ -177,7 +190,11 @@ fn keys_the_handler_does_not_read_are_not_checked() {
         call(json!({"from_frame": {"face": [55, 10, 20]}, "from": 5, "to": [0, 0, 0]})),
     ] {
         assert!(messages(&p).is_empty(), "{p}: {:?}", messages(&p));
-        let error = |level: ParamCheck| scene(level).execute("solid.align", &p).err().map(|e| e.to_string());
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.align", &p).err().map(|e| e.to_string())
+        };
         assert!(error(ParamCheck::Off).is_some_and(|e| e.contains("not both")), "{p}");
         assert_eq!(error(ParamCheck::Strict), error(ParamCheck::Off), "{p}");
     }
@@ -192,18 +209,26 @@ fn the_contract_refuses_what_the_handler_ignores() {
         (call(json!({"from_face": "junk", "from": [50, 0, 20], "to": [0, 0, 0]})), "from_face"),
         (call(json!({"from": {"snap": 5, "at": [50, 0, 20]}, "to": [0, 0, 0]})), "from.snap"),
     ];
+    let base = scene(ParamCheck::Off);
     for (p, key) in cases {
-        assert!(scene(ParamCheck::Off).execute("solid.align", &p).is_ok(), "{p} works today");
-        let warned = scene(ParamCheck::Warn).execute("solid.align", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let run = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.align", &p)
+        };
+        assert!(run(ParamCheck::Off).is_ok(), "{p} works today");
+        let warned = run(ParamCheck::Warn).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{p}: {warned}");
-        let error = scene(ParamCheck::Strict).execute("solid.align", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let error = run(ParamCheck::Strict).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
     }
     // An angle of the wrong kind is refused by the handler too, never read as no turn.
     for angle in [json!(true), json!([])] {
         let p = call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "angle": angle}));
         for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
-            let error = scene(level).execute("solid.align", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            let mut s = base.scratch();
+            s.param_check = level;
+            let error = s.execute("solid.align", &p).err().map(|e| e.to_string()).unwrap_or_default();
             assert!(error.contains("`angle`"), "{p}: {error}");
         }
     }
@@ -268,12 +293,16 @@ fn the_schema_takes_what_the_handler_takes() {
         call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "axes": [true]})),
         call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "flip": "yes"})),
     ];
-    for p in &calls {
+    let base = scene(ParamCheck::Off);
+    crate::run_parallel(calls.len(), |i| {
+        let p = &calls[i];
         // The schema takes a call when the handler does and the check has nothing to say (a
         // `flip` that is not true or false runs today, and is a warning).
-        let takes = scene(ParamCheck::Off).execute("solid.align", p).is_ok();
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        let takes = s.execute("solid.align", p).is_ok();
         assert_eq!(conforms(schema, schema, p), takes && messages(p).is_empty(), "{p}: {:?}", messages(p));
-    }
+    });
 }
 
 /// Each form of the command, in Warn: a reply that matches the output schema and carries no
@@ -300,24 +329,33 @@ fn replies_match_the_output_schema() {
         json!({"bodies": ["A", "B"], "from": [0, 0, 0], "to": [0, 0, 5], "body_name": "unused", "participants": "*"}),
     ];
     let schema = output_schema_for::<FeatureResult>();
-    for p in &calls {
-        let reply = scene(ParamCheck::Warn).execute("solid.align", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let base = scene(ParamCheck::Off);
+    crate::run_parallel(calls.len(), |i| {
+        let p = &calls[i];
+        let run = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.align", p).unwrap_or_else(|e| panic!("{p}: {e}"))
+        };
+        let reply = run(ParamCheck::Warn);
         assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{p}: {reply}");
         assert!(reply.get("param_warnings").is_none(), "{p}: {reply}");
         assert!(messages(p).is_empty(), "{p}: {:?}", messages(p));
-        let strict = scene(ParamCheck::Strict).execute("solid.align", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let strict = run(ParamCheck::Strict);
         // The replies are the same but for the time it took.
         let same = |mut r: Value| {
             r.as_object_mut().map(|o| o.remove("ms"));
             r
         };
-        let off = scene(ParamCheck::Off).execute("solid.align", p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let off = run(ParamCheck::Off);
         assert_eq!(same(strict), same(reply.clone()), "{p}");
         assert_eq!(same(off), same(reply), "{p}");
-    }
+    });
     // A misspelt key still runs in Warn, and says so, with a reply that matches.
     let p = call(json!({"from": [50, 0, 20], "to": [0, 0, 0], "axis": [true, true, true]}));
-    let warned = scene(ParamCheck::Warn).execute("solid.align", &p).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = base.scratch();
+    s.param_check = ParamCheck::Warn;
+    let warned = s.execute("solid.align", &p).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(warned["param_warnings"], json!(["unknown key `axis`; did you mean `axes`?"]), "{warned}");
     assert!(conforms(schema.as_value(), schema.as_value(), &warned), "{warned}");
 }
@@ -338,6 +376,11 @@ fn the_schema_text_is_pinned() {
         assert!(all.contains(&any), "{key}: {all}");
     }
     // `origin` in any case is what the handler reads, and nothing around it.
-    let origin = |t: &str| scene(ParamCheck::Off).execute("solid.align", &call(json!({"from": t, "to": [0, 0, 0]}))).is_ok();
+    let base = scene(ParamCheck::Off);
+    let origin = |t: &str| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Off;
+        s.execute("solid.align", &call(json!({"from": t, "to": [0, 0, 0]}))).is_ok()
+    };
     assert!(origin("origin") && origin("OrIgIn") && !origin(" origin") && !origin("origin\n"));
 }

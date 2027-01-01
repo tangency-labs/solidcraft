@@ -186,20 +186,28 @@ fn only_the_bodies_the_grid_reaches_decide_whether_it_meets_sheet_metal() {
 fn a_margin_keeps_whole_cells_clear_of_the_edge_and_zero_is_plain_whole() {
     // 10 mm cells centred 6 + 12k in a 62 mm field: the first column and row lie 1 mm from the
     // field's edge, the last 3 mm.
-    let removed = |extra: Value| {
-        let mut s = plate(62.0, 3.0);
-        cut(&mut s, extra).unwrap();
+    let base = plate(62.0, 3.0);
+    let extras = [
+        json!({"through_all": true}),
+        json!({"through_all": true, "margin": 0}),
+        json!({"through_all": true, "margin": 0.5}),
+        json!({"through_all": true, "margin": 1.5}),
+        json!({"through_all": true, "margin": 3.5}),
+    ];
+    let removed = crate::run_parallel(extras.len(), |i| {
+        let mut s = base.scratch();
+        cut(&mut s, extras[i].clone()).unwrap();
         62.0 * 62.0 * 3.0 - volume(&s)
-    };
+    });
     let all = 25.0 * 100.0 * 3.0;
-    let plain = removed(json!({"through_all": true}));
+    let plain = removed[0];
     assert!((plain - all).abs() < 1e-6, "{plain}");
-    assert!((removed(json!({"through_all": true, "margin": 0})) - plain).abs() < 1e-9);
-    assert!((removed(json!({"through_all": true, "margin": 0.5})) - all).abs() < 1e-6);
+    assert!((removed[1] - plain).abs() < 1e-9);
+    assert!((removed[2] - all).abs() < 1e-6);
     // Past 1 mm the first column and row go: 4 x 4 cells are left.
-    assert!((removed(json!({"through_all": true, "margin": 1.5})) - 16.0 * 100.0 * 3.0).abs() < 1e-6);
+    assert!((removed[3] - 16.0 * 100.0 * 3.0).abs() < 1e-6);
     // Past 3 mm the last ones too: 3 x 3.
-    assert!((removed(json!({"through_all": true, "margin": 3.5})) - 9.0 * 100.0 * 3.0).abs() < 1e-6);
+    assert!((removed[4] - 9.0 * 100.0 * 3.0).abs() < 1e-6);
 }
 
 #[test]
@@ -355,13 +363,21 @@ fn raised_cells_add_the_volume_a_cut_of_the_same_field_removes() {
 
 #[test]
 fn raised_and_cut_cells_have_the_same_shape_and_count_in_every_clip() {
-    for (shape, clip) in [("hexagon", "snap"), ("hexagon", "free"), ("circle", "whole"), ("triangle", "snap")] {
-        let mut a = plate(62.0, 3.0);
-        cut(&mut a, json!({"shape": shape, "clip": clip, "depth": 1.5})).unwrap();
-        let removed = 62.0 * 62.0 * 3.0 - volume(&a);
-        let mut b = plate(62.0, 3.0);
-        cut(&mut b, json!({"shape": shape, "clip": clip, "mode": "raised", "depth": 1.5, "direction": "negative"})).unwrap();
-        let added = volume(&b) - 62.0 * 62.0 * 3.0;
+    let base = plate(62.0, 3.0);
+    let pairs = [("hexagon", "snap"), ("hexagon", "free"), ("circle", "whole"), ("triangle", "snap")];
+    let deltas = crate::run_parallel(pairs.len() * 2, |idx| {
+        let (shape, clip) = pairs[idx / 2];
+        let mut s = base.scratch();
+        if idx.is_multiple_of(2) {
+            cut(&mut s, json!({"shape": shape, "clip": clip, "depth": 1.5})).unwrap();
+            62.0 * 62.0 * 3.0 - volume(&s)
+        } else {
+            cut(&mut s, json!({"shape": shape, "clip": clip, "mode": "raised", "depth": 1.5, "direction": "negative"})).unwrap();
+            volume(&s) - 62.0 * 62.0 * 3.0
+        }
+    });
+    for (idx, &[removed, added]) in deltas.as_chunks::<2>().0.iter().enumerate() {
+        let (shape, clip) = pairs[idx];
         assert!(removed > 1.0, "{shape} {clip}");
         assert!((removed - added).abs() < 1e-6 * removed, "{shape} {clip}: cut {removed} raised {added}");
     }
@@ -504,21 +520,23 @@ fn a_grid_over_the_old_cap_is_cut_and_one_over_the_cap_is_refused() {
 
 #[test]
 fn keepout_clip_trims_round_a_keep_out_and_defaults_to_clip() {
-    let build = |extra: Value| {
-        let mut s = crate::session();
-        run(&mut s, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Field"}));
-        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
-        run(&mut s, "sketch.circle.center", json!({"center": [31, 31], "diameter": 14.2}));
-        run(&mut s, "sketch.finish", json!({}));
+    let mut base = crate::session();
+    run(&mut base, "solid.box", json!({"length": 62, "width": 62, "height": 3, "body_name": "Plate"}));
+    run(&mut base, "sketch.create", json!({"plane": "XY", "name": "Field"}));
+    run(&mut base, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [62, 62]}));
+    run(&mut base, "sketch.circle.center", json!({"center": [31, 31], "diameter": 14.2}));
+    run(&mut base, "sketch.finish", json!({}));
+    let extras = [json!({}), json!({"keepout_clip": "snap"}), json!({"keepout_clip": "free"})];
+    let vols = crate::run_parallel(extras.len(), |i| {
+        let mut s = base.scratch();
         let mut p = json!({"sketch": "Field", "shape": "hexagon", "size": 8, "web": 2, "through_all": true, "clip": "snap"});
-        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        for (k, v) in extras[i].as_object().cloned().unwrap_or_default() {
             p[k] = v;
         }
         run(&mut s, "solid.cell_grid", p);
         volume(&s)
-    };
-    let (plain, same, free) = (build(json!({})), build(json!({"keepout_clip": "snap"})), build(json!({"keepout_clip": "free"})));
+    });
+    let (plain, same, free) = (vols[0], vols[1], vols[2]);
     assert_eq!(plain, same);
     assert!(free < plain - 1.0, "free cuts into the keep-out's neighbours: {free} vs {plain}");
 }
@@ -532,23 +550,31 @@ fn keepout_clip_is_checked() {
 
 #[test]
 fn snap_inset_leaves_a_thicker_rim_and_needs_snap() {
-    let build = |extra: Value| {
-        let mut s = plate(62.0, 3.0);
+    let base = plate(62.0, 3.0);
+    let extras = [
+        json!({}),
+        json!({"snap_inset": 0}),
+        json!({"snap_inset": 1}),
+        json!({"snap_inset": 1, "clip": "free"}),
+        json!({"snap_inset": 1.5}),
+        json!({"snap_inset": -1}),
+    ];
+    let results = crate::run_parallel(extras.len(), |i| {
+        let mut s = base.scratch();
         let mut p = json!({"sketch": "Field", "shape": "hexagon", "size": 8, "web": 2, "through_all": true, "clip": "snap"});
-        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        for (k, v) in extras[i].as_object().cloned().unwrap_or_default() {
             p[k] = v;
         }
-        let r = s.execute("solid.cell_grid", &p);
-        (r.map(|_| volume(&s)), s)
-    };
-    let (plain, _) = build(json!({}));
-    let (same, _) = build(json!({"snap_inset": 0}));
-    let (inset, _) = build(json!({"snap_inset": 1}));
-    assert_eq!(plain.as_ref().unwrap(), same.as_ref().unwrap());
-    assert!(inset.unwrap() > plain.unwrap() + 1.0, "an inset cuts fewer cells");
-    assert!(build(json!({"snap_inset": 1, "clip": "free"})).0.is_err());
-    assert!(build(json!({"snap_inset": 1.5})).0.is_err());
-    assert!(build(json!({"snap_inset": -1})).0.is_err());
+        s.execute("solid.cell_grid", &p).map(|_| volume(&s))
+    });
+    let plain = results[0].as_ref().unwrap();
+    let same = results[1].as_ref().unwrap();
+    let inset = results[2].as_ref().unwrap();
+    assert_eq!(plain, same);
+    assert!(*inset > *plain + 1.0, "an inset cuts fewer cells");
+    assert!(results[3].is_err());
+    assert!(results[4].is_err());
+    assert!(results[5].is_err());
 }
 
 /// A sketch `name` holding the cell, in its own coordinates, 500 mm above the plane (away from the
@@ -900,59 +926,63 @@ fn adding_the_voronoi_parameters_keeps_the_margin_and_depth_names() {
 /// the >100-cell warning (#25112).
 #[test]
 fn a_cell_grid_cut_touching_a_face_without_removing_material_warns() {
-    let make_plate_with_top_sketch = || {
-        let mut s = crate::session();
-        run(
-            &mut s,
-            "solid.box",
-            json!({"name": "Plate", "body_name": "Plate", "corner": [0, 0, 0], "length": 200, "width": 120, "height": 4, "operation": "new_body"}),
-        );
-        run(&mut s, "sketch.create", json!({"name": "Field", "plane": "XY", "offset": 4}));
-        run(&mut s, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [190, 110], "radius": 5}));
-        run(&mut s, "sketch.finish", json!({}));
-        s
-    };
-
-    // Default positive direction cuts upward into air from z = 4: warns and leaves volume intact.
-    let mut s = make_plate_with_top_sketch();
-    let r = run(
-        &mut s,
-        "solid.cell_grid",
-        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+    let mut base = crate::session();
+    run(
+        &mut base,
+        "solid.box",
+        json!({"name": "Plate", "body_name": "Plate", "corner": [0, 0, 0], "length": 200, "width": 120, "height": 4, "operation": "new_body"}),
     );
-    let w = r["warning"].as_str().unwrap_or("");
-    assert!(w.contains("the cut removes no material"), "expected no-material warning, got {r}");
-    assert!((volume(&s) - 96_000.0).abs() < 1e-6, "{}", volume(&s));
+    run(&mut base, "sketch.create", json!({"name": "Field", "plane": "XY", "offset": 4}));
+    run(&mut base, "sketch.rectangle.rounded", json!({"p0": [10, 10], "p1": [190, 110], "radius": 5}));
+    run(&mut base, "sketch.finish", json!({}));
 
-    // Cutting into the plate (negative direction) removes material with no warning.
-    let mut s = make_plate_with_top_sketch();
-    let r = run(
-        &mut s,
-        "solid.cell_grid",
-        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "direction": "negative", "clip": "whole", "targets": ["Plate"]}),
-    );
-    assert!(r["warning"].is_null(), "a cut that removes material must not warn: {r}");
-    assert!(volume(&s) < 96_000.0 - 100.0, "{}", volume(&s));
-
-    // `through_all: true` cutting upward into air also warns.
-    let mut s = make_plate_with_top_sketch();
-    let r = run(
-        &mut s,
-        "solid.cell_grid",
-        json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "through_all": true, "clip": "whole", "targets": ["Plate"]}),
-    );
-    let w = r["warning"].as_str().unwrap_or("");
-    assert!(w.contains("the cut removes no material"), "through_all into air must warn: {r}");
-
-    // Over 100 cells into air keeps both the large-count warning and the no-material warning.
-    let mut s = make_plate_with_top_sketch();
-    let r = run(
-        &mut s,
-        "solid.cell_grid",
-        json!({"name": "Dense", "sketch": "Field", "size": 10, "web": 2, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
-    );
-    let w = r["warning"].as_str().unwrap_or("");
-    assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            // Default positive direction cuts upward into air from z = 4: warns and leaves volume intact.
+            let mut s = base.scratch();
+            let r = run(
+                &mut s,
+                "solid.cell_grid",
+                json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+            );
+            let w = r["warning"].as_str().unwrap_or("");
+            assert!(w.contains("the cut removes no material"), "expected no-material warning, got {r}");
+            assert!((volume(&s) - 96_000.0).abs() < 1e-6, "{}", volume(&s));
+        }
+        1 => {
+            // Cutting into the plate (negative direction) removes material with no warning.
+            let mut s = base.scratch();
+            let r = run(
+                &mut s,
+                "solid.cell_grid",
+                json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "depth": 4, "direction": "negative", "clip": "whole", "targets": ["Plate"]}),
+            );
+            assert!(r["warning"].is_null(), "a cut that removes material must not warn: {r}");
+            assert!(volume(&s) < 96_000.0 - 100.0, "{}", volume(&s));
+        }
+        2 => {
+            // `through_all: true` cutting upward into air also warns.
+            let mut s = base.scratch();
+            let r = run(
+                &mut s,
+                "solid.cell_grid",
+                json!({"name": "Hex", "sketch": "Field", "size": 20, "web": 3, "through_all": true, "clip": "whole", "targets": ["Plate"]}),
+            );
+            let w = r["warning"].as_str().unwrap_or("");
+            assert!(w.contains("the cut removes no material"), "through_all into air must warn: {r}");
+        }
+        _ => {
+            // Over 100 cells into air keeps both the large-count warning and the no-material warning.
+            let mut s = base.scratch();
+            let r = run(
+                &mut s,
+                "solid.cell_grid",
+                json!({"name": "Dense", "sketch": "Field", "size": 10, "web": 2, "depth": 4, "clip": "whole", "targets": ["Plate"]}),
+            );
+            let w = r["warning"].as_str().unwrap_or("");
+            assert!(w.contains("takes a while") && w.contains("the cut removes no material"), "both warnings expected, got {r}");
+        }
+    });
 }
 
 /// #25863: Voronoi cells snapped to the outline keep sharp or tighter corners there; the grid

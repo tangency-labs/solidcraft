@@ -392,16 +392,18 @@ fn a_holes_halves_keep_their_numbers_when_the_sheet_is_mirrored() {
 /// an earlier sketch point disappears, including when the sheet is built flat and folded again.
 #[test]
 fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
-    for (sketch_plane, axis, centers, z, diameter, depth, walls) in [
+    let cases = [
         (json!({"plane": "XY", "offset": 2.5}), 0, [20.0, 50.0, 80.0], 30.0, 8.0, None, 2),
         (json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}), 1, [20.0, 35.0, 50.0], 1.25, 1.0, Some(20.0), 1),
-    ] {
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (ref sketch_plane, axis, centers, z, diameter, depth, walls) = cases[i];
         let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "sheet.flange", json!({"sketch": "Plate"}));
-        let mut sketch = sketch_plane;
+        let mut sketch = sketch_plane.clone();
         sketch["name"] = json!("DrillPoints");
         run(&mut s, "sketch.create", sketch);
         for center in centers {
@@ -442,7 +444,7 @@ fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
         assert_eq!(names(&mut s), expected, "unfolded");
         run(&mut s, "sheet.refold", json!({}));
         assert_eq!(names(&mut s), expected, "refolded");
-    }
+    });
 }
 
 /// #7990: unfolding, cutting a hole into the flat and refolding keeps every face's name: the flat

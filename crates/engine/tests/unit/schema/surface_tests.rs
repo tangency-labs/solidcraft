@@ -110,11 +110,18 @@ fn schemas_and_the_key_check_agree() {
 /// As `assert_strict_keeps_todays_errors`, on the design `fixture` makes: for the calls that need
 /// a body to get past the handler's first checks.
 fn assert_strict_keeps_errors_on(fixture: fn(ParamCheck) -> Session, cases: &[(&str, Value)]) {
-    for (id, p) in cases {
-        let off = fixture(ParamCheck::Off).execute(id, p).err().map(|e| e.to_string());
+    let base = fixture(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
+        let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
-        assert_eq!(fixture(ParamCheck::Strict).execute(id, p).err().map(|e| e.to_string()), off, "{id} {p}");
-    }
+        assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
+    });
 }
 
 /// #12627: a `null` or empty `bodies` (Stitch, Thicken), and a `null` `faces` (Offset Surface)
@@ -223,26 +230,40 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         }
         p
     };
-    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
-        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
-        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "outer": 1}), "outer"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
-        (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
-        (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
-        (shell, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges"),
+    // Build each distinct fixture once in parallel, then run all 11 cases on scratch copies.
+    let bases = crate::run_parallel(4, |i| match i {
+        0 => cube(ParamCheck::Off),
+        1 => sheet(ParamCheck::Off),
+        2 => plate(ParamCheck::Off),
+        _ => shell(ParamCheck::Off),
+    });
+    let cases: Vec<(usize, &str, Value, &str)> = vec![
+        (3, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
+        (3, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
+        (3, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges"),
+        (2, "surface.untrim", json!({"face": plate_top(), "outer": 1}), "outer"),
+        (2, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
+        (1, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
+        (1, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
+        (1, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
+        (0, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
+        (0, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
+        (0, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
     ];
-    for (fixture, id, p, key) in cases {
-        assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
-        let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    crate::run_parallel(cases.len(), |i| {
+        let (fi, id, ref p, key) = cases[i];
+        let mut s_off = bases[fi].scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{id} {p} works today");
+        let mut s_warn = bases[fi].scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = bases[fi].scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
-    }
+    });
 }
 
 /// #34053: a string `outer` is a mode since `"full"`, so one that names no mode (`"yes"`, which
@@ -262,59 +283,72 @@ fn an_outer_string_that_is_no_mode_is_refused() {
 /// Untrim on the plate and Fair Surface on the shell.
 #[test]
 fn the_schemas_take_what_the_handlers_take() {
-    let agree = |fixture: fn(ParamCheck) -> Session, id: &str, schema: schemars::Schema, calls: &[Value]| {
-        let schema = schema.as_value();
-        for p in calls {
-            let takes = fixture(ParamCheck::Off).execute(id, p).is_ok();
-            assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
-        }
-    };
-    agree(
-        cube,
-        "surface.offset",
-        input_schema_for::<OffsetParams>(),
-        &[
-            json!({"faces": [[5, 5, 10]], "distance": 2}),
-            json!({"faces": [{"x": 5, "y": 5, "z": 10}], "distance": "2 mm", "chain": true, "tolerance": "0.05 mm", "body": "Box"}),
-            json!({"faces": [[5, 5, 10]], "distance": 0, "body_name": "Copy"}),
-            json!({"faces": [], "distance": 2}),
-            json!({"faces": [[5, 5]], "distance": 2}),
-            json!({"faces": [[5, 5, 10]], "distance": ""}),
-            json!({"faces": [[5, 5, 10]]}),
-        ],
-    );
-    agree(
-        plate,
-        "surface.untrim",
-        input_schema_for::<UntrimParams>(),
-        &[
-            json!({"face": plate_top()}),
-            json!({"face": plate_top(), "holes": "all"}),
-            json!({"face": plate_top(), "holes": null}),
-            json!({"face": plate_top(), "holes": [[22, 10, 2]], "body_name": "Two"}),
-            json!({"face": plate_top(), "outer": "full"}),
-            json!({"face": plate_top(), "outer": true}),
-            json!({"face": plate_top(), "outer": "whole"}),
-            json!({"face": {"body": "Plate", "point": [5, 5, 2], "note": "top"}}),
-            json!({"face": plate_top(), "holes": "All"}),
-            json!({"face": plate_top(), "holes": [[22, 10]]}),
-            json!({"face": {"body": 5, "point": [5, 5, 2]}}),
-            json!({"holes": "all"}),
-        ],
-    );
-    agree(
-        shell,
-        "surface.fair",
-        input_schema_for::<FairParams>(),
-        &[
-            json!({"body": "Shell", "tolerance": 1.0}),
-            json!({"body": "Shell", "tolerance": 1.0, "strength": 0.5, "iterations": 2.5, "keep_edges": false}),
-            json!({"body": "Shell", "tolerance": 1.0, "strength": 1, "iterations": 1}),
-            json!({"body": "Shell", "tolerance": 1.0, "strength": 1.5}),
-            json!({"body": "Shell", "tolerance": 1.0, "iterations": 0.5}),
-            json!({"body": "Shell", "tolerance": 1.0, "faces": [[0, 0, 10]]}),
-        ],
-    );
+    let bases = crate::run_parallel(3, |i| match i {
+        0 => cube(ParamCheck::Off),
+        1 => plate(ParamCheck::Off),
+        _ => shell(ParamCheck::Off),
+    });
+    let offset_schema = input_schema_for::<OffsetParams>();
+    let untrim_schema = input_schema_for::<UntrimParams>();
+    let fair_schema = input_schema_for::<FairParams>();
+    let cases: Vec<(usize, &str, &Value, Value)> = [
+        (
+            2,
+            "surface.fair",
+            fair_schema.as_value(),
+            vec![
+                json!({"body": "Shell", "tolerance": 1.0}),
+                json!({"body": "Shell", "tolerance": 1.0, "strength": 0.5, "iterations": 2.5, "keep_edges": false}),
+                json!({"body": "Shell", "tolerance": 1.0, "strength": 1, "iterations": 1}),
+                json!({"body": "Shell", "tolerance": 1.0, "strength": 1.5}),
+                json!({"body": "Shell", "tolerance": 1.0, "iterations": 0.5}),
+                json!({"body": "Shell", "tolerance": 1.0, "faces": [[0, 0, 10]]}),
+            ],
+        ),
+        (
+            1,
+            "surface.untrim",
+            untrim_schema.as_value(),
+            vec![
+                json!({"face": plate_top()}),
+                json!({"face": plate_top(), "holes": "all"}),
+                json!({"face": plate_top(), "holes": null}),
+                json!({"face": plate_top(), "holes": [[22, 10, 2]], "body_name": "Two"}),
+                json!({"face": plate_top(), "outer": "full"}),
+                json!({"face": plate_top(), "outer": true}),
+                json!({"face": plate_top(), "outer": "whole"}),
+                json!({"face": {"body": "Plate", "point": [5, 5, 2], "note": "top"}}),
+                json!({"face": plate_top(), "holes": "All"}),
+                json!({"face": plate_top(), "holes": [[22, 10]]}),
+                json!({"face": {"body": 5, "point": [5, 5, 2]}}),
+                json!({"holes": "all"}),
+            ],
+        ),
+        (
+            0,
+            "surface.offset",
+            offset_schema.as_value(),
+            vec![
+                json!({"faces": [[5, 5, 10]], "distance": 2}),
+                json!({"faces": [{"x": 5, "y": 5, "z": 10}], "distance": "2 mm", "chain": true, "tolerance": "0.05 mm", "body": "Box"}),
+                json!({"faces": [[5, 5, 10]], "distance": 0, "body_name": "Copy"}),
+                json!({"faces": [], "distance": 2}),
+                json!({"faces": [[5, 5]], "distance": 2}),
+                json!({"faces": [[5, 5, 10]], "distance": ""}),
+                json!({"faces": [[5, 5, 10]]}),
+            ],
+        ),
+    ]
+    .into_iter()
+    .flat_map(|(fi, id, schema, calls)| calls.into_iter().map(move |p| (fi, id, schema, p)))
+    .collect();
+    crate::run_parallel(cases.len(), |i| {
+        let (fi, id, schema, ref p) = cases[i];
+        let mut s = bases[fi].scratch();
+        s.param_check = ParamCheck::Off;
+        let takes = s.execute(id, p).is_ok();
+        assert_eq!(conforms(schema, schema, p), takes, "{id} {p}");
+    });
 }
 
 /// #12627: each command replies as a feature command does, in Warn without warnings: a cube taken
@@ -366,11 +400,18 @@ fn sheet_error(level: ParamCheck, id: &str, p: &Value) -> Option<String> {
 /// Each call fails with the same message whether or not the contract reads it first. On the
 /// sheet, so the handler gets past its check that the body exists.
 fn assert_sheet_keeps_todays_errors(id: &str, calls: &[Value]) {
-    for p in calls {
-        let off = sheet_error(ParamCheck::Off, id, p);
+    let base = sheet(ParamCheck::Off);
+    crate::run_parallel(calls.len(), |i| {
+        let p = &calls[i];
+        let err = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute(id, p).err().map(|e| e.to_string())
+        };
+        let off = err(ParamCheck::Off);
         assert!(off.is_some(), "{p} should fail today");
-        assert_eq!(sheet_error(ParamCheck::Strict, id, p), off, "{p}");
-    }
+        assert_eq!(err(ParamCheck::Strict), off, "{p}");
+    });
 }
 
 /// Surface Extend and Surface Trim describe their keys, keep today's errors, and each form's reply

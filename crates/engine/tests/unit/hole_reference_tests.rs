@@ -185,10 +185,12 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
     // on that right edge. The copies place the hole as it was placed: the rounded edge's name
     // finds no edge in the model after the fillet, and they were refused ("the reference …
     // no longer exists as it was picked").
-    for (command, params, copy) in [
+    let cases = [
         ("solid.mirror", json!({"features": ["H"], "plane": "YZ", "name": "M"}), (-25.0, -8.0)),
         ("solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 12, "name": "P"}), (25.0, 4.0)),
-    ] {
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (command, ref params, copy) = cases[i];
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40, -20], "p1": [40, 20]}));
@@ -205,7 +207,7 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
         let drilled = measure(&mut s);
         run(&mut s, "solid.fillet", json!({"edges": [[40, 0, 10]], "radius": 2}));
         let rounded = measure(&mut s);
-        let r = s.execute(command, &params);
+        let r = s.execute(command, params);
         assert!(r.is_ok(), "{command}: {r:?}");
         bore_at(&s, 25.0, -8.0, 10.0);
         bore_at(&s, copy.0, copy.1, 10.0);
@@ -220,7 +222,7 @@ fn a_referenced_hole_is_copied_after_a_later_fillet_rounds_its_reference_edge() 
             let want = count(&rounded, what) + count(&drilled, what) - count(&block, what);
             assert_eq!(count(&copied, what), want, "{command}: {what}: block {block}, drilled {drilled}, rounded {rounded}, copied {copied}");
         }
-    }
+    });
 }
 
 #[test]
@@ -307,11 +309,12 @@ fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
     let left = json!({"edge": [0, 20, 10], "distance": "5"});
     let front = json!({"edge": [25, 0, 10], "distance": "8"});
     let refs = json!([left, front]);
-    for (command, params, name) in
-        [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs.clone()), "C"), ("solid.cone", standing_cone(refs), "K")]
-    {
+    let cases =
+        [("solid.hole", referenced(refs.clone()), "H"), ("solid.cylinder", standing(refs.clone()), "C"), ("solid.cone", standing_cone(refs), "K")];
+    crate::run_parallel(cases.len(), |i| {
+        let (command, ref params, name) = cases[i];
         let mut s = plate();
-        run(&mut s, command, params);
+        run(&mut s, command, params.clone());
         let names = |s: &Session| {
             let f = s.doc.find_feature(name).unwrap();
             f.kind
@@ -336,7 +339,7 @@ fn reference_distances_keep_their_names_when_edges_are_reordered_or_removed() {
         // Replacing the remaining reference with another edge must give it a fresh distance.
         run(&mut s, "timeline.edit", json!({"feature": name, "set": {"references": [front]}}));
         assert_ne!(&names(&s)[0], left_name);
-    }
+    });
 }
 
 /// The cylinder (Ø6, from z = 10 to 15) stands about (x, y): solid on its axis and up to 2 mm
@@ -574,31 +577,35 @@ fn a_hole_whose_reference_edges_share_no_face_can_be_mirrored_and_patterned() {
     // the opening, and the copy must still be placed in the plate's top.
     let plate_and_wall = 200.0 * 140.0 * 20.0 + 20.0 * 140.0 * 80.0;
     let bore = PI * 10.0 * 10.0 * 20.0;
-    let mut s = plate_with_wall_and_hole();
-    wide_bore_at(&s, 100.0, 40.0);
-    run(&mut s, "solid.mirror", json!({"plane": "XZ", "features": ["H"], "name": "M"}));
-    wide_bore_at(&s, 100.0, 40.0);
-    wide_bore_at(&s, 100.0, -40.0);
-    let v = total_volume(&mut s);
-    assert!((v - (plate_and_wall - 2.0 * bore)).abs() < 1.0, "two Ø20 × 20 bores are cut, volume {v}");
-
-    let mut s = plate_with_wall_and_hole();
-    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, -1, 0], "count1": "3", "spacing1": "45", "name": "P"}));
-    for y in [40.0, -5.0, -50.0] {
-        wide_bore_at(&s, 100.0, y);
-    }
-    let v = total_volume(&mut s);
-    assert!((v - (plate_and_wall - 3.0 * bore)).abs() < 1.0, "three Ø20 × 20 bores are cut, volume {v}");
-    // The copies follow the hole's distances.
-    let h = s.doc.find_feature("H").unwrap();
-    let first = h.kind.inputs().iter().position(|(label, _, _)| *label == "Reference distance").unwrap();
-    let d = h.param_names[first].clone();
-    run(&mut s, "parameters.change", json!({"name": d, "expression": "120 mm"}));
-    let p = s.doc.find_feature("P").unwrap().id;
-    assert!(s.model.result(p).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(p).map(|r| &r.error));
-    for y in [40.0, -5.0, -50.0] {
-        wide_bore_at(&s, 140.0, y);
-    }
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut s = plate_with_wall_and_hole();
+            run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, -1, 0], "count1": "3", "spacing1": "45", "name": "P"}));
+            for y in [40.0, -5.0, -50.0] {
+                wide_bore_at(&s, 100.0, y);
+            }
+            let v = total_volume(&mut s);
+            assert!((v - (plate_and_wall - 3.0 * bore)).abs() < 1.0, "three Ø20 × 20 bores are cut, volume {v}");
+            // The copies follow the hole's distances.
+            let h = s.doc.find_feature("H").unwrap();
+            let first = h.kind.inputs().iter().position(|(label, _, _)| *label == "Reference distance").unwrap();
+            let d = h.param_names[first].clone();
+            run(&mut s, "parameters.change", json!({"name": d, "expression": "120 mm"}));
+            let p = s.doc.find_feature("P").unwrap().id;
+            assert!(s.model.result(p).is_some_and(|r| r.error.is_none()), "{:?}", s.model.result(p).map(|r| &r.error));
+            for y in [40.0, -5.0, -50.0] {
+                wide_bore_at(&s, 140.0, y);
+            }
+        });
+        let mut s = plate_with_wall_and_hole();
+        wide_bore_at(&s, 100.0, 40.0);
+        run(&mut s, "solid.mirror", json!({"plane": "XZ", "features": ["H"], "name": "M"}));
+        wide_bore_at(&s, 100.0, 40.0);
+        wide_bore_at(&s, 100.0, -40.0);
+        let v = total_volume(&mut s);
+        assert!((v - (plate_and_wall - 2.0 * bore)).abs() < 1.0, "two Ø20 × 20 bores are cut, volume {v}");
+        h.join().unwrap();
+    });
 }
 
 #[test]
@@ -899,34 +906,40 @@ fn a_distance_without_a_unit_is_read_in_the_designs_unit() {
         assert!(position.dist(Vec3::new(30.0, 37.3, 6.35)) < 1e-6, "{how}: the hole is placed at (30, 37.3, 6.35), not {position:?}");
         assert!(!solid_at(s, Vec3::new(28.5, 37.3, 6.35)) && solid_at(s, Vec3::new(28.5, 38.3, 6.35)), "{how}: the bore is there");
     };
-    for (side, up) in
-        [(json!("0.5 in"), json!("0.25")), (json!(0.5), json!(0.25)), (json!("0.5"), json!("0.25 in")), (json!("12.7 mm"), json!("=0.25"))]
-    {
-        let mut s = step();
-        run(&mut s, "solid.hole", into_step(side.clone(), up.clone()));
-        drilled(&s, &format!("{side}, {up}"));
-    }
-    // Edited later, the same: from 1 in and 0.2 in to 0.5 in and 0.25 in.
-    let mut s = step();
-    run(&mut s, "solid.hole", into_step(json!("1 in"), json!("0.2 in")));
-    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": into_step(json!("0.5"), json!("0.25"))}));
-    drilled(&s, "redefined");
-    // And a plain distance past the face is refused as it is typed: 3 in, where 3 mm would fit.
-    let mut s = plate();
-    run(&mut s, "document.units", json!({"units": "in"}));
-    let before = s.doc.features.len();
-    for (command, mut params) in [
-        ("solid.hole", referenced(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
-        ("solid.cylinder", standing(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
-        ("solid.cone", standing_cone(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
-    ] {
-        in_mm(&mut params);
-        match s.execute(command, &params) {
-            Err(e) => assert!(e.to_string().contains("off its face"), "{command}: {e}"),
-            Ok(r) => panic!("{command} takes 3 in on a 50 mm plate: {r}"),
+    let pairs = [(json!("0.5 in"), json!("0.25")), (json!(0.5), json!(0.25)), (json!("0.5"), json!("0.25 in")), (json!("12.7 mm"), json!("=0.25"))];
+    crate::run_parallel(6, |i| match i {
+        0..=3 => {
+            let (side, up) = &pairs[i];
+            let mut s = step();
+            run(&mut s, "solid.hole", into_step(side.clone(), up.clone()));
+            drilled(&s, &format!("{side}, {up}"));
         }
-        assert_eq!(s.doc.features.len(), before, "{command} adds nothing");
-    }
+        4 => {
+            // Edited later, the same: from 1 in and 0.2 in to 0.5 in and 0.25 in.
+            let mut s = step();
+            run(&mut s, "solid.hole", into_step(json!("1 in"), json!("0.2 in")));
+            run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": into_step(json!("0.5"), json!("0.25"))}));
+            drilled(&s, "redefined");
+        }
+        _ => {
+            // And a plain distance past the face is refused as it is typed: 3 in, where 3 mm would fit.
+            let mut s = plate();
+            run(&mut s, "document.units", json!({"units": "in"}));
+            let before = s.doc.features.len();
+            for (command, mut params) in [
+                ("solid.hole", referenced(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+                ("solid.cylinder", standing(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+                ("solid.cone", standing_cone(json!([{"edge": [0, 20, 10], "distance": "3"}]))),
+            ] {
+                in_mm(&mut params);
+                match s.execute(command, &params) {
+                    Err(e) => assert!(e.to_string().contains("off its face"), "{command}: {e}"),
+                    Ok(r) => panic!("{command} takes 3 in on a 50 mm plate: {r}"),
+                }
+                assert_eq!(s.doc.features.len(), before, "{command} adds nothing");
+            }
+        }
+    });
 }
 
 /// The sizes of a hole's, a cylinder's or a cone's parameters, given as bare numbers, in mm.
@@ -947,9 +960,12 @@ fn what_stands_on_references_keeps_the_place_a_plain_number_gives_it() {
     let edges = json!([{"edge": [0, 20, 10], "distance": 1}, {"edge": [25, 0, 10], "distance": "0.5"}]);
     let circle = json!([{"circle": [28, 15, 15], "offset": ["0.1", -0.1]}]);
     let near = |p: Vec3, q: Vec3| assert!(p.dist(q) < 1e-6, "at {q:?}, not {p:?}");
-    for (mut s, references, picked, at) in
-        [(plate(), edges, [30, 25, 10], Vec3::new(25.4, 12.7, 10.0)), (plate_with_boss(), circle, [21, 16, 15], Vec3::new(22.54, 12.46, 15.0))]
-    {
+    crate::run_parallel(2, |i| {
+        let (mut s, references, picked, at) = if i == 0 {
+            (plate(), edges.clone(), [30, 25, 10], Vec3::new(25.4, 12.7, 10.0))
+        } else {
+            (plate_with_boss(), circle.clone(), [21, 16, 15], Vec3::new(22.54, 12.46, 15.0))
+        };
         run(&mut s, "document.units", json!({"units": "in"}));
         let mut place = |command: &str, mut params: Value, key: &str| {
             in_mm(&mut params);
@@ -971,7 +987,7 @@ fn what_stands_on_references_keeps_the_place_a_plain_number_gives_it() {
         place("solid.hole", referenced(references.clone()), "position");
         place("solid.cylinder", standing(references.clone()), "base");
         place("solid.cone", standing_cone(references), "base");
-    }
+    });
 }
 
 #[test]

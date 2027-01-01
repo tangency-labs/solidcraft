@@ -37,31 +37,32 @@ const CORE: f64 = 40.0 * PI;
 #[test]
 fn a_cavity_beside_the_cut_stays_in_its_piece() {
     let ball = 32.0 / 3.0 * PI;
-    for (cavity, hollow) in [("ball", ball), ("box", 27.0)] {
-        for tool in ["ring", "line", "pin"] {
-            let mut s = Session::default();
-            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
-            if cavity == "ball" {
-                run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 2, "operation": "cut", "targets": ["Two"]}));
-            } else {
-                let p = json!({"length": 3, "width": 3, "height": 3, "corner": [3, 3, 3], "operation": "cut", "targets": ["Two"]});
-                run(&mut s, "solid.box", p);
-            }
-            let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
-            run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 2, "id": "ring"}));
-            run(&mut s, "sketch.line", json!({"points": [[12, -5], [12, 15]], "ids": ["line"]}));
-            run(&mut s, "sketch.finish", json!({}));
-            if tool == "pin" {
-                run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [15, 5, -10], "body_name": "Pin"}));
-                run(&mut s, "solid.split_body", json!({"body": "Two", "tool": {"body": "Pin", "point": [17, 5, 15]}}));
-            } else {
-                run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": [tool], "extend": false}));
-            }
-            let off = if tool == "line" { 800.0 } else { CORE };
-            let (got, want) = (volumes(&s), [off, 2000.0 - hollow - off]);
-            assert!(same(&got, &want), "{cavity}, {tool}: {got:?} for {want:?}");
+    let cases =
+        [("ball", ball, "ring"), ("ball", ball, "line"), ("ball", ball, "pin"), ("box", 27.0, "ring"), ("box", 27.0, "line"), ("box", 27.0, "pin")];
+    crate::run_parallel(cases.len(), |i| {
+        let (cavity, hollow, tool) = cases[i];
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+        if cavity == "ball" {
+            run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 2, "operation": "cut", "targets": ["Two"]}));
+        } else {
+            let p = json!({"length": 3, "width": 3, "height": 3, "corner": [3, 3, 3], "operation": "cut", "targets": ["Two"]});
+            run(&mut s, "solid.box", p);
         }
-    }
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 2, "id": "ring"}));
+        run(&mut s, "sketch.line", json!({"points": [[12, -5], [12, 15]], "ids": ["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        if tool == "pin" {
+            run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 30, "base": [15, 5, -10], "body_name": "Pin"}));
+            run(&mut s, "solid.split_body", json!({"body": "Two", "tool": {"body": "Pin", "point": [17, 5, 15]}}));
+        } else {
+            run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": [tool], "extend": false}));
+        }
+        let off = if tool == "line" { 800.0 } else { CORE };
+        let (got, want) = (volumes(&s), [off, 2000.0 - hollow - off]);
+        assert!(same(&got, &want), "{cavity}, {tool}: {got:?} for {want:?}");
+    });
 }
 
 /// A ball loose in the cavity comes out once, with the piece the cavity is in.
@@ -82,7 +83,9 @@ fn a_solid_in_the_cavity_comes_out_once() {
 /// A block apart from the hollow one that is cut comes out once.
 #[test]
 fn a_block_apart_comes_out_once_beside_a_cavity() {
-    for tool in ["ring", "line"] {
+    let tools = ["ring", "line"];
+    crate::run_parallel(tools.len(), |i| {
+        let tool = tools[i];
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
         run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 2, "operation": "cut", "targets": ["Two"]}));
@@ -97,7 +100,7 @@ fn a_block_apart_comes_out_once_beside_a_cavity() {
         want.sort_by(f64::total_cmp);
         let got = volumes(&s);
         assert!(same(&got, &want), "{tool}: {got:?} for {want:?}");
-    }
+    });
 }
 
 /// A cut through one cavity that misses the ball loose in it, with a second cavity beside the cut:

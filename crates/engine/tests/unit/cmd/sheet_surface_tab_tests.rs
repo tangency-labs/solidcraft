@@ -214,42 +214,47 @@ fn top_rectangle(s: &mut Session, name: &str, a: [f64; 2], b: [f64; 2]) {
 /// allowance pi / 2 x (2 + 0.4 x 2) = 4.398, so the flat is 56 + 4.398 + 16 = 76.398 long.
 #[test]
 fn a_tab_fills_the_gap_a_cut_took_out_of_a_bend() {
-    let mut s = crate::session();
-    gap_part(&mut s, true);
-    let cut = volume(&mut s);
-    assert!((cut - 15033.982).abs() < 1e-3, "{cut}");
-    // To the flange's inner face and beyond it, short of where the bend's far side began:
-    // 10 x 1 of the base and 10 x 3 of the bend, flat, through 2 mm.
-    top_rectangle(&mut s, "Gap", [45.0, 50.0], [55.0, 59.0]);
-    let r = run(&mut s, "sheet.tab", json!({"sketch": "Gap"}));
-    assert_eq!(r["changed_bodies"], json!(["Body1"]));
-    assert_eq!(s.model.state().bodies.len(), 1);
-    let with = volume(&mut s);
-    assert!((with - cut - 80.0).abs() < 1e-3, "{}", with - cut);
-    let f = flat(&mut s);
-    assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "one piece: {}", f["outline"]);
-    let size = f["flat_size_mm"].as_array().cloned().unwrap_or_default();
-    let size: Vec<f64> = size.iter().filter_map(Value::as_f64).collect();
-    assert!(size.len() == 3 && (size[0] - 100.0).abs() < 1e-6 && (size[1] - 76.398).abs() < 1e-3, "{size:?}");
-    // Folded, it lies flat with the base: in the wall's thickness, not standing up with it.
-    assert!(contains(&s, [50.0, 58.5, 1.0]));
-    assert!(!contains(&s, [50.0, 59.5, 1.0]));
-    // Undo, redo and reopening keep it.
-    run(&mut s, "edit.undo", json!({}));
-    assert!((volume(&mut s) - cut).abs() < 1e-6);
-    run(&mut s, "edit.redo", json!({}));
-    assert!((volume(&mut s) - with).abs() < 1e-6);
-    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}")));
-    reopened.refresh();
-    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
-    assert!((volume(&mut reopened) - with).abs() < 1e-6);
-
-    // Clear of the bend that is left, up to the flange's inner face: 16 x 1 and 16 x 2.
-    let mut s = crate::session();
-    gap_part(&mut s, true);
-    top_rectangle(&mut s, "Short", [42.0, 55.0], [58.0, 58.0]);
-    run(&mut s, "sheet.tab", json!({"sketch": "Short"}));
-    assert!((volume(&mut s) - cut - 96.0).abs() < 1e-3, "{}", volume(&mut s) - cut);
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            // Clear of the bend that is left, up to the flange's inner face: 16 x 1 and 16 x 2.
+            let mut s = crate::session();
+            gap_part(&mut s, true);
+            let cut = volume(&mut s);
+            top_rectangle(&mut s, "Short", [42.0, 55.0], [58.0, 58.0]);
+            run(&mut s, "sheet.tab", json!({"sketch": "Short"}));
+            assert!((volume(&mut s) - cut - 96.0).abs() < 1e-3, "{}", volume(&mut s) - cut);
+        });
+        let mut s = crate::session();
+        gap_part(&mut s, true);
+        let cut = volume(&mut s);
+        assert!((cut - 15033.982).abs() < 1e-3, "{cut}");
+        // To the flange's inner face and beyond it, short of where the bend's far side began:
+        // 10 x 1 of the base and 10 x 3 of the bend, flat, through 2 mm.
+        top_rectangle(&mut s, "Gap", [45.0, 50.0], [55.0, 59.0]);
+        let r = run(&mut s, "sheet.tab", json!({"sketch": "Gap"}));
+        assert_eq!(r["changed_bodies"], json!(["Body1"]));
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let with = volume(&mut s);
+        assert!((with - cut - 80.0).abs() < 1e-3, "{}", with - cut);
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "one piece: {}", f["outline"]);
+        let size = f["flat_size_mm"].as_array().cloned().unwrap_or_default();
+        let size: Vec<f64> = size.iter().filter_map(Value::as_f64).collect();
+        assert!(size.len() == 3 && (size[0] - 100.0).abs() < 1e-6 && (size[1] - 76.398).abs() < 1e-3, "{size:?}");
+        // Folded, it lies flat with the base: in the wall's thickness, not standing up with it.
+        assert!(contains(&s, [50.0, 58.5, 1.0]));
+        assert!(!contains(&s, [50.0, 59.5, 1.0]));
+        // Undo, redo and reopening keep it.
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - cut).abs() < 1e-6);
+        run(&mut s, "edit.redo", json!({}));
+        assert!((volume(&mut s) - with).abs() < 1e-6);
+        let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap_or_else(|e| panic!("{e}")));
+        reopened.refresh();
+        assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+        assert!((volume(&mut reopened) - with).abs() < 1e-6);
+        h.join().unwrap();
+    });
 }
 
 /// What a tab in that gap cannot fill yet is refused, the design as it was (#22259): past the
@@ -334,16 +339,21 @@ fn a_tab_leaves_what_it_does_not_cover_of_a_cut_however_small() {
 /// is refused as running past the bend (#22259), not as reaching into it.
 #[test]
 fn a_gap_tab_to_the_bends_far_side_is_refused_as_past_it() {
-    let mut s = crate::session();
-    gap_part(&mut s, true);
-    top_rectangle(&mut s, "OnFar", [45.0, 50.0], [55.0, GAP_FAR]);
-    refused(&mut s, json!({"sketch": "OnFar"}), solidcraft_doc::sheet::TAB_PAST_BEND);
-    // A cut in the flat that takes the bend over x 40..60 and stops at its far side.
-    let mut s = crate::session();
-    gap_part(&mut s, false);
-    flat_cut(&mut s, [40.0, 55.0], [60.0, GAP_FAR]);
-    top_rectangle(&mut s, "Into", [45.0, 50.0], [55.0, 65.0]);
-    refused(&mut s, json!({"sketch": "Into"}), solidcraft_doc::sheet::TAB_PAST_BEND);
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            // A cut in the flat that takes the bend over x 40..60 and stops at its far side.
+            let mut s = crate::session();
+            gap_part(&mut s, false);
+            flat_cut(&mut s, [40.0, 55.0], [60.0, GAP_FAR]);
+            top_rectangle(&mut s, "Into", [45.0, 50.0], [55.0, 65.0]);
+            refused(&mut s, json!({"sketch": "Into"}), solidcraft_doc::sheet::TAB_PAST_BEND);
+        });
+        let mut s = crate::session();
+        gap_part(&mut s, true);
+        top_rectangle(&mut s, "OnFar", [45.0, 50.0], [55.0, GAP_FAR]);
+        refused(&mut s, json!({"sketch": "OnFar"}), solidcraft_doc::sheet::TAB_PAST_BEND);
+        h.join().unwrap();
+    });
 }
 
 /// A tab over a cut across the bend at its end (#22259). Stopping short of the bend that is left,
@@ -355,21 +365,25 @@ fn a_gap_tab_to_the_bends_far_side_is_refused_as_past_it() {
 /// outline missing, without saying so.
 #[test]
 fn a_tab_over_a_cut_at_a_bends_end_fills_it_or_is_refused() {
-    let mut s = crate::session();
-    gap_part(&mut s, false);
-    flat_cut(&mut s, [-1.0, 55.0], [20.0, GAP_FAR + 2.0]);
-    let cut = volume(&mut s);
-    top_rectangle(&mut s, "Side", [-10.0, 50.0], [10.0, 57.5]);
-    run(&mut s, "sheet.tab", json!({"sketch": "Side"}));
-    assert!((volume(&mut s) - cut - 2.0 * (70.0 + 25.0)).abs() < 1e-3, "{}", volume(&mut s) - cut);
-    assert!(contains(&s, [-5.0, 52.0, 1.0]));
-    assert!(contains(&s, [5.0, 55.5, 1.0]));
-
-    let mut s = crate::session();
-    gap_part(&mut s, false);
-    flat_cut(&mut s, [-1.0, 55.0], [20.0, GAP_FAR + 2.0]);
-    top_rectangle(&mut s, "Long", [-10.0, 50.0], [20.0, 57.5]);
-    refused(&mut s, json!({"sketch": "Long"}), solidcraft_doc::sheet::TAB_IN_BEND);
+    std::thread::scope(|sc| {
+        let h = sc.spawn(|| {
+            let mut s = crate::session();
+            gap_part(&mut s, false);
+            flat_cut(&mut s, [-1.0, 55.0], [20.0, GAP_FAR + 2.0]);
+            top_rectangle(&mut s, "Long", [-10.0, 50.0], [20.0, 57.5]);
+            refused(&mut s, json!({"sketch": "Long"}), solidcraft_doc::sheet::TAB_IN_BEND);
+        });
+        let mut s = crate::session();
+        gap_part(&mut s, false);
+        flat_cut(&mut s, [-1.0, 55.0], [20.0, GAP_FAR + 2.0]);
+        let cut = volume(&mut s);
+        top_rectangle(&mut s, "Side", [-10.0, 50.0], [10.0, 57.5]);
+        run(&mut s, "sheet.tab", json!({"sketch": "Side"}));
+        assert!((volume(&mut s) - cut - 2.0 * (70.0 + 25.0)).abs() < 1e-3, "{}", volume(&mut s) - cut);
+        assert!(contains(&s, [-5.0, 52.0, 1.0]));
+        assert!(contains(&s, [5.0, 55.5, 1.0]));
+        h.join().unwrap();
+    });
 }
 
 /// A tab in the gap that touches the bend that is left is refused (#22259), also when it runs
@@ -389,13 +403,15 @@ fn a_gap_tab_that_cannot_fill_the_cut_is_refused_though_it_runs_off_the_base() {
 /// tab from the base's side is refused the same way.
 #[test]
 fn a_gap_tab_to_the_far_side_past_the_bends_end_is_refused_as_past_it() {
-    for (name, from) in [("Side", 0.0), ("Past", -10.0)] {
+    let cases = [("Side", 0.0), ("Past", -10.0)];
+    crate::run_parallel(cases.len(), |i| {
+        let (name, from) = cases[i];
         let mut s = crate::session();
         gap_part(&mut s, false);
         flat_cut(&mut s, [-1.0, 55.0], [20.0, GAP_FAR]);
         top_rectangle(&mut s, name, [from, 50.0], [10.0, GAP_FAR]);
         refused(&mut s, json!({"sketch": name}), solidcraft_doc::sheet::TAB_PAST_BEND);
-    }
+    });
 }
 
 /// A rectangle sketch named `name` on the plane x = 100 (y and z its axes), from y0 to y1 and z0

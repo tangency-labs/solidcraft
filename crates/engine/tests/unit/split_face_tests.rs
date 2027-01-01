@@ -168,39 +168,38 @@ fn a_wavy_trim_of_a_flat_sheet_thickens_with_one_wall_along_the_cut() {
 /// side `A t` plus that. So the symmetric volume is `A t`, and the two sides' volumes add to `2 A t`.
 #[test]
 fn a_wavy_trim_of_a_curved_sheet_thickens() {
-    let volume = |thickness: f64, symmetric: bool| {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
-        run(
-            &mut s,
-            "sketch.spline.fit_point",
-            json!({"points": [[-25.25, 0], [-10.1, 2.5250000000000004], [10.1, -2.5250000000000004], [25.25, 0]]}),
-        );
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.extrude", json!({"sketch": "Q", "curves": ["s1"], "distance": 42.5, "body_name": "B"}));
-        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
-        run(
-            &mut s,
-            "sketch.spline.fit_point",
-            json!({"points": [
-                [-10.625, -8.108951656036849], [-3.541666666666667, 4.916450996326867],
-                [3.541666666666666, 11.710878189363216], [10.625, -10.603290275471808],
-                [17.708333333333332, -1.6389788905882816], [24.791666666666664, -1.5616135012093926],
-                [31.875, 4.917468355352592], [38.958333333333336, 7.3515180923559456],
-                [46.041666666666664, -2.4648495241019965], [53.125, -1.5375833477961411]
-            ]}),
-        );
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [21.25, -22.725, 0]}));
-        let area = run(&mut s, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+    let mut base = crate::session();
+    run(&mut base, "sketch.create", json!({"plane": "YZ", "name": "Q"}));
+    run(&mut base, "sketch.spline.fit_point", json!({"points": [[-25.25, 0], [-10.1, 2.5250000000000004], [10.1, -2.5250000000000004], [25.25, 0]]}));
+    run(&mut base, "sketch.finish", json!({}));
+    run(&mut base, "surface.extrude", json!({"sketch": "Q", "curves": ["s1"], "distance": 42.5, "body_name": "B"}));
+    run(&mut base, "sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "K"}));
+    run(
+        &mut base,
+        "sketch.spline.fit_point",
+        json!({"points": [
+            [-10.625, -8.108951656036849], [-3.541666666666667, 4.916450996326867],
+            [3.541666666666666, 11.710878189363216], [10.625, -10.603290275471808],
+            [17.708333333333332, -1.6389788905882816], [24.791666666666664, -1.5616135012093926],
+            [31.875, 4.917468355352592], [38.958333333333336, 7.3515180923559456],
+            [46.041666666666664, -2.4648495241019965], [53.125, -1.5375833477961411]
+        ]}),
+    );
+    run(&mut base, "sketch.finish", json!({}));
+    run(&mut base, "surface.trim", json!({"body": "B", "curves": {"sketch": "K"}, "keep": [21.25, -22.725, 0]}));
+    let area = run(&mut base, "model.faces", json!({"body": "B"}))["faces"][0]["area"].as_f64().unwrap();
+    let cases: [(f64, bool); 6] = [(0.52, true), (0.52, false), (-0.52, false), (0.13, true), (0.13, false), (-0.13, false)];
+    let results = crate::run_parallel(cases.len(), |i| {
+        let (thickness, symmetric) = cases[i];
+        let mut s = base.scratch();
         run(&mut s, "surface.thicken", json!({"bodies": ["B"], "thickness": thickness, "symmetric": symmetric, "body_name": "P"}));
         (faces_volume(&mut s, "P").1, area * thickness.abs())
-    };
-    for t in [0.52, 0.13] {
-        let (both, slab) = volume(t, true);
+    });
+    for &[both_pair, one_pair, other_pair] in results.as_chunks::<3>().0 {
+        let (both, slab) = both_pair;
         assert!((both - slab).abs() < 2e-4 * slab, "{both} {slab}");
-        let (one, slab) = volume(t, false);
-        let (other, _) = volume(-t, false);
+        let (one, slab) = one_pair;
+        let (other, _) = other_pair;
         assert!((one + other - 2.0 * slab).abs() < 4e-4 * slab, "{one} {other} {slab}");
     }
 }

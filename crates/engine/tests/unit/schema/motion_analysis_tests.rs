@@ -53,10 +53,11 @@ fn schemas_and_the_key_check_agree() {
 /// (on a sketch) doesn't fit.
 #[test]
 fn strict_keeps_todays_errors() {
+    let base = rail();
     let many_joints = vec![json!("Rail"); 257];
     let long_path = vec![json!(1); 65];
     let too_many_parts = vec![json!("A"); 10_001];
-    for (id, p) in [
+    let cases = [
         ("motion.plot", json!({})),
         ("motion.plot", json!({"study": null})),
         ("motion.plot", json!({"study": [1]})),
@@ -99,16 +100,18 @@ fn strict_keeps_todays_errors() {
         ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": 5})),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": [true]})),
         ("motion.interference", json!({"study": "Push", "occurrences": ["A"], "against": too_many_parts})),
-    ] {
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (id, ref p) = cases[i];
         let error = |level: ParamCheck| {
-            let mut s = rail();
+            let mut s = base.scratch();
             s.param_check = level;
-            s.execute(id, &p).err().map(|e| e.to_string())
+            s.execute(id, p).err().map(|e| e.to_string())
         };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{id} {p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{id} {p}");
-    }
+    });
 }
 
 /// #12852: the contracts take what the input schemas allow: each call's check finds no issue

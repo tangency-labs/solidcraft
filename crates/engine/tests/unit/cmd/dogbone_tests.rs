@@ -220,30 +220,40 @@ fn an_l_shaped_pocket_has_five_inside_corners_and_one_outside() {
 
 #[test]
 fn t_bone_and_minimal_reliefs_remove_their_derived_volumes() {
-    // A T-bone's centre lies on the wall it bites: half its disc is beyond that wall.
-    let mut s = pocketed();
-    run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "t_bone"}));
-    let want = POCKETED - 4.0 * (PI * 1.5 * 1.5 / 2.0) * 6.0;
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    // Minimal, 0.3 short of the corner: two segments cut off by walls (r + gap)/√2 from the centre.
-    let mut s = pocketed();
-    run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal", "gap": 0.3}));
-    let (r, d) = (1.5f64, 1.8 / 2f64.sqrt());
-    let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
-    let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    // Without a gap, minimal stops 5% of the diameter short: 0.15 for a 3 mm bit.
-    let mut s = pocketed();
-    run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal"}));
-    let d = 1.65 / 2f64.sqrt();
-    let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
-    let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    // The T-bone bites the longer (20 mm) wall: the side's choice turns it onto the 14 mm one.
-    // Both remove the same; the reliefs' centres differ (checked in the kernel).
-    let mut s = pocketed();
-    let out = run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "t_bone", "side": "shorter"}));
-    assert_eq!(out["relieved"], 4);
+    let base = pocketed();
+    crate::run_parallel(4, |i| {
+        let mut s = base.scratch();
+        match i {
+            0 => {
+                // A T-bone's centre lies on the wall it bites: half its disc is beyond that wall.
+                run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "t_bone"}));
+                let want = POCKETED - 4.0 * (PI * 1.5 * 1.5 / 2.0) * 6.0;
+                assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+            }
+            1 => {
+                // Minimal, 0.3 short of the corner: two segments cut off by walls (r + gap)/√2 from the centre.
+                run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal", "gap": 0.3}));
+                let (r, d) = (1.5f64, 1.8 / 2f64.sqrt());
+                let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+                let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
+                assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+            }
+            2 => {
+                // Without a gap, minimal stops 5% of the diameter short: 0.15 for a 3 mm bit.
+                run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "minimal"}));
+                let (r, d) = (1.5f64, 1.65 / 2f64.sqrt());
+                let segment = r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt();
+                let want = POCKETED - 4.0 * 2.0 * segment * 6.0;
+                assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+            }
+            _ => {
+                // The T-bone bites the longer (20 mm) wall: the side's choice turns it onto the 14 mm one.
+                // Both remove the same; the reliefs' centres differ (checked in the kernel).
+                let out = run(&mut s, "solid.dogbone", json!({"edges": CORNERS, "diameter": 3, "style": "t_bone", "side": "shorter"}));
+                assert_eq!(out["relieved"], 4);
+            }
+        }
+    });
 }
 
 #[test]
@@ -478,22 +488,27 @@ fn polygon_pocket(n: usize, radius: f64, depth: f64) -> (Session, f64) {
 fn sixty_and_hundred_and_twenty_degree_corners_lose_their_closed_form_reliefs() {
     // One relief removes r² (π − θ − sin θ) of the corner's section: two circular segments.
     let removed = |r: f64, theta: f64, depth: f64| r * r * (PI - theta - theta.det_sin()) * depth;
-    // An equilateral triangle: three 60° corners.
-    let (mut s, before) = polygon_pocket(3, 13.0, 6.0);
-    let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 4]], "diameter": 3}));
-    assert_eq!(out["relieved"], 3, "{out}");
-    let want = before - 3.0 * removed(1.5, PI / 3.0, 6.0);
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    // A regular hexagon: six 120° corners, skipped by default (more open than 90°).
-    let (mut s, before) = polygon_pocket(6, 9.0, 5.0);
-    let e = s.execute("solid.dogbone", &json!({"faces": [[20, 15, 5]], "diameter": 3})).unwrap_err().to_string();
-    assert!(e.contains("too open (corner angle 120°, largest angle 90°)"), "{e}");
-    let e = s.execute("solid.dogbone", &json!({"faces": [[20, 15, 5]], "diameter": 3, "max_angle": "100.5 deg"})).unwrap_err().to_string();
-    assert!(e.contains("too open (corner angle 120°, largest angle 100.5°)"), "{e}");
-    let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 5]], "diameter": 3, "max_angle": "120 deg"}));
-    assert_eq!(out["relieved"], 6, "{out}");
-    let want = before - 6.0 * removed(1.5, 2.0 * PI / 3.0, 5.0);
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+    crate::run_parallel(2, |i| {
+        if i == 0 {
+            // An equilateral triangle: three 60° corners.
+            let (mut s, before) = polygon_pocket(3, 13.0, 6.0);
+            let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 4]], "diameter": 3}));
+            assert_eq!(out["relieved"], 3, "{out}");
+            let want = before - 3.0 * removed(1.5, PI / 3.0, 6.0);
+            assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+        } else {
+            // A regular hexagon: six 120° corners, skipped by default (more open than 90°).
+            let (mut s, before) = polygon_pocket(6, 9.0, 5.0);
+            let e = s.execute("solid.dogbone", &json!({"faces": [[20, 15, 5]], "diameter": 3})).unwrap_err().to_string();
+            assert!(e.contains("too open (corner angle 120°, largest angle 90°)"), "{e}");
+            let e = s.execute("solid.dogbone", &json!({"faces": [[20, 15, 5]], "diameter": 3, "max_angle": "100.5 deg"})).unwrap_err().to_string();
+            assert!(e.contains("too open (corner angle 120°, largest angle 100.5°)"), "{e}");
+            let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 5]], "diameter": 3, "max_angle": "120 deg"}));
+            assert_eq!(out["relieved"], 6, "{out}");
+            let want = before - 6.0 * removed(1.5, 2.0 * PI / 3.0, 5.0);
+            assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+        }
+    });
 }
 
 /// A face a dogbone skipped is reported at a point inside it. It used to be the face's first
@@ -547,32 +562,50 @@ fn relief_at(r: f64, theta: f64, depth: f64) -> f64 {
 fn a_corner_a_hair_more_open_than_the_largest_angle_is_relieved_and_one_past_it_says_its_angle() {
     // #35551: one wall 0.0028° off square (4.95e-5 rad). With the default largest angle, 90°,
     // all four corners are relieved, on the floor's pick and on the edge's.
-    let lean = 4.95e-5;
-    let (mut s, before) = leaning_pocket(lean);
-    let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 4]], "diameter": 3}));
-    assert_eq!(out["relieved"], 4, "{out}");
-    assert!(out["warning"].is_null(), "{out}");
-    let want = before - relief_at(1.5, FRAC_PI_2 + lean, 6.0) - relief_at(1.5, FRAC_PI_2 - lean, 6.0) - 2.0 * relief_at(1.5, FRAC_PI_2, 6.0);
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    let (mut s, before) = leaning_pocket(lean);
-    let out = run(&mut s, "solid.dogbone", json!({"edges": [[10, 8, 7]], "diameter": 3}));
-    assert_eq!(out["relieved"], 1, "{out}");
-    let want = before - relief_at(1.5, FRAC_PI_2 + lean, 6.0);
-    assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
-    // 0.02° off square is more than a hair: that corner is skipped, and the warning gives its
-    // angle and the largest angle; the reply's reason stays `too_open`.
-    let lean = 0.02_f64.to_radians();
-    let (mut s, before) = leaning_pocket(lean);
-    let out = run(&mut s, "solid.dogbone", json!({"edges": [[30, 8, 7], [10, 8, 7]], "diameter": 3}));
-    assert_eq!(out["relieved"], 1, "{out}");
-    assert!(out["warning"].as_str().is_some_and(|w| w.contains("too open (corner angle 90.02°, largest angle 90°)")), "{out}");
-    let skipped = out["skipped"].as_array().unwrap();
-    assert_eq!(skipped.len(), 1, "{out}");
-    assert_eq!(skipped[0]["reason"], "too_open", "{out}");
-    let at: Vec<f64> = skipped[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
-    assert!(at.len() == 3 && (at[0] - 10.0).abs() < 1e-3 && (at[1] - 8.0).abs() < 1e-9 && (at[2] - 7.0).abs() < 1e-9, "{out}");
-    assert!(rel(volume(&mut s), before - relief_at(1.5, FRAC_PI_2, 6.0)) < 1e-7, "{}", volume(&mut s));
-    let (mut s, _) = leaning_pocket(lean);
-    let e = s.execute("solid.dogbone", &json!({"edges": [[10, 8, 7]], "diameter": 3})).unwrap_err().to_string();
-    assert!(e.contains("no inside corner") && e.contains("too open (corner angle 90.02°, largest angle 90°)"), "{e}");
+    let lean_small = 4.95e-5;
+    let lean_big = 0.02_f64.to_radians();
+    let bases = crate::run_parallel(2, |i| leaning_pocket(if i == 0 { lean_small } else { lean_big }));
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let (ref base, before) = bases[0];
+            let mut s = base.scratch();
+            let out = run(&mut s, "solid.dogbone", json!({"faces": [[20, 15, 4]], "diameter": 3}));
+            assert_eq!(out["relieved"], 4, "{out}");
+            assert!(out["warning"].is_null(), "{out}");
+            let want = before
+                - relief_at(1.5, FRAC_PI_2 + lean_small, 6.0)
+                - relief_at(1.5, FRAC_PI_2 - lean_small, 6.0)
+                - 2.0 * relief_at(1.5, FRAC_PI_2, 6.0);
+            assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+        }
+        1 => {
+            let (ref base, before) = bases[0];
+            let mut s = base.scratch();
+            let out = run(&mut s, "solid.dogbone", json!({"edges": [[10, 8, 7]], "diameter": 3}));
+            assert_eq!(out["relieved"], 1, "{out}");
+            let want = before - relief_at(1.5, FRAC_PI_2 + lean_small, 6.0);
+            assert!(rel(volume(&mut s), want) < 1e-7, "{} vs {want}", volume(&mut s));
+        }
+        2 => {
+            // 0.02° off square is more than a hair: that corner is skipped, and the warning gives its
+            // angle and the largest angle; the reply's reason stays `too_open`.
+            let (ref base, before) = bases[1];
+            let mut s = base.scratch();
+            let out = run(&mut s, "solid.dogbone", json!({"edges": [[30, 8, 7], [10, 8, 7]], "diameter": 3}));
+            assert_eq!(out["relieved"], 1, "{out}");
+            assert!(out["warning"].as_str().is_some_and(|w| w.contains("too open (corner angle 90.02°, largest angle 90°)")), "{out}");
+            let skipped = out["skipped"].as_array().unwrap();
+            assert_eq!(skipped.len(), 1, "{out}");
+            assert_eq!(skipped[0]["reason"], "too_open", "{out}");
+            let at: Vec<f64> = skipped[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+            assert!(at.len() == 3 && (at[0] - 10.0).abs() < 1e-3 && (at[1] - 8.0).abs() < 1e-9 && (at[2] - 7.0).abs() < 1e-9, "{out}");
+            assert!(rel(volume(&mut s), before - relief_at(1.5, FRAC_PI_2, 6.0)) < 1e-7, "{}", volume(&mut s));
+        }
+        _ => {
+            let (ref base, _) = bases[1];
+            let mut s = base.scratch();
+            let e = s.execute("solid.dogbone", &json!({"edges": [[10, 8, 7]], "diameter": 3})).unwrap_err().to_string();
+            assert!(e.contains("no inside corner") && e.contains("too open (corner angle 90.02°, largest angle 90°)"), "{e}");
+        }
+    });
 }

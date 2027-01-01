@@ -55,21 +55,29 @@ fn a_width_jitter_is_seeded_and_the_slots_follow_the_tabs() {
         tab_slot(&mut s, extra).unwrap();
         (volume(&s, "Wall"), volume(&s, "Bottom"))
     };
-    let plain = vol(json!({}));
-    let a = vol(json!({"width_jitter": 4, "seed": 5}));
-    assert_eq!(a, vol(json!({"width_jitter": 4, "seed": 5})));
-    assert_ne!(a, vol(json!({"width_jitter": 4, "seed": 6})));
+    let extras = [json!({}), json!({"width_jitter": 4, "seed": 5}), json!({"width_jitter": 4, "seed": 5}), json!({"width_jitter": 4, "seed": 6})];
+    let results = crate::run_parallel(5, |i| {
+        if i < 4 {
+            Some(vol(extras[i].clone()))
+        } else {
+            let mut s = fixture_f();
+            for (extra, words) in [(json!({"seed": 1.5}), "seed"), (json!({"width_jitter": -1}), "width_jitter")] {
+                let e = tab_slot(&mut s, extra).unwrap_err().to_string();
+                assert!(e.contains(words), "{e}");
+            }
+            None
+        }
+    });
+    let plain = results[0].unwrap();
+    let a = results[1].unwrap();
+    assert_eq!(a, results[2].unwrap());
+    assert_ne!(a, results[3].unwrap());
     assert_ne!(a, plain);
     // Tabs gained and slots lost are the same widths: 6 thick tab plate x 6 deep slots, with the
     // clearance each side of the slot.
     let width_gain = (a.0 - plain.0) / 36.0;
     let slot_loss = (plain.1 - a.1) / (6.2 * 6.0);
     assert!((width_gain - slot_loss).abs() < 1e-6, "{width_gain} {slot_loss}");
-    let mut s = fixture_f();
-    for (extra, words) in [(json!({"seed": 1.5}), "seed"), (json!({"width_jitter": -1}), "width_jitter")] {
-        let e = tab_slot(&mut s, extra).unwrap_err().to_string();
-        assert!(e.contains(words), "{e}");
-    }
 }
 
 /// Two identical joints in one feature (the same plate sizes, other plate keys) draw other
@@ -332,24 +340,34 @@ fn a_tab_slot_refuses_a_plate_with_a_body_offset() {
 /// r²(π/2 − 1) over Bottom's 6 mm, and each tab's 2 roots lose the same over Wall's 6 mm.
 #[test]
 fn a_dogbone_relief_cuts_the_slot_corners_and_the_tab_roots() {
-    let mut s = fixture_f();
-    let reply = tab_slot(&mut s, json!({"relief": "Dogbone", "bit_diameter": 3})).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(reply["tabs"], 3, "{reply}");
-    let corner = 2.25 * (std::f64::consts::FRAC_PI_2 - 1.0) * 6.0;
-    assert!((volume(&s, "Bottom") - (93_745.68 - 12.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Bottom"));
-    assert!((volume(&s, "Wall") - (45_360.0 - 6.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Wall"));
-    let f = s.doc.features.last().unwrap();
-    let solidcraft_doc::FeatureKind::TabSlot { relief, bit_diameter, relief_side, relief_tab_roots, .. } = &f.kind else { panic!("{:?}", f.kind) };
-    assert_eq!(*relief, Some(solidcraft_doc::TabSlotRelief::Dogbone));
-    assert_eq!(bit_diameter.as_ref().map(ToString::to_string).as_deref(), Some("3"));
-    assert_eq!((*relief_side, *relief_tab_roots), (None, None));
-    // Without the roots only Bottom changes; `none` is the plain joint.
-    let mut s = fixture_f();
-    tab_slot(&mut s, json!({"relief": "dogbone", "bit_diameter": 3, "relief_tab_roots": false})).unwrap();
-    assert!((volume(&s, "Wall") - 45_360.0).abs() < 1e-3, "{}", volume(&s, "Wall"));
-    let mut s = fixture_f();
-    tab_slot(&mut s, json!({"relief": "none"})).unwrap();
-    assert!((volume(&s, "Bottom") - 93_745.68).abs() < 1e-3, "{}", volume(&s, "Bottom"));
+    crate::run_parallel(3, |i| match i {
+        0 => {
+            let mut s = fixture_f();
+            let reply = tab_slot(&mut s, json!({"relief": "Dogbone", "bit_diameter": 3})).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(reply["tabs"], 3, "{reply}");
+            let corner = 2.25 * (std::f64::consts::FRAC_PI_2 - 1.0) * 6.0;
+            assert!((volume(&s, "Bottom") - (93_745.68 - 12.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Bottom"));
+            assert!((volume(&s, "Wall") - (45_360.0 - 6.0 * corner)).abs() < 1e-3, "{}", volume(&s, "Wall"));
+            let f = s.doc.features.last().unwrap();
+            let solidcraft_doc::FeatureKind::TabSlot { relief, bit_diameter, relief_side, relief_tab_roots, .. } = &f.kind else {
+                panic!("{:?}", f.kind)
+            };
+            assert_eq!(*relief, Some(solidcraft_doc::TabSlotRelief::Dogbone));
+            assert_eq!(bit_diameter.as_ref().map(ToString::to_string).as_deref(), Some("3"));
+            assert_eq!((*relief_side, *relief_tab_roots), (None, None));
+        }
+        1 => {
+            // Without the roots only Bottom changes; `none` is the plain joint.
+            let mut s = fixture_f();
+            tab_slot(&mut s, json!({"relief": "dogbone", "bit_diameter": 3, "relief_tab_roots": false})).unwrap();
+            assert!((volume(&s, "Wall") - 45_360.0).abs() < 1e-3, "{}", volume(&s, "Wall"));
+        }
+        _ => {
+            let mut s = fixture_f();
+            tab_slot(&mut s, json!({"relief": "none"})).unwrap();
+            assert!((volume(&s, "Bottom") - 93_745.68).abs() < 1e-3, "{}", volume(&s, "Bottom"));
+        }
+    });
 }
 
 /// A round on a face that the tab-root reliefs only notch keeps that face when a length changes
@@ -455,7 +473,9 @@ fn a_tab_slot_refuses_a_relief_that_does_not_add_up() {
 /// each) on the Wall and two 12.2 x 4.2 slots through the 4 thick Base (204.96 each).
 #[test]
 fn a_wall_flush_with_the_slot_plates_edge_gets_its_tabs() {
-    for (length, x) in [(80.0, 0.0), (70.0, 0.0), (70.0, 10.0)] {
+    let cases = [(80.0, 0.0), (70.0, 0.0), (70.0, 10.0)];
+    crate::run_parallel(cases.len(), |i| {
+        let (length, x) = cases[i];
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 80, "width": 40, "height": 4, "body_name": "Base", "operation": "new"}));
         run(&mut s, "solid.box", json!({"corner": [x, 18, 4], "length": length, "width": 4, "height": 30, "body_name": "Wall", "operation": "new"}));
@@ -465,7 +485,7 @@ fn a_wall_flush_with_the_slot_plates_edge_gets_its_tabs() {
         let wall = length * 4.0 * 30.0 + 2.0 * 192.0;
         assert!((volume(&s, "Wall") - wall).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Wall"));
         assert!((volume(&s, "Base") - (12_800.0 - 2.0 * 204.96)).abs() < 1e-3, "{length} at {x}: {}", volume(&s, "Base"));
-    }
+    });
 }
 
 /// #24937 (cyppe's comment): an end panel as tall as the side it slots into, flush with the
@@ -531,7 +551,9 @@ fn a_divider_with_a_rounded_hole_tabs_into_chamfer_tabbed_ends() {
 /// slot plate's edge either way, so Tab and Slot says so and points to Finger Joint, both ways.
 #[test]
 fn two_walls_overlapping_at_a_corner_point_to_finger_joint() {
-    for (t, sl) in [("B", "A"), ("A", "B")] {
+    let cases = [("B", "A"), ("A", "B")];
+    crate::run_parallel(cases.len(), |i| {
+        let (t, sl) = cases[i];
         let mut s = crate::session();
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 200, "width": 12, "height": 100, "body_name": "A", "operation": "new"}));
         run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 12, "width": 150, "height": 100, "body_name": "B", "operation": "new"}));
@@ -540,7 +562,7 @@ fn two_walls_overlapping_at_a_corner_point_to_finger_joint() {
         assert!(e.contains("edge to edge at a corner") && e.contains("Finger Joint"), "{t} → {sl}: {e}");
         assert!(!e.contains("face to face"), "{t} → {sl}: {e}");
         assert_eq!(s.doc.features.len(), n, "{t} → {sl}: a refused tab and slot was added");
-    }
+    });
 }
 
 /// #33756: a 30 thick wall, 120 x 80 x 30 in a part of its own, turned upright about y and moved

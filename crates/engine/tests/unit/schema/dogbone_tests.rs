@@ -66,12 +66,18 @@ fn strict_keeps_todays_errors() {
         json!({"edges": [[0, 0, 5]], "diameter": 3}),
         json!({"edges": [[20, 8, 4]], "diameter": 3, "along": "Z"}),
     ];
-    for p in cases {
-        let error = |level: ParamCheck| pocketed(level).execute("solid.dogbone", &p).err().map(|e| e.to_string());
+    let base = pocketed(ParamCheck::Off);
+    crate::run_parallel(cases.len(), |i| {
+        let p = &cases[i];
+        let error = |level: ParamCheck| {
+            let mut s = base.scratch();
+            s.param_check = level;
+            s.execute("solid.dogbone", p).err().map(|e| e.to_string())
+        };
         let off = error(ParamCheck::Off);
         assert!(off.is_some(), "{p} should fail today");
         assert_eq!(error(ParamCheck::Strict), off, "{p}");
-    }
+    });
 }
 
 /// The contract takes what the input schema allows: each call's check finds no issue exactly
@@ -134,12 +140,15 @@ fn dogbone_replies_match_its_output_schema() {
         json!({"edges": [CORNER, [0, 0, 5]], "diameter": 3}),
         json!({"edges": [CORNER], "faces": null, "diameter": 3, "style": null, "gap": null, "side": null, "max_angle": null, "along": null, "body": null}),
     ];
-    for p in calls {
-        let mut s = pocketed(ParamCheck::Warn);
-        let r = s.execute("solid.dogbone", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    let base = pocketed(ParamCheck::Warn);
+    crate::run_parallel(calls.len(), |i| {
+        let p = &calls[i];
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        let r = s.execute("solid.dogbone", p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         assert!(r["relieved"].as_u64().is_some_and(|n| n >= 1), "{p}: {r}");
         assert_eq!(r["changed_bodies"], json!(["Plate"]), "{p}: {r}");
-    }
+    });
 }

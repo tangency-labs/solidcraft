@@ -633,26 +633,28 @@ fn primitive(shape: Value) -> impl Fn(Value) -> Value {
 #[test]
 fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_operations() {
     use std::f64::consts::PI;
+    // Put the heaviest primitives (coil, torus, sphere) first for LPT scheduling.
     let cases = [
-        ("solid.box", json!({"length": 10, "width": 10, "height": 10}), 1000.0),
-        ("solid.cylinder", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0),
-        ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
-        ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
-        ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
         ("solid.coil", json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4}), f64::NAN),
+        ("solid.torus", json!({"major": 10, "minor": 2}), 2.0 * PI * PI * 10.0 * 4.0),
+        ("solid.sphere", json!({"radius": 5}), 4.0 / 3.0 * PI * 125.0),
+        ("solid.cone", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0 / 3.0),
+        ("solid.cylinder", json!({"radius": 5, "height": 10}), PI * 25.0 * 10.0),
         // The coil's and the wedge's volumes are read from a plain one made the same way.
         ("solid.wedge", json!({"length": 10, "width": 10, "height": 10, "top_x_min": 0, "top_x_max": 10, "top_z_min": 0, "top_z_max": 5}), f64::NAN),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10}), 1000.0),
     ];
-    for (command, shape, volume) in cases {
-        let volume = if volume.is_nan() { plain_volume(command, &shape) } else { volume };
-        let mut shape = shape;
+    crate::run_parallel(cases.len(), |i| {
+        let (command, ref base_shape, volume) = cases[i];
+        let volume = if volume.is_nan() { plain_volume(command, base_shape) } else { volume };
+        let mut shape = base_shape.clone();
         if let Some(map) = shape.as_object_mut() {
             map.insert("name".into(), json!("P"));
             map.insert("body_name".into(), json!("Part"));
         }
         let params = primitive(shape);
         new_component_round_trip(crate::session(), command, &params, "P", "Part", volume);
-    }
+    });
 }
 
 #[test]

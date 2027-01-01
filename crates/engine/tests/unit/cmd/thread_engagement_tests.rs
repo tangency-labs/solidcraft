@@ -134,10 +134,23 @@ fn block_and_rod(hole_modeled: bool, rod_modeled: bool, rod: (f64, &str)) -> Ses
 #[test]
 fn modelled_threads_engage_as_cosmetic_ones_do() {
     // Both modelled, one of the two modelled, and both cosmetic: one answer.
-    for (hole_modeled, rod_modeled) in [(true, true), (true, false), (false, true), (false, false)] {
-        let mut s = block_and_rod(hole_modeled, rod_modeled, (4.0, "M4x0.7"));
+    let cases = [(true, true), (true, false), (false, true), (false, false)];
+    let sessions = crate::run_parallel(cases.len(), |idx| {
+        let (hole_modeled, rod_modeled) = cases[idx];
+        block_and_rod(hole_modeled, rod_modeled, (4.0, "M4x0.7"))
+    });
+    let replies = crate::run_parallel(cases.len() * 4, |idx| {
+        let mut s = sessions[idx / 4].scratch();
+        match idx % 4 {
+            0 => run(&mut s, "inspect.interference", json!({})),
+            1 => run(&mut s, "inspect.clearance", json!({})),
+            2 => run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true})),
+            _ => run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true, "clearance": 1})),
+        }
+    });
+    for (idx, (hole_modeled, rod_modeled)) in cases.into_iter().enumerate() {
         let why = format!("hole modelled {hole_modeled}, rod modelled {rod_modeled}");
-        let i = run(&mut s, "inspect.interference", json!({}));
+        let (i, c, i_ign, c_ign) = (&replies[idx * 4], &replies[idx * 4 + 1], &replies[idx * 4 + 2], &replies[idx * 4 + 3]);
         assert_eq!(i["count"], 1, "reported as any interference by default ({why}): {i}");
         let engagements = i["thread_engagements"].as_array().unwrap_or_else(|| panic!("{why}: {i}"));
         assert_eq!(engagements.len(), 1, "{why}: {i}");
@@ -145,24 +158,26 @@ fn modelled_threads_engage_as_cosmetic_ones_do() {
         assert_eq!((e["a"].as_str(), e["b"].as_str(), e["designation"].as_str()), (Some("Screw"), Some("Block"), Some("M4")), "{why}: {i}");
         let length = e["engagement_length_mm"].as_f64().unwrap();
         assert!((length - 10.0).abs() < 1e-6, "the block's 10 mm ({why}): {i}");
-        let c = run(&mut s, "inspect.clearance", json!({}));
         assert_eq!(c["thread_engagements"], i["thread_engagements"], "both commands classify alike ({why})");
 
-        let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
-        assert_eq!((i["count"].as_u64(), len(&i, "interferences"), len(&i, "thread_engagements")), (Some(0), 0, 1), "{why}: {i}");
-        let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true, "clearance": 1}));
-        assert_eq!((len(&c, "overlaps"), len(&c, "near"), len(&c, "thread_engagements")), (0, 0, 1), "{why}: {c}");
+        assert_eq!((i_ign["count"].as_u64(), len(i_ign, "interferences"), len(i_ign, "thread_engagements")), (Some(0), 0, 1), "{why}: {i_ign}");
+        assert_eq!((len(c_ign, "overlaps"), len(c_ign, "near"), len(c_ign, "thread_engagements")), (0, 0, 1), "{why}: {c_ign}");
     }
 }
 
 #[test]
 fn another_modelled_thread_is_still_a_collision() {
     // A modelled M5 rod forced into the modelled M4 tapped hole.
-    let mut s = block_and_rod(true, true, (5.0, "M5x0.8"));
-    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    let s = block_and_rod(true, true, (5.0, "M5x0.8"));
+    let (i, c) = std::thread::scope(|scope| {
+        let mut s1 = s.scratch();
+        let mut s2 = s.scratch();
+        let j1 = scope.spawn(move || run(&mut s1, "inspect.interference", json!({"ignore_thread_engagement": true})));
+        let j2 = scope.spawn(move || run(&mut s2, "inspect.clearance", json!({"ignore_thread_engagement": true})));
+        (j1.join().unwrap(), j2.join().unwrap())
+    });
     assert_eq!(i["count"], 1, "{i}");
     assert!(i.get("thread_engagements").is_none(), "{i}");
-    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
     assert_eq!(len(&c, "overlaps"), 1, "{c}");
     assert!(c.get("thread_engagements").is_none(), "{c}");
 }
@@ -178,10 +193,15 @@ fn a_moved_modelled_screw_takes_its_thread_record_along() {
     assert!((length - 10.0).abs() < 1e-6, "{i}");
     // Off the hole's axis it cuts into the wall: a collision, in both commands.
     run(&mut s, "solid.move", json!({"bodies": ["Screw"], "translate": [1.5, 0, 0]}));
-    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    let (i, c) = std::thread::scope(|scope| {
+        let mut s1 = s.scratch();
+        let mut s2 = s.scratch();
+        let j1 = scope.spawn(move || run(&mut s1, "inspect.interference", json!({"ignore_thread_engagement": true})));
+        let j2 = scope.spawn(move || run(&mut s2, "inspect.clearance", json!({"ignore_thread_engagement": true})));
+        (j1.join().unwrap(), j2.join().unwrap())
+    });
     assert_eq!(i["count"], 1, "{i}");
     assert!(i.get("thread_engagements").is_none(), "{i}");
-    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
     assert_eq!(len(&c, "overlaps"), 1, "{c}");
     assert!(c.get("thread_engagements").is_none(), "{c}");
 }
@@ -194,10 +214,15 @@ fn a_scaled_modelled_screw_is_no_longer_its_thread() {
     let t = run(&mut s, "model.threads", json!({}));
     let on_screw = t["threads"].as_array().unwrap().iter().filter(|t| t["body"] == "Screw").count();
     assert_eq!(on_screw, 0, "the scaled rod carries no M4 record: {t}");
-    let i = run(&mut s, "inspect.interference", json!({"ignore_thread_engagement": true}));
+    let (i, c) = std::thread::scope(|scope| {
+        let mut s1 = s.scratch();
+        let mut s2 = s.scratch();
+        let j1 = scope.spawn(move || run(&mut s1, "inspect.interference", json!({"ignore_thread_engagement": true})));
+        let j2 = scope.spawn(move || run(&mut s2, "inspect.clearance", json!({"ignore_thread_engagement": true})));
+        (j1.join().unwrap(), j2.join().unwrap())
+    });
     assert_eq!(i["count"], 1, "{i}");
     assert!(i.get("thread_engagements").is_none(), "{i}");
-    let c = run(&mut s, "inspect.clearance", json!({"ignore_thread_engagement": true}));
     assert_eq!(len(&c, "overlaps"), 1, "{c}");
     assert!(c.get("thread_engagements").is_none(), "{c}");
 }

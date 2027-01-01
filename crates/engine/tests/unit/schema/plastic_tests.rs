@@ -80,20 +80,29 @@ fn strict_keeps_todays_errors() {
 /// them) are refused by the contracts: in Warn the call still works, with a warning.
 #[test]
 fn the_contracts_refuse_what_the_handlers_ignore() {
-    for (id, p, key) in [
+    let base = boxed(ParamCheck::Off);
+    let cases = [
         ("plastic.manage_rules", json!({"name": "Mine", "active": "yes"}), "active"),
         ("plastic.manage_rules", json!({"name": "Mine", "delete": 1}), "delete"),
         ("plastic.manage_rules", json!({"name": "Mine", "thickness": true}), "thickness"),
         ("plastic.manage_rules", json!({"name": "Mine", "from": 5}), "from"),
         ("plastic.manage_rules", json!({"name": "Mine", "material": ["ABS"]}), "material"),
         ("plastic.assign_rule", json!({"bodies": ["Body1"], "rule": 5}), "rule"),
-    ] {
-        assert!(boxed(ParamCheck::Off).execute(id, &p).is_ok(), "{p} works today");
-        let warned = boxed(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (id, p, key) = &cases[i];
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{p} works today");
+        let mut s_warn = base.scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = boxed(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
-    }
+    });
 }
 
 /// #12313: the schemas take what the handlers read: a rule's name as text, its values as
@@ -350,7 +359,11 @@ fn strict_keeps_the_features_errors() {
 /// warning naming the key.
 #[test]
 fn the_feature_contracts_refuse_what_the_handlers_ignore() {
-    for (id, p, key) in [
+    let (base_plate, base_shelled) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| shelled(ParamCheck::Off));
+        (plate(ParamCheck::Off), h.join().unwrap())
+    });
+    let cases = [
         ("plastic.boss", with(&boss(), "hole_diameter", json!(true)), "hole_diameter"),
         ("plastic.boss", with(&boss(), "draft", json!("")), "draft"),
         ("plastic.boss", with(&boss(), "ribs", json!([])), "ribs"),
@@ -364,14 +377,22 @@ fn the_feature_contracts_refuse_what_the_handlers_ignore() {
         ("plastic.snap_fit", with(&snap_fit(), "base_height", json!(false)), "base_height"),
         ("plastic.rest", with(&rest(), "thickness", json!(true)), "thickness"),
         ("plastic.rest", with(&rest(), "length", json!("")), "length"),
-    ] {
-        let fixture: fn(ParamCheck) -> Session = if id == "plastic.lip" { shelled } else { plate };
-        assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{p} works today");
-        let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (id, p, key) = &cases[i];
+        let base = if *id == "plastic.lip" { &base_shelled } else { &base_plate };
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        assert!(s_off.execute(id, p).is_ok(), "{p} works today");
+        let mut s_warn = base.scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let warned = s_warn.execute(id, p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
-        let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
-    }
+    });
 }
 
 /// #12622: the feature schemas take what the handlers take. Each call is checked against both
@@ -381,7 +402,8 @@ fn the_feature_contracts_refuse_what_the_handlers_ignore() {
 fn the_feature_schemas_take_what_the_handlers_take() {
     let schema = input_schema_for::<BossParams>();
     let schema = schema.as_value();
-    for p in [
+    let base_plate = plate(ParamCheck::Off);
+    let boss_cases = [
         boss(),
         with(&boss(), "position", json!({"x": 20, "y": 20, "z": 4})),
         with(&boss(), "position", json!([20, 20])),
@@ -397,10 +419,14 @@ fn the_feature_schemas_take_what_the_handlers_take() {
         with(&boss(), "touching", json!("glued")),
         with(&boss(), "body", json!("Body1")),
         with(&boss(), "name", json!("Post")),
-    ] {
-        let takes = plate(ParamCheck::Off).execute("plastic.boss", &p).is_ok();
-        assert_eq!(conforms(schema, schema, &p), takes, "{p}");
-    }
+    ];
+    crate::run_parallel(boss_cases.len(), |i| {
+        let p = &boss_cases[i];
+        let mut s = base_plate.scratch();
+        s.param_check = ParamCheck::Off;
+        let takes = s.execute("plastic.boss", p).is_ok();
+        assert_eq!(conforms(schema, schema, p), takes, "{p}");
+    });
     for (p, takes) in [
         (lip(), true),
         (with(&lip(), "type", json!("groove")), true),
@@ -446,21 +472,44 @@ fn plastic_features_reply_with_their_schemas() {
         assert!(r.get("param_warnings").is_none(), "{r}");
         r
     };
-    let mut s = plate(ParamCheck::Warn);
-    let r =
-        check(&mut s, "plastic.boss", json!({"position": [10, 10, 4], "diameter": 6, "height": 5, "hole_diameter": 2, "ribs": 4, "name": "Post"}));
-    assert_eq!((&r["name"], &r["changed_bodies"]), (&json!("Post"), &json!(["Body1"])), "{r}");
-    let r = check(&mut s, "plastic.snap_fit", with(&with(&snap_fit(), "position", json!([30, 30, 4])), "new_body", json!(true)));
-    assert_eq!(r["created_bodies"].as_array().map(Vec::len), Some(1), "a body of its own: {r}");
-    check(&mut s, "plastic.rest", json!({"position": [30, 10, 4], "width": 6, "length": 8, "along": [1, 0, 0], "height": 2, "thickness": 1}));
-    let mut s = shelled(ParamCheck::Warn);
-    check(&mut s, "plastic.lip", lip());
-    let mut s = shelled(ParamCheck::Warn);
-    check(&mut s, "plastic.lip", with(&with(&lip(), "type", json!("GROOVE")), "side", json!("Outside")));
-    // A misspelt key.
-    let p = with(&boss(), "hole_dia", json!(2));
-    let r = plate(ParamCheck::Warn).execute("plastic.boss", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
-    assert!(r["param_warnings"].to_string().contains("hole_dia"), "{r}");
-    let error = plate(ParamCheck::Strict).execute("plastic.boss", &p).err().map(|e| e.to_string()).unwrap_or_default();
-    assert!(error.contains("`hole_dia`"), "{error}");
+    let (base_plate, base_shelled) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| shelled(ParamCheck::Warn));
+        (plate(ParamCheck::Warn), h.join().unwrap())
+    });
+    crate::run_parallel(4, |i| match i {
+        0 => {
+            let mut s = base_plate.scratch();
+            s.param_check = ParamCheck::Warn;
+            let r = check(
+                &mut s,
+                "plastic.boss",
+                json!({"position": [10, 10, 4], "diameter": 6, "height": 5, "hole_diameter": 2, "ribs": 4, "name": "Post"}),
+            );
+            assert_eq!((&r["name"], &r["changed_bodies"]), (&json!("Post"), &json!(["Body1"])), "{r}");
+            let r = check(&mut s, "plastic.snap_fit", with(&with(&snap_fit(), "position", json!([30, 30, 4])), "new_body", json!(true)));
+            assert_eq!(r["created_bodies"].as_array().map(Vec::len), Some(1), "a body of its own: {r}");
+            check(&mut s, "plastic.rest", json!({"position": [30, 10, 4], "width": 6, "length": 8, "along": [1, 0, 0], "height": 2, "thickness": 1}));
+        }
+        1 => {
+            let mut s = base_shelled.scratch();
+            s.param_check = ParamCheck::Warn;
+            check(&mut s, "plastic.lip", lip());
+        }
+        2 => {
+            let mut s = base_shelled.scratch();
+            s.param_check = ParamCheck::Warn;
+            check(&mut s, "plastic.lip", with(&with(&lip(), "type", json!("GROOVE")), "side", json!("Outside")));
+        }
+        _ => {
+            let p = with(&boss(), "hole_dia", json!(2));
+            let mut s_warn = base_plate.scratch();
+            s_warn.param_check = ParamCheck::Warn;
+            let r = s_warn.execute("plastic.boss", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+            assert!(r["param_warnings"].to_string().contains("hole_dia"), "{r}");
+            let mut s_strict = base_plate.scratch();
+            s_strict.param_check = ParamCheck::Strict;
+            let error = s_strict.execute("plastic.boss", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(error.contains("`hole_dia`"), "{error}");
+        }
+    });
 }

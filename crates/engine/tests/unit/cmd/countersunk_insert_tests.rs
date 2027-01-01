@@ -57,19 +57,21 @@ fn insert(s: &mut Session, at: [f64; 3]) -> ([f64; 3], [f64; 3]) {
 fn check(in_component: bool, dy: f64) {
     // The edge where the countersink meets the bore was already seated right: the head's top
     // 0.5 mm under the face (its cone on the countersink's), the 30 mm length below it.
+    let base = plate(in_component, dy);
     let picks = [
         ("inner edge", [50.0, 24.5 + dy, 5.04]),
         ("outer rim", [50.0, 29.46 + dy, 10.0]),
         ("just inside the outer rim", [59.4, 20.0 + dy, 10.0]),
         ("cone", [50.0, 27.0 + dy, 7.54]),
     ];
-    for (what, at) in picks {
-        let mut s = plate(in_component, dy);
+    crate::run_parallel(picks.len(), |i| {
+        let (what, at) = picks[i];
+        let mut s = base.scratch();
         let (lo, hi) = insert(&mut s, at);
         let centre = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
         assert!((centre[0] - 50.0).abs() < 0.05 && (centre[1] - 20.0 - dy).abs() < 0.05, "{what}: on the hole's axis: {lo:?} {hi:?}");
         assert!((hi[2] - 9.5).abs() < 0.02 && (lo[2] + 20.5).abs() < 0.02, "{what}: head in the countersink: {lo:?} {hi:?}");
-    }
+    });
 }
 
 #[test]

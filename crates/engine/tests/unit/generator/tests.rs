@@ -65,24 +65,31 @@ pub(crate) fn run(s: &mut Session, id: &str, params: Value) -> Value {
 /// The T-nut design: parameters `w`, `h` (by row) and `length` (free, 20 to 100 mm), a plate and
 /// a row of 8 mm3 pegs, one per 20 mm of length.
 fn write_model(path: &Path) {
-    let mut s = crate::session();
-    run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
-    run(&mut s, "parameters.add", json!({"name": "h", "expression": "3.2 mm"}));
-    run(&mut s, "parameters.add", json!({"name": "length", "expression": "40 mm"}));
-    run(&mut s, "solid.box", json!({"length": "length", "width": "w", "height": "h", "body_name": "Nut"}));
-    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Peg"}));
-    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Peg"], "dir1": [1, 0, 0], "count1": "floor(length / 20 mm)", "spacing1": 20}));
-    run(&mut s, "config.configure", json!({"params": ["w", "h", "length"]}));
-    for (row, w, h) in [("M4", "7 mm", "3.2 mm"), ("M5", "8 mm", "4 mm"), ("M6", "10 mm", "5 mm"), ("M8", "13 mm", "6.5 mm")] {
-        run(&mut s, "config.row", json!({"name": row, "values": {"param:w": w, "param:h": h, "param:length": "40 mm"}}));
-    }
-    run(
-        &mut s,
-        "config.rule",
-        json!({"rule": {"id": "length-range", "name": "Length range", "condition": {"type": "always"},
-            "effect": {"type": "parameter_range", "parameter": "length", "minimum": "20 mm", "maximum": "100 mm"}}}),
-    );
-    run(&mut s, "file.save", json!({"path": path}));
+    static NUT_MODEL_BYTES: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let bytes = NUT_MODEL_BYTES.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tnut.sc");
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "7 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "h", "expression": "3.2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "length", "expression": "40 mm"}));
+        run(&mut s, "solid.box", json!({"length": "length", "width": "w", "height": "h", "body_name": "Nut"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "body_name": "Peg"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Peg"], "dir1": [1, 0, 0], "count1": "floor(length / 20 mm)", "spacing1": 20}));
+        run(&mut s, "config.configure", json!({"params": ["w", "h", "length"]}));
+        for (row, w, h) in [("M4", "7 mm", "3.2 mm"), ("M5", "8 mm", "4 mm"), ("M6", "10 mm", "5 mm"), ("M8", "13 mm", "6.5 mm")] {
+            run(&mut s, "config.row", json!({"name": row, "values": {"param:w": w, "param:h": h, "param:length": "40 mm"}}));
+        }
+        run(
+            &mut s,
+            "config.rule",
+            json!({"rule": {"id": "length-range", "name": "Length range", "condition": {"type": "always"},
+                "effect": {"type": "parameter_range", "parameter": "length", "minimum": "20 mm", "maximum": "100 mm"}}}),
+        );
+        run(&mut s, "file.save", json!({"path": tmp}));
+        std::fs::read(&tmp).unwrap()
+    });
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// A package folder with the fixture design and `manifest` (the fixture's own when `None`).

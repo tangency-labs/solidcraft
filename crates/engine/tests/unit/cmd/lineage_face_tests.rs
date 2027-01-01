@@ -1689,26 +1689,37 @@ fn a_face_saved_as_a_piece_of_the_round_beside_it_is_found_at_its_saved_point() 
     assert_eq!(kept.doc.find_feature("Copied").unwrap().face_names, [piece]);
 }
 
+/// Open fixture `file` in one of the two modes: `with_window` = true shows it as 0.70.0 saved it
+/// and rebuilds beside the window; `with_window` = false rebuilds before showing.
+fn open_fixture_mode(file: &str, with_window: bool) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = crate::session();
+    if with_window {
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    }
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    if with_window {
+        s.settle_recheck(true);
+    }
+    if s.undo.is_empty() {
+        assert!(!s.is_dirty(), "a new name for a face is nothing unsaved");
+    } else {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.undo.is_empty(), "a new name for a face is nothing to undo");
+    no_errors(&s);
+    s
+}
+
 /// Fixture `file`, opened and rebuilt: shown at once as 0.70.0 saved it and rebuilt beside the window,
 /// and rebuilt before it is shown. A body that comes out otherwise now is kept as it was saved, with a
 /// step to undo: that is undone, so each has every body as rebuilt.
 fn both_opens(file: &str) -> [Session; 2] {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-    let mut window = crate::session();
-    window.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
-    run(&mut window, "doc.open", json!({"path": path.to_string_lossy()}));
-    window.settle_recheck(true);
-    let mut rebuilt = crate::session();
-    run(&mut rebuilt, "doc.open", json!({"path": path.to_string_lossy()}));
-    [window, rebuilt].map(|mut s| {
-        if s.undo.is_empty() {
-            assert!(!s.is_dirty(), "a new name for a face is nothing unsaved");
-        } else {
-            run(&mut s, "edit.undo", json!({}));
-        }
-        assert!(s.undo.is_empty(), "a new name for a face is nothing to undo");
-        no_errors(&s);
-        s
+    std::thread::scope(|scope| {
+        let window =
+            std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(scope, || open_fixture_mode(file, true)).expect("spawn window open");
+        let rebuilt = open_fixture_mode(file, false);
+        [window.join().expect("window open"), rebuilt]
     })
 }
 
@@ -1731,16 +1742,37 @@ fn a_posts_side_saved_as_a_piece_of_its_rim_round_by_0_70_0_stays_the_side() {
 /// round has now.
 #[test]
 fn a_rim_rounds_piece_picked_in_0_70_0_is_still_that_piece() {
-    for (file, saved) in [
-        ("post-rim-round-piece-0.70.0.sc", 21.472_437_723),
-        ("post-shelled-0.70.0.sc", 25.946_966),
-        ("post-shelled-smaller-rims-0.70.0.sc", 17.155_207_452),
-    ] {
-        for s in both_opens(file) {
-            // Two builds may fit the piece's ends a micrometre apart.
-            assert!((copy_area(&s) - saved).abs() < 5e-3, "{file}: {} mm²", copy_area(&s));
+    let cases = [
+        ("post-rim-round-piece-0.70.0.sc", 21.472_437_723, true),
+        ("post-rim-round-piece-0.70.0.sc", 21.472_437_723, false),
+        ("post-shelled-0.70.0.sc", 25.946_966, true),
+        ("post-shelled-0.70.0.sc", 25.946_966, false),
+        ("post-shelled-smaller-rims-0.70.0.sc", 17.155_207_452, true),
+        ("post-shelled-smaller-rims-0.70.0.sc", 17.155_207_452, false),
+    ];
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(file, saved, with_window)) = cases.get(i) else { break };
+                            let s = open_fixture_mode(file, with_window);
+                            // Two builds may fit the piece's ends a micrometre apart.
+                            assert!((copy_area(&s) - saved).abs() < 5e-3, "{file} (window={with_window}): {} mm²", copy_area(&s));
+                        }
+                    })
+                    .expect("spawn rim round worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("rim round worker panicked");
         }
-    }
+    });
 }
 
 /// The area of one piece of the chamfer of the disc of radius 20 mm in

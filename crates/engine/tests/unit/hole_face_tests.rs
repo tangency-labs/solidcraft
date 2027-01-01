@@ -162,32 +162,31 @@ fn bore_bottom(s: &Session, start: Vec3, dir: Vec3) -> Vec3 {
 #[test]
 fn a_hole_on_a_curved_face_starts_on_the_exact_surface() {
     let deg = |a: f64| a.to_radians();
-    type Make = fn(&mut Session);
-    let cylinder: Make = |s| {
-        run(s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"}));
-    };
-    // Radius 15 at z = 0 to 5 at z = 20: radius 10 at z = 10.
-    let cone: Make = |s| {
-        run(s, "solid.cone", json!({"radius": 15, "top_radius": 5, "height": 20, "body_name": "Part"}));
-    };
-    let sphere: Make = |s| {
-        run(s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "Part"}));
-    };
-    let mut cases: Vec<(&str, Make, Vec3, Vec3)> = Vec::new();
+    let bases = crate::run_parallel(3, |i| {
+        let mut s = crate::session();
+        match i {
+            0 => run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "body_name": "Part"})),
+            // Radius 15 at z = 0 to 5 at z = 20: radius 10 at z = 10.
+            1 => run(&mut s, "solid.cone", json!({"radius": 15, "top_radius": 5, "height": 20, "body_name": "Part"})),
+            _ => run(&mut s, "solid.sphere", json!({"radius": 20, "center": [0, 0, 0], "body_name": "Part"})),
+        };
+        s
+    });
+    let mut cases: Vec<(&str, usize, Vec3, Vec3)> = Vec::new();
     for a in [1.3, 4.0, 7.7, 33.0] {
         let (c, s) = (deg(a).det_cos(), deg(a).det_sin());
         // Radial into the Ø40 cylinder at mid-height.
-        cases.push(("cylinder", cylinder, Vec3::new(20.0 * c, 20.0 * s, 20.0), Vec3::new(-c, -s, 0.0)));
+        cases.push(("cylinder", 0, Vec3::new(20.0 * c, 20.0 * s, 20.0), Vec3::new(-c, -s, 0.0)));
         // Radial (square to the cone's axis) into the cone at z = 10, where its radius is 10.
-        cases.push(("cone", cone, Vec3::new(10.0 * c, 10.0 * s, 10.0), Vec3::new(-c, -s, 0.0)));
+        cases.push(("cone", 1, Vec3::new(10.0 * c, 10.0 * s, 10.0), Vec3::new(-c, -s, 0.0)));
         // Towards the centre of the R20 sphere, 25° above its equator.
         let (ce, se) = (deg(25.0).det_cos(), deg(25.0).det_sin());
         let u = Vec3::new(ce * c, ce * s, se);
-        cases.push(("sphere", sphere, u * 20.0, -u));
+        cases.push(("sphere", 2, u * 20.0, -u));
     }
-    for (what, make, start, dir) in cases {
-        let mut s = crate::session();
-        make(&mut s);
+    crate::run_parallel(cases.len(), |i| {
+        let (what, base_idx, start, dir) = cases[i];
+        let mut s = bases[base_idx].scratch();
         run(
             &mut s,
             "solid.hole",
@@ -200,7 +199,7 @@ fn a_hole_on_a_curved_face_starts_on_the_exact_surface() {
             bottom.dist(expected) < 1e-6,
             "{what} at {start:?}: the bore's bottom is at {bottom:?}, not {expected:?}, 8 along the axis from the exact surface"
         );
-    }
+    });
 }
 
 /// #20741 for holes at sketch points: from a sketch on the plane y = -30 in front of the Ø40
@@ -2107,15 +2106,18 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
         run(s, "sketch.point", json!({"point": [0, 0]}));
         run(s, "sketch.finish", json!({}));
     };
-    for mirrored in [true, false] {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": ri}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": ro}));
-        run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"sketch": "Rings", "distance": 450, "distance2": 450, "body_name": "Tube"}));
-        sketch(&mut s, s2, "Out");
-        run(&mut s, "solid.hole", json!({"sketch": "Out", "diameter": "4 mm", "type": "drilled", "tip_angle": "118 deg", "name": "H1"}));
+    let mut base = crate::session();
+    run(&mut base, "sketch.create", json!({"plane": "XY", "name": "Rings"}));
+    run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": ri}));
+    run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": ro}));
+    run(&mut base, "sketch.finish", json!({}));
+    run(&mut base, "solid.extrude", json!({"sketch": "Rings", "distance": 450, "distance2": 450, "body_name": "Tube"}));
+    sketch(&mut base, s2, "Out");
+    run(&mut base, "solid.hole", json!({"sketch": "Out", "diameter": "4 mm", "type": "drilled", "tip_angle": "118 deg", "name": "H1"}));
+    let modes = [true, false];
+    crate::run_parallel(modes.len(), |i| {
+        let mirrored = modes[i];
+        let mut s = base.scratch();
         if mirrored {
             run(&mut s, "solid.mirror", json!({"features": ["H1"], "plane": {"origin": [0, 0, 0], "normal": [-s2, s2, 0]}}));
         } else {
@@ -2126,7 +2128,7 @@ fn holes_drilled_out_from_a_tubes_axis_start_on_its_bore() {
         assert!((vol - expected).abs() < 1e-3, "mirrored {mirrored}: volume {vol}, expected {expected}");
         let faces = run(&mut s, "model.faces", json!({"body": "Tube"}))["faces"].as_array().map_or(0, Vec::len);
         assert_eq!(faces, 6, "mirrored {mirrored}: the tube's 4 faces and one bore per hole");
-    }
+    });
 }
 
 /// Mirrored parts at `x = +407` and `x = -407` (and `x = 0..100` vs `x = -100..0`) drilled from
@@ -2339,9 +2341,8 @@ fn saved_sketch_holes_keep_legacy_tie_break_and_look_ahead_order() {
 }
 
 #[cfg(feature = "solidcore")]
-/// Build a ring sector (r 988..1000+eps, z -85..5, -63°..-45°) and drill two through countersunk
-/// holes (Ø 6.6, cs Ø 12.4, 90°) from a sketch on the plane tangent to r = 1000 at θ = -60.95°.
-fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, flip: bool) -> (Session, f64) {
+/// Build the ring sector base (r 988..1000+eps, z -85..5, -63°..-45°) and return `(session, base_vol)`.
+fn ring_sector_base(eps: f64) -> (Session, f64) {
     let mut s = crate::session();
     let (a0, a1) = (-63.0_f64.to_radians(), -45.0_f64.to_radians());
     let (r_in, r_out) = (988.0_f64, 1000.0 + eps);
@@ -2376,7 +2377,13 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
         assert!(has_outer_radius, "eps = {eps:e}: outer cylindrical face did not keep radius {r_out}");
     }
     let base_vol = body_volume(&mut s, "SectorBody");
+    (s, base_vol)
+}
 
+#[cfg(feature = "solidcore")]
+/// Drill two through countersunk holes (Ø 6.6, cs Ø 12.4, 90°) on a ring-sector session from a
+/// sketch on the plane tangent to r = 1000 at θ = -60.95°.
+fn drill_tangent_countersink(mut s: Session, inward_plane_normal: bool, flip: bool) -> Session {
     let theta = -60.95_f64.to_radians();
     let (c, sn) = (theta.det_cos(), theta.det_sin());
     let x_dir = if inward_plane_normal { [sn, -c, 0.0] } else { [-sn, c, 0.0] };
@@ -2406,7 +2413,7 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
             "name": "Hole",
         }),
     );
-    (s, base_vol)
+    s
 }
 
 #[cfg(feature = "solidcore")]
@@ -2415,38 +2422,78 @@ fn ring_sector_with_tangent_countersink(eps: f64, inward_plane_normal: bool, fli
 /// amounts (1e-9 .. 1e-6 mm) as well as below and above the tolerance band.
 #[test]
 fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let bore_area_two = 2.0 * pi() * 3.3 * 3.3;
-    let (mut ref_s, ref_base) = ring_sector_with_tangent_countersink(0.0, false, false);
-    assert_eq!(said(&ref_s, "Hole"), "");
-    let ref_removed = ref_base - body_volume(&mut ref_s, "SectorBody");
+    // Build each unique ring sector once (reused for outward and inward normals via `scratch()`),
+    // and evaluate all 10 epsilons concurrently.
+    let epsilons: [(f64, bool); 10] = [
+        (-1e-7, true),
+        (0.0, true),
+        (1e-9, true),
+        (1e-8, true),
+        (3e-8, true),
+        (6.3e-8, true),
+        (1e-7, true),
+        (4e-7, true),
+        (1e-6, true),
+        (0.1, false),
+    ];
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(epsilons.len()).max(1);
+    let next = AtomicUsize::new(0);
+    // (eps, outward_removed, Option<inward_removed>)
+    let results: Vec<Mutex<Option<(f64, f64, Option<f64>)>>> = (0..epsilons.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(eps, check_inward)) = epsilons.get(i) else { break };
+                            let (base, base_vol) = ring_sector_base(eps);
+                            let check_one = |mut s: Session, label: &str| -> f64 {
+                                assert_eq!(said(&s, "Hole"), "", "{label} eps = {eps:e}");
+                                {
+                                    let state = s.model.state();
+                                    let body = &state.body("SectorBody").unwrap().body;
+                                    assert!(body.validity().is_empty(), "{label} eps = {eps:e}: {:?}", body.validity());
+                                }
+                                base_vol - body_volume(&mut s, "SectorBody")
+                            };
+                            let inward_removed = if check_inward {
+                                Some(check_one(drill_tangent_countersink(base.scratch(), true, false), "inward normal"))
+                            } else {
+                                None
+                            };
+                            let outward_removed = check_one(drill_tangent_countersink(base, false, false), "outward normal");
+                            *results[i].lock().unwrap() = Some((eps, outward_removed, inward_removed));
+                        }
+                    })
+                    .expect("spawn countersunk tolerance worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("countersunk tolerance worker panicked");
+        }
+    });
+    let results: Vec<(f64, f64, Option<f64>)> = results.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect();
+    let ref_removed = results[1].1;
     assert!((ref_removed - 1045.483).abs() < 0.5, "reference removed volume {ref_removed} mm³");
-
-    // Outward tangent plane normal across the full negative, sub-tolerance, and positive sweep.
-    for eps in [-1e-7, 0.0, 1e-9, 1e-8, 3e-8, 6.3e-8, 1e-7, 4e-7, 1e-6, 0.1] {
-        let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, false, false);
-        assert_eq!(said(&s, "Hole"), "", "outward normal eps = {eps:e}");
-        {
-            let state = s.model.state();
-            let body = &state.body("SectorBody").unwrap().body;
-            assert!(body.validity().is_empty(), "outward normal eps = {eps:e}: {:?}", body.validity());
-        }
-        let removed = base_vol - body_volume(&mut s, "SectorBody");
+    for (eps, outward_removed, inward_removed) in results {
         let expected = ref_removed + bore_area_two * eps;
-        assert!((removed - expected).abs() < 0.05, "outward normal eps = {eps:e}: removed {removed:.6} mm³, expected {expected:.6} mm³");
-    }
-
-    // Inward tangent plane normal across the sub-tolerance band (drilling inward from the outer face).
-    for eps in [-1e-7, 0.0, 1e-9, 1e-8, 3e-8, 6.3e-8, 1e-7, 4e-7, 1e-6] {
-        let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, true, false);
-        assert_eq!(said(&s, "Hole"), "", "inward normal eps = {eps:e}");
-        {
-            let state = s.model.state();
-            let body = &state.body("SectorBody").unwrap().body;
-            assert!(body.validity().is_empty(), "inward normal eps = {eps:e}: {:?}", body.validity());
+        assert!(
+            (outward_removed - expected).abs() < 0.05,
+            "outward normal eps = {eps:e}: removed {outward_removed:.6} mm³, expected {expected:.6} mm³"
+        );
+        if let Some(inward_removed) = inward_removed {
+            assert!(
+                (inward_removed - expected).abs() < 0.05,
+                "inward normal eps = {eps:e}: removed {inward_removed:.6} mm³, expected {expected:.6} mm³"
+            );
         }
-        let removed = base_vol - body_volume(&mut s, "SectorBody");
-        let expected = ref_removed + bore_area_two * eps;
-        assert!((removed - expected).abs() < 0.05, "inward normal eps = {eps:e}: removed {removed:.6} mm³, expected {expected:.6} mm³");
     }
 }
 
@@ -2456,26 +2503,52 @@ fn countersunk_hole_on_plane_tangent_to_cylinder_succeeds_across_tolerance_band(
 /// boolean radial-sector culling.
 #[test]
 fn countersunk_hole_on_plane_tangent_to_cylinder_with_flip_succeeds_across_tolerance_band() {
-    for inward in [false, true] {
-        for eps in [0.0, 1e-9, 1e-8, 6.3e-8, 4e-7] {
-            let (mut s, base_vol) = ring_sector_with_tangent_countersink(eps, inward, true);
-            {
-                let id = s.doc.find_feature("Hole").unwrap().id;
-                let res = s.model.result(id).unwrap();
-                assert!(res.error.is_none(), "inward={inward} eps={eps:e}: {:?}", res.error);
-                assert!(
-                    res.warning.as_deref().is_some_and(|w| w.contains("remove no material")),
-                    "inward={inward} eps={eps:e}: expected no-material warning, got {:?}",
-                    res.warning
-                );
-                let state = s.model.state();
-                let body = &state.body("SectorBody").unwrap().body;
-                assert!(body.validity().is_empty(), "inward={inward} eps={eps:e}: {:?}", body.validity());
-            }
-            let after_vol = body_volume(&mut s, "SectorBody");
-            assert!((after_vol - base_vol).abs() < 1e-3, "inward={inward} eps={eps:e}: flipped hole changed volume {base_vol} -> {after_vol}");
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let epsilons = [0.0_f64, 1e-9, 1e-8, 6.3e-8, 4e-7];
+    // Build each ring sector once and evaluate all 5 epsilons × 2 normals concurrently.
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(epsilons.len()).max(1);
+    let next = AtomicUsize::new(0);
+    let check_flipped = |mut s: Session, base_vol: f64, inward: bool, eps: f64| {
+        {
+            let id = s.doc.find_feature("Hole").unwrap().id;
+            let res = s.model.result(id).unwrap();
+            assert!(res.error.is_none(), "inward={inward} eps={eps:e}: {:?}", res.error);
+            assert!(
+                res.warning.as_deref().is_some_and(|w| w.contains("remove no material")),
+                "inward={inward} eps={eps:e}: expected no-material warning, got {:?}",
+                res.warning
+            );
+            let state = s.model.state();
+            let body = &state.body("SectorBody").unwrap().body;
+            assert!(body.validity().is_empty(), "inward={inward} eps={eps:e}: {:?}", body.validity());
         }
-    }
+        let after_vol = body_volume(&mut s, "SectorBody");
+        assert!((after_vol - base_vol).abs() < 1e-3, "inward={inward} eps={eps:e}: flipped hole changed volume {base_vol} -> {after_vol}");
+    };
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(8 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&eps) = epsilons.get(i) else { break };
+                            let (base, base_vol) = ring_sector_base(eps);
+                            let s_in = drill_tangent_countersink(base.scratch(), true, true);
+                            let s_out = drill_tangent_countersink(base, false, true);
+                            check_flipped(s_out, base_vol, false, eps);
+                            check_flipped(s_in, base_vol, true, eps);
+                        }
+                    })
+                    .expect("spawn flipped countersunk worker")
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("flipped countersunk worker panicked");
+        }
+    });
 }
 
 /// A start 1.5 mm in the air beside a cylinder's side is in the air whatever the cylinder's size:
@@ -2676,50 +2749,70 @@ fn a_start_is_on_a_face_by_the_same_fixed_lengths_at_every_size() {
     let torus = json!({"cmd": "solid.torus", "major": 20, "minor": 5});
     cases.push(("torus inner side".into(), vec![torus.clone()], Vec3::new(15.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), false));
     cases.push(("torus outer side".into(), vec![torus], Vec3::new(25.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0), true));
-    for (kind, solids, face, dir, convex) in &cases {
-        for (off, expect) in [
-            (1e-7, "on"),
-            (-1e-7, "on"),
-            (1e-4, if *convex { "moved" } else { "in" }),
-            (1e-2, if *convex { "moved" } else { "in" }),
-            (0.5, "in"),
-            (3.0, "in"),
-            (-1e-3, "moved"),
-            (-3.0, "moved"),
-        ] {
-            let what = format!("{kind}, start {off} mm inside");
-            let mut s = crate::session();
-            for solid in solids {
-                let mut solid = solid.clone();
-                let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
-                run(&mut s, cmd.as_str().unwrap(), solid);
-            }
-            let start = *face + *dir * off;
-            let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
-            match s.execute("solid.hole", &hole) {
-                Err(e) => {
-                    assert_eq!(expect, "in", "{what}: refused: {e}");
-                    assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
-                }
-                Ok(reply) => {
-                    assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
-                    assert_eq!(said(&s, "H"), "", "{what}");
-                    let note = reply["note"].as_str().unwrap_or_default();
-                    if expect == "on" {
-                        assert!(note.is_empty(), "{what}: {reply}");
-                    } else {
-                        assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
-                    }
-                    let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
-                    assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
-                    run(&mut s, "timeline.suppress", json!({"feature": "H"}));
-                    let f = s.doc.find_feature("H").unwrap().clone();
-                    let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
-                    assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
-                }
-            }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(cases.len()).clamp(1, 8);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((kind, solids, face, dir, convex)) = cases.get(idx) else { break };
+                            let mut base = crate::session();
+                            for solid in solids {
+                                let mut solid = solid.clone();
+                                let cmd = solid.as_object_mut().and_then(|o| o.remove("cmd")).unwrap();
+                                run(&mut base, cmd.as_str().unwrap(), solid);
+                            }
+                            for (off, expect) in [
+                                (1e-7, "on"),
+                                (-1e-7, "on"),
+                                (1e-4, if *convex { "moved" } else { "in" }),
+                                (1e-2, if *convex { "moved" } else { "in" }),
+                                (0.5, "in"),
+                                (3.0, "in"),
+                                (-1e-3, "moved"),
+                                (-3.0, "moved"),
+                            ] {
+                                let what = format!("{kind}, start {off} mm inside");
+                                let mut s = base.scratch();
+                                let start = *face + *dir * off;
+                                let hole = json!({"position": [start.x, start.y, start.z], "direction": [dir.x, dir.y, dir.z], "diameter": 4, "depth": 3, "name": "H"});
+                                match s.execute("solid.hole", &hole) {
+                                    Err(e) => {
+                                        assert_eq!(expect, "in", "{what}: refused: {e}");
+                                        assert!(e.to_string().contains("is not on a face of a body"), "{what}: {e}");
+                                    }
+                                    Ok(reply) => {
+                                        assert_ne!(expect, "in", "{what}: accepted ({reply}), so a start in the material was taken onto the face");
+                                        assert_eq!(said(&s, "H"), "", "{what}");
+                                        let note = reply["note"].as_str().unwrap_or_default();
+                                        if expect == "on" {
+                                            assert!(note.is_empty(), "{what}: {reply}");
+                                        } else {
+                                            assert!(note.contains(&format!("Start moved {} mm", off.abs())), "{what}: {reply}");
+                                        }
+                                        let (empty, solid) = (*face + *dir * 2.99, *face + *dir * 3.01);
+                                        assert!(!solid_at(&s, empty.x, empty.y, empty.z) && solid_at(&s, solid.x, solid.y, solid.z), "{what}: the bore ends 3 deep");
+                                        run(&mut s, "timeline.suppress", json!({"feature": "H"}));
+                                        let f = s.doc.find_feature("H").unwrap().clone();
+                                        let at = solidcraft_doc::hole_start(&s.model.state(), &f, start, *dir);
+                                        assert!(at.dist(*face) < 1e-6, "{what}: the hole starts at {at:?}, not on the face at {face:?}");
+                                    }
+                                }
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
         }
-    }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// A pocket 4 x 4 x 2 cut from the top (z = 0) of a 10 x 10 x 10 block (z -10..0), then a drilled
@@ -2982,8 +3075,9 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
     let removed = std::f64::consts::PI * r * r * drilled_depth;
     let tube = std::f64::consts::PI * (ro * ro - ri * ri) * 10.0;
     let remaining = tube - removed;
-    let mut bad = String::new();
-    for seam in [0.0_f64, 1.0, 30.0, 120.0, 200.0] {
+    let seams = [0.0_f64, 1.0, 30.0, 120.0, 200.0];
+    let bads = crate::run_parallel(seams.len(), |i| {
+        let seam = seams[i];
         let mut s = crate::session();
         let rad = seam.to_radians();
         let (c, sn) = (rad.det_cos(), rad.det_sin());
@@ -3023,9 +3117,12 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
         let vol = volume(&mut s);
         let msg = said(&s, "Hole");
         if (vol - remaining).abs() >= 1e-3 || msg.contains("the hole removes no material") {
-            bad.push_str(&format!("S = {seam}: volume {vol}, expected {remaining}; {msg}\n"));
+            Some(format!("S = {seam}: volume {vol}, expected {remaining}; {msg}\n"))
+        } else {
+            None
         }
-    }
+    });
+    let bad: String = bads.into_iter().flatten().collect();
     assert!(bad.is_empty(), "{bad}");
 }
 
@@ -3049,15 +3146,18 @@ fn an_outward_hole_direction_on_a_revolved_tube_is_mirrored_into_the_face() {
 /// 0.39 = 301.41. The 300.53 that main gives came from a tilted mesh-facet normal off the cone.
 #[test]
 fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
-    for dir in [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])] {
-        let mut s = crate::session();
-        run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 10, "body_name": "Cone"}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 2, "height": 2, "corner": [-10, -1, 9], "body_name": "Under"}));
+    let mut base = crate::session();
+    run(&mut base, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 10, "body_name": "Cone"}));
+    run(&mut base, "solid.box", json!({"length": 10, "width": 2, "height": 2, "corner": [-10, -1, 9], "body_name": "Under"}));
+    let before = [body_volume(&mut base, "Cone"), body_volume(&mut base, "Under")];
+    let dirs = [Some([1.0, 0.0, 0.0]), Some([-1.0, 0.0, 0.0]), None, Some([0.0, 0.0, 1.0])];
+    crate::run_parallel(dirs.len(), |i| {
+        let dir = dirs[i];
+        let mut s = base.scratch();
         let mut hole = json!({"position": [0, 0, 10], "diameter": 1, "depth": 2, "name": "H"});
         if let Some(d) = dir {
             hole["direction"] = json!(d);
         }
-        let before = [body_volume(&mut s, "Cone"), body_volume(&mut s, "Under")];
         run(&mut s, "solid.hole", hole);
         // An outward direction is mirrored only in a design saved before this change.
         let mut s = saved_before_this_change(&s);
@@ -3070,7 +3170,7 @@ fn a_hole_at_a_cone_apex_beside_another_bodys_face_is_accepted() {
             assert!((cut[0] - 0.015033).abs() < 1e-5, "the cone loses half its tip, direction {dir:?}: {cut:?}");
             assert!((volume(&mut s) - 300.2136).abs() < 1e-3, "301.7994 - 1.5708 - 0.0150, direction {dir:?}");
         }
-    }
+    });
 }
 
 // An explicit direction that points away from the face is kept in a design made now: the hole
@@ -3464,58 +3564,65 @@ fn radial_hole_and_counterbore_from_concave_tube_bore_open_mouth_lips() {
         run(s, "solid.extrude", json!({"sketch": "Rings", "distance": height, "body_name": "Tube"}));
     };
 
-    // 1. Exact #10696 tube bore repro: R15 / Ø10 tube, Ø8 radial hole from bore wall.
-    let mut s = crate::session();
-    make_tube(&mut s, 30.0);
-    let base = body_volume(&mut s, "Tube");
-    run(&mut s, "solid.hole", json!({"position": [5, 0, 15], "direction": [1, 0, 0], "diameter": 8, "name": "H"}));
-    assert_eq!(said(&s, "H"), "");
-    assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
-    let n = 20_000;
-    let dy_step = 8.0 / n as f64;
-    let expected: f64 = (0..n)
-        .map(|i| {
-            let y = -4.0 + (i as f64 + 0.5) * dy_step;
-            let chord_z = 2.0 * (16.0 - y * y).sqrt();
-            let len_x = (r_out * r_out - y * y).sqrt() - (r_in * r_in - y * y).sqrt();
-            chord_z * len_x * dy_step
-        })
-        .sum();
-    let cut = base - body_volume(&mut s, "Tube");
-    assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, expected {expected} mm³");
-    for (x, y, z) in [(4.5, 3.8, 15.0), (4.5, -3.8, 15.0), (4.5, 0.0, 18.8), (4.5, 0.0, 11.2)] {
-        assert!(!solid_at(&s, x, y, z), "mouth lip remained at ({x}, {y}, {z})");
-    }
-    assert!(solid_at(&s, -10.0, 0.0, 15.0), "opposite wall of tube stays solid");
+    let mut base_30 = crate::session();
+    make_tube(&mut base_30, 30.0);
+    let base = body_volume(&mut base_30, "Tube");
 
-    // 2. Concave counterbore from inside the bore: rim lips open cleanly.
-    let mut s = crate::session();
-    make_tube(&mut s, 30.0);
-    run(
-        &mut s,
-        "solid.hole",
-        json!({
-            "position": [5, 0, 15],
-            "direction": [1, 0, 0],
-            "type": "counterbore",
-            "diameter": 4,
-            "cb_diameter": 8,
-            "cb_depth": 4,
-            "depth": 10,
-            "name": "CB",
-        }),
-    );
-    assert_eq!(said(&s, "CB"), "");
-    assert!(!solid_at(&s, 4.5, 3.8, 15.0) && !solid_at(&s, 4.5, -3.8, 15.0) && !solid_at(&s, 11.0, 0.0, 15.0));
-    assert!(solid_at(&s, -10.0, 0.0, 15.0));
-
-    // 3. Long tube (size * 0.01 + rise > 2 * R_in): run-on still protects the opposite bore wall.
-    let mut s = crate::session();
-    make_tube(&mut s, 900.0);
-    run(&mut s, "solid.hole", json!({"position": [5, 0, 450], "direction": [1, 0, 0], "diameter": 8, "name": "Long"}));
-    assert_eq!(said(&s, "Long"), "");
-    assert!(!solid_at(&s, 4.5, 3.8, 450.0) && !solid_at(&s, 4.5, -3.8, 450.0));
-    assert!(solid_at(&s, -5.5, 0.0, 450.0), "opposite wall of long tube must remain uncut");
+    crate::run_parallel(3, |case| match case {
+        0 => {
+            // 1. Exact #10696 tube bore repro: R15 / Ø10 tube, Ø8 radial hole from bore wall.
+            let mut s = base_30.scratch();
+            run(&mut s, "solid.hole", json!({"position": [5, 0, 15], "direction": [1, 0, 0], "diameter": 8, "name": "H"}));
+            assert_eq!(said(&s, "H"), "");
+            assert!(s.model.state().body("Tube").unwrap().body.validity().is_empty());
+            let n = 20_000;
+            let dy_step = 8.0 / n as f64;
+            let expected: f64 = (0..n)
+                .map(|i| {
+                    let y = -4.0 + (i as f64 + 0.5) * dy_step;
+                    let chord_z = 2.0 * (16.0 - y * y).sqrt();
+                    let len_x = (r_out * r_out - y * y).sqrt() - (r_in * r_in - y * y).sqrt();
+                    chord_z * len_x * dy_step
+                })
+                .sum();
+            let cut = base - body_volume(&mut s, "Tube");
+            assert!((cut - expected).abs() < 0.05, "removed {cut} mm³, expected {expected} mm³");
+            for (x, y, z) in [(4.5, 3.8, 15.0), (4.5, -3.8, 15.0), (4.5, 0.0, 18.8), (4.5, 0.0, 11.2)] {
+                assert!(!solid_at(&s, x, y, z), "mouth lip remained at ({x}, {y}, {z})");
+            }
+            assert!(solid_at(&s, -10.0, 0.0, 15.0), "opposite wall of tube stays solid");
+        }
+        1 => {
+            // 2. Concave counterbore from inside the bore: rim lips open cleanly.
+            let mut s = base_30.scratch();
+            run(
+                &mut s,
+                "solid.hole",
+                json!({
+                    "position": [5, 0, 15],
+                    "direction": [1, 0, 0],
+                    "type": "counterbore",
+                    "diameter": 4,
+                    "cb_diameter": 8,
+                    "cb_depth": 4,
+                    "depth": 10,
+                    "name": "CB",
+                }),
+            );
+            assert_eq!(said(&s, "CB"), "");
+            assert!(!solid_at(&s, 4.5, 3.8, 15.0) && !solid_at(&s, 4.5, -3.8, 15.0) && !solid_at(&s, 11.0, 0.0, 15.0));
+            assert!(solid_at(&s, -10.0, 0.0, 15.0));
+        }
+        _ => {
+            // 3. Long tube (size * 0.01 + rise > 2 * R_in): run-on still protects the opposite bore wall.
+            let mut s = crate::session();
+            make_tube(&mut s, 900.0);
+            run(&mut s, "solid.hole", json!({"position": [5, 0, 450], "direction": [1, 0, 0], "diameter": 8, "name": "Long"}));
+            assert_eq!(said(&s, "Long"), "");
+            assert!(!solid_at(&s, 4.5, 3.8, 450.0) && !solid_at(&s, 4.5, -3.8, 450.0));
+            assert!(solid_at(&s, -5.5, 0.0, 450.0), "opposite wall of long tube must remain uncut");
+        }
+    });
 }
 
 /// #10696 (concave inside fillet): holes drilled into a stepped block's R5 inside fillet—both

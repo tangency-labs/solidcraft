@@ -35,10 +35,6 @@ fn scene_on(level: ParamCheck, plane: &str) -> Session {
     s
 }
 
-fn error(level: ParamCheck, id: &str, p: &Value) -> Option<String> {
-    scene(level).execute(id, p).err().map(|e| e.to_string())
-}
-
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ProjectParams>(), &["construction", "projection_link", "ref", "refs", "sketch", "strict_occurrence_references"]);
@@ -158,10 +154,15 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.break_link", json!({"entities": {"a": 1}})),
         ("sketch.break_link", json!({"link": "j9"})),
     ];
+    let base = scene(ParamCheck::Off);
     for (id, p) in cases {
-        let off = error(ParamCheck::Off, id, &p);
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        let off = s_off.execute(id, &p).err().map(|e| e.to_string());
         assert!(off.is_some(), "{id} {p} should fail today");
-        assert_eq!(error(ParamCheck::Strict, id, &p), off, "{id} {p}");
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        assert_eq!(s_strict.execute(id, &p).err().map(|e| e.to_string()), off, "{id} {p}");
     }
 }
 
@@ -213,10 +214,15 @@ fn the_reference_type_reads_like_the_handler() {
         json!(5),
         json!({"nothing": 1}),
     ];
+    let base = scene(ParamCheck::Off);
     for form in forms {
         let issues = issues("sketch.include_3d", &json!({"refs": [form]}));
-        let off = error(ParamCheck::Off, "sketch.include_3d", &json!({"refs": [form]}));
-        let strict = error(ParamCheck::Strict, "sketch.include_3d", &json!({"refs": [form]}));
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        let off = s_off.execute("sketch.include_3d", &json!({"refs": [form]})).err().map(|e| e.to_string());
+        let mut s_strict = base.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let strict = s_strict.execute("sketch.include_3d", &json!({"refs": [form]})).err().map(|e| e.to_string());
         let typed = serde_json::from_value::<ProjectRef>(form.clone());
         // The type, the check and the handler agree on what is refused for its form.
         assert_eq!(typed.is_err(), !issues.is_empty(), "{form}");
@@ -400,16 +406,30 @@ fn replies_match_the_output_schema() {
         ("sketch.auto_project", json!({}), output_schema_for::<AutoProjectResult>),
         ("sketch.auto_project", json!({"value": true}), output_schema_for::<AutoProjectResult>),
     ];
-    for (id, p, output) in calls {
+    let (base_xy, base_xz) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| scene_on(ParamCheck::Off, "XZ"));
+        let xy = scene_on(ParamCheck::Off, "XY");
+        (xy, h.join().unwrap())
+    });
+    crate::run_parallel(calls.len(), |i| {
+        let (id, p, output) = &calls[i];
         // The spun profile needs a plane the cylinder's axis lies in.
-        let plane = if id == "sketch.spun_profile" { "XZ" } else { "XY" };
-        let a = scene_on(ParamCheck::Off, plane).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        let b = scene_on(ParamCheck::Warn, plane).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let base = if *id == "sketch.spun_profile" { &base_xz } else { &base_xy };
+        let mut s_a = base.scratch();
+        s_a.param_check = ParamCheck::Off;
+        let a = s_a.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let mut s_b = base.scratch();
+        s_b.param_check = ParamCheck::Warn;
+        let b = s_b.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert!(b.get("param_warnings").is_none(), "{id} {p}: {b}");
         assert_eq!(a, b, "{id} {p}");
         matches(output(), &b);
-    }
-    let run = |p: Value| scene(ParamCheck::Warn).execute("sketch.project", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    });
+    let run = |p: Value| {
+        let mut s = base_xy.scratch();
+        s.param_check = ParamCheck::Warn;
+        s.execute("sketch.project", &p).unwrap_or_else(|e| panic!("{p}: {e}"))
+    };
     // The shapes a caller sees: the link, its curves and points; null where the link is not kept.
     let r = run(json!({"refs": [{"edge": [10, 0, 10]}]}));
     assert_eq!(r["links"].as_array().map(Vec::len), Some(1), "{r}");
@@ -422,18 +442,22 @@ fn replies_match_the_output_schema() {
     assert!(r["links"][0]["link"].is_null() && r["links"][0]["curves"][0].is_string(), "{r}");
     matches(output_schema_for::<ProjectResult>(), &r);
     // Projecting what the sketch shows already says so, and the reply still matches.
-    let mut s = scene(ParamCheck::Warn);
+    let mut s = base_xy.scratch();
+    s.param_check = ParamCheck::Warn;
     s.execute("sketch.project", &json!({"refs": [{"edge": [10, 0, 10]}]})).unwrap_or_default();
     let r = s.execute("sketch.project", &json!({"refs": [{"edge": [10, 0, 10]}, {"edge": [10, 20, 10]}]})).unwrap_or_default();
     assert_eq!(r["already_projected"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(r.get("param_warnings").is_none(), "{r}");
     matches(output_schema_for::<ProjectResult>(), &r);
     // A `value` that is not true or false is read as left out, and the check says so.
-    let r = scene(ParamCheck::Warn).execute("sketch.auto_project", &json!({"value": "maybe"})).unwrap_or_default();
+    let mut s = base_xy.scratch();
+    s.param_check = ParamCheck::Warn;
+    let r = s.execute("sketch.auto_project", &json!({"value": "maybe"})).unwrap_or_default();
     assert_eq!(r["param_warnings"], json!(["`value` must be true or false"]), "{r}");
     matches(output_schema_for::<AutoProjectResult>(), &r);
     // The shape of the others.
-    let mut s = scene(ParamCheck::Warn);
+    let mut s = base_xy.scratch();
+    s.param_check = ParamCheck::Warn;
     let r = s.execute("sketch.isoparametric_curve", &json!({"face": [10, 10, 10]})).unwrap_or_default();
     let mut keys: Vec<_> = r.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
     keys.sort();
@@ -484,16 +508,28 @@ fn a_misspelt_key_is_reported_in_warn_and_refused_in_strict() {
         ("sketch.fit_curves_to_section", json!({"body": "Block", "bodies": []})),
         ("sketch.auto_project", json!({"vlaue": false})),
     ];
-    for (id, p) in cases {
-        let plane = if id == "sketch.spun_profile" { "XZ" } else { "XY" };
-        let r = scene_on(ParamCheck::Warn, plane).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    let (base_xy, base_xz) = std::thread::scope(|scope| {
+        let h = scope.spawn(|| scene_on(ParamCheck::Off, "XZ"));
+        let xy = scene_on(ParamCheck::Off, "XY");
+        (xy, h.join().unwrap())
+    });
+    crate::run_parallel(cases.len(), |i| {
+        let (id, p) = &cases[i];
+        let base = if *id == "sketch.spun_profile" { &base_xz } else { &base_xy };
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        let r = s.execute(id, p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         let warnings = r["param_warnings"].as_array().unwrap_or_else(|| panic!("{id} {p}: {r}"));
         assert_eq!(warnings.len(), 1, "{id} {p}: {r}");
         assert!(warnings[0].as_str().is_some_and(|w| w.contains("unknown key")), "{id}: {r}");
-        let error = error(ParamCheck::Strict, id, &p).unwrap_or_default();
+        let mut s_strict = base_xy.scratch();
+        s_strict.param_check = ParamCheck::Strict;
+        let error = s_strict.execute(id, p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("unknown key"), "{id}: {error}");
-    }
-    let r = scene(ParamCheck::Warn).execute("sketch.auto_project", &json!({"vlaue": false})).unwrap_or_default();
+    });
+    let mut s = base_xy.scratch();
+    s.param_check = ParamCheck::Warn;
+    let r = s.execute("sketch.auto_project", &json!({"vlaue": false})).unwrap_or_default();
     // `vlaue` is `value` with two neighbours swapped: one edit, so the check names it.
     assert_eq!(r["param_warnings"], json!(["unknown key `vlaue`; did you mean `value`?"]), "{r}");
     // The reply with its warnings still matches its schema.
@@ -514,9 +550,14 @@ fn values_read_as_left_out_are_reported_but_change_nothing() {
         ("sketch.auto_project", json!({"value": null}), false),
         ("sketch.auto_project", json!({"value": 1}), true),
     ];
+    let base = scene(ParamCheck::Off);
     for (id, p, warns) in cases {
-        let off = scene(ParamCheck::Off).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        let mut warn = scene(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let mut s_off = base.scratch();
+        s_off.param_check = ParamCheck::Off;
+        let off = s_off.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let mut s_warn = base.scratch();
+        s_warn.param_check = ParamCheck::Warn;
+        let mut warn = s_warn.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         assert_eq!(warn.get("param_warnings").is_some(), warns, "{id} {p}: {warn}");
         if let Some(o) = warn.as_object_mut() {
             o.remove("param_warnings");
@@ -524,13 +565,16 @@ fn values_read_as_left_out_are_reported_but_change_nothing() {
         assert_eq!(off, warn, "{id} {p}");
     }
     // break_link: `link` of the wrong type is left out, so `entities` alone does the work.
-    let mut s = scene(ParamCheck::Warn);
+    let mut s = base.scratch();
+    s.param_check = ParamCheck::Warn;
     let r = s.execute("sketch.project", &json!({"refs": [{"edge": [10, 0, 10]}]})).unwrap_or_default();
     let curve = r["links"][0]["curves"][0].clone();
     let r = s.execute("sketch.break_link", &json!({"link": 5, "entities": [curve]})).unwrap_or_default();
     assert_eq!(r["broken"].as_array().map(Vec::len), Some(1), "{r}");
     assert_eq!(r["param_warnings"].as_array().map(Vec::len), Some(1), "{r}");
-    let r = scene(ParamCheck::Warn).execute("sketch.break_link", &json!({"link": null}));
+    let mut s_null = base.scratch();
+    s_null.param_check = ParamCheck::Warn;
+    let r = s_null.execute("sketch.break_link", &json!({"link": null}));
     assert!(r.is_err(), "nothing to break");
 }
 
@@ -546,10 +590,13 @@ fn occurrence_policy_is_an_optional_boolean_on_all_three_commands() {
             assert!(!conforms(root, root, &json!({"refs":["origin"],"strict_occurrence_references":policy})));
         }
     }
+    let base = scene(ParamCheck::Off);
     for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
         for policy in [Value::Null, json!("true"), json!(1)] {
             for level in [ParamCheck::Off, ParamCheck::Strict] {
-                let e = scene(level).execute(command, &json!({"refs":["origin"],"strict_occurrence_references":policy})).unwrap_err();
+                let mut s = base.scratch();
+                s.param_check = level;
+                let e = s.execute(command, &json!({"refs":["origin"],"strict_occurrence_references":policy})).unwrap_err();
                 assert!(e.to_string().contains("`strict_occurrence_references` must be a boolean"), "{e}");
             }
         }
@@ -561,7 +608,12 @@ fn occurrence_policy_is_an_optional_boolean_on_all_three_commands() {
 #[test]
 fn a_reference_list_past_the_limit_says_how_many_were_ignored() {
     let mut refs = vec![json!({"edge": [10, 0, 10]}); 1000];
-    let project = |refs: &[Value]| scene(ParamCheck::Warn).execute("sketch.project", &json!({"refs": refs})).unwrap_or_else(|e| panic!("{e}"));
+    let base = scene(ParamCheck::Warn);
+    let project = |refs: &[Value]| {
+        let mut s = base.scratch();
+        s.param_check = ParamCheck::Warn;
+        s.execute("sketch.project", &json!({"refs": refs})).unwrap_or_else(|e| panic!("{e}"))
+    };
     let r = project(&refs);
     assert!(r.get("warning").is_none(), "{}", r["warning"]);
     refs.push(json!({"edge": [10, 20, 10]}));

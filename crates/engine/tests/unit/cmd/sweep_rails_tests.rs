@@ -253,23 +253,23 @@ fn slanted(s: &mut Session, name: &str, deg: f64) {
 /// 40 cos(lean). With a copy on each side as two rails, in either order, it is the same body.
 #[test]
 fn a_moved_copy_of_a_leaning_path_is_followed_both_ways() {
-    for lean in [0.0, 0.001, 0.01, 0.1, 1.0, 5.0, 15.0] {
-        for deg in [lean, -lean] {
-            let mut s = setup();
-            slanted(&mut s, "Slant", deg);
-            let height = 40.0 * deg.to_radians().det_cos();
-            let volume = PI * 100.0 * height;
-            for (k, rails) in [&["left"][..], &["right"], &["left", "right"], &["right", "left"]].iter().enumerate() {
-                let rails: Vec<Value> = rails.iter().map(|r| json!({"sketch": "Slant", "curves": [r]})).collect();
-                let body = format!("Slanted{k}");
-                sweep(&mut s, &body, json!({"path_sketch": "Slant", "path": ["mid"], "rails": rails}))
-                    .unwrap_or_else(|e| panic!("{deg} deg, {k}: {e}"));
-                let m = measure(&s, &body);
-                assert!((m.volume - volume).abs() < 2e-3 * volume, "{deg} deg, {k}: volume {} vs {volume}", m.volume);
-                assert!(m.bbox.min.z.abs() < 2e-3 && (m.bbox.max.z - height).abs() < 2e-3, "{deg} deg, {k}: {:?}", m.bbox);
-            }
+    let base = setup();
+    let degs: Vec<f64> = [0.0, 0.001, 0.01, 0.1, 1.0, 5.0, 15.0].into_iter().flat_map(|lean| [lean, -lean]).collect();
+    crate::run_parallel(degs.len(), |i| {
+        let deg = degs[i];
+        let mut s = base.scratch();
+        slanted(&mut s, "Slant", deg);
+        let height = 40.0 * deg.to_radians().det_cos();
+        let volume = PI * 100.0 * height;
+        for (k, rails) in [&["left"][..], &["right"], &["left", "right"], &["right", "left"]].iter().enumerate() {
+            let rails: Vec<Value> = rails.iter().map(|r| json!({"sketch": "Slant", "curves": [r]})).collect();
+            let body = format!("Slanted{k}");
+            sweep(&mut s, &body, json!({"path_sketch": "Slant", "path": ["mid"], "rails": rails})).unwrap_or_else(|e| panic!("{deg} deg, {k}: {e}"));
+            let m = measure(&s, &body);
+            assert!((m.volume - volume).abs() < 2e-3 * volume, "{deg} deg, {k}: volume {} vs {volume}", m.volume);
+            assert!(m.bbox.min.z.abs() < 2e-3 && (m.bbox.max.z - height).abs() < 2e-3, "{deg} deg, {k}: {:?}", m.bbox);
         }
-    }
+    });
 }
 
 /// Two rails that are copies of a bending path moved to either side carry the circle between them,
@@ -279,21 +279,31 @@ fn a_moved_copy_of_a_leaning_path_is_followed_both_ways() {
 /// two orders make one body.
 #[test]
 fn two_moved_copies_of_a_leaning_spline_give_one_body_in_either_order() {
-    for a in [-0.01, 0.5] {
-        let mut s = setup();
-        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
-        let mut spline = |dx: f64| {
-            let points = json!([[dx, 0], [a + dx, -36.476], [3.879 + dx, -72.952], [18.685 + dx, -109.428]]);
-            run(&mut s, "sketch.spline.control_point", json!({ "points": points }))["curves"][0].clone()
-        };
-        let (path, left, right) = (spline(0.0), spline(-10.0), spline(10.0));
-        run(&mut s, "sketch.finish", json!({}));
-        let mut swept = |body: &str, first: &Value, second: &Value| {
-            let rails = json!([{"sketch": "Bend", "curves": [first]}, {"sketch": "Bend", "curves": [second]}]);
-            sweep(&mut s, body, json!({"path_sketch": "Bend", "path": [path], "rails": rails})).unwrap_or_else(|e| panic!("{a} {body}: {e}"));
-            measure(&s, body)
-        };
-        let (l, r) = (swept("LeftFirst", &left, &right), swept("RightFirst", &right, &left));
+    let base = setup();
+    let setups: Vec<(f64, Session, Value, Value, Value)> = [-0.01, 0.5]
+        .into_iter()
+        .map(|a| {
+            let mut s = base.scratch();
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
+            let mut spline = |dx: f64| {
+                let points = json!([[dx, 0], [a + dx, -36.476], [3.879 + dx, -72.952], [18.685 + dx, -109.428]]);
+                run(&mut s, "sketch.spline.control_point", json!({ "points": points }))["curves"][0].clone()
+            };
+            let (path, left, right) = (spline(0.0), spline(-10.0), spline(10.0));
+            run(&mut s, "sketch.finish", json!({}));
+            (a, s, path, left, right)
+        })
+        .collect();
+    let results = crate::run_parallel(setups.len() * 2, |idx| {
+        let (a, ref s_base, ref path, ref left, ref right) = setups[idx / 2];
+        let (body, first, second) = if idx.is_multiple_of(2) { ("LeftFirst", left, right) } else { ("RightFirst", right, left) };
+        let mut s = s_base.scratch();
+        let rails = json!([{"sketch": "Bend", "curves": [first]}, {"sketch": "Bend", "curves": [second]}]);
+        sweep(&mut s, body, json!({"path_sketch": "Bend", "path": [path], "rails": rails})).unwrap_or_else(|e| panic!("{a} {body}: {e}"));
+        measure(&s, body)
+    });
+    for (idx, [l, r]) in results.as_chunks::<2>().0.iter().enumerate() {
+        let a = setups[idx].0;
         assert!((l.volume - r.volume).abs() < 1e-4 * r.volume, "{a}: {} vs {}", l.volume, r.volume);
         assert!((l.bbox.max.z - r.bbox.max.z).abs() < 2e-3, "{a}: {:?} vs {:?}", l.bbox, r.bbox);
     }
@@ -311,7 +321,11 @@ fn two_moved_copies_of_a_leaning_spline_give_one_body_in_either_order() {
 fn a_moved_copy_of_a_spline_is_followed_from_a_leaning_start_and_to_a_leaning_end() {
     let start = |a: f64, side: f64| [[0.0, 0.0], [a, 36.476], [side * 3.879, 72.952], [side * 18.685, 109.428]];
     let end = |b: f64, side: f64| [[0.0, 0.0], [side * 14.8, 36.476], [side * 18.7, 72.952], [side * 18.7 + b, 109.428]];
-    for (what, path, volume) in [
+    let mut base = crate::session();
+    run(&mut base, "sketch.create", json!({"plane": "XY", "name": "C"}));
+    run(&mut base, "sketch.circle.center", json!({"center": [0, 0], "radius": 8.26, "id": "c"}));
+    run(&mut base, "sketch.finish", json!({}));
+    let cases = [
         ("start -3.0 bending away", start(-3.0, 1.0), 22966.6),
         ("start -0.3 bending away", start(-0.3, 1.0), 22948.0),
         ("start -0.01 bending away", start(-0.01, 1.0), 22952.5),
@@ -328,11 +342,10 @@ fn a_moved_copy_of_a_spline_is_followed_from_a_leaning_start_and_to_a_leaning_en
         ("end 3.0", end(3.0, 1.0), 24634.6),
         ("start toward, end -0.01", end(-0.01, -1.0), 24769.5),
         ("start toward, end 0.01", end(0.01, -1.0), 24769.8),
-    ] {
-        let mut s = crate::session();
-        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
-        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 8.26, "id": "c"}));
-        run(&mut s, "sketch.finish", json!({}));
+    ];
+    crate::run_parallel(cases.len(), |i| {
+        let (what, path, volume) = cases[i];
+        let mut s = base.scratch();
         run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
         let mut spline = |dx: f64| {
             let points: Vec<[f64; 2]> = path.iter().map(|[x, z]| [x + dx, -z]).collect();
@@ -343,7 +356,7 @@ fn a_moved_copy_of_a_spline_is_followed_from_a_leaning_start_and_to_a_leaning_en
         sweep(&mut s, "Swept", json!({"path": [path], "rails": [{"curves": [rail]}]})).unwrap_or_else(|e| panic!("{what}: {e}"));
         let m = measure(&s, "Swept");
         assert!((m.volume - volume).abs() < 3e-3 * volume, "{what}: volume {} vs {volume}", m.volume);
-    }
+    });
 }
 
 /// A half-round handle whose path starts leaning a hair toward its rail, and so meets the plane
@@ -370,30 +383,31 @@ fn a_half_round_path_leaning_a_hair_toward_its_rail_is_followed_round() {
 /// So does one that starts with the path that leans toward it and stops 5 mm early.
 #[test]
 fn a_rail_starting_or_stopping_partway_beside_a_leaning_path_is_refused() {
-    for lean in [0.01f64, 5.0] {
+    let base = setup();
+    let cases: Vec<(f64, f64)> = [0.01f64, 5.0].into_iter().flat_map(|lean| [0.01, 0.5, 5.0].into_iter().map(move |gap| (lean, gap))).collect();
+    crate::run_parallel(cases.len(), |i| {
+        let (lean, gap) = cases[i];
         let (sin, cos) = lean.to_radians().det_sin_cos();
-        for gap in [0.01, 0.5, 5.0] {
-            let mut s = setup();
-            slanted(&mut s, "Toward", -lean);
-            slanted(&mut s, "Away", lean);
-            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Part"}));
-            let from = |d: f64, sin: f64| json!([-10.0 + d * sin, -d * cos]);
-            run(&mut s, "sketch.line", json!({"points": [from(gap, -sin), from(40.0, -sin)], "ids": ["late"]}));
-            run(&mut s, "sketch.line", json!({"points": [from(0.0, sin), from(40.0 - gap, sin)], "ids": ["short"]}));
-            run(&mut s, "sketch.line", json!({"points": [from(0.0, -sin), from(35.0, -sin)], "ids": ["early"]}));
-            run(&mut s, "sketch.finish", json!({}));
-            let mut refusal = |path: &str, rail: &str| {
-                let rails = json!([{"sketch": "Part", "curves": [rail]}]);
-                sweep(&mut s, "Partway", json!({"path_sketch": path, "path": ["mid"], "rails": rails})).unwrap_err()
-            };
-            let e = refusal("Toward", "late");
-            assert!(e.contains("only 0.0% of the way along it: the rail has to run the whole length"), "{lean} {gap}: {e}");
-            for (path, rail) in [("Away", "short"), ("Toward", "early")] {
-                let e = refusal(path, rail);
-                assert!(e.contains("mm short of the path's end"), "{path} {lean} {gap}: {e}");
-            }
+        let mut s = base.scratch();
+        slanted(&mut s, "Toward", -lean);
+        slanted(&mut s, "Away", lean);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Part"}));
+        let from = |d: f64, sin: f64| json!([-10.0 + d * sin, -d * cos]);
+        run(&mut s, "sketch.line", json!({"points": [from(gap, -sin), from(40.0, -sin)], "ids": ["late"]}));
+        run(&mut s, "sketch.line", json!({"points": [from(0.0, sin), from(40.0 - gap, sin)], "ids": ["short"]}));
+        run(&mut s, "sketch.line", json!({"points": [from(0.0, -sin), from(35.0, -sin)], "ids": ["early"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut refusal = |path: &str, rail: &str| {
+            let rails = json!([{"sketch": "Part", "curves": [rail]}]);
+            sweep(&mut s, "Partway", json!({"path_sketch": path, "path": ["mid"], "rails": rails})).unwrap_err()
+        };
+        let e = refusal("Toward", "late");
+        assert!(e.contains("only 0.0% of the way along it: the rail has to run the whole length"), "{lean} {gap}: {e}");
+        for (path, rail) in [("Away", "short"), ("Toward", "early")] {
+            let e = refusal(path, rail);
+            assert!(e.contains("mm short of the path's end"), "{path} {lean} {gap}: {e}");
         }
-    }
+    });
 }
 
 /// A sweep along a moved copy of a path leaning toward it (#38330), drawn in a part of its own:
