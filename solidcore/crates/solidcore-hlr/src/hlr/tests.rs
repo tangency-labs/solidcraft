@@ -2828,6 +2828,85 @@ fn an_edge_leaving_a_left_out_faces_box_in_front_stays_visible() {
     );
 }
 
+/// A spline straight but for its last digits is no circle: its distance from the centre of the one
+/// through its points is rounded by more than it bows, so measuring it there says nothing. Seen
+/// along itself, such an edge was drawn more than 1e12 mm long.
+#[test]
+fn a_spline_straight_to_rounding_is_drawn_where_it_is_from_any_side() {
+    let (long, wide) = (113.8727, 56.8705);
+    for bow in [1e-11, 1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 1e-4] {
+        let shape = Brep {
+            shells: vec![Shell {
+                vertices: vec![[0.; 3], [long, 0., 0.], [0.5 * long, wide, 0.]],
+                edges: vec![
+                    Edge {
+                        vertices: [0, 1],
+                        curve: Curve::Spline {
+                            knots: [[0.; 4], [1.; 4]].concat(),
+                            points: vec![
+                                [0.; 3],
+                                [long / 3., bow, 0.],
+                                [long * 2. / 3., bow, 0.],
+                                [long, 0., 0.],
+                            ],
+                        },
+                    },
+                    Edge {
+                        vertices: [1, 2],
+                        curve: Curve::Line {
+                            start: [long, 0., 0.],
+                            end: [0.5 * long, wide, 0.],
+                        },
+                    },
+                    Edge {
+                        vertices: [2, 0],
+                        curve: Curve::Line {
+                            start: [0.5 * long, wide, 0.],
+                            end: [0.; 3],
+                        },
+                    },
+                ],
+                faces: vec![Face {
+                    loops: vec![vec![uses(0, true), uses(1, true), uses(2, true)]],
+                    surface: Surface::Plane {
+                        origin: [0.; 3],
+                        u_axis: [1., 0., 0.],
+                        v_axis: [0., 1., 0.],
+                    },
+                    forward: true,
+                }],
+            }],
+        };
+        let options = Options::default();
+        for d in [
+            Vec3::new(1., 0., 0.),
+            Vec3::new(0., 0., -1.),
+            Vec3::new(2., 3., -5.),
+        ] {
+            let view = View::new(d, Vec3::new(0., 0.6, 0.8)).unwrap();
+            let defs = [prepare(&shape, &options).unwrap()];
+            let scene = [identity(0, [0.; 3])];
+            let d = hidden_lines(&defs, &scene, &view, &options, &never).unwrap();
+            // Every drawn end within `bow` of the straight line between the curve's ends.
+            let [a, b] = [Vec3::ZERO, Vec3::new(long, 0., 0.)].map(|p| view.screen(p));
+            let mut reached = [false; 2];
+            for g in edge_line(&d, 0, 0).pieces.iter().flat_map(|p| &p.geometry) {
+                for q in [g.point_at(0.), g.point_at(0.5), g.point_at(1.)] {
+                    let off = point_segment([q.x, q.y], a, b);
+                    assert!(off <= bow + 1e-12, "bow {bow}: {g:?} is {off} off");
+                    for (reached, [x, y]) in reached.iter_mut().zip([a, b]) {
+                        *reached |= det::hypot(q.x - x, q.y - y) <= bow + 1e-12;
+                    }
+                }
+            }
+            assert_eq!(
+                reached, [true; 2],
+                "bow {bow}: the edge is drawn end to end"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_nearly_straight_cubic_is_not_taken_for_a_huge_circle() {
     // x = 1000 t, y = 0.071 t - 0.113 t^2 + 0.042 t^3: within 0.002 mm of a circle of radius
