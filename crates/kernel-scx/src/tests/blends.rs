@@ -156,6 +156,25 @@ fn a_round_where_earlier_rounds_meet_is_refused() {
     rounded(&*one, &[UPRIGHT], &[1.0], BlendChoices::default()).unwrap();
 }
 
+/// The same at a corner that goes inwards, and where the two earlier radii differ: the larger round cuts the
+/// wall beside the smaller one in a sharp arc there, and only the smaller one ends smoothly.
+#[test]
+fn a_round_at_any_corner_of_earlier_rounds_is_refused() {
+    let refused = |body: &dyn HeldBody, at: Vec3, radius: f64| {
+        let e = rounded(body, &[at], &[radius], BlendChoices::default()).unwrap_err();
+        assert!(matches!(e.kind(), BackendError::Failed(why) if why.contains("earlier rounds meet")), "{at:?} {radius}: {e:?}");
+    };
+    let cube = Primitive::Box { a: Vec3::ZERO, b: v(20.0, 20.0, 20.0) };
+    let notched = combined(cube, Primitive::Box { a: v(10.0, 10.0, -1.0), b: v(21.0, 21.0, 21.0) }, BoolOp::Cut).unwrap().unwrap();
+    let two = rounded(&*notched, &[v(10.0, 15.0, 20.0), v(15.0, 10.0, 20.0)], &[2.0, 2.0], BlendChoices::default()).unwrap();
+    for radius in [1.0, 2.0, 3.0] {
+        refused(&*two, v(10.0, 10.0, 9.0), radius);
+    }
+    let uneven = rounded(&*made(cube), &[v(20.0, 10.0, 20.0), v(10.0, 20.0, 20.0)], &[2.0, 4.0], BlendChoices::default()).unwrap();
+    let (sin, cos) = 15.0_f64.to_radians().sin_cos();
+    refused(&*uneven, v(20.0, 16.0 + 4.0 * cos, 16.0 + 4.0 * sin), 1.0);
+}
+
 /// The edge between a shaft's wall and a flat on it: both faces lean alike, and solidcore goes by the way
 /// the wall was swept, so two distances are refused there. Equal ones are built.
 #[test]

@@ -16,11 +16,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use scx_blend::{
     BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice, WallFoot,
 };
-use scx_bodyq::{Tangency, tangent_all_along, tight_body_box};
-use scx_brep::op::{NotHonoured, WarningKind};
+use scx_bodyq::{Tangency, edge_middle, tangent_all_along, tight_body_box};
+use scx_brep::op::{NotHonoured, Warning, WarningKind};
 use scx_brep::{Brep, Changes, Document, EdgeId, Entity, FaceId, FaceSide, Origin, VertexId};
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
+use scx_num::vector3d::Point3;
 use scx_surface::blend::Section;
 use scx_surface::{Surface, same_surface};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
@@ -189,8 +190,8 @@ fn no_rounds_meet(body: &ScxBody, edges: &[EdgeId]) -> Result<(), BackendError> 
     }
     let curved = |f: &FaceId| brep.face(*f).is_some_and(|f| !matches!(f.surface(), Surface::Plane(_)));
     for around in at.values() {
-        // What a mitre of two rounds looks like: an edge between two curved faces, each of which runs on
-        // smoothly into a third face at that corner.
+        // What a mitre of two rounds looks like: an edge between two curved faces, one of which at least runs
+        // on smoothly into a third face at that corner. Of two radii the larger one can cut that face sharply.
         let seams = around.iter().filter(|(_, faces)| faces.len() == 2 && faces.iter().all(curved));
         for (seam, rounds) in seams {
             let mut smooth = BTreeSet::new();
@@ -199,7 +200,7 @@ fn no_rounds_meet(body: &ScxBody, edges: &[EdgeId]) -> Result<(), BackendError> 
                     smooth.extend(faces.intersection(rounds).copied());
                 }
             }
-            if smooth == *rounds {
+            if !smooth.is_empty() {
                 let why = "earlier rounds meet at the end of a picked edge, and that corner is to be made anew from all of them";
                 return Err(BackendError::Located { error: Box::new(not_asked(FILLET, why)), at: vec![warned::edge(body, *seam)] });
             }
@@ -296,16 +297,22 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
         two_faces_at_most(what, 0, body, edge)?;
     }
     let run = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
-    // A chamfer that goes past a face's far edge and is wider than the floor it runs on: on solidcore it
-    // cuts on under a wall at the floor's end, and stops at a part that stands on the floor.
+    // A chamfer wider than the floor it runs on: on solidcore it ends at the floor's far edge where edges are
+    // kept and one wall stands along all of it. Otherwise it cuts on under a wall, and stops at some parts
+    // that stand on the floor.
     let attempt = |opts: &BlendOptions| {
         let stopped = run(opts)?;
-        if what != CHAMFER || opts.edge_overflow != EdgeOverflow::RollPast {
+        if what != CHAMFER {
+            return Ok(stopped);
+        }
+        let keeps = opts.edge_overflow != EdgeOverflow::RollPast;
+        if keeps && stopped.is_err() {
             return Ok(stopped);
         }
         let under = run(&BlendOptions { wall_foot: WallFoot::CutUnder, ..opts.clone() })?;
         Ok(match (stopped, under) {
-            (Ok(stopped), Ok(under)) if stopped.done.body.same_content(&under.done.body) => Ok(stopped),
+            (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Ok(stopped),
+            (Ok(stopped), Ok(under)) if keeps && ends_at_the_foot(asks, &stopped, &under) => Ok(stopped),
             // Which of the two the chamfer reached isn't told, so only a body where nothing stands on a
             // face is cut under.
             (_, Ok(under)) if body.brep().faces().all(|f| f.loops().len() < 2) => Ok(under),
@@ -352,6 +359,38 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
         return Err(fault(what, format_args!("{} of the picked edges are as they were", left.len())));
     }
     Ok(Made { what, blended, taken, lost, gave_up_edge })
+}
+
+/// Whether two blends of one body came out as the same shape: as many faces, edges and corners, and every
+/// edge with its ends and its middle in the same places. On curved walls two blends can be one shape and still
+/// not be the same to the bit.
+fn same_shape(a: &Brep, b: &Brep) -> bool {
+    let near = |p: Point3, q: Point3| [p.x - q.x, p.y - q.y, p.z - q.z].iter().all(|d| d.abs() < 1e-6);
+    let places = |body: &Brep, e: EdgeId| {
+        let ends = body.edge(e).into_iter().flat_map(|e| e.ends()).map(|v| body.vertex(v).map(|v| v.point()));
+        ends.chain([edge_middle(body, e)]).collect::<Option<Vec<Point3>>>()
+    };
+    let alike = |a: Option<Vec<Point3>>, b: Option<Vec<Point3>>| match (a, b) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.into_iter().zip(b).all(|(p, q)| near(p, q)),
+        _ => false,
+    };
+    a.same_content(b)
+        || ((a.faces().len(), a.edges().len(), a.vertices().len()) == (b.faces().len(), b.edges().len(), b.vertices().len())
+            && a.edges().zip(b.edges()).all(|(x, y)| alike(places(a, x.id()), places(b, y.id()))))
+}
+
+/// Whether each edge of `asks` has its chamfer end at a far edge in `stopped` that it goes past in `under`:
+/// that edge is the foot of a wall.
+fn ends_at_the_foot(asks: &[BlendAsk], stopped: &Blended, under: &Blended) -> bool {
+    let ends = |made: &Blended| -> BTreeSet<(EdgeId, EdgeId)> {
+        let at = |w: &Warning| match (w.kind, w.entity) {
+            (WarningKind::PickNotHonoured { why: NotHonoured::DistanceStopsAtEdge { edge } }, Entity::Edge(pick)) => Some((pick, edge)),
+            _ => None,
+        };
+        made.done.report.warnings.iter().filter_map(at).collect()
+    };
+    let (stopped, under) = (ends(stopped), ends(under));
+    asks.iter().flat_map(|a| &a.edges).all(|pick| stopped.difference(&under).any(|(at, _)| at == pick))
 }
 
 impl Made {

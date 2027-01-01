@@ -276,6 +276,56 @@ fn a_chamfer_wider_than_a_steps_floor_cuts_under_the_wall() {
     assert_eq!(along.count(), 2, "{from:?}");
 }
 
+/// Asked to keep edges, a wide chamfer ends at the foot of a wall that stands along the whole floor: 4 by 7
+/// by 20 halved is gone. Beside a block that leaves part of the floor open it cuts on under the block, asked
+/// either way: 7 by 7 by 20 halved. With the block in the middle of the floor scx can't tell, and refuses.
+#[test]
+fn a_wide_chamfer_keeps_to_the_foot_of_a_whole_wall_only() {
+    let on_floor = |a: Vec3, b: Vec3| move || boolean(&box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0))?, &box_solid(a, b)?, BoolOp::Union);
+    let cut = |part: &Body, at: Vec3, how: FilletOverflow| {
+        let _how = fillet_overflow_scope(how);
+        chamfer(part, &[at], 7.0)
+    };
+    let volume = |b: &Body| measure_mass(b).unwrap().volume;
+    let step = by_scx(stepped).unwrap();
+    let kept = by_scx(|| cut(&step, v(10.0, 10.0, 20.0), FilletOverflow::KeepEdges)).unwrap();
+    assert!((volume(&kept) - 4920.0).abs() < 1e-6, "{}", volume(&kept));
+    let edge = v(0.0, 10.0, 10.0);
+    for (a, b, block) in [(v(4.0, 7.0, 10.0), v(20.0, 13.0, 20.0), 960.0), (v(4.0, 0.0, 10.0), v(10.0, 6.0, 20.0), 360.0)] {
+        for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
+            let run = || cut(&on_floor(a, b)()?.expect("one body"), edge, how);
+            for (whose, made) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
+                let made = volume(&made.unwrap());
+                assert!((made - (4000.0 + block - 490.0)).abs() < 1e-6, "{whose} {how:?}: {made}");
+            }
+        }
+    }
+    let part = by_scx(on_floor(v(4.0, 7.0, 10.0), v(10.0, 13.0, 20.0))).unwrap().unwrap();
+    for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
+        let e = by_scx(|| cut(&part, edge, how)).unwrap_err().to_string();
+        assert!(e.contains("can't be told"), "{how:?}: {e}");
+    }
+}
+
+/// A small chamfer on a hole's rim in a slanted wall reaches no wall, so nothing has to be told apart and it is
+/// built, asked either way. scx measures along the hole's wall, so the volume is its own by a little.
+#[test]
+fn a_small_chamfer_on_a_rim_in_a_slanted_wall_is_built() {
+    // The part is solidcore's, as scx makes no wedge yet.
+    let slanted = || wedge(Vec3::ZERO, v(20.0, 20.0, 30.0), [4.0, 20.0], [0.0, 20.0]);
+    let part = WorkKernel::solidcore().run(|| less(slanted(), cylinder(v(-5.0, 10.0, 12.0), Vec3::X, 2.0, 30.0))).unwrap();
+    for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
+        let run = || {
+            let _how = fillet_overflow_scope(how);
+            chamfer(&part, &[v(1.62, 8.09, 11.42)], 0.5)
+        };
+        let (made, own) = (by_scx(run).unwrap(), WorkKernel::solidcore().run(run).unwrap());
+        let volume = |b: &Body| measure_mass(b).unwrap().volume;
+        assert!((volume(&made) - volume(&own)).abs() < 0.01, "{how:?}: {} {}", volume(&made), volume(&own));
+        assert!(made.validity().is_empty(), "{how:?}: {:?}", made.validity());
+    }
+}
+
 /// A chamfer that takes the whole mouth of a hole, 3 deep at the hole's axis, leaves the hole's wall the
 /// wall it was, and the box's sides too (solidcore calls them made along the edge, so it is no measure).
 #[test]
