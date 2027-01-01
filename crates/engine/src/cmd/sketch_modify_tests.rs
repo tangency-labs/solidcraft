@@ -8178,7 +8178,8 @@ fn has_radii(s: &Session, want: &[f64], when: &str) {
     let mut want = want.to_vec();
     want.sort_by(f64::total_cmp);
     assert!(now.len() == want.len() && now.iter().zip(&want).all(|(a, b)| close(*a, *b)), "{when}: {now:?}, not {want:?}");
-    let report = &s.model.state().sketch(s.active_sketch.unwrap()).unwrap().report;
+    let state = s.model.state();
+    let report = &state.sketch(s.active_sketch.unwrap()).unwrap().report;
     assert!(report.keeps_orientation() && report.dof == 0, "{when}: {report:?}");
 }
 
