@@ -6511,31 +6511,47 @@ fn one_half_of_a_random_dome_keeps_its_rim() {
 /// band split at 45 degrees, one half of the band open and the flat closed: the split ends short of
 /// the meeting, so the rim is bridged as with the whole band open (#46125).
 ///
+/// The half from 225 degrees holds the ball's own seam, at 0, and is two faces there, the one before
+/// the seam three quarters of it: open together and each alone.
+///
 /// Of the pin within r 4 the ball leaves pi (16 a - a^3 / 3) between z = 10 and 10 + a. Closed, the
 /// hollow is the cylinder r 3 from z = 1 to 10 and the ball r 3 above it up to z = 10.5; with the
-/// whole band open it is that cylinder and the ball r 4 up to 10.5. Half of the band is half of each.
+/// whole band open it is that cylinder and the ball r 4 up to 10.5. A part of the band is that part
+/// of the difference.
 #[test]
 fn an_open_half_of_a_band_below_the_meeting_is_still_bridged() {
     all_fixes();
     let ball = |r: f64, a: f64| PI * (r * r * a - a * a * a / 3.0);
     let pin = PI * 160.0 + ball(4.0, 1.5);
-    let want = pin - PI * 81.0 - (ball(3.0, 0.5) + ball(4.0, 0.5)) / 2.0;
-    for from in [45.0, 225.0] {
+    let closed = pin - PI * 81.0 - ball(3.0, 0.5);
+    let mut wrong = Vec::new();
+    for (from, part, faces) in [
+        (45.0, 180.0, 1),
+        (225.0, 180.0, 2),
+        (225.0, 135.0, 1),
+        (0.0, 45.0, 1),
+        (45.0, 360.0, 3),
+    ] {
         let top = make_box([-6.0, -6.0, 11.5], [12.0, 12.0, 6.0]).unwrap();
         let b = dome_split(less(turned_pin(4.0, 35.1), top), upright_plane(45.0, 0.0));
         let o = order(&b);
-        let (s, c) = det::sin_cos((from + 90.0) * PI / 180.0);
-        let (sl, cl) = det::sin_cos(10.0 * PI / 180.0);
-        let open = through(&b, &o, [4.0 * cl * c, 4.0 * cl * s, 10.0 + 4.0 * sl]);
-        shell(&b, &o, &[open], -1.0).unwrap_or_else(|e| panic!("open from {from}: {e:?}"));
-        assert!(b.is_manifold_solid().unwrap(), "{from}");
-        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
-        assert!(
-            rel(volume(&b), want) < 1e-9,
-            "open from {from}: {} {want}",
-            volume(&b)
-        );
+        let open = dome_between(&b, &o, 4.0, from, from + part);
+        assert_eq!(open.len(), faces, "{part} degrees from {from}");
+        let want = closed - (ball(4.0, 0.5) - ball(3.0, 0.5)) * part / 360.0;
+        let what = match shell(&b, &o, &open, -1.0) {
+            Err(e) => format!("refused: {e:?}"),
+            Ok(_) => {
+                let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+                let v = volume(&b);
+                if b.is_manifold_solid().unwrap() && failures == 0 && rel(v, want) < 1e-9 {
+                    continue;
+                }
+                format!("{v}, not {want}, {failures} failures")
+            }
+        };
+        wrong.push(format!("{part} degrees open from {from}: {what}"));
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// The capsule's dome split at z = 11 and cut off flat at z = 12, shelled 1 inward and open at
