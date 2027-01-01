@@ -1,0 +1,1 @@
+blend: a round wider than a wavy wall bends at its tips builds, with a smooth patch over each tip, where it was refused (#37583)

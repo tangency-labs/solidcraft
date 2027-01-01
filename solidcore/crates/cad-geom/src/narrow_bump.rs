@@ -101,6 +101,13 @@ impl FlatSide {
         points.iter().all(|p| self.off(*p) <= tol)
     }
 
+    /// Whether more than half of `points` are within `tol` of the plane: a side with a narrow bump
+    /// whose edge a round divides there has points of that edge on the bump.
+    #[must_use]
+    pub fn holds_most(&self, points: &[[f64; 3]], tol: f64) -> bool {
+        2 * points.iter().filter(|p| self.off(**p) <= tol).count() > points.len()
+    }
+
     /// Whether a spline face leaves the plane by more than `tol` anywhere between its knots, along
     /// `u` and `v`. `at` is its surface's point at a parameter pair, and `on_face` whether that
     /// point lies inside the face's edges, asked only of one off the plane.
@@ -155,6 +162,19 @@ mod tests {
         assert_eq!(narrow_bump(&wall(5, &[2]), [5, 2], 1e-6), None);
         assert_eq!(narrow_bump(&wall(201, &[71]), [200, 2], 1e-6), None);
         assert_eq!(narrow_bump(&[], [0, 0], 1e-6), None);
+    }
+
+    /// The plane holds most of the points where more than half are on it, and none of no points.
+    #[test]
+    fn a_plane_holds_most_points_where_over_half_are_on_it() {
+        let side = FlatSide {
+            normal: [0.0, 1.0, 0.0],
+            point: [3.0, 0.0, 1.0],
+        };
+        let (on, off) = ([5.0, 0.0, 2.0], [5.0, 0.3, 2.0]);
+        assert!(side.holds_most(&[on, off, on], 1e-6) && !side.holds(&[on, off, on], 1e-6));
+        assert!(!side.holds_most(&[on, off], 1e-6) && !side.holds_most(&[off, off, on], 1e-6));
+        assert!(!side.holds_most(&[], 1e-6));
     }
 
     /// A wall on y = 0 that rises to `height` over one span of 200, a parabola 0 at both its ends,

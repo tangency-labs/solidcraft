@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/wave-rim-round-refused-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a plate with one side a spline through points of a sine and a round along it too large for its crests, saved from a command script with the SolidCraft 0.71.0 release CLI | MIT OR Apache-2.0 |

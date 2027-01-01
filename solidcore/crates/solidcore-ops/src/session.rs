@@ -2777,6 +2777,9 @@ fn with_body_proof_erased(
                 k.work_counters.set_cylinder_rings(rings_before);
                 b.reset_edits(edits);
             } else {
+                if made.is_of_a_read() {
+                    b.reset_edits(edits);
+                }
                 b.keep_proof(made);
                 crate::body::expected_change_kept(body);
             }
