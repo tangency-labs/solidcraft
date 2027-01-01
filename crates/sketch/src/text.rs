@@ -1652,6 +1652,21 @@ fn map_geom_in_frame(mut geom: Vec<LinkGeom>, out_frame: Option<Rigid2>) -> Resu
     Ok(geom)
 }
 
+/// The width and height of a text's outlines: along the direction at `angle` (radians) and square
+/// to it. `None` for no outlines, and for a curve that no letter is made of.
+pub fn text_size(geom: &[LinkGeom], angle: f64) -> Option<Vec2> {
+    let segs = geom.iter().map(|g| match g {
+        LinkGeom::Line(a, b) => Some(Seg2::Line { a: *a, b: *b }),
+        LinkGeom::Conic { a, apex, b, rho } => Some(Seg2::Conic { a: *a, apex: *apex, b: *b, w: rho / (1.0 - rho) }),
+        LinkGeom::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None } => {
+            let [p0, p1, p2, p3] = <[Vec2; 4]>::try_from(pts.as_slice()).ok()?;
+            Some(Seg2::Cubic { p0, p1, p2, p3 })
+        }
+        _ => None,
+    });
+    cad_geom::sketch::segs_size(&segs.collect::<Option<Vec<_>>>()?, angle)
+}
+
 impl Sketch {
     /// The outline geometry of a text source of this sketch: its path, when it has one, is a
     /// curve of this sketch as it is now.
