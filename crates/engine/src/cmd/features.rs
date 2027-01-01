@@ -1664,13 +1664,14 @@ pub(super) fn add_feature(s: &mut Session, p: &Value, kind: FeatureKind) -> Resu
 /// For each of an edge flange's `edges`, named `names` in the model `st` before it, which edge of
 /// the flange being edited, `old`, it is (see [`FeatureKind::SheetFlange`]); `None` for a new
 /// pick. The one at its point, else one whose name finds it there now (where `timeline.redefine`
-/// moves the point a window sends back), else one with its name. Two pieces of an end can share a
-/// name, so a name alone comes last.
+/// moves the point a window sends back), else, `by_name`, one with its name. Two pieces of an end
+/// can share a name, so a name alone comes last.
 fn flange_edges_it_had(
     st: &solidcraft_doc::ModelState,
     old: Option<&solidcraft_doc::Feature>,
     edges: &[solidcraft_doc::FlangeEdge],
     names: &[String],
+    by_name: bool,
 ) -> Vec<Option<usize>> {
     let had = old.and_then(|f| match &f.kind {
         FeatureKind::SheetFlange { edges, .. } => Some((edges, &f.edge_names)),
@@ -1691,7 +1692,7 @@ fn flange_edges_it_had(
             was.iter()
                 .position(|o| o.point.0.dist(point) < 1e-9)
                 .or_else(|| was.iter().enumerate().position(found_here))
-                .or_else(|| (0..was.len()).find(|j| named(*j).is_some_and(|n| names.get(k) == Some(n))))
+                .or_else(|| (0..was.len()).find(|j| by_name && named(*j).is_some_and(|n| names.get(k) == Some(n))))
         })
         .collect()
 }
@@ -1709,7 +1710,7 @@ pub(super) fn flange_open_picks(
         FeatureKind::SheetFlange { open_picks, .. } => Some(open_picks),
         _ => None,
     });
-    let same = flange_edges_it_had(st, old, edges, names);
+    let same = flange_edges_it_had(st, old, edges, names, true);
     let open: Vec<bool> = same.into_iter().map(|j| j.is_none_or(|j| had.is_some_and(|open| open.get(j) == Some(&true)))).collect();
     // All read as before is saved as nothing, so an edit of an older flange adds no key.
     if open.contains(&true) { open } else { Vec::new() }
@@ -1717,7 +1718,8 @@ pub(super) fn flange_open_picks(
 
 /// An edge flange's `setback_from` for its `edges`, as [`flange_open_picks`] has its `open_picks`:
 /// an edge the flange already had keeps what it says, and a new pick says what it is measured from
-/// now ([`solidcraft_doc::new_setback_from`], #46502).
+/// now ([`solidcraft_doc::new_setback_from`], #46502). The same edge picked at another place is a
+/// new pick: that is how a flange that ran into the other one before is put right.
 pub(super) fn flange_setback_from(
     st: &solidcraft_doc::ModelState,
     old: Option<&solidcraft_doc::Feature>,
@@ -1728,7 +1730,7 @@ pub(super) fn flange_setback_from(
         FeatureKind::SheetFlange { setback_from, .. } => Some(setback_from),
         _ => None,
     });
-    let same = flange_edges_it_had(st, old, edges, names);
+    let same = flange_edges_it_had(st, old, edges, names, false);
     let from: Vec<_> = (edges.iter().zip(same).enumerate())
         .map(|(k, (e, same))| match same {
             Some(j) => had.and_then(|from| from.get(j)).copied().unwrap_or_default(),
