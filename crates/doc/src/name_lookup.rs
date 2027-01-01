@@ -1482,6 +1482,20 @@ pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
     numbered.then_some(whole)
 }
 
+/// The B-rep's edges between the two faces the saved edge name `name` holds, each face answering
+/// exactly (see [`exactly`]): the edge, or what later features cut it into. None for a numbered name
+/// (`~k`), which already names one of several edges ([`resuffixed_edge`] reads those), and on a mesh.
+pub(crate) fn edges_between_named_faces(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let faces = naming::names(b);
+    let topology = b.body.topology();
+    let read = WantedEdge::read(name);
+    let between = |i: &usize| topology.edge_face_pair(*i).is_some_and(|[p, q]| read.matches(&faces, p as usize, q as usize).is_some_and(exactly));
+    (0..topology.edge_count()).filter(between).collect()
+}
+
 /// The names of the faces edge name `name` separates, as they are written now: a name in the older
 /// form can hold the bar of an edge inside a face's name.
 fn sides_of_edge(name: &str) -> Vec<String> {
@@ -1548,21 +1562,8 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
-    // A numbered name (`~k`) already names one of several edges: [`resuffixed_edge`] reads those.
-    if strip_edge_number(name).len() != name.len() {
-        return None;
-    }
-    let faces = naming::names(b);
     let topology = b.body.topology();
-    // The B-rep's edges between the name's faces, each face answering exactly (see [`exactly`]).
-    let read = WantedEdge::read(name);
-    let mut cands: Vec<usize> = Vec::new();
-    for i in 0..topology.edge_count() {
-        let Some([p, q]) = topology.edge_face_pair(i) else { continue };
-        if read.matches(&faces, p as usize, q as usize).is_some_and(exactly) {
-            cands.push(i);
-        }
-    }
+    let cands = edges_between_named_faces(b, name);
     let reach = pick_reach(b);
     let on_curve = |i: usize| solidcraft_kernel::edge_distance(&b.body, i, near).ok().flatten().is_some_and(|d| d <= reach);
     // Exact face names identify the complete chain even when a parameter edit moves it
