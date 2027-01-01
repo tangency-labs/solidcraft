@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-kernel-scx"
-description = "scx's adapter to SolidCraft's kernel interface (work in progress: boxes, cylinders, spheres and tori, bodies read from the neutral model, booleans of solids, and draft)"
+description = "scx's adapter to SolidCraft's kernel interface (work in progress: boxes, cylinders, spheres and tori, bodies read from the neutral model, booleans and splits of solids, and draft)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -22,6 +22,7 @@ scx = [
     "dep:scx-local",
     "dep:scx-make",
     "dep:scx-num",
+    "dep:scx-nurbs-surface",
     "dep:scx-offset",
     "dep:scx-planar",
     "dep:scx-record",
@@ -43,6 +44,7 @@ scx-cadir = { workspace = true, optional = true }
 scx-local = { workspace = true, optional = true }
 scx-make = { workspace = true, optional = true }
 scx-num = { workspace = true, optional = true }
+scx-nurbs-surface = { workspace = true, optional = true }
 scx-offset = { workspace = true, optional = true }
 scx-planar = { workspace = true, optional = true }
 scx-record = { workspace = true, optional = true }

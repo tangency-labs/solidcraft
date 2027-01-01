@@ -13,7 +13,8 @@ use solidcraft_kernel::api::record::brep::{Brep, Surface};
 use solidcraft_kernel::api::{BackendError, BackendId, HandedOver, HeldBody, HeldKernel, Item, NeutralBody, NotKeptReason, Primitive};
 use solidcraft_kernel::held_kernel::WorkKernel;
 use solidcraft_kernel::{
-    Body, BoolOp, KernelError, boolean, box_solid, chamfer, cylinder, draft, fillet, measure_mass, revolve, sphere, torus, wedge,
+    Body, BoolOp, KernelError, SplitTool, boolean, box_solid, chamfer, cylinder, draft, extrude_sheet, fillet, measure_mass, revolve, sphere,
+    split_body, torus, wedge,
 };
 use solidcraft_kernel_scx::{NAME, ScxKernel, samples};
 
@@ -679,4 +680,82 @@ fn scx_reads_solidcores_straight_rounds_and_no_rims_or_corners_yet() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+struct Parted {
+    what: &'static str,
+    build: Build,
+    /// A plane at this height, or the first face of the surface body made here.
+    tool: Result<f64, Build>,
+    /// The volume and area of each part, behind the tool first.
+    parts: [(f64, f64); 2],
+}
+
+fn parted() -> [Parted; 4] {
+    // A wall in from the left at y = 5, down round a quarter of radius 5 to x = 10, and on down.
+    let bent = || {
+        let wall = vec![
+            Seg2::Line { a: Vec2::new(-10.0, 5.0), b: Vec2::new(5.0, 5.0) },
+            Seg2::Arc { center: Vec2::new(5.0, 0.0), radius: 5.0, start: PI / 2.0, sweep: -PI / 2.0 },
+            Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, -10.0) },
+        ];
+        extrude_sheet(&Plane::XY, &[wall], -1.0, 5.0)
+    };
+    let (inside, round) = (75.0 + 6.25 * PI, 10.0 + 2.5 * PI);
+    [
+        Parted {
+            what: "a box 10 by 20 by 30 at a third",
+            build: || box_solid(Vec3::ZERO, v(10.0, 20.0, 30.0)),
+            tool: Ok(10.0),
+            parts: [(2000.0, 1000.0), (4000.0, 1600.0)],
+        },
+        Parted {
+            what: "a rod of radius 4, 5 high, at 2",
+            build: || cylinder(Vec3::ZERO, Vec3::Z, 4.0, 5.0),
+            tool: Ok(2.0),
+            parts: [(32.0 * PI, 48.0 * PI), (48.0 * PI, 56.0 * PI)],
+        },
+        Parted {
+            what: "a ball of radius 4, 2 over its middle",
+            build: || sphere(Vec3::ZERO, 4.0),
+            tool: Ok(2.0),
+            parts: [(72.0 * PI, 60.0 * PI), (40.0 * PI / 3.0, 28.0 * PI)],
+        },
+        // The wall's faces look to the right of the way it is drawn, into the bend: outside the bend is behind it.
+        Parted {
+            what: "a block 15 by 15 by 4 along a bent wall",
+            build: || box_solid(v(0.0, -5.0, 0.0), v(15.0, 10.0, 4.0)),
+            tool: Err(bent),
+            parts: [(4.0 * (225.0 - inside), 2.0 * (225.0 - inside) + 4.0 * (40.0 + round)), (4.0 * inside, 2.0 * inside + 4.0 * (20.0 + round))],
+        },
+    ]
+}
+
+/// scx splits solidcore's bodies, taken over through the neutral model: solidcore measures the parts at
+/// the volumes and areas worked out by hand, in the order of its own parts, with the same names on the
+/// same faces.
+#[test]
+fn a_split_on_scx_is_the_one_by_hand_and_solidcores() {
+    for case in parted() {
+        let what = case.what;
+        let (body, sheet) = WorkKernel::solidcore().run(|| ((case.build)().unwrap(), case.tool.err().map(|build| build().unwrap())));
+        let height = case.tool.unwrap_or_default();
+        let cut = || match &sheet {
+            Some(sheet) => split_body(&body, &SplitTool::Face { body: sheet, face: 0 }),
+            None => split_body(&body, &SplitTool::Plane(Plane { origin: v(0.0, 0.0, height), ..Plane::XY })),
+        };
+        let own = WorkKernel::solidcore().run(cut).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), cut)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!((made.len(), own.len()), (2, 2), "{what}");
+        for ((theirs, own), (volume, area)) in made.iter().zip(&own).zip(case.parts) {
+            assert_eq!(theirs.held_body().map(|h| h.backend().0), Some(NAME), "{what}");
+            for (kernel, body) in [("scx", theirs), ("solidcore", own)] {
+                assert!(body.validity().is_empty(), "{what}, {kernel}: {:?}", body.validity());
+                let mass = measure_mass(body).unwrap();
+                assert!((mass.volume - volume).abs() <= LINEAR * area, "{what}, {kernel}: volume {} for {volume}", mass.volume);
+                assert!((mass.area - area).abs() <= LINEAR * area, "{what}, {kernel}: area {} for {area}", mass.area);
+            }
+            assert_eq!(names(theirs), names(own), "{what}");
+        }
+    }
 }

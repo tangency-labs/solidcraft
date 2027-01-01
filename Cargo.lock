@@ -7808,6 +7808,7 @@ dependencies = [
  "scx-local",
  "scx-make",
  "scx-num",
+ "scx-nurbs-surface",
  "scx-offset",
  "scx-planar",
  "scx-record",

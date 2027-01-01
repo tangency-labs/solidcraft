@@ -2,7 +2,7 @@
 //! bodies held for SolidCraft, and scx's operations handed to the router.
 //!
 //! [`ScxKernel`] makes a box, a cylinder, a sphere and a torus, reads another kernel's body from the
-//! neutral model, joins, cuts and intersects solids, and drafts faces so far; the other operations come one
+//! neutral model, joins, cuts, intersects and splits solids, and drafts faces so far; the other operations come one
 //! family at a time (<https://github.com/tangency-labs/solidcraft/issues/42580>), and what it does
 //! not make it declines, so the router counts it or refuses it. A body stays scx's own
 //! ([`ScxBody`]). Nothing here makes a record: solidcore reads one from the neutral model where
@@ -35,6 +35,7 @@ mod read;
 mod refusal;
 #[cfg(any(test, feature = "test-support"))]
 pub mod samples;
+mod split;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -42,7 +43,9 @@ mod warned;
 
 use std::sync::Arc;
 
-use solidcraft_kernel_api::{BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, NeutralBody, Plane, Primitive, StoredBody, Vec3};
+use solidcraft_kernel_api::{
+    BackendError, BackendId, BoolOp, HandedOver, HeldBody, HeldKernel, HeldSplitTool, NeutralBody, Plane, Primitive, StoredBody, Vec3,
+};
 
 pub use body::ScxBody;
 
@@ -79,6 +82,29 @@ impl HeldKernel for ScxKernel {
         Some(held(ours(body).and_then(|body| draft::make(body, faces, neutral, pull, angle))))
     }
 
+    fn split_body(&self, body: &dyn HeldBody, tool: &HeldSplitTool<'_>) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        Some(ours(body).and_then(|body| split::by_tool(body, tool)).map(all_held))
+    }
+
+    fn split_body_by_faces(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+        faces: &[u64],
+    ) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
+        Some(ours(body).and_then(|body| split::by_faces(body, ours(sheet)?, face, faces)).map(all_held))
+    }
+
+    fn split_body_by_sheet_where_it_cuts(
+        &self,
+        body: &dyn HeldBody,
+        sheet: &dyn HeldBody,
+        face: u64,
+    ) -> Option<Result<Option<Vec<Arc<dyn HeldBody>>>, BackendError>> {
+        Some(ours(body).and_then(|body| split::where_it_cuts(body, ours(sheet)?, face)).map(|parts| parts.map(all_held)))
+    }
+
     fn from_neutral(&self, given: &NeutralBody) -> Option<Result<HandedOver, BackendError>> {
         Some(read::from_neutral(given).map(|read| read.map(|body| Arc::new(body) as Arc<dyn HeldBody>)))
     }
@@ -91,6 +117,10 @@ impl HeldKernel for ScxKernel {
 /// An scx body as the router holds it.
 fn held(made: Result<ScxBody, BackendError>) -> Result<Arc<dyn HeldBody>, BackendError> {
     made.map(|body| Arc::new(body) as Arc<dyn HeldBody>)
+}
+
+fn all_held(bodies: Vec<ScxBody>) -> Vec<Arc<dyn HeldBody>> {
+    bodies.into_iter().map(|body| Arc::new(body) as Arc<dyn HeldBody>).collect()
 }
 
 /// `body` as scx holds it.
