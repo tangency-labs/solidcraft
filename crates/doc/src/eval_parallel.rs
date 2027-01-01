@@ -49,6 +49,128 @@ impl PreparedImports {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Prepared<'a> {
+    Import(&'a PreparedImport),
+    Solid(&'a PreparedSolid),
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWEEPS_TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) struct PreparedSolid {
+    input: super::sweep_tools::Input,
+    body: Mutex<Option<kernel::Body>>,
+    used: kernel::result_versions::Used,
+    pub(super) deferred: bool,
+    pub(super) ms: f64,
+}
+
+impl PreparedSolid {
+    pub(super) fn take_sweep(
+        &self,
+        plane: &super::Plane,
+        region: &super::Region2,
+        path: &[kernel::PathSeg],
+        options: &kernel::SweepOptions,
+    ) -> Option<kernel::Body> {
+        if !self.input.matches(plane, region, path, options) || kernel::watch::cancelled() || crate::progress::cancelled() {
+            return None;
+        }
+        let body = self.body.lock().ok()?.take()?;
+        for family in self.used.families() {
+            kernel::result_versions::mark_family(family);
+        }
+        solidcraft_profile::record("doc", "sweep taken", std::time::Duration::ZERO);
+        #[cfg(test)]
+        SWEEPS_TAKEN.with(|c| c.set(c.get() + 1));
+        Some(body)
+    }
+
+    pub(super) fn taken(&self) -> bool {
+        self.body.lock().is_ok_and(|slot| slot.is_none())
+    }
+}
+
+/// A batch of independent sweeps. The timeline still validates and names the body
+/// against the real state. Only the shape of the first attempt can be used once.
+#[derive(Default)]
+pub(super) struct SweepWave {
+    workers: usize,
+    limit: usize,
+    through: usize,
+    ready: HashMap<usize, PreparedSolid>,
+}
+
+impl SweepWave {
+    pub(super) fn new(doc: &Document, limit: usize) -> Self {
+        let workers = available_cores().min(MAX_WORKERS);
+        if workers < 2
+            || doc.has_capture_position_timeline()
+            || !crate::kernel_stamp::KernelKey::here().is_solidcore()
+            || kernel::api::asked::active().is_some()
+        {
+            return Self::default();
+        }
+        Self { workers, limit, ..Self::default() }
+    }
+
+    pub(super) fn take(&mut self, i: usize, doc: &Document, vals: &BTreeMap<String, Value>) -> Option<PreparedSolid> {
+        if i >= self.limit
+            || !matches!(doc.features.get(i)?.kind, FeatureKind::Sweep { .. })
+            || kernel::watch::cancelled()
+            || crate::progress::cancelled()
+        {
+            return None;
+        }
+        if i >= self.through && super::sweep_tools::candidate(doc, i) {
+            self.ready.clear();
+            self.through = self.limit.min(i.saturating_add(96));
+            let jobs: Vec<_> = (i..self.through).filter(|&j| super::sweep_tools::candidate(doc, j)).take(MAX_WORKERS).collect();
+            if jobs.len() == MAX_WORKERS
+                && let Some(last) = jobs.last()
+            {
+                self.through = last.saturating_add(1);
+            }
+            if jobs.len() < 2 {
+                return None;
+            }
+            let _span = solidcraft_profile::span("doc", "sweep wave");
+            let scope = crate::worker_scope::capture();
+            let progress = crate::progress::current();
+            let built = kernel::map_on_threads(&jobs, self.workers.min(jobs.len()), |&index| {
+                crate::worker_scope::within(&scope, || {
+                    crate::progress::watch_nested(progress.clone(), || {
+                        if kernel::watch::cancelled() || crate::progress::cancelled() {
+                            return None;
+                        }
+                        let input = super::sweep_tools::prepare(doc, vals, index)?;
+                        // Both real sketches run and record their own results on the timeline.
+                        kernel::failure::clear();
+                        let _ = kernel::result_versions::take_used();
+                        let started = now();
+                        let fast = kernel::rigor::rigor() == kernel::rigor::Rigor::Fast;
+                        let ((body, deferred), worded) = kernel::api::rigor::within_retry(fast, || {
+                            kernel::rigor::second_try(false, || kernel::validating(kernel::Validation::EachFeature, || input.build()))
+                        });
+                        let used = kernel::result_versions::take_used();
+                        if worded {
+                            return None;
+                        }
+                        let body = Mutex::new(Some(body.ok()?));
+                        Some((index, PreparedSolid { input, body, used, deferred, ms: super::ms_since(started) }))
+                    })
+                })
+                .flatten()
+            });
+            self.ready.extend(built.into_iter().flatten().flatten());
+        }
+        self.ready.remove(&i)
+    }
+}
+
 /// A pre-evaluated feature change from an independent component chain, ready to be spliced into
 /// the sequential timeline via [`ModelState::with_relative`].
 pub(super) struct PrefetchedChange {
@@ -640,7 +762,7 @@ fn eval_component_chain(
                         &mut repair,
                         heal,
                         None,
-                        prepared_imports.get(f.id),
+                        prepared_imports.get(f.id).map(Prepared::Import),
                         None,
                         &history,
                         Some(&before_states),
@@ -1048,6 +1170,56 @@ mod tests {
         model.evaluate(&doc);
         assert_eq!(model.state().bodies.len(), 4);
         assert!(model.results.iter().all(|r| !r.skipped && r.error.is_none()));
+    }
+
+    #[test]
+    fn plain_sweeps_keep_their_order_names_checks_and_versions() {
+        use crate::PlaneRef;
+        use cad_values::Vec2;
+        use solidcraft_sketch::{CurveKind, Sketch};
+        let mut doc = Document::new("Two bends");
+        for (i, offset) in [0.0, 40.0].into_iter().enumerate() {
+            let mut bend = Sketch::new();
+            let pts = [[0.0, 0.0], [2.0, -14.0], [10.0, -26.0]].map(|[x, y]| bend.add_point(Vec2::new(offset + x, y), None).unwrap()).to_vec();
+            bend.add_curve(CurveKind::Spline { pts, handles: vec![], degree: 3, control: false, periodic: false, nurbs: None }, Some("p")).unwrap();
+            let path = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: bend }, None).unwrap();
+            let mut circle = Sketch::new();
+            circle.add_circle(Vec2::new(offset, 0.0), 2.0, None, Some("c")).unwrap();
+            let profile = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: circle }, None).unwrap();
+            let step = serde_json::json!({"type": "sweep", "sketch": profile, "profiles": {"type": "all"}, "path_sketch": path, "path": ["p"], "operation": "new_body"});
+            let id = doc.add_feature(serde_json::from_value(step).unwrap(), None).unwrap();
+            doc.feature_mut(id).unwrap().body_names = vec![format!("Hose {i}")];
+        }
+        let run = |cores, validation| {
+            let mut model = Model::new();
+            model.set_validation(validation);
+            SWEEPS_TAKEN.with(|c| c.set(0));
+            with_cores(cores, || model.evaluate(&doc));
+            let count = SWEEPS_TAKEN.with(|c| c.get());
+            (model, count)
+        };
+        use kernel::Validation::EachFeature;
+        let (serial, _) = run(1, EachFeature);
+        let (mut parallel, taken) = run(4, EachFeature);
+        assert!(serial.results.iter().all(|r| r.error.is_none()));
+        assert_eq!(taken, 2);
+        assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
+        for (s, p) in serial.results.iter().zip(&parallel.results) {
+            assert_eq!(s.result_tag(), p.result_tag());
+        }
+        SWEEPS_TAKEN.with(|c| c.set(0));
+        with_cores(4, || parallel.evaluate(&doc));
+        assert_eq!(SWEEPS_TAKEN.with(|c| c.get()), 0);
+        assert_eq!(parallel.last_recomputed, 0);
+        assert_eq!(run(4, kernel::Validation::EachStep).1, 0);
+        use kernel::rigor::Rigor;
+        overlap::with_checks_refused(1, &[Rigor::Fast, Rigor::Certified], || {
+            let (serial, _) = run(1, EachFeature);
+            let (parallel, taken) = run(4, EachFeature);
+            assert!(taken > 0);
+            assert!(serial.results.iter().any(|r| r.error.is_some()));
+            assert_eq!(eval_snapshot(&parallel), eval_snapshot(&serial));
+        });
     }
 
     /// A part in component `comp`: a block at `x0` with a hole cut through it.
