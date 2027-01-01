@@ -4327,6 +4327,71 @@ mod tests {
         }
     }
 
+    /// A chamfer's upright edges ran between straight sides and an arc; a straight line replaced the
+    /// arc, so the edges in the same place have other names. The editor offers those edges, OK still
+    /// asks about the missing ones until the offer is taken, and then the chamfer builds. Also in a
+    /// component placed 200 mm along X.
+    #[test]
+    fn edit_feature_offers_the_edges_now_in_the_place_of_missing_ones() {
+        for moved in [false, true] {
+            let mut h = Harness::new();
+            h.call("ui.resize", json!({"width":1400,"height":1000}));
+            let run = |h: &mut Harness, command: &str, p: Value| {
+                h.app.run(command, p).unwrap_or_else(|e| panic!("moved {moved}: {command}: {e}"));
+            };
+            if moved {
+                run(&mut h, "component.create", json!({"name":"Holder","grounded":false}));
+            }
+            run(&mut h, "sketch.create", json!({"plane":"XY","name":"Outline"}));
+            run(&mut h, "sketch.line", json!({"points":[[0,20],[0,0],[40,0],[40,20]]}));
+            run(&mut h, "sketch.arc.three_point", json!({"start":[40,20],"through":[20,30],"end":[0,20],"id":"a1"}));
+            run(&mut h, "sketch.finish", json!({}));
+            run(&mut h, "solid.extrude", json!({"sketch":"Outline","distance":10,"operation":"new"}));
+            run(&mut h, "solid.chamfer", json!({"name":"Bevel","distance":1,"edges":[[40,20,5],[0,20,5],[20,0,10]]}));
+            let bevel = h.app.session.doc.find_feature("Bevel").unwrap().id;
+            if moved {
+                run(&mut h, "occurrence.move", json!({"occurrence":"Holder:1","translate":[200,0,0],"capture":true}));
+            }
+            run(&mut h, "sketch.edit", json!({"sketch":"Outline"}));
+            run(&mut h, "sketch.delete", json!({"entities":["a1"]}));
+            run(&mut h, "sketch.line", json!({"points":[[40,20],[0,20]]}));
+            run(&mut h, "sketch.finish", json!({}));
+            let error = |h: &Harness| h.app.session.model.result(bevel).and_then(|r| r.error.clone());
+            assert!(error(&h).is_some_and(|e| e.contains("reselect")), "moved {moved}: {:?}", error(&h));
+
+            h.app.edit_feature(bevel);
+            h.frames(4);
+            let counts = |h: &Harness| h.app.dialog.as_ref().map(|d| (d.missing_edges.len(), d.inputs[0].items.len()));
+            assert_eq!(counts(&h), Some((2, 1)), "moved {moved}: nothing is replaced unasked");
+            h.step(&json!({"widget":"OK"})).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.as_deref()), Some(MISSING_EDGES), "moved {moved}");
+            assert_eq!(counts(&h), Some((2, 1)), "moved {moved}");
+
+            h.step(&json!({"click":{"handle":"dialog:use_edges_there"}})).unwrap();
+            h.frames(3);
+            assert_eq!(counts(&h), Some((0, 3)), "moved {moved}");
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.error.clone()), None, "moved {moved}");
+            assert_eq!(crate::lost_edges::shown(&h.app), [], "moved {moved}: the marks go with the rows");
+            assert!(scenario::handle_at("dialog:use_edges_there").is_none(), "moved {moved}: nothing is left to offer");
+
+            h.step(&json!({"widget":"OK"})).unwrap();
+            for _ in 0..200 {
+                if h.app.dialog.is_none() {
+                    break;
+                }
+                h.frames(1);
+            }
+            assert!(h.app.dialog.is_none(), "moved {moved}: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+            assert_eq!(error(&h), None, "moved {moved}");
+            // The block is 40 x 20 x 10 = 8000 mm^3. A 1 mm chamfer takes a triangle of 0.5 mm^2 along
+            // each edge: 5 mm^3 from each 10 mm upright edge and 20 mm^3 from the 40 mm one.
+            let state = h.app.session.model.state();
+            let volume = solidcraft_engine::kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((volume - 7970.0).abs() < 1e-6, "moved {moved}: {volume}");
+        }
+    }
+
     /// The view marks where a failed fillet's missing edges were, both while the fillet is selected
     /// and while its editor is open. A 20 x 20 x 10 lug on a block is deleted, so two of the
     /// fillet's four edges go: the lug's upright corner, picked at (-50, -10, 5) and running along Z,

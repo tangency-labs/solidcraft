@@ -3617,6 +3617,79 @@ fn multi_body_blend_skips_suppressed_body_without_jumping_to_surviving_body() {
     assert!(has_volume(&s, "Body2", 12000.0 - strip));
 }
 
+/// An edge in the place of a lost one is offered only where there is no doubt. A profile 40 wide and
+/// 20 high with an arc for its top side (ends (40, 20) and (0, 20), 10 high) is extruded by 10, and
+/// a fillet takes the two upright edges at the arc's ends and a bottom side's top edge. A straight
+/// line then replaces the arc: the block is 40 x 20 x 10 with upright edges at (40, 20) and (0, 20)
+/// again, under other names. A pick reaches 0.002 of the block's 45.8 mm diagonal, 0.09 mm.
+#[test]
+fn a_lost_edge_is_offered_the_one_edge_in_its_place() {
+    use solidcraft_doc::{Feature, FeatureKind, Position};
+    use solidcraft_geom::Vec3Geom as _;
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [40, 0], [40, 20]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 20], "through": [20, 30], "end": [0, 20], "id": "a1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new"}));
+    let edges = json!([[40, 20, 5], [0, 20, 5], [20, 0, 10]]);
+    run(&mut s, "solid.fillet", json!({"name": "Round", "body": "Body1", "radius": 1, "edges": edges}));
+    assert_eq!(error(&s, "Round"), None);
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["a1"]}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 20], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(reselect(&s, "Round").is_some(), "{:?}", error(&s, "Round"));
+    // A second body with an edge in the same place, along (40, 20): the fillet names its own body.
+    run(&mut s, "solid.box", json!({"corner": [40, 20, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Beside"}));
+
+    let round = s.doc.find_feature("Round").cloned().unwrap();
+    let st = s.model.state();
+    let at = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    // The picks with an edge offered, after `change` to the saved fillet that keeps both lost.
+    let offered = |what: &str, change: &dyn Fn(&mut Feature)| {
+        let mut f = round.clone();
+        change(&mut f);
+        assert_eq!(solidcraft_doc::lost_blend_picks(&s.doc, &st, &f).unwrap(), vec![0, 1], "{what}");
+        solidcraft_doc::edges_in_place_of_lost(&s.doc, &st, &f).unwrap()
+    };
+    let picks = |what: &str, change: &dyn Fn(&mut Feature)| offered(what, change).iter().map(|x| x.pick).collect::<Vec<_>>();
+    let set_edge = |f: &mut Feature, i: usize, p: Vec3| match &mut f.kind {
+        FeatureKind::Fillet { edges, .. } => edges[i] = Position(p),
+        k => panic!("{k:?}"),
+    };
+
+    let both = offered("as saved", &|_| {});
+    assert_eq!(both.iter().map(|x| x.pick).collect::<Vec<_>>(), vec![0, 1]);
+    for (found, middle) in both.iter().zip([at(40.0, 20.0, 5.0), at(0.0, 20.0, 5.0)]) {
+        let body = &st.bodies[found.body];
+        assert_eq!(body.name, "Body1");
+        // Each upright edge runs from z 0 to z 10, so its middle is at z 5.
+        let mid = solidcraft_kernel::edge_middle(&body.body, found.edge).unwrap().unwrap();
+        assert!(mid.dist(middle) < 1e-9, "{mid:?}");
+    }
+    // Three edges meet at the block's corner.
+    assert_eq!(picks("at a corner", &|f| set_edge(f, 0, at(40.0, 20.0, 10.0))), vec![1]);
+    // 5 mm outside the block, where the arc's side was.
+    assert_eq!(picks("nothing there", &|f| set_edge(f, 0, at(20.0, 25.0, 5.0))), vec![1]);
+    assert_eq!(picks("ran along X", &|f| f.edge_refs[0].dir = Vec3::X), vec![1]);
+    assert_eq!(picks("was curved", &|f| f.edge_refs[0].dir = Vec3::ZERO), vec![1]);
+    assert_eq!(picks("both on one edge", &|f| set_edge(f, 1, at(40.0, 20.0, 5.0))), Vec::<usize>::new());
+    let new_edge = [at(40.0, 20.0, 5.0)];
+    let body = Some("Body1".into());
+    let taken = |f: &mut Feature| {
+        set_edge(f, 2, new_edge[0]);
+        f.edge_names[2] = solidcraft_doc::edge_names_for(&st, &body, &new_edge).remove(0);
+        f.edge_refs[2] = solidcraft_doc::edge_refs(&st, &body, &new_edge).remove(0);
+    };
+    assert_eq!(picks("already picked", &taken), vec![1]);
+    let own_radii = |f: &mut Feature| match &mut f.kind {
+        FeatureKind::Fillet { edge_radii, .. } => *edge_radii = vec!["1".into(), "2".into(), "3".into()],
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(picks("a radius for each edge", &own_radii), Vec::<usize>::new());
+}
+
 /// #26245: a round whose edges an upstream edit removed fails on the first of them it meets, and
 /// its editor needs all of them at once. A 100 x 60 x 20 block with a 20 x 20 x 10 lug on its left
 /// side, from a sketch of its own; the round takes two edges of the block, the lug's join to it

@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fillet_use_edges_there": "Use edges now in the same place ({count})",
+    "ui.fillet_use_edges_there_tip": "The part now has an edge in the place of each of these missing edges. Pick those edges instead. The feature changes when you press OK."
+  },
+  "ar": {
+    "ui.fillet_use_edges_there": "استخدام الحواف الموجودة الآن في المكان نفسه ({count})",
+    "ui.fillet_use_edges_there_tip": "توجد الآن في القطعة حافة في مكان كل من هذه الحواف المفقودة. حدد تلك الحواف بدلاً منها. تتغير الميزة عند الضغط على موافق."
+  },
+  "he": {
+    "ui.fillet_use_edges_there": "להשתמש במקצועות שנמצאים עכשיו באותו מקום ({count})",
+    "ui.fillet_use_edges_there_tip": "בחלק יש עכשיו מקצוע במקום של כל אחד מהמקצועות החסרים האלה. בחירה במקצועות האלה במקומם. הפעולה משתנה בלחיצה על אישור."
+  },
+  "ja": {
+    "ui.fillet_use_edges_there": "同じ位置に現在あるエッジを使用 ({count})",
+    "ui.fillet_use_edges_there_tip": "これらの見つからないエッジと同じ位置に、現在は別のエッジがあります。代わりにそのエッジを選択します。フィーチャーは OK を押すと変更されます。"
+  },
+  "vi": {
+    "ui.fillet_use_edges_there": "Dùng các cạnh hiện ở cùng vị trí ({count})",
+    "ui.fillet_use_edges_there_tip": "Chi tiết hiện có một cạnh ở vị trí của mỗi cạnh bị thiếu này. Chọn các cạnh đó để thay thế. Đối tượng thay đổi khi bạn nhấn OK."
+  },
+  "zh": {
+    "ui.fillet_use_edges_there": "使用现在位于同一位置的边 ({count})",
+    "ui.fillet_use_edges_there_tip": "在这些缺失的边的位置，零件现在各有一条边。改为选择这些边。按“确定”后特征才会更改。"
+  },
+  "de": {
+    "ui.fillet_use_edges_there": "Kanten verwenden, die jetzt an derselben Stelle liegen ({count})",
+    "ui.fillet_use_edges_there_tip": "Das Teil hat jetzt an der Stelle jeder dieser fehlenden Kanten eine Kante. Diese Kanten stattdessen auswählen. Das Feature ändert sich, wenn Sie OK drücken."
+  },
+  "ko": {
+    "ui.fillet_use_edges_there": "지금 같은 위치에 있는 모서리 사용 ({count})",
+    "ui.fillet_use_edges_there_tip": "이 누락된 모서리들의 위치에 지금은 다른 모서리가 있습니다. 대신 그 모서리를 선택합니다. 확인을 누르면 피처가 변경됩니다."
+  }
+}

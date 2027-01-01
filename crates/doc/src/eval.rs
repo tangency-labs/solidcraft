@@ -22888,6 +22888,88 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
 }
 
+/// The edge that now runs where a lost pick's edge ran ([`edges_in_place_of_lost`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EdgeInPlace {
+    /// The lost pick, an index into the blend's saved `edges`.
+    pub pick: usize,
+    /// The body, an index into the state's bodies.
+    pub body: usize,
+    /// The edge, an index into the body's edge order.
+    pub edge: usize,
+}
+
+/// For the picks of blend `f` that [`lost_blend_picks`] gives, the edge of `st` (the model as it was
+/// before `f`) in the same place now, for the editor to offer. Nothing is replaced here. A lost pick
+/// has one only when a single edge passes within a pick's reach of the saved point, it runs the
+/// saved way (a curved edge stands only for a curved one), no pick that was found is on it, and
+/// no other lost pick would take it. The edge is looked for on the body `f` names, else on the
+/// bodies of `f`'s own component: the coordinates of another component's bodies are not comparable.
+///
+/// None for a fillet with a radius for each edge, or one that varies along its edges from a start
+/// point: those sizes belong to the saved edges, and an edge picked anew would not get them.
+///
+/// # Errors
+/// The saved picks can't be looked up, or the kernel can't measure an edge.
+pub fn edges_in_place_of_lost(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<EdgeInPlace>> {
+    let (edges, body) = match &f.kind {
+        FeatureKind::Fillet { edge_radii, style, .. }
+            if !edge_radii.is_empty() || matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. }) =>
+        {
+            return Ok(Vec::new());
+        }
+        FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
+        _ => return Ok(Vec::new()),
+    };
+    let (lost, found) = resolve_saved_picks(doc, st, f, edges, body)?;
+    if lost.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owners = doc.model_body_components(st);
+    let on = |i: usize, b: &ModelBody| match body {
+        Some(name) => &b.name == name,
+        None => owners.get(i) == Some(&f.component),
+    };
+    let mut there: Vec<EdgeInPlace> = Vec::new();
+    for pick in lost {
+        let Some(p) = edges.get(pick).map(|p| p.0) else { continue };
+        let mut through = Vec::new();
+        for (i, b) in st.bodies.iter().enumerate().filter(|(i, b)| on(*i, b)) {
+            through.extend(edges_at(b, p)?.into_iter().map(|edge| (i, b, edge)));
+        }
+        let &[(body, b, edge)] = through.as_slice() else { continue };
+        let runs_the_same = f
+            .edge_refs
+            .get(pick)
+            .filter(|r| r.is_kept())
+            .is_none_or(|r| b.body.edge_line(edge).is_some() == (r.dir != Vec3::ZERO) && runs_as_held(&b.body, edge, r));
+        let mut picked = false;
+        for (_, at) in found.iter().filter(|(i, _)| *i == body).flat_map(|(_, points)| points) {
+            picked |= edges_at(b, *at)?.contains(&edge);
+        }
+        if runs_the_same && !picked {
+            there.push(EdgeInPlace { pick, body, edge });
+        }
+    }
+    let shared = |x: &EdgeInPlace| there.iter().any(|y| y.pick != x.pick && (y.body, y.edge) == (x.body, x.edge));
+    Ok(there.iter().filter(|x| !shared(x)).copied().collect())
+}
+
+/// Every edge of `b` within a pick's reach of `p`, measured exactly; none for a mesh body.
+fn edges_at(b: &ModelBody, p: Vec3) -> Result<Vec<usize>> {
+    let reach = crate::name_lookup::pick_reach(b);
+    if b.body.is_mesh() || !b.body.edges_may_reach(p, reach) {
+        return Ok(Vec::new());
+    }
+    let mut at = Vec::new();
+    for edge in 0..b.body.edge_count() {
+        if kernel::edge_distance(&b.body, edge, p)?.is_some_and(|d| d <= reach) {
+            at.push(edge);
+        }
+    }
+    Ok(at)
+}
+
 /// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
 /// before `f`, as its evaluation finds it: the vertex where the picked edges that met there meet
 /// now. `None` where they do not say, and the saved point stands. The Fillet editor shows and
