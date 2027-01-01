@@ -17,6 +17,7 @@
 // Display only: drawing, colour and interaction maths that never reaches a design, so the
 // platform's libm is fine here (the workspace bans it elsewhere, #13866).
 #![allow(clippy::disallowed_methods)]
+use cad_geom::affine::{apply_point, homogeneous_about, near_point};
 /// The plan a viewport evaluates, as its kernel hands it (re-exported for hosts that pass plans).
 pub use cad_mesh::DisplayPlan;
 #[cfg(not(target_arch = "wasm32"))]
@@ -769,12 +770,30 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
                 head[6] = word(data.len())?;
                 data.extend(knots[1].iter().map(|k| *k as f32));
                 head[7] = word(data.len())?;
-                data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32)));
+                match near_point(ctrl) {
+                    Some(o) => {
+                        data.extend(homogeneous_about(ctrl, o).iter().flat_map(|h| h.map(|x| x as f32)));
+                        head[8] = word(data.len())?;
+                        data.extend(o.map(|x| x as f32));
+                    }
+                    None => data.extend(ctrl.iter().flat_map(|h| h.map(|x| x as f32))),
+                }
             }
             PlanSurface::Revolved { profile, origin, axis, transform, swap } => {
                 head[0] = 2;
                 head[1] = word(profile.degree)?;
                 head[3] = word(profile.ctrl.len())?;
+                // (one drawn far from the origin turns about its own axis point, put back by the transform)
+                let own = near_point(profile.ctrl).map(|_| homogeneous_about(profile.ctrl, origin.into()));
+                let (origin, transform) = if own.is_some() {
+                    let [a, b, c] = transform;
+                    let map = [[a[0], b[0], c[0], 0.0], [a[1], b[1], c[1], 0.0], [a[2], b[2], c[2], 0.0], [a[3], b[3], c[3], 1.0]];
+                    let at = apply_point(&map, origin.into());
+                    (Vec3::ZERO, [[a[0], a[1], a[2], at[0]], [b[0], b[1], b[2], at[1]], [c[0], c[1], c[2], at[2]]])
+                } else {
+                    (origin, transform)
+                };
+                let profile = PlanCurve { degree: profile.degree, knots: profile.knots, ctrl: own.as_deref().unwrap_or(profile.ctrl) };
                 let (k, c) = push_curve(&mut data, &profile)?;
                 head[5] = k;
                 head[7] = c;

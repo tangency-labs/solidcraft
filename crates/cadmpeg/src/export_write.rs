@@ -18,12 +18,14 @@
 //!   read (it patches the file's own `Document.xml` and makes none), so it cannot write a design.
 
 use cad_geom::det::DetMath;
-use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
+use cadmpeg_ir::codec::write::{EncodeInput, Encoder, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_registry::{Format as Codec, build_encoder};
 
+#[cfg(target_arch = "wasm32")]
+use crate::RHINO_IN_BROWSER;
 use crate::export_build::{self, Writes};
-use crate::{ExchangeError, ExportModel, ExportOptions, Exported, FREECAD_REFUSED, RHINO_IN_BROWSER};
+use crate::usd_joints;
+use crate::{ExchangeError, ExportModel, ExportOptions, Exported, FREECAD_REFUSED};
 
 /// What a model is written as: [`crate::Format`]'s writable formats, and STEP, which only
 /// `staged::export_step` asks for.
@@ -76,19 +78,24 @@ const RHINO: Writes = Writes {
     stated_pcurves: false,
     own_meshes: false,
     solid_names: true,
+    #[cfg(not(target_arch = "wasm32"))]
     admit: Some(rhino_admits),
+    #[cfg(target_arch = "wasm32")]
+    admit: None,
 };
 
 /// The Rhino archive version written: Rhino 8's, cadmpeg's default.
+#[cfg(not(target_arch = "wasm32"))]
 const RHINO_TARGET: &str = "8";
 
 /// Whether cadmpeg's Rhino writer writes `ir` (one body alone) whole: a write that would leave
 /// some of it out (cadmpeg 0.7.0 writes what it can, and reports the rest as an error-level loss)
 /// is refused, so the body is written as its mesh instead.
+#[cfg(not(target_arch = "wasm32"))]
 fn rhino_admits(ir: &CadIr) -> Result<(), String> {
     let whole = cadmpeg_ir::report::strictness::Strictness { floor: Some(cadmpeg_ir::report::Severity::Error), ..Default::default() };
     let input = EncodeInput::new(ir, None).with_target(TargetRequest::Explicit(RHINO_TARGET)).with_strictness(&whole);
-    build_encoder(Codec::Rhino).plan(input).map(|_| ()).map_err(|e| e.to_string())
+    cadmpeg_codec_rhino::RhinoCodec.plan(input).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// STEP: the product structure, each body's exact shape (a mesh only for mesh bodies, as AP242
@@ -188,19 +195,21 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     let unwritable = ExchangeError::Unwritable;
     let file = options.name.as_str();
     let name = std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let (codec, target, writes) = match target_format {
+    let (target, writes) = match target_format {
         Target::Usd => {
             let target = usd_target(&name).ok_or_else(|| unwritable(format!("{name}: not an OpenUSD file name (.usda, .usdc, .usd or .usdz)")))?;
-            (Codec::Usd, target, Writes::USD)
+            (target, Writes::USD)
         }
         // cadmpeg's Rhino writer stages the objects in a temporary file, and the browser has no
         // file system: asking it for one there would end the page, so it is refused first.
-        Target::Rhino if cfg!(target_arch = "wasm32") => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
-        Target::Rhino => (Codec::Rhino, RHINO_TARGET, RHINO),
+        #[cfg(target_arch = "wasm32")]
+        Target::Rhino => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
+        #[cfg(not(target_arch = "wasm32"))]
+        Target::Rhino => (RHINO_TARGET, RHINO),
         Target::FreeCad => return Err(unwritable(format!("{name}: {FREECAD_REFUSED}"))),
         Target::Creo => return Err(unwritable(format!("{name}: Creo files cannot be exported: cadmpeg reads them and writes none"))),
-        Target::Step => (Codec::Step, STEP_TARGET, STEP),
-        Target::Iges => (Codec::Iges, IGES_TARGET, IGES),
+        Target::Step => (STEP_TARGET, STEP),
+        Target::Iges => (IGES_TARGET, IGES),
     };
     let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     // Images go inside a package; a layer alone would name files the export does not write.
@@ -225,9 +234,19 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
         export_build::BuildError::Wanted(bodies) => ExchangeError::MeshesWanted(bodies),
     })?;
     let label = writes.label;
-    let plan = build_encoder(codec)
-        .plan(EncodeInput::new(&built.ir, None).with_target(TargetRequest::Explicit(target)))
-        .map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
+    let input = EncodeInput::new(&built.ir, None).with_target(TargetRequest::Explicit(target));
+    let plan = match target_format {
+        Target::Usd => cadmpeg_codec_usd::UsdCodec.plan(input),
+        #[cfg(not(target_arch = "wasm32"))]
+        Target::Rhino => cadmpeg_codec_rhino::RhinoCodec.plan(input),
+        Target::Step => cadmpeg_codec_step::StepCodec::default().plan(input),
+        Target::Iges => cadmpeg_codec_iges::IgesCodec.plan(input),
+        #[cfg(target_arch = "wasm32")]
+        Target::Rhino => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
+        Target::FreeCad => return Err(unwritable(format!("{name}: {FREECAD_REFUSED}"))),
+        Target::Creo => return Err(unwritable(format!("{name}: Creo files cannot be exported: cadmpeg reads them and writes none"))),
+    }
+    .map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
     let mut warnings = early;
     warnings.extend(built.warnings);
     let rounds = mesh_only_rounds(&built.ir);
@@ -239,5 +258,15 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     }
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
-    Ok(Exported { bytes: out, warnings })
+    let mut in_file: std::collections::HashMap<_, _> =
+        if built.joints.is_empty() { Default::default() } else { usd_joints::joints_of(&built.ir).into_iter().collect() };
+    let joints = built
+        .joints
+        .into_iter()
+        .filter_map(|w| {
+            let file = in_file.remove(&w.feature)?;
+            Some(crate::WrittenJoint { joint: w.joint, limits_from: w.limits_from, linked: w.linked, file })
+        })
+        .collect();
+    Ok(Exported { bytes: out, warnings, joints })
 }
