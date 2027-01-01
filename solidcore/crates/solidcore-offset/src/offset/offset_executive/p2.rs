@@ -6500,6 +6500,11 @@ pub struct SimpleShell {
 /// that has no width, between an open face and a side that moves up to it, is made again without
 /// that part ([`crate::kernel::ClosedLedges`]), and kept on the same two terms.
 ///
+/// (not upstream, solidcraft#36820) An inward shell refused with the rim of a dome taken whole where
+/// seams and splits cut it in pieces ([`crate::kernel::WholeRims`]) is made again as it was made
+/// before that, and what comes of it is the answer, its refusal too: which way a caller tries next
+/// can hang on the reason ([`crate::offset::thin_features`]).
+///
 /// (not upstream, solidcraft#13704) An inward shell refused in all of these ways is made of the
 /// body completed past the open faces its hollow is proved not to reach
 /// ([`super::closed_short`]), which are to stay.
@@ -6591,7 +6596,9 @@ fn shell_completed(
     }
     kernel.inset_crossings.set_cut(true);
     kernel.short_walls.take_stayed();
-    let made = shell_trying_clearances(kernel, original, options, faces, OpenSplits::Completed);
+    let made = taking_rims_whole(kernel, |k| {
+        shell_trying_clearances(k, original, options, faces, OpenSplits::Completed)
+    });
     kernel.inset_crossings.set_cut(false);
     let stayed = kernel.short_walls.take_stayed();
     let kept = made.and_then(|made| {
@@ -6882,6 +6889,37 @@ fn shell_trying_splits(
             });
         }
     }
+    taking_rims_whole(kernel, |k| {
+        shell_joined_or_apart(k, original, options, faces)
+    })
+}
+
+/// The shell `make` gives with the rims of open domes taken whole ([`crate::kernel::WholeRims`]);
+/// where that is refused and changed what was made, what `make` gives without.
+///
+/// # Errors
+///
+/// Those of `make`; of the second time, where it is made twice.
+fn taking_rims_whole(
+    kernel: &mut Kernel,
+    make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
+) -> Result<SimpleShell> {
+    kernel.whole_rims.take(true);
+    let first = make(kernel);
+    let met = kernel.whole_rims.take(false);
+    match first {
+        Err(e) if met && !e.is_cancelled() => make(kernel),
+        made => made,
+    }
+}
+
+/// [`shell_trying_splits`], with the rims of open domes taken as the kernel says.
+fn shell_joined_or_apart(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<SimpleShell> {
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
