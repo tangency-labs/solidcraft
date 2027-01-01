@@ -343,6 +343,10 @@ fn r5_hostile_and_degenerate_inputs_return_refused_without_panicking() {
             x.support_straight_depth = 0.0;
         }),
         with(&|x| {
+            x.support_kind = SupportKind::GirderWeb;
+            x.support_straight_depth = 0.0;
+        }),
+        with(&|x| {
             x.limits.min_edge_distance = Some(50.0);
             x.limits.max_edge_distance = Some(40.0);
         }),
@@ -419,4 +423,44 @@ fn bolt_envelope_checks_cover_pitch_far_side_gauge_and_near_side_web_fit() {
     let f = p_web.findings.iter().find(|f| f.code == CleatCheckCode::SupportWebBoltFit).expect("expected SupportWebBoltFit");
     assert_eq!(f.severity, Severity::Error);
     assert!((f.required - 158.0).abs() < 1e-12);
+}
+
+#[test]
+fn girder_web_checks_cleat_length_and_vertical_bolts_without_lateral_width_limit() {
+    // Girder web with straight depth 159 mm and 2-row reference cleats (187.1 mm wide, 130 mm long):
+    // sideways width exceeds 159 mm, which is valid on a girder web because flanges sit above and below.
+    let mut fits = wc_a_input();
+    fits.support_kind = SupportKind::GirderWeb;
+    fits.support_thickness = 11.0;
+    fits.support_straight_depth = 159.0;
+    fits.support_height = None;
+    fits.n_rows = 2; // cleat_length = 60 + 70 = 130 <= 159; overall_width = 187.1 > 159
+    let p_fits = plan(&fits).unwrap();
+    assert!(p_fits.is_clear(), "{:?}", p_fits.findings);
+    assert!((p_fits.cleat_length - 130.0).abs() < 1e-12);
+    assert!((p_fits.extents.overall_width - 187.1).abs() < 1e-12);
+
+    // 3-row reference cleats (190 mm long) on the same 159 mm girder web fail with GirderWebTooShallow
+    // and never emit sideways SupportWebTooNarrow or SupportWebBoltFit (vertical span is 157 <= 159).
+    let mut too_tall = fits;
+    too_tall.n_rows = 3; // cleat_length = 190 > 159; vertical_bolt_span = 120 + 37 = 157 <= 159
+    let p_tall = plan(&too_tall).unwrap();
+    assert_eq!(codes(&p_tall), vec![CleatCheckCode::GirderWebTooShallow]);
+    assert_eq!(p_tall.findings[0].severity, Severity::Error);
+    assert!((p_tall.findings[0].measured - 190.0).abs() < 1e-12);
+    assert!((p_tall.findings[0].required - 159.0).abs() < 1e-12);
+
+    // With tight end distance and large far-side washers, a cleat whose length fits (150 <= 159)
+    // still catches vertical washer interference against the girder's top/bottom root fillets (170 > 159).
+    let mut bolt_overflow = fits;
+    bolt_overflow.limits = FabricationLimits::default();
+    bolt_overflow.n_rows = 2;
+    bolt_overflow.pitch = 120.0;
+    bolt_overflow.end_distance = 15.0; // cleat_length = 150 <= 159
+    bolt_overflow.sup_bolt_back_radius = 25.0; // vertical_bolt_span = 120 + 50 = 170 > 159
+    let p_bolt = plan(&bolt_overflow).unwrap();
+    assert_eq!(codes(&p_bolt), vec![CleatCheckCode::SupportWebBoltFit]);
+    assert_eq!(p_bolt.findings[0].severity, Severity::Error);
+    assert!((p_bolt.findings[0].measured - 170.0).abs() < 1e-12);
+    assert!((p_bolt.findings[0].required - 159.0).abs() < 1e-12);
 }

@@ -36,7 +36,8 @@ holes in one timeline step.
 
 **Goals**
 - Double angle cleats back to back (`Both`) or a single angle cleat (`Positive` or `Negative`)
-  bolted to a beam web and to either a support flange (`Flange`) or a support web (`Web`).
+  bolted to a beam web and to a support flange (`Flange`), column web (`Web`), or girder web
+  (`GirderWeb`).
 - Pure, deterministic, kernel-free layout geometry in `cad_geom::cleat_layout` covering frames,
   extents, hole centres on both legs, root-fillet clearances, 3D bolt-to-bolt clash detection
   and wrench clearance.
@@ -99,9 +100,9 @@ angles.
 ### Inputs (all lengths in mm)
 
 - **Beam:** web thickness `t_w`, straight web depth `d` between root fillets, flange width `b`.
-- **Support:** `SupportKind` (`Flange` or `Web`), bolted element thickness (`t_f` or `t_w`),
-  flange width, support web thickness, support root radius `r1`, support web straight depth, and
-  optional available support height.
+- **Support:** `SupportKind` (`Flange`, `Web` for a column web, or `GirderWeb` for a girder web),
+  bolted element thickness (`t_f` or `t_w`), flange width, support web thickness, support root
+  radius `r1`, support web straight depth, and optional available support height.
 - **Angle cleat:** web leg `leg_web`, support leg `leg_sup`, thickness `t`, inner root fillet
   radius `r1`, sides (`Both`, `Positive`, `Negative`). Equal angles such as `RSA 90x90x10`
   (`leg = 90`, `t = 10`, `r1 = 11`) are already in `crates/doc/src/frame_sizes.rs`.
@@ -181,8 +182,9 @@ Invalid or hostile parameters are refused before any layout runs, never panickin
 | `HoleOffSupportFlange` | Error | `Flange`: `(support_width - w) / 2 < d0 / 2` |
 | `SupportFlangeEdgeTooSmall` | Error | `Flange`: `(support_width - w) / 2 < min_edge_distance` |
 | `SupportFlangeRoot` | Error | `Flange`: `t_w / 2 + g_sup < support_web_t / 2 + support_r1 + sup_bolt_back_radius` |
-| `SupportWebTooNarrow` | Error | `Web`: `max(beam_width / 2, lateral_reach) > support_straight_depth / 2` |
-| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + max(sup_bolt_radius, sup_bolt_back_radius) > support_straight_depth / 2` |
+| `SupportWebTooNarrow` | Error | `Web` (column web): `max(beam_width / 2, lateral_reach) > support_straight_depth / 2` |
+| `GirderWebTooShallow` | Error | `GirderWeb`: `L > support_straight_depth` |
+| `SupportWebBoltFit` | Error | `Web`: `t_w / 2 + g_sup + max(sup_bolt_radius, sup_bolt_back_radius) > support_straight_depth / 2`; `GirderWeb`: `(n_rows - 1) * pitch + 2 * max(sup_bolt_radius, sup_bolt_back_radius) > support_straight_depth` |
 | `EdgeTooLarge` | Warning | cleat end/edge or support flange edge `> max_edge_distance` |
 | `PitchTooLarge` | Warning | `pitch > max_pitch` (`n_rows > 1`) or `w > max_pitch` (`Both`) |
 | `WrenchClearanceTight` | Warning | socket radius tighter than `g_web` or `g_sup` (when no root or bolt clash) |

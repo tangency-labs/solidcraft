@@ -33,8 +33,10 @@ fn invalid(reason: &'static str) -> Refused {
 pub enum SupportKind {
     /// Column flange face: cleats sit on the outside of the flange.
     Flange,
-    /// Column web or girder web face: cleats fit between the support's flanges.
+    /// Column web face: cleats fit sideways between the column's flanges.
     Web,
+    /// Girder web face: cleats fit vertically between the girder's top and bottom flanges.
+    GirderWeb,
 }
 
 /// Optional detailing limits on hole spacings and edge distances (mm).
@@ -66,10 +68,11 @@ pub struct WebCleatInput {
     pub beam_web_thickness: f64,
     /// Straight flat depth `d` of the beam web between its root fillets (`h - 2*t_f - 2*r`).
     pub beam_web_straight_depth: f64,
-    /// Beam flange width `b` (checked against the support web's straight depth when bolting to a web).
+    /// Beam flange width `b` (checked against the support web's straight depth when bolting to a
+    /// column web).
     pub beam_width: f64,
 
-    /// Whether the cleats bolt onto a support flange or a support web.
+    /// Whether the cleats bolt onto a support flange, a column web, or a girder web.
     pub support_kind: SupportKind,
     /// Thickness of the bolted support element (`t_f` for a flange, `t_w` for a web).
     pub support_thickness: f64,
@@ -80,7 +83,7 @@ pub struct WebCleatInput {
     /// Root fillet radius `r1` of the support section (used for flange root-fillet clearance).
     pub support_root_radius: f64,
     /// Straight flat depth `d` of the support web between its root fillets (used when
-    /// `support_kind == SupportKind::Web`).
+    /// `support_kind` is `SupportKind::Web` or `SupportKind::GirderWeb`).
     pub support_straight_depth: f64,
     /// Optional available height of the support along `z` (warns when shorter than the cleats).
     pub support_height: Option<f64>,
@@ -180,9 +183,12 @@ pub enum CleatCheckCode {
     SupportFlangeEdgeTooSmall,
     /// Support bolt envelope bites onto the support's flange-to-web root fillet.
     SupportFlangeRoot,
-    /// Lateral width of beam and cleat(s) exceeds the support web's straight depth.
+    /// Lateral width of beam and cleat(s) exceeds the column web's straight depth.
     SupportWebTooNarrow,
-    /// Support bolt envelope extends past the support web's straight depth.
+    /// Cleat length `L` exceeds the girder web's straight depth.
+    GirderWebTooShallow,
+    /// Support bolt envelope extends past the support web's straight depth (sideways on a column
+    /// web, or vertically on a girder web).
     SupportWebBoltFit,
     /// Support height is shorter than the cleat length `L` (warning).
     SupportTooShort,
@@ -337,7 +343,7 @@ fn validate_input(input: &WebCleatInput) -> Result<()> {
                 return Err(invalid("support flange width must be positive and within 100000 mm"));
             }
         }
-        SupportKind::Web => {
+        SupportKind::Web | SupportKind::GirderWeb => {
             if !positive_in_range(input.support_straight_depth) {
                 return Err(invalid("support web straight depth must be positive and within 100000 mm"));
             }
@@ -771,7 +777,7 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
         );
     }
 
-    // 7. Support-side checks (flange vs web).
+    // 7. Support-side checks (flange, column web, or girder web).
     let bolt_offset = 0.5 * input.beam_web_thickness + input.g_sup;
     match input.support_kind {
         SupportKind::Flange => {
@@ -910,6 +916,40 @@ pub fn plan(input: &WebCleatInput) -> Result<WebCleatPlan> {
                         ),
                     );
                 }
+            }
+        }
+        SupportKind::GirderWeb => {
+            // On a girder web the flanges are above and below: lateral width is unconstrained,
+            // while the cleat length and vertical fastener span must fit in the straight depth.
+            if cleat_length > input.support_straight_depth + TOL {
+                push_finding(
+                    &mut findings,
+                    CleatCheckCode::GirderWebTooShallow,
+                    Severity::Error,
+                    cleat_length,
+                    input.support_straight_depth,
+                    format!(
+                        "Cleat length ({} mm) exceeds the girder web straight depth ({} mm).",
+                        fmt_mm(cleat_length),
+                        fmt_mm(input.support_straight_depth)
+                    ),
+                );
+            }
+            let support_bolt_radius = input.sup_bolt_radius.max(input.sup_bolt_back_radius);
+            let vertical_bolt_span = (input.n_rows - 1) as f64 * input.pitch + 2.0 * support_bolt_radius;
+            if vertical_bolt_span > input.support_straight_depth + TOL {
+                push_finding(
+                    &mut findings,
+                    CleatCheckCode::SupportWebBoltFit,
+                    Severity::Error,
+                    vertical_bolt_span,
+                    input.support_straight_depth,
+                    format!(
+                        "Support bolt vertical span ({} mm) pushes the fastener outside the girder web straight depth ({} mm).",
+                        fmt_mm(vertical_bolt_span),
+                        fmt_mm(input.support_straight_depth)
+                    ),
+                );
             }
         }
     }
