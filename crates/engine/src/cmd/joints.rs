@@ -2771,7 +2771,9 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str, cir
     let snap = if circle_mode == CircleOriginMode::Axis && round {
         joints::round_face_axis(&s.doc, &st, component, pick, name, x).map_err(|e| bad(cmd, e.to_string()))?
     } else if round {
-        Snap::CircleCenter { pick, face, end: None, past_chamfer: false, x }
+        // (past a chamfer the end is another face's, which `settle` names)
+        let end = if v.get("past_chamfer").is_some() { None } else { joints::first_end(&s.doc, &st, component, pick, name) };
+        Snap::CircleCenter { pick, face, end, past_chamfer: false, x }
     } else {
         Snap::FaceCenter { pick, face, x, mesh_centre: false }
     };

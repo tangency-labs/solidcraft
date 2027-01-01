@@ -48,7 +48,7 @@ pub(crate) struct Counts {
     pub faces_at: usize,
     /// Measurements [`ModelBody::edge_measures`] made of a body's edges (`model.edges`).
     pub edge_measures: usize,
-    /// Faces [`ModelBody::kept_face_spots`] looked for a point of.
+    /// Faces [`crate::naming::face_spots_of`] looked for a point of.
     pub face_spots: usize,
     /// Kernel asks [`ModelBody::smooth_edges`] made for the edges it did not know yet.
     pub smooth_edges: usize,

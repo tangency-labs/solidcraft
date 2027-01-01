@@ -60,10 +60,6 @@ const FACES_KEPT: usize = 4;
 /// first: the chord tolerance (its bits), the body measured and what was found.
 type MeasuredEdges = Vec<(u64, Body, kernel::Result<Arc<[EdgeMeasure]>>)>;
 
-/// The points of a body's faces worked out so far ([`ModelBody::kept_face_spots`]), by face, with the
-/// body they are of.
-type KeptFaceSpots = Option<(Body, std::collections::HashMap<usize, crate::naming::FaceSpot>)>;
-
 /// How many edge measurements a body keeps ([`ModelBody::edge_measures`]): `model.edges` asks
 /// at one tolerance worked out from the body.
 const EDGES_KEPT: usize = 4;
@@ -161,8 +157,8 @@ pub struct ModelBody {
     /// [`ModelBody::edge_measures`] worked out so far. Shared by snapshots of this geometry;
     /// each measurement's body guards direct replacement.
     edge_measures: Arc<std::sync::Mutex<MeasuredEdges>>,
-    /// [`ModelBody::kept_face_spots`] worked out so far, shared and guarded the same way.
-    face_spots: Arc<std::sync::Mutex<KeptFaceSpots>>,
+    /// Where the body's faces are, worked out so far, shared and guarded the same way.
+    pub(crate) face_spots: crate::naming::KeptFaceSpots,
     /// Lazy canonical reference triangles for a proper rigid occurrence placement.
     mesh_placement: Option<Arc<placed_mesh::PlacedMesh>>,
     /// The definition's measure for a proper rigid occurrence placement: every placement of a
@@ -913,29 +909,6 @@ impl ModelBody {
         found
     }
 
-    /// Where each of `faces` is ([`crate::naming::face_spots_of`]): those worked out before, and the
-    /// rest from `find`, in its order. Each is a kernel query, and a script lists a body's faces again
-    /// and again. Kept as [`ModelBody::edge_measures`] keeps edges; a face without a point is looked for
-    /// again, as the work may have been stopped.
-    pub(crate) fn kept_face_spots(
-        &self,
-        faces: &[usize],
-        find: impl FnOnce(&[usize]) -> Vec<Option<crate::naming::FaceSpot>>,
-    ) -> Vec<Option<crate::naming::FaceSpot>> {
-        let kept = self.face_spots.lock().ok().and_then(|kept| kept.clone());
-        let mut known = kept.filter(|(body, _)| body.same(&self.body)).map(|(_, known)| known).unwrap_or_default();
-        let missing: Vec<usize> = faces.iter().copied().filter(|face| !known.contains_key(face)).collect();
-        if !missing.is_empty() {
-            #[cfg(test)]
-            cost_tests::count(|c| c.face_spots += missing.len());
-            known.extend(missing.iter().copied().zip(find(&missing)).filter_map(|(face, spot)| Some((face, spot?))));
-            if let Ok(mut kept) = self.face_spots.lock() {
-                *kept = Some((self.body.clone(), known.clone()));
-            }
-        }
-        faces.iter().map(|face| known.get(face).copied()).collect()
-    }
-
     /// Edge `index`'s midpoint and length on its exact curve, never on the polyline
     /// [`ModelBody::edge_measures`] falls back on: `None` where the kernel gives no exact curve or no
     /// measure.
@@ -1036,7 +1009,7 @@ impl ModelBody {
     pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
         self.mesh = Arc::default();
         let _ = self.mesh.ready.set(Arc::new(mesh));
-        self.face_spots = Arc::default();
+        self.face_spots = Default::default();
         self
     }
 

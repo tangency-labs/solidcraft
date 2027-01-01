@@ -500,9 +500,9 @@ fn ends(c: &CylinderFace) -> [(f64, f64); 2] {
     [(c.start, -1.0), (c.end, 1.0)]
 }
 
-/// The end of `c` nearer `pick` along the axis. On a tie, or without a pick, the end older builds took:
-/// the start of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way the face's
-/// own surface runs.
+/// The end of `c` nearer `pick` along the axis. On a tie, or without a pick, the end older builds
+/// took: the start of the axis as the kernel turns it (toward +x, else +y, else +z), whichever way
+/// the face's own surface runs.
 fn nearer_end(c: &CylinderFace, pick: Option<Vec3>) -> (f64, f64) {
     let [start, end] = ends(c);
     let along = |p: Vec3| solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), p.into());
@@ -1645,6 +1645,16 @@ pub fn pin_end(doc: &Document, st: &ModelState, component: u64, snap: &mut Snap)
     *end = neighbour.and_then(|n| crate::naming::face_names(nf.body).get(n).cloned()).filter(|n| !n.is_empty());
 }
 
+/// The name of the face across the end that an origin given only the name `face` of a round wall of
+/// `component` takes: the one [`nearer_end`] takes without a pick, as the wall's point is as near to
+/// either. `None` for another face, or where no named face is across that end.
+pub fn first_end(doc: &Document, st: &ModelState, component: u64, pick: Vec3, face: &str) -> Option<String> {
+    let nf = named_face(doc, st, component, pick, face).ok()?;
+    let cyl = nf.own_round()?.cyl;
+    let across = rim_neighbour(nf.body, nf.face, &cyl, nearer_end(&cyl, None).0)?;
+    crate::naming::face_names(nf.body).get(across).filter(|n| !n.is_empty()).cloned()
+}
+
 /// The names of the faces across the rims at the ends of the cylindrical or conical face a named
 /// circle-centre snap of `component` names (what its `end` can be, including planar ends
 /// reachable across an added chamfer or fillet); empty when the snap names no round face.
@@ -1684,22 +1694,11 @@ pub fn end_faces(doc: &Document, st: &ModelState, component: u64, snap: &Snap) -
 
 /// The face `model.faces` calls `name` (on the body called `body`, or any body): the component
 /// it belongs to and a point on it in that component's coordinates, for a joint origin given by
-/// a face's name. On a round wall it is a place nearer the end [`nearer_end`] takes on a tie, so the
-/// origin takes that one when it is given no end: the middle of the wall is as near to either. `Err`
-/// says why there is no one such face.
+/// a face's name. `Err` says why there is no one such face.
 pub fn named_face_spot(doc: &Document, st: &ModelState, body: Option<&str>, name: &str) -> std::result::Result<(u64, Vec3), String> {
     let hit = crate::name_lookup::locate_one(st, body, name)?;
     let b = st.bodies.get(hit.body).ok_or_else(|| format!("no face is named `{name}`"))?;
     let spot = crate::naming::face_spot(b, hit.face).ok_or_else(|| format!("face `{name}` has no surface to pick"))?;
-    let point = match solidcraft_kernel::cylinder_between_rims(&b.body, hit.face) {
-        Some(c) => {
-            let at = solidcraft_kernel::affine::distance_along(c.axis_point.into(), c.axis.vec().into(), spot.point.into());
-            // A quarter of the wall's length in from that end.
-            let (first, inward) = nearer_end(&c, None);
-            spot.point + c.axis * (first - inward * 0.25 * (c.end - c.start) - at)
-        }
-        None => spot.point,
-    };
     let offset = doc.model_body_offset(b).copied().unwrap_or(IDENTITY);
-    Ok((doc.model_body_component(b), apply_point(&offset, point)))
+    Ok((doc.model_body_component(b), apply_point(&offset, spot.point)))
 }

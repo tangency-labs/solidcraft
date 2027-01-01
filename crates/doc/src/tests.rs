@@ -93,7 +93,9 @@ fn a_face_point_lies_on_the_exact_face_whatever_the_mesh() {
         for (face, &p) in points.iter().enumerate() {
             assert!(body.point_lies_on_face(face, p, 1e-9).unwrap().is_some(), "{what}: {p} is off face {face}");
             assert_eq!(body.face_at_point(p).unwrap(), Some(face), "{what}: {p} finds another face than {face}");
-            assert_eq!(crate::naming::face_spot(&shown, face).unwrap().point, p, "{what}: face {face} asked for alone");
+            // (on a body of its own: `shown` keeps the points it gave for the list)
+            let alone = ModelBody::new("Part".into(), body.clone(), 1);
+            assert_eq!(crate::naming::face_spot(&alone, face).unwrap().point, p, "{what}: face {face} asked for alone");
             for (mesh, other) in &others {
                 assert_eq!(crate::naming::face_spots(other)[face].unwrap().point, p, "{what}: face {face} with {mesh}");
             }
