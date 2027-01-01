@@ -1,14 +1,14 @@
 {
   "en": {
-    "timeline.check_marks_on_cut": "Notes and marks on the faces of this cut may be on another face now. Check {places}"
+    "timeline.check_marks_on_cut": "Dimensions, notes and marks on the faces of this cut may be on another face now. Check {places}"
   },
   "de": {
-    "timeline.check_marks_on_cut": "Notizen und Markierungen auf den Flächen dieses Schnitts liegen jetzt möglicherweise auf einer anderen Fläche. Bitte prüfen: {places}"
+    "timeline.check_marks_on_cut": "Bemaßungen, Notizen und Markierungen auf den Flächen dieses Schnitts liegen jetzt möglicherweise auf einer anderen Fläche. Bitte prüfen: {places}"
   },
   "fr": {
-    "timeline.check_marks_on_cut": "Les notes et repères posés sur les faces de cette coupe sont peut-être maintenant sur une autre face. À vérifier : {places}"
+    "timeline.check_marks_on_cut": "Les cotes, notes et repères posés sur les faces de cette coupe sont peut-être maintenant sur une autre face. À vérifier : {places}"
   },
   "es": {
-    "timeline.check_marks_on_cut": "Las notas y marcas en las caras de este corte pueden estar ahora en otra cara. Compruebe: {places}"
+    "timeline.check_marks_on_cut": "Las cotas, notas y marcas en las caras de este corte pueden estar ahora en otra cara. Compruebe: {places}"
   }
 }

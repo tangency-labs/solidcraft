@@ -92,8 +92,7 @@ fn readings_off(trial: &Session, dimensions: &[LastRead], off: &mut PicksOff) {
 
 /// How a message that faces of a new cut may be named another way begins; the drawings and annotation planes
 /// to look at follow it, to its end.
-const MARKS_TO_CHECK: &str =
-    "Notes, balloons, centre marks and tolerance frames on the faces of this cut may be on another face now. Check them, or pick their face again: ";
+const MARKS_TO_CHECK: &str = "Dimensions, notes, balloons, centre marks and tolerance frames on the faces of this cut may be on another face now. Check them, or pick their face again: ";
 
 /// The drawings and annotation planes `message`, from [`marks_to_check`], asks to look at.
 pub fn places_to_check(message: &str) -> Option<&str> {
@@ -102,6 +101,7 @@ pub fn places_to_check(message: &str) -> Option<&str> {
 
 /// What a new cut `id` says when something that saves no place is on a face the two ways of naming name
 /// differently: nothing tells which of the two it means, in a design made by an older build or made now.
+/// With the drawings where a dimension on a face of the cut reads something else than it last did.
 pub(super) fn marks_to_check(s: &Session, id: u64) -> Option<String> {
     let at = s.doc.feature_index(id)?;
     let cut = s.doc.feature(id).filter(|f| solidcraft_doc::names_faces_after_a_tool(&f.kind))?;
@@ -109,18 +109,37 @@ pub(super) fn marks_to_check(s: &Session, id: u64) -> Option<String> {
         return None;
     }
     let here = s.model.result(id)?;
+    let where_placed = cut.tool_faces_where_placed;
     // One that names its faces where the tool stands has nothing to compare where no tool was moved.
-    if cut.tool_faces_where_placed && here.state.moved_tool_makers(id).is_empty() {
+    if where_placed && here.state.moved_tool_makers(id).is_empty() {
         return None;
     }
-    let mut trial = s.scratch();
-    let doc = trial.doc_mut();
-    doc.marker = Some(at + 1);
-    if let Some(cut) = doc.feature_mut(id) {
-        cut.tool_faces_where_placed = !cut.tool_faces_where_placed;
+    let trial = |marker: Option<usize>, where_placed: bool| {
+        let mut trial = s.scratch();
+        let doc = trial.doc_mut();
+        doc.marker = marker;
+        if let Some(cut) = doc.feature_mut(id) {
+            cut.tool_faces_where_placed = where_placed;
+        }
+        trial.refresh();
+        trial
+    };
+    let other = trial(Some(at + 1), !where_placed);
+    let there = other.model.result(id)?;
+    let differ = here.state.faces_named_otherwise(&there.state, id);
+    let mut places = if differ.is_empty() { Vec::new() } else { solidcraft_doc::marks_without_place(&s.doc, &differ) };
+    let marked = if where_placed { &here.state } else { &there.state };
+    let dimensions = dimensions_on(s, &marked.moved_tool_makers(id));
+    if !dimensions.is_empty() {
+        let whole = trial(None, where_placed);
+        for read in &dimensions {
+            let mut off = PicksOff::default();
+            readings_off(&whole, std::slice::from_ref(read), &mut off);
+            let place = solidcraft_doc::drawing_in_words(&read.0);
+            if !off.fits() && !places.contains(&place) {
+                places.push(place);
+            }
+        }
     }
-    trial.refresh();
-    let differ = here.state.faces_named_otherwise(&trial.model.result(id)?.state, id);
-    let places = if differ.is_empty() { Vec::new() } else { solidcraft_doc::marks_without_place(&s.doc, &differ) };
     (!places.is_empty()).then(|| format!("{MARKS_TO_CHECK}{}", places.join(", ")))
 }

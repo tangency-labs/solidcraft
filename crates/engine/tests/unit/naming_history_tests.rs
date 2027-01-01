@@ -1573,13 +1573,17 @@ fn a_step_saved_by_0_79_0_on_a_face_cut_from_a_moved_component_stays_there() {
     assert!(!split.tool_faces_where_placed, "{split:?}");
 }
 
+/// The parameters of [`cut_from_another_component`]'s `Split` with its walls at 60 and 90, for making it again.
+fn split_at_60() -> Value {
+    json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"})
+}
+
 /// Goes back in front of `Split`, deletes it, runs `between` there, makes it again and goes to the end.
 fn split_again(s: &mut Session, between: impl FnOnce(&mut Session)) {
     run(s, "timeline.rollback", json!({"feature": "Split"}));
     run(s, "timeline.delete", json!({"feature": "Split"}));
     between(s);
-    let params =
-        json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+    let params = split_at_60();
     run(s, "solid.split_body", params);
     run(s, "timeline.rollback", json!({"position": "end"}));
 }
@@ -1685,7 +1689,7 @@ fn a_split_made_again_keeps_joint_origins_colours_and_measurements_on_their_face
         };
         stays(&mut s, "at first");
         run(&mut s, "timeline.delete", json!({"feature": "Split"}));
-        let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+        let params = split_at_60();
         run(&mut s, "solid.split_body", params);
         assert_eq!(names_where_placed(&s), !older);
         stays(&mut s, "made again");
@@ -1725,12 +1729,47 @@ fn a_split_made_again_keeps_a_drawing_dimension_on_its_face() {
             s = crate::session();
             run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
         }
-        split_again(&mut s, |_| {});
+        run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
+        run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+        // It reads what it did: nothing to say.
+        assert_eq!(run(&mut s, "solid.split_body", split_at_60())["warning"], Value::Null, "older: {older}, opened: {opened}");
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
         assert_eq!(names_where_placed(&s), !older, "older: {older}, opened: {opened}");
         run(&mut s, "drawing.open", json!({"drawing": drawing["id"]}));
         let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": added["dimension"]}));
         assert!(read["value"].as_f64().is_some_and(|mm| (mm - 70.0).abs() < 1e-6), "older: {older}, opened: {opened}: {read}");
     }
+}
+
+/// A joint origin picked with the new names and a dimension from before, on one face: the place of the first
+/// decides, the dimension then reads to the wall at 90, and the split made again says to check its drawing.
+#[test]
+fn a_split_made_again_says_when_a_drawing_dimension_reads_something_else() {
+    let mut s = cut_from_another_component(30, 30, 75);
+    run(&mut s, "joint.origin", json!({"name": "Mount", "occurrence": 0, "face": [60, 20, 15]}));
+    let split = id(&s, "Split");
+    s.doc_mut().feature_mut(split).unwrap().tool_faces_where_placed = false;
+    s.refresh();
+    run(&mut s, "solid.box", json!({"corner": [-20, 0, 0], "length": 10, "width": 40, "height": 30, "operation": "new", "body_name": "Mark"}));
+    let drawing = run(&mut s, "drawing.create", json!({}));
+    let sheet = drawing["sheets"][0]["id"].clone();
+    let view = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "front", "scale": "1:1"}))["view"].clone();
+    let wall = listed(&mut s, "Block").iter().position(|(_, _, c)| (c[0] - 60.0).abs() < 1e-6);
+    let kind = json!({"faces": {"a": [-10, 20, 15], "b": {"body": "Block", "index": wall}}});
+    let added = run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": kind}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Split"}));
+    let reply = run(&mut s, "solid.split_body", split_at_60());
+    assert!(names_where_placed(&s));
+    let warning = reply["warning"].as_str().unwrap_or_default();
+    assert_eq!(
+        solidcraft_engine::cmd::places_to_check(warning),
+        Some(format!("drawing `{}`", drawing["name"].as_str().unwrap()).as_str()),
+        "{reply}"
+    );
+    run(&mut s, "drawing.open", json!({"drawing": drawing["id"]}));
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": added["dimension"]}));
+    assert!(read["value"].as_f64().is_some_and(|mm| (mm - 100.0).abs() < 1e-6), "{read}");
 }
 
 /// A live preview leaves the new split as it is, without building the later steps, and OK, which is offered what
@@ -1742,8 +1781,7 @@ fn a_split_made_again_after_its_preview_keeps_the_later_step_on_its_face() {
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     run(&mut s, "timeline.rollback", json!({"feature": "Split"}));
     run(&mut s, "timeline.delete", json!({"feature": "Split"}));
-    let params =
-        json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+    let params = split_at_60();
     let (preview, evaluated) = s.preview_world_evaluated(&[("solid.split_body".to_string(), params.clone())]).unwrap();
     assert!(preview.doc.features.iter().find(|f| f.name == "Split").unwrap().tool_faces_where_placed);
     s.prime_also(&evaluated);
@@ -1776,7 +1814,7 @@ fn a_split_made_again_under_a_note_on_its_face_says_to_check_it() {
         let reply = if pasted {
             run(&mut s, "timeline.paste", json!({}))["notices"].to_string()
         } else {
-            let params = json!({"body": "Block", "tool": {"body": "Sheet", "point": [60, 20, 1]}, "tool_sheet": "body", "keep_name_at": [75, 20, 2], "name": "Split"});
+            let params = split_at_60();
             run(&mut s, "solid.split_body", params)["warning"].to_string()
         };
         let places = solidcraft_engine::cmd::places_to_check(&reply);

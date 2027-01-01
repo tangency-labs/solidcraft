@@ -362,6 +362,7 @@ pub use eval::design_picks_off;
 pub use eval::dimension_names_faces_of;
 pub use eval::disambiguated_body_name_base;
 pub use eval::draft_corner_options;
+pub use eval::drawing_in_words;
 pub use eval::edge_names_for;
 pub use eval::edge_path_names;
 pub use eval::edge_path_points;

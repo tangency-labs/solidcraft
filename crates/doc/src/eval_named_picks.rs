@@ -92,6 +92,11 @@ impl ModelState {
     }
 }
 
+/// Drawing `d` in words, for a message.
+pub fn drawing_in_words(d: &crate::drawing::Drawing) -> String {
+    format!("drawing `{}`", d.name)
+}
+
 /// The drawings and annotation planes with something on a face in `names`, or on an edge of one, that saves
 /// no place on it: a note, a balloon, a centre mark, a tolerance frame. Each in words, for a message.
 pub fn marks_without_place(doc: &Document, names: &BTreeSet<String>) -> Vec<String> {
@@ -101,12 +106,12 @@ pub fn marks_without_place(doc: &Document, names: &BTreeSet<String>) -> Vec<Stri
     let on = |text: &str| names.iter().any(|name| !name.is_empty() && whole(text, name));
     let drawings = doc.drawings.iter().filter(|d| {
         let Ok(mut saved) = serde_json::to_value::<&crate::drawing::Drawing>(d) else { return true };
-        // What a dimension reads is compared instead.
+        // What a dimension reads says more than its names.
         saved.as_object_mut().and_then(|all| all.remove("dimensions"));
         names_model(&saved, &on)
     });
     let planes = doc.annotations.planes.iter().filter(|p| serde_json::to_value(p).map_or(true, |saved| names_model(&saved, &on)));
-    drawings.map(|d| format!("drawing `{}`", d.name)).chain(planes.map(|p| format!("annotation plane `{}`", p.name))).collect()
+    drawings.map(|d| drawing_in_words(d)).chain(planes.map(|p| format!("annotation plane `{}`", p.name))).collect()
 }
 
 /// Whether a reference to the model anywhere in the record `saved` ([`crate::model_ref`]: a body, the feature

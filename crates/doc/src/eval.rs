@@ -41236,8 +41236,8 @@ pub use edge_picks::{extend_picks_now, picks_to_keep};
 #[path = "eval_named_picks.rs"]
 mod named_picks;
 pub use named_picks::{
-    PicksOff, design_names_faces_of, design_picks_off, dimension_names_faces_of, marks_without_place, named_picks_off, names_faces_after_a_tool,
-    names_faces_of,
+    PicksOff, design_names_faces_of, design_picks_off, dimension_names_faces_of, drawing_in_words, marks_without_place, named_picks_off,
+    names_faces_after_a_tool, names_faces_of,
 };
 #[path = "openscad.rs"]
 pub mod openscad;
