@@ -7195,6 +7195,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             | ("solid.cylinder", FeatureKind::Cylinder { .. })
             | ("solid.sphere", FeatureKind::Sphere { .. })
             | ("solid.torus", FeatureKind::Torus { .. })
+            | ("solid.law_surface", FeatureKind::LawSurface { .. })
             | ("solid.cone", FeatureKind::Cone { .. })
             | ("solid.wedge", FeatureKind::Wedge { .. })
             | ("solid.pipe", FeatureKind::Pipe { .. })
@@ -7790,6 +7791,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 | FeatureKind::Cylinder { .. }
                 | FeatureKind::Sphere { .. }
                 | FeatureKind::Torus { .. }
+                | FeatureKind::LawSurface { .. }
                 | FeatureKind::Cone { .. }
                 | FeatureKind::Wedge { .. }
         ) && !explicit_participants

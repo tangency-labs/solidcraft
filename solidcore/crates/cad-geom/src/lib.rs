@@ -92,6 +92,7 @@ pub mod interval;
 pub mod isolated;
 pub mod junction;
 pub mod label_place;
+pub mod law;
 pub mod lay_against;
 pub mod lead_in;
 pub mod lean_geom;

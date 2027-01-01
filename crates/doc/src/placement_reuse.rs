@@ -185,6 +185,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Cylinder { base: _, axis: _, radius: _, height: _, operation: Operation::NewBody, references: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation: Operation::NewBody }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation: Operation::NewBody }
+        | FeatureKind::LawSurface { center: _, recipe: _, spans: _, operation: Operation::NewBody }
         | FeatureKind::Wedge {
             corner: _,
             length: _,
@@ -668,7 +669,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ }
         // A given net is stored in its component's frame and reads nothing of the model.
-        | FeatureKind::SurfaceFromNet { net: _ } => no_attachments(f),
+        | FeatureKind::SurfaceFromNet { net: _ }
+        | FeatureKind::LawPatch { law: _, frame: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
             no_attachments(f)
                 && sketch.links.is_empty()
@@ -679,6 +681,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         FeatureKind::Box { corner: _, length: _, width: _, height: _, operation, centred: _, turn: _ }
         | FeatureKind::Sphere { center: _, radius: _, operation }
         | FeatureKind::Torus { center: _, major: _, minor: _, operation }
+        | FeatureKind::LawSurface { center: _, recipe: _, spans: _, operation }
         | FeatureKind::Wedge {
             corner: _,
             length: _,

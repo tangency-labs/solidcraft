@@ -526,6 +526,10 @@ pub fn torus(_center: Vec3, _major: f64, _minor: f64) -> Result<Body> {
     refused("torus")
 }
 
+pub fn law_surface(_recipe: cad_geom::law::Recipe, _spans: [u16; 2]) -> Result<Body> {
+    refused("law_surface")
+}
+
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
 /// it. The neighbouring faces extend or trim to meet it.
 ///

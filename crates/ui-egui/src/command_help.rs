@@ -363,6 +363,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.fillet",
     "solid.finger_joint",
     "solid.hole",
+    "solid.law_surface",
     "solid.living_hinge",
     "solid.loft",
     "solid.mirror",

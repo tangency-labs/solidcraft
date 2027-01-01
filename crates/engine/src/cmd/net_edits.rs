@@ -42,8 +42,23 @@ use crate::{EngineError, Result, Session};
 const REBUILD_CONTRACT: TypedContract<RebuildParams> = TypedContract::new();
 const CONVERT_CONTRACT: TypedContract<ConvertParams> = TypedContract::new();
 const FROM_NET_CONTRACT: TypedContract<FromNetParams> = TypedContract::new();
+const LAW_PATCH_CONTRACT: TypedContract<crate::schema::net_edits::LawPatchParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
+    CommandSpec::new("surface.law_patch", "Law Patch", crate::checked!("surface.law_patch", law_patch))
+        .begins_edit()
+        .at("SURFACE", "CREATE")
+        .icon("surface_patch")
+        .contract(&LAW_PATCH_CONTRACT)
+        .output(output_schema_for::<crate::schema::net_edits::LawPatchResult>)
+        .params(concat!(
+            "law: {version: xyz.v1, coordinates: [x,y,z] expressions, tolerance_mm: positive number, u: [min,max], v: [min,max], ",
+            "parameters?: [{name,value,bounds:[min,max]}]} or {version: graph.v1, height: polynomial, u, v, parameters?}",
+            feature_common_doc!(),
+            ". Creates one open sheet in component mm. Use increasing ranges, +, -, *, parentheses, sin, cos (radians), ln, exp, ",
+            "and up to 16 bounded coefficients. XYZ checks a one-to-one projection and position error at up to 32 spans per axis. ",
+            "Graph uses (u,v,height) with polynomial degree at most three each way. Example height: 10+A*u*v."
+        )),
     CommandSpec::new("surface.from_net", "Surface from Net", crate::checked!("surface.from_net", from_net))
         .begins_edit()
         .icon("surface_fair")
@@ -439,6 +454,23 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = out.as_object_mut() {
         o.insert("body".into(), Value::String(model_name));
         o.insert("faces".into(), json(serde_json::to_value(faces))?);
+    }
+    Ok(out)
+}
+
+fn law_patch(s: &mut Session, p: &Value) -> Result<Value> {
+    let args: crate::schema::net_edits::LawPatchParams =
+        serde_json::from_value(p.clone()).map_err(|e| bad("surface.law_patch", e.to_string()))?;
+    let frame = match s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        Some(FeatureKind::LawPatch { frame, .. }) => *frame,
+        _ => solidcraft_doc::IDENTITY,
+    };
+    let mut out = add_feature_local(s, p, FeatureKind::LawPatch { law: args.law, frame })?;
+    let fit = out.get("feature").and_then(Value::as_u64)
+        .and_then(|id| s.model.result(id).and_then(|r| r.state.law_fit_report(id)));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("spans".into(), Value::from(fit.map_or(1, |r| r.spans)));
+        o.insert("position_bound_mm".into(), fit.map_or(Value::Null, |r| Value::from(r.position_bound_mm)));
     }
     Ok(out)
 }

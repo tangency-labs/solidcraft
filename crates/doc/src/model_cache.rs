@@ -3257,6 +3257,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
         | FeatureKind::SurfaceFromNet { .. }
+        | FeatureKind::LawPatch { .. }
         // Its flat sheets are planar patches (`kernel::patch_region`), sewn.
         | FeatureKind::SurfaceMidsurface { .. } => Some(Family::Make),
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {

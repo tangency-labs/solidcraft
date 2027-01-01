@@ -5474,6 +5474,7 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
         | FeatureKind::Cylinder { operation: Operation::NewBody, .. }
         | FeatureKind::Sphere { operation: Operation::NewBody, .. }
         | FeatureKind::Torus { operation: Operation::NewBody, .. }
+        | FeatureKind::LawSurface { operation: Operation::NewBody, .. }
         | FeatureKind::Cone { operation: Operation::NewBody, .. }
         | FeatureKind::Wedge { operation: Operation::NewBody, .. }
         | FeatureKind::Loft { operation: Operation::NewBody, .. }

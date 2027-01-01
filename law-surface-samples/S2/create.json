@@ -1,0 +1,24 @@
+{
+  "commands": [
+    {
+      "command": "solid.law_surface",
+      "params": {
+        "recipe": {
+          "radius": 25,
+          "amplitude": 6,
+          "k": 3,
+          "phase": 0.7853981633974483,
+          "family": "sphere.v1"
+        },
+        "center": [
+          0,
+          0,
+          0
+        ],
+        "name": "LawS2",
+        "body_name": "BodyS2",
+        "operation": "new"
+      }
+    }
+  ]
+}

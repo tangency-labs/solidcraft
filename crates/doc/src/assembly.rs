@@ -1161,6 +1161,9 @@ impl FeatureKind {
         }
         use crate::walk::Walk;
         self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+        if let FeatureKind::LawPatch { frame, .. } = self {
+            *frame = mat_mul(m, frame);
+        }
         // A given net's control points move with the frame, its weights stay: a B-spline surface
         // is invariant under an affine map of its points, so the face is the net's surface moved.
         if let FeatureKind::SurfaceFromNet { net } = self

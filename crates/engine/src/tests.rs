@@ -1773,6 +1773,36 @@ fn sound_volume(s: &Session, name: &str) -> f64 {
 mod threaded_rod_shell_saved;
 
 #[test]
+fn compiled_law_rebuilds_after_save_redefine_undo_and_redo() {
+    let mut session = Session::default();
+    let ring = |amplitude: f64| {
+        json!({"recipe":{"family":"torus.v1","major":30,"minor":10,"amplitude":amplitude,"n":7,"m":2,"phase":0},
+               "name":"Ripple","body_name":"Ring","spans":[96,64],"center":[10,0,0]})
+    };
+    run(&mut session, "solid.law_surface", ring(3.0));
+    let saved = session.doc.to_json();
+    assert!(saved.contains("torus.v1"));
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    // The cosine averages to zero and its square to one half over a complete turn.
+    let check = |s: &Session, amplitude: f64| {
+        let expected = 2.0 * PI * PI * 30.0 * (100.0 + amplitude * amplitude / 2.0);
+        assert!(rel(sound_volume(s, "Ring"), expected) < 0.001);
+        assert_eq!(s.world_state().unwrap().body("Ring").unwrap().body.face_count(), 16);
+    };
+    check(&s, 3.0);
+    let redefine = |a| json!({"feature":"Ripple","command":"solid.law_surface","params":ring(a)});
+    run(&mut s, "timeline.redefine", redefine(0.0));
+    check(&s, 0.0);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s, 3.0);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s, 0.0);
+    let before = s.doc.to_json();
+    assert!(s.execute("timeline.redefine", &redefine(10.0)).is_err());
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
 fn round_as_tall_as_a_disc_uses_up_its_wall() {
     // #190: a disc 13 in radius and 2 high, its top edge rounded by 2.
     let mut s = Session::default();

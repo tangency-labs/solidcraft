@@ -323,6 +323,13 @@ pub fn ruled_surface_noted(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Optio
     solidcraft_kernel_solidcore::ruled_surface_noted(body, at, r, handles)
 }
 
+/// Fit and sew a compiled surface using the same result family as other sewn spline bodies.
+pub fn law_surface(recipe: cad_geom::law::Recipe, spans: [u16; 2]) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    crate::held_kernel::only_solidcore(&[], OpKind::Loft.name())?;
+    solidcraft_kernel_solidcore::law_surface(recipe, spans)
+}
+
 /// [`solidcraft_kernel_solidcore::sew_touching_traced`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn sew_touching_traced(faces: &[FaceSpec]) -> Result<(Body, Option<Vec<usize>>)> {

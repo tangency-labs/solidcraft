@@ -1,0 +1,42 @@
+{
+  "commands": [
+    {
+      "command": "timeline.redefine",
+      "params": {
+        "feature": "LawT1",
+        "command": "solid.law_surface",
+        "params": {
+          "recipe": {
+            "major": 30,
+            "minor": 10,
+            "amplitude": 0,
+            "n": 7,
+            "m": 2,
+            "phase": 0,
+            "family": "torus.v1"
+          },
+          "center": [
+            0,
+            0,
+            0
+          ],
+          "name": "LawT1",
+          "body_name": "BodyT1",
+          "operation": "new"
+        }
+      }
+    },
+    {
+      "command": "edit.undo",
+      "params": {}
+    },
+    {
+      "command": "edit.redo",
+      "params": {}
+    },
+    {
+      "command": "edit.undo",
+      "params": {}
+    }
+  ]
+}

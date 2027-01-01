@@ -3028,6 +3028,11 @@ form_case!(primitive_box, "solid.box", ["ui.length", "ui.width", "ui.height", "O
 form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Operation"]);
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
 form_case!(torus, "solid.torus", ["ui.major_radius", "ui.minor_radius", "Operation"]);
+form_case!(
+    law_surface,
+    "solid.law_surface",
+    ["law.family", "law.major", "law.minor", "law.amplitude", "law.n", "law.m", "law.phase", "law.spans_u", "law.spans_v", "Operation"]
+);
 form_case!(cone, "solid.cone", ["ui.diameter", "ui.top_diameter", "ui.height", "Operation"]);
 form_case!(
     wedge,
@@ -3041,6 +3046,7 @@ form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
 form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
+form_case!(surface_law_patch, "surface.law_patch", ["x(u, v) [mm]", "y(u, v) [mm]", "z(u, v) [mm]", "Parameter", "Value", "Minimum", "Maximum"]);
 form_case!(surface_unstitch, "surface.unstitch", []);
 form_case!(surface_reverse, "surface.reverse_normal", []);
 form_case!(surface_offset, "surface.offset", ["Distance"]);

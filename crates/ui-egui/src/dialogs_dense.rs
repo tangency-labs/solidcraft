@@ -2823,7 +2823,20 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 enter |= coil_size_row(host, &mut d.extra, &length_default(&app.session, "20"));
             }
-            if *cmd == "solid.wedge" {
+            if *cmd == "solid.law_surface" {
+                if d.editing.is_none() {
+                    let prior = super::law::family(fields);
+                    let mut chosen = prior;
+                    let labels = ["ui.torus", "ui.sphere", "law.latitude"];
+                    render(host, [Field::choice("family", "law.family", &mut chosen, &labels)]);
+                    if chosen != prior {
+                        *fields = super::law::initial(chosen);
+                    }
+                }
+                for (key, value) in fields.iter_mut() {
+                    enter |= render(host, [Field::text(key, super::law::label(key), value, "")]);
+                }
+            } else if *cmd == "solid.wedge" {
                 let mut top_fields = Vec::new();
                 for (k, v) in fields.iter_mut() {
                     if matches!(*k, "top_x_min" | "top_x_max" | "top_z_min" | "top_z_max") {

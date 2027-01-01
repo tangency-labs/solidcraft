@@ -37,10 +37,14 @@ pub(crate) trait Walk {
 impl Walk for String {}
 impl Walk for std::sync::Arc<str> {}
 impl Walk for bool {}
+impl Walk for u16 {}
 impl Walk for u64 {}
 impl Walk for i8 {}
 impl Walk for f64 {}
 impl Walk for usize {}
+// Formula parameters are literal local dimensions and counts. The feature
+// walks its separate centre expression for placement and dependencies.
+impl Walk for cad_geom::law::Recipe {}
 impl Walk for cad_values::Region2 {}
 impl Walk for crate::PatternAddress {
     fn walk_refs<'a>(&'a self, visit: &mut dyn FnMut(RefItem<'a>)) {
@@ -186,6 +190,8 @@ impl Walk for crate::document::NetContinuity {}
 // A given net is data, not expressions, references or picks; a frame change maps its points
 // (`FeatureKind::transform_geometry`).
 impl Walk for crate::document::SharedNet {}
+// Local law symbols are independent of design parameters.
+impl Walk for crate::document::LawPatchSpec {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}

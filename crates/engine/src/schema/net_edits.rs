@@ -575,6 +575,43 @@ impl JsonSchema for GivenNetParam {
     }
 }
 
+fn law_patch_schema(_: &mut SchemaGenerator) -> Schema {
+    let pair = json!({"type":"array","minItems":2,"maxItems":2,"items":{"type":"number"}});
+    let expression = json!({"type":"string","minLength":1,"maxLength":1024});
+    let parameters = json!({"type":"array","maxItems":16,"items":{
+        "type":"object","additionalProperties":false,"required":["name","value","bounds"],
+        "properties":{"name":{"type":"string","minLength":1,"maxLength":1024},"value":{"type":"number"},"bounds":pair}
+    }});
+    json_schema!({"oneOf":[
+        {"type":"object","additionalProperties":false,"required":["version","u","v","height"],
+         "properties":{"version":{"const":"graph.v1"},"u":pair,"v":pair,"height":expression,"parameters":parameters}},
+        {"type":"object","additionalProperties":false,"required":["version","u","v","coordinates","tolerance_mm"],
+         "properties":{"version":{"const":"xyz.v1"},"u":pair,"v":pair,"parameters":parameters,
+            "coordinates":{"type":"array","minItems":3,"maxItems":3,"items":expression},
+            "tolerance_mm":{"type":"number","exclusiveMinimum":0}}}
+    ]})
+}
+
+/// Make an editable sheet from a bounded height or three coordinate expressions.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LawPatchParams {
+    #[schemars(schema_with = "law_patch_schema")]
+    pub law: solidcraft_doc::LawPatchSpec,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// A graph has one span and no approximation estimate. For XYZ the bound applies
+/// to the fitted spline in the local frame before kernel construction.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LawPatchResult {
+    #[serde(flatten)]
+    pub feature: FeatureResult,
+    pub spans: u16,
+    pub position_bound_mm: Option<f64>,
+}
+
 /// Make a sheet of one face on a B-spline surface given as data: its control points, degrees,
 /// knots and weights. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]

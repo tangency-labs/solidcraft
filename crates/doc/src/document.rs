@@ -2065,6 +2065,16 @@ pub enum FeatureKind {
         #[serde(default)]
         operation: Operation,
     },
+    /// A versioned compiled formula. Rebuild its fitted faces from the recipe and span counts.
+    LawSurface {
+        #[serde(with = "point_expr")]
+        #[walk(placement)]
+        center: PointExpr,
+        recipe: cad_geom::law::Recipe,
+        spans: [u16; 2],
+        #[serde(default)]
+        operation: Operation,
+    },
     /// A cone or a truncated cone (#5641): the base circle's centre `base`, its `radius`, the
     /// radius of the top circle `height` along `axis` (`top_radius`, 0 for a full cone).
     Cone {
@@ -5141,6 +5151,12 @@ pub enum FeatureKind {
     SurfaceFromNet {
         net: SharedNet,
     },
+    /// One bounded law sheet in component coordinates. The frame follows assembly
+    /// changes without rewriting the equation or baking its current control points.
+    LawPatch {
+        law: LawPatchSpec,
+        frame: crate::Mat,
+    },
     /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
     /// surface displaced by `field`, an offset field over the face's normalised parameter box,
     /// added again every time the design is evaluated, so an upstream change to the face carries
@@ -5737,6 +5753,47 @@ pub struct NetData {
     pub control_points: Vec<Vec<Vec3>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// One local, bounded coefficient. Its name is case sensitive.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LawPatchParameter {
+    pub name: String,
+    pub value: f64,
+    pub bounds: [f64; 2],
+}
+
+/// Resolution and error bound of the local spline before placement and topology.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LawFitReport {
+    pub spans: u16,
+    pub position_bound_mm: f64,
+}
+
+/// A bounded surface in mm. The version fixes the expression language and fit policy.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "version", deny_unknown_fields)]
+pub enum LawPatchSpec {
+    /// A single polynomial graph (u, v, height).
+    #[serde(rename = "graph.v1")]
+    GraphV1 {
+        u: [f64; 2],
+        v: [f64; 2],
+        height: String,
+        #[serde(default)]
+        parameters: Vec<LawPatchParameter>,
+    },
+    /// An open chart with three independent equations and a positive position tolerance.
+    #[serde(rename = "xyz.v1")]
+    XyzV1 {
+        u: [f64; 2],
+        v: [f64; 2],
+        coordinates: [String; 3],
+        tolerance_mm: f64,
+        #[serde(default)]
+        parameters: Vec<LawPatchParameter>,
+    },
 }
 
 /// A net's full knot vectors along u and v.
@@ -7274,6 +7331,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "CylinderFeature",
             FeatureKind::Sphere { .. } => "SphereFeature",
             FeatureKind::Torus { .. } => "TorusFeature",
+            FeatureKind::LawSurface { .. } => "LawSurfaceFeature",
             FeatureKind::Cone { .. } => "ConeFeature",
             FeatureKind::Wedge { .. } => "WedgeFeature",
             FeatureKind::Combine { .. } => "CombineFeature",
@@ -7361,6 +7419,7 @@ impl FeatureKind {
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
             FeatureKind::SurfaceConvertToNurbs { .. } => "ConvertToNurbsFeature",
             FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
+            FeatureKind::LawPatch { .. } => "LawPatchFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
@@ -7400,6 +7459,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => "cylinder",
             FeatureKind::Sphere { .. } => "sphere",
             FeatureKind::Torus { .. } => "torus",
+            FeatureKind::LawSurface { .. } => "law_surface",
             FeatureKind::Cone { .. } => "cone",
             FeatureKind::Wedge { .. } => "wedge",
             FeatureKind::Combine { .. } => "combine",
@@ -7489,6 +7549,7 @@ impl FeatureKind {
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
             FeatureKind::SurfaceConvertToNurbs { .. } => "surface_convert_to_nurbs",
             FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
+            FeatureKind::LawPatch { .. } => "law_patch",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
@@ -7653,6 +7714,7 @@ impl FeatureKind {
             FeatureKind::Cylinder { .. } => DefaultFeatureKind::Cylinder,
             FeatureKind::Sphere { .. } => DefaultFeatureKind::Sphere,
             FeatureKind::Torus { .. } => DefaultFeatureKind::Torus,
+            FeatureKind::LawSurface { .. } => DefaultFeatureKind::LawSurface,
             FeatureKind::Cone { .. } => DefaultFeatureKind::Cone,
             FeatureKind::Wedge { .. } => DefaultFeatureKind::Wedge,
             FeatureKind::Combine { .. } => DefaultFeatureKind::Combine,
@@ -7740,6 +7802,7 @@ impl FeatureKind {
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
             FeatureKind::SurfaceConvertToNurbs { .. } => DefaultFeatureKind::ConvertToNurbs,
             FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
+            FeatureKind::LawPatch { .. } => DefaultFeatureKind::LawPatch,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
@@ -7928,6 +7991,7 @@ define_default_feature_kinds!(
     Cylinder => ("Cylinder", "feature_name.Cylinder", Some("ui.cylinder")),
     Sphere => ("Sphere", "feature_name.Sphere", Some("ui.sphere")),
     Torus => ("Torus", "feature_name.Torus", Some("ui.torus")),
+    LawSurface => ("Law Surface", "feature_name.LawSurface", None),
     Cone => ("Cone", "feature_name.Cone", Some("ui.cone")),
     Wedge => ("Wedge", "feature_name.Wedge", Some("ui.wedge")),
     Combine => ("Combine", "feature_name.Combine", Some("ui.combine")),
@@ -8015,6 +8079,7 @@ define_default_feature_kinds!(
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
     ConvertToNurbs => ("ConvertToNurbs", "feature_name.ConvertToNurbs", Some("cmd.surface_convert_to_nurbs")),
     NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
+    LawPatch => ("LawPatch", "feature_name.LawPatch", Some("cmd.surface.law_patch")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),

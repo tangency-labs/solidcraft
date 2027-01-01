@@ -67,6 +67,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::Cylinder { operation, .. }
         | FeatureKind::Sphere { operation, .. }
         | FeatureKind::Torus { operation, .. }
+        | FeatureKind::LawSurface { operation, .. }
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. }
         | FeatureKind::Extrude { operation, .. }
@@ -849,6 +850,7 @@ pub(super) fn prepare_brought_feature(
             | FeatureKind::Cylinder { .. }
             | FeatureKind::Sphere { .. }
             | FeatureKind::Torus { .. }
+            | FeatureKind::LawSurface { .. }
             | FeatureKind::Cone { .. }
             | FeatureKind::Wedge { .. }
             | FeatureKind::Extrude { .. }

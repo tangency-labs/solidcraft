@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "cmd.solid.law_surface": "سطح بمعادلة",
+    "feature_name.LawSurface": "سطح بمعادلة"
+  },
+  "de": {
+    "cmd.solid.law_surface": "Formelfläche",
+    "feature_name.LawSurface": "Formelfläche"
+  },
+  "en": {
+    "cmd.solid.law_surface": "Law Surface",
+    "feature_name.LawSurface": "Law Surface"
+  },
+  "he": {
+    "cmd.solid.law_surface": "משטח לפי נוסחה",
+    "feature_name.LawSurface": "משטח לפי נוסחה"
+  },
+  "ja": {
+    "cmd.solid.law_surface": "数式曲面",
+    "feature_name.LawSurface": "数式曲面"
+  },
+  "ko": {
+    "cmd.solid.law_surface": "수식 곡면",
+    "feature_name.LawSurface": "수식 곡면"
+  },
+  "vi": {
+    "cmd.solid.law_surface": "Mặt theo công thức",
+    "feature_name.LawSurface": "Mặt theo công thức"
+  },
+  "zh": {
+    "cmd.solid.law_surface": "公式曲面",
+    "feature_name.LawSurface": "公式曲面"
+  }
+}

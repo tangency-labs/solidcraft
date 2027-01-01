@@ -20,6 +20,7 @@ impl FeatureKind {
                 | FeatureKind::Cylinder { operation: Operation::NewBody, .. }
                 | FeatureKind::Sphere { operation: Operation::NewBody, .. }
                 | FeatureKind::Torus { operation: Operation::NewBody, .. }
+                | FeatureKind::LawSurface { operation: Operation::NewBody, .. }
                 | FeatureKind::Cone { operation: Operation::NewBody, .. }
                 | FeatureKind::Wedge { operation: Operation::NewBody, .. }
                 | FeatureKind::Pipe { operation: Operation::NewBody, .. }

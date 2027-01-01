@@ -174,6 +174,8 @@ mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
 pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
+mod law;
+pub use law::law_surface;
 pub mod loft_blend;
 mod loft_centerline;
 #[cfg(test)]

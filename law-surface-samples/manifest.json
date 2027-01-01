@@ -1,0 +1,975 @@
+{
+  "cases": {
+    "T0": {
+      "volume_mm3": 59217.60811180107,
+      "exchange": {
+        "file": "T0",
+        "volume_mm3": 59217.60811180095,
+        "reference_mm3": 59217.62640653615,
+        "vertices": 16,
+        "max_edge_control_gap_mm": 1.7763568394002505e-15,
+        "max_sampled_normal_deg": 9.54166404439055e-15,
+        "edges": 32,
+        "faces": 16,
+        "spans": 6144,
+        "euler": 0,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "T0.stl",
+          "triangles": 29350,
+          "vertices": 14675,
+          "euler": 0,
+          "volume_mm3": 59115.59519575162,
+          "reference_mm3": 59217.62640653615,
+          "relative_error": 0.0017229871741915037,
+          "bounds_mm": [
+            [
+              -40.0,
+              40.0
+            ],
+            [
+              -40.0,
+              40.0
+            ],
+            [
+              -10.0,
+              10.0
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "T0.3mf",
+          "triangles": 29350,
+          "vertices": 14675,
+          "euler": 0,
+          "volume_mm3": 59115.59519086992,
+          "reference_mm3": 59217.62640653615,
+          "relative_error": 0.0017229872566281168,
+          "bounds_mm": [
+            [
+              -40.0,
+              40.0
+            ],
+            [
+              -40.0,
+              40.0
+            ],
+            [
+              -10.0,
+              10.0
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=16 shells=1 volume_mm3=59217.60811180107 faults=[]",
+          "step": "faces=16 shells=1 volume_mm3=59217.60811180107 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 29350,
+          "sampled": {
+            "vertex_mm": 5.58818002183159e-06,
+            "edge_midpoint_mm": 0.024949646621390542,
+            "centroid_mm": 0.02363157059129506
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 29350,
+          "sampled": {
+            "vertex_mm": 6.942484937155768e-06,
+            "edge_midpoint_mm": 0.02494989597916586,
+            "centroid_mm": 0.0236315815348771
+          }
+        }
+      }
+    },
+    "T1": {
+      "volume_mm3": 61881.97435257633,
+      "exchange": {
+        "file": "T1",
+        "volume_mm3": 61881.97435257629,
+        "reference_mm3": 61882.41959483027,
+        "vertices": 16,
+        "max_edge_control_gap_mm": 1.7763568394002505e-15,
+        "max_sampled_normal_deg": 5.703367338026464e-13,
+        "edges": 32,
+        "faces": 16,
+        "spans": 6144,
+        "euler": 0,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "T1.stl",
+          "triangles": 80350,
+          "vertices": 40175,
+          "euler": 0,
+          "volume_mm3": 61822.0200275769,
+          "reference_mm3": 61882.41959483027,
+          "relative_error": 0.0009760375830297763,
+          "bounds_mm": [
+            [
+              -40.31607437133789,
+              43.0
+            ],
+            [
+              -42.312103271484375,
+              42.307395935058594
+            ],
+            [
+              -13.0,
+              13.0
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "T1.3mf",
+          "triangles": 80350,
+          "vertices": 40175,
+          "euler": 0,
+          "volume_mm3": 61822.01997601297,
+          "reference_mm3": 61882.41959483027,
+          "relative_error": 0.0009760384162863511,
+          "bounds_mm": [
+            [
+              -40.316074,
+              43.0
+            ],
+            [
+              -42.312103,
+              42.307396
+            ],
+            [
+              -13.0,
+              13.0
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=16 shells=1 volume_mm3=61881.97435257633 faults=[]",
+          "step": "faces=16 shells=1 volume_mm3=61881.97435257633 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 80350,
+          "sampled": {
+            "vertex_mm": 0.0004165368975526107,
+            "edge_midpoint_mm": 0.03169504791154333,
+            "centroid_mm": 0.02747934396712104
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 80350,
+          "sampled": {
+            "vertex_mm": 0.00041660209410165905,
+            "edge_midpoint_mm": 0.031695054979163834,
+            "centroid_mm": 0.02747925620203473
+          }
+        }
+      }
+    },
+    "T2": {
+      "volume_mm3": 71223.30933212885,
+      "exchange": {
+        "file": "T2",
+        "volume_mm3": 71223.30933212879,
+        "reference_mm3": 71224.00016046135,
+        "vertices": 16,
+        "max_edge_control_gap_mm": 1.7763568394002505e-15,
+        "max_sampled_normal_deg": 4.665885642061713e-13,
+        "edges": 32,
+        "faces": 16,
+        "spans": 6144,
+        "euler": 0,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "T2.stl",
+          "triangles": 105768,
+          "vertices": 52884,
+          "euler": 0,
+          "volume_mm3": 71150.44181692446,
+          "reference_mm3": 71224.00016046135,
+          "relative_error": 0.0010327746738623134,
+          "bounds_mm": [
+            [
+              -45.268306732177734,
+              47.406883239746094
+            ],
+            [
+              -47.1201057434082,
+              46.05072784423828
+            ],
+            [
+              -13.499932289123535,
+              13.499791145324707
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "T2.3mf",
+          "triangles": 105768,
+          "vertices": 52884,
+          "euler": 0,
+          "volume_mm3": 71150.44181823543,
+          "reference_mm3": 71224.00016046135,
+          "relative_error": 0.0010327746554560369,
+          "bounds_mm": [
+            [
+              -45.268307,
+              47.406883
+            ],
+            [
+              -47.120106,
+              46.050728
+            ],
+            [
+              -13.499932,
+              13.499791
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=16 shells=1 volume_mm3=71223.30933212885 faults=[]",
+          "step": "faces=16 shells=1 volume_mm3=71223.30933212885 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 105768,
+          "sampled": {
+            "vertex_mm": 0.00024806310683533894,
+            "edge_midpoint_mm": 0.036219950070804696,
+            "centroid_mm": 0.029611524009561282
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 105768,
+          "sampled": {
+            "vertex_mm": 0.00024852255756790953,
+            "edge_midpoint_mm": 0.036220198115984426,
+            "centroid_mm": 0.029611816601413623
+          }
+        }
+      }
+    },
+    "T3": {
+      "volume_mm3": 61881.974352576355,
+      "exchange": {
+        "file": "T3",
+        "volume_mm3": 61881.97435257629,
+        "reference_mm3": 61882.41959483027,
+        "vertices": 16,
+        "max_edge_control_gap_mm": 1.7763568394002505e-15,
+        "max_sampled_normal_deg": 5.703367338026464e-13,
+        "edges": 32,
+        "faces": 16,
+        "spans": 6144,
+        "euler": 0,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "T3.stl",
+          "triangles": 81296,
+          "vertices": 40648,
+          "euler": 0,
+          "volume_mm3": 61821.77977360782,
+          "reference_mm3": 61882.41959483027,
+          "relative_error": 0.0009799200099073202,
+          "bounds_mm": [
+            [
+              -40.31745147705078,
+              43.0
+            ],
+            [
+              -42.31106185913086,
+              42.31116485595703
+            ],
+            [
+              -13.0,
+              13.0
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "T3.3mf",
+          "triangles": 81296,
+          "vertices": 40648,
+          "euler": 0,
+          "volume_mm3": 61821.77972814859,
+          "reference_mm3": 61882.41959483027,
+          "relative_error": 0.000979920744513807,
+          "bounds_mm": [
+            [
+              -40.31745,
+              43.0
+            ],
+            [
+              -42.31106,
+              42.311165
+            ],
+            [
+              -13.0,
+              13.0
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=16 shells=1 volume_mm3=61881.974352576355 faults=[]",
+          "step": "faces=16 shells=1 volume_mm3=61881.974352576355 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 81296,
+          "sampled": {
+            "vertex_mm": 0.0004171597960058726,
+            "edge_midpoint_mm": 0.030707005662113207,
+            "centroid_mm": 0.027685801443416702
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 81296,
+          "sampled": {
+            "vertex_mm": 0.0004179201322127568,
+            "edge_midpoint_mm": 0.03070712963935407,
+            "centroid_mm": 0.027685798554777596
+          }
+        }
+      }
+    },
+    "S0": {
+      "volume_mm3": 65449.829143461684,
+      "exchange": {
+        "file": "S0",
+        "volume_mm3": 65449.82914346163,
+        "reference_mm3": 65449.84694978735,
+        "vertices": 8,
+        "max_edge_control_gap_mm": 0.0,
+        "max_sampled_normal_deg": 0.00012157732321044452,
+        "edges": 12,
+        "faces": 6,
+        "spans": 6144,
+        "euler": 2,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "S0.stl",
+          "triangles": 16728,
+          "vertices": 8366,
+          "euler": 2,
+          "volume_mm3": 65388.62407958936,
+          "reference_mm3": 65449.84694978735,
+          "relative_error": 0.0009354165525392588,
+          "bounds_mm": [
+            [
+              -24.991132736206055,
+              24.991132736206055
+            ],
+            [
+              -24.991132736206055,
+              24.991132736206055
+            ],
+            [
+              -24.991132736206055,
+              24.991132736206055
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "S0.3mf",
+          "triangles": 16728,
+          "vertices": 8366,
+          "euler": 2,
+          "volume_mm3": 65388.62398759048,
+          "reference_mm3": 65449.84694978735,
+          "relative_error": 0.0009354179581786415,
+          "bounds_mm": [
+            [
+              -24.991133,
+              24.991133
+            ],
+            [
+              -24.991133,
+              24.991133
+            ],
+            [
+              -24.991133,
+              24.991133
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=6 shells=1 volume_mm3=65449.829143461684 faults=[]",
+          "step": "faces=6 shells=1 volume_mm3=65449.829143461684 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 16728,
+          "sampled": {
+            "vertex_mm": 1.4420714240515053e-05,
+            "edge_midpoint_mm": 0.024283592201776116,
+            "centroid_mm": 0.023243104171260853
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 16728,
+          "sampled": {
+            "vertex_mm": 1.448497178913044e-05,
+            "edge_midpoint_mm": 0.02428348670706626,
+            "centroid_mm": 0.023242853567779775
+          }
+        }
+      }
+    },
+    "S1": {
+      "volume_mm3": 66900.41595618545,
+      "exchange": {
+        "file": "S1",
+        "volume_mm3": 66900.4159561854,
+        "reference_mm3": 66900.51022417225,
+        "vertices": 8,
+        "max_edge_control_gap_mm": 0.0,
+        "max_sampled_normal_deg": 0.0016555954824581751,
+        "edges": 12,
+        "faces": 6,
+        "spans": 6144,
+        "euler": 2,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "S1.stl",
+          "triangles": 21498,
+          "vertices": 10751,
+          "euler": 2,
+          "volume_mm3": 66848.07198495789,
+          "reference_mm3": 66900.51022417225,
+          "relative_error": 0.0007838242046084298,
+          "bounds_mm": [
+            [
+              -25.45478630065918,
+              29.992877960205078
+            ],
+            [
+              -28.806455612182617,
+              28.81494903564453
+            ],
+            [
+              -24.990114212036133,
+              24.990114212036133
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "S1.3mf",
+          "triangles": 21498,
+          "vertices": 10751,
+          "euler": 2,
+          "volume_mm3": 66848.07198180167,
+          "reference_mm3": 66900.51022417225,
+          "relative_error": 0.000783824251786247,
+          "bounds_mm": [
+            [
+              -25.454786,
+              29.992878
+            ],
+            [
+              -28.806456,
+              28.814949
+            ],
+            [
+              -24.990114,
+              24.990114
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=6 shells=1 volume_mm3=66900.41595618545 faults=[]",
+          "step": "faces=6 shells=1 volume_mm3=66900.41595618545 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 21498,
+          "sampled": {
+            "vertex_mm": 0.0002373599882261601,
+            "edge_midpoint_mm": 0.029155470860636967,
+            "centroid_mm": 0.02959122075080245
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 21498,
+          "sampled": {
+            "vertex_mm": 0.00023773514124059147,
+            "edge_midpoint_mm": 0.029155561619074177,
+            "centroid_mm": 0.029591327410425805
+          }
+        }
+      }
+    },
+    "S2": {
+      "volume_mm3": 68034.88586118554,
+      "exchange": {
+        "file": "S2",
+        "volume_mm3": 68034.88586118547,
+        "reference_mm3": 68034.92890474125,
+        "vertices": 8,
+        "max_edge_control_gap_mm": 0.0,
+        "max_sampled_normal_deg": 0.0006993763736843597,
+        "edges": 12,
+        "faces": 6,
+        "spans": 6144,
+        "euler": 2,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "S2.stl",
+          "triangles": 17518,
+          "vertices": 8761,
+          "euler": 2,
+          "volume_mm3": 67970.37332884101,
+          "reference_mm3": 68034.92890474125,
+          "relative_error": 0.0009488593129952649,
+          "bounds_mm": [
+            [
+              -25.414161682128906,
+              30.327884674072266
+            ],
+            [
+              -25.410795211791992,
+              30.323089599609375
+            ],
+            [
+              -24.99043846130371,
+              24.990488052368164
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "S2.3mf",
+          "triangles": 17518,
+          "vertices": 8761,
+          "euler": 2,
+          "volume_mm3": 67970.37328145407,
+          "reference_mm3": 68034.92890474125,
+          "relative_error": 0.0009488600095042266,
+          "bounds_mm": [
+            [
+              -25.414162,
+              30.327885
+            ],
+            [
+              -25.410795,
+              30.32309
+            ],
+            [
+              -24.990438,
+              24.990488
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=6 shells=1 volume_mm3=68034.88586118554 faults=[]",
+          "step": "faces=6 shells=1 volume_mm3=68034.88586118554 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 17518,
+          "sampled": {
+            "vertex_mm": 7.103780659178938e-05,
+            "edge_midpoint_mm": 0.02516508169190601,
+            "centroid_mm": 0.027839142301896658
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 17518,
+          "sampled": {
+            "vertex_mm": 7.113959805593595e-05,
+            "edge_midpoint_mm": 0.02516500082022688,
+            "centroid_mm": 0.02783930687557401
+          }
+        }
+      }
+    },
+    "S3": {
+      "volume_mm3": 66202.41847812611,
+      "exchange": {
+        "file": "S3",
+        "volume_mm3": 66202.41847812613,
+        "reference_mm3": 66202.66898423375,
+        "vertices": 8,
+        "max_edge_control_gap_mm": 0.0,
+        "max_sampled_normal_deg": 0.002816871306075905,
+        "edges": 12,
+        "faces": 6,
+        "spans": 6144,
+        "euler": 2,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "S3.stl",
+          "triangles": 30288,
+          "vertices": 15146,
+          "euler": 2,
+          "volume_mm3": 66157.12463570462,
+          "reference_mm3": 66202.66898423375,
+          "relative_error": 0.0006879533594027487,
+          "bounds_mm": [
+            [
+              -28.998416900634766,
+              28.998416900634766
+            ],
+            [
+              -28.998416900634766,
+              28.998416900634766
+            ],
+            [
+              -24.98710823059082,
+              24.98710823059082
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "S3.3mf",
+          "triangles": 30288,
+          "vertices": 15146,
+          "euler": 2,
+          "volume_mm3": 66157.124581532,
+          "reference_mm3": 66202.66898423375,
+          "relative_error": 0.0006879541776872999,
+          "bounds_mm": [
+            [
+              -28.998417,
+              28.998417
+            ],
+            [
+              -28.998417,
+              28.998417
+            ],
+            [
+              -24.987108,
+              24.987108
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=6 shells=1 volume_mm3=66202.41847812611 faults=[]",
+          "step": "faces=6 shells=1 volume_mm3=66202.41847812611 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 30288,
+          "sampled": {
+            "vertex_mm": 0.000829136694076027,
+            "edge_midpoint_mm": 0.03287584477711647,
+            "centroid_mm": 0.032556348306449934
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 30288,
+          "sampled": {
+            "vertex_mm": 0.0008290110195510181,
+            "edge_midpoint_mm": 0.032876051926823635,
+            "centroid_mm": 0.0325563435863252
+          }
+        }
+      }
+    },
+    "S4": {
+      "volume_mm3": 67641.29853639803,
+      "exchange": {
+        "file": "S4",
+        "volume_mm3": 67641.29853639794,
+        "reference_mm3": 67641.87796607669,
+        "vertices": 8,
+        "max_edge_control_gap_mm": 0.0,
+        "max_sampled_normal_deg": 0.021904918089007283,
+        "edges": 12,
+        "faces": 6,
+        "spans": 6144,
+        "euler": 2,
+        "max_iges_control_delta_mm": 0.0,
+        "max_step_control_delta_mm": 0.0,
+        "step_schema": "AP242",
+        "stl": {
+          "file": "S4.stl",
+          "triangles": 50758,
+          "vertices": 25381,
+          "euler": 2,
+          "volume_mm3": 67606.46756924971,
+          "reference_mm3": 67641.87796607669,
+          "relative_error": 0.0005234981329870214,
+          "bounds_mm": [
+            [
+              -28.10627555847168,
+              32.998680114746094
+            ],
+            [
+              -31.719953536987305,
+              31.726839065551758
+            ],
+            [
+              -24.999135971069336,
+              24.999135971069336
+            ]
+          ]
+        },
+        "3mf": {
+          "file": "S4.3mf",
+          "triangles": 50758,
+          "vertices": 25381,
+          "euler": 2,
+          "volume_mm3": 67606.4675560738,
+          "reference_mm3": 67641.87796607669,
+          "relative_error": 0.0005234983277763172,
+          "bounds_mm": [
+            [
+              -28.106276,
+              32.99868
+            ],
+            [
+              -31.719954,
+              31.72684
+            ],
+            [
+              -24.999136,
+              24.999136
+            ]
+          ]
+        },
+        "fresh_imports": {
+          "igs": "faces=6 shells=1 volume_mm3=67641.29853639803 faults=[]",
+          "step": "faces=6 shells=1 volume_mm3=67641.29853639803 faults=[]"
+        }
+      },
+      "print_checks": {
+        "stl": {
+          "radial_degree": 1,
+          "positive_triangles": 50758,
+          "sampled": {
+            "vertex_mm": 0.001672233887923369,
+            "edge_midpoint_mm": 0.037435169318051464,
+            "centroid_mm": 0.032107610225697414
+          }
+        },
+        "3mf": {
+          "radial_degree": 1,
+          "positive_triangles": 50758,
+          "sampled": {
+            "vertex_mm": 0.0016719240370548505,
+            "edge_midpoint_mm": 0.03743489604789829,
+            "centroid_mm": 0.03210764030724533
+          }
+        }
+      }
+    }
+  },
+  "sha256": {
+    "index.html": "385aee6568c114144a1d73d6a20dc809ddd8c9eec64b7bdd74e8e4fbb27b01ae",
+    "Showcase/Showcase.sc": "62dff8c306866bffdabc8a399fef7624f070e5564356a022d7805966dc3b3dd3",
+    "Showcase/pair.json": "0d50c2606ab3666e48ab3ec8d88ec38269660bbc744e2baec8e7fe5c863e92a3",
+    "Showcase/pair-reopened.json": "f66e8e1469b1a76a26505657374b792b4dbb39232a539b3c8c239c30ed947033",
+    "T0/T0.sc": "e120bdf4e764fec31299a06c357cf4a5b703011db790e626fc31fee297fcdb4d",
+    "T0/T0.step": "451184011168f648d2d3cbd8d2e95f04b85b72847c90eb56429c94add22eb807",
+    "T0/T0.igs": "3fbf0247c07aebc3d1ff15b0b1226b1c5555561ed966471616fbcc5b47e6189b",
+    "T0/T0.3mf": "ec3488cef581f172ab0a4b44dbb88fc467fd9fe02b13bbab4b0d10d571771450",
+    "T0/T0.stl": "faddd7b48832f88dcba211f525c2469d63da16cda43496ce669fcf25aab41870",
+    "T0/T0.iso.png": "cde60a497e15345fda3a1c198df5846cba03db728145e45768cf22bab590f0fd",
+    "T0/T0.top.png": "4e0f57362cb61bb85412e2d0c0cb4457e74010e65b0083b0411aa91b3d23bcd6",
+    "T0/T0.section.png": "14b0350a1b38e7e8b3e33fc224c4884009b670e123f192bbe7de2820a2e92152",
+    "T0/T0.metrics.json": "7d5fd02b708fa7354542d3a8d6ae840f4c7f5723ac44b3f5f011ee9051a4ec8e",
+    "T0/T0.recipe.json": "217da8054f50599db59fb4981961dd02c5681498be397ecf29ce324de4e4c796",
+    "T0/edit.json": "74b10663b65fff8232d5cb6ae340c0d4c3c9492b330c53f3de2429551e1211b5",
+    "T0/radial.json": "5160d832a68fff4d24d9e51d0135df42fa3d2b4a41e42258f526f67015fb684c",
+    "T0/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "T0/created.json": "0d9dbdb10e3e5aa76a3df738ded82bb1b7a58381df266ca48c2e5618502d67b4",
+    "T0/reopened.json": "0d9dbdb10e3e5aa76a3df738ded82bb1b7a58381df266ca48c2e5618502d67b4",
+    "T0/edited.json": "48367105ba4c8665f8b545255de7115018f6e8bbd98f1f9052a058a5c18e1655",
+    "T0/undone.json": "0d9dbdb10e3e5aa76a3df738ded82bb1b7a58381df266ca48c2e5618502d67b4",
+    "T0/redone.json": "48367105ba4c8665f8b545255de7115018f6e8bbd98f1f9052a058a5c18e1655",
+    "T0/restored.json": "0d9dbdb10e3e5aa76a3df738ded82bb1b7a58381df266ca48c2e5618502d67b4",
+    "T1/T1.sc": "60144f032fbccbc509ce807bd2e8f7fc673daf9317ac907af7c6724dec228ecc",
+    "T1/T1.step": "f0034f1a49691ff0f72cad0f5e5697eac14e2512985f270fbeb7c2974ffba9ef",
+    "T1/T1.igs": "8fdcba84e14a8fb7f69d7df36b88c5f76074902f50197ebc56d6ff60904c7204",
+    "T1/T1.3mf": "8cba21cb3a292f3942323c652d572244c8623c8f47f65de8a8d7263112ece524",
+    "T1/T1.stl": "ca0db61566ae556ccbebeb4f54cbe8ab91fc02595817142080b23e1da051f52e",
+    "T1/T1.iso.png": "e36e7a1e5036c4f1d67be1f69c982dbcecbb12443145d7b19e9ef15829ab32cf",
+    "T1/T1.top.png": "73393b5a4625c0e71ba14ffc4358c9e451995ba62d91c16ecb294c73a7c70153",
+    "T1/T1.section.png": "bcbeb8c22997b64ad57c7bc711af316692cedbb075420deff63d1d393d31001f",
+    "T1/T1.metrics.json": "4ac08fd23af77a7db19dca20f9d81aff04ea112fc7596cee7996317e878e3e4d",
+    "T1/T1.recipe.json": "cc78fc5ca7a4c69b30360194a082b9910893d727006493e83ff81444828360e4",
+    "T1/edit.json": "8bba55a9f2dfb13b827166ac6262286b37728ea40fa43a78693ebd2c3a5bb244",
+    "T1/radial.json": "87a28b0ea545c3dff0fa4e67ef62a509d16a98b21ab70d5283dcb0d7c1ba5bdc",
+    "T1/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "T1/created.json": "0d92beba0331195a117c8d30ff0cf623ce8d993243f6b086173ebac3daa3b6d5",
+    "T1/reopened.json": "0d92beba0331195a117c8d30ff0cf623ce8d993243f6b086173ebac3daa3b6d5",
+    "T1/edited.json": "1567cba34fbf6239795b665a5c134d7476f7b2d91df2f419e32dacad9422fc33",
+    "T1/undone.json": "0d92beba0331195a117c8d30ff0cf623ce8d993243f6b086173ebac3daa3b6d5",
+    "T1/redone.json": "1567cba34fbf6239795b665a5c134d7476f7b2d91df2f419e32dacad9422fc33",
+    "T1/restored.json": "0d92beba0331195a117c8d30ff0cf623ce8d993243f6b086173ebac3daa3b6d5",
+    "T2/T2.sc": "93fb911a88283240d651639e2638194157448cf16c7f48df1c352e246c1c58b7",
+    "T2/T2.step": "8f32fbdc5b6f3c97c3ce898d7d1179166e69d9ba2773f3a25e945b04e4bf1a9a",
+    "T2/T2.igs": "730c745fa63f29f4606857f6c09a970bfdbbdcecff17e2812851ffd6848228db",
+    "T2/T2.3mf": "89aaa948c6bd10632e8e54ea8616b5f734541a51054f897e03d9c3e9a7ef048c",
+    "T2/T2.stl": "c0d5cf2789369e02f738830970c4576e5a34099261bc2baf7dddb7eb6693038e",
+    "T2/T2.iso.png": "394853cc71c47e062632cd74fc91a34ea10984bc51a99bcd8bfba580cac5fc2a",
+    "T2/T2.top.png": "32dbbbcaf5a0364b73a28247361f7640884ac14dfc91f51f393343c3bf1d515b",
+    "T2/T2.section.png": "6ca6bbf57d3312890843c474022d9189a36e4216eacc8570ff8648b1453bc42e",
+    "T2/T2.metrics.json": "2aa908c71e130fe56e9ddbcafa2e004978e005ba4683e7c52d835b5181570c33",
+    "T2/T2.recipe.json": "634bd20523ed79c7123da298f4926d653e164e6f65389e4762513ac6f28da08f",
+    "T2/edit.json": "21a785a57bbc75314d63b448455e19c4542bd32961e12b4efd9446e7daa9779e",
+    "T2/radial.json": "960c65c922bf8f7f96d95c602acf9fbe09e805c6fc3ac64d46b421bf7896b0b4",
+    "T2/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "T2/created.json": "02c431288fd3fbfb121c862e97b7d9843c0b301e2a9d06ca53327a2f6c3c34c7",
+    "T2/reopened.json": "02c431288fd3fbfb121c862e97b7d9843c0b301e2a9d06ca53327a2f6c3c34c7",
+    "T2/edited.json": "1fdeac970c4a82093dac42475c4d1e50b29ebdf250f45db3765d177cabcc7403",
+    "T2/undone.json": "02c431288fd3fbfb121c862e97b7d9843c0b301e2a9d06ca53327a2f6c3c34c7",
+    "T2/redone.json": "1fdeac970c4a82093dac42475c4d1e50b29ebdf250f45db3765d177cabcc7403",
+    "T2/restored.json": "02c431288fd3fbfb121c862e97b7d9843c0b301e2a9d06ca53327a2f6c3c34c7",
+    "T3/T3.sc": "8d6be03b821e70749605d44e4bdb8674cba2c383109b8bfffa6b82a0166a3597",
+    "T3/T3.step": "bc458cd0fbf29d910c2ede106aebec8387dce126a270528c04c343198762a48e",
+    "T3/T3.igs": "0ad7a51ff9d37070ab95bfe87e3259c93b6fba4028c1de982788b759abb46817",
+    "T3/T3.3mf": "abe7c7c114db821b8feeff68174b13aea474bef8822904f4e0a9248bb11e8e43",
+    "T3/T3.stl": "a73aa999281a891ffc06ffbe06ffc259dacb9eeb584853aaa245a89af6d0e262",
+    "T3/T3.iso.png": "a268f6e46c9c69dc9bf049b2e429d013e828a22cf57df6ebd955d793ba756cdf",
+    "T3/T3.top.png": "f34cd3fc28c882b40fde764d9ddbafff5a45d22c1b3310046790891d41647c46",
+    "T3/T3.section.png": "ce35db579f785b6d83794be5574450be90cee995ae0e6cc7594284e1b447d4d2",
+    "T3/T3.metrics.json": "d8e15e6d9c89f5f4039630c97f6a58c97c8687e13c7335eccbc2ef0f5a30cabd",
+    "T3/T3.recipe.json": "e13dc57467fcda8d2a968d512eb4500ca8b4e12f74699ae5acdc214ae6b1d596",
+    "T3/edit.json": "df28af89bdaa4ce40271e332524f2b2458f8f0a64b1787bc2f40fc2fbb8dd127",
+    "T3/radial.json": "a0091c6714fbeedd04e2db1da50b8b6929e12fb4164613f2afe97eb591bfefdf",
+    "T3/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "T3/created.json": "169d7ad468b46655c3bbf2da15219a720f3e2d01a2559d4d1eb0fdcb4c0424bf",
+    "T3/reopened.json": "169d7ad468b46655c3bbf2da15219a720f3e2d01a2559d4d1eb0fdcb4c0424bf",
+    "T3/edited.json": "53fba334d140d632afe14ddb19b997628fdc880731d44bfdfaebf18eb407f20a",
+    "T3/undone.json": "169d7ad468b46655c3bbf2da15219a720f3e2d01a2559d4d1eb0fdcb4c0424bf",
+    "T3/redone.json": "53fba334d140d632afe14ddb19b997628fdc880731d44bfdfaebf18eb407f20a",
+    "T3/restored.json": "169d7ad468b46655c3bbf2da15219a720f3e2d01a2559d4d1eb0fdcb4c0424bf",
+    "S0/S0.sc": "88ff259cf47eff98a242a31c2e11464551a80feaaea2fc83ea1e381eb8ba7c71",
+    "S0/S0.step": "102d334bace78cc9655d6110ae1250255a0b16ff94a517a212160f40ba81bd2b",
+    "S0/S0.igs": "1a2dc6033d6147d1ba2cd1845b34fb0e08ec4c88a57ba0a0d98f277635e24d89",
+    "S0/S0.3mf": "7b93f6cdf01dee4bdc64857bd1f6e4e42dc1dfbccc6903e22a88b92edf106d47",
+    "S0/S0.stl": "3e05f3789e0901390b93980f7973af9fa4b66de0e2a31b1e1e4b4aac98596e9c",
+    "S0/S0.iso.png": "246e2c44c5c024c5c8a5524eed409517977ef9e963de5e2b1c12d17c81f99c6f",
+    "S0/S0.top.png": "c217a679d6224fc4287bc892d36af49f71cd3f3a3a91ef64e48e1a4b3257d59c",
+    "S0/S0.section.png": "49ac046eccc2f90ac036c7e2c534fe7e8f14cc932b8a6371b908385a0ba36901",
+    "S0/S0.metrics.json": "413f17e059cf188cc8fe10f7dd933648691630b2a9cfef48bc7aee84405b942f",
+    "S0/S0.recipe.json": "07f2f4999bf76bad8642bc1ca5f99b1aa3a27bddcec7fbe3fa92c180bdab4d33",
+    "S0/edit.json": "99df20209c6692aa37b0033a852ca53b662b575fd03fc46e16531dd0e3526a46",
+    "S0/radial.json": "3187cee870e666f18736d26c6aa67621c053901e385d683ef6b071cfc21f740d",
+    "S0/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "S0/created.json": "bc46119a8bd72ce41bd6204361dad8ef25057312d1d42320a4ad8e8255564009",
+    "S0/reopened.json": "bc46119a8bd72ce41bd6204361dad8ef25057312d1d42320a4ad8e8255564009",
+    "S0/edited.json": "18c8cb1b45c944dc754fec6ddba02930f0605e456091ef93a6594a358c7eac2f",
+    "S0/undone.json": "bc46119a8bd72ce41bd6204361dad8ef25057312d1d42320a4ad8e8255564009",
+    "S0/redone.json": "18c8cb1b45c944dc754fec6ddba02930f0605e456091ef93a6594a358c7eac2f",
+    "S0/restored.json": "bc46119a8bd72ce41bd6204361dad8ef25057312d1d42320a4ad8e8255564009",
+    "S1/S1.sc": "15b8f9c103333a0eb0185179ba47323c453258ac6a9a4f6c8baf147eeed8dc40",
+    "S1/S1.step": "9b10dc544806b33548e80e8471249e862a4f629c085b4d6e361c5467265e9a70",
+    "S1/S1.igs": "ed3973e36a6d2bf2a20d31c5b606bc8b9acc2c1d5388725a1d4bb4ddab2662e6",
+    "S1/S1.3mf": "4954444c7d2c0d5d4dbcd5b62183765daaab26cb295fb9f339269b195b3b1781",
+    "S1/S1.stl": "a206d9df185b84e2cf7d3fc4d0b22035d6396c36b2f35e56a7bd9d77548e11d8",
+    "S1/S1.iso.png": "594657e865920ca7b2119a39e6203adb2fe1b6c5b6f8bc75ebfa9c644ba6b80a",
+    "S1/S1.top.png": "1b9b78c8591677d2b994dc3ff2dafb55b214591eea9767d71ccb297df80779b6",
+    "S1/S1.section.png": "1ceb31af484def314fff34edb701b5278f7c5d53d1256606b5d719e9388eb86a",
+    "S1/S1.metrics.json": "06304a428f868ee718ab944df94ed979328cd5415f7f77bd8f57134325b9329b",
+    "S1/S1.recipe.json": "6f7420c8dc5e8d671501feaadba3b3f09bd5cd6910102304e806b3ba666ac10f",
+    "S1/edit.json": "411ed84bd616b5adf812c1a23e144880a9591d512a12fc344c918da8c3c0c02d",
+    "S1/radial.json": "9b8406223f1da3cc862f0edbe4fd9ab12736e6dc1deab82c8a358f2f131aea0f",
+    "S1/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "S1/created.json": "daf1e8f5bb4170d33c5fcfe552a8e9369e6df83a1c391707ca4d7760b1aa590c",
+    "S1/reopened.json": "daf1e8f5bb4170d33c5fcfe552a8e9369e6df83a1c391707ca4d7760b1aa590c",
+    "S1/edited.json": "f0d5551da3274503085f6ee565b3979bf74b39c7866af8a103ff865ce4597983",
+    "S1/undone.json": "daf1e8f5bb4170d33c5fcfe552a8e9369e6df83a1c391707ca4d7760b1aa590c",
+    "S1/redone.json": "f0d5551da3274503085f6ee565b3979bf74b39c7866af8a103ff865ce4597983",
+    "S1/restored.json": "daf1e8f5bb4170d33c5fcfe552a8e9369e6df83a1c391707ca4d7760b1aa590c",
+    "S1/harmonic.json": "d04f3ef1e62644ed8ac9fea874892a6ace4edf3d4986406f7780abf5def60b86",
+    "S2/S2.sc": "d124f20ba147641564a4f498a8c2b6ac61e88df2a880da4ab9958833ce972a56",
+    "S2/S2.step": "6f5788dccc9726847f90b64d022342253b8aaf8407eea68df0840f95e058554f",
+    "S2/S2.igs": "7ade935e80b83bb73d85de51bc2f5885b9d63ae7cae14d70980dda3ad3f01a3d",
+    "S2/S2.3mf": "8c508e9998c83df08d9746b89af2dee50ccd3fccbdd8623031d9efbff131ed59",
+    "S2/S2.stl": "50746d0f746a00ada34b98d621ceb32835e58653b4851bcc7a7283104053b972",
+    "S2/S2.iso.png": "3eb7f334439caf9af072cf8e89ac4155d60a3a6735d34eb2d98bf9c02629ea3c",
+    "S2/S2.top.png": "cc1adda7474c248f12fbba26b16660d179fb32a9cc609c1744164eeab2dac198",
+    "S2/S2.section.png": "a3106abbacc1b23ae16b831a176ea615c24212aa4541e0e9b192fa5ae74f2b63",
+    "S2/S2.metrics.json": "a48093415e13653d11e879e0f97bb2576fddceafc8f1574ff4c2994991612953",
+    "S2/S2.recipe.json": "7124d0ca735748a700f55a870103ced253ac1127873e9e033c987fcaefaa6527",
+    "S2/edit.json": "ec6489da9f50116ef21a84d84516cc00f2ecd67e82bad65481d7e504cd36f21a",
+    "S2/radial.json": "b2dd5ef3430f16e28bfae71287f4252de241319c1867adaa35533ebe44a11050",
+    "S2/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "S2/created.json": "740c6f6ddfd403fe5478655db1a2a05377f03d58d508f01874738ab66f24dbd0",
+    "S2/reopened.json": "740c6f6ddfd403fe5478655db1a2a05377f03d58d508f01874738ab66f24dbd0",
+    "S2/edited.json": "4a592d569fe4126fae1b85598aa86bb71e1b95a3c7f16d8dba4badb615d744b5",
+    "S2/undone.json": "740c6f6ddfd403fe5478655db1a2a05377f03d58d508f01874738ab66f24dbd0",
+    "S2/redone.json": "4a592d569fe4126fae1b85598aa86bb71e1b95a3c7f16d8dba4badb615d744b5",
+    "S2/restored.json": "740c6f6ddfd403fe5478655db1a2a05377f03d58d508f01874738ab66f24dbd0",
+    "S3/S3.sc": "a43b51dabe8646db92a67ef2e6d874512b8608d7d83ca682b38a497f3d166906",
+    "S3/S3.step": "c7e49384822d9145a968f3912089aa2d5647a99940fecab36882bd42dd468eb9",
+    "S3/S3.igs": "af304d7db4c38a8c1dd8cc117a13b64b0dfbd2f87cb07ed0bbb698d6ccca2d5f",
+    "S3/S3.3mf": "b76fd0e1573caf13340be04fda28c96da37bd9613aceaeb4b9f7aee75590a8ab",
+    "S3/S3.stl": "bd3aea16ce7b83ab0e72c5193e472cd83e76afb9a980f7f97d8e69b4672f4388",
+    "S3/S3.iso.png": "836784d08ad181a2fe3898cc26d59cd875dda50444502c00d25ac21429562f8d",
+    "S3/S3.top.png": "ca1c8eeb0acef8a1c725157bf4adfb1585d11c0aa30bea74f2e0d0d683885ad5",
+    "S3/S3.section.png": "c187f46ae9b785ee472dc79ddf601e30a9865522a34b76882d6d1db6a89715b9",
+    "S3/S3.metrics.json": "5b5d6bf79e68d9788cef88f9267e54cbf8b3596eee42f14b117a388be09e46ab",
+    "S3/S3.recipe.json": "53bd0a6e7444f9029b13ce71245a37141c35a9917bcbebebf275aa805e39ad8d",
+    "S3/edit.json": "2de5ebaa5b06695edd3c09eea428e3d89e1cb132aaaba862a25b818f49797714",
+    "S3/radial.json": "7eab093b1adb019c142667c2afcb447584351bf46bd45921c6561d128ee1b4a7",
+    "S3/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "S3/created.json": "63a9be1732a6ac631cfd9327d8d6333abb2c851aac372826d6595de2b3a4ea7e",
+    "S3/reopened.json": "63a9be1732a6ac631cfd9327d8d6333abb2c851aac372826d6595de2b3a4ea7e",
+    "S3/edited.json": "8e878008d0335e119a06dfac74c96daf14d6c97ab2250aaae705503204e4d90a",
+    "S3/undone.json": "63a9be1732a6ac631cfd9327d8d6333abb2c851aac372826d6595de2b3a4ea7e",
+    "S3/redone.json": "8e878008d0335e119a06dfac74c96daf14d6c97ab2250aaae705503204e4d90a",
+    "S3/restored.json": "63a9be1732a6ac631cfd9327d8d6333abb2c851aac372826d6595de2b3a4ea7e",
+    "S4/S4.sc": "d30e9b9123146e95ff7339feb840a1ebe9c045e512ccdb745894c9b5e315b425",
+    "S4/S4.step": "dc2112d8c71bd6e2a102f846a53bea1c2ffeb2d590b70879923a9ebb487789c4",
+    "S4/S4.igs": "0e381e89dd7551a09349f11356fb6f56e5d2a8ca820189d363e5056be15469e9",
+    "S4/S4.3mf": "55616bdb184daa5f2d271e9434e67cf5cca8d4ab789a6d3c85e30fcbad423682",
+    "S4/S4.stl": "358f90f9126a9a7c938cc89b92e20c94f67c7baf7f8dd4ad0d7972c49bbf2ac9",
+    "S4/S4.iso.png": "c83745d689061a8a470b893119c763c43f0707fdb347c6213877103ad9374789",
+    "S4/S4.top.png": "50027c20fed6e0e84dfefe584b4c038bf2eaa9f6ae2ec4a2a2ab45dbc9f2b7a2",
+    "S4/S4.section.png": "3beea871e7b2e2d77afbb55055c9d47fb2723091747c5b40bf587b950bc85146",
+    "S4/S4.metrics.json": "99d540cf3000c74fd896fbbc22d64496288dc0e7e3d4871697a140acdd927583",
+    "S4/S4.recipe.json": "29a1ef09a8853575190648743dc8e883d350cf7db681327c6c47d8f779b87578",
+    "S4/edit.json": "e19103a8a8be1bbf523b60bd8a9c94f55bea285255465aea438416d124480057",
+    "S4/radial.json": "f69258b21e5d1d4570807fac7425d0af59968443b0befd45dc0360f7e7922da2",
+    "S4/rejected.json": "7e44fb0d65bff16f0f494f6ccf58931fad1524d80ea1ae618d1972ec2369d382",
+    "S4/created.json": "7e2fc49fde1ee71ea852da8e1808908906caa980db8f31fb5072670439467a64",
+    "S4/reopened.json": "7e2fc49fde1ee71ea852da8e1808908906caa980db8f31fb5072670439467a64",
+    "S4/edited.json": "e7de121c87528b11ba9a0d1d2aea949260cd61490f932298526382280cade833",
+    "S4/undone.json": "7e2fc49fde1ee71ea852da8e1808908906caa980db8f31fb5072670439467a64",
+    "S4/redone.json": "e7de121c87528b11ba9a0d1d2aea949260cd61490f932298526382280cade833",
+    "S4/restored.json": "7e2fc49fde1ee71ea852da8e1808908906caa980db8f31fb5072670439467a64",
+    "REPORT.md": "9e3c86a3649f5a10580c9137651dca4d7e8d778b7342fb5192685dafa37c9412"
+  }
+}
