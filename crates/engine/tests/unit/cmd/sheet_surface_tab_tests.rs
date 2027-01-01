@@ -465,6 +465,26 @@ fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
 }
 
+/// A perforation field is counted on the flat as it grows: a tab that would stretch the flat until the field the
+/// sheet already holds lays out more holes than a sheet takes is refused, and the design stays as it was. A coarser
+/// field on the same flat takes the same tab.
+#[test]
+fn a_tab_that_grows_the_flat_past_the_hole_limit_of_its_field_is_refused() {
+    let mut s = crate::session();
+    tab_sketch(&mut s);
+    // One hole takes 0.025 x 0.025 mm: 9.6 million on the 100 x 60 flat now, 11.52 million once the tab adds its 40 x 30.
+    run(&mut s, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.025", "margin": "0", "pattern": "square"}));
+    refused(&mut s, json!({"sketch": "Ear"}), "too many holes for one sheet");
+    // No tab metal. (The flat pattern would lay out every one of the millions of holes.)
+    assert!(!contains(&s, [50.0, 75.0, 1.0]));
+    let mut coarse = crate::session();
+    tab_sketch(&mut coarse);
+    run(&mut coarse, "sheet.perforate", json!({"diameter": "0.02", "pitch": "0.2", "margin": "0", "pattern": "square"}));
+    run(&mut coarse, "sheet.tab", json!({"sketch": "Ear"}));
+    assert_eq!(flat(&mut coarse)["flat_size_mm"], json!([100.0, 90.0, 2.0]));
+    assert!(contains(&coarse, [50.0, 75.0, 1.0]));
+}
+
 /// Regression for #34870: a 45-degree edge flange and a 90-degree edge flange meet at a closed
 /// corner (`JointKind::Rip`). A tab on the flat of the 45-degree flange (20 mm clear of its bend)
 /// carrying the flange out to x = 0 across the closed-corner rip edge must build instead of being
@@ -492,6 +512,10 @@ fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
         "sheet.flange",
         json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
     );
+    // The 90-degree flange covers this corner's end by itself (#34869); "butt" cuts both back alike,
+    // which leaves the 45-degree one short of x = 0 with nothing beyond it.
+    let edge = |flange: &str, side: &str| format!("{flange}:bend.inner:F2:side:{side}|{flange}:top:F2:side:{side}");
+    run(&mut s, "sheet.corner_join", json!({"covering": edge("F4", "l4"), "covered": edge("F3", "l1"), "kind": "butt"}));
     let before = volume(&mut s);
     let diag_plane =
         json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2]});

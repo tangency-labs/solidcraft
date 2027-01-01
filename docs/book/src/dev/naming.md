@@ -139,6 +139,14 @@ longer lies on the face says so: `face ... was found by geometry, not exact hist
 The feature on which a solid loses its history says so too, on its own row in the timeline
 (`note_history_lost` in `crates/doc/src/eval.rs`); surface bodies are left out, as most surface
 features never report one.
+Where the feature's history names its other faces, such a face is named after the faces it lies
+on of the bodies the feature made it from (the body it changes, its targets and tools, also
+those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries), never
+after another body that stands in the same place: a body built the same way as another there
+would take that body's names, and lose the references on them when that body is deleted. Builds
+before named it after any body it lay on, so it also answers to the name it had then while that
+body is there (`FaceInfo::lent`), and so do a blend of one of its edges and a shell's inner wall
+over it, written with that name: a reference a design saved then holds still finds its face.
 A Boundary Surface through a curve network saved before it named its face from history
 (`Feature::network_face_history`) still names it from geometry: after the face of another body it
 lies on, where it lies on one, as later features' stored names mean. A Stitch from a design saved
@@ -167,7 +175,13 @@ exactly one edge runs between them it is that edge, even after a split of one of
 A sketch's link to a projected edge (`sketch.project {ref: {edge: [x, y, z]}}`, and Intersect and
 Include 3D Geometry of an edge) keeps the edge's name beside its point. The link is that edge
 wherever a change takes it; of an edge that was split it is the piece nearest the link's point,
-and the sketch says so. When no edge has the name any more the link is lost and keeps its last
+and the sketch says so. An edge along faces a join merged from two features' coplanar faces is
+named after the first feature's faces. When an edit parts the faces again (a taper on one of
+them), the name finds the first feature's piece of the edge, and the link keeps it. Where the
+link's point lies on the other feature's piece then, the sketch says that the edge is no longer
+where it was picked and names the edge the point lies on. A projected face, and the face a
+sketch or a plane is placed on, do the same.
+When no edge has the name any more the link is lost and keeps its last
 geometry, as it does for a face: it does not take whichever edge is nearest now. The sketch then
 fails, naming every such link by its source and curves (`DocError::LostProjections`), never by
 the persistent name. `Model::failed_sketch_shown` builds it with those links marked lost, for

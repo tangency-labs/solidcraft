@@ -217,7 +217,7 @@ pub fn rows<H: ToolBody>(app: &mut SolveApp, host: &mut H, f: &mut CouplingForm,
 /// A radius read off a picked face (mm), as its row shows it: in the design's unit, as the row
 /// takes one typed.
 pub(crate) fn picked_text(s: &Session, radius: f64) -> String {
-    let radius = crate::length_input::shown(&s.doc, (radius * 1e4).round() / 1e4);
+    let radius = crate::length_input::shown(&s.doc, radius);
     format!("{radius}  ({})", solidcraft_ui_text::tr_label("picked"))
 }
 

@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.78.0"
+version = "0.79.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
@@ -42,6 +42,7 @@ solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features
 solidcraft-feature-cam = { path = "crates/feature-cam" }
 solidcraft-feature-forms = { path = "crates/feature-forms", default-features = false }
 solidcraft-feature-contact = { path = "crates/feature-contact", default-features = false }
+solidcraft-feature-tolerance = { path = "crates/feature-tolerance" }
 solidcraft-sketch = { path = "crates/sketch", default-features = false }
 # The kernel router, and each crate that calls the kernel (the feature-*, sketch, io, exchange,
 # cadmpeg, doc, engine and mcp lines here), without their default `solidcore` feature: each app root
@@ -384,8 +385,6 @@ debug-assertions = false
 # Dev builds only: the `ci` profile keeps opt-level 2 below.
 [profile.dev.package.cadmpeg-ir]
 opt-level = 1
-[profile.dev.package.cadmpeg-registry]
-opt-level = 1
 [profile.dev.package.cadmpeg-codec-freecad]
 opt-level = 1
 [profile.dev.package.cadmpeg-codec-iges]
@@ -395,8 +394,6 @@ opt-level = 1
 [profile.dev.package.cadmpeg-codec-step]
 opt-level = 1
 [profile.dev.package.cadmpeg-codec-usd]
-opt-level = 1
-[profile.dev.package.cadmpeg-measure]
 opt-level = 1
 
 [profile.dev]
@@ -429,8 +426,6 @@ opt-level = 0
 # The `ci` profile inherits dev's per-crate settings; CI keeps cadmpeg at opt-level 2, as before.
 [profile.ci.package.cadmpeg-ir]
 opt-level = 2
-[profile.ci.package.cadmpeg-registry]
-opt-level = 2
 [profile.ci.package.cadmpeg-codec-freecad]
 opt-level = 2
 [profile.ci.package.cadmpeg-codec-iges]
@@ -441,8 +436,14 @@ opt-level = 2
 opt-level = 2
 [profile.ci.package.cadmpeg-codec-usd]
 opt-level = 2
-[profile.ci.package.cadmpeg-measure]
-opt-level = 2
+
+# The browser build of the merge check (ci.yml, "Compile WebAssembly and test browser startup"): `ci`
+# with the engine optimised a little. wasm-bindgen refuses a module of more than 1,000,000 functions,
+# and unoptimised the engine is not inlined at all.
+[profile.ci-web]
+inherits = "ci"
+[profile.ci-web.package.solidcraft-engine]
+opt-level = 1
 
 [profile.release]
 opt-level = 3
@@ -549,6 +550,8 @@ opt-level = 3
 [profile.web-release.package.solidcraft-feature-plastic]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-shaft-spline]
+opt-level = 3
+[profile.web-release.package.solidcraft-feature-tolerance]
 opt-level = 3
 [profile.web-release.package.solidcraft-feature-weld]
 opt-level = 3
