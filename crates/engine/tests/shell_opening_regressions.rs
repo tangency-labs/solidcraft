@@ -497,3 +497,116 @@ fn metal_left_over_an_opening_is_said() {
     let inside = said("inside");
     assert!(!inside.contains("over the opening"), "{inside}");
 }
+
+/// The volume a cylinder of radius `q` shares with a wider one of radius `c` that it crosses at a
+/// right angle, its axis `beside` the other's: its chords of `2 sqrt(c^2 - (beside + s)^2)` over its
+/// section, with `s = q sin(u)` and the midpoint rule.
+fn bored_out(q: f64, c: f64, beside: f64) -> f64 {
+    let (steps, pi) = (20_000_u32, std::f64::consts::PI);
+    let h = pi / f64::from(steps);
+    let strip = |i: u32| {
+        let (sin, cos) = ((f64::from(i) + 0.5) * h - pi / 2.0).det_sin_cos();
+        let (s, half) = (beside + q * sin, q * cos);
+        4.0 * half * half * (c * c - s * s).sqrt() * h
+    };
+    (0..steps).map(strip).sum()
+}
+
+/// Pins of radius 4 closed by a half ball, with a hole across their side and the dome split beside
+/// its middle, open at both parts of the dome (#46240). The first six were refused
+/// though 0.79.0 builds them; the last three came out without the rim of the dome, with no message.
+///
+/// By hand: the wall ends where its inner side meets the ball, `h = sqrt(16 - c^2)` above the dome's
+/// edge with `c = 4 - t`, so `pi (16 H - c^2 (H - t)) + 2 pi h^3 / 3` for the height `H` below the
+/// dome; less the hole in the pin, and with what the hole grown by the wall keeps of the hollow.
+#[test]
+fn a_pin_with_a_hole_across_and_its_dome_split_beside_the_middle_is_shelled() {
+    // height, the hole's start, direction and radius, across the split, its distance, the wall
+    for (height, base, along, hole, across, off, wall) in [
+        (
+            6.0,
+            [11.328181553692426, 2.1023291736315675, 3.595012214042914],
+            [-0.9984763448235259, -0.05518141741430295],
+            0.288,
+            [-0.9106235652861294, -0.41323688405753234],
+            0.04,
+            0.721,
+        ),
+        (
+            6.0,
+            [11.328181553692426, 2.1023291736315675, 3.595012214042914],
+            [-0.9984763448235259, -0.05518141741430295],
+            0.288,
+            [-0.9106235652861294, -0.41323688405753234],
+            0.04,
+            0.56,
+        ),
+        (
+            6.0,
+            [11.3728796514501, 1.2935425320242082, 4.97],
+            [-0.9984763448235259, -0.05518141741430295],
+            0.502,
+            [-0.9106235652861294, -0.41323688405753234],
+            0.01,
+            0.634,
+        ),
+        (
+            6.0,
+            [11.333314575164046, 2.0094500712626764, 4.16],
+            [-0.9984763448235259, -0.05518141741430295],
+            0.647,
+            [-0.9106235652861294, -0.41323688405753234],
+            0.103,
+            0.59,
+        ),
+        (
+            6.0,
+            [11.343412774550863, 1.8267289001599711, 2.45],
+            [-0.9984763448235259, -0.05518141741430295],
+            0.202,
+            [-0.9106235652861294, -0.41323688405753234],
+            0.092,
+            0.882,
+        ),
+        (6.0, [-10.0, 1.5, 3.0], [1.0, 0.0], 0.3, [0.0, -1.0], 0.1, 0.7),
+        (6.0, [-10.0, 1.5, 3.0], [1.0, 0.0], 0.3, [0.0, -1.0], 0.05, 0.7),
+        (
+            10.0,
+            [-6.834649025593482, -7.299891348297869, 7.001],
+            [0.6855761053553084, 0.7280009641242565],
+            0.238,
+            [-0.36812657432243784, -0.9297756854626962],
+            2.0,
+            1.756,
+        ),
+        (
+            10.0,
+            [5.128068419706984, 8.585864853513822, 7.283],
+            [-0.522949966201666, -0.8523633807535823],
+            0.198,
+            [0.40149071087626176, -0.915863095162194],
+            2.0,
+            1.816,
+        ),
+    ] {
+        let mut s = crate::session();
+        let on_dome = |side: f64| [side * across[0], side * across[1], height + (16.0 - side * side).sqrt()];
+        let (one, other) = (on_dome(3.6), on_dome(-3.6));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 4, "height": height, "operation": "new", "body_name": "P"}),
+        );
+        run(&mut s, "solid.sphere", json!({"center": [0.0, 0.0, height], "radius": 4, "body_name": "Q"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["Q"], "operation": "join"}));
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": [along[0], along[1], 0.0], "radius": hole, "height": 38, "operation": "cut"}));
+        let plane = json!({"origin": [off * across[0], off * across[1], 0.0], "normal": [across[0], across[1], 0.0]});
+        run(&mut s, "solid.split_face", json!({"faces": [one], "body": "P", "plane": plane}));
+        run(&mut s, "solid.shell", json!({"faces": [one, other], "thickness": wall, "body": "P"}));
+        let (pi, inner) = (std::f64::consts::PI, 4.0_f64 - wall);
+        let h = (16.0 - inner * inner).sqrt();
+        let beside = along[0] * base[1] - along[1] * base[0];
+        let whole = pi * (16.0 * height - inner * inner * (height - wall)) + 2.0 * pi * h * h * h / 3.0;
+        check(&s, whole - bored_out(hole, 4.0, beside) + bored_out(hole + wall, inner, beside));
+    }
+}

@@ -6854,12 +6854,27 @@ fn taking_rims_whole(
 }
 
 /// [`shell_trying_splits`], with the rims of open domes taken as the kernel says.
+///
+/// (not upstream, solidcraft#46240) An inward shell open at pieces of one surface is made of the
+/// body with those made one face first, so that its seams are turned clear as on a body never
+/// split. Turned on the pieces, they come to stand elsewhere, and the joined face could be refused
+/// or end a hair off its rim. Where that body is refused it is made as before.
+///
+/// # Errors
+///
+/// Those of finding and joining the pieces and of the shells; a cancellation.
 fn shell_joined_or_apart(
     kernel: &mut Kernel,
     original: &Brep,
     options: ShellOptions,
     faces: &[FaceId],
 ) -> Result<SimpleShell> {
+    if let Some((whole, open)) = with_open_pieces_joined(kernel, original, options, faces)? {
+        match shell_trying_clearances(kernel, &whole, options, &open, OpenSplits::Joined) {
+            Err(e) if !e.is_cancelled() => {}
+            r => return r,
+        }
+    }
     let refused =
         match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Joined) {
             Err(e) if !e.is_cancelled() => e,
@@ -6877,6 +6892,33 @@ fn shell_joined_or_apart(
     match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Apart) {
         Err(e) if !e.is_cancelled() => Err(refused),
         r => r,
+    }
+}
+
+/// A copy of `original` with the pieces of one surface among its open faces `faces` made one
+/// ([`super::open_splits::join`]), and the faces open there; `None` for an outward offset, and
+/// where there is nothing to join or it fails.
+///
+/// # Errors
+///
+/// That of copying `original`; a cancellation.
+fn with_open_pieces_joined(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    let wall = -options.offset.distance;
+    if wall <= 0.0 || faces.len() < 2 {
+        return Ok(None);
+    }
+    let mut whole = original.clone_standing_for_self_keeping_definitions()?;
+    let mut open = faces.to_vec();
+    match super::open_splits::join(kernel, &mut whole, &mut open, wall) {
+        Ok(true) => Ok(Some((whole, open))),
+        Err(e) if e.is_cancelled() => Err(e),
+        // the shell of the pieces says what is wrong with them
+        Ok(false) | Err(_) => Ok(None),
     }
 }
 
