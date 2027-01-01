@@ -83,7 +83,7 @@ fn start(path: String, job: Job) -> Running {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
         let Job { mut copy, formats, writer, flat_faces, language, files } = job;
-        let spawned = std::thread::Builder::new().name("also-export".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("also-export").spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
             let written = files.run(|| solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer, flat_faces));
             let _ = tx.send(written);

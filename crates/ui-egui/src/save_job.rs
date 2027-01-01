@@ -241,6 +241,10 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         app.set_localized_status(tr!("ui.edit_in_place_save_waits", name = &name), true);
         return false;
     }
+    // Nor one that leaves out a move the user made while its file was picked ([`crate::toolbar::save`] waits).
+    if crate::weld_wait::refuses(app) {
+        return false;
+    }
     // The window's saves keep the bodies' display meshes, so a file browser can show the model
     // in 3D (Quick Look on macOS, #19328). An explicit `preview` wins.
     // The window's saves compress the saved model at the design's own level, else as Preferences
@@ -276,7 +280,7 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
             let watching = progress.clone();
             // The save's notices are in the window's language, as an open's are.
             let language = app.preferences.language.clone();
-            let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+            let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
                 let _language = solidcraft_ui_text::scope(&language);
                 let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
                 let _ = tx.send((copy, result));
@@ -349,7 +353,7 @@ fn spawn_control_save(session: &Session, spec: SpawnControlSave) -> Option<Recei
     }
     let watching = progress;
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
-    let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+    let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
         #[cfg(test)]
         if let Some(gate) = gate
             && let Ok(gate) = gate.lock()
@@ -943,6 +947,7 @@ fn save_all_reason_label(app: &SolveApp, reason: &str) -> &'static str {
         "active_form" => tr!(app, "ui.save_all_reason_active_form"),
         "uncaptured_position" => tr!(app, "ui.save_all_reason_uncaptured"),
         "refreshing" => tr!(app, "ui.save_all_reason_refreshing"),
+        "ok_held" => tr!(app, "ui.weld.ok_held"),
         "outside_allowed_paths" => tr!(app, "ui.save_all_reason_outside_scope"),
         _ => tr!(app, "ui.save_all_reason_busy"),
     }
@@ -1061,10 +1066,18 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     let mut seen_paths = Vec::new();
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
+    // (an OK is held in its dialog, which goes on only where its tab is shown: the file would lack it)
+    let slots = app.docs.background_slots();
+    let held: Vec<u64> = slots.filter(|slot| crate::documents::slot_pending(app, slot)).map(|slot| slot.session.uid).collect();
 
     crate::documents::for_each_session_mut(app, |_, _, session| {
         if session.is_dirty() {
             session.recheck_read_only();
+        }
+
+        if held.contains(&session.uid) {
+            skipped.push(SaveAllSkippedEntry { reason: "ok_held" });
+            return;
         }
         let refreshing =
             refreshing_assembly.as_deref().is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)));
@@ -1257,7 +1270,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let given = params.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+        let job = solidcraft_engine::kernel::kernel_thread("save").spawn(move || {
             let mut outcomes = Vec::with_capacity(targets.len());
             for mut target in targets {
                 watching.next_save();
@@ -3452,7 +3465,7 @@ mod tests {
         tx.send(init_req).unwrap();
         let init = wait_background_reply(&mut h, &init_reply);
         assert_eq!(init["ok"], true, "{init}");
-        let old_stamp = h.app.docs.slot(0).unwrap().session.disk.clone();
+        let old_stamp = h.app.docs.slot(0).unwrap().session.disk;
 
         // Edit the background design so it is dirty and the next save writes different bytes.
         let (edit_req, edit_reply) = crate::control::ControlRequest::new(
@@ -3591,5 +3604,116 @@ mod tests {
         }
         assert_eq!(h.app.session.path.as_deref(), path2.to_str(), "stop_agent_command must adopt completed save");
         assert!(!h.app.session.is_dirty());
+    }
+
+    /// Cancelling a background save immediately after the design file appears on disk—while
+    /// `also_export: ["step"]` is still running inside the same `file.save` / `file.save_as`
+    /// command—must keep `Ok(_)` in `Session::execute` so `prune_draining_saves` adopts the new
+    /// path and disk stamp, and a follow-up `file.save` without `overwrite` succeeds.
+    #[test]
+    fn cancelled_background_save_during_also_export_adopts_stamp_for_next_save() {
+        let (mut h, tx, doc_bg) = bg_save_harness(true);
+        let path = h.dir.join("AlsoExportStep.sc");
+
+        // Add several bodies so STEP export after the `.sc` atomic rename takes measurable time.
+        for i in 0..4 {
+            let x = (i + 1) * 25;
+            let (req, reply) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({
+                    "document": doc_bg,
+                    "command": "solid.cylinder",
+                    "params": {"radius": 8, "height": 20, "base": [x, 0, 0], "axis": [0, 0, 1], "operation": "new_body"}
+                }),
+            );
+            tx.send(req).unwrap();
+            let r = wait_background_reply(&mut h, &reply);
+            assert_eq!(r["ok"], true, "{r}");
+        }
+        let (meta_req, meta_reply) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_bg, "command": "document.metadata.set", "params": {"key": "also_export", "value": ["step"]}}),
+        );
+        tx.send(meta_req).unwrap();
+        let meta = wait_background_reply(&mut h, &meta_reply);
+        assert_eq!(meta["ok"], true, "{meta}");
+
+        // 1. First `file.save_as`: wait until the `.sc` file is on disk (no pause), cancel at once
+        // while STEP export is running, let it drain, then verify `file.save` without `overwrite`.
+        let (save_req, save_reply) =
+            crate::control::ControlRequest::new("engine.execute", json!({"document": doc_bg, "command": "file.save_as", "params": {"path": path}}));
+        let ticket = save_req.ticket.clone();
+        tx.send(save_req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !path.is_file() {
+            assert!(std::time::Instant::now() < deadline, "background save_as never wrote the design file");
+            std::thread::yield_now();
+        }
+        ticket.cancel();
+        h.app.poll_control_jobs(&h.ctx);
+        let cancelled = save_reply.try_recv().expect("cancelled save_as replies immediately");
+        assert_eq!(cancelled["ok"], false, "{cancelled}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while h.app.docs.slot(0).unwrap().jobs.chat_jobs.is_saving() {
+            assert!(std::time::Instant::now() < deadline, "draining save_as did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.app.poll_control_jobs(&h.ctx);
+        }
+        assert_eq!(h.app.docs.slot(0).unwrap().session.path.as_deref(), path.to_str(), "tab must adopt path after cancel during STEP export");
+        assert!(!h.app.docs.slot(0).unwrap().session.is_dirty());
+
+        let (follow_req, follow_reply) =
+            crate::control::ControlRequest::new("engine.execute", json!({"document": doc_bg, "command": "file.save", "params": {}}));
+        tx.send(follow_req).unwrap();
+        let follow = wait_background_reply(&mut h, &follow_reply);
+        assert_eq!(follow["ok"], true, "follow-up file.save without overwrite must succeed after save_as cancel: {follow}");
+
+        // 2. Existing-file `file.save`: edit the design, wait until the file size changes (no
+        // pause), cancel at once during STEP export, drain, then send `file.save` without overwrite.
+        let old_len = std::fs::metadata(&path).unwrap().len();
+        let (edit_req, edit_reply) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({
+                "document": doc_bg,
+                "command": "solid.cylinder",
+                "params": {"radius": 8, "height": 20, "base": [150, 0, 0], "axis": [0, 0, 1], "operation": "new_body"}
+            }),
+        );
+        tx.send(edit_req).unwrap();
+        let edited = wait_background_reply(&mut h, &edit_reply);
+        assert_eq!(edited["ok"], true, "{edited}");
+
+        let (save2_req, save2_reply) =
+            crate::control::ControlRequest::new("engine.execute", json!({"document": doc_bg, "command": "file.save", "params": {}}));
+        let ticket2 = save2_req.ticket.clone();
+        tx.send(save2_req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::fs::metadata(&path).ok().map(|m| m.len()) == Some(old_len) {
+            assert!(std::time::Instant::now() < deadline, "background file.save never replaced the design file");
+            std::thread::yield_now();
+        }
+        ticket2.cancel();
+        h.app.poll_control_jobs(&h.ctx);
+        let cancelled2 = save2_reply.try_recv().expect("cancelled file.save replies immediately");
+        assert_eq!(cancelled2["ok"], false, "{cancelled2}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while h.app.docs.slot(0).unwrap().jobs.chat_jobs.is_saving() {
+            assert!(std::time::Instant::now() < deadline, "draining file.save did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            h.app.poll_control_jobs(&h.ctx);
+        }
+        assert!(!h.app.docs.slot(0).unwrap().session.is_dirty(), "replaced file stamp must be adopted after cancel during STEP export");
+
+        let (save3_req, save3_reply) =
+            crate::control::ControlRequest::new("engine.execute", json!({"document": doc_bg, "command": "file.save", "params": {}}));
+        tx.send(save3_req).unwrap();
+        let save3 = wait_background_reply(&mut h, &save3_reply);
+        assert_eq!(save3["ok"], true, "follow-up file.save without overwrite must succeed after file.save cancel: {save3}");
     }
 }

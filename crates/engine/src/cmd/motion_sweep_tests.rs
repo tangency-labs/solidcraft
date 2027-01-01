@@ -226,6 +226,30 @@ fn a_sweep_refuses_what_it_cannot_do() {
     assert!(s.execute("joint.sweep", &json!({"joint": "Lock", "from": 0, "to": 1})).is_err(), "a rigid joint does not move");
 }
 
+/// A joint on a chain nothing grounded reaches moves nothing, whatever its value: Sweep Joint and
+/// Find Limits refuse it with the reason `joint.drive` gives. They used to sweep parts that stood
+/// still and find them clear all the way.
+#[test]
+fn a_joint_on_a_floating_chain_is_refused_not_swept_clear() {
+    let mut s = door();
+    block(&mut s, "Stand", [300.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "Leaf", [300.0, 0.0, 10.0], [100.0, 4.0, 50.0]);
+    let at = |o: &str| json!({"occurrence": o, "point": [300, 0, 10], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at("Stand"), "b": at("Leaf"), "flip": true, "name": "Loose"}));
+    let driven = run(&mut s, "joint.drive", json!({"joint": "Loose", "value": 30}));
+    let why = driven["reason"].as_str().unwrap_or_default();
+    assert!(why.starts_with("Stand:1 is not connected to anything grounded"), "{driven}");
+    let sweep = json!({"joint": "Loose", "from": 0, "to": 90});
+    for (command, params) in [("joint.sweep", sweep.clone()), ("joint.find_limits", json!({"joint": "Loose"}))] {
+        let e = s.execute(command, &params).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains(why), "{command}: {e}");
+    }
+    // Its stand grounded, the joint is swept.
+    let stand = occ(&s, "Stand");
+    run(&mut s, "occurrence.ground", json!({"occurrence": stand, "grounded": true}));
+    run(&mut s, "joint.sweep", sweep);
+}
+
 /// Past its sample cap a sweep stops at the last sample it took, clear, instead of failing
 /// (#5963): 4096 steps of 1e-6° from 0.
 #[test]
@@ -1578,4 +1602,28 @@ fn a_value_that_follows_a_motion_link_is_not_swept() {
     }
     let r = run(&mut s, "joint.find_limits", json!({"joint": "Turn"}));
     assert_eq!(r["values"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// Two joints linked in a motion link whose chains are joined to nothing grounded: `cannot_move`
+/// returns `None` for linked joints, so `joint.sweep` and `joint.find_limits` probe movement and
+/// refuse instead of reporting clear all the way round.
+#[test]
+fn a_linked_joint_that_moves_nothing_is_refused_by_sweep_and_find_limits() {
+    let mut s = door();
+    block(&mut s, "C", [40.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "D", [60.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "E", [80.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    block(&mut s, "F", [100.0, 0.0, 0.0], [10.0, 10.0, 10.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |o: u64, x: f64| json!({"occurrence": o, "point": [x, 5, 0], "z": [0, 0, 1]});
+    let (c, d, e, f) = (occ(&s, "C"), occ(&s, "D"), occ(&s, "E"), occ(&s, "F"));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(c, 55.0), "b": at(d, 55.0), "name": "Loose"}));
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(e, 95.0), "b": at(f, 95.0), "name": "Follower"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Loose", "b": "Follower", "ratio": 1}));
+    for (cmd, params) in
+        [("joint.sweep", json!({"joint": "Loose", "from": 0, "to": 30, "step": 15})), ("joint.find_limits", json!({"joint": "Loose"}))]
+    {
+        let err = s.execute(cmd, &params).expect_err(cmd).to_string();
+        assert!(err.contains("moves nothing"), "{cmd}: {err}");
+    }
 }

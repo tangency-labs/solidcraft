@@ -12,6 +12,7 @@ mod driven;
 mod extrusion_preview;
 mod freeze;
 pub(crate) mod interpolate;
+mod merge_edge;
 mod net_lines;
 mod objects;
 mod placement;

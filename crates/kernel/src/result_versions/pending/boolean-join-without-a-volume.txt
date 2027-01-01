@@ -1,0 +1,1 @@
+boolean: a join of parts of a ball that encloses no volume at all is made the other way too, and refused where that fails, instead of coming out without a volume (tangency-labs/solidcore#3780)

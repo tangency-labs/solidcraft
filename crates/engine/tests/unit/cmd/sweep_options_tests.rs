@@ -128,6 +128,28 @@ fn twisted_sweep_faces_follow_the_profile_curves() {
     assert!((v - 4000.0).abs() < 0.01 * 4000.0, "{v}");
 }
 
+/// #16145: a surface sweep turns past four turns, as a thread needs. A line 5 long from the
+/// path outward, swept 40 up through ten turns, is a helicoid: its area is the twist times the
+/// integral of `sqrt(r^2 + c^2)` over the line, `c` the rise per radian. It is one face, and the
+/// same one turned the other way has the same area.
+#[test]
+fn a_surface_sweep_takes_ten_turns() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [5, 0]], "ids": ["r"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let twist = 20.0 * PI;
+    let (r, c) = (5.0f64, 40.0 / twist);
+    let slant = r.det_hypot(c);
+    let want = twist * 0.5 * (r * slant + c * c * ((r + slant) / c).det_ln());
+    for (body, angle) in [("Right", "3600 deg"), ("Left", "-3600 deg")] {
+        run(&mut s, "surface.sweep", json!({"sketch": "R", "curves": ["r"], "path_sketch": "P", "path": ["up"], "twist": angle, "body_name": body}));
+        let area = measure(&s, body).area;
+        assert!((area - want).abs() < 1e-7 * want, "{body}: {area} vs {want}");
+        assert_eq!(face_names(&mut s, body).len(), 1, "{body}");
+    }
+}
+
 /// Parallel along a straight path leaning out of the profile's plane gives a sheared prism (the
 /// volume of the upright one); so does a direction, along a straight path.
 #[test]
@@ -165,7 +187,7 @@ fn hostile_sweep_options_are_refused() {
         json!({"twist": "NaN"}),
         json!({"twist": 1e300}),
         json!({"twist": "1e9 deg"}),
-        json!({"twist": "1441 deg"}),
+        json!({"twist": "18001 deg"}),
         json!({"twist": "nope"}),
         json!({"twist": [1, 2]}),
         json!({"scale": 0}),
@@ -304,6 +326,39 @@ fn a_sweep_round_a_closed_path_starts_where_the_profile_is() {
     // Within the rig's 1e-3 of the box diagonal (the box is measured on a mesh).
     for (got, want) in [(m.bbox.min.x, -32.0), (m.bbox.min.y, -22.0), (m.bbox.max.x, 32.0), (m.bbox.max.y, 22.0)] {
         assert!((got - want).abs() < 0.08, "{:?}", m.bbox);
+    }
+}
+
+/// #38472: a sketch path that closes with sharp corners gives the same body from every first curve
+/// for a profile standing on a corner. A rhombus of sides 50 whose corners turn by angles with
+/// cosines 0.6 and -0.6, so the tangents of half the turns, 1/2 and 2, add up to S = 5 over the
+/// four corners. At its corner (50, 0), 3 high:
+/// - 5 wide in the plane of the side p1 that leaves, outside: 5 x 0.8 = 4 from p0, the side it is
+///   drawn across, so V = 3 (200 x 4 + 5 x 4^2) = 2640;
+/// - 4 wide square to p1, inside: V = 3 (200 x 4 - 5 x 4^2) = 2160. Taken as if drawn across p0 it
+///   was 4 x 0.6 = 2.4 wide, 3 (480 - 28.8) = 1353.6.
+#[test]
+fn a_sweep_round_a_closed_path_from_a_corner_is_one_body_from_any_first_curve() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let corners = [[0, 0], [50, 0], [80, 40], [30, 40]];
+    for i in 0..4 {
+        run(&mut s, "sketch.line", json!({"points": [corners[i], corners[(i + 1) % 4]], "infer": false, "ids": [format!("p{i}")]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, x_dir, from, to) in [("Beside", [0.6, 0.8, 0.0], -5, 0), ("Square", [-0.8, 0.6, 0.0], 0, 4)] {
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [50, 0, 0], "x_dir": x_dir, "y_dir": [0, 0, 1]}, "name": name}));
+        run(&mut s, "sketch.line", json!({"points": [[from, 0], [to, 0], [to, 3], [from, 3]], "closed": true, "infer": false}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for k in 0..4 {
+        let path: Vec<String> = (0..4).map(|i| format!("p{}", (k + i) % 4)).collect();
+        for (sketch, want) in [("Beside", 2640.0), ("Square", 2160.0)] {
+            let body = format!("{sketch}{k}");
+            run(&mut s, "solid.sweep", json!({"sketch": sketch, "path_sketch": "Path", "path": path, "operation": "new", "body_name": body}));
+            let volume = measure(&s, &body).volume;
+            assert!((volume - want).abs() < want * 1e-6, "{sketch} from p{k}: {volume} vs {want}");
+        }
     }
 }
 
@@ -1829,6 +1884,36 @@ fn a_path_off_the_faces_is_refused_with_the_place() {
     let beside = along(&mut s, "arc", json!([15, 15, -10]));
     assert!(beside.contains("10.000 mm from them"), "{beside}");
     assert_eq!(s.doc.features.len(), before);
+}
+
+/// #43932: a helical coil whose profile is drawn at the path's start (even with many short
+/// segments clustered at the top of the profile) must start at the profile's own plane, not one
+/// turn lower.
+#[test]
+fn sweep_coil_with_short_top_segments_starts_at_profile_start() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 12.192, "height": 38.335, "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(
+        &mut s,
+        "sketch.helix",
+        json!({"face": [12.192, 0, 19.1675], "input": "turns_and_pitch", "turns": 3.5, "pitch": 6.97, "start": {"point": [12.192, 0, 6.97]}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12.692, 0, 6.97], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [[0, 0], [0.898, 0], [0.898, 5.0634], [0.88004, 5.17592], [0.82616, 5.28844], [0.73636, 5.40096], [0.61064, 5.51348], [0.449, 5.626], [0, 5.626]],
+            "closed": true
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": "Path", "path": ["w1"], "operation": "new", "body_name": "Coil"}));
+    let m = measure(&s, "Coil");
+    assert!((m.volume - 1301.313).abs() <= 0.1, "got volume {}", m.volume);
+    assert!(m.bbox.min.z >= 6.97 - 0.05, "coil started too low: {:?}", m.bbox);
 }
 
 /// #14313: the wall 9 × 60 × 40 with a pocket 34 up from Z = 0, one side of it a cubic
