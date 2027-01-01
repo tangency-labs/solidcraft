@@ -6171,6 +6171,8 @@ impl Renderer {
             cb.moving.as_ref().map(|m| (m.key, m.transform.map(|c| c.map(f32::to_bits)))).hash(&mut h);
             cb.motions.key().hash(&mut h);
             res.pic.ground_ao_gen.hash(&mut h);
+            cb.coarse_lod_px.map(f32::to_bits).hash(&mut h);
+            cb.occlusion.hash(&mut h);
             effective_lod_px(cb, cfg!(target_arch = "wasm32")).map(f32::to_bits).hash(&mut h);
             h.finish()
         });
@@ -12194,5 +12196,14 @@ mod glass_tests {
         frame.ao_radius = 2.0;
         let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert_eq!(renderer.ao.passes(), 3, "re-enabling AO recomputes AO");
+
+        // Changing coarse_lod_px or occlusion invalidates the AO cache so prepass culling stays in sync.
+        frame.coarse_lod_px = Some(2.0);
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 4, "coarse_lod_px change recomputes AO");
+
+        frame.occlusion = true;
+        let _ = render_frame(&mut renderer, &device, &queue, &frame, true);
+        assert_eq!(renderer.ao.passes(), 5, "occlusion toggle recomputes AO");
     }
 }
