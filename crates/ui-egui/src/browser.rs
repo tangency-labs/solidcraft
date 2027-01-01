@@ -2154,12 +2154,14 @@ impl Lit {
                 | Sel::ExternalSketchCurve { sketch, .. }
                 | Sel::ExternalSketchPoint { sketch, .. }
                 | Sel::PlacedSketchPoint { sketch, .. } => Thing::Sketch(*sketch),
-                Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => {
-                    match app.session.active_sketch {
-                        Some(id) => Thing::Sketch(id),
-                        None => continue,
-                    }
-                }
+                Sel::SketchCurve { .. }
+                | Sel::SketchPoint { .. }
+                | Sel::SketchMidpoint { .. }
+                | Sel::SketchConstraint { .. }
+                | Sel::SketchPattern { .. } => match app.session.active_sketch {
+                    Some(id) => Thing::Sketch(id),
+                    None => continue,
+                },
                 Sel::Plane { name, .. } => Thing::Plane(name.clone()),
                 Sel::Axis { name, .. } => Thing::Axis(name.clone()),
                 Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
@@ -6897,7 +6899,7 @@ pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
 }
 
 fn changes_or_writes(what: &str) -> bool {
-    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+    let reads = solidcraft_engine::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
@@ -6932,7 +6934,16 @@ fn changes_or_writes(what: &str) -> bool {
 pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
     let Some(what) = app.tree.capture_prompt.clone() else { return Err("no Capture Position question is open".into()) };
     match action {
-        "capture" => drop(app.run("component.capture_position", json!({}))),
+        "capture" => {
+            // With a timeline entry or without one, as last chosen in Move/Copy (#42112).
+            let (command, params) = crate::dialogs_move::capture_command(app.preferences.capture_in_timeline);
+            let left = app.run(&command, params).ok().and_then(|out| out.get("pending").and_then(Value::as_u64));
+            // A move that follows a parameter needs an entry to hold it, or the question would come back for ever.
+            if left.is_some_and(|left| left > 0) {
+                let (command, params) = crate::dialogs_move::capture_command(true);
+                drop(app.run(&command, params));
+            }
+        }
         "revert" => drop(app.run("component.revert_position", json!({}))),
         "cancel" => {
             app.tree.capture_prompt = None;

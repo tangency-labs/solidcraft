@@ -949,14 +949,11 @@ fn about_axis_default(app: &SolveApp, a: &str, b: &str) -> Option<bool> {
     })
 }
 
-/// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
+/// If `curve_id` is a circle, arc or curvature-continuous round of `sk` with **exactly one** `Radius` or `Diameter`
 /// constraint, return that constraint's id. Zero or multiple radial dimensions return `None`.
 pub(crate) fn single_radial_dimension(sk: &solidcraft_engine::sketch::Sketch, curve_id: &str) -> Option<String> {
     let curve_idx = sk.curve_index(curve_id)?;
-    if !matches!(
-        sk.curves.get(curve_idx)?.kind,
-        solidcraft_engine::sketch::CurveKind::Circle { .. } | solidcraft_engine::sketch::CurveKind::Arc { .. }
-    ) {
+    if !sk.curves.get(curve_idx)?.kind.is_round() {
         return None;
     }
     let mut matches = sk.constraints.iter().filter_map(|k| match k.kind {
@@ -1049,7 +1046,26 @@ fn editor_expression(app: &SolveApp, sketch: Option<u64>, param: &str) -> Option
         let expr = without_formula_marker(expr).trim();
         return Some(if doc.param(expr).is_some() { format!("{expr} = {ratio}") } else { ratio });
     }
-    Some(expr.clone())
+    Some(saved_reading(doc, param, expr))
+}
+
+/// A length saved with no unit is in its parameter's unit, but Enter reads the box in the design's
+/// unit: where that could change the value, the box says which unit it is.
+fn saved_reading(doc: &solidcraft_engine::doc::Document, param: &str, expr: &str) -> String {
+    use solidcraft_engine::doc::expr::{Kind, is_bare_number, unit_info};
+    let saved = doc.param(param).map(|p| p.unit.trim()).filter(|u| unit_info(u).is_some_and(|(k, _)| k == Kind::Length));
+    // A leading `=` is saved with the value, and can't go into the brackets.
+    let value = without_formula_marker(expr).trim();
+    match saved {
+        Some(unit) if crate::length_input::expression(doc, value, Kind::Length) != value => {
+            if is_bare_number(value) {
+                format!("{value} {unit}")
+            } else {
+                format!("({value}) * 1 {unit}")
+            }
+        }
+        _ => expr.to_string(),
+    }
 }
 
 fn taper_hint(ui: &mut egui::Ui, app: &SolveApp, e: &Edit) {
@@ -2374,7 +2390,7 @@ fn fold_above(app: &mut SolveApp, design: usize, keep: usize) {
     let undo = &mut app.session.undo;
     let from = if design == 0 { Some(0) } else { undo.iter().rposition(|step| Arc::as_ptr(&step.doc) as usize == design).map(|at| at + 1) };
     if let Some(from) = from {
-        undo.truncate(from + keep);
+        crate::undo_merge::fold_into(undo, from + keep);
     }
 }
 

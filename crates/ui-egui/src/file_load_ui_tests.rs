@@ -627,7 +627,8 @@ fn update_links_and_open_linked_design_ask_before_a_network_location() {
 #[test]
 fn a_part_of_a_linked_design_opens_from_its_own_file() {
     use crate::network_prompt::{Answer, answer};
-    let dir = scratch("nested-part");
+    // The part opens by its resolved path, and macOS keeps its temporary folder behind a link.
+    let dir = scratch("nested-part").canonicalize().unwrap();
     let (plate, unit, case) = (dir.join("plate.sc"), dir.join("unit.sc"), dir.join("case.sc"));
     let save_unit = |link: Option<&str>| {
         let mut s = solidcraft_engine_app::session();

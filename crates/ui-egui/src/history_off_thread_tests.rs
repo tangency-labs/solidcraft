@@ -2456,6 +2456,8 @@ fn design_notifications_retry_a_disconnected_worker_after_the_interval() {
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     let mut spawned = false;
     crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
@@ -2479,6 +2481,8 @@ fn design_notifications_preserve_a_newer_pending_token_when_a_worker_disconnects
         drop(send);
         Some(done)
     });
+    // View settlement has a separate notification; this test exercises design retry only.
+    assert!(app.plugins.events.take_due(0.11).is_none());
     app.now = 0.12;
     app.run("document.metadata.set", json!({"key":"description","value":"Newer state"})).unwrap();
     let latest = app.session.design_token();
@@ -4186,6 +4190,24 @@ fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
     assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }
 
+#[test]
+fn design_listener_result_survives_camera_movement() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.now = 0.11;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |scratch, _| {
+        let (send, done) = std::sync::mpsc::channel();
+        let mut state = scratch.plugin_state;
+        state.listener_failures.insert("sample".into(), "design diagnostic".into());
+        send.send(state).unwrap();
+        Some(done)
+    });
+    app.cam.yaw += 0.5;
+    crate::plugin_events::drain(&mut app).unwrap();
+    assert_eq!(app.session.plugin_state.listener_failures.get("sample").map(String::as_str), Some("design diagnostic"));
+}
+
 /// A design saved in `folder` that links the plates `a.sc` and `b.sc` in a folder beside it by
 /// their relative paths, both picked in the Browser, and the two linked components. Every
 /// command computes off the window thread.
@@ -4874,6 +4896,56 @@ fn bodies_of_another_design_paste_off_the_window_thread_into_a_group() {
     assert!(said.0.starts_with("Pasted Alpha as imported bodies (without their history)") && !said.1, "{said:?}");
     let groups = &h.app.session.doc.browser_groups;
     assert!(groups.len() == 1 && groups.iter().all(|group| group.has_item("Alpha")), "{groups:?}");
+}
+
+/// A waiting timer costs no frame: the window looks again when the earliest one is due.
+#[test]
+fn a_waiting_panel_timer_lets_the_window_rest() {
+    use std::time::Duration;
+    let timer = |entry: &str, due_ms| solidcraft_engine::plugin::PanelTimer {
+        plugin: "sample".into(),
+        entry: entry.into(),
+        approval: "approved".into(),
+        due_ms,
+        interval_ms: None,
+        running: false,
+        lost: 0,
+    };
+    let mut state = solidcraft_engine::Session::default().plugin_state;
+    state.timer_now_ms = 1000;
+    assert_eq!(crate::plugin_events::next_tick(false, &state), None);
+    state.timers = vec![timer("later", 91_000), timer("first", 61_000)];
+    assert_eq!(crate::plugin_events::next_tick(false, &state), Some(Duration::from_secs(60)));
+    assert_eq!(crate::plugin_events::next_tick(true, &state), Some(Duration::from_millis(50)), "a job under way is looked at soon");
+    state.timer_now_ms = 70_000;
+    assert_eq!(
+        crate::plugin_events::next_tick(false, &state),
+        Some(Duration::from_millis(50)),
+        "one already due never asks for frames without a pause"
+    );
+}
+
+#[test]
+fn panel_timers_are_cancelled_before_dispatch_when_the_panel_is_closed() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    app.plugins.events.take_due(0.11);
+    app.session.plugin_state.timers.push(solidcraft_engine::plugin::PanelTimer {
+        plugin: "closed".into(),
+        entry: "refresh".into(),
+        approval: "approved".into(),
+        due_ms: 250,
+        interval_ms: Some(250),
+        running: false,
+        lost: 0,
+    });
+    app.now = 1.0;
+    crate::plugin_events::tick_with_spawner_for_test(&mut app, &ctx, |_, _| {
+        panic!("a closed panel cannot dispatch a timer");
+    });
+    assert!(app.session.plugin_state.timers.is_empty());
+    assert_eq!(app.session.plugin_state.timer_now_ms, 1000);
 }
 
 /// A 40 x 30 x 20 block and a pin beside it, the block's feature copied.
