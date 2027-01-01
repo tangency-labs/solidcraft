@@ -11422,7 +11422,7 @@ fn closing_running_background_or_active_tab_cancels_turn_approvals_and_jobs() {
 }
 
 /// One request from the agent's tools, answered after a frame.
-fn answered(app: &mut SolveApp, tx: &Sender<ControlRequest>, method: &str, params: Value) -> Value {
+fn tool_answered(app: &mut SolveApp, tx: &Sender<ControlRequest>, method: &str, params: Value) -> Value {
     let rx = ask(tx, method, params);
     frame(app);
     rx.try_recv().unwrap_or_else(|_| panic!("{method} did not answer"))
@@ -11439,16 +11439,16 @@ fn the_agent_puts_back_the_view_it_turned_for_a_picture() {
     app.preferences.ai_permissions = agents::Mode::All;
     app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
     send(&mut app, &ctx, "add a fillet".into());
-    let set = answered(&mut app, &tx, "ui.camera", json!({"target": [3, 4, 5], "yaw": 0.4, "pitch": 0.6, "distance": 90}));
+    let set = tool_answered(&mut app, &tx, "ui.camera", json!({"target": [3, 4, 5], "yaw": 0.4, "pitch": 0.6, "distance": 90}));
     assert_eq!(set["ok"], true, "{set}");
     let before = app.cam;
 
-    let saved = answered(&mut app, &tx, "ui.camera", json!({}));
+    let saved = tool_answered(&mut app, &tx, "ui.camera", json!({}));
     assert_eq!(saved["ok"], true, "the read is not refused: {saved}");
-    let turned = answered(&mut app, &tx, "ui.view", json!({"view": "top"}));
+    let turned = tool_answered(&mut app, &tx, "ui.view", json!({"view": "top"}));
     assert_eq!(turned["ok"], true, "{turned}");
     assert_ne!(app.cam, before, "the picture's view turned the camera");
-    let restored = answered(&mut app, &tx, "ui.camera", saved["result"].clone());
+    let restored = tool_answered(&mut app, &tx, "ui.camera", saved["result"].clone());
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(app.cam, before, "the view is back where it was");
     assert_eq!(restored["result"], saved["result"]);
@@ -11464,7 +11464,7 @@ fn the_agent_puts_back_the_view_it_turned_in_a_background_tab() {
     app.preferences.ai_permissions = agents::Mode::All;
     app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
     send(&mut app, &ctx, "add a fillet".into());
-    let set = answered(&mut app, &tx, "ui.camera", json!({"target": [3, 4, 5], "yaw": 0.4, "pitch": 0.6, "distance": 90}));
+    let set = tool_answered(&mut app, &tx, "ui.camera", json!({"target": [3, 4, 5], "yaw": 0.4, "pitch": 0.6, "distance": 90}));
     assert_eq!(set["ok"], true, "{set}");
 
     let mut tab_b = solidcraft_engine_app::session();
@@ -11472,17 +11472,17 @@ fn the_agent_puts_back_the_view_it_turned_in_a_background_tab() {
     crate::documents::open_tab(&mut app, tab_b).unwrap();
     let shown_before = app.cam;
 
-    let saved = answered(&mut app, &tx, "ui.camera", json!({}));
+    let saved = tool_answered(&mut app, &tx, "ui.camera", json!({}));
     assert_eq!(saved["ok"], true, "the read works in a background tab: {saved}");
     assert_eq!(saved["result"]["target"], set["result"]["target"], "it reads the background tab's camera: {saved}");
-    let turned = answered(&mut app, &tx, "ui.view", json!({"view": "top"}));
+    let turned = tool_answered(&mut app, &tx, "ui.view", json!({"view": "top"}));
     assert_eq!(turned["ok"], true, "{turned}");
-    assert_ne!(answered(&mut app, &tx, "ui.camera", Value::Null)["result"], saved["result"], "the background tab's view turned");
-    let restored = answered(&mut app, &tx, "ui.camera", saved["result"].clone());
+    assert_ne!(tool_answered(&mut app, &tx, "ui.camera", Value::Null)["result"], saved["result"], "the background tab's view turned");
+    let restored = tool_answered(&mut app, &tx, "ui.camera", saved["result"].clone());
     assert_eq!(restored["ok"], true, "{restored}");
     assert_eq!(restored["result"], saved["result"], "the background tab's view is back");
-    assert_eq!(answered(&mut app, &tx, "ui.camera", Value::Null)["result"], saved["result"]);
-    let fitted = answered(&mut app, &tx, "ui.camera", json!({"fit": [0]}));
+    assert_eq!(tool_answered(&mut app, &tx, "ui.camera", Value::Null)["result"], saved["result"]);
+    let fitted = tool_answered(&mut app, &tx, "ui.camera", json!({"fit": [0]}));
     assert_eq!(fitted["ok"], false, "framing occurrences needs the tab shown: {fitted}");
     assert_eq!(app.docs.active, 1, "the tab on screen stays");
     assert_eq!(app.cam, shown_before, "the tab on screen keeps its view");
