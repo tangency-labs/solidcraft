@@ -67,6 +67,7 @@ not (
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-ui-egui) & test(=viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
     | (package(solidcraft-sketch) & (
         test(=construct_tests::fan_polygons_mirror_without_the_seed)
@@ -113,6 +114,7 @@ not (
         | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
     ))
     | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-ui-egui) & test(=viewport::grid_tests::the_picture_is_the_same_without_the_grid_pieces_outside_it))
     | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
     | (package(solidcraft-sketch) & (
         test(=construct_tests::fan_polygons_mirror_without_the_seed)

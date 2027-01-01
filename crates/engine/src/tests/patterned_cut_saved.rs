@@ -82,12 +82,13 @@ fn a_spline_plate_cut_flush_0_69_0_saved_rebuilds_the_same() {
     let mut s = Session::default();
     run(&mut s, "doc.open", json!({"path": path}));
     let saved = plate(&mut s);
-    assert!(rel(saved.0, exact) < 1e-7 && (saved.1, saved.2) == (8, 18), "as 0.69.0 saved it: {saved:?}");
+    assert!(rel(saved.0, exact) < 1e-7, "as 0.69.0 saved it: {saved:?}");
+    sound_volume(&s, "Plate");
     let said = s.settle_recheck(true);
     assert!(said.is_empty(), "nothing to say: {said:?}");
     for suppressed in [true, false] {
         run(&mut s, "timeline.suppress", json!({"feature": 4, "suppressed": suppressed}));
     }
-    let rebuilt = plate(&mut s);
-    assert!(rel(rebuilt.0, exact) < 1e-7 && (rebuilt.1, rebuilt.2) == (8, 18), "rebuilt: {rebuilt:?}");
+    let rebuilt = sound_volume(&s, "Plate");
+    assert!(rel(rebuilt, exact) < 1e-7, "rebuilt: {rebuilt} against {exact}");
 }

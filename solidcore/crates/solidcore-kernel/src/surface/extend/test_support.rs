@@ -11,11 +11,25 @@ pub fn round_blend(order: u32, certified: bool) -> (Kernel, ProceduralBlend) {
     round_blend_with(order, certified, 0.5)
 }
 
+/// [`round_blend`] of order 1 on its own net, stated to lie within `bound` of it.
+pub(crate) fn round_blend_within(bound: f64) -> (Kernel, ProceduralBlend) {
+    round_blend_made(1, true, 0.5, Some(bound))
+}
+
 /// [`round_blend`] with the G^n section's thumbweight rule `thumbweight`.
 pub(crate) fn round_blend_with(
     order: u32,
     certified: bool,
     thumbweight: f64,
+) -> (Kernel, ProceduralBlend) {
+    round_blend_made(order, certified, thumbweight, None)
+}
+
+fn round_blend_made(
+    order: u32,
+    certified: bool,
+    thumbweight: f64,
+    stated: Option<f64>,
 ) -> (Kernel, ProceduralBlend) {
     use crate::blend::fillet_section::recertify::net_of_definition;
     use crate::blend::fillet_section::section::GnSectionFsg;
@@ -65,7 +79,8 @@ pub(crate) fn round_blend_with(
     if !certified {
         return (kk, pb);
     }
-    let (net, bound) = net_of_definition(&kk, &pb, 1e-12).unwrap();
+    let (net, proved) = net_of_definition(&kk, &pb, 1e-12).unwrap();
+    let bound = stated.unwrap_or(proved);
     let input = BlendDefinitionInput { bound, ..input };
     let pb = ProceduralBlend::create(&kk, &net, &input, valid).unwrap();
     (kk, pb)

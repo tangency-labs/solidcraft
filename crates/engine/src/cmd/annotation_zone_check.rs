@@ -14,17 +14,20 @@ use cad_geom::least_width::{Facing, LeastWidth, NoWidth, least_width};
 use cad_geom::vector::{distance_along, dot};
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::annotations::ModelFrame;
+use solidcraft_doc::annotations::{FlatnessCheck, MAX_FLATNESS_CHECKS, ModelControls, ModelFrame, validate_filters};
 use solidcraft_doc::measured_face::MeasuredFace;
+use solidcraft_geom::gdt::Characteristic;
 
 use super::CommandSpec;
 use super::annotation_zone::{NoZone, Place, ZoneParts, letters};
+use crate::params::bad;
 use crate::schema::annotation_zone::ZoneFreedom;
 use crate::schema::annotation_zone_check::{FoundPlane, ZoneCheckParams, ZoneCheckResult, ZoneCoverage, ZonePoint, ZoneVerdict};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CHECK: &str = "annotation.zone.check";
+const SAVE: &str = "annotation.zone.save_check";
 const CONTRACT: TypedContract<ZoneCheckParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Points in Tolerance Zone", crate::checked!("annotation.zone.check", check))
@@ -33,7 +36,13 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CHECK, "Check Points in
     .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<ZoneCheckResult>)
-    .params("frame: id; points: [[x, y, z]] measured on the frame's face, in mm in the design's frame, already aligned to the part's datums as the model has them (at most 100000); occurrence?: [occurrence ids from the top down] the placement of the frame's component they were measured on (default: where the frame's face stands); point_uncertainty_mm? (0 to 1000: how far a point can be from the place it stands for, any way; default: the points count as exact) → {frame, verdict: fits|does_not_fit|undecided, reason?, why?, datums, held, free, tolerance_mm, width_mm, width_at_least_mm?, middle: {point, normal}, points, coverage: {parts, measured, empty: [a place on the face in each part without a point]}, worst: [{index, point, deviation_mm}] (up to 10, from the middle plane, positive out of the material)}. width_mm is the least width of a zone with every point in it that keeps what the datums hold (held) and turns and moves only by what they leave free: for flatness any way, for perpendicularity and angularity to one datum about that datum's normal. It fits up to and including the tolerance. For the zones annotation.zone describes. undecided is never a guess, its reason is one of: the status of annotation.zone when it has no zone, too_few_points (fewer than 4, or all on one line), off_the_face (a point is farther than 1 mm and 10 times the tolerance from the face), not_along_the_face (the points are too narrow a strip), missing_sector (a part of the face, of 3 by 3, has no point), uncertainty (it covers the limit), not_settled (the search stopped with the limit between its bounds, or the coordinates have too few digits to tell). Read-only.")];
+    .params("frame: id; points: [[x, y, z]] measured on the frame's face, in mm in the design's frame, already aligned to the part's datums as the model has them (at most 100000); occurrence?: [occurrence ids from the top down] the placement of the frame's component they were measured on (default: where the frame's face stands); applied_filters?: filters applied before measurement points were supplied, as annotation.frame.add takes them; point_uncertainty_mm? (0 to 1000: how far a point can be from the place it stands for, any way; default: the points count as exact) → {frame, verdict: fits|does_not_fit|undecided, reason?, why?, datums, held, free, tolerance_mm, width_mm, width_at_least_mm?, middle: {point, normal}, points, coverage: {parts, measured, empty: [a place on the face in each part without a point]}, worst: [{index, point, deviation_mm}] (up to 10, from the middle plane, positive out of the material)}. width_mm is the least width of a zone with every point in it that keeps what the datums hold (held) and turns and moves only by what they leave free: for flatness any way, for perpendicularity and angularity to one datum about that datum's normal. It fits up to and including the tolerance. For the zones annotation.zone describes. undecided is never a guess, its reason is one of: the status of annotation.zone when it has no zone, filter_mismatch (the declared filters differ from the frame), too_few_points (fewer than 4, or all on one line), off_the_face (a point is farther than 1 mm and 10 times the tolerance from the face), not_along_the_face (the points are too narrow a strip), missing_sector (a part of the face, of 3 by 3, has no point), uncertainty (it covers the limit), not_settled (the search stopped with the limit between its bounds, or the coordinates have too few digits to tell). Read-only."),
+    CommandSpec::new(SAVE, "Save Flatness Check", crate::checked!("annotation.zone.save_check", save_check))
+        .icon("inspect")
+        .contract(&CONTRACT)
+        .output(output_schema_for::<ZoneCheckResult>)
+        .params("frame, points, applied_filters?, occurrence?, point_uncertainty_mm? as annotation.zone.check → the same result. Saves a decided flatness check on the frame's own face and placement. Up to 100 per frame. One undo step."),
+];
 
 /// The fewest points a plane can be checked with: any three lie on one.
 const FEWEST_POINTS: usize = 4;
@@ -77,8 +86,53 @@ fn cancelled() -> bool {
 
 fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ZoneCheckParams = crate::schema::read(CHECK, p)?;
+    serde_json::to_value(evaluate(s, CHECK, &request)?).map_err(EngineError::from)
+}
+
+/// Save only a verdict computed here. The ordinary point check stays read-only.
+fn save_check(s: &mut Session, p: &Value) -> Result<Value> {
+    let request: ZoneCheckParams = crate::schema::read(SAVE, p)?;
+    let id = request.frame;
+    let (plane, frame) = s.doc.annotations.frame(id).ok_or_else(|| bad(SAVE, format!("no feature control frame {id}")))?;
+    let ModelControls::Face { face, .. } = &frame.controls else {
+        return Err(bad(SAVE, "a saved flatness check needs a face"));
+    };
+    if frame.characteristic != Characteristic::Flatness || request.occurrence.as_ref().is_some_and(|path| path.0 != face.path) {
+        return Err(bad(SAVE, "save a flatness check on the frame's own face and placement"));
+    }
+    if frame.checks.len() >= MAX_FLATNESS_CHECKS {
+        return Err(bad(SAVE, format!("frame {id} already has {MAX_FLATNESS_CHECKS} saved checks")));
+    }
+    let reply = evaluate(s, SAVE, &request)?;
+    let Some(width_mm) = reply.width_mm.filter(|_| reply.verdict != ZoneVerdict::Undecided) else {
+        return Err(bad(SAVE, format!("frame {id}: {}", reply.why.as_deref().unwrap_or("the check has no verdict"))));
+    };
+    let saved = FlatnessCheck {
+        face: face.clone(),
+        standard: s.doc.annotations.standard_in_use(plane.component, &s.doc.units),
+        tolerance_mm: reply.tolerance_mm,
+        filters: frame.filters.clone(),
+        points: reply.points,
+        point_uncertainty_mm: reply.point_uncertainty_mm.unwrap_or_default(),
+        width_mm,
+        fits: reply.verdict == ZoneVerdict::Fits,
+    };
+    let result = serde_json::to_value(reply)?;
+    let plane_id = plane.id;
+    let slot = s
+        .doc_mut()
+        .annotations
+        .plane_mut(plane_id)
+        .and_then(|p| p.frames.iter_mut().find(|f| f.id == id))
+        .ok_or_else(|| bad(SAVE, format!("no feature control frame {id}")))?;
+    slot.checks.push(saved);
+    Ok(result)
+}
+
+fn evaluate(s: &Session, cmd: &'static str, request: &ZoneCheckParams) -> Result<ZoneCheckResult> {
+    validate_filters(&request.applied_filters).map_err(|e| bad(cmd, e.to_string()))?;
     let doc = s.design_document();
-    let (frame, place) = Place::of_frame(CHECK, &doc, &s.model, request.frame, request.occurrence.as_ref())?;
+    let (frame, place) = Place::of_frame(cmd, &doc, &s.model, request.frame, request.occurrence.as_ref())?;
     let points: Vec<Vec3> = request.points.iter().map(|p| p.0).collect();
     let mut reply = ZoneCheckResult {
         frame: request.frame,
@@ -97,12 +151,17 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         coverage: None,
         worst: Vec::new(),
     };
+    if !frame.matches_filters(&request.applied_filters) {
+        reply.reason = Some("filter_mismatch".into());
+        reply.why = Some(format!("the filters applied to these points do not match frame {}", frame.id));
+        return Ok(reply);
+    }
     match judge(&place, frame, &points, &mut reply) {
         Ok(verdict) => reply.verdict = verdict,
         Err(NoVerdict::Undecided(NoZone { status, why })) => (reply.reason, reply.why) = (Some(status.into()), Some(why)),
-        Err(NoVerdict::Cancelled) => return Err(EngineError::Cancelled(CHECK.into())),
+        Err(NoVerdict::Cancelled) => return Err(EngineError::Cancelled(cmd.into())),
     }
-    serde_json::to_value(reply).map_err(EngineError::from)
+    Ok(reply)
 }
 
 /// The verdict on `points`, with what it rests on noted in `reply` as far as it is known.

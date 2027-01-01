@@ -146,6 +146,29 @@ fn square_ends_two_apart_are_filled_by_their_planes_alone() {
     assert!((volume - want).abs() <= 1e-6 * want, "{volume} != {want}");
 }
 
+/// H132: a tube 2 mm off one that flares at 60 degrees, a blended face 1 high run out 2: from 1 + 2 + 2/4 = 3.5 back on the tube to
+/// 3.5 on along the cone (x 2.75, r 51.031), whose ways meet at the cone's edge, 3.5 and 5.5 off. Between them and the curve
+/// (a 60 degree arc drawn aslant) lie 0.37240 of the triangle's 8.33550, 3.10415 mm2 about r 48.6360: 948.593 mm3 over the ring.
+#[test]
+fn a_blended_face_comes_round_onto_a_steep_cone_h132() {
+    let left = square_tubes().0;
+    let far = 48.0 + 30.0 * 3.0_f64.sqrt();
+    let flared = tube(&[(1.0, 40.0), (31.0, 40.0), (31.0, far), (1.0, 48.0)], 0.0, TAU);
+    let end = |b: &Body, x: f64| faces_where(b, |s| matches!(*s, FaceSurface::Plane { point, .. } if (point.x - x).abs() < 1e-9))[0];
+    let (lf, rf) = ([end(&left, -1.0)], [end(&flared, 1.0)]);
+    let l = GroovePick { part: &left, faces: &lf, outer: cylinder(&left, 48.0) };
+    let r = GroovePick { part: &flared, faces: &rf, outer: cone(&flared) };
+    let options = FillOptions { face: Contour::ConvexBlended { height: 1.0, overlap: 2.0 }, ..flush() };
+    let want = PI * (48.0 * 48.0 - 40.0 * 40.0) * 2.0 + 948.593;
+    for picks in [[&l, &r], [&r, &l]] {
+        let got = revolved_groove_weld(picks, &options).unwrap();
+        let volume = got.body.volume_at(1e-9).unwrap();
+        assert!((volume - want).abs() <= 1e-5 * want, "{volume} != {want}");
+        let bb = got.body.exact_bounds().unwrap();
+        assert!((bb.min.x + 4.5).abs() < 1e-3 && (bb.max.x - 2.75).abs() < 1e-3 && (bb.max.y - 51.031).abs() < 1e-3, "{bb:?}");
+    }
+}
+
 #[test]
 fn a_square_butt_welded_from_the_bore_fills_inwards() {
     let (left, right) = square_tubes();

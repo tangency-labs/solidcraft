@@ -311,7 +311,7 @@ fn is_round(s: &Session, sel: &Sel) -> bool {
 }
 
 /// Whether edge `index` of `body` is a circle by its exact curve, whatever the display mesh draws.
-fn is_circle(s: &Session, body: &str, index: usize) -> bool {
+pub(crate) fn is_circle(s: &Session, body: &str, index: usize) -> bool {
     use solidcraft_engine::kernel;
     let st = crate::open_meshing::session_world(s);
     st.body(body).is_some_and(|b| matches!(kernel::guard("align edge circle", || Ok(kernel::edge_circle(&b.body, index))), Ok(Some(_))))
@@ -439,6 +439,44 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
         return None;
     }
     Some(mat_mul(&mat_mul(&frame, &local), &mat_inverse(&frame)?))
+}
+
+/// Where a preview of Align (`cmds`, run on `s` into `p`) puts each of the bodies `replaced` that it
+/// stands in for: the body's name in the view and its move in the world, read from the placements
+/// before and after. Components have no [`world_motion`], and neither do the copies of a part that
+/// each go their own way.
+pub(crate) fn shown_moves(s: &Session, p: &solidcraft_engine::Preview, cmds: &[(String, Value)], replaced: &[String]) -> Vec<(String, Mat)> {
+    use solidcraft_engine::doc::{IDENTITY, align_motion, mat_inverse, mat_mul};
+    let (Some((command, _)), Some(reply)) = (cmds.first().filter(|_| cmds.len() == 1), p.replies.first()) else { return Vec::new() };
+    // The feature's own move, in its bodies' frame. Components only get another placement.
+    let local = match command.as_str() {
+        "occurrence.align" => IDENTITY,
+        "solid.align" => {
+            let feature = reply.get("feature").and_then(Value::as_u64).and_then(|id| p.doc.feature(id));
+            let (vals, _) = p.doc.param_values();
+            match feature.and_then(|f| align_motion(&p.doc, &vals, &f.kind, f.component, &p.model.state_before(f.id)).ok()) {
+                Some(m) => m,
+                None => return Vec::new(),
+            }
+        }
+        _ => return Vec::new(),
+    };
+    let changed: std::collections::HashSet<&str> =
+        reply.get("changed_bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let shown: std::collections::HashSet<&str> = replaced.iter().map(String::as_str).collect();
+    let after = p.shown_doc.body_frames_with_source(&p.model.state());
+    let after: std::collections::HashMap<(&str, &[u64]), &Mat> =
+        after.iter().map(|(_, own, _, path, frame)| ((own.as_str(), path.as_slice()), frame)).collect();
+    let before = s.placed_document().body_frames_with_source(&s.model.state());
+    before
+        .iter()
+        .filter(|(world, ..)| shown.contains(world.as_str()))
+        .filter_map(|(world, own, _, path, frame)| {
+            let now = after.get(&(own.as_str(), path.as_slice()))?;
+            let lands = if changed.contains(own.as_str()) || changed.contains(world.as_str()) { mat_mul(now, &local) } else { **now };
+            Some((world.clone(), mat_mul(&lands, &mat_inverse(frame)?)))
+        })
+        .collect()
 }
 
 /// The part of the way from move `from` to move `to` (both in the world) that Align's eased move

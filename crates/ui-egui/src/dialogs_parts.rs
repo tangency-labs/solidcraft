@@ -95,6 +95,8 @@ const SYSTEMS: [(&str, &str); 2] = [("metric", "Metric"), ("inch", "Inch")];
 pub struct Pt {
     pub family: usize,
     pub size: usize,
+    /// The thread's pitch: 0 the coarse one, else the size's fine pitch before it ([`fine_pitches`]).
+    pub pitch: usize,
     /// Index into the family's lengths (none: the default length).
     pub length: Option<usize>,
     /// The length typed in, used when `length` is the entry after the family's lengths (#33242).
@@ -133,6 +135,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let mut pt = Pt {
         family: 0,
         size: 0,
+        pitch: 0,
         length: None,
         typed_length: String::new(),
         name: String::new(),
@@ -155,7 +158,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         {
             pt.family = index;
             pt.sized = pick.size.is_some();
-            pt.size = pick.size.as_ref().and_then(|size| f.sizes.iter().position(|(name, _)| name == size)).unwrap_or_else(|| default_size(f));
+            let named = pick.size.as_ref().and_then(|size| pitched_sizes(f).find(|(.., name)| name == size));
+            (pt.size, pt.pitch) = named.map_or_else(|| (default_size(f), 0), |(size, pitch, _)| (size, pitch));
             pt.length = selected_length(f, pt.size, None);
             // The search may name a material (`m2 a2`): the dialog opens on it.
             pt.grade = pick.grade.as_ref().and_then(|grade| f.materials.iter().position(|m| m.eq_ignore_ascii_case(grade)));
@@ -202,7 +206,7 @@ pub fn insert_params(lib: &[Family], k: &Pt, holes: &[Sel], scale: f64) -> Resul
     if chosen_length(f, k.size, k.length, &k.typed_length, scale).is_err() {
         return Err(tr!("parts.length_unread").to_string());
     }
-    let mut p = part_recipe(f, k.size, k.length, &k.typed_length, scale).ok_or("pick a size")?;
+    let mut p = pitched_recipe(f, k.size, k.pitch, k.length, &k.typed_length, scale).ok_or("pick a size")?;
     if f.threaded && k.modeled {
         p["thread"] = json!("modeled");
     }
@@ -309,11 +313,56 @@ fn chosen_length(f: &Family, size: usize, length: Option<usize>, typed: &str, sc
     }
 }
 
+/// The fine pitches (mm) a size also comes in, as the library lists them; none for most.
+pub(crate) fn fine_pitches(f: &Family, size: usize) -> Vec<f64> {
+    let listed = f.sizes.get(size).and_then(|(_, row)| row.get("fine_pitches")).and_then(Value::as_array);
+    listed.into_iter().flatten().filter_map(Value::as_f64).collect()
+}
+
+/// A size with the thread pitch chosen for it, as the commands take it: `M10`, or `M10x1` for a fine one. A pitch
+/// the size does not have is its coarse one.
+pub(crate) fn pitched_size(f: &Family, size: usize, pitch: usize) -> Option<String> {
+    let (name, _) = f.sizes.get(size)?;
+    let fine = pitch.checked_sub(1).and_then(|i| fine_pitches(f, size).get(i).copied());
+    Some(fine.map_or_else(|| name.clone(), |p| format!("{name}x{p}")))
+}
+
+/// Every size of a family as the commands take it, with its place in the family's sizes and its place in the Pitch
+/// list: the coarse `M10` first, then `M10x1.25` and `M10x1`.
+pub(crate) fn pitched_sizes(f: &Family) -> impl Iterator<Item = (usize, usize, String)> + '_ {
+    (0..f.sizes.len())
+        .flat_map(move |size| (0..=fine_pitches(f, size).len()).filter_map(move |pitch| pitched_size(f, size, pitch).map(|name| (size, pitch, name))))
+}
+
+/// The standards of a family's parts with a fine pitch, which the parts gallery's search finds it by.
+pub(crate) fn fine_standards(family: &str) -> &'static str {
+    match family {
+        "hex_bolt" => "ISO 8765, ISO 8676",
+        "hex_nut" => "ISO 8673",
+        "socket_head_cap_screw" => "ISO 12474",
+        _ => "",
+    }
+}
+
+/// The entries of the Pitch list for a size: its coarse pitch, then its fine ones. Empty for a size with one pitch.
+/// A thread's designation has its pitch in millimetres whatever the design's units, and so has the list.
+pub(crate) fn pitch_labels(f: &Family, size: usize) -> Vec<String> {
+    let fine = fine_pitches(f, size);
+    let coarse = f.sizes.get(size).and_then(|(_, row)| row.get("pitch")).and_then(Value::as_f64);
+    let Some(coarse) = coarse.filter(|_| !fine.is_empty()) else { return Vec::new() };
+    let first = tr!("parts.pitch_coarse", pitch = &format!("{coarse} mm")).to_string();
+    std::iter::once(first).chain(fine.iter().map(|p| format!("{p} mm"))).collect()
+}
+
 /// The catalog selection shared by the insert command and its preview. None when there is no
 /// such size, or the length typed in is not one.
 fn part_recipe(f: &Family, size_index: usize, length: Option<usize>, typed: &str, scale: f64) -> Option<Value> {
-    let (size, _) = f.sizes.get(size_index)?;
-    let mut params = json!({"family": f.id, "size": size});
+    pitched_recipe(f, size_index, 0, length, typed, scale)
+}
+
+/// [`part_recipe`] with a thread pitch, as [`Pt::pitch`] counts them.
+fn pitched_recipe(f: &Family, size_index: usize, pitch: usize, length: Option<usize>, typed: &str, scale: f64) -> Option<Value> {
+    let mut params = json!({"family": f.id, "size": pitched_size(f, size_index, pitch)?});
     if let Some(mm) = chosen_length(f, size_index, length, typed, scale).ok()? {
         params["length"] = json!(mm);
     }
@@ -340,7 +389,10 @@ pub(crate) fn picture_recipe(f: &Family) -> Option<Value> {
 /// what the dialog's model view reads. Empty for a family with no part to draw. `scale` is the
 /// design's unit scale, which a typed length is read in.
 pub(crate) fn preview_resource_of(f: &Family, k: &Pt, scale: f64) -> String {
-    part_recipe(f, k.size, selected_length(f, k.size, k.length), &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default()
+    pitched_recipe(f, k.size, k.pitch, selected_length(f, k.size, k.length), &k.typed_length, scale)
+        .as_ref()
+        .map(preview_resource)
+        .unwrap_or_default()
 }
 
 /// [`preview_resource_of`] for a family's own picture: its default size at its default length,
@@ -355,7 +407,7 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
     let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else { return };
     let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
-    let Some(mut recipe) = part_recipe(f, k.size, selected_length(f, k.size, k.length), &k.typed_length, scale) else { return };
+    let Some(mut recipe) = pitched_recipe(f, k.size, k.pitch, selected_length(f, k.size, k.length), &k.typed_length, scale) else { return };
     let resource = preview_resource(&recipe);
     let slot = egui::Id::unique("sc_part_picture");
     let previous = ctx.data(|d| d.get_temp::<String>(slot));
@@ -421,6 +473,10 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let mut family = current_family;
     let sizes: Vec<_> = f.sizes.iter().map(|(size, _)| size.as_str()).collect();
     let mut size = k.size;
+    let pitches = pitch_labels(f, k.size);
+    let pitch_names: Vec<_> = pitches.iter().map(String::as_str).collect();
+    let mut pitch = k.pitch.min(pitches.len().saturating_sub(1));
+    let fine_pitch = pitch.checked_sub(1).and_then(|i| fine_pitches(f, k.size).get(i).copied());
     let lengths: Vec<_> = size_lengths(f, k.size).iter().flatten().map(|mm| length_label(app, &f.id, *mm)).collect();
     // After a family's listed lengths comes one more entry, for a length typed in (#33242).
     let other = takes_typed_length(f, k.size).then(|| tr!("parts.length_other"));
@@ -430,7 +486,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let unread = typed && !k.typed_length.trim().is_empty() && typed_length_mm(f, &k.typed_length, scale).is_none();
     let typed_hint = if f.system == "inch" { "10 in" } else { "150 mm" };
     let current_length = selected_length(f, k.size, k.length);
-    let resource = part_recipe(f, k.size, current_length, &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default();
+    let resource = pitched_recipe(f, k.size, k.pitch, current_length, &k.typed_length, scale).as_ref().map(preview_resource).unwrap_or_default();
     let mut length = current_length.unwrap_or(0);
     let systems = SYSTEMS.map(|s| s.1);
     // Picked in the gallery, the family is chosen already: its Type and Unit system lists would be
@@ -444,6 +500,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     // hole picked afterwards does not size the part over it.
     let mut size_picked = false;
     fields.push(Field::pick_choice("pt_size", "Size", &mut size, &sizes, &mut size_picked));
+    if !pitch_names.is_empty() {
+        fields.push(Field::choice("pt_pitch", tr!("parts.dimension.pitch"), &mut pitch, &pitch_names));
+    }
     if current_length.is_some() {
         fields.push(Field::choice("pt_len", "Length", &mut length, &length_names));
     }
@@ -477,8 +536,9 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     let dimensions: Vec<_> = row
         .into_iter()
         .flatten()
-        .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard" | "lengths"))
+        .filter(|(key, _)| !matches!(key.as_str(), "size" | "default_length" | "default_size" | "in_standard" | "lengths" | "fine_pitches"))
         .map(|(key, value)| {
+            let value = &fine_pitch.filter(|_| key == "pitch").map_or_else(|| value.clone(), |p| json!(p));
             let label = dimension_label(key).map_or_else(|| key.replace('_', " "), str::to_string);
             let value = value.as_f64().map(|mm| crate::prefs::show_mm(app, mm, 1)).unwrap_or_else(|| value.to_string());
             (key, label, value)
@@ -509,15 +569,20 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     {
         k.family = index;
         k.size = default_size(next);
+        k.pitch = 0;
         k.length = selected_length(next, k.size, None);
         k.modeled &= next.threaded;
         // Another family comes in another set of materials: its default.
         k.grade = None;
     } else if size != k.size && size < f.sizes.len() {
         k.size = size;
+        k.pitch = 0;
         k.sized = true;
         k.length = selected_length(f, size, None);
     } else {
+        // A pitch belongs to the size it was picked for: a hole picked later does not size the part.
+        k.sized |= pitch != k.pitch;
+        k.pitch = pitch;
         k.length = selected_length(f, k.size, Some(length));
     }
     if next_family.is_none() && grade != k.grade.unwrap_or(0) && grade < materials.len() {
@@ -549,6 +614,7 @@ fn dimension_label(key: &str) -> Option<&'static str> {
         "d" => "parts.dimension.d",
         "dog_diameter" => "parts.dimension.dog_diameter",
         "dog_length" => "parts.dimension.dog_length",
+        "fine_pitches" => "parts.dimension.fine_pitches",
         "flange_diameter" => "parts.dimension.flange_diameter",
         "flange_thickness" => "parts.dimension.flange_thickness",
         "free_height" => "parts.dimension.free_height",
@@ -823,6 +889,7 @@ mod tests {
         let mut k = Pt {
             family: 0,
             size: 0,
+            pitch: 0,
             length: None,
             typed_length: String::new(),
             name: String::new(),
@@ -851,6 +918,7 @@ mod tests {
         let k = Pt {
             family: 0,
             size: 1,
+            pitch: 0,
             length: Some(2),
             typed_length: String::new(),
             name: String::new(),
@@ -883,6 +951,7 @@ mod tests {
         let k = Pt {
             family: 1,
             size: 0,
+            pitch: 0,
             length: None,
             typed_length: String::new(),
             name: "Front bearing".into(),
@@ -941,6 +1010,7 @@ mod tests {
         let pt = |typed: &str, length: usize| Pt {
             family: 0,
             size: 1,
+            pitch: 0,
             length: Some(length),
             typed_length: typed.into(),
             name: String::new(),
@@ -982,6 +1052,7 @@ mod tests {
         let k = Pt {
             family: 0,
             size: 1,
+            pitch: 0,
             length: Some(2),
             typed_length: String::new(),
             name: String::new(),
@@ -1048,6 +1119,7 @@ mod tests {
         let k = Pt {
             family: washer,
             size: 0,
+            pitch: 0,
             length: None,
             typed_length: String::new(),
             name: String::new(),
@@ -1062,6 +1134,36 @@ mod tests {
             sized: false,
         };
         assert!(insert_params(&l, &k, &[], 1.0).unwrap().get("thread").is_none());
+    }
+
+    /// #42212: a size with fine pitches has a Pitch list, coarse first; the pitch picked goes into the size the
+    /// command gets, and another size starts on its coarse pitch again.
+    #[test]
+    fn the_pitch_list_picks_a_fine_thread() {
+        let _english = solidcraft_ui_text::scope("en");
+        let chosen = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            commands(&h.app, k, &[]).unwrap()[0].1["size"].clone()
+        };
+        let pitches = |h: &crate::scenario::Harness| {
+            let Kind::Part(k) = &h.app.dialog.as_ref().unwrap().kind else { panic!("not Insert Part") };
+            pitch_labels(&k.lib.as_ref().unwrap()[k.family], k.size)
+        };
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.start("parts.insert");
+        h.frames(3);
+        assert_eq!((chosen(&h), pitches(&h).len()), (json!("M2"), 0), "M2 has one pitch and no list");
+        crate::dialogs_thread::tests::choose(&mut h, "Size", "M10");
+        h.frames(3);
+        assert_eq!(chosen(&h), "M10");
+        assert_eq!(pitches(&h), ["1.5 mm (coarse)", "1.25 mm", "1 mm"]);
+        crate::dialogs_thread::tests::choose(&mut h, "Pitch", "1 mm");
+        h.frames(3);
+        assert_eq!(chosen(&h), "M10x1");
+        crate::dialogs_thread::tests::choose(&mut h, "Size", "M12");
+        h.frames(3);
+        assert_eq!(chosen(&h), "M12", "another size starts on its coarse pitch");
     }
 
     /// A size picked in the list is the person's choice even when it is the one already shown: the

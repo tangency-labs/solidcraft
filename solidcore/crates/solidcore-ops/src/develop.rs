@@ -338,6 +338,7 @@ fn flat_face(record: &Brep, face: usize, depth: f64, target: f64) -> Result<kf::
                 why: DevelopFailure::NoExactImage,
             }),
             pcurve::Error::Invalid(w) | pcurve::Error::TooLarge(w) => Error::Record(w),
+            pcurve::Error::Cancelled => Error::Cancelled,
         })?;
     let loops: Vec<Vec<solidcore::eval::Curve2>> = pcs
         .iter()
