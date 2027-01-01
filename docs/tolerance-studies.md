@@ -186,20 +186,83 @@ An attempt ends in one of four ways, counted apart:
 - **`not_assembled`**: the parts do not go together.
 - **`unsolved`**: the calculation found no answer, so nobody knows whether the attempt is good.
 
-A sum always has an answer, so with `linear` equations the last two stay 0. Unsolved attempts make the
-yield a range: of 100 attempts with 90 good, 5 outside, 3 not assembled and 2 unsolved, between 90 % and
-92 % are good. `assembly` counts whole assemblies: one that fails two measures counts once.
+A linear equation has no physical assembly constraint. A result outside finite precision counts
+as `unsolved`. With 90 good, 5 outside, 3 not assembled and 2 unsolved in 100 attempts, the overall
+yield lies between 90% and 92% before sampling uncertainty. A build that misses two requirements
+counts once in `assembly.failed`. Physical non-assembly takes priority over a missed limit. Either
+establishes a failure even if another measure was unsolved.
+
+Read the counts for the whole assembly in `assembly` and for each measure in `measures[].counts`.
+The same attempt can have a known outcome for one measure and no answer for another.
+
+| What the reply reports | Which attempts it uses | Count in the example above |
+|---|---|---|
+| Overall yield, failure rates and confidence limits on failure | `attempts`, including unsolved attempts | 100 |
+| `good_percent_of_solved` | `solved`, including physical failures to assemble | 98 |
+| A measure's mean, standard deviation, extrema and percentiles | `measures[].value_count`, the good and outside values for that measure | 95 |
+
+For a single measure with these counts, 90 of 98 solved attempts passed. Only 95 gave a value.
+Between 8 and 10 of the 100 attempts failed, depending on how the two unsolved attempts ended.
+With no solved attempts, `good_percent_of_solved` is absent. With no values, `value_count`
+is zero and `values` is absent. Each set of counts repeats the run's `confidence` beside its own
+failure limits and `one_sided` flag.
 
 No failure among 10,000 attempts does not prove that none ever fails. `failed_ppm_at_least` and
 `failed_ppm_at_most` are the range of failure rates that the counts leave possible, with a `confidence` of
 0.95 by default and at least 0.8. 81 failures in 10,000 mean 0.64 % to 1.01 %. With none, the rate can still
-be 299.5 in a million. The upper end then has the whole confidence (`one_sided`); otherwise the two ends share
-the doubt. Because this is chosen after counting, the range holds the true rate a little less often than the
-confidence says: with a true rate of 300 in a million, 10,000 attempts and 0.95, in 93.8 % of runs.
+be 299.5 in a million. With no certain failure, the lower limit is zero. If every attempt could have
+failed, the upper limit is a million. In either case `one_sided` is true. Otherwise the two tails
+share the remaining probability equally. Choosing the tails after counting can reduce coverage.
+With 10,000 attempts and `confidence` 0.95, a true rate of 300 in a million falls inside the range
+in 93.8% of runs.
 
-The range covers chance only, not a wrong process. `min` and `max` are the values seen and no limits.
+Choose a tail convention before the experiment. `upper_one_sided_ppm` gives the exact upper
+binomial limit. `two_sided_lower_ppm` and `two_sided_upper_ppm` split the tail probability
+equally, including at zero failures. For zero in 10,000, the 95% upper limits are 299.53 ppm
+and 368.82 ppm respectively. The lower bound counts only certain failures, and the upper
+includes every unresolved build.
 
-A cancelled run ends with an error and has no counts.
+The limits describe sampling uncertainty for independent, identically distributed attempts
+with a budget fixed in advance. They exclude errors in the model and process assumptions.
+Stopping on a favourable count invalidates the fixed-sample interpretation. `min`, `max` and
+the interpolated percentiles describe observed values. Use the arithmetic study for limits.
+
+### Running in batches
+
+Keep the original definition with the result. The report records the effective processes, draw
+numbers in variable order, shared effects, unit, seed, generator, trial budget, solver revision
+and reduction order. `trials` is the requested budget. Each `attempted` build is counted in
+`completed` once its outcome is classified, including an unsolved outcome.
+
+By default a single call returns the complete report, including on the desktop window and
+the web. A stop from the host returns a cancellation error without a report.
+
+To receive intermediate results, choose one start option.
+
+- `"progress": true` starts a background worker on native platforms. On the web it advances a
+  cooperative slice on each call.
+- `"batch": 100` advances up to 100 attempts per cooperative call on any platform. The work per
+  call is also capped for expensive studies.
+
+While `status` is `running`, repeat the study inputs with the latest `resume` token in the same
+session. Omit `progress` when resuming. Only cooperative runs accept a new `batch` size from
+1 to 1024. Return to the event loop between calls. Each reply reports new and cumulative
+outcomes. After sampling, each cooperative call reduces one measure. Wait for `complete`
+even when all attempts have been counted.
+
+To discard an unfinished run, send the same inputs with `resume` and `"cancel": true`.
+Omit both start options. The `cancelled` reply counts discarded attempts and gives no verdict.
+Closing the session drops the run. There is no on-disk checkpoint.
+
+Each session holds at most one pending run. Changing the definition, resolved inputs, trial budget, seed or
+confidence on continuation invalidates it. A token can only advance its own run once.
+
+The final `convergence` entries are cumulative assembly counts at up to 16 fixed checkpoints.
+Compare the shares using each entry's `attempts`. These observations supply no interim confidence
+claim. The random stream and the final counts, moments and quantiles are independent of batch
+boundaries. The existing caps of 500,000 attempts, two billion work steps and eight million
+retained values still apply. The last cap allows at most 64 MB of sample values for exact
+quantiles, plus bounded working storage.
 
 ## Refusals
 

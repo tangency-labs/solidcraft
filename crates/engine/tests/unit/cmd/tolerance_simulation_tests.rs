@@ -42,6 +42,10 @@ fn a_run_counts_failures_and_repeats() {
     assert!(below.abs_diff(82) < 45 && above < 9, "{below} and {above}");
     let counts = &r["assembly"];
     assert_eq!(counts, &d["counts"]);
+    assert_eq!(counts["attempts"], r["completed"]);
+    assert_eq!(counts["solved"], r["completed"]);
+    assert_eq!(d["value_count"], r["completed"]);
+    assert_eq!(counts["confidence"], r["confidence"]);
     assert_eq!(counts["outside"], json!(below + above));
     assert_eq!(counts["good"].as_u64().unwrap() + below + above, 10_000);
     assert_eq!((&counts["not_assembled"], &counts["unsolved"]), (&json!(0), &json!(0)));
@@ -64,9 +68,47 @@ fn a_run_counts_failures_and_repeats() {
 #[test]
 fn no_failure_shows_what_it_does_not_prove() {
     let r = run(&gap(json!({"lower": "-10 mm"})));
-    let counts = &r["assembly"];
-    assert_eq!((&counts["outside"], &counts["failed_ppm_max"], &counts["one_sided"]), (&json!(0), &json!(0.0), &json!(true)));
-    assert!((counts["failed_ppm_at_most"].as_f64().unwrap() - 299.53).abs() < 0.01, "{r}");
+    for counts in [&r["assembly"], &r["measures"][0]["counts"]] {
+        assert_eq!(counts["attempts"], 10_000);
+        assert_eq!(counts["failed"], 0);
+        // 1 - 0.05^(1/n) one-sided and 1 - 0.025^(1/n) with equal tails.
+        assert!((counts["upper_one_sided_ppm"].as_f64().unwrap() - 299.52836).abs() < 0.00001);
+        assert!((counts["two_sided_upper_ppm"].as_f64().unwrap() - 368.81991).abs() < 0.00001);
+        assert_eq!(counts["two_sided_lower_ppm"], json!(0.0));
+        assert_eq!(counts["confidence"], json!(0.95));
+        assert_eq!((&counts["outside"], &counts["failed_ppm_max"], &counts["one_sided"]), (&json!(0), &json!(0.0), &json!(true)));
+        assert!((counts["failed_ppm_at_most"].as_f64().unwrap() - 299.53).abs() < 0.01, "{r}");
+    }
+}
+
+/// Two misses on the same part count once for the assembly. Both measures still have a value.
+#[test]
+fn two_misses_use_one_attempt_and_give_two_measurements() {
+    let r = run(&json!({
+        "trials": 7,
+        "confidence": 0.99,
+        "definition": {
+            "variables": [{"id": "size", "nominal": {"expression": "1 mm"}, "limits": "exact"}],
+            "measures": [
+                {"id": "a", "equation": {"linear": [{"variable": "size", "factor": 1}]}, "requirement": {"lower": "2 mm"}},
+                {"id": "b", "equation": {"linear": [{"variable": "size", "factor": 1}]}, "requirement": {"upper": "0 mm"}}
+            ]
+        }
+    }));
+    assert_eq!(r["assembly"]["outside"], 7);
+    assert_eq!(r["assembly"]["one_sided"], json!(true));
+    // All seven failed: the lower bound p solves p^7 = 0.01 at 99% confidence.
+    assert!((r["assembly"]["failed_ppm_at_least"].as_f64().unwrap() - 517_947.47).abs() < 0.01, "{r}");
+    assert_eq!(r["measures"][0]["below"], 7);
+    assert_eq!(r["measures"][1]["above"], 7);
+    for measure in r["measures"].as_array().unwrap() {
+        assert_eq!(measure["counts"], r["assembly"]);
+        assert_eq!(measure["counts"]["attempts"], 7);
+        assert_eq!(measure["counts"]["solved"], 7);
+        assert_eq!(measure["counts"]["confidence"], json!(0.99));
+        assert_eq!(measure["value_count"], 7);
+        assert_eq!(measure["values"]["mean"], json!(1.0));
+    }
 }
 
 /// The run stops at the watch that every long command heeds, and has no reply that could be taken
@@ -121,7 +163,11 @@ fn shared_effects_are_drawn_once_an_attempt() {
     assert!(run(&p)["assembly"]["outside"].as_u64().unwrap() > 9_000);
     let acts_on = ["housing", "insert"].map(|id| json!({"variable": id, "factor": 1}));
     p["definition"]["shared_effects"] = json!([{"name": "Setup", "std_dev": "0.1 mm", "acts_on": acts_on}]);
-    assert_eq!(run(&p)["assembly"]["good"], 10_000);
+    let shared = run(&p);
+    assert_eq!(shared["assembly"]["good"], 10_000);
+    assert_eq!(shared["shared_effects"][0]["name"], "Setup");
+    assert_eq!(shared["shared_effects"][0]["acts_on"], json!([["housing", 1.0], ["insert", 1.0]]));
+    assert!(shared["shared_effects"][0]["draw_number"].is_u64());
     p["definition"]["shared_effects"][0]["std_dev"] = json!("-1 mm");
     let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
     assert!(e.ends_with("`tolerance.study.simulate`: shared effect `Setup`: `std_dev` must be finite and >= 0"), "{e}");
@@ -133,4 +179,175 @@ fn a_drifting_mean_is_refused_with_its_row() {
     p["definition"]["variables"][1]["process"] = json!({"from_limits": {"drift": "0.1 mm"}});
     let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
     assert!(e.contains("`tolerance.study.simulate`: row 2 `Insert`: nobody knows how often its mean is where"), "{e}");
+}
+
+#[test]
+fn the_same_run_can_pause_between_any_two_batches() {
+    let mut p = gap(json!({"lower": "0 mm", "upper": "1 mm"}));
+    p["trials"] = json!(2101);
+    let whole = run(&p);
+    assert_eq!(whole["status"], "complete");
+    assert_eq!(whole["attempted"], 2101);
+    assert_eq!(whole["cancelled"], 0);
+    assert_eq!(whole["unit"], "mm");
+    assert_eq!(whole["draw_numbers"].as_array().unwrap().len(), 2);
+    assert_eq!(whole["convergence"].as_array().unwrap().last().unwrap()["attempts"], 2101);
+    let mut s = crate::session();
+    let mut completed = 0;
+    for batch in [1, 23, 1000].into_iter().cycle().take(20) {
+        p["batch"] = json!(batch);
+        let r = s.execute(CMD, &p).unwrap();
+        if r["status"] == "complete" {
+            assert_eq!(completed, 2101);
+            assert_eq!(r, whole);
+            return;
+        }
+        assert_eq!(r["status"], "running");
+        assert!(r.get("assembly").is_none() && r.get("measures").is_none());
+        assert_eq!(r["batch"]["attempts"], (2101_u64 - completed).min(batch));
+        completed += r["batch"]["attempts"].as_u64().unwrap();
+        assert_eq!(r["cumulative"]["attempts"], completed);
+        assert_eq!(r["completed"], completed);
+        assert!(r["resume"].is_u64());
+        p["resume"] = r["resume"].clone();
+    }
+    panic!("study never finished");
+}
+
+#[test]
+fn cancelling_releases_the_run_and_cannot_report_a_pass() {
+    let mut p = gap(json!({"lower": "-10 mm"}));
+    p["batch"] = json!(7);
+    let mut s = crate::session();
+    let r = s.execute(CMD, &p).unwrap();
+    p["resume"] = r["resume"].clone();
+    let next = s.execute(CMD, &p).unwrap();
+    assert!(s.execute(CMD, &p).is_err(), "a replayed token must not consume another batch");
+    p["resume"] = next["resume"].clone();
+    p["cancel"] = json!(true);
+    assert!(s.execute(CMD, &p).is_err(), "cancel cannot also request another batch");
+    p.as_object_mut().unwrap().remove("batch");
+    let cancelled = s.execute(CMD, &p).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["completed"], 14);
+    assert_eq!(cancelled["cancelled"], 9986);
+    for field in ["assembly", "measures", "confidence", "resume"] {
+        assert!(cancelled.get(field).is_none());
+    }
+    assert!(s.execute(CMD, &p).is_err());
+    assert_eq!(s.execute(CMD, &gap(json!(null))).unwrap()["status"], "complete");
+}
+
+#[test]
+fn a_changed_input_discards_the_partial_sample() {
+    let mut s = crate::session();
+    for (field, replacement) in [
+        ("seed", json!(5)),
+        ("confidence", json!(0.90)),
+        ("trials", json!(99)),
+        ("definition", gap(json!({"lower": "0.1 mm"}))["definition"].clone()),
+    ] {
+        let mut p = gap(json!({"lower": "0 mm"}));
+        p["batch"] = json!(1);
+        p["resume"] = s.execute(CMD, &p).unwrap()["resume"].clone();
+        let mut changed = p.clone();
+        changed[field] = replacement;
+        let error = s.execute(CMD, &changed).unwrap_err().to_string();
+        assert!(error.contains("input changed"), "{error}");
+        assert!(s.execute(CMD, &p).is_err());
+    }
+    for batch in [0, 1025] {
+        let mut p = gap(json!(null));
+        p["batch"] = json!(batch);
+        assert!(s.execute(CMD, &p).is_err());
+    }
+}
+
+#[test]
+fn a_numerically_unsolved_measure_supplies_no_value_or_conditional_yield() {
+    let mut p = gap(json!({"lower": "0 mm"}));
+    p["trials"] = json!(13);
+    p["definition"]["variables"][0]["process"] = json!({"normal": {"mean_offset": "1e305 mm", "std_dev": "0 mm"}});
+    p["definition"]["measures"][0]["equation"]["linear"][0]["factor"] = json!(10_000);
+    let r = run(&p);
+    let measure = &r["measures"][0];
+    assert_eq!(measure["value_count"], 0);
+    assert!(measure.get("values").is_none());
+    for c in [&r["assembly"], &measure["counts"]] {
+        assert_eq!(c["unsolved"], 13);
+        assert_eq!(c["not_assembled"], 0);
+        assert_eq!(c["failed"], 0);
+        assert_eq!(c["solved"], 0);
+        assert!(c.get("good_percent_of_solved").is_none());
+        assert_eq!(c["good_percent_min"], json!(0.0));
+        assert_eq!(c["good_percent_max"], json!(100.0));
+        assert_eq!(c["upper_one_sided_ppm"], json!(1_000_000.0));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_window_keeps_the_one_call_report_and_host_cancellation() {
+    let p = gap(json!({"lower": "0 mm", "upper": "1 mm"}));
+    let expected = run(&p);
+    std::thread::spawn(move || {
+        solidcraft_engine::mark_window_thread();
+        let mut s = crate::session();
+        let result = s.execute(CMD, &p).unwrap();
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["completed"], 10_000);
+        assert!(result.get("resume").is_none());
+        assert_eq!(result, expected);
+
+        let stop = Arc::new(Progress::default());
+        stop.cancel();
+        assert!(matches!(watch(stop, || s.execute(CMD, &p)), Err(EngineError::Cancelled(_))));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn conflicting_start_options_do_not_create_a_run() {
+    let mut s = crate::session();
+    let mut p = gap(json!(null));
+    p["progress"] = json!(true);
+    p["batch"] = json!(1);
+    assert!(s.execute(CMD, &p).is_err());
+    p.as_object_mut().unwrap().remove("batch");
+    p["cancel"] = json!(true);
+    assert!(s.execute(CMD, &p).is_err());
+    p["progress"] = json!(false);
+    assert!(s.execute(CMD, &p).is_err());
+    p["cancel"] = json!(false);
+    assert_eq!(s.execute(CMD, &p).unwrap()["status"], "complete");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_window_can_cancel_a_background_run_even_if_sampling_has_finished() {
+    std::thread::spawn(|| {
+        solidcraft_engine::mark_window_thread();
+        let mut s = crate::session();
+        let mut p = gap(json!({"lower": "-10 mm"}));
+        p["trials"] = json!(1);
+        p["progress"] = json!(true);
+        let r = s.execute(CMD, &p).unwrap();
+        assert_eq!(r["status"], "running");
+        assert!(r.get("assembly").is_none());
+        p["resume"] = r["resume"].clone();
+        assert!(s.execute(CMD, &p).is_err(), "progress is a start option");
+        p.as_object_mut().unwrap().remove("progress");
+        assert!(crate::session().execute(CMD, &p).is_err());
+        p["batch"] = json!(1);
+        assert!(s.execute(CMD, &p).is_err(), "a worker cannot switch to cooperative mode");
+        p.as_object_mut().unwrap().remove("batch");
+        p["cancel"] = json!(true);
+        let end = s.execute(CMD, &p).unwrap();
+        assert_eq!(end["status"], "cancelled");
+        assert!(end.get("assembly").is_none());
+        assert_eq!(end["completed"].as_u64().unwrap() + end["cancelled"].as_u64().unwrap(), 1);
+    })
+    .join()
+    .unwrap();
 }

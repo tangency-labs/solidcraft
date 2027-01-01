@@ -1999,6 +1999,8 @@ pub(crate) struct StudyModelBaseline {
 }
 
 pub struct Session {
+    /// At most one unfinished tolerance simulation. Never copied into a scratch session or undo.
+    tolerance_run: Option<Box<cmd::tolerance_simulation::Pending>>,
     /// Active Forms draft. Idle sessions and their UI snapshots only reserve a pointer.
     pub forms_prototype: Option<Box<forms_prototype::Form>>,
     pub doc: Arc<Document>,
@@ -3706,6 +3708,7 @@ impl Session {
             model,
             undo: Vec::new(),
             redo: Vec::new(),
+            tolerance_run: None,
             redo_watch: None,
             redefining: None,
             construct_only: false,
@@ -8077,6 +8080,10 @@ impl Session {
         // Cancel; one that came in before the first file is a plain `Cancelled` already.
         let parts_written = spec.id == "file.export_parts" && matches!(&r, Ok(_) | Err(EngineError::Other(_)));
         let r = if solidcraft_doc::progress::cancelled() && self.replacements == replacements && !mesh_written && !parts_written {
+            // The caller will never receive this slice's continuation token.
+            if spec.id == "tolerance.study.simulate" {
+                self.tolerance_run = None;
+            }
             Err(EngineError::Cancelled(spec.id.to_string()))
         } else {
             r
@@ -9015,6 +9022,7 @@ impl Session {
             model: self.model.clone(),
             undo: Vec::new(),
             redo: Vec::new(),
+            tolerance_run: None,
             redo_watch: Some(redo_watch),
             redefining: None,
             construct_only: false,
@@ -9344,6 +9352,7 @@ impl Session {
             model: Model::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            tolerance_run: None,
             redo_watch: None,
             redefining: None,
             construct_only: false,

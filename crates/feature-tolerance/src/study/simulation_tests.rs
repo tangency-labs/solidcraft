@@ -36,12 +36,23 @@ fn mixed(attempt: usize) -> Attempt {
     }
 }
 
+// Supply outcomes the linear solver cannot produce through the same accumulator and reduction.
+fn with_outcomes(plan: &Plan, dimensions: usize, build: &dyn Fn(&Parts, &mut [Attempt])) -> Simulation {
+    let mut samples = Samples::new(Vec::new(), dimensions, plan.trials);
+    while samples.result.assembly.trials() < plan.trials {
+        samples.batch(plan, plan.batch, &[], &[], build);
+    }
+    for _ in 0..dimensions {
+        samples.reduce();
+    }
+    samples.result
+}
+
 fn mixed_run(plan: &Plan) -> Simulation {
     let attempt = std::cell::Cell::new(0);
-    run(plan, &[], &[], Vec::new(), 1, NEVER, &|_, attempts| {
+    with_outcomes(plan, 1, &|_, attempts| {
         attempts[0] = mixed(attempt.replace(attempt.get() + 1));
     })
-    .unwrap()
 }
 
 /// The tracker's example (#36593): the yield is between 90 % and 92 %.
@@ -68,7 +79,7 @@ fn one_failed_dimension_fails_the_assembly() {
         ([outside, outside], TrialCounts { outside: 1, ..TrialCounts::default() }),
         ([outside, apart], TrialCounts { not_assembled: 1, ..TrialCounts::default() }),
     ] {
-        let r = run(&Plan { trials: 1, ..Plan::new(1) }, &[], &[], Vec::new(), 2, NEVER, &|_, out| out.copy_from_slice(&attempts)).unwrap();
+        let r = with_outcomes(&Plan { trials: 1, ..Plan::new(1) }, 2, &|_, out| out.copy_from_slice(&attempts));
         assert_eq!(r.assembly, expected, "{attempts:?}");
     }
 }
@@ -505,4 +516,66 @@ fn parts_that_share_all_never_differ() {
     study.variables = vec![Variable::new("A", 30.0, limits), Variable::new("B", 30.0, limits)];
     study.shared_effects = vec![cause(0.1, &[(0, 1.0), (1, 1.0)])];
     assert_eq!(simulate(&study, &Plan::new(1), NEVER).unwrap().assembly.good, 10_000);
+}
+
+#[test]
+fn resume_keeps_the_same_parts_and_quantiles_across_changing_batches() {
+    let study = gap(ZERO_TO_ONE);
+    let plan = Plan { trials: 10_003, ..Plan::new(42) };
+    let whole = simulate(&study, &plan, NEVER).unwrap();
+    let mut run = Run::new(&study, &plan).unwrap();
+    assert_eq!(run.progress(), Progress::default());
+    for batch in [1, 23, 1024, 117].into_iter().cycle().take(100) {
+        let before = run.progress().assembly.trials();
+        if run.advance(batch, NEVER).unwrap() {
+            break;
+        }
+        let completed = run.progress().assembly.trials();
+        assert_eq!(completed, (before + batch as u64).min(plan.trials));
+    }
+    let resumed = run.finish().unwrap();
+    assert_eq!(whole, resumed);
+    assert_eq!(resumed.convergence.len(), 16);
+    for (i, counts) in resumed.convergence.iter().enumerate() {
+        let trials = ((i as u64 + 1) * plan.trials.div_ceil(16)).min(plan.trials);
+        assert_eq!(counts.trials(), trials);
+        assert_eq!(*counts, simulate(&study, &Plan { trials, ..plan }, NEVER).unwrap().assembly);
+    }
+    let values = resumed.closing_dimensions[0].values.unwrap();
+    // Independent normal inputs have mean difference 0.4 and sigma hypot(0.3, 0.4) / 3.
+    let error = (1.0 / 6.0) / (plan.trials as f64).sqrt();
+    assert!((values.mean - 0.4).abs() < 5.0 * error);
+    assert!((values.sigma - 1.0 / 6.0).abs() < 5.0 * error);
+    assert!((values.quantiles[2] - 0.4).abs() < 7.0 * error);
+}
+
+#[test]
+fn neither_an_incomplete_nor_a_cancelled_reduction_can_finish() {
+    let study = gap(ZERO_TO_ONE);
+    let plan = Plan { trials: 3, ..Plan::new(42) };
+    let mut run = Run::new(&study, &plan).unwrap();
+    assert!(!run.advance(1, NEVER).unwrap());
+    assert!(run.finish().is_none());
+    let mut run = Run::new(&study, &plan).unwrap();
+    assert!(!run.advance(3, NEVER).unwrap());
+    assert_eq!(run.progress().assembly.trials(), 3);
+    assert_eq!(run.advance(1, &|| true), Err(SimulationRefusal::Cancelled));
+    assert_eq!(run.advance(1, NEVER), Err(SimulationRefusal::Cancelled));
+    assert!(run.finish().is_none());
+}
+
+#[test]
+fn a_non_finite_equation_result_is_unsolved_even_with_finite_inputs() {
+    let mut study = gap(ZERO_TO_ONE);
+    // A deliberately extreme process tests numerical failure through the actual linear equation.
+    study.variables[0].process = Process::Normal { mean_offset: 1e305, width: NormalWidth::StdDev(0.0) };
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms: vec![Term { variable: 0, coefficient: 10_000.0 }], constant: 0.0 });
+    let r = simulate(&study, &Plan { trials: 13, ..Plan::new(42) }, NEVER).unwrap();
+    let unknown = TrialCounts { unsolved: 13, ..TrialCounts::default() };
+    assert_eq!(r.assembly, unknown);
+    assert_eq!(r.closing_dimensions[0].counts, unknown);
+    assert!(r.closing_dimensions[0].values.is_none());
+    assert_eq!(r.assembly.good_share_of_solved(), None);
+    assert_eq!(r.assembly.good_share(), Some(RateRange { min: 0.0, max: 1.0 }));
+    assert_eq!(r.assembly.failure_limits(0.95).unwrap().rate, RateRange { min: 0.0, max: 1.0 });
 }
