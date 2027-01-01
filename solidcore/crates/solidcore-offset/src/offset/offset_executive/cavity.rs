@@ -552,9 +552,9 @@ pub(super) fn hollow_lost_behind_a_piece(
 /// it, the hollow ends on the opening before it reaches that wall, as at the tip two leaning
 /// openings cut an inset to, beside a wall that runs on past them.
 ///
-/// Nor is a face measured that bounds no hollow ([`free_sheet`]): the inset of a wall that is cut
-/// off whole by its neighbours' insets can stay in `cavity` as a sheet on its own, inside a wall,
-/// and is gone once the hollow is taken out of the body.
+/// Nor is a face measured that bounds no hollow ([`bounds_no_hollow`]): the inset of a wall that
+/// is cut off whole by its neighbours' insets can stay in `cavity` as a membrane inside a wall,
+/// with the same on both of its sides, and is gone once the hollow is taken out of the body.
 ///
 /// Nor is a point measured that the hollow's own face does not hold ([`off_its_face`]): it says
 /// nothing about the hollow. Whether a face is an inset is read from the whole surfaces of
@@ -596,7 +596,7 @@ pub(super) fn reaches_into_a_wall(
     let mut hollow = cavity.clone_standing_for_self()?;
     for f in bp1::faces(cavity, None)? {
         kernel.check_cancelled(OP_SOLID)?;
-        if free_sheet(cavity, f)? {
+        if bounds_no_hollow(cavity, f)? {
             continue;
         }
         let Some(p) = ignored(face::calculate_an_internal_point(kernel, &mut hollow, f))? else {
@@ -713,24 +713,23 @@ fn past_an_opening(openings: &[WholeWall], p: Point3, foot: Point3, margin: f64)
     })
 }
 
-/// Whether face `f` of `b` is a sheet on its own: it has edges, and each of them is used by this
-/// face alone, once on either side of it ([`eu::edge_is_lamina`]).
+/// Whether face `f` of `b`, the hollow of a shell as a solid, bounds no hollow: the regions on
+/// its two sides ([`face::face_side_regions`]) are one region, or both hollow, or both not.
 ///
-/// A face that bounds a hollow is part of a closed surface, and each of its edges is shared with
-/// the next face of that surface, or is a seam, used twice on either side: neither is such an
-/// edge. So a face all of whose edges are has the same region on both sides and bounds nothing.
-/// A face without edges, as a whole sphere, is none.
-fn free_sheet(b: &Brep, f: FaceId) -> Result<bool> {
-    let edges = face_edges(b, f)?;
-    if edges.is_empty() {
+/// A face bounds the hollow where the hollow lies on one side of it and not on the other. The
+/// merged offset can keep a face that parts nothing, joined to its neighbours along every edge:
+/// the inset of a wall that its neighbours' insets cut off whole, left as a membrane inside
+/// another wall. Its two sides are read from the topology, so no ray has to pass it. A side
+/// without a region, or with one the kernel is unsure of, leaves the face as one that bounds.
+fn bounds_no_hollow(b: &Brep, f: FaceId) -> Result<bool> {
+    let [Some(one), Some(other)] = face::face_side_regions(b, f)? else {
         return Ok(false);
+    };
+    if one == other {
+        return Ok(true);
     }
-    for e in edges {
-        if !eu::edge_is_lamina(b, e)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let hollow = ignored(region_material(b, one))?.zip(ignored(region_material(b, other))?);
+    Ok(hollow.is_some_and(|(here, there)| here == there))
 }
 
 /// Whether `p`, given as a point inside face `f` of `b`, is known not to lie inside it: its

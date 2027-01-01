@@ -903,10 +903,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   open face. So is a point its own face does not hold
   (`a_cone_with_a_hole_across_it_keeps_the_whole_wall_or_is_refused`,
   `solidcore-ops/src/offset/tests.rs`). A face that bounds no hollow is not measured either
-  (`cavity::free_sheet`): the inset of the closed piece of a bar's top past a hole, cut off whole
-  by the insets of the hole and of the bar's side where these touch, can stay in the offset as a
-  sheet on its own inside the hole's wall, each of its edges used by it alone. It is gone once
-  the hollow is taken out of the body. A face of a hollow shares every edge with the next one.
+  (`cavity::bounds_no_hollow`): the inset of the closed piece of a bar's top past a hole, cut off
+  whole by the insets of the hole and of the bar's side where these touch, can stay in the offset
+  as a membrane inside the hole's wall, joined to those two insets along its edges, with the
+  wall on both of its sides. It is gone once the hollow is taken out of the body. A face of the
+  hollow has the hollow on one side only, which is read from the regions on its two sides.
 - **A ledge narrower than the wall, beside an opening** (`offset_executive/narrow_ledge.rs`).
   Where an open face stands on a flat ledge and a side turns down from the
   ledge's other end, nearer than the wall, the side's inset passes the opening, and the piece of the
