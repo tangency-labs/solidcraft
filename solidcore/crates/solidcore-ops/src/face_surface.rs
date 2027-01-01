@@ -422,6 +422,7 @@ pub fn spline_torus(record: &Brep, face: usize) -> Result<Option<SplineTorus>> {
 /// [`Error::Argument`] for a face past the record's, or a surface the conversion refuses; the
 /// kernel's refusals.
 pub fn spline_analytic(record: &Brep, face: usize) -> Result<Option<Analytic>> {
+    use solidcore::nurbs::srf_attach::field::cone_apex;
     use solidcore::surface::implicit::Implicit;
     let f = record.faces.get(face).ok_or(Error::Argument)?;
     if !matches!(
@@ -446,23 +447,19 @@ pub fn spline_analytic(record: &Brep, face: usize) -> Result<Option<Analytic>> {
                 axis,
                 radius,
                 tan_angle,
-            } => {
-                if tan_angle == 0.0 {
-                    Analytic::Cylinder {
-                        origin: triple(origin),
-                        axis: triple(axis),
-                        radius,
-                    }
-                } else {
-                    // The radius grows along the axis, or the other way for a negative angle.
-                    let way = if tan_angle < 0.0 { -1.0 } else { 1.0 };
-                    Analytic::Cone {
-                        apex: triple(origin - axis * (radius / tan_angle)),
-                        axis: triple(axis * way),
-                        half_angle: tan_angle.abs().det_atan(),
-                    }
-                }
-            }
+            } => match cone_apex(origin, axis, radius, tan_angle) {
+                // The radius grows along the axis, or the other way for a negative angle.
+                Some(apex) => Analytic::Cone {
+                    apex: triple(apex),
+                    axis: triple(if tan_angle < 0.0 { -axis } else { axis }),
+                    half_angle: tan_angle.abs().det_atan(),
+                },
+                None => Analytic::Cylinder {
+                    origin: triple(origin),
+                    axis: triple(axis),
+                    radius,
+                },
+            },
             Implicit::Sphere { centre, radius } => Analytic::Sphere {
                 centre: triple(centre),
                 radius,

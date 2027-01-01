@@ -193,7 +193,7 @@ fn a_blind_hole_ends_flat_or_in_a_point() {
     assert!(!h.through && h.tip.is_none() && h.floor.is_some());
     assert!((h.depth - 7.0).abs() < 1e-9);
     // A drill's 118 degrees.
-    let point = 3.0 / 59.0_f64.to_radians().tan();
+    let point = 3.0 / 59.0_f64.to_radians().det_tan();
     let h = one(&drilled(&[[3.0, 3.0, 6.0], [3.0, 0.0, 6.0 + point]]));
     assert!((h.depth - 6.0).abs() < 1e-9 && h.floor.is_none());
     assert!((h.tip.unwrap().to_degrees() - 118.0).abs() < 1e-6);

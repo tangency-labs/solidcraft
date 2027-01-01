@@ -8,6 +8,7 @@
 use std::f64::consts::PI;
 use std::path::Path;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -480,7 +481,7 @@ fn a_flange_has_its_bore_in_the_section_and_its_holes_on_a_circle() {
     bore(&mut made, [0.0; 3], [0.0, 0.0, 1.0], 20.0, 8.0);
     for k in 0..6 {
         let turn = f64::from(k) * PI / 3.0;
-        bore(&mut made, [20.0 * turn.cos(), 20.0 * turn.sin(), 0.0], [0.0, 0.0, 1.0], 5.0, 8.0);
+        bore(&mut made, [20.0 * turn.det_cos(), 20.0 * turn.det_sin(), 0.0], [0.0, 0.0, 1.0], 5.0, 8.0);
     }
     let whole = 8.0 * PI * (900.0 - 100.0 - 37.5);
     let mut s = as_step(&mut made, dir.path());
@@ -533,7 +534,7 @@ fn alike_cuts_all_round_or_in_a_row_can_be_a_pattern() {
     run(&mut made, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 10, "operation": "new"}));
     for k in 0..6 {
         let turn = f64::from(k) * PI / 3.0;
-        bore(&mut made, [16.0 * turn.cos(), 16.0 * turn.sin(), 6.0], [0.0, 0.0, 1.0], 5.0, 4.0);
+        bore(&mut made, [16.0 * turn.det_cos(), 16.0 * turn.det_sin(), 6.0], [0.0, 0.0, 1.0], 5.0, 4.0);
     }
     // One wider place among them: no pattern makes that.
     let even = as_step(&mut made, dir.path());

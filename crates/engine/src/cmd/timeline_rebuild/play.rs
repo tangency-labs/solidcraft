@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_geom::det::DetMath;
 use cad_geom::shell::{Gauge, Place, Region, Shell};
 use cad_geom::turned::{self, Axis, Face, Tolerance, Triangles};
 use cad_values::{Plane, Vec3};
@@ -354,7 +355,7 @@ impl Steps {
             enough &= r.count() > 0;
             let Some(radius) = self.shell.measure(&Gauge::Radius(f), &self.tol) else { continue };
             // The angle a facet's side spans, by how far its middle is inside.
-            let gap = 2.0 * (1.0 - (r.sag / radius).min(1.0)).acos();
+            let gap = 2.0 * (1.0 - (r.sag / radius).min(1.0)).det_acos();
             enough &= r.sag <= FACET_SAG * radius + self.tol.length;
             let dimension = reply.dimensions.iter().find(|d| d.faces.contains(&f)).map(|d| d.id.clone()).unwrap_or_default();
             lands.push(MeshLand { dimension, directions: r.count(), largest_gap_deg: gap.to_degrees(), rms_mm: r.rms, max_mm: r.most });
@@ -400,10 +401,8 @@ impl Steps {
     /// What comes of an edit made on `copy`.
     pub(super) fn tried(&self, now: &Steps, made: &Made, copy: &Session, trial: &TimelineTrial, mut out: TriedEdit) -> Result<TriedEdit> {
         let cmd = super::CHECK;
-        let failing = |s: &Session| -> Vec<String> {
-            s.doc.features.iter().filter(|f| s.model.result(f.id).is_some_and(|r| r.error.is_some())).map(|f| f.name.clone()).collect()
-        };
-        out.failed = failing(copy);
+        let fails = |f: u64| copy.model.result(f).is_some_and(|r| r.error.is_some());
+        out.failed = copy.doc.features.iter().filter(|f| fails(f.id)).map(|f| f.name.clone()).collect();
         let state = copy.world_state()?;
         let after = state.body(&made.body).and_then(|b| Some((b, shell_of(&b.body, cmd).ok()?)));
         cancelled(cmd)?;

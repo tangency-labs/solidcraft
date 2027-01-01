@@ -204,7 +204,7 @@ mod tests {
     fn plate(at: &[(f64, f64)]) -> (Shell, Vec<Vec<usize>>, Vec<Vec2>) {
         let shell = holed(at, 4.0);
         let mut found = holes(&shell, &TOL);
-        found.sort_by(|a, b| a.bore.cmp(&b.bore));
+        found.sort_by_key(|h| h.bore);
         let places = found
             .iter()
             .map(|h| Vec2::new(h.axis.origin.x, h.axis.origin.y))

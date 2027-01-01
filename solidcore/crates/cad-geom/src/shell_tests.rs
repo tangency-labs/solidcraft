@@ -15,7 +15,10 @@ pub(crate) fn p(x: f64, y: f64, z: f64) -> Vec3 {
 
 /// Faces by their surface, area and loops of edges; which face is beside which edge is found.
 #[derive(Default)]
-pub(crate) struct Made(Vec<(Shape, f64, Vec<Vec<Vec<Vec3>>>)>);
+pub(crate) struct Made(Vec<(Shape, f64, Loops)>);
+
+/// The points of the edges of each loop.
+type Loops = Vec<Vec<Vec<Vec3>>>;
 
 /// The edges of a corner after corner outline.
 pub(crate) fn corners(points: &[Vec3]) -> Vec<Vec<Vec3>> {
@@ -45,7 +48,9 @@ pub(crate) fn ring(centre: Vec3, r: f64, turn: f64) -> Vec<Vec3> {
 
 pub(crate) fn back(mut edges: Vec<Vec<Vec3>>) -> Vec<Vec<Vec3>> {
     edges.reverse();
-    edges.iter_mut().for_each(|e| e.reverse());
+    for e in &mut edges {
+        e.reverse();
+    }
     edges
 }
 
@@ -290,8 +295,8 @@ fn a_point_as_high_as_a_corner_is_held_all_the_same() {
     for off in [4e-15, -4e-15] {
         for step in s.loops[0].iter_mut().flatten() {
             let n = step.points.len();
-            step.points[0] = step.points[0] + p(off, off, 0.0);
-            step.points[n - 1] = step.points[n - 1] - p(off, off, 0.0);
+            step.points[0] += p(off, off, 0.0);
+            step.points[n - 1] -= p(off, off, 0.0);
         }
         for (x, y) in [5.0, 12.0, 19.0, 20.0, 35.0]
             .iter()

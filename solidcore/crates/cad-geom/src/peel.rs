@@ -890,9 +890,14 @@ fn all(faces: &[usize], new: &dyn Fn(usize) -> Option<usize>) -> Option<Vec<usiz
     faces.iter().map(|&f| new(f)).collect()
 }
 
-/// `f` by its new number, where there is one.
-fn maybe(f: Option<usize>, new: &dyn Fn(usize) -> Option<usize>) -> Option<Option<usize>> {
-    f.map_or(Some(None), |f| new(f).map(Some))
+/// Those of `faces` there are by their new numbers; `None` where one has none.
+fn ends<const N: usize>(
+    faces: [Option<usize>; N],
+    new: &dyn Fn(usize) -> Option<usize>,
+) -> Option<[Option<usize>; N]> {
+    let made = faces.map(|f| f.and_then(new));
+    let same = made.iter().flatten().count() == faces.iter().flatten().count();
+    same.then_some(made)
 }
 
 impl Blend {
@@ -936,12 +941,13 @@ impl Hole {
                 }))
             })
         };
+        let [mouth, floor] = ends([self.mouth, self.floor], new)?;
         Some(Hole {
             seat: seat(self.seat)?,
             far: seat(self.far)?,
             bore: new(self.bore)?,
-            mouth: maybe(self.mouth, new)?,
-            floor: maybe(self.floor, new)?,
+            mouth,
+            floor,
             faces: all(&self.faces, new)?,
             ..self
         })
@@ -1004,13 +1010,14 @@ impl Cut {
             })
         };
         let rim = |l: Vec<Step>| l.into_iter().map(step).collect::<Option<Vec<_>>>();
+        let [floor, mouth, far] = ends([self.floor, self.mouth, self.far], new)?;
         Some(Cut {
             or: (self.or.into_iter())
                 .filter_map(|c| c.renumbered(new))
                 .collect(),
-            floor: maybe(self.floor, new)?,
-            mouth: maybe(self.mouth, new)?,
-            far: maybe(self.far, new)?,
+            floor,
+            mouth,
+            far,
             rims: self.rims.into_iter().map(rim).collect::<Option<_>>()?,
             open: all(&self.open, new)?,
             faces: all(&self.faces, new)?,
@@ -1380,7 +1387,7 @@ impl Profile {
         for s in self.loops.iter_mut().flatten() {
             (s.a, s.b) = (s.a + by, s.b + by);
             if let Curve::Arc { centre, .. } | Curve::Circle { centre, .. } = &mut s.curve {
-                *centre = *centre + by;
+                *centre += by;
             }
         }
         self

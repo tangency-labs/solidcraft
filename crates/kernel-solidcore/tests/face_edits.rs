@@ -6,7 +6,6 @@ extern crate solidcraft_kernel_solidcore as solidcraft_kernel;
 
 use cad_geom::vec_geom::Vec3Geom;
 use solidcore_record::Vec3;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel::rigor::{Rigor, with_rigor};
 use solidcraft_kernel::{
     Body, BoolOp, ExportBody, FaceSurface, MeshTolerance, StepHeader, boolean, box_solid, chamfer, cylinder, delete_faces, face_surface, fillet,

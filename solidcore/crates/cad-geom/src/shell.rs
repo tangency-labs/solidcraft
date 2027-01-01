@@ -358,10 +358,7 @@ impl Shell {
         patch: &'a [usize],
     ) -> impl Iterator<Item = (&'a Step, usize)> + 'a {
         let out = |s: &'a Step| s.beside.filter(|n| !patch.contains(n)).map(|n| (s, n));
-        patch
-            .iter()
-            .flat_map(|&f| self.steps(f))
-            .filter_map(move |s| out(s))
+        patch.iter().flat_map(|&f| self.steps(f)).filter_map(out)
     }
 
     /// The faces beside `patch`, in order.
