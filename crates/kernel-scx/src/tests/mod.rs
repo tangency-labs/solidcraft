@@ -6,6 +6,7 @@ mod drawn;
 mod histories;
 mod neutral;
 mod picks;
+mod sweeps;
 
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::sync::Arc;

@@ -7712,6 +7712,7 @@ dependencies = [
  "scx-cadir",
  "scx-make",
  "scx-num",
+ "scx-nurbs",
  "scx-planar",
  "scx-record",
  "scx-repair",

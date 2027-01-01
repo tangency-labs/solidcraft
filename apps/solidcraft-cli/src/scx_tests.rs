@@ -2,6 +2,8 @@
 //! the composition root sees scx and solidcore together.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod sweeps;
+
 use std::f64::consts::PI;
 use std::sync::Arc;
 
