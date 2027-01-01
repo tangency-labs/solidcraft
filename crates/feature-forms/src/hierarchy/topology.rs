@@ -471,7 +471,9 @@ impl Hierarchy {
             return Err(bad("select edges or points to delete"));
         }
         if !self.dissolved_edges.is_empty() {
-            return Err(bad("Delete Edges needs a Form without dissolved seams"));
+            return Err(bad(
+                "Delete Edges needs a Form without dissolved seams, which keep their points; undo to before the first Dissolve Edge, if Undo still reaches it",
+            ));
         }
         self.check_trim_wall_topology()?;
         let layout = self.layout()?;

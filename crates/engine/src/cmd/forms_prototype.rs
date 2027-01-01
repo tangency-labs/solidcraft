@@ -8137,7 +8137,8 @@ mod tests {
             refused,
             [
                 "Delete Edges takes edges and points; delete faces with Delete Faces".to_owned(),
-                "Delete Edges needs a Form without dissolved seams".to_owned(),
+                "Delete Edges needs a Form without dissolved seams, which keep their points; undo to before the first Dissolve Edge, if Undo still reaches it"
+                    .to_owned(),
                 not_one_face(loop10[0][0].min(loop10[0][1]), loop10[0][0].max(loop10[0][1])),
                 format!("point {middle} would keep 4 of its edges; on a refined Form a point goes only when no face keeps it as a corner"),
                 "the faces joined across these edges would not make one four-sided face; delete other edges, or fewer".to_owned(),

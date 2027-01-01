@@ -184,7 +184,9 @@ and segments, or **CAD diagnostics** to run a CAD check or the cage check.
    stays where it is. Every face that the deletion changes must end with four sides, and a closed
    ring keeps at least three loops; otherwise the tool says why and changes nothing.
    With symmetry on, the mirrored edges and points go too. The surface changes where points are
-   removed; Dissolve edge only hides a seam and keeps every point.
+   removed; Dissolve edge only hides a seam and keeps every point. While a Form has a dissolved
+   seam, both delete tools refuse it: undo to before the first dissolve. A Form opened again after
+   Finish has no such step.
    On a refined Form without dissolved seams, Delete edges and Delete points take out seams that
    Refine Selected Faces or Insert Edge added inside a face: the faces beside them merge back into
    one face, which must be a rectangle. A point that no face keeps as a corner goes, and a selected
