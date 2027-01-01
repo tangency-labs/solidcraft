@@ -420,6 +420,8 @@ fn round_corners_of_rectangles_and_arcs_of_polygons_are_arcs_of_the_outline() {
         // KiCad takes at most half the shorter side, and no negative radius.
         ("radius too large", gr("gr_rect (start 100 80) (end 150 110) (radius 20)"), 1500.0 - 4.0 * corner(15.0), 4),
         ("radius below zero", gr("gr_rect (start 100 80) (end 150 110) (radius -5)"), 1500.0, 0),
+        // Its height comes out as 2.8000000000000114, a hair over twice the radius.
+        ("slot", gr("gr_rect (start 242.1 193.5) (end 261.2 196.3) (radius 1.4)"), 19.1 * 2.8 - 4.0 * corner(1.4), 4),
         ("square as a circle", gr("gr_rect (start 100 80) (end 130 110) (radius 15)"), disc(15.0), 1),
         ("polygon", gr(&format!("gr_poly (pts (xy 100 80) {quarter} (xy 150 110) (xy 100 110))")), 1500.0 - corner(10.0), 1),
         (
@@ -429,6 +431,12 @@ fn round_corners_of_rectangles_and_arcs_of_polygons_are_arcs_of_the_outline() {
             1,
         ),
         ("one arc", gr("gr_poly (pts (xy 100 80) (arc (start 100 110) (mid 115 95) (end 100 80)))"), disc(15.0) / 2.0, 1),
+        (
+            "arcs only",
+            gr("gr_poly (pts (arc (start 100 80) (mid 115 95) (end 100 110)) (arc (start 100 110) (mid 85 95) (end 100 80)))"),
+            disc(15.0),
+            1,
+        ),
         ("turned footprint", fp("100 100 30", "F.Cu", "fp_rect (start -10 -5) (end 10 5) (radius 3)"), 200.0 - 4.0 * corner(3.0), 4),
         ("footprint on the back", fp("100 100 30", "B.Cu", "fp_rect (start -10 -5) (end 10 5) (radius 3)"), 200.0 - 4.0 * corner(3.0), 4),
         ("polygon in a turned footprint", fp("100 100 30", "F.Cu", in_footprint), 200.0 - corner(3.0), 1),
@@ -450,6 +458,21 @@ fn round_corners_of_rectangles_and_arcs_of_polygons_are_arcs_of_the_outline() {
     let (s, c) = (0.5, 3.0_f64.sqrt() / 2.0);
     let expected = Vec2::new(100.0 + 7.0 * c - 2.0 * s, -100.0 + 7.0 * s + 2.0 * c);
     assert!(centre.dist(expected) < 1e-4, "{centre:?}, not {expected:?}");
+}
+
+/// The arcs of a board's polygons share one limit on the points they are drawn with. Past it an arc is
+/// drawn through its three points, and its exact outline stays whole.
+#[test]
+fn polygon_arcs_past_the_boards_limit_are_drawn_through_three_points() {
+    let source = "(gr_poly (pts (xy 0 0) (arc (start 8 0) (mid 9.414214 0.585786) (end 10 2)) (xy 10 5)))";
+    let expr = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0 }.expression(0).unwrap();
+    let mut left = 1;
+    let (fine, _) = poly_outline(&expr, &mut left).unwrap();
+    assert_eq!(left, 0);
+    assert!(fine.len() > 8, "{fine:?}");
+    let (coarse, outline) = poly_outline(&expr, &mut left).unwrap();
+    assert_eq!(coarse, [[0.0, 0.0], [8.0, 0.0], [9.414214, 0.585786], [10.0, 2.0], [10.0, 5.0]]);
+    assert!(outline.unwrap().segs.iter().any(|s| matches!(s, Seg2::Arc { .. })));
 }
 
 /// A 50 x 30 board with round corners of 5 and a 10 x 10 cut-out with round corners of 2 is one
