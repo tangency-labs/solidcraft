@@ -16129,6 +16129,12 @@ fn stored_frames(s: &Session) -> Option<Vec<(String, solidcraft_engine::doc::Mat
     Some(s.doc.body_frames(&st).into_iter().map(|(w, _, _, m)| (w, m)).collect())
 }
 
+/// Where world body `body` stands: what takes a point saved in its frame to the world.
+fn body_placement(s: &Session, body: &str) -> solidcraft_engine::doc::Mat {
+    let frames = stored_frames(s).unwrap_or_default();
+    frames.into_iter().find(|(name, _)| name == body).map_or(solidcraft_engine::doc::IDENTITY, |(_, m)| m)
+}
+
 /// The edge of a visible body through (or nearest) a point.
 pub(crate) fn edge_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     edge_sel_on(s, None, p0)
@@ -17119,7 +17125,7 @@ fn stand_on_face(
         if let Some(inp) = d.inputs.first_mut() {
             inp.items = vec![face];
         }
-        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+        crate::hole_refs::restore(s, d, &solidcraft_engine::doc::IDENTITY, references, &f.edge_names, app.preferences.length_decimals);
     }
 }
 
@@ -18053,15 +18059,21 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         );
                         face_sel(s, on_face).unwrap_or(Sel::Face { body: String::new(), index: 0, point: on_face })
                     };
+                    // A place on a face, its direction and its reference edges are saved in the
+                    // frame of the body picked, a free position and its direction in the feature's
+                    // component's; the pick above is in the world (#45602).
+                    let placed = match &pick {
+                        Sel::Face { body, .. } if !free_start => body_placement(s, body),
+                        _ => frame,
+                    };
                     if let Some(inp) = d.inputs.first_mut() {
                         // Editing a Single hole places it at exactly one point: a pick replaces.
                         inp.multi = false;
                         inp.items = vec![pick];
                     }
-                    // A free position's direction is kept in the feature's component frame.
                     let mut direction = direction.clone();
-                    if frame != solidcraft_engine::doc::IDENTITY {
-                        solidcraft_engine::doc::map_dir_expr(&frame, &mut direction);
+                    if placed != solidcraft_engine::doc::IDENTITY {
+                        solidcraft_engine::doc::map_dir_expr(&placed, &mut direction);
                     }
                     d.extra.insert("direction".into(), pt_expr(&direction));
                     // A position given as expressions (#1678) is sent again while the pick
@@ -18074,7 +18086,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
                         d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
-                    crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
+                    // Everything the references are found by is in the world now.
+                    let _world = WorldRefill::start();
+                    crate::hole_refs::restore(s, &mut d, &placed, references, &f.edge_names, app.preferences.length_decimals);
                 }
             }
             if let Some(to) = to {
