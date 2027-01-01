@@ -1886,6 +1886,36 @@ fn a_path_off_the_faces_is_refused_with_the_place() {
     assert_eq!(s.doc.features.len(), before);
 }
 
+/// #43932: a helical coil whose profile is drawn at the path's start (even with many short
+/// segments clustered at the top of the profile) must start at the profile's own plane, not one
+/// turn lower.
+#[test]
+fn sweep_coil_with_short_top_segments_starts_at_profile_start() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 12.192, "height": 38.335, "operation": "new"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(
+        &mut s,
+        "sketch.helix",
+        json!({"face": [12.192, 0, 19.1675], "input": "turns_and_pitch", "turns": 3.5, "pitch": 6.97, "start": {"point": [12.192, 0, 6.97]}}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [12.692, 0, 6.97], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run(
+        &mut s,
+        "sketch.line",
+        json!({
+            "points": [[0, 0], [0.898, 0], [0.898, 5.0634], [0.88004, 5.17592], [0.82616, 5.28844], [0.73636, 5.40096], [0.61064, 5.51348], [0.449, 5.626], [0, 5.626]],
+            "closed": true
+        }),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.sweep", json!({"sketch": "Profile", "path_sketch": "Path", "path": ["w1"], "operation": "new", "body_name": "Coil"}));
+    let m = measure(&s, "Coil");
+    assert!((m.volume - 1301.313).abs() <= 0.1, "got volume {}", m.volume);
+    assert!(m.bbox.min.z >= 6.97 - 0.05, "coil started too low: {:?}", m.bbox);
+}
+
 /// #14313: the wall 9 × 60 × 40 with a pocket 34 up from Z = 0, one side of it a cubic
 /// curve with its second control point at `[x, y]`, and a path `Up` 6 long from the pocket's roof to the wall's top.
 fn pocketed_wall([x, y]: [f64; 2]) -> Session {

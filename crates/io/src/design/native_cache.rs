@@ -21,21 +21,23 @@ const UNPACKED_INCLINED_FORMAT: &str = "solidcraft-model-cache/11";
 // So does one with distances that an older reader keeps but doesn't build by (`own_distances`
 // lists the kinds of features that have them, which `SavedModel::reads_own_distances` compares).
 fn model_format(records: &Value, packed: bool) -> String {
-    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
-    let version = match (packed, has("rib_growth_records")) {
+    let version = |key: &str| records.get(key).and_then(Value::as_u64);
+    let has = |key: &str| version(key) == Some(1);
+    let base = match (packed, has("rib_growth_records")) {
         (true, false) => FORMAT,
         (true, true) => INCLINED_FORMAT,
         (false, false) => UNPACKED_FORMAT,
         (false, true) => UNPACKED_INCLINED_FORMAT,
     };
-    let walls = match (has("rib_draft_records"), has("rib_new_body_records")) {
-        (true, true) => "+rib-draft+rib-new-body",
-        (true, false) => "+rib-draft",
-        (false, true) => "+rib-new-body",
-        (false, false) => "",
+    // Version 2 has a wall with its thickness on its support.
+    let draft = match version("rib_draft_records") {
+        Some(1) => "+rib-draft",
+        Some(2) => "+rib-draft-2",
+        _ => "",
     };
+    let separate = if has("rib_new_body_records") { "+rib-new-body" } else { "" };
     let distances = if records.get("own_distances").is_some() { "+own-distances" } else { "" };
-    format!("{version}{walls}{distances}")
+    format!("{base}{draft}{separate}{distances}")
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";

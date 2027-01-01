@@ -42,6 +42,8 @@ pub struct Names {
     pub(crate) info: Vec<FaceInfo>,
     /// The features whose names the faces answer to ([`Names::answers_to`]), in order.
     makers: OnceLock<Vec<u64>>,
+    /// Only the candidate indices are shared. A moved copy has its own line placement.
+    merged_sides: OnceLock<Vec<usize>>,
     /// The mesh conversions the faces' names are made from ([`Names::with_same_meshes`]).
     conversions: OnceLock<BTreeMap<String, String>>,
 }
@@ -91,9 +93,21 @@ pub(crate) struct FaceInfo {
 }
 
 impl Names {
+    /// Faces that may need the lines of a merged side when detaching this snapshot.
+    pub(crate) fn merged_sides(&self) -> &[usize] {
+        self.merged_sides.get_or_init(|| {
+            self.faces
+                .iter()
+                .zip(&self.info)
+                .enumerate()
+                .filter_map(|(i, (name, info))| (!info.synonyms.is_empty() && name.contains(":side:")).then_some(i))
+                .collect()
+        })
+    }
+
     /// The faces' names, and what each answers to besides.
     pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
-        Names { faces: Arc::new(faces), info, makers: OnceLock::new(), conversions: OnceLock::new() }
+        Names { faces: Arc::new(faces), info, makers: OnceLock::new(), merged_sides: OnceLock::new(), conversions: OnceLock::new() }
     }
 
     /// Whether some face may answer to a name feature `maker` made (`F<maker>:…`), at any level
@@ -152,7 +166,7 @@ impl Names {
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
-        Names { faces: names, info, makers: OnceLock::new(), conversions: OnceLock::new() }
+        Names { faces: names, info, makers: OnceLock::new(), merged_sides: OnceLock::new(), conversions: OnceLock::new() }
     }
 
     /// Whether face `index`'s name follows exact history.
@@ -227,7 +241,11 @@ pub(crate) fn derive(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage) -> Opti
     // feature made it from, never after another body that stands in the same place: a body built
     // the same way as another there took that body's names, and lost its references when that
     // body was deleted (#44164).
-    let own = lineage.bodies_before(&b.name);
+    // A body a split cuts with or a solid sweep carries, and the plate a tab goes through, are such
+    // bodies too: the history does not hold them, for the faces made with them come from no face it
+    // knows, yet they lie on those bodies'.
+    let mut own = lineage.bodies_before(&b.name);
+    own.extend(o.tools_without_history());
     let (geometric, others) = crate::naming::geometric_names_among(b, o, named.len(), &own);
     let names = finish(b, o, lineage, &operands, from_geometry(h, &operands, &named, geometric, fid));
     if !others {

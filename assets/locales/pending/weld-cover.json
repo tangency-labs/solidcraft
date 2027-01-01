@@ -1,0 +1,10 @@
+{
+  "en": {
+    "cmd.weld.library.check": "Check Against Weld Library",
+    "cmd.weld.procedure.check": "Check Against Weld Procedures"
+  },
+  "de": {
+    "cmd.weld.library.check": "Mit Schweißbibliothek vergleichen",
+    "cmd.weld.procedure.check": "Mit Schweißanweisungen vergleichen"
+  }
+}

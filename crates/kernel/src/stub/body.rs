@@ -912,6 +912,14 @@ impl Body {
         refused("classifying points with their normals")
     }
 
+    /// Where each of `points` lies against the body, with no face and no normal.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn locate_points(&self, _points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        refused("locating points")
+    }
+
     /// The boxes of the body's edges' points, proved: none in the stub build, as for a body
     /// another kernel holds.
     #[must_use]
@@ -2268,6 +2276,14 @@ pub fn iso_comb(_body: &Body, _face: usize, _line: &solidcraft_kernel_api::op_va
 /// # Errors
 /// Always, in the stub build: it reads no face.
 pub fn tangent_face_chain_of_faces(_body: &Body, _faces: &[usize], _angle: f64) -> Result<Vec<usize>> {
+    refused("a face chain")
+}
+
+/// The faces that run on tangentially from `faces` within `angle`, and the edges left undecided.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn tangent_face_chain_and_undecided(_body: &Body, _faces: &[usize], _angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
     refused("a face chain")
 }
 
