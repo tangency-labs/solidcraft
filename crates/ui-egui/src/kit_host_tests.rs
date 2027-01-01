@@ -1076,7 +1076,7 @@ mod view_compass {
     fn hover_text(snap_hint: bool) -> Vec<String> {
         let front = ViewAxes { right: [1.0, 0.0, 0.0], up: [0.0, 0.0, 1.0], back: [0.0, -1.0, 0.0] };
         let centre = pos2(200.0, 200.0);
-        let at = tips(&front, centre).iter().find(|tip| tip.0 == "x").map(|tip| tip.2).unwrap();
+        let at = tips(&front, centre, 1.0).iter().find(|tip| tip.0 == "x").map(|tip| tip.2).unwrap();
         let ctx = crate::ui_kit::test_support::context();
         ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
         let mut texts = Vec::new();
@@ -1091,6 +1091,7 @@ mod view_compass {
                 let compass = Compass {
                     clip: ui.max_rect(),
                     centre,
+                    scale: 1.0,
                     axes: front,
                     hover: Some(at),
                     orbiting: false,

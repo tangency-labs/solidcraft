@@ -257,7 +257,7 @@ impl Cover {
 
     /// The part with its hollow closed, or why it could not be closed: closed once for every
     /// weld and joint of the model ([`SKINS`]).
-    fn skin(&self) -> &Result<Body, String> {
+    pub fn skin(&self) -> &Result<Body, String> {
         self.skin.get_or_init(|| {
             let kept = SKINS.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, skin)) = kept.iter().find(|(part, _)| part.same_shape(&self.body)) {
@@ -597,6 +597,12 @@ pub fn shaped_end(joint: &Joint<'_>, t: f64, legs: [f64; 2], end: End) -> Option
     let curve = joint.wall.edge_curve(joint.edge)?;
     let (wall, seat) = (Part::new(joint.wall).face(joint.wall_face).surf?, Part::new(joint.seat).face(joint.seat_face).surf?);
     section::shaped_end(&wall, &seat, curve.point(t)?, curve.tangent(t)?, legs, end)
+}
+
+/// One length of the bead [`fillet_sewn_ended`] sews with `ends`: the same bead there, but for the length's
+/// own ends.
+pub fn fillet_length_sewn(joint: &Joint<'_>, size: Size, ends: &Ends, length: &Length) -> Result<Sewn, Refusal> {
+    sewn_along(joint, size, ends, Some(length))
 }
 
 /// [`fillet_sewn`] with its ends as `ends` say: a tapered one four and a half legs long, a rounded

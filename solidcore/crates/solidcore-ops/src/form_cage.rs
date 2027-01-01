@@ -9,7 +9,9 @@ pub mod pull;
 pub use kernel::bridge::MAX_SEGMENTS as MAX_BRIDGE_SEGMENTS;
 pub use kernel::chain_curve::MAX_HANDLES as MAX_CURVE_HANDLES;
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
+pub use kernel::inset::{InsetCut, InsetWay, InsetWidth, NoRoom};
 pub use kernel::projection::Projection;
+pub use kernel::slide::{SlideAmount, SlideRail, TooFar};
 pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
@@ -85,6 +87,39 @@ pub fn smooth_points(
         .into_iter()
         .map(|(id, point)| (id, record_vec3(point)))
         .collect())
+}
+
+/// Slide Edge: move each point of `rails` toward the next point on its way, along the curve
+/// through the point behind it where the rail names one. Returns each point with where it ends,
+/// or [`TooFar`] with the shortest edge for a distance that is not shorter than every edge.
+pub fn slide_points(
+    points: &[Vec3],
+    rails: &[SlideRail],
+    amount: SlideAmount,
+) -> solidcore::Result<Result<Vec<(usize, Vec3)>, TooFar>> {
+    let points = checked_controls(points)?;
+    let slid = kernel::slide::slide_points(&points, rails, amount)?;
+    Ok(slid.map(|moved| {
+        moved
+            .into_iter()
+            .map(|(id, point)| (id, record_vec3(point)))
+            .collect()
+    }))
+}
+
+/// Inset: the new point of each of `cuts`, in their order, the width along its edge or in from
+/// both sides of its corner; or [`NoRoom`] with the width that would close the narrowest place.
+///
+/// # Errors
+/// As the kernel's.
+pub fn inset_points(
+    points: &[Vec3],
+    cuts: &[InsetCut],
+    width: InsetWidth,
+) -> solidcore::Result<Result<Vec<Vec3>, NoRoom>> {
+    let points = checked_controls(points)?;
+    let placed = kernel::inset::inset_points(&points, cuts, width)?;
+    Ok(placed.map(|points| points.into_iter().map(record_vec3).collect()))
 }
 
 /// Where interpolated points end ([`interpolate`]).
@@ -209,16 +244,18 @@ pub fn chain_curve_through(
 /// Bridge: the points of the rings between two openings that `strands` join with `segments`
 /// rows of faces, ring by ring from the first opening, one point per strand. Each strand's
 /// points lie on a curve that leaves and arrives the way the cage's `faces` reach its two ends,
-/// by the share `blend` from 0 (straight strands) to 1.
+/// by the share `blend` from 0 (straight strands) to 1. `joined` are the edges of the two sides
+/// where they are runs of edges and not whole openings.
 pub fn bridge_rings(
     points: &[Vec3],
     faces: &[Vec<usize>],
     strands: &[[usize; 2]],
+    joined: &[[usize; 2]],
     segments: usize,
     blend: f64,
 ) -> solidcore::Result<Vec<Vec3>> {
     let points = checked_controls(points)?;
-    let rings = kernel::bridge::bridge_rings(&points, faces, strands, segments, blend)?;
+    let rings = kernel::bridge::bridge_rings(&points, faces, strands, joined, segments, blend)?;
     Ok(rings.into_iter().map(record_vec3).collect())
 }
 
@@ -315,6 +352,12 @@ pub fn offset_limit(
     let aims = aims.iter().copied().map(vec3).collect::<Vec<_>>();
     kernel::offset_limit(&points, rows, &aims, distance)
         .map(|result| result.into_iter().map(record_vec3).collect())
+}
+
+/// Whether two runs of edges, each given by its two ends in the order in which a bridge joins
+/// them, face opposite ways, so that the bridge would cross itself.
+pub fn face_opposite_ways(first: [Vec3; 2], second: [Vec3; 2]) -> bool {
+    kernel::bridge::face_opposite_ways(first.map(vec3), second.map(vec3))
 }
 
 /// Whether a face's corners lie on one line, so that it has no area (to within a millionth of

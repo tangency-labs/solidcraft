@@ -453,6 +453,61 @@ fn shared_edge_note(locale: Locale, text: &str) -> Option<String> {
     Some(format!("{}{message}{}", found.before, found.after))
 }
 
+/// What a Repair Part says first in `text` of loose faces, voids and solids, translated; what stands
+/// after it stays. `None` where it says none of it.
+fn repair_notes(locale: Locale, text: &str) -> Option<String> {
+    let (mut out, mut rest) = (String::new(), text);
+    loop {
+        let note = REPAIR_NOTES.iter().find_map(|(id, args)| {
+            let (values, after) = read_note(Locale::new(&ENGLISH).text(id), args, rest)?;
+            let named: Vec<(&str, &str)> = args.iter().copied().zip(values).collect();
+            Some((locale.format(id, &named), after))
+        });
+        let Some((translated, after)) = note else { break };
+        out.push_str(&translated);
+        rest = after;
+        let Some(next) = rest.strip_prefix(' ') else { break };
+        out.push(' ');
+        rest = next;
+    }
+    (!out.is_empty()).then(|| out + rest)
+}
+
+/// What Repair Part says ([`repair_notes`]), with the values in it in the order they stand there.
+const REPAIR_NOTES: [(&str, &[&str]); 10] = [
+    ("diagnostic.repair_loose_gap_one", &["distance", "gap"]),
+    ("diagnostic.repair_loose_gap_many", &["count", "distance", "gap"]),
+    ("diagnostic.repair_loose_gap_nearest", &["count", "distance", "gap"]),
+    ("diagnostic.repair_loose_edge_one", &["distance"]),
+    ("diagnostic.repair_loose_edge_many", &["count", "distance"]),
+    ("diagnostic.repair_loose_edge_nearest", &["count", "distance"]),
+    ("diagnostic.repair_maybe_void_one", &[]),
+    ("diagnostic.repair_maybe_void_many", &["count"]),
+    ("diagnostic.repair_made_void_one", &[]),
+    ("diagnostic.repair_made_void_many", &["count"]),
+];
+
+/// The values of `args` where `text` starts with the English message `english`, and what stands after
+/// it. A value is a count or a length, whose decimal point ends no sentence.
+fn read_note<'a>(english: &str, args: &[&str], text: &'a str) -> Option<(Vec<&'a str>, &'a str)> {
+    let (mut fixed, mut rest) = (english, text);
+    let mut values = Vec::with_capacity(args.len());
+    for arg in args {
+        let (before, after) = fixed.split_once(&format!("{{{arg}}}"))?;
+        rest = rest.strip_prefix(before)?;
+        let next = after.split('{').next().unwrap_or_default();
+        let ends = |at: usize| next != "." || rest.get(at + 1..).is_some_and(|after| after.is_empty() || after.starts_with(' '));
+        let (at, _) = rest.match_indices(next).find(|(at, _)| ends(*at))?;
+        let (value, left) = rest.split_at_checked(at)?;
+        if value.is_empty() || value.len() > 40 {
+            return None;
+        }
+        values.push(value);
+        (fixed, rest) = (after, left);
+    }
+    Some((values, rest.strip_prefix(fixed)?))
+}
+
 /// Each Stitch result said to remain open in `text`, with what the Stitch says after it, translated
 /// where it stands: a pattern of a Stitch says so of each of its results, joined as
 /// `append_warning` joins notes. `None` where there is none.
@@ -823,6 +878,10 @@ impl LocaleNames for Locale {
         if let Some(message) = airfoil_binary_hint(self, text) {
             return message;
         }
+
+        if let Some(told) = crate::dialogs_weld::refused(text, self) {
+            return told;
+        }
         // A linked design's name is user text, even when it contains a backtick.
         if let Some((before, after)) = Locale::new(&ENGLISH).text("diagnostic.bom_missing_suppressions").split_once("{design}")
             && let Some(design) = text.strip_prefix(before).and_then(|rest| rest.strip_suffix(after))
@@ -840,6 +899,9 @@ impl LocaleNames for Locale {
         }
         if let Some(message) = revolve_axis_hint(self, text) {
             return message;
+        }
+        if let Some((feature, maker)) = solidcraft_engine::doc::maker_failed_parts(text) {
+            return tr!(self, "diagnostic.pick_maker_failed", feature = &self.given_name(feature), maker = &self.given_name(maker));
         }
         if let Some(picks) = solidcraft_engine::doc::old_profile_places::PicksToCheck::read(text) {
             let named: Vec<String> = picks.steps.iter().map(|step| format!("`{}`", self.given_name(step))).collect();
@@ -880,6 +942,9 @@ impl LocaleNames for Locale {
             };
         }
         if let Some(message) = stitch_results_open(self, text) {
+            return message;
+        }
+        if let Some(message) = repair_notes(self, text) {
             return message;
         }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
@@ -967,6 +1032,7 @@ impl LocaleNames for Locale {
             "diagnostic.blend_open_rim",
             "diagnostic.emboss_across_axis",
             "diagnostic.thread_flat_face",
+            "diagnostic.shaft_spline_foot_step",
             "diagnostic.step_pmi_zero_length",
             "diagnostic.drawing_dimension_reads_zero_horizontal",
             "diagnostic.drawing_dimension_reads_zero_vertical",
@@ -1099,6 +1165,13 @@ pub fn tr_engine_error(error: &str) -> String {
         if text == english {
             return tr_by_id(id).to_string();
         }
+    }
+    if text == solidcraft_engine::cmd::TANGENT_TWO_LINES {
+        return tr!(
+            "sketch.error.tangent_two_lines",
+            circle = solidcraft_ui_text::tr_command("sketch.circle.two_tangent", "2-Tangent Circle"),
+            fillet = solidcraft_ui_text::tr_command("sketch.fillet", "Fillet")
+        );
     }
     if let Some((name, ids)) = text
         .strip_prefix("ambiguous component `")
@@ -1510,6 +1583,24 @@ mod tests {
         assert_eq!(Locale::for_language("de").diagnostic(english), german);
         let prefix = "Turn: ";
         assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    /// #39496: Tangent's refusal of two lines names the tools as their buttons do, in the window's
+    /// language, and in English reads as the engine says it.
+    #[test]
+    fn tangent_on_two_lines_names_the_tools_to_use_in_the_ui_language() {
+        install();
+        solidcraft_engine_app::install();
+        let cmd = "sketch.constraint.tangent";
+        let english = solidcraft_engine::cmd::TANGENT_TWO_LINES;
+        for language in ["en", "de", "ar", "ja"] {
+            let _scope = scope(language);
+            let status = crate::friendly_error(cmd, &format!("invalid parameters for `{cmd}`: {english}"));
+            for (tool, label) in [("sketch.circle.two_tangent", "2-Tangent Circle"), ("sketch.fillet", "Fillet")] {
+                assert!(status.contains(solidcraft_ui_text::tr_command(tool, label)), "{language}: {status}");
+            }
+            assert_eq!(status == english, language == "en", "{language}: {status}");
+        }
     }
 
     /// Create Components from Bodies says in the app's language what stays of a history, with the
@@ -2091,6 +2182,21 @@ mod tests {
         }
     }
 
+    /// A pick on a face of a feature that failed is said in each language with both names as given.
+    #[test]
+    fn a_pick_on_a_failed_feature_keeps_both_names() {
+        install();
+        let message = solidcraft_engine::doc::maker_failed_message("Fillet {2}", "Rim `, which failed; fix ` {5}");
+        assert_eq!(solidcraft_engine::doc::maker_failed_parts(&message), Some(("Fillet {2}", "Rim `, which failed; fix ` {5}")));
+        assert_eq!(solidcraft_engine::doc::reselect_parts(&message), None);
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "eu", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            assert_ne!(translated, message, "{language}");
+            assert!(translated.contains("Fillet {2}") && translated.contains("{5}"), "{language}: {translated}");
+        }
+    }
+
     #[test]
     fn a_step_to_check_after_opening_an_old_design_keeps_its_name() {
         install();
@@ -2362,6 +2468,49 @@ mod tests {
                     "{language}: {translated}"
                 );
             }
+        }
+    }
+
+    /// The warning of a real Repair Part, a box with a loose lid and a solid in it, is translated note by
+    /// note, and what it says after them stays.
+    #[test]
+    fn what_a_repair_says_of_loose_faces_and_voids_is_translated() {
+        install();
+        let mut s = solidcraft_engine::Session::default();
+        let mut run = |command: &str, params: serde_json::Value| s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        let solid = |name: &str, z: f64, [side, height]: [f64; 2]| {
+            let low = (20.0 - side) / 2.0;
+            serde_json::json!({"length": side, "width": side, "height": height, "corner": [low, low, z], "body_name": name})
+        };
+        run("solid.box", solid("P", 0.0, [20.0, 10.0]));
+        run("surface.unstitch", serde_json::json!({"body": "P", "faces": [[10, 10, 10]]}));
+        run("solid.move", serde_json::json!({"bodies": ["Body1"], "translate": [0, 0, 0.5]}));
+        run("solid.box", solid("S", 2.0, [10.0, 6.0]));
+        run("surface.stitch", serde_json::json!({"bodies": ["P", "Body1", "S"], "tolerance": 0.001, "allow_open": true}));
+        let said = run("body.repair", serde_json::json!({"body": "P", "patch_holes": true}))["warning"].as_str().unwrap().to_string();
+        let lid = "1 loose face was left out. It is 0.5 mm away from the part, more than the gap of 0.2 mm.";
+        assert_eq!(said, format!("{lid} 1 solid inside the part was made a void. Its faces pointed outwards."));
+        let german = Locale::for_language("de");
+        let part = |id: &str, args: &[(&str, &str)]| german.format(id, args);
+        let lid_de = part("diagnostic.repair_loose_gap_one", &[("distance", "0.5 mm"), ("gap", "0.2 mm")]);
+        let void_de = part("diagnostic.repair_made_void_one", &[]);
+        assert!(!lid_de.contains("loose") && !void_de.contains("solid"), "{lid_de} {void_de}");
+        assert_eq!(german.diagnostic(&said), format!("{lid_de} {void_de}"));
+        assert_eq!(
+            german.diagnostic(&format!("{lid} a hole of 4 edges is left open; more")),
+            format!("{lid_de} a hole of 4 edges is left open; more")
+        );
+        for (id, args) in REPAIR_NOTES {
+            let args: Vec<(&str, &str)> = args.iter().map(|arg| (*arg, if *arg == "count" { "3" } else { "1.25 in" })).collect();
+            let english = Locale::new(&ENGLISH).format(id, &args);
+            for locale in ["ar", "de", "ja", "pt-BR", "zh"] {
+                let locale = Locale::for_language(locale);
+                assert_eq!(locale.diagnostic(&english), locale.format(id, &args), "{id}");
+                assert_ne!(locale.diagnostic(&english), english, "{id}");
+            }
+        }
+        for other in ["1 loose face was left out.", "3 solids inside the part", "some other warning"] {
+            assert_eq!(german.diagnostic(other), other);
         }
     }
 

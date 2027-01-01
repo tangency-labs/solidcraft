@@ -1071,6 +1071,344 @@ fn shell_rounded_block_at_the_origin_with_a_noisy_corner_pole() {
     }
 }
 
+/// The volume left of the block `[length, width, height]` named A shelled `wall` with the face at
+/// `open` left out, or the refusal. Each slot is a box `(corner, size, angle, to)` turned by
+/// `angle` degrees about the z axis through the origin, moved by `to` and cut out of A.
+#[allow(clippy::type_complexity)] // a row of the tests below
+fn turned_slots_shelled(
+    [length, width, height]: [f64; 3],
+    slots: &[([f64; 3], [f64; 3], f64, [f64; 3])],
+    open: [f64; 3],
+    wall: f64,
+) -> Result<f64, String> {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": length, "width": width, "height": height, "operation": "new", "body_name": "A"}));
+    for (i, (corner, [l, w, h], angle, to)) in slots.iter().enumerate() {
+        let name = format!("S{i}");
+        run(&mut s, "solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": angle, "translate": to}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": [name], "operation": "cut"}));
+    }
+    s.execute("solid.shell", &json!({"faces": [open], "thickness": wall})).map_err(|e| e.to_string())?;
+    sound(&s);
+    Ok(volume(&s))
+}
+
+/// #38534: four turned slots in a block, shelled 2.5 with the bottom open. By hand, layer by
+/// layer: the block less the slots is 11747.842. The hollow is the block moved in by 2.5, from
+/// the bottom up to 2.5 under the top, less each slot grown by 2.5 to every side. Its area is
+/// 237.245348 up to 7.959040 (2.5 under the third and the fourth slot), 39.657174 up to 11.627507,
+/// 96.082475 up to 14.959040, 202.801358 up to 17.102299, and the whole 19 x 25 = 475 up to 17.5:
+/// 1888.245 + 145.481 + 320.102 + 434.656 + 188.908 = 2977.392. That leaves 8770.450.
+///
+/// The part has a sliver of a floor, 0.0087 x 0.0325, and the check of the wall found no point
+/// inside it, so the shell was refused.
+#[test]
+fn a_block_with_four_turned_slots_and_a_sliver_of_a_floor_is_shelled() {
+    let got = turned_slots_shelled(
+        [30.0, 24.0, 20.0],
+        &[
+            ([-4.3067365, -4.8251095, 10.45904], [8.613473, 9.650219, 2.0], 44.99999063801583, [11.178148, 14.212831, 0.0]),
+            ([-13.822536, -4.4915975, 10.45904], [27.645072, 8.983195, 4.1432590000000005], 255.00002334312904, [18.247766, 17.651424, 0.0]),
+            ([-12.0912855, -4.3932975, -1.0], [24.182571, 8.786595, 10.127507], 314.9999917618903, [18.332768, 17.761663, 0.0]),
+            ([-10.1206325, -4.471697, 10.45904], [20.241265, 8.943394, 2.0], 239.9999882666041, [13.639194, 9.874573, 0.0]),
+        ],
+        [6.536775217819359, 8.975165350146296, 0.0],
+        2.5,
+    )
+    .unwrap();
+    assert!((got - 8770.450497).abs() < 1e-3, "{got}");
+}
+
+/// #38534: a slot through the whole block and three more, shelled 3 with the top open. By hand,
+/// layer by layer: the block less the slots is 31435.489. The hollow is the block moved in by 3
+/// (49.232891 x 21.394986), from 3 up to the top, less each slot grown by 3 to every side. Its
+/// area is 674.647853 up to 5.522229, 603.931473 up to 8.808202, 632.107215 up to 15.823291, and
+/// 699.856006 up to the top: 1701.616 + 1984.503 + 4434.288 + 5026.596 = 13147.003. That leaves
+/// 18288.486.
+///
+/// The slot through the block parts the hollow in two, 7748.890 and 5398.113, and both reach the
+/// top. The larger was left solid, 26037.377, without a word. The shell may be refused, but never
+/// so.
+#[test]
+fn a_shell_is_refused_where_one_of_two_hollows_under_its_open_top_is_lost() {
+    let shelled = turned_slots_shelled(
+        [55.232891, 27.394986, 23.00562],
+        &[
+            ([-11.0, -2.0, -1.0], [22.0, 4.0, 25.00562], 314.9999917618903, [33.0, 14.0, 0.0]),
+            ([-3.5, -5.0, 8.522229], [7.0, 10.0, 4.301062], 300.0000139811449, [34.0, 10.0, 0.0]),
+            ([-15.0, -3.0, -1.0], [30.0, 6.0, 6.808202], 300.0000139811449, [29.0, 13.0, 0.0]),
+            ([-5.5, -1.0, 8.522229], [11.0, 2.0, 15.483391000000001], 180.00001984784282, [19.0, 20.0, 0.0]),
+        ],
+        [41.493248921499756, 14.330023483352976, 23.00562],
+        3.0,
+    );
+    if let Ok(got) = shelled {
+        assert!((got - 18288.486001).abs() < 1e-3, "{got}");
+    }
+}
+
+/// #38534: four turned slots, two of them through the block, shelled 3 with the top open. By
+/// hand, layer by layer: the block less the slots is 11389.652. The hollow is the block moved in
+/// by 3, from 3 up to the top, less each slot grown by 3 to every side. Its area is 143.012962 up
+/// to 11.234669, 156.134352 up to 12.805489, and 282.415707 up to the top at 14.111917:
+/// 1177.664 + 245.259 + 368.956 = 1791.879. That leaves 9597.773.
+///
+/// The top opens on three pieces of it. The one that runs over the last slot, only 1.306 high
+/// there, is 825.966, and it was left solid, 10423.738, without a word: no point of the top over
+/// it is two walls from every other face. The shell may be refused, but never so.
+#[test]
+fn a_shell_is_refused_where_a_low_hollow_under_its_open_top_is_lost() {
+    let shelled = turned_slots_shelled(
+        [33.97072586547241, 28.871672695645316, 14.111916754516818],
+        &[
+            (
+                [-3.5997348826791744, -2.041187513995889, -1.0],
+                [7.199469765358349, 4.082375027991778, 9.234669066660059],
+                243.55226584668665,
+                [12.495929203540548, 13.731182338773571, 0.0],
+            ),
+            (
+                [-5.521671197702197, -3.004737183067453, -1.0],
+                [11.043342395404395, 6.009474366134906, 16.11191675451682],
+                228.5149201085385,
+                [19.86926579560308, 8.194701288545435, 0.0],
+            ),
+            (
+                [-4.150970706348954, -3.595368406443399, -1.0],
+                [8.301941412697907, 7.190736812886798, 16.11191675451682],
+                63.66029703261921,
+                [11.397378299688112, 17.038371323237385, 0.0],
+            ),
+            (
+                [-6.573782173701074, -5.132987627357164, 5.088648815056742],
+                [13.147564347402149, 10.265975254714329, 4.716840501191894],
+                89.41835999121487,
+                [21.115030502642988, 17.149966409014844, 0.0],
+            ),
+        ],
+        [11.935341718654168, 24.357862008594232, 14.111916754516818],
+        3.0,
+    );
+    if let Ok(got) = shelled {
+        assert!((got - 9597.772632).abs() < 1e-3, "{got}");
+    }
+}
+
+/// #38534: a tilted slot through a block and two more cut into its top, tilted by 14.03 and 14.7
+/// degrees and turned 18.113 degrees to each other, shelled 2 with the top open. The block less the
+/// slots is 18693.093. The hollow is the block moved in by 2, from 2 up to the top, less each slot
+/// grown by 2 to every side, its area layer by layer that of the rectangle less the three slots'
+/// polygons there: 9743.530, which leaves 8949.562.
+///
+/// The hollow opens on most of the top, and nearly all of it was left solid, 18668.8, without a word.
+/// Two sides of the last two slots run nearly along each other, so the corner between a leaning side
+/// and the next one reaches far, and every point across the slot was taken for a part of that corner.
+/// The shell may be refused, but never so.
+#[test]
+fn a_shell_is_refused_where_the_hollow_beside_leaning_slots_under_its_open_top_is_lost() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 0], "length": 38.089039, "width": 25.805363, "height": 21.394711, "operation": "new", "body_name": "P"}),
+    );
+    for (name, corner, [l, w, h], tilt, turn, to) in [
+        ("S0", [-3.114057, -2.750972, -1.0], [6.228114, 5.501944, 23.394711], -6.03, 150.0, [8.180547, 6.364941, 0.0]),
+        ("S1", [-14.527445, -1.830643, 14.908424], [29.05489, 3.661286, 42.789422], 14.03, 105.0, [13.512417, 15.470727, 0.0]),
+        ("S2", [-11.511394, -3.573809, 15.049145], [23.022787, 7.147617, 42.789422], 14.7, 123.113, [19.250324, 12.84932, 0.0]),
+    ] {
+        run(&mut s, "solid.box", json!({"corner": corner, "length": l, "width": w, "height": h, "operation": "new", "body_name": name}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [1, 0, 0], "angle": tilt}));
+        run(&mut s, "solid.move", json!({"bodies": [name], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": turn, "translate": to}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": [name], "operation": "cut"}));
+    }
+    let block = volume(&s);
+    assert!((block - 18693.093).abs() < 1e-2, "{block}");
+    if s.execute("solid.shell", &json!({"faces": [[35.162807, 3.159342, 21.394711]], "thickness": 2.0, "body": "P"})).is_ok() {
+        sound(&s);
+        let got = volume(&s);
+        assert!((got - 8949.5625).abs() < 1e-2, "{got}");
+    }
+}
+
+/// The block of acid-3's stage 6 (solidcore#3361): 80 × 60 × 30 with a Ø4.917 bore 20 deep at the
+/// top's centre, tapped with a modelled M6 × 1 thread down 15 (`thread`), and a Ø3 notch cut 4
+/// deep into the top front edge 0.00001 clear of the left face (`notch`), closed-shelled 1.2 mm
+/// inward: the volume of the walls.
+fn acid_3_block_shell(thread: bool, notch: bool) -> f64 {
+    let what = format!("thread {thread}, notch {notch}");
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 30, "corner": [0, 0, 0], "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.4585, "height": 20, "base": [40, 30, 10], "operation": "cut", "targets": ["Part"]}));
+    if thread {
+        run(&mut s, "solid.thread", json!({"face": [42.4585, 30, 25], "designation": "M6x1", "modeled": true, "length": 15}));
+    }
+    if notch {
+        run(&mut s, "solid.cylinder", json!({"radius": 1.5, "height": 6, "base": [1.50001, 0, 26], "operation": "cut", "targets": ["Part"]}));
+    }
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.2, "direction": "inside", "body": "Part"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{what}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "{what}: one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "{what}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{what}: {:?}", st.bodies[0].body.validity());
+    volume(&s)
+}
+
+/// solidcore#3361: the tapped block of acid-3 shells, with and without the notch. Before, the
+/// thread was refused after minutes ("an edge of its offset closes to nothing"): the 1.2 mm wall
+/// uses up every tooth (from 0.758 mm on), yet each tooth's inset was offset and closed. The
+/// notch's wall is split at its cylinder's seam, which the shell's retry joins; that retry turned
+/// the seams of the thread's roots too, and with the notch the shell ran past five minutes. The
+/// notch is far from the thread, so it takes as much off the tapped block's shell as off the
+/// plain bored block's.
+#[test]
+fn a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds() {
+    let plain = acid_3_block_shell(false, false);
+    let plain_notched = acid_3_block_shell(false, true);
+    let tapped = acid_3_block_shell(true, false);
+    let tapped_notched = acid_3_block_shell(true, true);
+    let (got, want) = (tapped_notched - tapped, plain_notched - plain);
+    assert!(want < -1.0, "the notch {want}");
+    assert!((got - want).abs() < 1e-9 * tapped, "the notch takes {got} off the tapped block's shell, {want} off the bored block's");
+}
+
+/// solidcore#3361 review: a bracket's upper arm tapped M8 × 1.25 (root R = 4) over a Ø6.974
+/// clearance hole through its lower arm, closed-shelled 1.031 mm inward. The cavity round the
+/// clearance hole stops at r + t, r = 3.487; the filling's hole of radius R ran on through the
+/// lower arm and stopped it at R + t, π((R + t)² − (r + t)²) · 4.031 = 62.035 mm³ short.
+#[test]
+fn a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30.87, "width": 30.87, "height": 17.946, "corner": [0, 0, 0], "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 25.715, "width": 32.87, "height": 4.093, "corner": [5.155, -1, 6.093], "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 3.487, "height": 8.093, "base": [15.435, 15.435, -1], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3.3235, "height": 9.26, "base": [15.435, 15.435, 9.686], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [18.7585, 15.435, 14.066], "designation": "M8x1.25", "modeled": true}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.031, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+    let cavity = before - volume(&s);
+    assert!((cavity - 7910.952).abs() < 1e-3, "the cavity {cavity}, want 7910.952");
+}
+
+/// A 40 mm cube with a blind Ø8.376 bore 30 deep from the top, tapped M10 × 1.5 for `length`
+/// from the top and closed-shelled 2.196 mm inward: what the shell takes off.
+fn blind_m10_shell(length: f64) -> f64 {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.188, "height": 31, "base": [20, 20, 10], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [24.188, 20, 37], "designation": "M10x1.5", "modeled": true, "length": length}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2.196, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "length {length}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "length {length}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "length {length}: {:?}", st.bodies[0].body.validity());
+    before - volume(&s)
+}
+
+/// solidcore#3361 review: a blind M10 × 1.5 tap 19.06 long, under a wall of 2.196, was refused
+/// after minutes ("a face and the face beside it no longer meet at their corner"), and so were
+/// 19.2 to 19.5; 18.9 and 21 built. The filled copy's root keeps the seam its merge gives it,
+/// and at 19.06 that seam ran through a vertex of the lowest turn's flank: the seams' clearance
+/// turned it, and the root's offset then left the corner of the end cap, that flank and the
+/// root open. Each millimetre more of thread turns plain bore, whose cavity stops at r + t, into
+/// consumed teeth, whose cavity stops at R + t: the shell takes π((R + t)² − (r + t)²) less off
+/// for it, R = 5 and r the bore's 4.188101 as the Thread feature sets it.
+#[test]
+fn a_closed_shell_of_a_blind_m10_tap_builds_at_each_thread_length() {
+    let (big, small) = (5.0_f64 + 2.196, 4.188_101_183_952_085_f64 + 2.196);
+    let per_mm = std::f64::consts::PI * (big * big - small * small);
+    let lengths = [18.9, 19.06, 19.5];
+    let taken: Vec<f64> = lengths.iter().map(|&l| blind_m10_shell(l)).collect();
+    for i in 1..lengths.len() {
+        let got = (taken[i - 1] - taken[i]) / (lengths[i] - lengths[i - 1]);
+        assert!((got - per_mm).abs() < 1e-5 * per_mm, "{} to {}: {got} mm³ less per mm, want {per_mm}", lengths[i - 1], lengths[i]);
+    }
+}
+
+/// solidcore#3361 review: a 40 mm cube bored Ø4.917 through and tapped M6 × 1 (root R = 3), a
+/// slot x < 29, z 14 to 26 across it that leaves the thread in two stretches, and a plate x 5 to
+/// 40, z 18 to 22.5 across the slot with a plain hole of radius 2.6 on the thread's axis,
+/// closed-shelled 0.85 mm inward. The filling's one hole from the lowest stretch's foot to the
+/// highest's top took the plate's ring between 2.6 and R for teeth: the cavity came out
+/// π((R + t)² − (r + t)²)(4.5 − 2t) = 25.686 mm³ short. Each stretch is filled by itself now.
+#[test]
+fn a_closed_shell_of_a_thread_in_two_stretches_keeps_the_ring_between() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.4585, "height": 42, "base": [20, 20, -1], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [22.4585, 20, 5], "designation": "M6x1", "modeled": true}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": 42, "height": 12, "corner": [-1, -1, 14], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.box", json!({"length": 35, "width": 40, "height": 4.5, "corner": [5, 0, 18], "operation": "join", "targets": ["P"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.6, "height": 6.5, "base": [20, 20, 17], "operation": "cut", "targets": ["P"]}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 0.85, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+    let cavity = before - volume(&s);
+    assert!((cavity - 42288.827).abs() < 1e-3, "the cavity {cavity}, want 42288.827");
+}
+
+/// A 40 mm cube with a blind Ø8.376 bore from `floor` up out of the top, tapped M10 × 1.5 for
+/// `length` from the top and closed-shelled 2.196 mm inward: what the shell takes off.
+fn blind_m10_floor_shell(length: f64, floor: f64) -> f64 {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 40, "corner": [0, 0, 0], "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.188, "height": 41.0 - floor, "base": [20, 20, floor], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [24.188, 20, 37], "designation": "M10x1.5", "modeled": true, "length": length}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 2.196, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "length {length}, floor {floor}: {errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "length {length}, floor {floor}: the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "length {length}, floor {floor}: {:?}", st.bodies[0].body.validity());
+    before - volume(&s)
+}
+
+/// solidcore#3361 review: a blind M10 × 1.5 tap whose thread ends within a pitch of the bore's
+/// floor was left to the plain offset (refused after minutes): the check for material inside the
+/// flanks began a pitch before the thread's end, on the floor. It begins at the end cap's plane
+/// now, where the filling does; and the filled copy's bore seam, where it runs through a vertex of
+/// the thread's flanks, is turned clear of them: it split the lowest flank's corner with the bore,
+/// whose offset meets the floor's rim there (19.06 long was refused; 19.5 built). With the floor
+/// `gap` under the thread's end, a thread and a bore both `more` longer are the same part moved
+/// down `more`, but for a slab of plain block under the floor that is now consumed thread: the
+/// shell takes π(R + t)² · `more` less off, R = 5.
+#[test]
+fn a_closed_shell_of_a_blind_m10_tap_ending_near_its_floor_builds() {
+    let per_mm = {
+        let bore: f64 = 5.0 + 2.196;
+        std::f64::consts::PI * (bore * bore)
+    };
+    let (length, more) = (19.06, 0.44);
+    for gap in [0.3, 1.0] {
+        let floor = 40.0 - length - gap;
+        let short = blind_m10_floor_shell(length, floor);
+        let long = blind_m10_floor_shell(length + more, floor - more);
+        let got = (short - long) / more;
+        assert!((got - per_mm).abs() < 1e-5 * per_mm, "floor {gap} under the thread: {got} mm³ less per mm, want {per_mm}");
+    }
+}
+
 /// The hole splits the top. Opening its larger piece leaves the smaller piece solid
 /// where the enlarged bore (radius 6) meets the inset bar (radius 18).
 #[test]
