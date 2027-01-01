@@ -9928,6 +9928,58 @@ fn a_face_is_not_prepared_with_what_was_prepared_of_another_body() {
     }
 }
 
+/// The chart of a whole tube starts and ends at one point, its outer equator. A point just short of
+/// the end is as near the first sample as the last one: its parameters are found all the same,
+/// from nothing and from either end.
+#[test]
+fn a_point_beside_the_start_of_a_whole_tube_has_its_own_parameters() {
+    let tau = std::f64::consts::TAU;
+    let torus = Analytic::Torus {
+        c: Vec3::new(0., 0., 41.327),
+        a: Vec3::new(0., 0., 1.),
+        major: 7.313,
+        minor: 1.711,
+    };
+    let s = S3::from_analytic(&torus, [0., tau], Vec3::ZERO).unwrap();
+    for angle in [1e-9, 1e-6, 1e-3, 0.01, 0.03, 0.083, 0.2] {
+        for v in [angle, tau - angle] {
+            let p = s.point([1.37, v]);
+            for hint in [None, Some([1.37, 0.]), Some([1.37, tau])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let off = s.point(uv).dist(p);
+                assert!(off < 1e-12, "{v} from {hint:?}: {uv:?}, {off} away");
+            }
+        }
+    }
+}
+
+/// A closed profile can have a corner where it starts and ends. A point off the ring beyond that
+/// corner is nearest to the corner itself, from nothing and from either end.
+#[test]
+fn a_point_beyond_the_corner_a_closed_profile_starts_at_is_nearest_to_it() {
+    let at = |r: f64, h: f64| Vec3::new(r, 0., h);
+    let corner = at(8.4537, 0.);
+    let profile = vec![corner, at(11.2791, -2.0841), at(11.6143, 2.9179), corner];
+    let (origin, up) = (Vec3::ZERO, Vec3::new(0., 0., 1.));
+    let turn = [0., std::f64::consts::TAU];
+    let ring = surface::Rev::new(origin, up, None, C3::Polyline(profile), turn).unwrap();
+    let s = S3::Rev(Box::new(ring));
+    let [first, last] = s.domain()[1];
+    for off in [1e-6, 1e-4, 1e-2, 0.26] {
+        for lean in [-0.37, 0., 0.37] {
+            let p = corner + at(-off, lean * off);
+            for hint in [None, Some([0., first]), Some([0., last])] {
+                let uv = s.inverse(p, hint).unwrap();
+                let miss = s.point(uv).dist(corner);
+                assert!(
+                    miss < 1e-12,
+                    "{off} {lean} from {hint:?}: {uv:?}, {miss} away"
+                );
+            }
+        }
+    }
+}
+
 /// The sheet a polynomial of degree 3 or less each way gives over `u` and `v`, as a face alone.
 fn cubic_sheet(at: impl Fn(f64, f64) -> [f64; 3], u: [f64; 2], v: [f64; 2]) -> Brep {
     // The control points of the cubic through its values at 0, 1/3, 2/3 and 1.
