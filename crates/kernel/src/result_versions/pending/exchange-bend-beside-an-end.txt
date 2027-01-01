@@ -1,1 +1,0 @@
-exchange: an imported curve that turns sharply just inside its end can be cut there, so a repaired body can have other edges (#15301)

@@ -175,7 +175,7 @@ fn asm_edges(asm: &Assembly, lp: &[AUse]) -> Result<Vec<RimEdge>> {
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
             let (s, t) = asm.ends(u).ok_or_else(|| fail("edge"))?;
             let (a, b) = (asm.point(s).ok_or_else(|| fail("vertex"))?, asm.point(t).ok_or_else(|| fail("vertex"))?);
-            Ok(RimEdge { a, b, forward: u.forward, curve: e.curve.clone(), form: e.nurbs.clone(), interval: e.interval })
+            Ok(RimEdge { a, b, forward: u.forward, curve: e.curve.clone(), form: e.nurbs.as_deref().cloned(), interval: e.interval })
         })
         .collect()
 }
@@ -342,6 +342,49 @@ pub fn rim_band(body: &Body, at: Vec3, width: f64, free: f64, outside: bool) -> 
     })
 }
 
+/// The solid of the band `width` wide along a planar rim's chosen edge, `reach` along the face's
+/// outward normal (negative: into the body), and `true` where the rim has an edge that
+/// [`rim_band`] doesn't follow. A band along lines and circular arcs is its profile extruded.
+/// Along any other curve, the ellipse of a tube cut at a slope among them, the face's edge is
+/// raised as a sheet and the kernel thickens that into the rim: the far side of an ellipse's band
+/// is no ellipse, but the sheet's exact offset.
+pub fn rim_band_solid(body: &Body, at: Vec3, width: f64, reach: f64, outside: bool) -> Result<Vec<Body>> {
+    match rim_band(body, at, width, 0.0, outside) {
+        Ok((plane, band)) => solidcraft_kernel::extrude(&plane, &[band], reach.min(0.0), reach.max(0.0)),
+        Err(refused @ KernelError::Lip(LipRefusal::RimCurve(_))) => curved_band(body, at, width, reach, outside, refused),
+        Err(e) => Err(e),
+    }
+}
+
+/// [`rim_band_solid`] along a rim of any curves, `refused` where they aren't read exactly in the
+/// rim's plane.
+fn curved_band(body: &Body, at: Vec3, width: f64, reach: f64, outside: bool, refused: KernelError) -> Result<Vec<Body>> {
+    let (fi, _) = face_at(body, at)?;
+    let plane = body.planar_face(fi).ok_or_else(|| fail("the face must be planar"))?;
+    let on = match solidcraft_kernel::planar_faces_on(body, &plane, body.tolerance()) {
+        Ok(on) => on,
+        Err(e @ KernelError::Stopped(_)) => return Err(e),
+        Err(_) => return Err(refused),
+    };
+    let regions = on.into_iter().find(|f| f.face == fi).map(|f| f.regions).unwrap_or_default();
+    let [region] = regions.as_slice() else { return Err(refused) };
+    let [hole] = region.holes.as_slice() else { return Err(fail("the face must have an outer and one inner loop (a rim)")) };
+    // Either way round the rim is on the edge's left, and a sheet's own side on its right.
+    let along = if outside { region.outer.ccw() } else { hole.ccw().reversed() };
+    let sheet = solidcraft_kernel::extrude_sheet_whole_curves(&plane, &[along.segs], reach.min(0.0), reach.max(0.0), &one_ellipse)?;
+    Ok(vec![solidcraft_kernel::thicken(&sheet, -width, false)?])
+}
+
+/// Whether `t` is a further piece of the ellipse `s` is on, so that a wall along both is one face.
+fn one_ellipse(s: &Seg2, t: &Seg2) -> bool {
+    match (*s, *t) {
+        (Seg2::Conic { a, apex, b, w }, Seg2::Conic { a: c, apex: q, b: d, w: v }) => {
+            cad_geom::conic_segment::same_ellipse_runs_on(([a, apex, b], w), ([c, q, d], v))
+        }
+        _ => false,
+    }
+}
+
 /// A rim edge's NURBS form moved by `d`.
 fn moved_form(c: &Curve, d: Vec3) -> Option<Curve> {
     match c {
@@ -385,7 +428,7 @@ fn form_above(asm: &mut Assembly, e: u32, forward: bool, a: u32, b: u32, up: Vec
     let (s, t) = if forward { (a, b) } else { (b, a) };
     let top = asm.edge(curve, interval, s, t)?;
     if let Some(x) = asm.edges.get_mut(top as usize) {
-        x.nurbs = Some(moved);
+        x.nurbs = Some(moved.into());
     }
     Ok(Some((AUse { edge: top, forward, given: None }, swept)))
 }
@@ -436,7 +479,7 @@ fn wall(p: &Piece, n: Vec3, bottom: &AUse, top: &AUse, up_a: u32, up_b: u32, rig
     // On the swept form of the edge below, the natural normal is the edge's direction × n: out
     // on the right of a use that runs the edge's way.
     let natural_out = if form.is_some() { bottom.forward == right } else { natural_out };
-    Ok(AFace { surface, nurbs: form, natural_out, loops: vec![lp], shell, domain: None })
+    Ok(AFace { surface, nurbs: form.map(Into::into), natural_out, loops: vec![lp], shell, domain: None })
 }
 
 /// Raise the band of the planar face at `at` that runs `width` wide along its outer loop

@@ -1,0 +1,32 @@
+{
+  "eu": {
+    "cmd.drawing.manual_weld.add": "Gehitu eskuzko soldadura-sinboloa",
+    "cmd.drawing.manual_weld.edit": "Editatu eskuzko soldadura-sinboloa",
+    "cmd.drawing.manual_weld.inspect": "Aztertu eskuzko soldadura-sinboloa",
+    "cmd.drawing.manual_weld.remove": "Kendu eskuzko soldadura-sinboloa",
+    "cmd.inspect.section.measure": "Neurtu sekzioa",
+    "forms.edit_face.column": "Zutabea",
+    "forms.edit_face.column_help": "Hautatu hautatutako puntuen sareko zutabeetako puntu guztiak.",
+    "forms.edit_face.grow": "Hedatu honetara",
+    "forms.edit_face.region": "Eskualdea",
+    "forms.edit_face.region_help": "Hautatu hautatutako puntuen arteko sareko puntu guztiak.",
+    "forms.edit_face.row": "Errenkada",
+    "forms.edit_face.row_help": "Hautatu hautatutako puntuen sareko errenkadetako puntu guztiak.",
+    "ui.cable_routes": "Kable-bideak",
+    "ui.drawing_panel.hatch_thin_faces": "Marratu aurpegi meheak",
+    "ui.drop_missing_objects": "Utzi falta diren objektuak eta aplikatu",
+    "ui.missing_objects": "Dagoeneko existitzen ez diren objektuak: {count}. Objektuen goialdean daude, gorriz. Kendu han, edo utzi guztiak eta aplikatu.",
+    "ui.object_gone": "ez da existitzen jada",
+    "ui.object_skipped": "saltatu da hemen: {pattern}",
+    "ui.object_suppressed": "bere eginbidea desaktibatuta dago",
+    "update.others_at_work": "Lanean ari diren programak ere amaitzen dira, eta egiten ari direna geldituko da.",
+    "update.quit_at_work": "Instalazio honetako programak oraindik lanean ari dira: {what}. SolidCraft-en eguneraketa bat zain dago, eta ezin du SolidCraft ordezkatu haiek martxan dauden bitartean. Amaitzeak egiten ari direna geldituko du; IA aplikazioek MCP zerbitzariak berriro abiaraziko dituzte behar dituztenean.",
+    "update.quit_at_work_title": "SolidCraft programak oraindik lanean ari dira",
+    "update.quit_end_them": "Amaitu eta irten",
+    "update.quit_leave_them": "Utzi martxan",
+    "update.running_busy": "{count} SolidCraft programa lanean",
+    "update.running_busy_one": "SolidCraft programa 1 lanean",
+    "update.running_quick_look": "{count} Quick Look luzapen",
+    "update.running_quick_look_one": "Quick Look luzapen 1"
+  }
+}

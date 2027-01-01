@@ -905,24 +905,41 @@ fn a_step_open_for_editing_is_drawn_stronger_than_a_selected_one() {
 }
 
 #[test]
-fn horizontal_scrollbar_uses_four_point_lane_below_chips() {
+fn horizontal_scrollbar_is_grabbed_anywhere_under_the_chips() {
+    let t = Tokens::get();
     let labels = many(40);
+    // The 44-point History bar has a 40-point inner strip. Chips span 6..34. The bar is sensed
+    // from there to one point under the strip, 34..41, and drawn two points thick, 39..41.
+    for under_chips in [1.0, 3.0, 6.5] {
+        let mut rig = Rig::new(&labels, labels.len());
+        rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
+        rig.frame(Vec::new());
+        let first = rig.at("test:S0");
+        let chip_bottom = rig.rect.top() + CHIP_TOP + CHIP_SIZE;
+        // A click one point inside the chip's lower edge still selects it.
+        assert_eq!(rig.click(pos2(first.x, chip_bottom - 1.0)), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }]);
+        let y = chip_bottom + under_chips;
+        let actions = rig.drag(pos2(rig.rect.left() + 20.0, y), pos2(rig.rect.left() + 140.0, y));
+        assert!(actions.is_empty(), "dragging the scrollbar must not select or reorder steps: {actions:?}");
+        rig.frame(Vec::new());
+        assert!(rig.at("test:S0").x < first.x - t.space_16, "a drag {under_chips} points under the chips scrolls the strip");
+    }
+}
+
+#[test]
+fn nothing_under_the_chips_takes_the_pointer_when_all_steps_fit() {
+    let labels = many(3);
     let mut rig = Rig::new(&labels, labels.len());
-    // The 44-point History bar has a 40-point inner strip. Chips span 6..34,
-    // leaving a two-point gap before the scrollbar at 36..40.
     rig.rect = Rect::from_min_size(pos2(0.0, 100.0), vec2(300.0, 40.0));
     rig.frame(Vec::new());
     let first = rig.at("test:S0");
-    // Clicking two points above the bottom of the 28-point chip selects it.
-    assert_eq!(rig.click(pos2(first.x, first.y + 12.0)), vec![Action::Select { step: 1, modifiers: Modifiers::NONE }]);
-    // Drag inside the expanded target and outside the two-point idle bar.
-    let bar_y = rig.rect.bottom() - 3.0;
-    let start = pos2(rig.rect.left() + 20.0, bar_y);
-    let end = pos2(rig.rect.left() + 140.0, bar_y);
-    let actions = rig.drag(start, end);
-    assert!(actions.is_empty(), "dragging the scrollbar lane must not select or reorder steps: {actions:?}");
-    rig.frame(Vec::new());
-    assert!(rig.at("test:S0").x < first.x - 20.0, "dragging three points above the bottom scrolls the strip");
+    let at = pos2(rig.rect.left() + 200.0, rig.rect.top() + CHIP_TOP + CHIP_SIZE + 3.0);
+    let press = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+    rig.frame(vec![Event::PointerMoved(at)]);
+    rig.frame(vec![press]);
+    rig.frame(vec![Event::PointerMoved(at + vec2(60.0, 0.0))]);
+    assert_eq!(rig.ctx.dragged_id(), None);
+    assert_eq!(rig.at("test:S0"), first);
 }
 
 #[test]
