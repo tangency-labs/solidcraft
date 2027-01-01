@@ -607,10 +607,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], f
                 };
                 let smooth = (1e-3f64).det_cos();
                 let before = others(beside, own);
-                let alike = |k: usize, nn: Vec3| {
-                    let leans = |m: &Vec3| before.iter().any(|o| m.dot(*o) > smooth && (nn.dot(*m) - want.dot(*o)).abs() < 1e-6);
-                    corner && others(list, k).iter().any(leans)
-                };
+                let alike = |k: usize, nn: Vec3| corner && cad_geom::facing::lean_alike((nn, &others(list, k)), (want, &before), smooth, 1e-6);
                 (0..list.len()).max_by(|a, b| {
                     let key = |k: &usize| {
                         let Some(nn) = list.get(*k).and_then(|(i, _)| normal(*i, *p)) else { return (0, f64::NEG_INFINITY) };

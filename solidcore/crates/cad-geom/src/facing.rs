@@ -281,6 +281,18 @@ pub fn turns_a_corner(a: Vec3, b: Vec3, angle: f64) -> bool {
     cosine.is_some_and(|c| c <= crate::det::cos(angle))
 }
 
+/// Whether two walls lean alike from what they stand on: each is given as its unit normal and those of
+/// the faces beside it, all read at one point. They do where a face beside the one runs on into a face
+/// beside the other (the cosine between those two normals is over `least_cos`) and both walls stand at
+/// one angle to it (the cosines are less than `tol` apart).
+#[must_use]
+pub fn lean_alike(a: (Vec3, &[Vec3]), b: (Vec3, &[Vec3]), least_cos: f64, tol: f64) -> bool {
+    a.1.iter().any(|m| {
+        b.1.iter()
+            .any(|o| m.dot(*o) > least_cos && (a.0.dot(*m) - b.0.dot(*o)).abs() < tol)
+    })
+}
+
 /// Whether two directions point against each other, more than a right angle apart.
 #[must_use]
 pub fn opposed(a: Vec3, b: Vec3) -> bool {
@@ -589,6 +601,22 @@ mod tests {
         assert!(turns_a_corner(x, v(-1.0, 0.0, 0.0), 1e-3));
         // No tangent, no corner.
         assert!(!turns_a_corner(x, v(0.0, 0.0, 0.0), 1e-3));
+    }
+
+    #[test]
+    fn walls_lean_alike_from_the_face_they_share() {
+        let (x, y, up) = (v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let alike = |a: Vec3, b: Vec3, tops: [Vec3; 2]| {
+            lean_alike((a, &[tops[0]]), (b, &[tops[1]]), 0.999, 1e-6)
+        };
+        // Two upright walls, and two that lean by the same angle (0.6, 0.8), under one top.
+        assert!(alike(x, y, [up, up]));
+        let (leans, leans_too) = (v(0.6, 0.0, 0.8), v(0.0, -0.6, 0.8));
+        assert!(alike(leans, leans_too, [up, up]));
+        // One upright and one leaning, as a chamfer beside a wall; and no face that runs on.
+        assert!(!alike(x, leans_too, [up, up]));
+        assert!(!alike(x, y, [up, x]));
+        assert!(!lean_alike((x, &[]), (y, &[up]), 0.999, 1e-6));
     }
 
     #[test]
