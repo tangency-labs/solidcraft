@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::Z * -2.), [false, true, false]);
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(1., 0., 1.)), [false; 3]);
         let drafted = 0.4_f64.to_radians();
-        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(drafted.sin(), 0., drafted.cos())), [false; 3]);
+        assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::new(drafted.det_sin(), 0., drafted.det_cos())), [false; 3]);
         assert_eq!(rounded.edges_seen_side_on(&edges, Vec3::ZERO), [false; 3]);
     }
 

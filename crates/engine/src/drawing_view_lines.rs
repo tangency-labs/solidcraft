@@ -1496,7 +1496,7 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 200, "body_name": "Drafted"}));
         run(&mut s, "solid.draft", json!({"faces": [[40, 15, 100]], "angle": 0.4, "neutral": "XY"}));
-        let slope = 0.4_f64.to_radians().tan();
+        let slope = 0.4_f64.to_radians().det_tan();
         run(&mut s, "solid.fillet", json!({"edges": [[40.0 - 200.0 * slope, 15, 200]], "radius": 5, "body": "Drafted"}));
         let (set, frame, request) = asked(&s, Top, true);
         let lines = lines(&s, &set, &frame, &request, &PreparedBodies::default(), "test").unwrap();
