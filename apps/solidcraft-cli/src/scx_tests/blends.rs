@@ -1,6 +1,7 @@
 //! Fillets and chamfers of bodies scx holds, against volumes worked out by hand and against
 //! solidcore's own.
 
+use solidcraft_kernel::api::history::FaceOrigin;
 use solidcraft_kernel::{
     ChamferCorner, ChamferSide, FilletTurn, chamfer, chamfer_corner_scope, chamfer_sides, chamfers_as_before_scope, fillet, fillet_each,
     fillet_removing,
@@ -162,14 +163,52 @@ fn blends() -> Vec<Blend> {
     ]
 }
 
+/// Each face of `made` by the middle of its area, to a thousandth, with what was done to it and the
+/// faces and edges of `part` it came from, by where they are: the two kernels number those of the part
+/// each in its own order.
+fn came_from(part: &Body, made: &Body) -> Vec<([i64; 3], String)> {
+    let thousandths = |p: [f64; 3]| p.map(|c| (c * 1e3).round() as i64);
+    let middle = |b: &Body, face: usize| {
+        let (_, at) = b.face_centroid(face).unwrap().unwrap();
+        thousandths([at.x, at.y, at.z])
+    };
+    let record = part.record();
+    let origin = |from: &FaceOrigin| match *from {
+        FaceOrigin::Face { operand: 0, face } => format!("the face at {:?}", middle(part, face)),
+        FaceOrigin::Edge { operand: 0, edge } => {
+            let mut ends = record.edges[edge].vertices.map(|v| thousandths(record.vertices[v as usize].point));
+            ends.sort_unstable();
+            format!("the edge between {ends:?}")
+        }
+        ref other => format!("{other:?}"),
+    };
+    let history = made.history().unwrap();
+    let mut all: Vec<_> = history
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(face, prov)| {
+            let mut from: Vec<String> = prov.origins.iter().map(origin).collect();
+            from.sort();
+            (middle(made, face), format!("{:?} from {}", prov.change, from.join(" and ")))
+        })
+        .collect();
+    all.sort();
+    all
+}
+
 /// Every blend has the volume worked out by hand, on scx and on solidcore, passes solidcore's check, and
-/// names its faces by history as solidcore's own does.
+/// traces its faces to the same faces and edges of the part as solidcore's own does.
 #[test]
 fn scx_and_solidcore_make_the_same_of_each_blend() {
     let mut wrong = Vec::new();
     for Blend { what, part, blend, volume, faces } in blends() {
-        let run = || blend(&part()?);
-        let (theirs, own) = match (by_scx(run), WorkKernel::solidcore().run(run)) {
+        let run = || {
+            let part = part()?;
+            let made = blend(&part)?;
+            Ok::<_, KernelError>((part, made))
+        };
+        let ((their_part, theirs), (own_part, own)) = match (by_scx(run), WorkKernel::solidcore().run(run)) {
             (Ok(t), Ok(o)) => (t, o),
             (t, o) => {
                 wrong.push(format!("{what}: scx {:?}, solidcore {:?}", t.map(|_| "built"), o.map(|_| "built")));
@@ -183,8 +222,9 @@ fn scx_and_solidcore_make_the_same_of_each_blend() {
                 wrong.push(format!("{what}: {whose} {} for {volume}, {} faces for {faces}, {:?}", mass.volume, b.face_count(), b.validity()));
             }
         }
-        if names(&theirs) != names(&own) {
-            wrong.push(format!("{what}: named\n  {:?}\n  for solidcore's\n  {:?}", names(&theirs), names(&own)));
+        let (theirs, own) = (came_from(&their_part, &theirs), came_from(&own_part, &own));
+        if theirs != own {
+            wrong.push(format!("{what}: from\n  {theirs:?}\n  for solidcore's\n  {own:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
