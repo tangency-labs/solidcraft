@@ -6212,7 +6212,14 @@ mod linear_format_choices {
 
     #[test]
     fn retained_regrade_waits_for_live_release_and_keeps_or_rejects_the_exact_master() {
-        for case in ["unchanged", "other selected", "master discarded", "presentation changed"] {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Unchanged,
+            OtherSelected,
+            MasterDiscarded,
+            PresentationChanged,
+        }
+        for case in [Case::Unchanged, Case::OtherSelected, Case::MasterDiscarded, Case::PresentationChanged] {
             let Some(mut h) = live_cpu_fixture() else { return };
             let host = job::ImageHost::with_executor(Arc::new(Executor(Arc::new(AtomicBool::new(true))))).unwrap();
             h.app.session.register_render_job_host(host).unwrap();
@@ -6239,28 +6246,28 @@ mod linear_format_choices {
             live::advance(&mut h.app, &h.ctx, 1.3);
             // Capture is recorded until the next live tick, even if its worker
             // has already returned. No timing race with the cancellation below.
-            assert_eq!(live::inspect(&h.app)["pending"], true, "{case}");
+            assert_eq!(live::inspect(&h.app)["pending"], true, "{case:?}");
             h.app.session.model.results[0].stale = true;
             assert!(h.app.session.model.is_stale());
             let presentation = ribbon::presentation(&h.app);
             ribbon::perform_job(&mut h.app, "render.result.regrade").unwrap();
-            assert!(live::final_pending(&h.app), "{case}");
+            assert!(live::final_pending(&h.app), "{case:?}");
             assert!(h.app.render_workspace.view.job.is_none(), "must not submit before releasing Live");
             assert!(ribbon::perform_job(&mut h.app, "render.result.regrade").is_err(), "must not duplicate a deferred click");
             match case {
-                "other selected" => {
+                Case::OtherSelected => {
                     let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == other).unwrap();
                     h.app.session.execute("render.result.select", &json!({"index":index})).unwrap();
                     h.app.render_workspace.view.completed = Some(other);
                 }
-                "master discarded" => {
+                Case::MasterDiscarded => {
                     let index = h.app.session.render_retained_results().unwrap().iter().position(|result| result.frame.job == source).unwrap();
                     h.app.session.execute("render.result.discard", &json!({"index":index})).unwrap();
                     h.app.render_workspace.view.completed = Some(other);
                     assert!(h.app.session.render_job_handle(source).is_err());
                 }
-                "presentation changed" => h.app.render_workspace.view.draft.exposure_ev += 1.0,
-                _ => {}
+                Case::PresentationChanged => h.app.render_workspace.view.draft.exposure_ev += 1.0,
+                Case::Unchanged => {}
             }
             h.app.status = None;
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -6270,12 +6277,12 @@ mod linear_format_choices {
                 if state["pending"] == false && state["draining"] == 0 && !live::final_pending(&h.app) {
                     break;
                 }
-                assert!(Instant::now() < deadline, "{case}: deferred action did not drain: {state}");
+                assert!(Instant::now() < deadline, "{case:?}: deferred action did not drain: {state}");
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(h.app.session.model.is_stale());
             match case {
-                "unchanged" | "other selected" => {
+                Case::Unchanged | Case::OtherSelected => {
                     let regraded = h.app.render_workspace.view.job.expect("unchanged source must submit once");
                     assert_ne!(regraded, source);
                     assert_ne!(regraded, other);
@@ -6289,16 +6296,15 @@ mod linear_format_choices {
                     assert!(Arc::ptr_eq(&frame.master_source().unwrap(), &retained[0].1));
                     assert_eq!(h.app.session.render_retained_results().unwrap().len(), 3);
                 }
-                "master discarded" | "presentation changed" => {
+                Case::MasterDiscarded | Case::PresentationChanged => {
                     assert!(h.app.render_workspace.view.job.is_none(), "must not replace changed intent");
-                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), if case == "master discarded" { 1 } else { 2 });
+                    assert_eq!(h.app.session.render_retained_results().unwrap().len(), if case == Case::MasterDiscarded { 1 } else { 2 });
                     let status = h.app.status.as_ref().expect("deferred refusal must be visible");
                     assert!(status.2);
-                    if case == "presentation changed" {
+                    if case == Case::PresentationChanged {
                         assert_eq!(status.0, h.app.tr_by_id("render.live.final_changed"));
                     }
                 }
-                _ => unreachable!(),
             }
         }
     }
