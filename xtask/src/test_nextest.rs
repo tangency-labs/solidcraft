@@ -37,6 +37,27 @@ pub fn run_selected(side: Vec<(String, Command)>) -> Result<(), String> {
     }
 }
 
+/// Why `ci --affected` can't run here, if it can't: it needs nextest, to run single tests, and the two
+/// settings that ask for the libtest runner can't be followed by it. They are refused rather than
+/// ignored: someone who bounds the run wants to go on using the machine.
+pub fn affected_refused() -> Option<String> {
+    let set = |name: &str| std::env::var(name).ok();
+    refused(installed(), set("SOLIDCRAFT_TEST_RUNNER").as_deref(), set("SOLIDCRAFT_TEST_JOBS").as_deref())
+}
+
+fn refused(installed: bool, runner: Option<&str>, jobs: Option<&str>) -> Option<String> {
+    if runner.is_some_and(|r| r != "nextest") {
+        return Some("--affected runs single tests, which needs nextest: unset SOLIDCRAFT_TEST_RUNNER".into());
+    }
+    if let Some(jobs) = jobs {
+        return Some(format!(
+            "--affected runs the tests with nextest, which SOLIDCRAFT_TEST_JOBS does not bound: unset it, and set \
+             NEXTEST_TEST_THREADS={jobs} to run that many tests at once"
+        ));
+    }
+    (!installed).then(|| "--affected needs cargo-nextest (https://nexte.st/docs/installation/pre-built-binaries/)".into())
+}
+
 /// Whether `cargo nextest` runs here.
 pub fn installed() -> bool {
     let mut c = cargo();
@@ -260,6 +281,17 @@ fn check_status(status: ExitStatus) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// A setting that `--affected` can't follow stops it, and says what to set instead.
+    #[test]
+    fn affected_refuses_the_settings_it_cannot_follow() {
+        assert_eq!(refused(true, None, None), None);
+        assert_eq!(refused(true, Some("nextest"), None), None);
+        assert!(refused(false, None, None).unwrap().contains("needs cargo-nextest"));
+        assert!(refused(true, Some("libtest"), None).unwrap().contains("unset SOLIDCRAFT_TEST_RUNNER"));
+        let jobs = refused(true, None, Some("2")).unwrap();
+        assert!(jobs.contains("SOLIDCRAFT_TEST_JOBS") && jobs.contains("NEXTEST_TEST_THREADS=2"), "{jobs}");
+    }
 
     /// The JUnit overlay names the report for `local-ci`, which `cargo xtask ci` and `cargo xtask
     /// fast` run: nextest prefers the repository's settings to a tool's, so the overlay's path wins
