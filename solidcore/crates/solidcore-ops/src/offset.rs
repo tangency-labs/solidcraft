@@ -890,6 +890,11 @@ pub fn shell(body: &Body, order: &Order, open: &[usize], thickness: f64) -> Resu
 /// caller that checks the result itself (SolidCraft checks every wall it tries once): the proof
 /// is not made a second time.
 ///
+/// A dome of which a part is open keeps its rim there as far as the splits beside that part; where a
+/// shell with such a rim is refused, it is made as it was before those were kept
+/// ([`crate::session::settling_split_rims`], solidcraft#46125). A caller under [`Contract::Closed`]
+/// asks for that around its own check too.
+///
 /// A shell the validity check refuses that left a hair of an offset closing to a point is made once
 /// more with it carried on ([`ShellRules::ClosingHairs`], solidcraft#40953): the pole there is found
 /// by that check alone, so a caller under [`Contract::Closed`] asks for it itself. A
@@ -910,8 +915,11 @@ pub fn shell_with(
     thickness: f64,
     contract: Contract,
 ) -> Result<()> {
-    let by = |rules| shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
     let stands = |r: &Result<()>| matches!(r, Ok(()) | Err(Error::Cancelled));
+    let by = |rules| {
+        let once = || shell_noted(body, order, open, thickness, contract, rules).map(|_| ());
+        crate::session::settling_split_rims(once, stands)
+    };
     let (first, turned_aside) = crate::session::noting_meetings(|| {
         let left = shells_leaving_a_closing_hair();
         let mut first = by(ShellRules::Usual);
@@ -1028,6 +1036,7 @@ pub fn shell_noted(
         let closed_inset = thickness < 0.0 && open.is_empty() && expect.solid();
         let regions = b.regions().iter().count();
         k.narrow_gaps.close(crate::session::gap_closing());
+        k.split_rims.take(crate::session::takes_split_rims());
         let made = if touching {
             k.with_touching_wall_rules(|k| shell_brep_full_noted(k, b, thickness, &open))
         } else {
@@ -1039,6 +1048,9 @@ pub fn shell_noted(
         };
         if k.narrow_gaps.met() {
             crate::session::note_narrow_gaps();
+        }
+        if k.split_rims.take(false) {
+            crate::session::note_split_rims();
         }
         k.narrow_gaps
             .close(solidcore::kernel::GapClosing::default());

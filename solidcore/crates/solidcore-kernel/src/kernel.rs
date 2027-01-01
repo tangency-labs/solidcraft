@@ -1988,8 +1988,7 @@ impl ClosedLedges {
 
 /// Not upstream (tangency-labs/solidcraft#36820): whether a shell takes the pieces of an open dome's
 /// rim that goes all the way round for one rim, and joins the pieces of the dome on a sphere made
-/// exact to its poles, and (#46125) takes a split past which the dome goes on, closed or open, for an
-/// end of the rim, and whether any of these changed what it did. Only a shell asks for it: one that is
+/// exact to its poles, and whether either changed what it did. Only a shell asks for it: one that is
 /// refused where one did is made again without them.
 #[derive(Debug, Default)]
 pub struct WholeRims {
@@ -2012,6 +2011,55 @@ impl WholeRims {
     /// Takes them whole from here on, or not. Whether one was since this was last called.
     pub fn take(&self, whole: bool) -> bool {
         self.taken.set(whole);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#46125): whether a shell takes a split past which an open
+/// dome goes on, closed or open, for an end of the dome's rim, and whether the shell it made has such
+/// a rim. Only a caller that makes the shell again where it does not stand asks for it
+/// (`solidcore_ops::session::settling_split_rims`): what was made before such rims were taken is then
+/// made as it was.
+#[derive(Debug, Default)]
+pub struct SplitRims {
+    taken: Cell<bool>,
+    met: Cell<bool>,
+    kept: Cell<bool>,
+}
+
+impl SplitRims {
+    /// Whether such splits are taken for ends of a rim.
+    #[must_use]
+    pub fn taken(&self) -> bool {
+        self.taken.get()
+    }
+
+    /// Notes that the body has one that the way the shell is made hangs on, whatever becomes of it.
+    pub fn meet(&self) {
+        self.met.set(true);
+    }
+
+    /// Notes that one was taken so, in the try at hand.
+    pub fn note(&self) {
+        self.met.set(true);
+        self.kept.set(true);
+    }
+
+    /// Starts the next try at the shell.
+    pub fn next_try(&self) {
+        self.kept.set(false);
+    }
+
+    /// Whether the try at hand has no such rim, where one before it had.
+    #[must_use]
+    pub fn given_up(&self) -> bool {
+        self.met.get() && !self.kept.get()
+    }
+
+    /// Takes them so from here on, or not. Whether one was since this was last called.
+    pub fn take(&self, taken: bool) -> bool {
+        self.taken.set(taken);
+        self.kept.set(false);
         self.met.replace(false)
     }
 }
@@ -4894,6 +4942,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#36820): how a shell takes the rim of an open dome that
     /// seams and splits cut in pieces.
     pub whole_rims: WholeRims,
+    /// Not upstream (tangency-labs/solidcraft#46125): how a shell takes the rim of an open dome that
+    /// ends at a split past which the dome goes on.
+    pub split_rims: SplitRims,
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
@@ -5145,6 +5196,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
+            split_rims: SplitRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
@@ -5356,6 +5408,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             whole_rims: WholeRims::default(),
+            split_rims: SplitRims::default(),
             open_insets: OpenInsets::default(),
             curved_strips: CurvedStrips::default(),
             blend_face_log: None,

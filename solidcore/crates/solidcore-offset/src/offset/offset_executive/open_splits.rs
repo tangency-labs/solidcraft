@@ -30,6 +30,10 @@
 //! ([`crate::kernel::WholeRims`]): a shell refused with that join is made again without it, as it
 //! was before.
 //!
+//! Where only some pieces of the dome are open, they keep their part of the rim as it ends at the
+//! splits ([`super::reach::opening_crossing`]). The dome's pieces are then placed about the wall's
+//! axis too ([`place`]), as pieces that are joined are.
+//!
 //! Bounds: no recursion; each open face belongs to at most one group of pieces that is tried,
 //! and a group is tried on the surface of each of its pieces at most once, and on the whole
 //! sphere at most once.
@@ -42,7 +46,7 @@ use crate::error::{ignored, Result};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::offset::offset_geometry_creation::OffsetGeometryCreation;
-use crate::offset::shell_seams::sphere_about;
+use crate::offset::shell_seams::{sphere_about, turn_on_copy};
 use crate::query::face::p1::surface_comparison_extent;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::seam_turn::{sphere_placed, turn_seam};
@@ -164,6 +168,109 @@ pub(super) fn join(
     Ok(changed)
 }
 
+/// Places the pieces of a dome of `source` about the axis of the wall below it, which runs through
+/// the ball's centre: where one of them is in `open` (the faces an inward shell with the wall
+/// `wall` > 0 keeps open) and holds the wall's crossing by the splits at its rim's ends, that one and
+/// those past the splits. Whether any was.
+///
+/// A ball's poles are not a feature of the body, but on a pin that lies along X or Y they are on the
+/// rim of its dome. The steps the shell makes beside the splits of an open half then failed the body
+/// check, where the same pin stood upright passes it (solidcraft#46125).
+///
+/// # Errors
+///
+/// Those of the tangency test, of `source`'s faces and of copying it; a cancellation, or an
+/// unported step, of a turn, whose other failures leave the face as it was.
+pub(super) fn place(k: &mut Kernel, source: &mut Brep, open: &[FaceId], wall: f64) -> Result<bool> {
+    if !k.split_rims.taken() || !any_sphere(source, open)? {
+        return Ok(false);
+    }
+    let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
+    let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
+    let mut turns = BTreeMap::new();
+    for at in smooth_openings(k, source, open, tangency)? {
+        k.check_cancelled(OP)?;
+        let wall_axis = source
+            .face(at.wall)?
+            .surface
+            .as_ref()
+            .and_then(cone_equation)
+            .map(|cone| cone.axis);
+        let Some(axis) = wall_axis else {
+            continue;
+        };
+        if sphere_about(k, source, at.open, axis)?.is_none() {
+            continue;
+        }
+        let Some(moved) = inset(source, at.wall)? else {
+            continue;
+        };
+        let met = ignored(opening_crossing(
+            k,
+            source,
+            at.open_use,
+            &moved,
+            open,
+            &inset,
+        ))?;
+        if met
+            .flatten()
+            .is_some_and(|met| met.by_splits && met.held != Held::No)
+        {
+            // (a shell refused for the turns below is made again without them)
+            k.split_rims.meet();
+            for piece in pieces_of(k, source, at.open)? {
+                if let Some(placed) = sphere_about(k, source, piece, axis)? {
+                    turns.insert(piece, placed);
+                }
+            }
+        }
+    }
+    let mut any = false;
+    for (face, placed) in turns {
+        any |= turn_on_copy(k, source, face, placed)?.is_none();
+    }
+    Ok(any)
+}
+
+/// Whether the surface of any of `faces` is a sphere.
+fn any_sphere(b: &Brep, faces: &[FaceId]) -> Result<bool> {
+    for &face in faces {
+        let surface = b.face(face)?.surface.as_ref();
+        if surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Sphere(_))) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `face` and the faces of `b` on its surface that share an edge with it.
+fn pieces_of(k: &Kernel, b: &Brep, face: FaceId) -> Result<BTreeSet<FaceId>> {
+    let mut pieces = BTreeSet::from([face]);
+    for e in bp1::edges(b, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if !faces.contains(&face) {
+            continue;
+        }
+        for other in faces {
+            if !pieces.contains(&other) && one_surface(k, b, face, other)? {
+                pieces.insert(other);
+            }
+        }
+    }
+    Ok(pieces)
+}
+
+/// Whether faces `f` and `g` of `b` lie on one surface within the kernel's zone tolerance.
+fn one_surface(k: &Kernel, b: &Brep, f: FaceId, g: FaceId) -> Result<bool> {
+    let (Some(one), Some(other)) = (b.face(f)?.surface.as_ref(), b.face(g)?.surface.as_ref())
+    else {
+        return Ok(false);
+    };
+    let (_, region) = surface_comparison_extent(k, b, f, b, g)?;
+    Ok(one.same_analytic_surface(other, k.tolerances.zone_tol_3d, &region) == Some(true))
+}
+
 /// Whether the crossings `after` on the faces `pieces` joined are better held than `before`: no
 /// wall lacks one it had, and, where some lacked theirs, one has it now.
 fn improves(before: &[Met], after: &[Met], pieces: &BTreeSet<FaceId>) -> bool {
@@ -189,12 +296,7 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
         k.check_cancelled(OP)?;
         // a wall that has no offset, or whose crossing is not decided, has none to hold: the
         // offset itself refuses the one and bridges the other
-        let inset = |b: &Brep, face: FaceId| {
-            if open.contains(&face) {
-                return Ok(None);
-            }
-            Ok(ignored(inset_surface(k, b, face, wall, b.tolerance()))?.flatten())
-        };
+        let inset = |b: &Brep, face: FaceId| inset_of_wall(k, b, open, face, wall);
         let Some(moved) = inset(b, at.wall)? else {
             continue;
         };
@@ -202,6 +304,9 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
         // joined
         let met = opening_crossing(k, b, at.open_use, &moved, &[], &inset);
         if let Some(Some(met)) = ignored(met)? {
+            if met.by_splits {
+                k.split_rims.meet();
+            }
             found.push(Met {
                 open: at.open,
                 wall: at.wall,
@@ -210,6 +315,24 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
         }
     }
     Ok(found)
+}
+
+/// The inset by `wall` of the face `face` of `b`; `None` for one of `open`, and where it has none.
+///
+/// # Errors
+///
+/// A cancellation of the inset.
+fn inset_of_wall(
+    k: &Kernel,
+    b: &Brep,
+    open: &[FaceId],
+    face: FaceId,
+    wall: f64,
+) -> Result<Option<Surface>> {
+    if open.contains(&face) {
+        return Ok(None);
+    }
+    Ok(ignored(inset_surface(k, b, face, wall, b.tolerance()))?.flatten())
 }
 
 /// The faces of `open` that [`piece`] finds joined to `face`, made one face of `b` across the
@@ -337,12 +460,7 @@ fn splits(k: &Kernel, b: &Brep, open: &[FaceId]) -> Result<Vec<Split>> {
         if f == g || !open.contains(&f) || !open.contains(&g) {
             continue;
         }
-        let (Some(one), Some(other)) = (b.face(f)?.surface.as_ref(), b.face(g)?.surface.as_ref())
-        else {
-            continue;
-        };
-        let (_, region) = surface_comparison_extent(k, b, f, b, g)?;
-        if one.same_analytic_surface(other, k.tolerances.zone_tol_3d, &region) == Some(true) {
+        if one_surface(k, b, f, g)? {
             found.push((e, [f, g]));
         }
     }

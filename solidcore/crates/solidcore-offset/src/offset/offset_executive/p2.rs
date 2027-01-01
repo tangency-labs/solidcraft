@@ -6834,15 +6834,44 @@ fn shell_trying_splits(
     })
 }
 
+/// The shell `make` gives with the rims of open domes taken whole, and where the kernel takes them
+/// so, those that end at splits past which the dome goes on ([`crate::kernel::SplitRims`]). Where
+/// such a rim is met and no shell with it comes of it, the shell is made as it was before they were
+/// taken.
+///
+/// # Errors
+///
+/// Those of `make`; of the last time, where it is made more than once.
+fn taking_rims_whole(
+    kernel: &mut Kernel,
+    make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
+) -> Result<SimpleShell> {
+    if !kernel.split_rims.taken() {
+        return taking_closed_rims_whole(kernel, &make);
+    }
+    let before = kernel.split_rims.take(true);
+    let first = taking_closed_rims_whole(kernel, &make);
+    let met = kernel.split_rims.take(false);
+    let (made, met) = match first {
+        Err(e) if met && !e.is_cancelled() => (taking_closed_rims_whole(kernel, &make), false),
+        made => (made, met),
+    };
+    kernel.split_rims.take(true);
+    if before || met {
+        kernel.split_rims.note();
+    }
+    made
+}
+
 /// The shell `make` gives with the rims of open domes taken whole ([`crate::kernel::WholeRims`]);
 /// where that is refused and changed what was made, what `make` gives without.
 ///
 /// # Errors
 ///
 /// Those of `make`; of the second time, where it is made twice.
-fn taking_rims_whole(
+fn taking_closed_rims_whole(
     kernel: &mut Kernel,
-    make: impl Fn(&mut Kernel) -> Result<SimpleShell>,
+    make: &impl Fn(&mut Kernel) -> Result<SimpleShell>,
 ) -> Result<SimpleShell> {
     kernel.whole_rims.take(true);
     let first = make(kernel);
@@ -7048,7 +7077,10 @@ fn cleared_source(
 ///
 /// # Errors
 ///
-/// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn.
+/// Those of [`api_shell_brep_full`]; a cancellation, or an unported step, of a seam's turn. Where
+/// a try before this one kept a dome's rim up to its splits ([`crate::kernel::SplitRims`]) and this
+/// one cut it off: that shell is made as it was before such rims were kept
+/// ([`taking_rims_whole`]), not with the seams turned.
 fn shell_of_cleared(
     kernel: &mut Kernel,
     source: &mut Brep,
@@ -7057,6 +7089,7 @@ fn shell_of_cleared(
     faces: &[FaceId],
     splits: OpenSplits,
 ) -> Result<SimpleShell> {
+    kernel.split_rims.next_try();
     let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
     let mut records = attributes::simple_records(source);
@@ -7089,6 +7122,10 @@ fn shell_of_cleared(
         &mut notifications,
         splits,
     )?;
+    if kernel.split_rims.given_up() {
+        let what = crate::error::offset::Unsoundness::NotManifoldSolid;
+        return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+    }
     let not_restored = crate::offset::shell_seams::seams_back(kernel, &mut shell, &cleared.turned)?;
     Ok(SimpleShell {
         shell,
@@ -7445,6 +7482,8 @@ fn run_shell_offset_closing(
         // its surface, at a split from the next open face on that surface
         let joined = splits != OpenSplits::Apart
             && super::open_splits::join(kernel, &mut source, &mut open, t)?;
+        // (not upstream, solidcraft#46125) an open piece that keeps its part of a dome's rim
+        let placed = super::open_splits::place(kernel, &mut source, &open, t)?;
         let trims = super::cap_trims::defer(kernel, &mut source, &mut open, t)?;
         let sharpened = super::cancel::privately(kernel, |kernel| {
             crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
@@ -7471,6 +7510,7 @@ fn run_shell_offset_closing(
         }
         (was_clipped
             || joined
+            || placed
             || trims.is_some()
             || sharpened.changed
             || seams
