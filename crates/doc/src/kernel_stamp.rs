@@ -19,7 +19,13 @@ use crate::{Feature, FeatureKind};
 /// and its saved model ([`RunsOn::run`]). By default the program's. Two open designs can each run
 /// on their own.
 #[derive(Clone, Debug, Default)]
-pub struct RunsOn(Option<WorkKernel>, Option<Arc<InsteadOf>>);
+pub struct RunsOn {
+    kernel: Option<WorkKernel>,
+    /// The kernel it runs in the place of.
+    instead: Option<Arc<InsteadOf>>,
+    /// The program's kernels by choice, as the design that asks for this one runs on them.
+    programs: bool,
+}
 
 /// The kernel a design would run on and does not, as it can't build the design as it was saved: the
 /// design runs on solidcore ([`RunsOn::solidcore_instead`]).
@@ -132,27 +138,27 @@ impl RunsOn {
     /// `kernel`, whatever the program is set to.
     #[must_use]
     pub fn only(kernel: WorkKernel) -> RunsOn {
-        RunsOn(Some(kernel), None)
+        RunsOn { kernel: Some(kernel), ..RunsOn::default() }
     }
 
     /// The kernel new designs run on, and what an import makes: the one named for designs, with no
     /// other in its place; the program's where none is named.
     #[must_use]
     pub fn for_new_designs() -> RunsOn {
-        RunsOn(for_designs(), None)
+        RunsOn { kernel: for_designs(), ..RunsOn::default() }
     }
 
     /// Solidcore alone, in the place of a kernel that can't build the design.
     #[must_use]
     pub fn solidcore_instead(of: InsteadOf) -> RunsOn {
-        RunsOn(Some(WorkKernel::solidcore()), Some(Arc::new(of)))
+        RunsOn { kernel: Some(WorkKernel::solidcore()), instead: Some(Arc::new(of)), programs: false }
     }
 
     /// The kernel this design would run on and what it can't build; `None` where the design runs on
     /// the kernel it is meant for.
     #[must_use]
     pub fn instead_of(&self) -> Option<&InsteadOf> {
-        self.1.as_deref()
+        self.instead.as_deref()
     }
 
     /// This, with the steps an earlier opening found named as they are in `doc`, just opened.
@@ -163,26 +169,34 @@ impl RunsOn {
         for step in &mut of.steps {
             step.name = doc.feature(step.feature).map(|f| f.name.clone()).unwrap_or_default();
         }
-        RunsOn(self.0.clone(), Some(Arc::new(of)))
+        RunsOn { instead: Some(Arc::new(of)), ..self.clone() }
     }
 
     /// The kernel of the work this is called in ([`RunsOn::run`]): a design read for another one,
     /// as a linked design is, is built on the kernel of the design that asks for it.
     #[must_use]
     pub fn as_here() -> RunsOn {
-        RunsOn(work(), None)
+        let kernel = work();
+        RunsOn { programs: kernel.is_none(), kernel, instead: None }
+    }
+
+    /// Whether it is settled what the design runs on: a kernel of its own, or the program's because the
+    /// design that asks for it runs on them ([`RunsOn::as_here`]).
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.programs || self.kernel.is_some()
     }
 
     /// The kernel's name; `None` for the program's.
     #[must_use]
     pub fn name(&self) -> Option<&'static str> {
-        self.0.as_ref().map(WorkKernel::name)
+        self.kernel.as_ref().map(WorkKernel::name)
     }
 
     /// `f`, work of this design, run on its kernel. A design that has none of its own runs on the
     /// program's, also where the work of another design asks for it.
     pub fn run<R>(&self, f: impl FnOnce() -> R) -> R {
-        match &self.0 {
+        match &self.kernel {
             Some(kernel) => kernel.run(f),
             None => on_the_programs(f),
         }

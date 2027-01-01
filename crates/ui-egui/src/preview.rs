@@ -1751,7 +1751,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     let (progress, revision, certify) = (work.progress.clone(), work.revision, work.certify);
     let (tx, rx) = std::sync::mpsc::channel();
     // Watched by `progress`, so a job left behind for other inputs skips its remaining features.
-    let spawned = std::thread::Builder::new().name("preview".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("preview").spawn(move || {
         let outcome = scratch
             .stop_token()
             .within(|| solidcraft_engine::doc::progress::watch(work.progress.clone(), || compute_candidate(&scratch, &cmds, colors, tool, &work)));
@@ -3166,12 +3166,14 @@ pub(crate) fn sketch_changes(
             if unchanged { None } else { Some(index) }
         })
         .collect::<Vec<_>>();
+    // A lead-in round's helper points are not shown in the sketch either.
+    let helpers = sketch.sketch.lead_in_own_points();
     let points = sketch
         .sketch
         .points
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) { None } else { Some(i) })
+        .filter_map(|(i, p)| if old_points.get(p.id.as_str()) == Some(&p.pos) || helpers.contains(&i) { None } else { Some(i) })
         .collect::<Vec<_>>();
     // Drawn 3D curves, and linked ones whose link is new or reads something else now (an Offset
     // Curve added or changed, #22414): a link that stays as it was follows the model, which a
