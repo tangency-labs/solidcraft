@@ -274,7 +274,7 @@ fn form_state_unavailable(form: &solidcraft_engine::forms_prototype::Form, mode:
     {
         return Some("forms.prototype.base_tool_required");
     }
-    if matches!(mode, Some(Mode::AddFace | Mode::Inset)) && form.matching.is_some() {
+    if matches!(mode, Some(Mode::AddFace | Mode::Bevel | Mode::Inset)) && form.matching.is_some() {
         return Some("forms.symmetry.detach_match");
     }
     if mode == Some(Mode::Unweld)
@@ -2780,6 +2780,8 @@ mod tests {
         let form = app.session.forms_prototype.as_ref().unwrap();
         assert!(form.matching.is_some());
         assert!(form.match_report.as_ref().unwrap().position_mm <= 0.001);
+        // A bevel adds points, which a matched opening does not take.
+        assert_eq!(unavailable(&app, Mode::Bevel), Some("forms.symmetry.detach_match"));
         assert_eq!(app.session.doc.features.len(), 1);
         cancel(&mut app);
         assert!(!matching(&app));
