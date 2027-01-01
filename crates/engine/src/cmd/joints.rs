@@ -4175,13 +4175,17 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         out.followed = followed;
     }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
-        // The solver closes an import's rigid group as a loop. The lock is what stopped the drive,
-        // and `reason` says so: no loop the user made did (#40329).
-        if !out.moved && out.stopped_by_loop.is_some() && s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some() {
+        let stuck = cannot_move(s, &sol, id);
+        // A joint that can't move whatever its values was not stopped by a loop: `reason` says why.
+        // The solver closes an import's rigid group as a loop too (#40329).
+        if !out.moved
+            && out.stopped_by_loop.is_some()
+            && (matches!(stuck, Some((_, None))) || s.doc.locked_together(j.a.occurrence, j.b.occurrence).is_some())
+        {
             out.stopped_by_loop = None;
         }
         out.requested = Some(named_value_list(j, &requested));
-        if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
+        if let Some((why, unconnected)) = stuck {
             out.reason = Some(why);
             out.unconnected = unconnected;
             if out.unconnected.is_some() {
@@ -4201,7 +4205,8 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         out.warnings.extend(links_at_limits(s));
-        let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r) };
+        let stuck = out.reason.as_deref().filter(|_| !out.moved);
+        let held = if hold { Vec::new() } else { held_values(s, j, &requested, &driven, &r, stuck) };
         if let Some(first) = held.first()
             && !out.moved
             && out.reason.is_none()
@@ -4332,8 +4337,9 @@ pub(crate) fn link_sets(s: &Session, j: &Joint, i: usize) -> Option<(String, (u6
 
 /// The driven values of `j` that ended up other than `requested`, each with why: a motion link
 /// sets it from another coordinate (a screw's travel follows its turn), a limit holds it, or
-/// contact or a closed loop stopped the motion short. Degrees and mm, as `values` (#9742).
-fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value) -> Vec<HeldValue> {
+/// contact or a closed loop stopped the motion short. `stuck` is why the joint can't move at all,
+/// which is no loop's doing. Degrees and mm, as `values` (#9742).
+fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &Value, stuck: Option<&str>) -> Vec<HeldValue> {
     let active = s.doc.active_assembly();
     let now = joints::joint_values(&active.assembly).remove(&j.id).unwrap_or_else(|| j.values.clone());
     let names = j.kind.dofs();
@@ -4356,7 +4362,7 @@ fn held_values(s: &Session, j: &Joint, requested: &[f64], driven: &[usize], r: &
             format!("{name} stopped at contact")
         } else if r["stopped_by_loop"].is_object() {
             let locked = s.doc.locked_together(j.a.occurrence, j.b.occurrence);
-            locked.unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
+            locked.or_else(|| stuck.map(str::to_string)).unwrap_or_else(|| format!("{name} stopped where a closed loop can no longer close"))
         } else if r.get("stopped_by_budget").is_some_and(Value::is_object) {
             format!("{name} stopped where the contact check ran out of budget")
         } else {

@@ -6585,6 +6585,9 @@ fn driving_a_joint_moves_the_ungrounded_side() {
     let r = run(&mut s, "joint.drive", json!({"joint": "Stuck", "value": 30, "quiet": true}));
     assert_eq!(r["moved"], false, "{r}");
     assert_eq!(r["reason"], "both sides are held by grounded parts: Base:1, Post:1", "{r}");
+    // There is no loop here, so none is what held the value.
+    assert!(r["stopped_by_loop"].is_null(), "{r}");
+    assert_eq!(r["held"][0]["why"], r["reason"], "{r}");
 }
 
 /// A joint between two grounded parts that don't meet where it puts them moves neither, and the
