@@ -1099,10 +1099,13 @@ fn pin_42861(e: f64, a: f64) -> Body {
 
 #[test]
 fn issue_42861_a_stem_thinner_than_the_wall_is_decided_after_the_merge() {
-    // the thin stem shelled 0.55, over its radius everywhere: the stem's offset lies wholly behind the axis. With the stem's
-    // top open, refused, naming the least radius r / n_r of the stem, 0.4625 at z 10 (where the side is upright)
+    // the thin stem shelled 0.55, over its radius everywhere: the stem's offset lies wholly behind the axis. The merge
+    // recognises it as a revolution with a frame of its own, whose generator's sides are not the source's: a whole turn
+    // of a generator behind the axis is the same surface as one in front, so which it is cannot be read on it. With the
+    // stem's top open, refused as not certified (the stem's offset generator has a stretch behind the axis)
     let thin = pin_42861(0.5, 0.45);
-    assert_passes_axis_42861("thin stem, top open", shell(&thin, &[Vec3::new(0.1, 0.1, 15.0)], 0.55), 0.4625);
+    let top_open = shell(&thin, &[Vec3::new(0.1, 0.1, 15.0)], 0.55).unwrap_err().to_string();
+    assert!(top_open.contains("could not tell whether"), "{top_open}");
     // with the disc's bottom open, the stem stays solid and the cavity is the disc inset by the wall: pi (500 + 2.2575 -
     // 9.45^2 4.45), the stem's volume 2.2575 pi exactly; the cavity's walls have an area under 600. This body comes from
     // the shell's retry that takes a feature narrower than two walls off and joins it back solid (solidcore's
