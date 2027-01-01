@@ -1463,7 +1463,7 @@ fn a_shallow_loft_that_would_fold_straight_on_leaves_more_steeply() {
             run(&mut s, "sketch.finish", json!({}));
         }
         run(&mut s, "surface.extrude", json!({"sketch": "Top", "curves": ["a1"], "distance": 20, "body_name": "Wall"}));
-        let (sin, cos) = (degrees / 2.0).to_radians().sin_cos();
+        let (sin, cos) = (degrees / 2.0).to_radians().det_sin_cos();
         let sections = json!([{"body": "Wall", "edges": [[20.0 * cos, 20.0 * sin, 0.0]]}, {"sketch": "Below", "curves": ["a1"]}]);
         run(&mut s, "surface.loft", json!({"sections": sections, "continuity": [g, "g0"], "body_name": "Loft", "name": "Loft"}));
         let loft = s.doc.find_feature("Loft").unwrap().id;
