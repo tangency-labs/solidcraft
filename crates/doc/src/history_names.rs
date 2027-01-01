@@ -88,6 +88,10 @@ pub(crate) struct FaceInfo {
     /// two meet at, so it cut nothing and this face, which was not picked, has no role of it. This
     /// one's colour is not theirs ([`parted_from`]).
     pub parted: BTreeSet<String>,
+    /// For a piece of a round wall numbered in order round it ([`in_wall_order`]): the name it has
+    /// with the pieces counted by place, and whether that is exact. A later feature that parts the
+    /// wall into several stretches gives it back.
+    pub placed: Option<(String, bool)>,
 }
 
 impl Names {
@@ -201,6 +205,8 @@ struct Named {
     lent: Option<String>,
     /// See [`FaceInfo::parted`].
     parted: BTreeSet<String>,
+    /// See [`FaceInfo::placed`].
+    placed: Option<(String, bool)>,
     /// The name of the rim the panel it is on was bent up from, and whether that is exact, where its
     /// name does not hold it (see `lineage::GrownFace::edge`).
     edge: Option<(String, bool)>,
@@ -314,7 +320,9 @@ fn finish(b: &ModelBody, o: &NamingOrigin, lineage: &Lineage, operands: &[Operan
         let parents: Vec<(String, bool)> = then.iter().map(|n| (n.name.clone(), n.verified)).collect();
         fold_cap_pieces(qualify_at(then, &adjacent, by_place(&o.feature, b, &centres)), &parents, &lineage.cap_pieces).faces
     });
+    let placed = placed_names(&named, &adjacent, by_place(&o.feature, b, &centres));
     let names = qualify_at(named, &adjacent, by_place(&o.feature, b, &centres));
+    let names = keep_placed_names(names, placed);
     let names = fold_cap_pieces(names, &parents, &lineage.cap_pieces);
     let names = bent_from_edges(names, &parents, &edges);
     let names = match lineage.pieces.as_deref() {
@@ -600,7 +608,8 @@ pub(crate) fn derive_exact_no_mesh(b: &ModelBody, o: &NamingOrigin, lineage: &Li
     let legacy = lineage.pieces.as_ref().and_then(|_| former_pieces(&named, &adjacent, by_place(&o.feature, b, &centres)));
     let rims =
         rim_names(&named, &adjacent, by_place(&o.feature, b, &centres), lineage, fid, ByPlace { feature: &o.feature, body: b, centres: &centres });
-    let names = qualify_at(named, &adjacent, by_place(&o.feature, b, &centres));
+    let placed = placed_names(&named, &adjacent, by_place(&o.feature, b, &centres));
+    let names = keep_placed_names(qualify_at(named, &adjacent, by_place(&o.feature, b, &centres)), placed);
     if centres.needed() {
         return None;
     }
@@ -762,6 +771,7 @@ fn fold_cap_pieces(mut names: Names, parents: &[(String, bool)], roles: &[Option
             info.bounds.extend(own.iter().cloned());
         }
         info.former = Some(std::mem::replace(slot, name));
+        info.placed = None;
     }
     names.faces = Arc::new(faces);
     names
@@ -853,6 +863,8 @@ fn split_pieces(
         key.insert(marker.as_str());
         let key: Vec<&str> = key.into_iter().collect();
         let name = piece_name(&stem, &key, tie.as_deref());
+        // The piece of a wall's piece has its number by place as well.
+        info.placed = info.placed.take().and_then(|(placed, exact)| Some((piece_name(&stem, &key, Some(&tie_number(&placed)?)), exact)));
         // The face it came from has a former name of its own (an earlier Split Face cut it): the
         // piece's is the one worked out from that, as the build that saved it named the piece.
         let before = info.former.as_ref().and(legacy).and_then(|l| l.get(i)).cloned();
@@ -1079,6 +1091,7 @@ impl<'a> OperandNames<'a> {
                 edge_former: info.edge_former.clone(),
                 lent: info.lent.clone(),
                 parted: info.parted.clone(),
+                placed: info.placed.clone(),
             })
         };
         match self.operand {
@@ -1099,6 +1112,7 @@ impl<'a> OperandNames<'a> {
                     lent: n.lent.as_ref().map(|f| format!("{f}@F{fid}.{instance}")),
                     // Roles stand inside a copy's names as they do in the original's.
                     parted: n.parted.clone(),
+                    placed: n.placed.as_ref().map(|(name, exact)| (format!("{name}@F{fid}.{instance}"), *exact)),
                 }
             }),
             Operand::Inner(_) => given(&self.names).map(|n| inner_face(&n, fid)),
@@ -1557,6 +1571,13 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
         [one] => one.edge.clone(),
         _ => None,
     };
+    let placed = names.iter().any(|n| n.placed.is_some()).then(|| {
+        let by_place = |n: &Named| {
+            let (name, verified) = n.placed.clone().unwrap_or_else(|| (n.name.clone(), n.verified));
+            Named { name, verified, ..Named::default() }
+        };
+        merged(names.iter().map(by_place).collect(), fid).map(|n| (n.name, n.verified))
+    });
     for n in names {
         let (kept, merged) = if n.name == name {
             (n.synonyms, n.aliases)
@@ -1579,7 +1600,21 @@ fn merged(names: Vec<Named>, fid: u64) -> Option<Named> {
             }
         }
     }
-    Some(Named { name, aliases, synonyms, earlier, verified, origins: None, ordinal, former, edge_former, lent, parted, edge })
+    Some(Named {
+        name,
+        aliases,
+        synonyms,
+        earlier,
+        verified,
+        origins: None,
+        ordinal,
+        former,
+        edge_former,
+        lent,
+        parted,
+        placed: placed.flatten(),
+        edge,
+    })
 }
 
 /// Whether `a` and `b` name rounds (or chamfers) one feature made.
@@ -1660,7 +1695,8 @@ fn inner_face(outside: &Named, fid: u64) -> Named {
     let inner = |name: &str| format!("F{fid}:inner({name})");
     let synonyms = outside.synonyms.iter().filter(|twin| another_name(&outside.name, twin)).map(|twin| inner(twin)).collect();
     let earlier = outside.earlier.iter().map(|(name, alone)| (inner(name), *alone)).collect();
-    Named { name: inner(&outside.name), synonyms, earlier, verified: outside.verified, ..Named::default() }
+    let placed = outside.placed.as_ref().map(|(name, exact)| (inner(name), *exact));
+    Named { name: inner(&outside.name), synonyms, earlier, verified: outside.verified, placed, ..Named::default() }
 }
 
 /// The most other names kept for the blend of one edge, or for one piece.
@@ -1788,62 +1824,170 @@ pub(crate) fn descends(name: &str, stem: &str) -> bool {
 /// wall that stand in one row round its axis with their place in that row as their ordinal (#45240). A
 /// boss's wall comes in two pieces where the kernel's seam crosses it, and the faces around them are the
 /// same. The row starts at the gap in the wall, so it stays the same when the wall moves, turns or changes
-/// size, which an order along a world axis does not. A wall that closes on itself has no first piece,
-/// and one in several rows does not say which comes first: those are numbered by place as before.
+/// size, which an order along a world axis does not. A wall that closes on itself has no first piece:
+/// it is numbered by place.
+///
+/// Nor does a wall parted into several stretches say which comes first. Its pieces are counted by place,
+/// those an earlier feature numbered in order too: one number would mean two pieces otherwise, and a pick
+/// of one find the other unsaid. So are those of the walls it borders, and of the walls these border: the
+/// part has the names it has without the order. And so is a wall this feature counted by place when
+/// something picked a piece of it ([`crate::Feature::piece_axes`]), whatever it looks like now.
 fn in_wall_order(mut named: Vec<Named>, b: &ModelBody, o: &NamingOrigin, h: &History) -> Vec<Named> {
-    if !o.feature.wall_pieces_in_order || b.body.is_mesh() {
+    let orders = o.feature.wall_pieces_in_order;
+    if b.body.is_mesh() || (!orders && named.iter().all(|x| x.placed.is_none())) {
         return named;
     }
-    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, x) in named.iter().enumerate() {
-        groups.entry(x.name.as_str()).or_default().push(i);
+    let wall: Vec<String> = named.iter().map(|x| whole_face(&x.name)).collect();
+    let mut walls: BTreeMap<&str, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (i, name) in wall.iter().enumerate() {
+        walls.entry(name.as_str()).or_default().0.push(i);
     }
-    let rows: Vec<Vec<usize>> = groups
-        .into_values()
-        .filter(|same| same.len() > 1 && same.iter().all(|i| named.get(*i).is_some_and(|x| x.verified && x.ordinal.is_none())))
-        .filter_map(|same| wall_row(b, h, &same))
-        .collect();
-    for row in rows {
-        for (k, i) in row.into_iter().enumerate() {
+    // The edges inside each wall, and the pairs of walls that meet.
+    let mut meet: BTreeSet<(&str, &str)> = BTreeSet::new();
+    for (e, edge) in h.edges.iter().enumerate() {
+        let [x, y] = edge.faces.as_slice() else { continue };
+        let (Some(a), Some(z)) = (wall.get(*x), wall.get(*y)) else { continue };
+        if a != z {
+            meet.extend([(a.as_str(), z.as_str()), (z.as_str(), a.as_str())]);
+        } else if x != y
+            && let Some((_, inside)) = walls.get_mut(a.as_str())
+        {
+            inside.push(e);
+        }
+    }
+    let counted: BTreeSet<String> = o.feature.piece_axes.iter().map(|kept| whole_face(&kept.pieces)).collect();
+    if orders {
+        let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (i, x) in named.iter().enumerate() {
+            groups.entry(x.name.as_str()).or_default().push(i);
+        }
+        let rows: Vec<Vec<usize>> = groups
+            .into_values()
+            .filter(|same| same.len() > 1 && same.iter().all(|i| named.get(*i).is_some_and(|x| x.verified && x.ordinal.is_none())))
+            .filter_map(|same| {
+                let name = wall.get(*same.first()?)?;
+                match stretches(b, h, &same, &walls.get(name.as_str())?.1) {
+                    Stretches::One(row) if !counted.contains(name) => Some(row),
+                    _ => None,
+                }
+            })
+            .collect();
+        for (k, i) in rows.into_iter().flat_map(|row| row.into_iter().enumerate()) {
             if let Some(x) = named.get_mut(i) {
                 x.ordinal = Some(k + 1);
+                x.placed.get_or_insert_with(|| (x.name.clone(), x.verified));
             }
+        }
+    }
+    let ordered: BTreeSet<&str> = named.iter().zip(&wall).filter(|(x, _)| x.placed.is_some()).map(|(_, name)| name.as_str()).collect();
+    if ordered.is_empty() {
+        return named;
+    }
+    let several = |(same, inside): &(Vec<usize>, Vec<usize>)| same.len() > 1 && matches!(stretches(b, h, same, inside), Stretches::Several);
+    let mut by_place: BTreeSet<&str> = walls.iter().filter(|(_, faces)| several(faces)).map(|(name, _)| *name).collect();
+    let mut from: Vec<&str> = by_place.iter().copied().collect();
+    while let Some(name) = from.pop() {
+        for (_, next) in meet.range((name, "")..).take_while(|(a, _)| *a == name) {
+            if ordered.contains(next) && by_place.insert(next) {
+                from.push(next);
+            }
+        }
+    }
+    by_place.extend(ordered.iter().filter(|name| counted.contains(**name)));
+    for (x, _) in named.iter_mut().zip(&wall).filter(|(_, name)| by_place.contains(name.as_str())) {
+        if let Some((placed, verified)) = x.placed.take() {
+            (x.name, x.verified, x.ordinal) = (placed, verified, None);
         }
     }
     named
 }
 
-/// The faces `same` of `b` in their order round the axis of the one cylinder or cone they lie on, when each
-/// meets the next along one edge and the last does not meet the first; else `None`.
-fn wall_row(b: &ModelBody, h: &History, same: &[usize]) -> Option<Vec<usize>> {
+/// The face `name` is a piece of, on the same copy: `F2:side@F9.1` for `F2:side#1@F9.1` and for
+/// `F2:side@F9.1#[F4:side]`.
+fn whole_face(name: &str) -> String {
+    let (mut core, mut copy) = (name, String::new());
+    loop {
+        let (bare, at) = instance_suffix(core);
+        copy.insert_str(0, at);
+        core = crate::naming::strip_piece(bare);
+        if core == bare {
+            return format!("{core}{copy}");
+        }
+    }
+}
+
+/// How the pieces of a wall stand round its axis.
+enum Stretches {
+    /// In one row: each meets the next along one edge, and the last does not meet the first. In order.
+    One(Vec<usize>),
+    /// All the way round: none is the first.
+    Ring,
+    /// Apart from each other, above each other, or in a way that cannot be told.
+    Several,
+    /// The wall is no cylinder or cone.
+    NotRound,
+}
+
+/// How the faces `same` of `b` stand round the axis of the one cylinder or cone they lie on. The edges
+/// `inside` are those between pieces of that wall.
+fn stretches(b: &ModelBody, h: &History, same: &[usize], inside: &[usize]) -> Stretches {
     use solidcraft_kernel::FaceSurface;
-    let (origin, axis) = match solidcraft_kernel::face_surface(&b.body, *same.first()?)? {
-        FaceSurface::Cylinder { origin, axis, .. } => (origin, axis),
-        FaceSurface::Cone { apex, axis, .. } => (apex, axis),
-        _ => return None,
+    let (origin, axis) = match same.first().and_then(|first| solidcraft_kernel::face_surface(&b.body, *first)) {
+        Some(FaceSurface::Cylinder { origin, axis, .. }) => (origin, axis),
+        Some(FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
+        _ => return Stretches::NotRound,
+    };
+    // How much of the way from edge `e` into face `x` goes round the axis.
+    let round = |e: usize, x: usize| {
+        let (middle, inward) = (solidcraft_kernel::edge_middle(&b.body, e).ok()??, b.body.edge_inward(e, x).ok()?);
+        cad_geom::axis_geom::share_round_axis(inward.into(), middle, origin, axis.into())
     };
     let mut next: BTreeMap<usize, usize> = BTreeMap::new();
     let mut after: BTreeSet<usize> = BTreeSet::new();
-    for (e, edge) in h.edges.iter().enumerate() {
-        let [x, y] = edge.faces.as_slice() else { continue };
-        if x == y || !same.contains(x) || !same.contains(y) {
+    for &e in inside {
+        let Some([x, y]) = h.edges.get(e).map(|edge| edge.faces.as_slice()) else { continue };
+        if !same.contains(x) || !same.contains(y) {
             continue;
         }
-        let (middle, inward) = (solidcraft_kernel::edge_middle(&b.body, e).ok()??, b.body.edge_inward(e, *x).ok()?);
-        let inward = cad_geom::axis_geom::share_round_axis(inward.into(), middle, origin, axis.into())?;
         // An edge across the axis parts the wall in height, not round it.
-        if inward.is_nan() || inward.abs() < 0.5 {
-            return None;
-        }
+        let Some(inward) = round(e, *x).filter(|share| share.abs() >= 0.5) else { return Stretches::Several };
         let (first, second) = if inward < 0.0 { (*x, *y) } else { (*y, *x) };
         if next.insert(first, second).is_some() || !after.insert(second) {
-            return None;
+            return Stretches::Several;
         }
     }
-    let mut starts = same.iter().copied().filter(|i| !after.contains(i));
-    let start = starts.next().filter(|_| starts.next().is_none())?;
-    let row: Vec<usize> = std::iter::successors(Some(start), |i| next.get(i).copied()).take(same.len()).collect();
-    (row.len() == same.len()).then_some(row)
+    let starts: Vec<usize> = same.iter().copied().filter(|i| !after.contains(i)).collect();
+    let from = starts.first().or(same.first()).copied();
+    let row: Vec<usize> = std::iter::successors(from, |i| next.get(i).copied()).take(same.len()).collect();
+    let all = row.iter().collect::<BTreeSet<_>>().len() == same.len();
+    match starts.len() {
+        0 if all => Stretches::Ring,
+        1 if all => Stretches::One(row),
+        _ => Stretches::Several,
+    }
+}
+
+/// The name each face of `named` numbered in order round its wall has with the pieces counted by place
+/// ([`FaceInfo::placed`]); `None` where no face is.
+fn placed_names(named: &[Named], adjacent: &[(usize, usize)], place: Option<ByPlace>) -> Option<Vec<Option<(String, bool)>>> {
+    if named.iter().all(|n| n.placed.is_none()) {
+        return None;
+    }
+    let by_place = |n: &Named| match n.placed.clone() {
+        Some((name, verified)) => Named { name, verified, ordinal: None, ..n.clone() },
+        None => n.clone(),
+    };
+    let names = qualify_at(named.iter().map(by_place).collect(), adjacent, place);
+    let each = named.iter().zip(names.faces.iter()).zip(&names.info);
+    Some(each.map(|((n, name), info)| n.placed.is_some().then(|| (name.clone(), info.verified))).collect())
+}
+
+/// `names` with those their faces have with the pieces counted by place ([`placed_names`]).
+fn keep_placed_names(mut names: Names, placed: Option<Vec<Option<(String, bool)>>>) -> Names {
+    for (info, placed) in names.info.iter_mut().zip(placed.into_iter().flatten()) {
+        info.placed = placed;
+    }
+    names
 }
 
 /// Tell pieces apart: faces sharing a name are named by the faces around them that the others
@@ -2036,6 +2180,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], place: Option<ByPl
                 edge_former: x.edge_former,
                 lent: x.lent,
                 parted: x.parted,
+                placed: None,
             }
         })
         .collect();

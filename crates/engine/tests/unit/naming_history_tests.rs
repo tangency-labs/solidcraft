@@ -5261,6 +5261,149 @@ fn a_fillet_beside_a_round_cut_stays_on_its_side_when_the_cut_moves_round_a_disc
     }
 }
 
+/// A disc of radius 20, 8.9 high, and two round tools at its rim: the first of radius 4.37 and `height`, centred
+/// 18.77 from the disc's axis at the angle "a", the second of radius 3, 8.9 high, centred "out" from it at
+/// "a" + 70 degrees. `tools` says whether each is a "join" or a "cut". At 45 degrees a 0.5 mm chamfer is put on the
+/// upright edge at the first tool's `side`: 1 going round the disc counterclockwise, -1 clockwise. `older`: every
+/// feature numbers the pieces of a wall as one saved before #45240 does.
+fn two_on_rim_chamfered(tools: [&str; 2], height: f64, out: f64, side: f64, older: bool) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "a", "expression": "45 deg"}));
+    run(&mut s, "parameters.add", json!({"name": "out", "expression": format!("{out} mm")}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 20, "height": 8.9, "axis": "Z", "operation": "new", "name": "Disc"}));
+    let [first, second] = tools;
+    for (name, operation, from, angle, r, height) in
+        [("First", first, "18.77 mm", "a", 4.37, height), ("Second", second, "out", "(a + 70 deg)", 3.0, 8.9)]
+    {
+        let base = json!([format!("{from} * cos({angle})"), format!("{from} * sin({angle})"), 0]);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": base, "radius": r, "height": height, "axis": "Z", "operation": operation, "targets": ["Body1"], "name": name}),
+        );
+    }
+    if older {
+        std::sync::Arc::make_mut(&mut s.doc).features.iter_mut().for_each(|f| f.wall_pieces_in_order = false);
+        turn_rim(&mut s, 46.0);
+        turn_rim(&mut s, 45.0);
+    }
+    let [x, y] = first_tool_corner(45.0, side);
+    run(&mut s, "solid.chamfer", json!({"body": "Body1", "edges": [[x, y, 4.45]], "distance": 0.5, "tangent_chain": false, "name": "Bevel"}));
+    let here = [side > 0.0, side < 0.0];
+    assert_eq!((error(&s, "Bevel"), warning(&s, "Bevel"), first_tool_bevels(&s, first, 45.0)), (None, None, here), "{tools:?} {height} {out} {side}");
+    s
+}
+
+/// Turns the tools of [`two_on_rim_chamfered`] to the angle `to`.
+fn turn_rim(s: &mut Session, to: f64) {
+    run(s, "parameters.change", json!({"name": "a", "expression": format!("{to} deg")}));
+}
+
+/// Where the first tool of [`two_on_rim_chamfered`] meets the disc's side: the triangle of the two axes and the
+/// corner has the sides 20, 18.77 and 4.37, so the law of cosines gives its angle at the disc's axis.
+fn first_tool_corner(at: f64, side: f64) -> [f64; 2] {
+    let cos = (20.0 * 20.0 + 18.77 * 18.77 - 4.37 * 4.37) / (2.0 * 20.0 * 18.77);
+    let angle = at.to_radians() + side * f64::det_acos(cos);
+    [20.0 * angle.det_cos(), 20.0 * angle.det_sin()]
+}
+
+/// Which corners of the first tool are chamfered, counterclockwise then clockwise. At a corner the ways out of
+/// the two circles are 67.5 degrees apart ((400 + 19.1 - 352.3) / 174.8 = cos 67.5). Beside a boss the chamfer
+/// fills the 112.5 degrees outside both to 0.5 cos 56.25 = 0.28 from the corner; beside a cut it takes the 67.5
+/// degrees in the disc and outside the cut away to 0.5 cos 33.75 = 0.42. So a point 0.1 from the corner, midway
+/// between the walls, is solid beside a boss and empty beside a cut exactly where the chamfer is.
+fn first_tool_bevels(s: &Session, first: &str, at: f64) -> [bool; 2] {
+    let boss = first == "join";
+    let (mx, my) = (18.77 * at.to_radians().det_cos(), 18.77 * at.to_radians().det_sin());
+    [1.0, -1.0].map(|side| {
+        let [x, y] = first_tool_corner(at, side);
+        let way = if boss { 1.0 } else { -1.0 };
+        let (dx, dy) = ((x - mx) / 4.37 + way * x / 20.0, (y - my) / 4.37 + way * y / 20.0);
+        let d = dx.det_hypot(dy);
+        solid_at(s, [x + 0.1 * dx / d, y + 0.1 * dy / d, 4.45]) == boss
+    })
+}
+
+/// The first tool and the second, and how high the first is: higher than the disc its wall is one face, as high
+/// as the disc it comes in pieces as the disc's does.
+const ON_RIM: [([&str; 2], f64); 5] =
+    [(["join", "join"], 11.9), (["join", "join"], 8.9), (["cut", "join"], 11.9), (["join", "cut"], 11.9), (["join", "cut"], 8.9)];
+
+/// Review of #45241: two tools part the disc's wall into two stretches. Nothing says which comes first, so their
+/// pieces are numbered by place, and a number given in order on the body before the second tool was taken for the
+/// one picked: the chamfer went to the other side and nothing said so. Where it does not stay on its side, the
+/// part does what it does without the order: it asks for the edge again, or says that the edge needs a look.
+#[test]
+fn a_chamfer_beside_one_of_two_tools_on_a_rim_changes_sides_only_as_before_and_says_so() {
+    for (tools, height) in ON_RIM {
+        for side in [1.0, -1.0] {
+            let here = [side > 0.0, side < 0.0];
+            let [mut s, mut older] = [false, true].map(|older| two_on_rim_chamfered(tools, height, 18.77, side, older));
+            for to in [-115.0, -85.0, -40.0, -10.0, 20.0, 35.0, 50.0, 95.0, 140.0, 200.0] {
+                let [now, then] = [&mut s, &mut older].map(|s| {
+                    turn_rim(s, to);
+                    (error(s, "Bevel"), warning(s, "Bevel"), first_tool_bevels(s, tools[0], to))
+                });
+                let case = format!("{tools:?}, first {height} high, side {side}, to {to}");
+                assert!(now.2 == here || now.0.is_some() || now.1.is_some(), "{case}: the chamfer changed sides and nothing says so");
+                assert!(now.2 == here || now == then, "{case}: {now:?}, without the order {then:?}");
+            }
+        }
+    }
+}
+
+/// The second tool moved in to 10 mm from the disc's axis leaves the disc's wall in one stretch, numbered in
+/// order; out at the rim again it parts it in two. Whichever way the wall was when the edge was picked, the
+/// chamfer does not change sides unsaid.
+#[test]
+fn a_chamfer_on_a_rim_parted_into_more_or_fewer_stretches_says_when_it_changes_sides() {
+    for (tools, height) in ON_RIM {
+        for side in [1.0, -1.0] {
+            let here = [side > 0.0, side < 0.0];
+            for (picked, moved) in [(18.77, 10.0), (10.0, 18.77)] {
+                let mut s = two_on_rim_chamfered(tools, height, picked, side, false);
+                for out in [moved, picked] {
+                    run(&mut s, "parameters.change", json!({"name": "out", "expression": format!("{out} mm")}));
+                    for to in [45.0, -85.0, -40.0, 20.0, 95.0, 140.0] {
+                        turn_rim(&mut s, to);
+                        let said = error(&s, "Bevel").is_some() || warning(&s, "Bevel").is_some();
+                        let case = format!("{tools:?}, first {height} high, side {side}, picked at {picked}, now {out}, to {to}");
+                        assert!(said || first_tool_bevels(&s, tools[0], to) == here, "{case}: the chamfer changed sides and nothing says so");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A wall numbered in order round it goes back to its numbers by place as a later tool parts it, also where the
+/// body it was numbered on comes from the saved model: the names are those of the design never closed.
+#[test]
+fn a_wall_from_a_saved_model_is_counted_by_place_once_a_tool_parts_it() {
+    let names = |s: &Session| -> Vec<(String, bool)> {
+        let state = s.model.state_before(id(s, "Bevel"));
+        let body = &state.bodies[0];
+        let exact = |i| solidcraft_doc::naming::face_name_exact(body, i);
+        solidcraft_doc::naming::face_names(body).iter().cloned().enumerate().map(|(i, name)| (name, exact(i))).collect()
+    };
+    let [kept, reopened] = [false, true].map(|reopen| {
+        let mut s = two_on_rim_chamfered(["join", "join"], 11.9, 10.0, 1.0, false);
+        turn_rim(&mut s, -85.0);
+        if reopen {
+            let saved = s.model.saved(&s.doc).unwrap();
+            assert!(saved.records["names"].as_array().unwrap().iter().any(|n| n.get("placed").is_some()), "the numbers by place are saved");
+            s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+        }
+        let disc = format!("F{}:side#", id(&s, "Disc"));
+        let pieces = |s: &Session| names(s).into_iter().filter(|(name, _)| name.starts_with(&disc)).collect::<Vec<_>>();
+        assert!(pieces(&s).len() > 1 && pieces(&s).iter().all(|(_, exact)| *exact), "{:?}", pieces(&s));
+        run(&mut s, "parameters.change", json!({"name": "out", "expression": "18.77 mm"}));
+        assert!(pieces(&s).len() > 1 && pieces(&s).iter().all(|(_, exact)| !exact), "{:?}", pieces(&s));
+        names(&s)
+    });
+    assert_eq!(reopened, kept);
+}
+
 /// #45240: a cut made by a pipe, a sweep or a loft numbers the disc's wall the same way as one made by a cylinder.
 /// The cut stays at the origin and the disc moves round it; the corners are those of the test above, less the
 /// disc's shift.

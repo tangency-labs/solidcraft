@@ -87,6 +87,14 @@ impl Session {
             // Pieces of one name on several bodies share the entry: only when it is true of each.
             let mut counted = numbered.map(|body| solidcraft_doc::counted_along(body, pieces));
             let axis = counted.next()??;
+            if axis.faces.is_empty() {
+                // It only says that the wall's pieces are counted by place, to a feature that could
+                // count them in order round it.
+                may_have.retain(|f| f.wall_pieces_in_order);
+                if may_have.is_empty() {
+                    return None;
+                }
+            }
             return counted.all(|other| other.as_ref() == Some(&axis)).then(|| may_have.iter().map(|f| (f.id, axis.clone())).collect());
         }
         None
