@@ -26,6 +26,8 @@ scx = [
     "dep:scx-repair",
     "dep:scx-surface",
 ]
+# The bodies in src/samples.rs, for other crates' tests: only `[dev-dependencies]` turn it on.
+test-support = []
 
 [dependencies]
 # The kernel interface, and the open maths any crate may use: no other SolidCraft crate.

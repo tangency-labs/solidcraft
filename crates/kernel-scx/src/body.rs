@@ -7,14 +7,16 @@ use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, FaceId, FaceSide, Reg
 use scx_num::frame::Sense;
 use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
+use scx_surface::{Definition, Motion, Surface};
 use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
+use solidcraft_kernel_api::neutral::Model;
 use solidcraft_kernel_api::{
-    BackendError, BackendId, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology, NeutralBody, Note,
-    StoredBody,
+    BackendError, BackendId, DefinitionKind, Exported, HeldBody, HeldEdge, HeldFace, HeldHistory, HeldLoop, HeldRegion, HeldShell, HeldTopology,
+    Item, NeutralBody, NotKept, NotKeptReason, Note, StoredBody,
 };
 
 use crate::call::with_cx;
-use crate::refusal::{fault, not_asked, sorted};
+use crate::refusal::{fault, sorted};
 use crate::{NAME, held, history, store};
 
 /// How far from square and unit length a matrix's axes may be and still be a rotation.
@@ -73,6 +75,21 @@ impl Ids {
 fn place<T: Ord>(ids: &[T], id: T, what: &str) -> Result<u64, BackendError> {
     let at = ids.binary_search(&id).map_err(|_| fault("numbering", format_args!("a {what} the body does not list")))?;
     Ok(at as u64)
+}
+
+/// What a surface the neutral model holds only as a net is.
+fn definition(surface: &Surface) -> DefinitionKind {
+    let Surface::Procedural(made) = surface else { return DefinitionKind::Construction };
+    match made.definition() {
+        Definition::Revolution(_) => DefinitionKind::Revolution,
+        Definition::Extrusion(_) => DefinitionKind::Extrusion,
+        Definition::Sweep(sweep) if matches!(sweep.motion(), Motion::Screw(_)) => DefinitionKind::ScrewWall,
+        Definition::Blend(_) => DefinitionKind::Blend,
+        Definition::Offset(_) => DefinitionKind::Offset,
+        // A profile carried along a path by more than a screw motion, a drafted wall, a face bent with
+        // its body, and any kind scx adds later.
+        _ => DefinitionKind::Construction,
+    }
 }
 
 impl ScxBody {
@@ -218,14 +235,32 @@ impl ScxBody {
     fn write_neutral(&self) -> Result<NeutralBody, BackendError> {
         let what = "write in the neutral model";
         let written = with_cx(what, &Document::default(), |cx| scx_cadir::write(&self.body, cx).map_err(|e| sorted(what, e.kind(), e.name())))?;
-        // No body made here has a surface the model holds only as a net. One that does must name it
-        // (`NeutralBody::not_kept`), so until that is written it is refused, never passed on in silence.
-        if !written.approximations.is_empty() {
-            return Err(not_asked(what, "the neutral model holds a surface of the body only as its net"));
-        }
         let faces = written.faces.iter().map(|(f, name)| Ok((self.ids.face(*f)?, name.clone()))).collect::<Result<_, BackendError>>()?;
         let edges = written.edges.iter().map(|(e, name)| Ok((self.ids.edge(*e)?, name.clone()))).collect::<Result<_, BackendError>>()?;
-        Ok(NeutralBody { model: written.into_parts().0, faces, edges, not_kept: Vec::new() })
+        let nets: Vec<FaceId> = written.approximations.iter().map(|net| net.face).collect();
+        let names = written.faces.clone();
+        let model = written.into_parts().0;
+        let not_kept = self.not_carried(&model, &names, &nets)?;
+        Ok(NeutralBody { model, faces, edges, not_kept })
+    }
+
+    /// The faces `model` holds only as a net of what scx has, each with what its surface is. `names`
+    /// are the model's faces, and `nets` the first face on each such net.
+    fn not_carried(&self, model: &Model, names: &[(FaceId, String)], nets: &[FaceId]) -> Result<Vec<NotKept>, BackendError> {
+        let on: HashMap<&str, &str> = model.faces.iter().map(|f| (f.id.as_str(), f.surface.as_str())).collect();
+        let surface = |name: &str| on.get(name).copied().ok_or_else(|| fault("numbering", format_args!("the model has no face {name}")));
+        let mut kinds = HashMap::new();
+        for (face, name) in names.iter().filter(|(face, _)| nets.contains(face)) {
+            let face = self.body.face(*face).ok_or_else(|| fault("numbering", "a face the body does not have"))?;
+            kinds.insert(surface(name)?, definition(face.surface()));
+        }
+        let mut lost = Vec::new();
+        for (face, name) in names {
+            if let Some(&kind) = kinds.get(surface(name)?) {
+                lost.push(NotKept { item: Item::Face(self.ids.face(*face)?), kind, reason: NotKeptReason::NotCarried });
+            }
+        }
+        Ok(lost)
     }
 
     fn placed(&self, by: &Affine) -> Result<ScxBody, BackendError> {

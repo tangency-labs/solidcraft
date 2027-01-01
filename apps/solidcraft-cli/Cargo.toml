@@ -103,6 +103,8 @@ image = { workspace = true }
 sha2 = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
+# Bodies scx makes for tests, in a build with `kernel-scx`; without it the crate is empty.
+solidcraft-kernel-scx = { workspace = true, features = ["test-support"] }
 wat = { workspace = true }
 # The naming corpus opens design files without their model cache to compare kernels.
 zip = { workspace = true }

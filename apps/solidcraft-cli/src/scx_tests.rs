@@ -8,9 +8,10 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use solidcraft_kernel::api::asked::{self, Fallback};
 use solidcraft_kernel::api::record::brep::{Brep, Surface};
+use solidcraft_kernel::api::{BackendError, BackendId, HeldBody, HeldKernel, Primitive};
 use solidcraft_kernel::held_kernel::WorkKernel;
 use solidcraft_kernel::{Body, BoolOp, KernelError, boolean, box_solid, cylinder, measure_mass, sphere, torus, wedge};
-use solidcraft_kernel_scx::{NAME, ScxKernel};
+use solidcraft_kernel_scx::{NAME, ScxKernel, samples};
 
 /// The product's linear tolerance, mm.
 const LINEAR: f64 = 1e-6;
@@ -177,6 +178,46 @@ fn solidcore_reads_the_primitives_scx_makes() {
         let mass = measure_mass(&body).unwrap();
         assert!((mass.volume - case.volume).abs() <= LINEAR * case.area, "{what}: volume {} for {}", mass.volume, case.volume);
         assert!((mass.area - case.area).abs() <= LINEAR * case.area, "{what}: area {} for {}", mass.area, case.area);
+    }
+}
+
+type Made = Result<Arc<dyn HeldBody>, BackendError>;
+
+/// scx giving this body for whatever primitive it is asked for.
+#[derive(Debug)]
+struct Sample(fn() -> Made);
+
+impl HeldKernel for Sample {
+    fn backend(&self) -> BackendId {
+        BackendId(NAME)
+    }
+
+    fn primitive(&self, _: &Primitive) -> Option<Made> {
+        Some((self.0)())
+    }
+}
+
+/// Walls the neutral model holds only as nets are read by solidcore as such, and its measure of the
+/// body is the volume worked out by hand: a coil's is its section's area times the way the middle of
+/// it goes round the axis, a twisted bar's that of the straight one, a narrowing one's that of a
+/// pyramid cut off.
+#[test]
+fn solidcore_reads_walls_scx_gives_as_nets() {
+    let samples: [(_, fn() -> Made, _, _); 4] = [
+        ("a coil", samples::coil, 0.5 * 5.5 * 4.0 * PI, 4),
+        ("a spring", samples::spring, 60.0 * PI * PI, 1),
+        ("a twisted bar", samples::twisted_bar, 5000.0, 4),
+        ("a narrowing bar", samples::narrowing_bar, 8750.0 / 3.0, 4),
+    ];
+    for (what, make, volume, walls) in samples {
+        let body = WorkKernel::only(Arc::new(Sample(make))).run(|| box_solid(Vec3::ZERO, v(1.0, 1.0, 1.0))).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(body.held_body().map(|h| h.backend().0), Some(NAME), "{what}");
+        body.require_brep(what).unwrap();
+        let nets = body.record().faces.iter().filter(|f| !matches!(f.surface, Surface::Plane { .. })).count();
+        assert_eq!((nets, body.face_count()), (walls, walls + 2), "{what}");
+        assert!(body.validity().is_empty(), "{what}: {:?}", body.validity());
+        let mass = measure_mass(&body).unwrap();
+        assert!((mass.volume - volume).abs() <= LINEAR * mass.area, "{what}: volume {} for {volume}", mass.volume);
     }
 }
 
