@@ -290,6 +290,19 @@ fn a_wide_chamfer_keeps_to_the_foot_of_a_whole_wall_only() {
     let step = by_scx(stepped).unwrap();
     let kept = by_scx(|| cut(&step, v(10.0, 10.0, 20.0), FilletOverflow::KeepEdges)).unwrap();
     assert!((volume(&kept) - 4920.0).abs() < 1e-6, "{}", volume(&kept));
+    // That holds for one edge picked alone. With others it cuts under for all, whether they reach a wall or not.
+    let other_step = || less(stepped(), box_solid(v(-1.0, -1.0, 20.0), v(2.0, 21.0, 31.0)));
+    for (part, other) in [(stepped as Build, v(0.0, 10.0, 0.0)), (other_step as Build, v(0.0, 10.0, 20.0))] {
+        let run = || {
+            let part = part()?;
+            let _how = fillet_overflow_scope(FilletOverflow::KeepEdges);
+            Ok::<_, KernelError>(volume(&part) - volume(&chamfer(&part, &[v(10.0, 10.0, 20.0), other], 4.5)?))
+        };
+        for (whose, off) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
+            let off = off.unwrap();
+            assert!((off - 2.0 * 4.5 * 4.5 / 2.0 * 20.0).abs() < 1e-6, "{whose} {other:?}: {off}");
+        }
+    }
     let edge = v(0.0, 10.0, 10.0);
     for (a, b, block) in [(v(4.0, 7.0, 10.0), v(20.0, 13.0, 20.0), 960.0), (v(4.0, 0.0, 10.0), v(10.0, 6.0, 20.0), 360.0)] {
         for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {

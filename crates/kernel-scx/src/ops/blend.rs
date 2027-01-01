@@ -298,8 +298,8 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     }
     let run = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
     // A chamfer wider than the floor it runs on: on solidcore it ends at the floor's far edge where edges are
-    // kept and one wall stands along all of it. Otherwise it cuts on under a wall, and stops at some parts
-    // that stand on the floor.
+    // kept, one wall stands along all of it and no other edge is picked. Otherwise it cuts on under a wall,
+    // and stops at some parts that stand on the floor.
     let attempt = |opts: &BlendOptions| {
         let stopped = run(opts)?;
         if what != CHAMFER {
@@ -379,7 +379,7 @@ fn same_shape(a: &Brep, b: &Brep) -> bool {
             && a.edges().zip(b.edges()).all(|(x, y)| alike(places(a, x.id()), places(b, y.id()))))
 }
 
-/// Whether each edge of `asks` has its chamfer end at a far edge in `stopped` that it goes past in `under`:
+/// Whether `asks` is one edge, and its chamfer ends at a far edge in `stopped` that it goes past in `under`:
 /// that edge is the foot of a wall.
 fn ends_at_the_foot(asks: &[BlendAsk], stopped: &Blended, under: &Blended) -> bool {
     let ends = |made: &Blended| -> BTreeSet<(EdgeId, EdgeId)> {
@@ -390,7 +390,8 @@ fn ends_at_the_foot(asks: &[BlendAsk], stopped: &Blended, under: &Blended) -> bo
         made.done.report.warnings.iter().filter_map(at).collect()
     };
     let (stopped, under) = (ends(stopped), ends(under));
-    asks.iter().flat_map(|a| &a.edges).all(|pick| stopped.difference(&under).any(|(at, _)| at == pick))
+    let picks: BTreeSet<EdgeId> = asks.iter().flat_map(|a| &a.edges).copied().collect();
+    picks.len() == 1 && stopped.difference(&under).any(|(at, _)| picks.contains(at))
 }
 
 impl Made {
