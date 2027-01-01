@@ -882,6 +882,35 @@ fn a_3d_equation_curve_sweeps_a_circle_into_a_tube() {
     near(volume(&mut s), std::f64::consts::PI * 4.0 * 60.0, 2e-3);
 }
 
+/// A line joined to the end of a helix stays on its end when the range is edited, longer or
+/// shorter (#45626). The end is the formulas' at that `t`: (10 cos t, 10 sin t, t). A dimension on
+/// a point in between goes with the point, and its parameter with it.
+#[test]
+fn a_line_joined_to_a_3d_curves_end_stays_there_when_the_range_is_edited() {
+    for range_end in [24.0f64, 3.0] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+        let helix = json!({"x": "10*cos(t*1 rad)", "y": "10*sin(t*1 rad)", "z": "t", "start": 0, "end": 12});
+        let id = run(&mut s, "sketch.equation_curve", helix)["curve"].as_str().unwrap().to_string();
+        let line = run(&mut s, "sketch.line3d", json!({"points": [[30, 0, 12], [40, 0, 12]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{id}.end"), "b": format!("{line}.start")}));
+        let size = run(&mut s, "sketch.dimension", json!({"entities": [format!("{id}.50"), format!("{line}.end")]}));
+        let param = size["param"].as_str().unwrap().to_string();
+        assert!(s.doc.param(&param).is_some());
+        run(&mut s, "sketch.equation_curve.edit", json!({"curve": id, "end": range_end}));
+        run(&mut s, "sketch.finish", json!({}));
+        no_trouble(&s);
+        let (sin, cos) = range_end.det_sin_cos();
+        let end = Vec3::new(10.0 * cos, 10.0 * sin, range_end);
+        let (curve, joined) = (wire_points(&s, &id), wire_points(&s, &line));
+        assert!(curve.last().unwrap().dist(end) < 1e-9, "t to {range_end}: {:?}", curve.last());
+        assert!(joined[0].dist(end) < 1e-9 && joined[1].dist(Vec3::new(40.0, 0.0, 12.0)) < 1e-6, "t to {range_end}: {joined:?}");
+        assert_eq!(solved(&s).wire_constraints.len(), 1, "the joint is left, the dimension is gone");
+        assert!(s.doc.param(&param).is_none(), "{param} is left over");
+    }
+}
+
 #[test]
 fn a_curve_with_z_needs_the_3d_sketch_option() {
     let mut s = Session::default();
