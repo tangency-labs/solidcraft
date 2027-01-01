@@ -14,8 +14,8 @@ use super::{Jet, Scalar, det};
 pub use bounds::ValidationError;
 pub use fitting::{Fit, FitError};
 pub use geometry::{CurveFrame, Surface};
-pub use series::Taylor4;
 use parse::{Node, Op};
+pub use series::Taylor4;
 
 const MAX_NODES: usize = 128;
 
@@ -73,6 +73,8 @@ pub enum Reason {
     Limit,
     /// The logarithm requires a positive argument.
     LogDomain,
+    /// Square root of a negative number, or zero when derivatives are required.
+    SqrtDomain,
     /// The interval does not prove that the operand is admissible.
     Unresolved,
     /// An operation overflowed, underflowed to zero in exp, or was undefined.
@@ -121,7 +123,7 @@ impl<'a, const D: usize, const N: usize> Law<'a, D, N> {
             if !contains(p.bounds, p.value)
                 || !parse::identifier(p.name)
                 || names.contains(&p.name)
-                || matches!(p.name, "sin" | "cos" | "ln" | "exp")
+                || parse::function(p.name.as_bytes()).is_some()
             {
                 return Err(Error::Parameter(i));
             }
@@ -156,7 +158,7 @@ impl<'a, const D: usize, const N: usize> Law<'a, D, N> {
     /// Evaluate each component with finite inputs inside its closed domain.
     pub fn point(&self, at: [f64; D]) -> Result<[f64; N], Error> {
         self.check(at)?;
-        self.evaluate(at, |i| self.parameters.get(i).map(|p| p.value))
+        self.evaluate(at, |i| self.parameters.get(i).map(|p| p.value), false)
     }
 
     /// First and second partials. A curve uses u for t and uu for tt.
@@ -167,7 +169,11 @@ impl<'a, const D: usize, const N: usize> Law<'a, D, N> {
         if let Some(v) = args.get_mut(1) {
             v.v = 1.;
         }
-        self.evaluate(args, |i| self.parameters.get(i).map(|p| p.value.into()))
+        self.evaluate(
+            args,
+            |i| self.parameters.get(i).map(|p| p.value.into()),
+            true,
+        )
     }
 
     fn check(&self, at: [f64; D]) -> Result<(), Error> {
@@ -183,6 +189,7 @@ impl<'a, const D: usize, const N: usize> Law<'a, D, N> {
         &self,
         at: [T; D],
         bind: impl Fn(usize) -> Option<T>,
+        smooth: bool,
     ) -> Result<[T; N], Error> {
         let mut out = [T::from(0.); N];
         let mut values = [T::from(0.); MAX_NODES];
@@ -205,6 +212,7 @@ impl<'a, const D: usize, const N: usize> Law<'a, D, N> {
                     Op::Sin(a) => get(a)?.trig().0,
                     Op::Cos(a) => get(a)?.trig().1,
                     Op::Ln(a) => get(a)?.ln_value().map_err(fail)?,
+                    Op::Sqrt(a) => get(a)?.sqrt_value(smooth).map_err(fail)?,
                     Op::Exp(a) => get(a)?.exp_value().map_err(fail)?,
                 };
                 if !v.valid() {
@@ -224,6 +232,8 @@ pub trait Value: Scalar {
     fn valid(self) -> bool;
     /// Natural logarithm on a strictly positive domain.
     fn ln_value(self) -> Result<Self, Reason>;
+    /// Principal square root. Require a positive argument for differentiable charts.
+    fn sqrt_value(self, smooth: bool) -> Result<Self, Reason>;
     /// Exponential with checked numerical range.
     fn exp_value(self) -> Result<Self, Reason>;
 }
@@ -236,6 +246,12 @@ impl Value for f64 {
             return Err(Reason::LogDomain);
         }
         Ok(det::ln(self))
+    }
+    fn sqrt_value(self, smooth: bool) -> Result<Self, Reason> {
+        if self < 0. || (smooth && self == 0.) {
+            return Err(Reason::SqrtDomain);
+        }
+        Ok(det::sqrt(self))
     }
     fn exp_value(self) -> Result<Self, Reason> {
         let y = det::exp(self);
@@ -254,6 +270,10 @@ impl Value for Jet {
         let y = self.value.ln_value()?;
         let d = self.value.recip();
         Ok(self.chain(y, d, -d * d))
+    }
+    fn sqrt_value(self, _: bool) -> Result<Self, Reason> {
+        let y = self.value.sqrt_value(true)?;
+        Ok(self.chain(y, 0.5 / y, -0.25 / y / self.value))
     }
     fn exp_value(self) -> Result<Self, Reason> {
         let y = self.value.exp_value()?;

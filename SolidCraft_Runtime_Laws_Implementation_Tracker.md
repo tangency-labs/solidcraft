@@ -11,6 +11,7 @@ reusable findings in Learnings. Update these records with each increment.
 | R0 | Passed on `4361033466a` | Nine volume references, 10 compiled-law unit tests and five release integration tests. Worst position bound 0.002865 mm on S4. |
 | R1 | Passed | `runtime-r1.log` records 15 passing law tests including 5 new parser, edit, numeric and limit tests. Changing A from 3 to 1 gives 13 then 11 mm at the origin. The malformed cosine reports component 1, byte 17. |
 | R2 / R2a | Implemented and tested | `runtime-bounds.log` records 19 passes. Tests cover both mixed derivatives and domain checks across parameter edits. `runtime-face.log` includes fourth-order interval coefficients. |
+| R2b | Square root passed geometry, curve, CLI and headless UI checks | Shared function table, real value at zero, strictly positive arguments for derivatives and smooth surfaces. See the square root checks below. |
 | C1 / C2 | Core tests passed | `runtime-all-final.log` includes analytic line, circle, helix, spiral, stationary point, nose curvature, gap, area and chord scaling checks. |
 | C3 | Prototype passed | Sampled two branches, created a sketch and extruded it. Still need a certified sketch fit and editing of the original laws. |
 | C4–C5 | Planned | Camber, loft and sweep. |
@@ -31,6 +32,33 @@ headless UI harness. Creating a default sheet, editing both equation
 formats and refusing ln(0) while preserving the feature and body
 passed. See `../law-d983-run/law_dialog.rs` and `law_dialog_test.log`.
 Full workspace CI remains outstanding.
+
+## Square root checks
+
+The five function names are reserved, including `sqrt`. Use independent
+XYZ equations for square roots in the Law Patch dialog. The polynomial
+height mode accepts only polynomials.
+
+The release run in `sqrt-geom.log` passed 1,345 library tests and eight
+integration tests. One existing benchmark was ignored. The cases cover
+syntax, names, zero and negative inputs, a singular interior point,
+invalid coefficient limits, mixed partials, fourth-order coefficients
+and a spherical cap. `sqrt-clippy.log` records a clean strict check.
+The rebuilt standalone evaluator matched all 121 samples of
+`(t, sqrt(t))` on [0, 1] and rejected `sqrt(t-0.2)` over that domain.
+
+The desktop and CLI build completed in `sqrt-desktop.log`. Open
+`../law-d983-run/sqrt-cap/Cap.sc` and edit **Cap**. The law is
+`(u, v, sqrt(R*R-u*u-v*v))` with both axes in [−3, 3] and R = 6
+in [5, 7]. The 8 × 8 fit achieved a position bound below 0.000552 mm
+for a 0.005 mm request. Fresh reopen, a radius edit and undo passed.
+The CLI preserved the previous definition and area after five failed
+edits, including a singularity possible only at a coefficient limit.
+See `sqrt-cap.log`. The small desktop harness checked the default sheet,
+editing a nested square root, graph mode and invalid-edit rollback
+(`sqrt_dialog_test.log`). Lists, layers, model decision, UI container,
+application geometry and localization checks passed. Full workspace
+CI and the large Rust engine and UI test executables were not run here.
 
 ## Authoring a surface from three equations
 

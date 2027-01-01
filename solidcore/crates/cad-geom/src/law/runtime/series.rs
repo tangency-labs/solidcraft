@@ -78,6 +78,21 @@ impl Value for Taylor4 {
             (Z - b * b) / I::from(4.),
         ]))
     }
+    fn sqrt_value(self, _: bool) -> Result<Self, Reason> {
+        let x = self.0[0];
+        let y = x.sqrt_value(true)?;
+        // Coefficients of sqrt(x+h), including 1/j! for each order.
+        let a = ONE / y;
+        let b = a / x;
+        let c = b / x;
+        Ok(self.compose([
+            y,
+            a * I::from(0.5),
+            b * I::from(-0.125),
+            c * I::from(0.0625),
+            c / x * I::from(-5. / 128.),
+        ]))
+    }
     fn exp_value(self) -> Result<Self, Reason> {
         let y = self.0[0].exp_value()?;
         Ok(self.compose([y, y, y / I::from(2.), y / I::from(6.), y / I::from(24.)]))

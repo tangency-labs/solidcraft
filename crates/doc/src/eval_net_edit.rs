@@ -185,7 +185,7 @@ pub(crate) fn sheet_refused(why: NetSheetRefused) -> DocError {
 /// Recompile and check the current fit even on file load. The report is in the
 /// original coordinates before placing the sheet and building its topology.
 fn law_net(spec: &crate::LawPatchSpec, frame: &crate::Mat) -> Result<(NetData, Option<crate::LawFitReport>)> {
-    use cad_geom::law::runtime::{Error, FitError, Law, Parameter};
+    use cad_geom::law::runtime::{Error, FitError, Law, Parameter, Reason, ValidationError};
     use crate::LawPatchSpec;
 
     let (domain, parameters, source, tolerance) = match spec {
@@ -215,7 +215,15 @@ fn law_net(spec: &crate::LawPatchSpec, frame: &crate::Mat) -> Result<(NetData, O
     if tolerance.is_none() && !law.is_bicubic() {
         return Err(DocError::Invalid("Law Patch requires a polynomial of degree at most three in each of u and v".into()));
     }
-    let chart = law.surface().map_err(|e| DocError::Invalid(format!("Law Patch failed its range check ({e:?})")))?;
+    let chart = law.surface().map_err(|e| {
+        if let ValidationError::Invalid(Error::Expression { component, offset, reason: Reason::SqrtDomain }, _) = &e {
+            let axis = match component { 0 => "x", 1 => "y", _ => "z" };
+            return DocError::Invalid(format!(
+                "Law Patch {axis} at byte {offset}: sqrt needs a positive argument throughout the patch and all coefficient ranges. Its derivative is undefined at zero."
+            ));
+        }
+        DocError::Invalid(format!("Law Patch failed its range check ({e:?})"))
+    })?;
     let place = |[x, y, z]: [f64; 3]| crate::apply_point(frame, Vec3::new(x, y, z));
     let (control_points, knots, report) = if let Some(tolerance) = tolerance {
         let fit = chart.fit(tolerance).map_err(|e| DocError::Invalid(match e {

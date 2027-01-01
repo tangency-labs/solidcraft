@@ -50,6 +50,24 @@ depth, instruction and parameter limits.
   of `Scalar`. External scalar implementations need finite, ln and exp
   operations. The fit test's interval Taylor series is one such example.
 
+## Square roots
+
+The parser and coefficient validator share one function table. A bare
+`sqrt` cannot be a coefficient name. The point evaluator accepts
+`sqrt(0)`. The derivative of the square root is singular there. Law Patch
+checks for a strictly positive argument over the closed domain and every
+permitted coefficient value, even when an outer operation would cancel
+the singularity. For example, use `u` on a nonnegative interval in place
+of `sqrt(u*u)`. Keep the polynomial nose parameterization for a regular
+aerofoil tangent.
+
+Check the sign before using the interval square root. That primitive
+encloses only the nonnegative part of an interval. An interval extending
+below zero needs subdivision or refusal. For x > 0 the first two
+derivatives are 1/(2√x) and −1/(4x√x). The cubic fit check uses Taylor
+coefficients through order four. At x = 1 these are 1, 1/2, −1/8,
+1/16 and −5/128.
+
 ## Curves and patch faces
 
 - A parameter value of 2π is an ordinary coordinate on an open sheet.

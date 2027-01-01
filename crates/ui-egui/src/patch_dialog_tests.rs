@@ -73,7 +73,7 @@ fn law_patch_dialog_can_create_the_default_lid_without_picks() {
 fn law_patch_dialog_round_trips_a_fitted_xyz_sheet() {
     let mut h = Harness::new();
     let law = json!({"version":"xyz.v1", "u":[0.0,1.0], "v":[0.0,1.0], "parameters":[],
-        "coordinates":["20*u+sin(v)", "15*v", "exp(-u)*ln(1+v)"], "tolerance_mm":0.01});
+        "coordinates":["20*u+sin(v)", "15*v", "sqrt(1+u)*exp(-u)*ln(1+v)"], "tolerance_mm":0.01});
     h.app.run("surface.law_patch", json!({"law":law,"name":"Panel","body_name":"Sheet"})).unwrap();
     edit(&mut h, "Panel");
     assert_eq!(sent(&h)["law"], law);

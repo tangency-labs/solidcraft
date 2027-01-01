@@ -1182,7 +1182,7 @@ fn law_patch_fits_three_coordinates_and_keeps_the_last_good_definition() {
     assert_eq!(face_count(&s, "Sheet"), 1);
     let saved = run(&mut s, "timeline.inspect", json!({"feature":"Panel"}))["definition"].clone();
     assert_eq!(saved["law"], law);
-    for expr in ["ln(u)", "exp(1000*v)", "(u-0.5)*(u-0.5)"] {
+    for expr in ["ln(u)", "sqrt(u)", "sqrt(u-0.5)", "exp(1000*v)", "(u-0.5)*(u-0.5)"] {
         law["coordinates"] = json!([expr, "v", "0"]);
         let edit = json!({"feature":"Panel","command":"surface.law_patch","params":{"law":law}});
         assert!(s.execute("timeline.redefine", &edit).is_err());

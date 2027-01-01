@@ -34,6 +34,11 @@ again or rebuilding the software.
 
 ## Acceptance examples
 
+The shared language includes `sin`, `cos`, `ln`, `exp` and `sqrt`.
+Reserve each function name. Allow a zero square root for point values,
+including a sampled curve endpoint. Explain why a smooth Law Patch
+needs a positive argument across all allowed edits.
+
 1. Create a planar NACA 0012 profile from two curve laws, extrude it,
    change the chord and reopen the design. Use a space curve as a sweep path.
 2. Define a rectangular patch by three coordinate laws in u and v. Create

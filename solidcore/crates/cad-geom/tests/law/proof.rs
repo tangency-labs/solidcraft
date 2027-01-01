@@ -114,7 +114,10 @@ fn runtime_fourth_coefficients_include_the_analytic_values() {
     let chart = expr.surface().unwrap();
     let t = Series([Z, ONE, Z, Z, Z]);
     let [log, exp, id] = chart.formula(t, t).unwrap();
+    let roots = Law::parse(["u", "v", "sqrt(1+u)"], [[0., 1.]; 2], &[]).unwrap();
+    let root = roots.surface().unwrap().formula(t, t).unwrap()[2];
     for (series, expected) in [
+        (root, [1., 0.5, -0.125, 0.0625, -5. / 128.]),
         (log, [0., 1., -0.5, 1. / 3., -0.25]),
         (exp, [1., 1., 0.5, 1. / 6., 1. / 24.]),
         (id, [1., 1., 0., 0., 0.]),

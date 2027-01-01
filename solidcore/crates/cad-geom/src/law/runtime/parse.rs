@@ -21,6 +21,18 @@ pub(super) enum Op {
     Cos(usize),
     Ln(usize),
     Exp(usize),
+    Sqrt(usize),
+}
+
+pub(super) fn function(name: &[u8]) -> Option<fn(usize) -> Op> {
+    match name {
+        b"sin" => Some(Op::Sin),
+        b"cos" => Some(Op::Cos),
+        b"ln" => Some(Op::Ln),
+        b"exp" => Some(Op::Exp),
+        b"sqrt" => Some(Op::Sqrt),
+        _ => None,
+    }
 }
 
 fn first(b: u8) -> bool {
@@ -153,21 +165,15 @@ impl Parser<'_> {
             if let Some(i) = self.names.iter().position(|name| name.as_bytes() == word) {
                 Op::Var(i)
             } else {
-                let function: fn(usize) -> Op = match word {
-                    b"sin" => Op::Sin,
-                    b"cos" => Op::Cos,
-                    b"ln" => Op::Ln,
-                    b"exp" => Op::Exp,
-                    _ => {
-                        self.pos = start;
-                        return Err(Reason::Name);
-                    }
+                let Some(op) = function(word) else {
+                    self.pos = start;
+                    return Err(Reason::Name);
                 };
                 if self.peek() != Some(b'(') {
                     return Err(Reason::Open);
                 }
                 self.take()?;
-                function(self.group(depth)?)
+                op(self.group(depth)?)
             }
         } else {
             while matches!(self.byte(), Some(b'0'..=b'9' | b'.')) {

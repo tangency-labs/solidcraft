@@ -22,15 +22,21 @@ impl<const D: usize, const N: usize> Law<'_, D, N> {
                 return Err(Error::Domain(i));
             }
         }
-        self.evaluate(cell.map(|[a, b]| I::new(a, b)), |i| {
-            self.parameters.get(i).map(|p| p.value.into())
-        })
+        self.evaluate(
+            cell.map(|[a, b]| I::new(a, b)),
+            |i| self.parameters.get(i).map(|p| p.value.into()),
+            false,
+        )
     }
 
     /// Check real-valued expression domains over *all* permitted edits.
     /// This is a prerequisite for fitting, not a regularity or fit proof.
     /// At most 511 boxes and three witness probes per inconclusive box.
     pub fn validate_ranges(&self) -> Result<(), ValidationError> {
+        self.validate_for(false)
+    }
+
+    pub(super) fn validate_for(&self, smooth: bool) -> Result<(), ValidationError> {
         let ranges: Vec<_> = self
             .domain
             .iter()
@@ -44,13 +50,13 @@ impl<const D: usize, const N: usize> Law<'_, D, N> {
             let Some((axes, params)) = cell.split_first_chunk::<D>() else {
                 return Err(ValidationError::Unresolved(Error::Dimension, cell));
             };
-            let check = self.evaluate(*axes, |i| params.get(i).copied());
+            let check = self.evaluate(*axes, |i| params.get(i).copied(), smooth);
             remaining -= 1;
             let Err(error) = check else { continue };
             // A point may disprove safety. Acceptance only uses interval checks.
             for pick in [lower, upper, middle] {
                 if let Err(err) =
-                    self.evaluate(axes.map(pick), |i| params.get(i).copied().map(pick))
+                    self.evaluate(axes.map(pick), |i| params.get(i).copied().map(pick), smooth)
                 {
                     return Err(ValidationError::Invalid(
                         err,
@@ -103,6 +109,17 @@ impl Value for I {
             return Err(Reason::Unresolved);
         }
         Ok(I::new(log_endpoint(self.lo).lo, log_endpoint(self.hi).hi))
+    }
+    fn sqrt_value(self, smooth: bool) -> Result<Self, Reason> {
+        // sqrt_ulp encloses only the nonnegative part. Never silently
+        // discard a possibly negative part of the declared domain.
+        if self.hi < 0. || (smooth && self.hi == 0.) {
+            return Err(Reason::SqrtDomain);
+        }
+        if self.lo < 0. || (smooth && self.lo == 0.) {
+            return Err(Reason::Unresolved);
+        }
+        Ok(self.sqrt_ulp())
     }
     fn exp_value(self) -> Result<Self, Reason> {
         let y = I::new(exp_endpoint(self.lo)?.lo, exp_endpoint(self.hi)?.hi);

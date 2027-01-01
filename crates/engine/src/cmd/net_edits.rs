@@ -55,8 +55,9 @@ pub static COMMANDS: &[CommandSpec] = &[
             "law: {version: xyz.v1, coordinates: [x,y,z] expressions, tolerance_mm: positive number, u: [min,max], v: [min,max], ",
             "parameters?: [{name,value,bounds:[min,max]}]} or {version: graph.v1, height: polynomial, u, v, parameters?}",
             feature_common_doc!(),
-            ". Creates one open sheet in component mm. Use increasing ranges, +, -, *, parentheses, sin, cos (radians), ln, exp, ",
+            ". Creates one open sheet in component mm. Use increasing ranges, +, -, *, parentheses, sin, cos (radians), ln, sqrt, exp, ",
             "and up to 16 bounded coefficients. XYZ checks a one-to-one projection and position error at up to 32 spans per axis. ",
+            "Keep ln and sqrt arguments strictly positive for all parameter and coefficient bounds. ",
             "Graph uses (u,v,height) with polynomial degree at most three each way. Example height: 10+A*u*v."
         )),
     CommandSpec::new("surface.from_net", "Surface from Net", crate::checked!("surface.from_net", from_net))

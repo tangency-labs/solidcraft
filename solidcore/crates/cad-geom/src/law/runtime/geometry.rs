@@ -86,7 +86,7 @@ impl<'names> Law<'names, 2, 3> {
                         let ([u, v], [s, t]) = (get(a), get(b));
                         [u + s, v + t]
                     }
-                    Op::Sin(_) | Op::Cos(_) | Op::Ln(_) | Op::Exp(_) => return false,
+                    Op::Sin(_) | Op::Cos(_) | Op::Ln(_) | Op::Exp(_) | Op::Sqrt(_) => return false,
                 };
                 if degree.into_iter().any(|d| d > 3) {
                     return false;
@@ -99,7 +99,7 @@ impl<'names> Law<'names, 2, 3> {
 
     /// Check the whole expression domain before exposing the chart for fitting.
     pub fn surface(&self) -> Result<Surface<'_, 'names>, ValidationError> {
-        self.validate_ranges()?;
+        self.validate_for(true)?;
         Ok(Surface(self))
     }
 }
@@ -110,9 +110,11 @@ impl Patch for Surface<'_, '_> {
     }
     fn formula<T: Value>(&self, u: T, v: T) -> Result<[T; 3], Error> {
         self.0
-            .evaluate([u, v], |i| {
-                self.0.parameters.get(i).map(|p| T::from(p.value))
-            })
+            .evaluate(
+                [u, v],
+                |i| self.0.parameters.get(i).map(|p| T::from(p.value)),
+                true,
+            )
             .map_err(as_geometry)
     }
 }

@@ -110,10 +110,10 @@ display path.
    mathematical chart mapping and fitting functions through borrowed
    evaluators. Keep the compiled path as an independent regression reference.
 
-### Proposed first language
+### Runtime language
 
 Allow finite decimal literals, ASCII identifiers, parentheses, unary minus,
-`+`, `-`, `*`, `sin`, `cos`, `ln` and `exp`. Require explicit multiplication. Products
+`+`, `-`, `*`, `sin`, `cos`, `ln`, `exp` and `sqrt`. Require explicit multiplication. Products
 bind more tightly than sums, equal binary operators associate left to right,
 and unary minus binds most tightly. Reserve function names and the active
 coordinates, `t` for curves and `u, v` for surfaces.
@@ -124,7 +124,7 @@ trig functions are radians. The natural logarithm `ln(x)` and exponential
 inference. State the input convention explicitly in examples and bind
 dimensionless coefficients before evaluation.
 
-Defer division, variable exponents, roots, conditionals, absolute value,
+Defer division, variable exponents, other roots, conditionals, absolute value,
 user functions and loops. Add an operator only with a motivating formula,
 domain rules, derivative rules, interval support and rejection tests.
 
@@ -201,6 +201,7 @@ results and unresolved cases in the run log below.
 | R1 | A private scalar parser and evaluator with required coordinate and binding bounds. No geometry changes. | Check precedence, unary signs, decimal parsing, repeated names, rebinding, radians and range checks. Reject unknown names, missing arguments, bad parentheses, implicit products, extra tokens, nonfinite values and every limit at one past the boundary. |
 | R2 | Evaluate the same nodes with Jet and the supported interval operations. Demonstrate a saddle and T1, then change the formula without recompiling. | Check all five partials analytically, compare with the compiled chart, verify interval containment and run the full-range domain regressions above. Stop here for a useful mathematical prototype. |
 | R2a | Add certified interval support for ln and exp in separate changes. Keep this independent of the polynomial aerofoil example. | Prove endpoint enclosures and check the fourth-order series below. A formula using an unsupported bound may be inspected at a point but cannot enter a certified fit. |
+| R2b | Support the principal square root in points, automatic derivatives and interval fits. | Check zero and negative inputs, mixed derivatives, all allowed coefficient edits, a spherical cap and the fourth-order series. |
 | R3 | Optional symbolic output for the scalar law. Start with first partials. | Reuse original nodes and memoise each node/variable pair. Bound derived nodes and rendered bytes independently. Compare evaluated derivatives with Jet, including both mixed orders when enabled. An oversized display must leave evaluation usable. No general simplifier. |
 | R4 | A torus chart with an expression for the radius. Keep the existing major-radius mapping and 16 sectors. | Admit angular variables only inside sines or cosines of integer linear combinations plus fixed phase. Check both periodic joins before endpoint wrapping. Prove the radius constraints below. Reject fractional windings, bare angles, horn tori and unresolved ranges. |
 | R5a | Generalise the shared fitter and proof checker in small changes, starting with unchanged compiled inputs. | Reproduce the nine control nets and existing proof results. Keep independent corruption and aliasing tests. Include interval fourth-order series, which Jet alone cannot supply. |

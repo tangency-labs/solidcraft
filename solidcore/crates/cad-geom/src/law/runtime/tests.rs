@@ -162,13 +162,89 @@ fn arithmetic_and_grammar() {
     for s in ["2t", "3 4", "t(t)", "1)", "1;", "t^2"] {
         reject(s, Reason::Trailing);
     }
-    for s in ["unknown", "NaN", "Inf", "v", "sqrt(t)"] {
+    for s in ["unknown", "NaN", "Inf", "v", "cbrt(t)", "Sqrt(t)"] {
         reject(s, Reason::Name);
     }
     for s in [".", "0..2", &"9".repeat(400)] {
         reject(s, Reason::Literal);
     }
     reject("exp 1", Reason::Open);
+    reject("sqrt t", Reason::Open);
+    reject("sqrt(t,2)", Reason::Close);
+    reject("sqrt()", Reason::Operand);
+}
+
+#[test]
+fn sqrt_curve_endpoint_and_derivatives() {
+    let law = Law::parse(["t", "sqrt(t)"], T, &[]).unwrap();
+    law.validate_ranges().unwrap();
+    assert_eq!(law.point([0.]), Ok([0., 0.]));
+    let range = law.bounds(T).unwrap()[1];
+    assert_eq!(range.lo, 0.);
+    assert!(range.hi >= 1.);
+    assert!(matches!(
+        law.derivatives([0.]),
+        Err(Error::Expression {
+            component: 1,
+            offset: 0,
+            reason: Reason::SqrtDomain
+        })
+    ));
+    assert!(law.frame(0.).is_err());
+    check_jet(
+        law.derivatives([0.25]).unwrap()[1],
+        [0.5, 1., 0., -2., 0., 0.],
+    );
+}
+
+#[test]
+fn sqrt_mixed_derivatives_and_spherical_cap() {
+    let law = Law::parse(["u", "v", "sqrt(29-u*u-v*v)"], [[-2., 2.]; 2], &[]).unwrap();
+    assert!(!law.is_bicubic());
+    let jet = law.derivatives([1., 2.]).unwrap()[2];
+    let r = det::sqrt(24.);
+    let cube = r * r * r;
+    check_jet(
+        jet,
+        [r, -1. / r, -2. / r, -25. / cube, -2. / cube, -28. / cube],
+    );
+    let fit = law.surface().unwrap().fit(0.005).unwrap();
+    assert!(fit.position_bound <= 0.005 && fit.spans > 1);
+    let nested = Law::parse(["ln(sqrt(exp(2*t)))"], T, &[]).unwrap();
+    check_jet(
+        nested.derivatives([0.7]).unwrap()[0],
+        [0.7, 1., 0., 0., 0., 0.],
+    );
+}
+
+#[test]
+fn sqrt_sign_is_checked_over_the_entire_domain_and_all_edits() {
+    let law = Law::parse(["0*sqrt(t-0.5)"], T, &[]).unwrap();
+    assert!(matches!(
+        law.point([0.]),
+        Err(Error::Expression {
+            component: 0,
+            offset: 2,
+            reason: Reason::SqrtDomain
+        })
+    ));
+    assert!(law.bounds(T).is_err());
+    assert!(law.validate_ranges().is_err());
+    let edit = Law::parse(["u", "v", "sqrt(A+u+v)"], UV, &PARAMS[..1]).unwrap();
+    assert!(edit.derivatives([0., 0.]).is_ok());
+    assert!(matches!(
+        edit.surface(),
+        Err(ValidationError::Invalid(
+            Error::Expression {
+                component: 2,
+                reason: Reason::SqrtDomain,
+                ..
+            },
+            _
+        ))
+    ));
+    let cusp = Law::parse(["u", "v", "sqrt(u*u+v*v)"], [[-1., 1.]; 2], &[]).unwrap();
+    assert!(cusp.surface().is_err());
 }
 
 #[test]
@@ -176,7 +252,9 @@ fn enforce_inclusive_bounds_and_names() {
     for d in [[0., 0.], [1., 0.], [f64::NAN, 1.], [0., f64::INFINITY]] {
         assert_eq!(Law::parse(["t"], [d], &[]).unwrap_err(), Error::Domain(0));
     }
-    for name in ["", "sin", "u", "3A", "α", "x y", "A!"] {
+    for name in [
+        "", "sin", "cos", "ln", "exp", "sqrt", "u", "3A", "α", "x y", "A!",
+    ] {
         let p = Parameter { name, ..PARAMS[0] };
         assert_eq!(
             Law::parse(["v"], UV, &[p]).unwrap_err(),
