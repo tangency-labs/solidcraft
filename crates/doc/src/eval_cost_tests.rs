@@ -74,6 +74,8 @@ pub(crate) struct Counts {
     /// The planar booleans a sheet's flat ran ([`crate::sheet_surface::planar_boolean`]).
     pub flat_booleans: usize,
     pub joined_apart: usize,
+    /// Tools a cut was made with in layers ([`super::layered_cut_tools`]).
+    pub layered_tools: usize,
     pub kept_checks: usize,
     pub detached_checks: usize,
     pub reused_checks: usize,
@@ -170,6 +172,7 @@ thread_local! {
             flats: 0,
             flat_booleans: 0,
             joined_apart: 0,
+            layered_tools: 0,
             kept_checks: 0,
             detached_checks: 0,
             reused_checks: 0,
@@ -408,6 +411,7 @@ pub(crate) fn add(delta: Counts) {
         flats,
         flat_booleans,
         joined_apart,
+        layered_tools,
         kept_checks,
         detached_checks,
         reused_checks,
@@ -471,6 +475,7 @@ pub(crate) fn add(delta: Counts) {
         c.flats += flats;
         c.flat_booleans += flat_booleans;
         c.joined_apart += joined_apart;
+        c.layered_tools += layered_tools;
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
         c.reused_checks += reused_checks;
@@ -7609,6 +7614,108 @@ fn rectangular_cut_tools_batch_beyond_cap_only_when_exactly_apart() {
             assert_eq!(work.cut_tools, 24);
         }
     }
+}
+
+/// What a 60 x 40 x 10 plate less `seed` and its rectangular `pattern` comes to with at most `limit`
+/// tools joined: each body's name, volume and face names, the pattern's warning, and the work.
+fn plate_with_cut_pattern(
+    seed: &serde_json::Value,
+    pattern: &serde_json::Value,
+    limit: usize,
+) -> (Vec<(String, f64, Vec<String>)>, Option<String>, Counts) {
+    let _guard = JoinedToolsLimitGuard::set(limit);
+    let mut doc = Document::new("pattern of cuts");
+    let plate = serde_json::json!({"type": "box", "corner": [0, 0, 0], "length": "60", "width": "40", "height": "10"});
+    doc.add_feature(serde_json::from_value(plate).unwrap(), Some("Plate")).unwrap();
+    let seed = doc.add_feature(serde_json::from_value(seed.clone()).unwrap(), Some("Cut")).unwrap();
+    let pattern = serde_json::json!({"type": "pattern", "features": [seed], "pattern": pattern});
+    let pattern = doc.add_feature(serde_json::from_value(pattern).unwrap(), Some("Pattern")).unwrap();
+    let mut model = Model::new();
+    let work = counted(|| model.evaluate(&doc));
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let bodies = model
+        .state()
+        .bodies
+        .iter()
+        .map(|b| {
+            let mut names = crate::naming::face_names(b).to_vec();
+            names.sort();
+            (b.name.clone(), kernel::measure(&b.body).unwrap().volume, names)
+        })
+        .collect();
+    (bodies, model.result(pattern).unwrap().warning.clone(), work)
+}
+
+/// Copies that overlap were cut one at a time, each from the whole body (#29566: 400 of them took
+/// a minute). Copies that are apart are now cut together, and copies that come close keep their
+/// order, so the bodies, the names of their faces and the warning are those of cutting each copy
+/// on its own.
+#[test]
+fn a_pattern_of_overlapping_cuts_is_cut_in_layers_of_separate_copies() {
+    let block =
+        |x: f64, y: f64| serde_json::json!({"type": "box", "corner": [x, y, 6], "length": "3", "width": "5", "height": "5", "operation": "cut"});
+    let pin = serde_json::json!({"type": "cylinder", "base": [4, 5, -1], "axis": [0, 0, 1], "radius": "1.5", "height": "12", "operation": "cut"});
+    let grid = |step1: f64, step2: f64| {
+        serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "12", "spacing1": step1.to_string(),
+            "dir2": [0, 1, 0], "count2": "4", "spacing2": step2.to_string()})
+    };
+    let mut skipped = grid(2.0, 9.0);
+    let step = |along: usize, across: usize| crate::PatternAddress::Steps(vec![crate::PatternStep(FeatureId::DANGLING, along, across)]);
+    skipped["skip"] = serde_json::to_value([step(5, 0), step(6, 0), step(3, 2), step(11, 3)]).unwrap();
+    // The copies in a row overlap, so there are as many layers as copies in a row. Where the rows
+    // meet too, copy (i, j) also waits for copy (i - 1, j + 1), made before it: it is in layer
+    // 2 i + j, and the last, (11, 3), in the 25th ((0, 0) is the cut itself).
+    let cases = [
+        // Rows 25 long: 4 slots of 25 x 5 x 4 in the plate's 24 000.
+        ("rows", block(3.0, 2.0), grid(2.0, 9.0), 12, Some(24_000.0 - 4.0 * 25.0 * 5.0 * 4.0)),
+        ("round", pin, grid(2.0, 9.0), 12, None),
+        // The rows overlap by 1: one pocket of 25 x 17 x 4.
+        ("rows that meet", block(3.0, 2.0), grid(2.0, 4.0), 25, Some(24_000.0 - 25.0 * 17.0 * 4.0)),
+        // From x = 48 to 73, the plate ends at 60; the last row's 5 from y = 37.5 at 40.
+        ("over the edge", block(48.0, 10.5), grid(2.0, 9.0), 12, Some(24_000.0 - 12.0 * (3.0 * 5.0 + 2.5) * 4.0)),
+        ("skipped copies", block(3.0, 2.0), skipped, 12, None),
+    ];
+    for (what, seed, pattern, layers, volume) in cases {
+        let (bodies, warning, work) = plate_with_cut_pattern(&seed, &pattern, super::MAX_JOINED_TOOLS);
+        assert_eq!(work.layered_tools, layers, "{what}: {work:?}");
+        let (in_turn, warned, alone) = plate_with_cut_pattern(&seed, &pattern, 1);
+        assert_eq!(alone.layered_tools, 0, "{what}: {alone:?}");
+        assert_eq!(warning, warned, "{what}");
+        assert_eq!(bodies.len(), in_turn.len(), "{what}");
+        for ((name, v, faces), (other, w, others)) in bodies.iter().zip(&in_turn) {
+            assert_eq!((name, faces), (other, others), "{what}");
+            assert!((v - w).abs() < 1e-6, "{what}: {v} and {w}");
+        }
+        if let Some(want) = volume {
+            let v: f64 = bodies.iter().map(|b| b.1).sum();
+            assert!((v - want).abs() < 1e-6, "{what}: {v}, not {want}");
+        }
+    }
+}
+
+/// A cut in layers the kernel refuses is made again from the start, one copy after the other.
+#[test]
+fn a_refused_cut_in_layers_is_made_a_copy_at_a_time() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow_mut().take());
+        }
+    }
+    let _reset = Reset;
+    let seed = serde_json::json!({"type": "box", "corner": [3, 2, 6], "length": "3", "width": "5", "height": "5", "operation": "cut"});
+    let pattern = serde_json::json!({"type": "rectangular", "dir1": [1, 0, 0], "count1": "12", "spacing1": "2",
+        "dir2": [0, 1, 0], "count2": "4", "spacing2": "9"});
+    let (layered, _, _) = plate_with_cut_pattern(&seed, &pattern, super::MAX_JOINED_TOOLS);
+    super::WHOLE_SET_CUT_ERROR.with(|e| {
+        *e.borrow_mut() = Some(DocError::Kernel(kernel::KernelError::Failed("forced layered cut failure".into())));
+    });
+    let (retried, warning, work) = plate_with_cut_pattern(&seed, &pattern, super::MAX_JOINED_TOOLS);
+    assert!(super::WHOLE_SET_CUT_ERROR.with(|e| e.borrow().is_none()), "the cut in layers must be attempted");
+    assert_eq!((work.layered_tools, warning), (12, None), "{work:?}");
+    assert_eq!(retried.len(), 1);
+    assert_eq!((&retried[0].0, &retried[0].2), (&layered[0].0, &layered[0].2));
+    assert!((retried[0].1 - (24_000.0 - 4.0 * 25.0 * 5.0 * 4.0)).abs() < 1e-6, "{}", retried[0].1);
 }
 
 /// 512 identical through holes from a feature pattern of one hole (#261): each copy was cut into

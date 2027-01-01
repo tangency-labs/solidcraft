@@ -19429,6 +19429,58 @@ fn clear_group_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     })
 }
 
+/// `tools` in fewer than `fewer_than` joined tools that cut what the tools in turn cut (#29566).
+///
+/// Tools that come close stay in their order: each goes in the first layer after those of every
+/// earlier tool whose exact box meets its own. No two tools of a layer then come close, so a
+/// layer is one tool of many pieces, and a tool only trades places with tools it is apart from.
+/// Where the copies of a pattern overlap along its rows, the first of every row are one cut, then
+/// the second of every row, and so on.
+///
+/// `None` when that saves no cut, too many boxes meet to tell, or a layer cannot be joined.
+fn layered_cut_tools(tools: &[Traced], fewer_than: usize) -> Option<Vec<Traced>> {
+    if joined_tools_limit() <= 1 {
+        return None;
+    }
+    let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+    let mut close = close_tool_pairs(&bodies, bodies.len().saturating_mul(MAX_CLOSE_PAIRS_PER_LAYERED_TOOL))?;
+    for pair in &mut close {
+        *pair = (pair.0.min(pair.1), pair.0.max(pair.1));
+    }
+    // By the later tool, so the earlier one's layer is known.
+    close.sort_unstable_by_key(|&(earlier, later)| (later, earlier));
+    let mut layer_of = vec![0usize; tools.len()];
+    for (earlier, later) in close {
+        let after = layer_of.get(earlier)? + 1;
+        let layer = layer_of.get_mut(later)?;
+        *layer = (*layer).max(after);
+    }
+    let count = layer_of.iter().max()? + 1;
+    if count >= fewer_than {
+        return None;
+    }
+    let mut layers: Vec<Vec<Traced>> = vec![Vec::new(); count];
+    for (tool, &layer) in tools.iter().zip(&layer_of) {
+        layers.get_mut(layer)?.push(tool.clone());
+    }
+    let joined = layers
+        .into_iter()
+        .map(|mut layer| {
+            if layer.len() < 2 {
+                return layer.pop();
+            }
+            let one = union_all_apart(&layer.iter().collect::<Vec<_>>())?;
+            Some(one.with_recipe(recipe_of(&layer)))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    #[cfg(test)]
+    cost_tests::count(|c| c.layered_tools += joined.len());
+    Some(joined)
+}
+
+/// Close box pairs for each tool [`layered_cut_tools`] orders, at most.
+const MAX_CLOSE_PAIRS_PER_LAYERED_TOOL: usize = 64;
+
 /// Candidate pairs in the exact-box sweep, or none if the sweep exceeds its budget.
 /// Finish the cheap count before spending any exact unions on a list we would discard.
 fn close_tool_pairs(bodies: &[Body], limit: usize) -> Option<Vec<(usize, usize)>> {
@@ -20274,8 +20326,11 @@ fn apply_traced_with(
             let keep_tools = if op == Operation::Cut && f.keep_removed { Some(intersection_tool_union(tools.clone())?) } else { None };
             let original_tools = (op == Operation::Cut && tools.len() > joined_tools_limit().max(1)).then(|| tools.clone());
             let tools = if op == Operation::Cut { clear_tools_as_one_slotted(tools, cut_slots)? } else { tools };
-            // Only the whole-set optimisation produces one tool from an over-cap set.
-            let retry_tools = original_tools.filter(|_| tools.len() == 1);
+            let layered = original_tools.as_ref().filter(|_| tools.len() > 2).and_then(|originals| layered_cut_tools(originals, tools.len()));
+            // Only the whole-set optimisation produces one tool from an over-cap set. Layers go
+            // past the cap too.
+            let retry_tools = original_tools.filter(|_| layered.is_some() || tools.len() == 1);
+            let tools = layered.unwrap_or(tools);
             let mut remove = Vec::new();
             // A cut hands a body its tools cannot reach back as it was, but only after a whole
             // boolean: in a design of many bodies that was most of a hole's time (#10225). A body
