@@ -1534,6 +1534,62 @@ fn a_faceted_body_splits_where_wall_facets_are_narrower_than_the_tolerance() {
     }
 }
 
+/// A faceted body cut by a block whose face lies a hair under its flat top, as `split_body` of an
+/// application cuts with a plane (tangency-labs/solidcore#3700). Of the two narrow facets that fan
+/// out from the top's corner (5, 5), the one down to (6, 5.4) and (5.8, 5.85) has a plane that
+/// meets the block's bottom in a line over the facet's box and ends with it, `up` / `down` * 0.4
+/// and less past the two edges of the facet. Both edges are crossed there; one of the crossings
+/// was lost, the loop on the block's face stayed open, and all three operations were refused.
+///
+/// The part above z = 0 is the top, 10 x 10, `up` thick, its walls leaning out by 1 in `down`.
+#[test]
+fn a_block_cuts_a_faceted_body_where_a_facets_line_ends_beside_two_of_its_edges() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    let cut = &[[6.0, 5.4], [5.8, 5.85], [5.4, 6.0]];
+    for (up, down) in [
+        (1.3e-5, 20.0),
+        (2e-5, 10.0),
+        (3e-5, 24.0),
+        (5e-5, 20.0),
+        (1e-4, 10.0),
+        (1e-4, 24.0),
+    ] {
+        let (points, triangles) = frustum_with_a_fan(cut, up, down);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let above = 100.0 * up + 20.0 * up * up / down;
+        let below = mesh_volume_beside(&points, &triangles, 1.0, false) - above;
+        // The body has a bottom with six corners, a top with four and six walls, two of them the
+        // narrow facets, and an edge down to each corner of the bottom. Below z = 0 the walls
+        // stay and the cut takes the top's place. Its corners beside (5, 5) are nearer one
+        // another than the tolerance and are one, so it has four: 8 faces, 6 + 4 + 6 edges and 10
+        // corners. Above, the narrow facets go, as they do where a plane splits the body: a box's
+        // 6 faces, 12 edges and 8 corners. In the union the block adds its 6 faces, 12 edges and
+        // 8 corners, and the cut is a hole in its bottom.
+        for (op, holds, counts) in [
+            (BooleanOp::Subtract, below, [8, 16, 10]),
+            (BooleanOp::Intersect, above, [6, 12, 8]),
+            (BooleanOp::Union, below + 500_000.0, [13, 28, 18]),
+        ] {
+            let case = format!("{op:?}, {up:e} up, {down} down");
+            let block = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, 50.0]).unwrap();
+            let made = boolean(body.copy().unwrap(), block, op)
+                .unwrap_or_else(|e| panic!("{case}: {e}"))
+                .unwrap_or_else(|| panic!("{case}: nothing left"));
+            valid(&case, &made);
+            let got = volume(&made);
+            assert!(
+                (got - holds).abs() < 1e-8 + 1e-11 * holds,
+                "{case}: {got} for {holds}"
+            );
+            assert_eq!(made.counts().unwrap(), counts, "{case}");
+            assert_eq!(made.solid_count().unwrap(), 1, "{case}");
+        }
+    }
+}
+
 /// tangency-labs/solidcraft#35235: a cylinder exactly tangent to a box's top face cuts the box
 /// all the way through into one closed solid below and two closed wedges above that kiss along
 /// the tangent line (y = 0, z = 7). `split_body` and `split_body_by_sheet` must keep the cut
