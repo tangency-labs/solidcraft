@@ -8,6 +8,7 @@ use crate::{
     selection::{EDGES, PLANAR_FACES, SelInput, point_value},
     tool_form::Field,
 };
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_engine::{
     Sel,
@@ -182,11 +183,6 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     // word: the command relieves it, or refuses the point it cannot find.
     let s = &app.session;
     let only = body.as_deref();
-    // What is kept as stored is in the frame of the body, and the command takes it where the design
-    // shows that body (#46137).
-    let own = crate::dialogs::feature_frame(s, f.component);
-    let frame = only.map_or(own, |body| crate::dialogs_surface::shown_frame(s, body, &own));
-    let shown_point = |p: Vec3| point_value(apply_point(&frame, p));
     let mut items = Vec::new();
     let mut kept_edges = Vec::new();
     let mut kept_faces = Vec::new();
@@ -198,7 +194,7 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
             .or_else(|| crate::dialogs::edge_sel_on(s, only, e.0))
         {
             Some(pick) => items.push(pick),
-            None => kept_edges.push(shown_point(e.0)),
+            None => kept_edges.push(e.0),
         }
     }
     for (i, p) in faces.iter().enumerate() {
@@ -209,9 +205,18 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
             .or_else(|| crate::dialogs::face_sel_on(s, only, p.0))
         {
             Some(pick) => items.push(pick),
-            None => kept_faces.push(shown_point(p.0)),
+            None => kept_faces.push(p.0),
         }
     }
+    // What is kept as stored is in the frame of the body, and the command takes it where the design
+    // shows the body picked (#46137).
+    let on = match items.first() {
+        Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => Some(body.as_str()),
+        _ => only,
+    };
+    let own = crate::dialogs::feature_frame(s, f.component);
+    let frame = on.map_or(own, |body| crate::dialogs_surface::shown_frame(s, body, &own));
+    let shown_points = |points: Vec<Vec3>| Value::Array(points.into_iter().map(|p| point_value(apply_point(&frame, p))).collect());
     if let Some(input) = inputs.first_mut() {
         input.items = items;
     }
@@ -221,8 +226,8 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
         extra.insert("along".into(), point_value(apply_vector(&frame, a.0)));
     }
     if !kept_edges.is_empty() || !kept_faces.is_empty() {
-        extra.insert(KEPT_EDGES.into(), Value::Array(kept_edges));
-        extra.insert(KEPT_FACES.into(), Value::Array(kept_faces));
+        extra.insert(KEPT_EDGES.into(), shown_points(kept_edges));
+        extra.insert(KEPT_FACES.into(), shown_points(kept_faces));
         if let Some(b) = only {
             extra.insert(KEPT_BODY.into(), json!(b));
         }

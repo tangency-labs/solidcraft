@@ -366,8 +366,9 @@ fn optional_field_hints_have_messages() {
 }
 
 /// #46137: Boss, Snap Fit, Rest and Dogbone keep their directions in the frame of their body. Edit
-/// Feature shows them where the design shows that body, in a part turned in the assembly and on a
-/// body turned inside its part, and OK without a change leaves the part as it was. By hand the plate
+/// Feature shows them where the design shows that body, in a part turned in the assembly, on a body
+/// turned inside its part, and with no body named and a second, turned placement active. OK without
+/// a change leaves the part as it was. By hand the plate
 /// with its boss is 40 x 30 x 4 + 25 pi x 8 mm3, with its rest 4800 + 20 x 12 x 5 mm3.
 #[test]
 fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
@@ -379,9 +380,14 @@ fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
         ("plastic.rest", json!({"position": [20, 15, 4], "width": "12 mm", "length": "20 mm", "height": "5 mm", "along": [0, 1, 0]}), Some(6000.0)),
         ("solid.dogbone", json!({"faces": [[15, 10, 2]], "diameter": "2 mm", "along": [0, 0, 1]}), None),
     ];
+    let mut failed = Vec::new();
     for (command, mut params, by_hand) in cases {
-        params["body"] = json!("Block");
-        for placing in ["part turned", "body turned in its part"] {
+        for placing in ["part turned", "body turned in its part", "second placement turned and active, no body named"] {
+            let second = placing.starts_with("second");
+            params["body"] = json!("Block");
+            if second {
+                params.as_object_mut().unwrap().remove("body");
+            }
             let case = format!("{command} {params}, {placing}");
             let mut app = app_with(&[
                 ("component.create", json!({"name": "Part", "grounded": false})),
@@ -393,10 +399,15 @@ fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
             }
             let id = app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
             app.run("component.activate", json!({"component": "root"})).unwrap();
-            if placing == "part turned" {
+            if second {
+                let part = app.session.doc.occurrences.last().unwrap().component;
+                let copy = app.run("occurrence.copy", json!({"component": part, "translate": [100, 0, 0]})).unwrap()["occurrence"].clone();
+                app.run("occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
+                app.run("component.activate", json!({"component": part, "occurrence": copy, "path": [copy]})).unwrap();
+            } else if placing == "part turned" {
                 app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "90 deg"})).unwrap();
             } else {
-                // A quarter turn about X: y goes up, z goes back.
+                // A quarter turn about X: y goes to z, z goes to -y.
                 let turn = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
                 std::sync::Arc::make_mut(&mut app.session.doc).body_offsets.insert("Block".into(), turn);
                 app.session.refresh();
@@ -412,15 +423,21 @@ fn an_unchanged_edit_keeps_the_directions_in_a_turned_part() {
             let (directions, volume) = state(&mut app);
             assert!(!directions.is_empty(), "{case}");
             if let Some(by_hand) = by_hand {
+                let by_hand = if second { 2.0 * by_hand } else { by_hand };
                 assert!((volume - by_hand).abs() < 0.01, "{case}: {volume}");
             }
             app.edit_feature(id);
             let d = app.dialog.take().unwrap_or_else(|| panic!("{case}: no dialog"));
-            crate::dialogs::run_dialog(&mut app, &d).unwrap_or_else(|e| panic!("{case}: {e}"));
+            if let Err(e) = crate::dialogs::run_dialog(&mut app, &d) {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
             let (after, now) = state(&mut app);
             let moved = directions.iter().flatten().zip(after.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9);
-            assert!(after.len() == directions.len() && !moved, "{case}: {directions:?} became {after:?}");
-            assert!((now - volume).abs() < 0.01, "{case}: {volume} became {now}");
+            if after.len() != directions.len() || moved || (now - volume).abs() > 0.01 {
+                failed.push(format!("{case}: {directions:?}, {volume} mm3 became {after:?}, {now} mm3"));
+            }
         }
     }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
 }

@@ -457,26 +457,39 @@ fn s(o: &Option<solidcraft_engine::doc::Expr>) -> String {
 /// The dialog editing a plastic feature, filled from it; `frame` is that of the feature's component.
 pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
     let ss = &app.session;
-    // The feature keeps its point and its directions in the frame of its body. The dialog and the
-    // command take them where the design shows that body (#46137).
-    let frame = kind.face_body().map_or(*frame, |body| crate::dialogs_surface::shown_frame(ss, body, frame));
-    let shown = |d: Vec3| apply_vector(&frame, d);
     let mut extra = Map::new();
-    let (pl, id, at): (Pl, &str, Vec3) = match kind {
-        FeatureKind::Boss { position, direction, body, .. } => {
+    let (id, at) = match kind {
+        FeatureKind::Boss { position, .. } => ("plastic.boss", position.0),
+        FeatureKind::Lip { face, .. } => ("plastic.lip", face.0),
+        FeatureKind::SnapFit { position, .. } => ("plastic.snap_fit", position.0),
+        FeatureKind::Rest { position, .. } => ("plastic.rest", position.0),
+        _ => return None,
+    };
+    // On the feature's own body: OK saves the body of this pick.
+    let pick = saved_face_sel(ss, kind.face_body(), at);
+    // The feature keeps its point and its directions in the frame of its body. The dialog and the
+    // command take them where the design shows the body picked (#46137).
+    let on = match &pick {
+        Some(Sel::Face { body, .. }) => Some(body.as_str()),
+        _ => kind.face_body(),
+    };
+    let frame = on.map_or(*frame, |body| crate::dialogs_surface::shown_frame(ss, body, frame));
+    let shown = |d: Vec3| apply_vector(&frame, d);
+    let pl = match kind {
+        FeatureKind::Boss { direction, body, .. } => {
             extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            (Pl::simple_restore(kind)?, "plastic.boss", position.0)
+            Pl::simple_restore(kind)?
         }
-        FeatureKind::Lip { face, body, .. } => {
+        FeatureKind::Lip { body, .. } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            (Pl::simple_restore(kind)?, "plastic.lip", face.0)
+            Pl::simple_restore(kind)?
         }
-        FeatureKind::SnapFit { position, direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body } => {
+        FeatureKind::SnapFit { direction, hook, length, thickness, width, catch_depth, catch_length, base_height, new_body, body, .. } => {
             extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -487,7 +500,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if h.is_none() {
                 extra.insert("hook".into(), pt(catch));
             }
-            let f = Pl::SnapFit {
+            Pl::SnapFit {
                 // None of the four listed (past their end): OK keeps the feature's own catch.
                 hook: h.unwrap_or(dirs.len()),
                 length: shown_expr(length, ValueKind::Length),
@@ -497,10 +510,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 catch_length: shown_expr(catch_length, ValueKind::Length),
                 base_height: base_height.as_deref().map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_default(),
                 new_body: *new_body,
-            };
-            (f, "plastic.snap_fit", position.0)
+            }
         }
-        FeatureKind::Rest { position, direction, along, body, .. } => {
+        FeatureKind::Rest { direction, along, body, .. } => {
             extra.insert("direction".into(), pt(shown(direction.0)));
             if let Some(a) = along {
                 extra.insert("along".into(), pt(shown(a.0)));
@@ -508,15 +520,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            let r = Pl::simple_restore(kind)?;
-            (r, "plastic.rest", position.0)
+            Pl::simple_restore(kind)?
         }
         _ => return None,
     };
     let (_, mut inputs) = start(app, id)?;
     if let Some(i) = inputs.first_mut() {
-        // On the feature's own body: OK saves the body of this pick.
-        i.items = saved_face_sel(ss, extra.get("body").and_then(Value::as_str), at).into_iter().collect();
+        i.items = pick.into_iter().collect();
     }
     // A pick that no longer finds its face keeps the stored point.
     if let Some(i) = inputs.first_mut().filter(|i| i.items.is_empty()) {
