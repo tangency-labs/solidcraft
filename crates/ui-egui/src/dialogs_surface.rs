@@ -1928,7 +1928,7 @@ pub(crate) fn commands_in(
                 None => sheet_picks(app, items(inputs, 0))?,
             };
             // The path is a chain of a body's edges or the curves of a sketch (#2216).
-            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
+            if let Some((body, edges)) = crate::dialogs_sweep::edge_path(&app.session, &crate::dialogs::path_picks(&app.session, items(inputs, 1)))? {
                 p["path_body"] = json!(body);
                 p["path_edges"] = json!(edges);
             } else {

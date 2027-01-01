@@ -9,7 +9,9 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::Points;
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
-pub use solidcraft_kernel_api::points::{ClassifiedPoint, Distance, EdgeEnd, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal};
+pub use solidcraft_kernel_api::points::{
+    ClassifiedPoint, Distance, EdgeEnd, PointLocation, PointNormalFace, PointSetSummary, PointsRefused, UnitNormal,
+};
 
 use crate::Body;
 #[cfg(not(feature = "solidcore"))]

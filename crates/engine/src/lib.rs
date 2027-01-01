@@ -2393,7 +2393,7 @@ pub struct Session {
     made_bodies: MadeBodies,
     /// The numbered face pieces whose counting was looked up ([`Session::piece_axes_to_keep`]).
     piece_axes_asked: cmd::piece_axes::PieceAxesAsked,
-    /// The picks of a Split Body whose piece could not be told ([`cmd::split_picks::settle`]).
+    /// The splits whose piece's side could not be told ([`cmd::split_picks::settle`]).
     split_picks_asked: cmd::split_picks::SplitPicksAsked,
     removed_later_cache: std::sync::Mutex<Option<occurrences::RemovedLaterCache>>,
     occurrence_bodies_cache: std::sync::Mutex<Option<occurrences::OccurrenceBodiesCache>>,
@@ -6595,8 +6595,9 @@ impl Session {
                 split_pins.push((f.id, names));
             }
             // What a cut decided the first time it split bodies, the piece that kept the name or
-            // the face order: it holds from now on (#29302). So does the piece picked by a point (#45358).
-            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || solidcraft_doc::split_pick_unrecorded(f))
+            // the face order: it holds from now on (#29302). So does the side of a split's piece (#45358, #45528).
+            let side_told = || solidcraft_doc::split_side_unrecorded(f) && r.state.name_kept_by(f.id) != f.name_kept_by.as_deref();
+            if (f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || side_told())
                 && let Some(kept_by) = r.state.name_kept_by(f.id)
             {
                 piece_pins.push((f.id, kept_by.to_vec()));
@@ -7089,7 +7090,7 @@ impl Session {
             return false;
         }
         let before_ptr = Arc::as_ptr(&self.doc) as usize;
-        let keep = self.model.pinned_prefix(&self.doc, &[]);
+        let mut keep = self.model.pinned_prefix(&self.doc, &[]);
         let refreshed_before = self.refreshed_doc.clone();
         let mut changed = false;
         for (id, sources) in candidates {
@@ -7138,6 +7139,12 @@ impl Session {
                 if !self.doc.triangle_edge_bodies.contains(&copy) && self.doc.triangle_edge_bodies.contains(&source) {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
+                }
+                // A copy whose name was stored is back, not new: its rule may have been taken off.
+                if !prev_names.contains(&copy) && cmd::take_plastic_rule(self, &copy, &source) {
+                    changed = true;
+                    // The rules are in the fingerprints of the plastic features, though none stands on the copy.
+                    keep = 0;
                 }
                 if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
                     self.doc_mut().massless_bodies.insert(copy.clone());

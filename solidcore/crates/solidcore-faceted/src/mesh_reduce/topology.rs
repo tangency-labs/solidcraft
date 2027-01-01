@@ -145,12 +145,10 @@ fn sort_records<T: Ord>(items: &mut [T], cancel: &mut impl FnMut() -> bool) -> R
     check_cancel(cancel)
 }
 
-fn check_duplicate(
-    indices: &[u32],
-    normals: Option<&[[f64; 3]]>,
-    first: usize,
-    other: usize,
-) -> Result<()> {
+/// A repeated facet must run the same way as the first one given. Its corner normals are not
+/// compared: they shade the surface and place nothing, and a scan that holds a facet twice
+/// often shades the two copies differently. The first copy stays, with its own normals.
+fn check_duplicate(indices: &[u32], first: usize, other: usize) -> Result<()> {
     let a = triangle_at(indices, first).ok_or_else(|| invariant("missing original triangle"))?;
     let b = triangle_at(indices, other).ok_or_else(|| invariant("missing duplicate triangle"))?;
     let start = a
@@ -161,21 +159,6 @@ fn check_duplicate(
         let original = (start + corner) % 3;
         if a.get(original) != b.get(corner) {
             return Err(invalid("oppositely wound duplicate triangle"));
-        }
-        if let Some(normals) = normals {
-            let x = first
-                .checked_mul(3)
-                .and_then(|n| n.checked_add(original))
-                .and_then(|n| normals.get(n))
-                .ok_or_else(|| invalid("invalid corner normals"))?;
-            let y = other
-                .checked_mul(3)
-                .and_then(|n| n.checked_add(corner))
-                .and_then(|n| normals.get(n))
-                .ok_or_else(|| invalid("invalid corner normals"))?;
-            if x != y {
-                return Err(invalid("duplicate triangle has conflicting corner normals"));
-            }
         }
     }
     Ok(())
@@ -297,7 +280,7 @@ fn prepare(
         for (i, &(key, face)) in faces.iter().enumerate() {
             check_stride(i, cancel)?;
             if let Some((_, original)) = first.filter(|(previous, _)| *previous == key) {
-                check_duplicate(indices, corner_normals, original, face)?;
+                check_duplicate(indices, original, face)?;
                 *retained
                     .get_mut(face)
                     .ok_or_else(|| invariant("invalid duplicate slot"))? = false;
