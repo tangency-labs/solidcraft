@@ -311,6 +311,11 @@ pub struct OffsetExecutive {
     moves_open_sheet: bool,
     /// Whether an edge was ended so.
     blunt_end_made: bool,
+    /// Not upstream (solidcraft#46116): whether a local operation leaves the corner of two walls on a
+    /// smooth edge that stays on that edge ([`Self::set_corners_stay_on_smooth_edges`]).
+    corners_stay_on_smooth_edges: bool,
+    /// Whether one opened beside such an edge.
+    opened_beside_smooth_edge: bool,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
     /// ([`Self::skin_swallowed`]).
     skin_swallowed: bool,
@@ -669,6 +674,8 @@ impl OffsetExecutive {
             exact_blunt_ends: false,
             moves_open_sheet: false,
             blunt_end_made: false,
+            corners_stay_on_smooth_edges: false,
+            opened_beside_smooth_edge: false,
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
@@ -1530,6 +1537,25 @@ impl OffsetExecutive {
     /// Whether [`Self::set_exact_blunt_ends`] gave an edge an end.
     pub(crate) fn blunt_end_made(&self) -> bool {
         self.blunt_end_made
+    }
+
+    /// Not upstream (solidcraft#46116): a local operation does not open the corner of two walls on a
+    /// smooth edge that stays beside that edge (`OffsetGeometryCreation::end_beside_smooth_edge`).
+    pub(crate) fn set_corners_stay_on_smooth_edges(&mut self) {
+        self.corners_stay_on_smooth_edges = true;
+    }
+
+    pub(super) fn corners_stay_on_smooth_edges(&self) -> bool {
+        self.corners_stay_on_smooth_edges
+    }
+
+    pub(super) fn note_opened_beside_smooth_edge(&mut self) {
+        self.opened_beside_smooth_edge = true;
+    }
+
+    /// Whether a corner opened beside a smooth edge that stays.
+    pub(crate) fn opened_beside_smooth_edge(&self) -> bool {
+        self.opened_beside_smooth_edge
     }
 
     /// Has the offset keep the material by its winding where a skin of the body moved over

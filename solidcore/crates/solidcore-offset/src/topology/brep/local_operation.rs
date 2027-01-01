@@ -2280,6 +2280,49 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     moves: Moves,
 ) -> Result<bool> {
+    let opened = Cell::new(false);
+    let same = surfaces.clone();
+    let first = every_attempt(k, b, faces, surfaces, notifications, moves, Some(&opened));
+    let refused = match first {
+        Err(e) if opened.get() && !e.is_unported_or_cancelled() => e,
+        done => return done,
+    };
+    // (not upstream, solidcraft#46116) a corner that opens beside a smooth edge that stays has an edge
+    // between its two ends, too short for the checks where a wall moves by a few microns. Refused
+    // with one, the operation is made with the corner left on that edge, as it was before. With a
+    // face more than the body had, a strip of the face beside it stands in front of the moved wall,
+    // as it did then, and the refusal is the one given.
+    let records = notifications.records.clone();
+    let attributes = notifications.attributes.clone();
+    let count = b.face_list().len();
+    let as_before = b.with_rollback_untouched(
+        |b| {
+            let swallowed = every_attempt(k, b, faces, same, &mut *notifications, moves, None)?;
+            Ok((b.face_list().len() <= count).then_some(swallowed))
+        },
+        |r| matches!(r, Ok(Some(_))),
+    );
+    match as_before {
+        Ok(Some(swallowed)) => return Ok(swallowed),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(None) | Err(_) => {}
+    }
+    *notifications.records = records;
+    *notifications.attributes = attributes;
+    Err(refused)
+}
+
+/// [`local_operation_for_thread`] with every [`Attempt`] there is. `opened_beside`: as in [`How`].
+#[allow(clippy::too_many_arguments)]
+fn every_attempt(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    moves: Moves,
+    opened_beside: Option<&Cell<bool>>,
+) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -2314,6 +2357,7 @@ pub(crate) fn local_operation_for_thread(
         attempt: Attempt::BluntEndsExact(&blunt_end),
         moves,
         closed_a_recess: &closed_a_recess,
+        opened_beside,
     };
     let before = surfaces.clone();
     let last = surfaces.clone();
@@ -2436,6 +2480,9 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
+    /// Set by any attempt: whether the corner of two walls on a smooth edge that stays opened beside
+    /// that edge (solidcraft#46116). `None`: no corner may.
+    opened_beside: Option<&'a Cell<bool>>,
 }
 
 /// What one run of a local operation came to.
@@ -2890,6 +2937,9 @@ fn local_operation_on(
     if matches!(how.attempt, Attempt::BluntEndsExact(_)) {
         executive.set_exact_blunt_ends();
     }
+    if how.opened_beside.is_none() {
+        executive.set_corners_stay_on_smooth_edges();
+    }
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
     // extend/intersect to fill new convex edge gaps rather than adding a fillet
@@ -2921,6 +2971,9 @@ fn local_operation_on(
     }
     if matches!(how.attempt, Attempt::BluntEndsExact(_) | Attempt::AsGiven) {
         how.closed_a_recess.set(executive.closed_a_recess());
+    }
+    if let Some(opened) = how.opened_beside {
+        opened.set(opened.get() || executive.opened_beside_smooth_edge());
     }
     let swallowed = executive.skin_swallowed();
     drop(executive);

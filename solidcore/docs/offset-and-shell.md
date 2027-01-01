@@ -1097,6 +1097,12 @@ on to the last of them. Nothing is changed there
 (`a_wall_moved_at_an_outside_corner_ends_on_the_half_it_lies_on` and the tests beside it,
 `solidcore-ops/src/offset/tests/folded_top.rs`).
 
+Where a wall moves by a few microns the edge between the two vertices can be too short for the final
+checks. Refused with one, the operation is run again with the corner left on the line, as at any
+other kept tangent edge (`local_operation_for_thread`, `topology/brep/local_operation.rs`). That
+body is taken where it has no face more than the one that came in, so not with the strip above
+(`a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved`).
+
 **A face that slides along its walls.** A half ball that ends a pin, or the half-round bottom of a
 slot, touches its walls along their common edges, so those edges cannot be found again as
 crossings. `transform_face` first asks `slide_face` (`topology/brep/slid_face.rs`), for a curved

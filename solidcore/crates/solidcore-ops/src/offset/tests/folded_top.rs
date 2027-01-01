@@ -3,7 +3,7 @@
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use super::{all_fixes, order, split_by_plane, through, volume};
+use super::{all_fixes, order, split_by_plane, through, turned_to, volume};
 use crate::boolean::{boolean, BooleanOp};
 use crate::offset::{draft, offset_faces};
 use crate::prism::extrude_planar_regions;
@@ -343,6 +343,52 @@ fn a_wall_moved_at_an_outside_corner_ends_on_the_half_it_lies_on() {
         .flat_map(|bend| on_top_and_below(&format!("planes bent {bend}"), bent(bend), 0.25))
         .collect();
     all_as_by_hand(&parts, &[&[1], &[2], &[1, 2]], &EVERY_MOVE);
+}
+
+/// A wall moved by less than a micron. The edge that the corner opens along is too short for the
+/// checks then, and the corner stays on the fold, as it did before.
+#[test]
+fn a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved() {
+    let parts = [-0.3, -0.1, 0.3, 0.45]
+        .map(|bend| on_top_and_below(&format!("planes bent {bend}"), bent(bend), 0.25)[0].clone());
+    let moves = [Move::Offset(0.0006), Move::Offset(0.0008)];
+    all_as_by_hand(&parts, &[&[2]], &moves);
+}
+
+/// The part askew and away from the origin, either wall drafted in.
+#[test]
+fn a_wall_drafted_on_a_part_that_stands_askew_ends_on_the_half_it_lies_on() {
+    all_fixes();
+    let mut said = Vec::new();
+    for bend in [-0.49, 0.49] {
+        let [(_, part), _] = on_top_and_below("planes", bent(bend), 0.25);
+        for (wall, at) in [(1, [10.0, 0.0, 16.0]), (2, [30.0, 2.5, 16.0])] {
+            let b = part.build();
+            let (up, at) = turned_to(&b, [300.0, -200.0, 50.0], [0.0, 0.0, 1.0], at);
+            let ([x, y, z], [ux, uy, uz]) = (at, up);
+            // the draft is about 4 above the floor, 12 under the picked point
+            let about = [x - 12.0 * ux, y - 12.0 * uy, z - 12.0 * uz];
+            let o = order(&b);
+            let made = draft(
+                &b,
+                &o,
+                &[through(&b, &o, at)],
+                about,
+                up,
+                up,
+                TAN_TEN.atan(),
+            );
+            let (got, want) = (volume(&b), part.by_hand(&[wall], IN));
+            let faces = b.counts().unwrap()[0];
+            if made.is_err() || faces != part.faces() || (got - want).abs() > 1e-3 {
+                said.push(format!(
+                    "bent {bend}, wall {wall}: {made:?}, {got}, by hand {want}, {faces} faces"
+                ));
+            }
+            b.check_solid().unwrap();
+        }
+    }
+    assert!(said.is_empty(), "{}", said.join("\n"));
 }
 
 /// The same where a plane runs into an arc, or an arc into another one that bends the other way: the

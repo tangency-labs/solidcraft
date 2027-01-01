@@ -1107,6 +1107,14 @@ pub trait OffsetExecutive<O> {
     }
     /// Notes that an edge was ended so; nothing unless the adapter keeps it.
     fn note_blunt_end(&mut self) {}
+    /// Not upstream (solidcraft#46116): whether the corner of two walls on a smooth edge that stays
+    /// may open beside that edge ([`OffsetGeometryCreation::end_beside_smooth_edge`]); `true` unless
+    /// the adapter says not.
+    fn opens_beside_smooth_edges(&self) -> bool {
+        true
+    }
+    /// Notes that one did; nothing unless the adapter keeps it.
+    fn note_opened_beside_smooth_edge(&mut self) {}
     /// Not upstream: whether original edge use `original`'s edge keeps its geometry in a
     /// local operation (its faces and every face at its vertices keep their surfaces):
     /// its offsets keep their faces' own curves, not mated again; `false` unless the
@@ -8072,6 +8080,9 @@ impl OffsetGeometryCreation {
             // (solidcraft#46116) Of the edges at a corner of two walls there, only one still does.
             let past_smooth_edge =
                 self.end_beside_smooth_edge(k, brep, executive, base_edgeuse, base_vertex)?;
+            if past_smooth_edge.is_some() {
+                executive.note_opened_beside_smooth_edge();
+            }
             if executive.is_local_operation() && past_smooth_edge.is_none() {
                 let runs = runs_at(
                     k,
@@ -10096,7 +10107,7 @@ impl OffsetGeometryCreation {
         base_edgeuse: O,
         base_vertex: O,
     ) -> Result<Option<BesideSmoothEdge<O>>> {
-        if !executive.is_local_operation() {
+        if !executive.is_local_operation() || !executive.opens_beside_smooth_edges() {
             return Ok(None);
         }
         let Some(edges) = Self::four_edges_at(brep, base_edgeuse, base_vertex)? else {
