@@ -27,10 +27,11 @@ fn first_sheet_caption_matches_the_preferred_template_and_projection() {
     let file = source.dir.join("fixture.scdwgt");
     source.app.run("drawing.template.save", json!({"path":file})).unwrap();
 
-    for (assembly, expected, width, height) in [
+    let cases = [
         (false, "Standard view layout · fixture.scdwgt · First angle", 960, 640),
         (true, "Standard view layout · ISO A1 · First angle · Model units", 1280, 720),
-    ] {
+    ];
+    crate::support::run_parallel(&cases, |&(assembly, expected, width, height)| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
@@ -77,7 +78,7 @@ fn first_sheet_caption_matches_the_preferred_template_and_projection() {
         assert_eq!(drawing.sheets[0].sheet.size, SheetSize::Standard(paper));
         assert_eq!(drawing.sheets[0].sheet.orientation, orientation);
         assert_eq!(drawing.units, units);
-    }
+    });
 }
 
 /// A box body (its sketch finished) to give feature dialogs something to work on.
@@ -114,36 +115,145 @@ fn a_window_finds_a_command_of_a_family_in_its_own_crate() {
 
 #[test]
 fn every_dialog_opens_at_the_right_within_its_width_limits() {
-    let mut bad = Vec::new();
-    let mut seen = 0;
-    for spec in solidcraft_engine_app::command_specs() {
-        if spec.tab.is_empty() || spec.tab == "SKETCH" {
-            continue;
+    let specs: Vec<_> = solidcraft_engine_app::command_specs().into_iter().filter(|spec| !spec.tab.is_empty() && spec.tab != "SKETCH").collect();
+    let seen = std::sync::atomic::AtomicUsize::new(0);
+    let bad = std::sync::Mutex::new(Vec::<String>::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(specs.len()).clamp(1, 8);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        let mut h = harness();
+                        let mut clean_rev = h.app.session.revision;
+                        let mut clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+                        let run_check = |h: &mut Harness, spec_id: &str| -> (bool, Vec<String>) {
+                            h.app.start(spec_id);
+                            let opened = h.app.dialog.is_some()
+                                || h.app.params.is_some()
+                                || h.app.design_properties.is_some()
+                                || h.app.sketch_report.is_some()
+                                || h.app.design_report.is_some()
+                                || h.app.bom.is_some()
+                                || h.app.menu.props.is_some()
+                                || h.app.prefs_window.shell.open
+                                || h.app.keymap.open
+                                || h.app.help.about
+                                || h.app.ui.palette_open
+                                || h.app.tool.is_some()
+                                || h.app.session.active_sketch.is_some()
+                                || spec_id == "material.properties.validate";
+                            h.frames(if opened { 4 } else { 1 });
+                            if !opened && h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle)) {
+                                h.frames(3);
+                            }
+                            let mut errs = Vec::new();
+                            let had_dialog = h.app.dialog.is_some();
+                            if had_dialog {
+                                // Wide cards use the kit's bounded table/timeline width. A motion study with no key
+                                // yet has no table and is a card wide (#31525).
+                                let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
+                                let limits = if matches!(spec_id, "config.table" | "config.configure") {
+                                    let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
+                                    json!({"min":width - 4.0,"max":width + 2.0})
+                                } else if w > 400.0 {
+                                    json!({"min":480,"max":562})
+                                } else {
+                                    json!({"min":260,"max":382})
+                                };
+                                if let Err(e) = check(h, &json!({ "dialog_docked": limits })) {
+                                    errs.push(format!("{spec_id}: {e}"));
+                                }
+                            }
+                            if let Err(e) = check(h, &json!({"windows_fit": {"max_width": 900}})) {
+                                errs.push(format!("{spec_id}: {e}"));
+                            }
+                            (had_dialog, errs)
+                        };
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(spec) = specs.get(idx) else { break };
+                            let (mut had_dialog, mut local_bad) = run_check(&mut h, spec.id);
+                            if !local_bad.is_empty() {
+                                // Re-verify on a fresh harness so leftover palette/panel state from
+                                // an earlier command cannot cause a false failure, while any real
+                                // layout failure still fails identically.
+                                h = harness();
+                                clean_rev = h.app.session.revision;
+                                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+                                (had_dialog, local_bad) = run_check(&mut h, spec.id);
+                            }
+                            if had_dialog {
+                                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if !local_bad.is_empty() {
+                                bad.lock().unwrap().extend(local_bad);
+                            }
+                            let had_overlay = had_dialog
+                                || h.app.params.is_some()
+                                || h.app.design_properties.is_some()
+                                || h.app.sketch_report.is_some()
+                                || h.app.design_report.is_some()
+                                || h.app.bom.is_some()
+                                || h.app.menu.props.is_some()
+                                || h.app.tool.is_some()
+                                || h.app.session.active_sketch.is_some()
+                                || h.app.prefs_window.shell.open
+                                || h.app.keymap.open
+                                || h.app.help.about
+                                || h.app.ui.palette_open
+                                || spec.id == "material.properties.validate";
+                            h.app.dialog = None;
+                            h.app.params = None;
+                            h.app.design_properties = None;
+                            h.app.sketch_report = None;
+                            h.app.design_report = None;
+                            h.app.bom = None;
+                            h.app.menu.props = None;
+                            if spec.id == "material.properties.validate" {
+                                let _ = h.step(&json!({"click":{"handle":"dialog:close"}}));
+                            }
+                            h.app.tool = None;
+                            h.app.prefs_window.shell.open = false;
+                            h.app.keymap.open = false;
+                            h.app.help.about = false;
+                            h.app.ui.palette_open = false;
+                            if h.app.session.active_sketch.is_some() {
+                                h.app.finish_sketch();
+                            }
+                            if had_overlay {
+                                h.frames(1);
+                                h.ctx.memory_mut(|m| m.reset_areas());
+                            }
+                            let has_leftover_window =
+                                h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle));
+                            let cur_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+                            if h.app.session.revision != clean_rev
+                                || solidcraft_ui_egui::workspace::current_workspace(&h.app) != "design"
+                                || h.app.home.open
+                                || h.app.agent_chat.open
+                                || cur_sections != clean_sections
+                                || rect_of("sketch_palette:options").is_some()
+                                || has_leftover_window
+                            {
+                                h = harness();
+                                clean_rev = h.app.session.revision;
+                                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+                            }
+                        }
+                    })
+                    .unwrap(),
+            );
         }
-        let mut h = harness();
-        h.call("ui.start", json!({"command": spec.id}));
-        h.frames(4);
-        if h.app.dialog.is_some() {
-            seen += 1;
-            // Wide cards use the kit's bounded table/timeline width. A motion study with no key
-            // yet has no table and is a card wide (#31525).
-            let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
-            let limits = if matches!(spec.id, "config.table" | "config.configure") {
-                let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
-                json!({"min":width - 4.0,"max":width + 2.0})
-            } else if w > 400.0 {
-                json!({"min":480,"max":562})
-            } else {
-                json!({"min":260,"max":382})
-            };
-            if let Err(e) = check(&mut h, &json!({ "dialog_docked": limits })) {
-                bad.push(format!("{}: {e}", spec.id));
-            }
+        for handle in handles {
+            handle.join().unwrap();
         }
-        if let Err(e) = check(&mut h, &json!({"windows_fit": {"max_width": 900}})) {
-            bad.push(format!("{}: {e}", spec.id));
-        }
-    }
+    });
+    let seen = seen.load(std::sync::atomic::Ordering::Relaxed);
+    let bad = bad.into_inner().unwrap();
     assert!(seen > 20, "only {seen} commands opened a dialog");
     assert!(bad.is_empty(), "{} problems:\n{}", bad.len(), bad.join("\n"));
 }
@@ -155,7 +265,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
 
     fn click(h: &mut Harness, name: &str) {
         h.step(&json!({"click": {"handle": name}})).unwrap();
-        h.frames(3);
+        h.frames(1);
     }
 
     fn open_editor(h: &mut Harness) {
@@ -167,14 +277,17 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
                 assert!(rect_of("drawing:margins:left").is_some(), "the sheet's editor opens");
                 return;
             }
-            let delta = if at.y < viewport.top() { 100 } else { -100 };
+            let delta = if at.y < viewport.top() { 240 } else { -240 };
             h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":delta}));
-            for _ in 0..120 {
+            let prev = h.frame_seconds;
+            h.frame_seconds = 0.25;
+            for _ in 0..32 {
                 h.frame();
                 if !h.ctx.input(|input| input.is_scrolling()) {
                     break;
                 }
             }
+            h.frame_seconds = prev;
         }
         panic!("the border margin editor cannot be reached in Sheet Settings");
     }
@@ -183,7 +296,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         click(h, name);
         h.step(&json!({"key":"A", "cmd":true})).unwrap();
         h.step(&json!({"text":value})).unwrap();
-        h.frames(2);
+        h.frames(1);
     }
 
     fn border(h: &Harness) -> DrawingBorderProfile {
@@ -209,7 +322,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         capture
     }
 
-    for (width, height) in [(1280, 720), (960, 640)] {
+    let run_size = |width: u32, height: u32| {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.preferences.drawing_sheets_visibility = "multiple".into();
@@ -217,10 +330,10 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         h.app.run("solid.box", json!({"length":100,"width":80,"height":20,"body_name":"Plate"})).unwrap();
         h.app.run("drawing.create", json!({"name":"Mounting plate","standard_views":true})).unwrap();
         workspace::enter(&mut h.app, "drawing").unwrap();
-        h.frames(4);
+        h.frames(2);
         h.settle();
         h.step(&json!({"start":"drawing.sheet.set"})).unwrap();
-        h.frames(4);
+        h.frames(2);
         open_editor(&mut h);
         let size = egui::vec2(width as f32, height as f32);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
@@ -266,7 +379,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(border(&h), applied);
         h.app.run("edit.redo", json!({})).unwrap();
-        h.frames(4);
+        h.frames(2);
         assert_eq!(border(&h), filed);
         open_editor(&mut h);
         click(&mut h, "drawing:margins:filing");
@@ -292,7 +405,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         let outside = reply["outside"].as_array().map_or(0, Vec::len);
         assert!(outside > 0, "{reply}");
         h.app.run("edit.undo", json!({})).unwrap();
-        h.frames(4);
+        h.frames(2);
         open_editor(&mut h);
         fill(&mut h, "drawing:margins:top", &top.to_string());
         click(&mut h, "drawing:margins:apply");
@@ -312,9 +425,14 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
                 Ok(())
             })
             .unwrap();
-        h.frames(4);
+        h.frames(2);
         assert!(rect_of("drawing:margins:edit").is_none(), "a borderless sheet has no margins to edit");
-    }
+    };
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || run_size(960, 640)).unwrap();
+        run_size(1280, 720);
+        h.join().unwrap();
+    });
 }
 
 /// Windows that are not command dialogs: each fits on screen.
@@ -338,13 +456,19 @@ fn other_windows_fit_on_screen() {
 #[test]
 fn docked_ribbon_geometry_and_search() {
     use solidcraft_ui_egui::{scenario::handle_at, toolbar};
-    for theme in ["light", "dark"] {
+    let run_theme = |theme: &str| {
         let mut h = harness();
         h.call("ui.set", json!({"layout":"docked"}));
         h.app.preferences.theme = theme.into();
+        let settle_anim = |h: &mut Harness| {
+            let prev = h.frame_seconds;
+            h.frame_seconds = 0.25;
+            h.frames(2);
+            h.frame_seconds = prev;
+        };
         for width in [1600.0, 640.0, 320.0] {
             h.call("ui.resize", json!({"width":width,"height":1000}));
-            h.frames(4);
+            h.frames(2);
             let ribbon = rect_of("toolbar").unwrap();
             let workspace = rect_of("ribbon:workspace").unwrap();
             let search = rect_of("ribbon:search").unwrap();
@@ -385,7 +509,7 @@ fn docked_ribbon_geometry_and_search() {
             assert!(h.app.viewport.rect.unwrap().top() < ribbon.bottom(), "the ribbon overlays the viewport");
             h.step(&json!({"click":{"handle":"ribbon:search"}})).unwrap();
             assert!(h.app.ui.palette_open);
-            h.frames(10);
+            settle_anim(&mut h);
             let field = rect_of("ribbon:search").unwrap();
             assert_eq!(field.width(), 520.0_f32.min(width - 8.0));
             assert_eq!(field.height(), 40.0);
@@ -399,17 +523,17 @@ fn docked_ribbon_geometry_and_search() {
             assert!(popup.left() <= search.left());
             h.step(&json!({"key":"Escape"})).unwrap();
             assert!(!h.app.ui.palette_open);
-            h.frames(10);
+            settle_anim(&mut h);
             assert_eq!(rect_of("ribbon:search").unwrap(), search);
             h.step(&json!({"key":"S"})).unwrap();
             assert!(h.app.ui.palette_open);
-            h.frames(10);
+            settle_anim(&mut h);
             assert_eq!(rect_of("ribbon:search_popup").unwrap().min, popup.min);
             h.step(&json!({"key":"Escape"})).unwrap();
-            h.frames(10);
+            settle_anim(&mut h);
         }
         h.call("ui.resize", json!({"width":1600,"height":1000}));
-        h.frames(4);
+        h.frames(2);
         let button = rect_of("button:solid.extrude").unwrap();
         assert_eq!(button.height(), 60.0);
         assert!(button.width() >= 54.0);
@@ -423,7 +547,12 @@ fn docked_ribbon_geometry_and_search() {
         h.step(&json!({"key":"Escape"})).unwrap();
         h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
         assert!(h.app.viewport.context_menu.is_some());
-    }
+    };
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || run_theme("dark")).unwrap();
+        run_theme("light");
+        h.join().unwrap();
+    });
 }
 
 #[test]
@@ -461,9 +590,11 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
 /// Pick the rectangle of a real image, move the placement on paper, then delete and undo it.
 #[test]
 fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
-    for (width, height) in [(1280, 720), (960, 640)] {
-        placed_sheet_image_interactions(width, height);
-    }
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || placed_sheet_image_interactions(960, 640)).unwrap();
+        placed_sheet_image_interactions(1280, 720);
+        h.join().unwrap();
+    });
 }
 
 fn placed_sheet_image_interactions(width: u32, height: u32) {

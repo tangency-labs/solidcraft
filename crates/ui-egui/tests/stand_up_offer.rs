@@ -36,20 +36,45 @@ fn opened_box(size: [f64; 3], programs: &str, prepare: impl FnOnce(&mut Harness)
     opened_boxes(size, &[[0.0, 0.0, 0.0]], programs, prepare)
 }
 
+/// Export `corners` boxes of `size` (X, Y, Z) to STEP using a lightweight `Session` (no UI
+/// `Harness`) and cache the STEP text per geometry key within the process.
+fn step_template(size: [f64; 3], corners: &[[f64; 3]]) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = ([u64; 3], Vec<[u64; 3]>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+    let key: Key = (size.map(f64::to_bits), corners.iter().map(|c| c.map(f64::to_bits)).collect());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(text) = cache.lock().unwrap().get(&key) {
+        return text.clone();
+    }
+    let mut s = solidcraft_engine::Session::default();
+    for corner in corners {
+        let [length, width, height] = size;
+        s.execute("solid.box", &json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new_body"})).unwrap();
+    }
+    static EXPORT_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let tmp = std::env::temp_dir().join(format!(
+        "solidcraft-standup-tmpl-{}-{}.step",
+        std::process::id(),
+        EXPORT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let path_str = tmp.to_string_lossy().into_owned();
+    s.execute("file.export", &json!({"path": path_str})).unwrap();
+    let text = std::fs::read_to_string(&tmp).unwrap();
+    let _ = std::fs::remove_file(&tmp);
+    cache.lock().unwrap().entry(key).or_insert_with(|| text.clone());
+    text
+}
+
 /// Boxes of `size` (X, Y, Z) with their corners at `corners`, each its own body, exported to STEP
 /// with FILE_NAME naming `programs`, opened after `prepare` has set the app up.
 fn opened_boxes(size: [f64; 3], corners: &[[f64; 3]], programs: &str, prepare: impl FnOnce(&mut Harness)) -> Harness {
-    let mut src = Harness::new();
-    let path = src.dir.join("tall_in_y.step").to_string_lossy().into_owned();
-    for corner in corners {
-        let [length, width, height] = size;
-        src.app.run("solid.box", json!({"length": length, "width": width, "height": height, "corner": corner, "operation": "new_body"})).unwrap();
-    }
-    src.app.run("file.export", json!({"path": path})).unwrap();
-    // Another program's file: SolidCraft's own exports already have Z up (#5150).
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", programs)).unwrap();
+    let text = step_template(size, corners);
     let mut h = Harness::new();
+    let path = h.dir.join("tall_in_y.step").to_string_lossy().into_owned();
+    // Another program's file: SolidCraft's own exports already have Z up (#5150).
+    std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", programs)).unwrap();
     prepare(&mut h);
     h.app.open_path_async(&path);
     // The file's import options come first, and leave the up axis to the offer (`import_options`).
@@ -114,14 +139,20 @@ fn prefs_stand_up_false_leaves_the_offer() {
 
 #[test]
 fn a_solidworks_header_shows_the_offer_and_does_not_turn_the_file() {
-    let h = opened_box(ON_ITS_BACK, "'SolidWorks 2021','SolidWorks 2021'", |_| {});
-    assert_eq!(h.app.stand_up.as_ref().map(Vec::len), Some(1), "offered");
-    assert!(h.app.stand_up_reason, "with the reason line");
-    assert!(!h.app.stand_up_note, "in the dialog");
-    assert!(!h.app.status_undo, "nothing was turned");
-    assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
-    // An unknown exporter gets the offer without the reason.
-    assert!(!opened().app.stand_up_reason);
+    crate::support::run_parallel(&[0usize, 1], |&case| match case {
+        0 => {
+            let h = opened_box(ON_ITS_BACK, "'SolidWorks 2021','SolidWorks 2021'", |_| {});
+            assert_eq!(h.app.stand_up.as_ref().map(Vec::len), Some(1), "offered");
+            assert!(h.app.stand_up_reason, "with the reason line");
+            assert!(!h.app.stand_up_note, "in the dialog");
+            assert!(!h.app.status_undo, "nothing was turned");
+            assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+        }
+        _ => {
+            // An unknown exporter gets the offer without the reason.
+            assert!(!opened().app.stand_up_reason);
+        }
+    });
 }
 
 #[test]
@@ -146,10 +177,14 @@ fn a_solidcraft_header_is_left_alone() {
 #[test]
 fn the_offer_preference_off_stops_every_offer() {
     let off = |h: &mut Harness| h.app.preferences.offer_stand_up = false;
-    assert!(opened_from("'Example CAD','Example CAD'", off).app.stand_up.is_none());
-    let h = opened_from("'SolidWorks 2021','SolidWorks 2021'", off);
-    assert!(h.app.stand_up.is_none());
-    assert!((height(&h) - 5.0).abs() < 1e-6, "not turned: {}", height(&h));
+    crate::support::run_parallel(&[0usize, 1], |&case| match case {
+        0 => assert!(opened_from("'Example CAD','Example CAD'", off).app.stand_up.is_none()),
+        _ => {
+            let h = opened_from("'SolidWorks 2021','SolidWorks 2021'", off);
+            assert!(h.app.stand_up.is_none());
+            assert!((height(&h) - 5.0).abs() < 1e-6, "not turned: {}", height(&h));
+        }
+    });
 }
 
 #[test]
@@ -289,14 +324,23 @@ fn an_unknown_exporter_lying_on_its_back_gets_the_note_not_the_dialog() {
 
 #[test]
 fn an_upright_file_from_an_unknown_exporter_gets_nothing() {
-    for (size, what) in [(UPRIGHT, "a plate on its face"), ([10.0, 40.0, 5.0], "a slab on its face")] {
-        let h = opened_box(size, UNKNOWN, |_| {});
-        assert!(h.app.stand_up.is_none(), "{what}: no offer");
-        assert!(!painted(&h, "Did this part open the wrong way up?"), "{what}");
-    }
-    // Nor an upright assembly of them.
-    let h = opened_boxes(UPRIGHT, &[[0.0, 0.0, 0.0], [60.0, 0.0, 0.0]], UNKNOWN, |_| {});
-    assert!(h.app.stand_up.is_none(), "upright assembly: no offer");
+    crate::support::run_parallel(&[0usize, 1, 2], |&case| match case {
+        0 => {
+            let h = opened_box(UPRIGHT, UNKNOWN, |_| {});
+            assert!(h.app.stand_up.is_none(), "a plate on its face: no offer");
+            assert!(!painted(&h, "Did this part open the wrong way up?"), "a plate on its face");
+        }
+        1 => {
+            let h = opened_box([10.0, 40.0, 5.0], UNKNOWN, |_| {});
+            assert!(h.app.stand_up.is_none(), "a slab on its face: no offer");
+            assert!(!painted(&h, "Did this part open the wrong way up?"), "a slab on its face");
+        }
+        _ => {
+            // Nor an upright assembly of them.
+            let h = opened_boxes(UPRIGHT, &[[0.0, 0.0, 0.0], [60.0, 0.0, 0.0]], UNKNOWN, |_| {});
+            assert!(h.app.stand_up.is_none(), "upright assembly: no offer");
+        }
+    });
 }
 
 #[test]
@@ -351,100 +395,130 @@ fn the_notes_dont_ask_again_turns_the_offer_off() {
 
 #[test]
 fn the_note_closes_on_dismiss_and_by_itself() {
-    let mut h = opened_box(ON_ITS_BACK, UNKNOWN, |_| {});
-    click_note(&mut h, "toast:stand_up:close");
-    h.frames(3);
-    assert!(h.app.stand_up.is_none(), "dismissed");
-    assert!(h.app.preferences.offer_stand_up, "the preference stays");
-    assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
-    assert!(h.at(&json!({"handle": "stand_up:stand"})).is_err(), "the note is gone");
-
-    let mut h = opened_box(ON_ITS_BACK, UNKNOWN, |_| {});
-    let since = h.app.stand_up_note_since.expect("the note's clock started when it was drawn");
-    h.frames(30);
-    assert!(h.app.stand_up.is_some(), "half a second on, still up");
-    // As if it had been up for the whole time without the pointer on it.
-    h.app.stand_up_note_since = Some(since - solidcraft_ui_egui::stand_up::NOTE_SECONDS);
-    h.frames(2);
-    assert!(h.app.stand_up.is_none(), "gone by itself");
-    assert!(!painted(&h, "Did this part open the wrong way up?"));
-    assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+    crate::support::run_parallel(&[0usize, 1], |&case| match case {
+        0 => {
+            let mut h = opened_box(ON_ITS_BACK, UNKNOWN, |_| {});
+            click_note(&mut h, "toast:stand_up:close");
+            h.frames(3);
+            assert!(h.app.stand_up.is_none(), "dismissed");
+            assert!(h.app.preferences.offer_stand_up, "the preference stays");
+            assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+            assert!(h.at(&json!({"handle": "stand_up:stand"})).is_err(), "the note is gone");
+        }
+        _ => {
+            let mut h = opened_box(ON_ITS_BACK, UNKNOWN, |_| {});
+            let since = h.app.stand_up_note_since.expect("the note's clock started when it was drawn");
+            h.frames(30);
+            assert!(h.app.stand_up.is_some(), "half a second on, still up");
+            // As if it had been up for the whole time without the pointer on it.
+            h.app.stand_up_note_since = Some(since - solidcraft_ui_egui::stand_up::NOTE_SECONDS);
+            h.frames(2);
+            assert!(h.app.stand_up.is_none(), "gone by itself");
+            assert!(!painted(&h, "Did this part open the wrong way up?"));
+            assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
+        }
+    });
 }
 
 #[test]
 fn the_unknown_programs_preference_picks_the_dialog_or_nothing() {
-    // Ask: the dialog, as before, whichever way the file rests.
-    let mut h = opened();
-    assert!(h.widget("Stand this part up?").is_some(), "the dialog");
-    assert!(!painted(&h, "Did this part open the wrong way up?"), "no note");
-    assert!(h.at(&json!({"handle": "stand_up:dismiss"})).is_err());
-    let ask = |h: &mut Harness| h.app.preferences.stand_up_unknown = StandUpUnknown::Ask;
-    assert!(opened_box(UPRIGHT, UNKNOWN, ask).app.stand_up.is_some(), "asked about an upright file too");
-    // Don't offer: nothing, and a SolidWorks file still gets the dialog.
-    let off = |h: &mut Harness| h.app.preferences.stand_up_unknown = StandUpUnknown::Off;
-    assert!(opened_box(ON_ITS_BACK, UNKNOWN, off).app.stand_up.is_none());
-    let h = opened_box(ON_ITS_BACK, SOLIDWORKS, off);
-    assert!(h.app.stand_up.is_some() && !h.app.stand_up_note && h.app.stand_up_reason);
-    // Set through the control channel; a choice it doesn't know is refused.
-    let mut h = Harness::new();
-    let r = h.call("ui.prefs", json!({"stand_up_unknown": "ask"}));
-    assert_eq!(r["result"]["stand_up_unknown"], json!("ask"), "{r}");
-    assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Ask);
-    let r = h.call("ui.prefs", json!({"stand_up_unknown": "sometimes"}));
-    assert_eq!(r["ok"], json!(false), "refused: {r}");
-    assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Ask);
-    // The default is the note, and preferences saved before the choice existed read as it.
-    let old: solidcraft_ui_egui::prefs::Prefs = serde_json::from_str(r#"{"offer_stand_up": true}"#).unwrap();
-    assert_eq!(old.stand_up_unknown, StandUpUnknown::Note);
+    crate::support::run_parallel(&[0usize, 1, 2, 3, 4], |&case| match case {
+        0 => {
+            // Ask: the dialog, as before, whichever way the file rests.
+            let mut h = opened();
+            assert!(h.widget("Stand this part up?").is_some(), "the dialog");
+            assert!(!painted(&h, "Did this part open the wrong way up?"), "no note");
+            assert!(h.at(&json!({"handle": "stand_up:dismiss"})).is_err());
+        }
+        1 => {
+            let ask = |h: &mut Harness| h.app.preferences.stand_up_unknown = StandUpUnknown::Ask;
+            assert!(opened_box(UPRIGHT, UNKNOWN, ask).app.stand_up.is_some(), "asked about an upright file too");
+        }
+        2 => {
+            // Don't offer: nothing, and a SolidWorks file still gets the dialog.
+            let off = |h: &mut Harness| h.app.preferences.stand_up_unknown = StandUpUnknown::Off;
+            assert!(opened_box(ON_ITS_BACK, UNKNOWN, off).app.stand_up.is_none());
+        }
+        3 => {
+            let off = |h: &mut Harness| h.app.preferences.stand_up_unknown = StandUpUnknown::Off;
+            let h = opened_box(ON_ITS_BACK, SOLIDWORKS, off);
+            assert!(h.app.stand_up.is_some() && !h.app.stand_up_note && h.app.stand_up_reason);
+        }
+        _ => {
+            // Set through the control channel; a choice it doesn't know is refused.
+            let mut h = Harness::new();
+            let r = h.call("ui.prefs", json!({"stand_up_unknown": "ask"}));
+            assert_eq!(r["result"]["stand_up_unknown"], json!("ask"), "{r}");
+            assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Ask);
+            let r = h.call("ui.prefs", json!({"stand_up_unknown": "sometimes"}));
+            assert_eq!(r["ok"], json!(false), "refused: {r}");
+            assert_eq!(h.app.preferences.stand_up_unknown, StandUpUnknown::Ask);
+            // The default is the note, and preferences saved before the choice existed read as it.
+            let old: solidcraft_ui_egui::prefs::Prefs = serde_json::from_str(r#"{"offer_stand_up": true}"#).unwrap();
+            assert_eq!(old.stand_up_unknown, StandUpUnknown::Note);
+        }
+    });
 }
 
 #[test]
 fn a_solidworks_file_gets_the_dialog_or_the_note_when_upright() {
-    // Lying on its back: the dialog.
-    let mut h = opened_box(ON_ITS_BACK, SOLIDWORKS, |_| {});
-    assert!(!h.app.stand_up_note, "not the note");
-    assert!(h.widget("Stand this part up?").is_some(), "the dialog");
-    assert!(!painted(&h, "Did this part open the wrong way up?"));
-    for name in ["stand_up:stand", "stand_up:leave", "stand_up:never"] {
-        assert!(h.at(&json!({"handle": name})).is_ok(), "{name} is published");
-    }
-    // Already upright (saved Z up): only the note.
-    let h = opened_box(UPRIGHT, SOLIDWORKS, |_| {});
-    assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note");
-    assert!(h.widget("Stand this part up?").is_none(), "no dialog");
-    assert!(painted(&h, "Did this part open the wrong way up?"));
-    // Ask in a dialog keeps the behaviour from before: the dialog, without looking.
-    let h = opened_box(UPRIGHT, SOLIDWORKS, |h| h.app.preferences.stand_up_unknown = StandUpUnknown::Ask);
-    assert!(h.app.stand_up.is_some() && !h.app.stand_up_note, "the dialog");
+    crate::support::run_parallel(&[0usize, 1, 2], |&case| match case {
+        0 => {
+            // Lying on its back: the dialog.
+            let mut h = opened_box(ON_ITS_BACK, SOLIDWORKS, |_| {});
+            assert!(!h.app.stand_up_note, "not the note");
+            assert!(h.widget("Stand this part up?").is_some(), "the dialog");
+            assert!(!painted(&h, "Did this part open the wrong way up?"));
+            for name in ["stand_up:stand", "stand_up:leave", "stand_up:never"] {
+                assert!(h.at(&json!({"handle": name})).is_ok(), "{name} is published");
+            }
+        }
+        1 => {
+            // Already upright (saved Z up): only the note.
+            let h = opened_box(UPRIGHT, SOLIDWORKS, |_| {});
+            assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note");
+            assert!(h.widget("Stand this part up?").is_none(), "no dialog");
+            assert!(painted(&h, "Did this part open the wrong way up?"));
+        }
+        _ => {
+            // Ask in a dialog keeps the behaviour from before: the dialog, without looking.
+            let h = opened_box(UPRIGHT, SOLIDWORKS, |h| h.app.preferences.stand_up_unknown = StandUpUnknown::Ask);
+            assert!(h.app.stand_up.is_some() && !h.app.stand_up_note, "the dialog");
+        }
+    });
 }
 
 #[test]
 fn a_file_with_several_bodies_is_an_assembly() {
     let two = [[0.0, 0.0, 0.0], [60.0, 0.0, 0.0]];
-    let h = opened_boxes(ON_ITS_BACK, &two, UNKNOWN, |_| {});
-    assert_eq!(h.app.stand_up.as_ref().map(Vec::len), Some(2));
-    assert!(h.app.stand_up_assembly);
-    assert!(painted(&h, "Did this assembly open the wrong way up?"), "the note says assembly");
-    let h = opened_boxes(ON_ITS_BACK, &two, SOLIDWORKS, |_| {});
-    assert!(h.widget("Stand this assembly up?").is_some(), "the dialog says assembly");
-    assert!(h.widget("Stand this part up?").is_none());
-    // One body is a part.
-    assert!(!opened_box(ON_ITS_BACK, UNKNOWN, |_| {}).app.stand_up_assembly);
+    crate::support::run_parallel(&[0usize, 1, 2], |&case| match case {
+        0 => {
+            let h = opened_boxes(ON_ITS_BACK, &two, UNKNOWN, |_| {});
+            assert_eq!(h.app.stand_up.as_ref().map(Vec::len), Some(2));
+            assert!(h.app.stand_up_assembly);
+            assert!(painted(&h, "Did this assembly open the wrong way up?"), "the note says assembly");
+        }
+        1 => {
+            let h = opened_boxes(ON_ITS_BACK, &two, SOLIDWORKS, |_| {});
+            assert!(h.widget("Stand this assembly up?").is_some(), "the dialog says assembly");
+            assert!(h.widget("Stand this part up?").is_none());
+        }
+        _ => {
+            // One body is a part.
+            assert!(!opened_box(ON_ITS_BACK, UNKNOWN, |_| {}).app.stand_up_assembly);
+        }
+    });
 }
 
 /// Two SolidWorks plates lying on their backs, 40 and 60 mm tall, opened one after the other in one
 /// window without an answer to either offer: the first in tab 0, the second, shown, in tab 1.
 fn two_plates_opened(prepare: impl FnOnce(&mut Harness)) -> Harness {
-    let mut src = Harness::new();
     let mut h = Harness::new();
     h.app.preferences.ask_import_options = false;
     prepare(&mut h);
-    for tall in [40, 60] {
-        let path = src.dir.join(format!("plate_{tall}.step")).to_string_lossy().into_owned();
-        src.app.run("file.new", json!({})).unwrap();
-        src.app.run("solid.box", json!({"length": tall, "width": 10, "height": tall})).unwrap();
-        src.app.run("file.export", json!({"path": path})).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+    for tall in [40.0_f64, 60.0] {
+        let text = step_template([tall, 10.0, tall], &[[0.0, 0.0, 0.0]]);
+        let path = h.dir.join(format!("plate_{}.step", tall as i32)).to_string_lossy().into_owned();
         std::fs::write(&path, text.replace("'SolidCraft','SolidCraft'", SOLIDWORKS)).unwrap();
         h.app.open_path_async(&path);
         h.settle();
@@ -483,7 +557,7 @@ fn files_opened_together_are_each_offered_in_their_own_tab() {
 #[test]
 fn dont_ask_again_in_one_tab_ends_the_offers_waiting_in_the_others() {
     // Turned back on in Preferences, the offer is for files opened after that.
-    for turned_back_on in [false, true] {
+    crate::support::run_parallel(&[false, true], |&turned_back_on| {
         let mut h = two_plates_opened(|_| {});
         h.run(&json!([{"click": {"handle": "stand_up:never"}}])).unwrap();
         h.frames(3);
@@ -494,14 +568,14 @@ fn dont_ask_again_in_one_tab_ends_the_offers_waiting_in_the_others() {
         show_tab(&mut h, 0);
         assert!(h.app.stand_up.is_none(), "asked again in the first plate's tab (turned back on: {turned_back_on})");
         assert!((height(&h) - 40.0).abs() < 1e-6, "not turned: {}", height(&h));
-    }
+    });
 }
 
 /// An offer goes with the design it was for (#6990). Left over the next design, its "Stand it up"
 /// turned a part that had nothing to do with the file.
 #[test]
 fn the_offer_goes_when_its_design_is_closed_or_replaced() {
-    for replace in ["ui.documents close", "file.new"] {
+    crate::support::run_parallel(&["ui.documents close", "file.new"], |&replace| {
         let mut h = opened_box(ON_ITS_BACK, SOLIDWORKS, |_| {});
         assert!(h.app.stand_up.is_some(), "offered");
         if replace == "file.new" {
@@ -516,7 +590,7 @@ fn the_offer_goes_when_its_design_is_closed_or_replaced() {
         let r = h.call("ui.prefs", json!({"stand_up": true}));
         assert_eq!(r["ok"], json!(false), "{replace}: nothing waits for an answer: {r}");
         assert!((height(&h) - 80.0).abs() < 1e-6, "{replace}: the post was turned: {}", height(&h));
-    }
+    });
 }
 
 /// The note has its whole time again when its tab is shown again: it does not run out unseen.

@@ -55,23 +55,22 @@ fn schema(layout: bool, folded_defaults: &[&str]) -> String {
     format!(r#"{{"type":"object","x-solidcraft-field-order":"declared"{sections},"properties":{{{}}}}}"#, properties.join(","))
 }
 
-fn shot(plugins: &std::path::Path, name: &str, layout: bool, folded_defaults: &[&str], values: Value, fold: Option<&str>) {
-    let folder = plugins.join("layoutdemo");
-    let _ = std::fs::remove_dir_all(&folder);
+fn shot(plugins: &std::path::Path, wasm: &[u8], name: &str, layout: bool, folded_defaults: &[&str], values: Value, fold: Option<&str>) {
+    let shot_root = plugins.join(name);
+    let folder = shot_root.join("layoutdemo");
+    let _ = std::fs::remove_dir_all(&shot_root);
     std::fs::create_dir_all(&folder).unwrap();
     let manifest = format!(
         r#"{{"id":"layoutdemo","name":"Layout demo","version":"1.0.0","capabilities":["commands@0.1"],"runtime":{{"module":"plugin.wasm","commands":["solid.box"],"entries":[{{"name":"cabinet","effect":"edit","input_schema":{}}}]}}}}"#,
         schema(layout, folded_defaults)
     );
-    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
-    let wat = include_str!("../src/plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version);
     std::fs::write(folder.join("plugin.json"), manifest).unwrap();
-    std::fs::write(folder.join("plugin.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+    std::fs::write(folder.join("plugin.wasm"), wasm).unwrap();
     let mut h = Harness::new();
     // This session's plugins folder, not the process's: the process's is set once for the whole
     // test binary, and every later session would list this test's plugin, as the Plugins page of
     // `plugin_resource_preferences` then did, a row lower.
-    h.use_plugins_dir(plugins.to_path_buf());
+    h.use_plugins_dir(shot_root);
     h.app.home.open = false;
     h.call("ui.set", json!({"dark":false}));
     // The session finds its plugins on a worker: the command is unavailable until it has, so this
@@ -120,7 +119,7 @@ fn shot(plugins: &std::path::Path, name: &str, layout: bool, folded_defaults: &[
     let image = raster::raster(&mut h, &textures, output);
     let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin-dialog-layout");
     std::fs::create_dir_all(&dir).unwrap();
-    image.save(dir.join(format!("{name}.png"))).unwrap();
+    raster::save_png(&image, &dir.join(format!("{name}.png")));
     assert!(drawn, "{name}: the heading and the help link are drawn");
 }
 
@@ -129,12 +128,20 @@ fn plugin_dialog_layout_renders_headings_folds_units_and_help() {
     // Only this test's plugin: never the plugins installed for the person running the tests.
     let plugins = std::env::temp_dir().join(format!("solidcraft-plugin-dialog-layout-{}", std::process::id()));
     std::fs::create_dir_all(&plugins).unwrap();
+    let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+    let wat = include_str!("../src/plugin_menu_fixture.wat").replace("PLUGIN_PACKAGE", package).replace("PLUGIN_VERSION", version);
+    let wasm = wat::parse_str(&wat).unwrap();
     let previous = solidcraft_theme::is_dark();
-    solidcraft_theme::set_dark(false);
-    shot(&plugins, "before", false, &[], json!({}), None);
-    shot(&plugins, "after-mm", true, &[], json!({}), None);
-    shot(&plugins, "after-in-joinery-folded", true, &[], json!({"units":"in"}), Some("Joinery"));
-    shot(&plugins, "after-default-folded", true, &["Joinery", "Drawers"], json!({}), None);
+    let cases: [(&str, bool, &[&str], Value, Option<&str>); 4] = [
+        ("before", false, &[], json!({}), None),
+        ("after-mm", true, &[], json!({}), None),
+        ("after-in-joinery-folded", true, &[], json!({"units":"in"}), Some("Joinery")),
+        ("after-default-folded", true, &["Joinery", "Drawers"], json!({}), None),
+    ];
+    crate::support::run_parallel(&cases, |(name, layout, folded, values, fold)| {
+        solidcraft_theme::set_dark(false);
+        shot(&plugins, &wasm, name, *layout, folded, values.clone(), *fold);
+    });
     let _ = std::fs::remove_dir_all(&plugins);
     solidcraft_theme::set_dark(previous);
 }

@@ -67,8 +67,8 @@ fn errors(s: &Session) -> Vec<u64> {
     s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect()
 }
 
-/// The corpus's designs, as sessions.
-fn designs() -> Vec<(String, Session)> {
+/// The corpus's design file paths, sorted.
+fn design_paths() -> Vec<PathBuf> {
     let root = root();
     let mut out = Vec::new();
     for dir in ["apps/solidcraft-cli/tests/corpus", "tests/action_matrix/designs"] {
@@ -82,23 +82,25 @@ fn designs() -> Vec<(String, Session)> {
             })
             .collect();
         files.sort();
-        for p in files {
-            let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
-            let s = if solidcraft_engine::io::is_design_container_path(&p) {
-                open(&p)
-            } else {
-                let mut s = crate::cli_support::session();
-                let script: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
-                s.run_script(&script).unwrap_or_else(|e| panic!("{name}: {e}"));
-                if s.active_sketch.is_some() {
-                    let _ = s.execute("sketch.finish", &json!({}));
-                }
-                s
-            };
-            out.push((name, s));
-        }
+        out.extend(files);
     }
     out
+}
+
+fn load_design(p: &Path) -> (String, Session) {
+    let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let s = if solidcraft_engine::io::is_design_container_path(p) {
+        open(p)
+    } else {
+        let mut s = crate::cli_support::session();
+        let script: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+        s.run_script(&script).unwrap_or_else(|e| panic!("{name}: {e}"));
+        if s.active_sketch.is_some() {
+            let _ = s.execute("sketch.finish", &json!({}));
+        }
+        s
+    };
+    (name, s)
 }
 
 /// For each design and its first length parameter that edits cleanly (the user's first): the parameter
@@ -106,38 +108,57 @@ fn designs() -> Vec<(String, Session)> {
 /// original topology.
 #[test]
 fn a_parameter_edit_rebuilds_like_a_fresh_build_and_reverts_exactly() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let dir = scratch_dir("corpus");
-    let mut problems = Vec::new();
-    let mut checked = 0;
-    for (name, s) in designs() {
-        let original = topology(&s);
-        let before = errors(&s);
-        let mut params: Vec<_> = s.doc.params.iter().filter(|p| p.unit == "mm").cloned().collect();
-        params.sort_by_key(|p| p.model);
-        let mut tried = 0;
-        for p in params {
-            if tried == 1 {
-                break;
-            }
-            let mut t = s.scratch();
-            let expr = format!("({}) * 1.1", p.expr);
-            if t.execute("parameters.change", &json!({"name": p.name, "expression": expr})).is_err() || errors(&t) != before {
-                continue;
-            }
-            tried += 1;
-            checked += 1;
-            let edited = topology(&t);
-            let fresh = topology(&rebuilt(&t, &dir.join(format!("{name}-{}.solidcraft", p.name))));
-            if edited != fresh {
-                problems.push(format!("{name}: {} = {expr}: edited {edited:?}\n  fresh {fresh:?}", p.name));
-            }
-            t.execute("parameters.change", &json!({"name": p.name, "expression": p.expr})).unwrap();
-            let back = topology(&t);
-            if back != original {
-                problems.push(format!("{name}: {} back to {}: {back:?}\n  original {original:?}", p.name, p.expr));
-            }
+    let paths = design_paths();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(paths.len()).max(1);
+    let results: Mutex<Vec<(usize, usize, Vec<String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = paths.get(idx) else { break };
+                    let (name, s) = load_design(p);
+                    let original = topology(&s);
+                    let before = errors(&s);
+                    let mut params: Vec<_> = s.doc.params.iter().filter(|p| p.unit == "mm").cloned().collect();
+                    params.sort_by_key(|p| p.model);
+                    let mut tried = 0;
+                    let mut local_problems = Vec::new();
+                    for param in params {
+                        if tried == 1 {
+                            break;
+                        }
+                        let mut t = s.scratch();
+                        let expr = format!("({}) * 1.1", param.expr);
+                        if t.execute("parameters.change", &json!({"name": param.name, "expression": expr})).is_err() || errors(&t) != before {
+                            continue;
+                        }
+                        tried += 1;
+                        let edited = topology(&t);
+                        let fresh = topology(&rebuilt(&t, &dir.join(format!("{idx}-{name}-{}.solidcraft", param.name))));
+                        if edited != fresh {
+                            local_problems.push(format!("{name}: {} = {expr}: edited {edited:?}\n  fresh {fresh:?}", param.name));
+                        }
+                        t.execute("parameters.change", &json!({"name": param.name, "expression": param.expr})).unwrap();
+                        let back = topology(&t);
+                        if back != original {
+                            local_problems.push(format!("{name}: {} back to {}: {back:?}\n  original {original:?}", param.name, param.expr));
+                        }
+                    }
+                    results.lock().unwrap().push((idx, tried, local_problems));
+                }
+            });
         }
-    }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(idx, _, _)| *idx);
+    let checked: usize = results.iter().map(|(_, c, _)| *c).sum();
+    let problems: Vec<String> = results.into_iter().flat_map(|(_, _, p)| p).collect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(checked >= 8, "only {checked} parameter edits checked");
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -164,43 +185,53 @@ fn pi_case_sides_stay_whole_at_both_heights() {
         std::fs::write(&path, serde_json::to_vec(&d).unwrap()).unwrap();
         open(&path)
     };
-    let a = at("24 mm", "pi-24.solidcraft");
-    let mut b = at("24 mm", "pi-24-to-32.solidcraft");
-    b.execute("parameters.change", &json!({"name": "height", "expression": "32 mm"})).unwrap();
-    let c = at("32 mm", "pi-32.solidcraft");
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut per_case = Vec::new();
-    for (case, s, h) in [("(a) at 24", a, 24.), ("(b) 24 changed to 32", b, 32.), ("(c) at 32", c, 32.)] {
-        assert!(errors(&s).is_empty(), "{case}: features fail: {:?}", errors(&s));
-        let mut steps = Vec::new();
-        // Sketch1 (1) is no body; the box (2) .. RectangularPattern2 (14).
-        for k in 2..=14 {
-            let mut t = s.scratch();
-            t.execute("timeline.rollback", &json!({"position": k})).unwrap();
-            let st = t.world_state().unwrap();
-            let body = st.bodies.iter().find(|b| b.name == "Body1").unwrap();
-            assert!(body.body.validity().is_empty(), "{case}: after feature {k}: {:?}", body.body.validity());
-            // Each outer side: the faces in its plane.
-            for (n, d) in [([0., -1., 0.], 33.), ([0., 1., 0.], 33.), ([-1., 0., 0.], 47.5), ([1., 0., 0.], 47.5), ([0., 0., -1.], 0.)] {
-                let on = (0..body.body.face_count())
-                    .filter(|&i| match face_surface(&body.body, i) {
-                        Some(FaceSurface::Plane { normal, point }) => {
-                            (normal.x - n[0]).abs() + (normal.y - n[1]).abs() + (normal.z - n[2]).abs() < 1e-6 && (normal.dot(point) - d).abs() < 1e-6
-                        }
-                        _ => false,
-                    })
-                    .count();
-                assert_eq!(on, 1, "{case}: after feature {k} the outer side facing {n:?} is {on} faces");
-            }
-            let bbox_top = body.mesh().bounds().max.z;
-            assert!((bbox_top - h).abs() < 1e-6, "{case}: height {bbox_top}");
-            steps.push(topology(&t));
+    let mut built = crate::cli_support::run_parallel(2, |i| {
+        if i == 0 {
+            let a = at("24 mm", "pi-24.solidcraft");
+            let mut b = a.scratch();
+            b.execute("parameters.change", &json!({"name": "height", "expression": "32 mm"})).unwrap();
+            vec![a, b]
+        } else {
+            vec![at("32 mm", "pi-32.solidcraft")]
         }
-        per_case.push((case, steps));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let c = built.pop().unwrap().pop().unwrap();
+    let mut ab = built.pop().unwrap();
+    let b = ab.pop().unwrap();
+    let a = ab.pop().unwrap();
+    let cases = [("(a) at 24", a, 24.), ("(b) 24 changed to 32", b, 32.), ("(c) at 32", c, 32.)];
+    for (case, s, _) in &cases {
+        assert!(errors(s).is_empty(), "{case}: features fail: {:?}", errors(s));
     }
+    // Sketch1 (1) is no body; the box (2) .. RectangularPattern2 (14).
+    let steps = crate::cli_support::run_parallel(cases.len() * 13, |idx| {
+        let (case_idx, k) = (idx / 13, 2 + (idx % 13));
+        let (case, s, h) = &cases[case_idx];
+        let mut t = s.scratch();
+        t.execute("timeline.rollback", &json!({"position": k})).unwrap();
+        let st = t.world_state().unwrap();
+        let body = st.bodies.iter().find(|b| b.name == "Body1").unwrap();
+        assert!(body.body.validity().is_empty(), "{case}: after feature {k}: {:?}", body.body.validity());
+        // Each outer side: the faces in its plane.
+        for (n, d) in [([0., -1., 0.], 33.), ([0., 1., 0.], 33.), ([-1., 0., 0.], 47.5), ([1., 0., 0.], 47.5), ([0., 0., -1.], 0.)] {
+            let on = (0..body.body.face_count())
+                .filter(|&i| match face_surface(&body.body, i) {
+                    Some(FaceSurface::Plane { normal, point }) => {
+                        (normal.x - n[0]).abs() + (normal.y - n[1]).abs() + (normal.z - n[2]).abs() < 1e-6 && (normal.dot(point) - d).abs() < 1e-6
+                    }
+                    _ => false,
+                })
+                .count();
+            assert_eq!(on, 1, "{case}: after feature {k} the outer side facing {n:?} is {on} faces");
+        }
+        let bbox_top = body.mesh().bounds().max.z;
+        assert!((bbox_top - h).abs() < 1e-6, "{case}: height {bbox_top}");
+        topology(&t)
+    });
     // (b) and (c): the same topology after every feature.
-    let (b, c) = (&per_case[1].1, &per_case[2].1);
-    for (k, (x, y)) in b.iter().zip(c).enumerate() {
+    let (b_steps, c_steps) = (&steps[13..26], &steps[26..39]);
+    for (k, (x, y)) in b_steps.iter().zip(c_steps).enumerate() {
         assert_eq!(x, y, "after feature {}: (b) differs from (c)", k + 2);
     }
 }
@@ -242,33 +273,35 @@ fn exact_relief_between_adjacent_leaning_folds() {
         [-relief, -32.7],
         [-relief, -32.0]
     ]);
+    let mut base = crate::cli_support::session();
+    run(&mut base, "sheet.manage_rules", json!({"name": "Steel 2", "thickness": 2.0, "bend_radius": 2.0, "k_factor": 0.4, "active": true}));
+    run(&mut base, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
+    run(&mut base, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut base, "sketch.finish", json!({}));
+    run(&mut base, "sheet.flange", json!({"sketch": "Blank"}));
+
     // Floor, two flat walls, two folded wall trapezoids, and two annular bend sectors.
     let expected = 25_052.542_601_221_72;
-    for bend_line in [33.905_899_543_177_81, 33.905_899_683_177_81] {
+    let cases = [(33.905_899_543_177_81, [0, 1]), (33.905_899_543_177_81, [1, 0]), (33.905_899_683_177_81, [0, 1]), (33.905_899_683_177_81, [1, 0])];
+    crate::cli_support::run_parallel(cases.len(), |idx| {
+        let (bend_line, order) = cases[idx];
         let folds = [
             json!({"points": [[-32.0, -bend_line, 0], [32.0, -bend_line, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
             json!({"points": [[bend_line, -32.0, 0], [bend_line, 32.0, 0]], "angle": "78 deg", "fixed": [0, 0, 0]}),
         ];
-        for order in [[0, 1], [1, 0]] {
-            let mut s = crate::cli_support::session();
-            run(&mut s, "sheet.manage_rules", json!({"name": "Steel 2", "thickness": 2.0, "bend_radius": 2.0, "k_factor": 0.4, "active": true}));
-            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Blank"}));
-            run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
-            run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "sheet.flange", json!({"sketch": "Blank"}));
-            for i in order {
-                run(&mut s, "sheet.fold", folds[i].clone());
-            }
-
-            let doc = solidcraft_engine::doc::Document::from_json(&s.doc.to_json()).unwrap();
-            let mut reopened = crate::cli_support::session_new(doc);
-            let state = reopened.world_state().unwrap();
-            assert_eq!(state.bodies.len(), 1);
-            let body = &state.bodies[0].body;
-            assert!(body.validity().is_empty() && body.shell_count() == 1);
-            assert_eq!(run(&mut reopened, "sheet.flat_pattern", json!({}))["bends"].as_array().unwrap().len(), 2);
-            let volume = run(&mut reopened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
-            assert!((volume - expected).abs() < 1e-3, "expected {expected}, got {volume}");
+        let mut s = base.scratch();
+        for i in order {
+            run(&mut s, "sheet.fold", folds[i].clone());
         }
-    }
+
+        let doc = solidcraft_engine::doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let mut reopened = crate::cli_support::session_new(doc);
+        let state = reopened.world_state().unwrap();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1);
+        assert_eq!(run(&mut reopened, "sheet.flat_pattern", json!({}))["bends"].as_array().unwrap().len(), 2);
+        let volume = run(&mut reopened, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - expected).abs() < 1e-3, "expected {expected}, got {volume}");
+    });
 }

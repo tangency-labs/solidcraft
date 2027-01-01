@@ -159,12 +159,14 @@ fn wait_for_listening_addr(stderr_path: &Path, child: &mut ChildGuard) -> Socket
 
 #[test]
 fn cli_mcp_http_rejects_non_loopback_address() {
-    for addr in ["0.0.0.0:8765", "192.168.1.5:8765", "[::]:8765"] {
+    let addrs = ["0.0.0.0:8765", "192.168.1.5:8765", "[::]:8765"];
+    crate::cli_support::run_parallel(addrs.len(), |i| {
+        let addr = addrs[i];
         let out = crate::cli_support::command().args(["mcp", "--headless", "--http", addr]).stdin(Stdio::null()).output().unwrap();
         assert!(!out.status.success(), "{addr} should be refused");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("loopback"), "{addr}: {stderr}");
-    }
+    });
 }
 
 #[test]

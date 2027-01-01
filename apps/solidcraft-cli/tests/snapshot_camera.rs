@@ -142,17 +142,22 @@ fn a_camera_frames_the_picture_as_the_mcp_screenshot_does() {
     }
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
-    let home = dir.snapshot(&script, "home.png", &[]);
     let json = camera().to_string();
-    let shot = dir.snapshot(&script, "camera.png", &["--camera", &json]);
-    assert_differs(&shot, &home, "--camera was ignored");
-    assert_same(&shot, &dir.mcp(&script, "mcp-camera.png", json!({"camera": camera()})), "the MCP screenshot");
-    // A perspective camera too, and a different eye gives a different picture.
     let mut near = camera();
     near["fov"] = json!(0.6);
-    let perspective = dir.snapshot(&script, "perspective.png", &["--camera", &near.to_string()]);
-    assert_differs(&perspective, &shot, "perspective");
-    assert_same(&perspective, &dir.mcp(&script, "mcp-perspective.png", json!({"camera": near})), "the MCP perspective screenshot");
+    let near_json = near.to_string();
+    let shots = crate::cli_support::run_parallel(5, |idx| match idx {
+        0 => dir.snapshot(&script, "home.png", &[]),
+        1 => dir.snapshot(&script, "camera.png", &["--camera", &json]),
+        2 => dir.mcp(&script, "mcp-camera.png", json!({"camera": camera()})),
+        3 => dir.snapshot(&script, "perspective.png", &["--camera", &near_json]),
+        _ => dir.mcp(&script, "mcp-perspective.png", json!({"camera": near.clone()})),
+    });
+    assert_differs(&shots[1], &shots[0], "--camera was ignored");
+    assert_same(&shots[1], &shots[2], "the MCP screenshot");
+    // A perspective camera too, and a different eye gives a different picture.
+    assert_differs(&shots[3], &shots[1], "perspective");
+    assert_same(&shots[3], &shots[4], "the MCP perspective screenshot");
 }
 
 /// `--view` also takes a view saved in the design, which is the camera it was saved with; a
@@ -165,31 +170,41 @@ fn a_saved_view_is_its_camera_and_a_standard_view_is_unchanged() {
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
     let json = camera().to_string();
-    let by_camera = dir.snapshot(&script, "camera.png", &["--camera", &json]);
-    let saved = dir.snapshot(&script, "saved.png", &["--view", "Detail"]);
-    assert_same(&saved, &by_camera, "the saved view");
-    assert_same(&saved, &dir.mcp(&script, "mcp-saved.png", json!({"view": "Detail"})), "the MCP saved view");
+    let shots = crate::cli_support::run_parallel(8, |idx| match idx {
+        0 => dir.snapshot(&script, "camera.png", &["--camera", &json]),
+        1 => dir.snapshot(&script, "saved.png", &["--view", "Detail"]),
+        2 => dir.mcp(&script, "mcp-saved.png", json!({"view": "Detail"})),
+        3 => dir.snapshot(&script, "top.png", &["--view", "top"]),
+        4 => {
+            let mut s = crate::cli_support::session();
+            s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
+            let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
+            cam.set_view(solidcraft_viewport::StandardView::Top);
+            // `snapshot` fades minor grid lines by the picture height. The reference uses that height,
+            // so the comparison is the camera, not the fade.
+            let scene = solidcraft_engine::view::scene_with_guides(
+                &s,
+                &cam,
+                &s.section_cuts(),
+                solidcraft_engine::view::Guides { viewport_height_px: SIZE.1, ..Default::default() },
+            )
+            .unwrap();
+            solidcraft_engine::capture::png(&scene, &cam, SIZE.0, SIZE.1).unwrap().bytes
+        }
+        5 => dir.mcp(&script, "mcp-top.png", json!({"view": "top"})),
+        6 => dir.snapshot(&script, "iso.png", &["--view", "iso"]),
+        _ => dir.snapshot(&script, "home.png", &[]),
+    });
+    let (by_camera, saved, mcp_saved, top, ref_top, mcp_top, iso, home) =
+        (&shots[0], &shots[1], &shots[2], &shots[3], &shots[4], &shots[5], &shots[6], &shots[7]);
+    assert_same(saved, by_camera, "the saved view");
+    assert_same(saved, mcp_saved, "the MCP saved view");
     // A standard view frames the model from its direction, as before: the home camera turned.
-    let top = dir.snapshot(&script, "top.png", &["--view", "top"]);
-    let mut s = crate::cli_support::session();
-    s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
-    let mut cam = solidcraft_engine::view::home_camera(&s).unwrap();
-    cam.set_view(solidcraft_viewport::StandardView::Top);
-    // `snapshot` fades minor grid lines by the picture height. The reference uses that height,
-    // so the comparison is the camera, not the fade.
-    let scene = solidcraft_engine::view::scene_with_guides(
-        &s,
-        &cam,
-        &s.section_cuts(),
-        solidcraft_engine::view::Guides { viewport_height_px: SIZE.1, ..Default::default() },
-    )
-    .unwrap();
-    assert_same(&top, &solidcraft_engine::capture::png(&scene, &cam, SIZE.0, SIZE.1).unwrap().bytes, "the home camera turned to the top");
-    assert_same(&top, &dir.mcp(&script, "mcp-top.png", json!({"view": "top"})), "the MCP top view");
-    assert_differs(&top, &saved, "top and the saved view");
-    let iso = dir.snapshot(&script, "iso.png", &["--view", "iso"]);
-    assert_same(&iso, &dir.snapshot(&script, "home.png", &[]), "iso is home");
-    assert_differs(&iso, &top, "iso and top");
+    assert_same(top, ref_top, "the home camera turned to the top");
+    assert_same(top, mcp_top, "the MCP top view");
+    assert_differs(top, saved, "top and the saved view");
+    assert_same(iso, home, "iso is home");
+    assert_differs(iso, top, "iso and top");
 }
 
 /// A script that applies a view itself (as an MCP `execute` of `view.apply` does) sets the camera
@@ -202,11 +217,17 @@ fn a_script_can_carry_its_camera() {
     let dir = Scratch::new();
     let script = dir.script("carried.json", &[json!({"command": "view.apply", "params": {"camera": camera()}})]);
     let plain = dir.script("plain.json", &[]);
-    let carried = dir.snapshot(&script, "carried.png", &[]);
-    assert_same(&carried, &dir.snapshot(&plain, "by-camera.png", &["--camera", &camera().to_string()]), "the carried camera");
-    assert_differs(&carried, &dir.snapshot(&plain, "home.png", &[]), "the carried camera and home");
-    let top = dir.snapshot(&script, "top.png", &["--view", "top"]);
-    assert_same(&top, &dir.snapshot(&plain, "plain-top.png", &["--view", "top"]), "--view decides");
+    let cam_json = camera().to_string();
+    let shots = crate::cli_support::run_parallel(5, |idx| match idx {
+        0 => dir.snapshot(&script, "carried.png", &[]),
+        1 => dir.snapshot(&plain, "by-camera.png", &["--camera", &cam_json]),
+        2 => dir.snapshot(&plain, "home.png", &[]),
+        3 => dir.snapshot(&script, "top.png", &["--view", "top"]),
+        _ => dir.snapshot(&plain, "plain-top.png", &["--view", "top"]),
+    });
+    assert_same(&shots[0], &shots[1], "the carried camera");
+    assert_differs(&shots[0], &shots[2], "the carried camera and home");
+    assert_same(&shots[3], &shots[4], "--view decides");
 }
 
 /// The grid and the axes each go when asked, and a render without both from any side shows the
@@ -218,39 +239,64 @@ fn the_grid_and_the_axes_can_be_left_out() {
     }
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
+    let empty = dir.0.join("empty.json");
+    std::fs::write(&empty, json!({"commands": []}).to_string()).unwrap();
     let json = camera().to_string();
-    for view in [&["--view", "front"][..], &["--camera", &json][..]] {
-        let with = |extra: &[&str], out: &str| dir.snapshot(&script, out, &[view, extra].concat());
-        let (all, no_grid, no_axes, bare) = (
-            with(&[], "all.png"),
-            with(&["--no-grid"], "no-grid.png"),
-            with(&["--no-axes"], "no-axes.png"),
-            with(&["--no-grid", "--no-axes"], "bare.png"),
-        );
-        let different = [&all, &no_grid, &no_axes, &bare];
+    let views: [&[&str]; 2] = [&["--view", "front"], &["--camera", &json]];
+    let shots = crate::cli_support::run_parallel(17, |idx| {
+        if idx < 14 {
+            let v = idx / 7;
+            let k = idx % 7;
+            let view = views[v];
+            let mcp_base = || match view[0] {
+                "--view" => json!({"view": "front"}),
+                _ => json!({"camera": camera()}),
+            };
+            match k {
+                0 => dir.snapshot(&script, &format!("v{v}-all.png"), view),
+                1 => dir.snapshot(&script, &format!("v{v}-no-grid.png"), &[view, &["--no-grid"]].concat()),
+                2 => dir.snapshot(&script, &format!("v{v}-no-axes.png"), &[view, &["--no-axes"]].concat()),
+                3 => dir.snapshot(&script, &format!("v{v}-bare.png"), &[view, &["--no-grid", "--no-axes"]].concat()),
+                4 => {
+                    let mut a = mcp_base();
+                    a["grid"] = json!(false);
+                    dir.mcp(&script, &format!("v{v}-mcp-no-grid.png"), a)
+                }
+                5 => {
+                    let mut a = mcp_base();
+                    a["axes"] = json!(false);
+                    dir.mcp(&script, &format!("v{v}-mcp-no-axes.png"), a)
+                }
+                _ => {
+                    let mut a = mcp_base();
+                    a["grid"] = json!(false);
+                    a["axes"] = json!(false);
+                    dir.mcp(&script, &format!("v{v}-mcp-bare.png"), a)
+                }
+            }
+        } else {
+            match idx {
+                14 => dir.snapshot(&empty, "blank-top.png", &["--view", "top", "--no-grid", "--no-axes"]),
+                15 => dir.snapshot(&empty, "blank-front.png", &["--view", "front", "--no-grid", "--no-axes"]),
+                _ => dir.snapshot(&empty, "top.png", &["--view", "top"]),
+            }
+        }
+    });
+    for (v, view) in views.iter().enumerate() {
+        let base = v * 7;
+        let different = [&shots[base], &shots[base + 1], &shots[base + 2], &shots[base + 3]];
         for (i, a) in different.iter().enumerate() {
             for b in &different[i + 1..] {
                 assert_differs(a, b, &format!("{view:?}: two of the pictures"));
             }
         }
         // The same as the MCP's `grid` and `axes`.
-        let mcp = |extra: Value, out: &str| {
-            let mut a = match view[0] {
-                "--view" => json!({"view": "front"}),
-                _ => json!({"camera": camera()}),
-            };
-            a.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-            dir.mcp(&script, out, a)
-        };
-        assert_same(&no_grid, &mcp(json!({"grid": false}), "mcp-no-grid.png"), "the MCP's grid: false");
-        assert_same(&no_axes, &mcp(json!({"axes": false}), "mcp-no-axes.png"), "the MCP's axes: false");
-        assert_same(&bare, &mcp(json!({"grid": false, "axes": false}), "mcp-bare.png"), "the MCP's bare picture");
+        assert_same(&shots[base + 1], &shots[base + 4], "the MCP's grid: false");
+        assert_same(&shots[base + 2], &shots[base + 5], "the MCP's axes: false");
+        assert_same(&shots[base + 3], &shots[base + 6], "the MCP's bare picture");
     }
-    let empty = dir.0.join("empty.json");
-    std::fs::write(&empty, json!({"commands": []}).to_string()).unwrap();
-    let blank = |view: &str, out: &str| dir.snapshot(&empty, out, &["--view", view, "--no-grid", "--no-axes"]);
-    assert_same(&blank("top", "blank-top.png"), &blank("front", "blank-front.png"), "blank from every side");
-    assert_differs(&blank("top", "blank-top.png"), &dir.snapshot(&empty, "top.png", &["--view", "top"]), "blank and the grid");
+    assert_same(&shots[14], &shots[15], "blank from every side");
+    assert_differs(&shots[14], &shots[16], "blank and the grid");
 }
 
 /// A snapshot of a box shows its silhouette where the camera puts it: the pixels that differ
@@ -273,14 +319,21 @@ fn a_snapshot_shows_the_part_where_the_camera_puts_it() {
     )
     .unwrap();
     std::fs::write(&empty, json!({"commands": []}).to_string()).unwrap();
-    for cam in [
+    let cams = [
         camera(),
         json!({"target": [40, 0, 0], "yaw": 0.0, "pitch": 0.0, "distance": 160}),
         json!({"target": [40, 0, 0], "yaw": -0.4, "pitch": 0.5, "distance": 150, "fov": 0.6}),
-    ] {
-        let args = ["--camera", &cam.to_string(), "--no-grid", "--no-axes"];
-        let (_, _, with) = decode(&dir.snapshot(&part, "part.png", &args));
-        let (_, _, without) = decode(&dir.snapshot(&empty, "empty.png", &args));
+    ];
+    let cam_jsons: Vec<String> = cams.iter().map(ToString::to_string).collect();
+    let shots = crate::cli_support::run_parallel(cams.len() * 2, |idx| {
+        let c = idx / 2;
+        let is_empty = idx % 2 == 1;
+        let args = ["--camera", &cam_jsons[c], "--no-grid", "--no-axes"];
+        if is_empty { dir.snapshot(&empty, &format!("empty-{c}.png"), &args) } else { dir.snapshot(&part, &format!("part-{c}.png"), &args) }
+    });
+    for (c_idx, cam) in cams.into_iter().enumerate() {
+        let (_, _, with) = decode(&shots[c_idx * 2]);
+        let (_, _, without) = decode(&shots[c_idx * 2 + 1]);
         // The part's pixels: where the picture differs from the empty one.
         let (mut lo, mut hi) = ([u32::MAX; 2], [0u32; 2]);
         for (i, (p, q)) in with.as_chunks::<4>().0.iter().zip(without.as_chunks::<4>().0).enumerate() {
@@ -510,9 +563,31 @@ fn pixel(rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
 fn a_transparent_snapshot_clears_the_background_and_keeps_the_model_opaque() {
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
-    for (policy, slack) in [("cpu", 0u8), ("auto", 2)] {
-        let (_, _, clear) = decode(&side_under(&dir, &script, &format!("{policy}-clear.png"), policy, &["--transparent"]));
-        let (_, _, opaque) = decode(&side_under(&dir, &script, &format!("{policy}-opaque.png"), policy, &[]));
+    let cases = [("cpu", 0u8), ("auto", 2)];
+    let shots = crate::cli_support::run_parallel(5, |idx| match idx {
+        0 => side_under(&dir, &script, "cpu-clear.png", "cpu", &["--transparent"]),
+        1 => side_under(&dir, &script, "cpu-opaque.png", "cpu", &[]),
+        2 => side_under(&dir, &script, "auto-clear.png", "auto", &["--transparent"]),
+        3 => side_under(&dir, &script, "auto-opaque.png", "auto", &[]),
+        _ => {
+            let mut s = crate::cli_support::session();
+            s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
+            s.execute("view.apply", &json!({"camera": side_camera()})).unwrap();
+            let cam = s.camera.unwrap();
+            let guides = solidcraft_engine::view::Guides {
+                grid: false,
+                axes: false,
+                viewport_height_px: 0,
+                ladder: solidcraft_engine::view::GridLadder::DEFAULT,
+            };
+            let scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
+            let canvas = solidcraft_viewport::render_transparent(&scene, &cam, SIZE.0 as usize, SIZE.1 as usize);
+            solidcraft_viewport::png(canvas.w, canvas.h, canvas.rgba).unwrap()
+        }
+    });
+    for (i, (policy, slack)) in cases.into_iter().enumerate() {
+        let (_, _, clear) = decode(&shots[i * 2]);
+        let (_, _, opaque) = decode(&shots[i * 2 + 1]);
         for (x, y) in [(0, 0), (SIZE.0 - 1, 0), (0, SIZE.1 - 1), (SIZE.0 - 1, SIZE.1 - 1)] {
             assert!(pixel(&clear, x, y)[3] <= slack, "{policy}: corner ({x}, {y}) is clear");
         }
@@ -520,16 +595,7 @@ fn a_transparent_snapshot_clears_the_background_and_keeps_the_model_opaque() {
         assert!(model[3] >= 255 - slack, "{policy}: the model is opaque: {model:?}");
         assert!(model.iter().zip(&plain).all(|(a, b)| a.abs_diff(*b) <= 2), "{policy}: {model:?} against {plain:?}");
     }
-    let mut s = crate::cli_support::session();
-    s.run_script(&serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap()).unwrap();
-    s.execute("view.apply", &json!({"camera": side_camera()})).unwrap();
-    let cam = s.camera.unwrap();
-    let guides =
-        solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
-    let scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
-    let canvas = solidcraft_viewport::render_transparent(&scene, &cam, SIZE.0 as usize, SIZE.1 as usize);
-    let expected = solidcraft_viewport::png(canvas.w, canvas.h, canvas.rgba).unwrap();
-    assert_eq!(std::fs::read(dir.0.join("cpu-clear.png")).unwrap(), expected);
+    assert_eq!(shots[0], shots[4]);
 }
 
 /// Without `--transparent` every pixel stays opaque (the CPU bytes are pinned by
@@ -555,9 +621,35 @@ fn a_strict_policy_never_falls_to_the_cpu() {
         let o = crate::cli_support::command().args(["gpu", "--policy", policy]).output().unwrap();
         (o.status.success(), serde_json::from_slice::<Value>(&o.stdout).unwrap_or(Value::Null))
     };
+    enum Job {
+        Survey(bool, Value),
+        Shot(std::process::Output),
+    }
+    let results = crate::cli_support::run_parallel(7, |idx| match idx {
+        0 => {
+            let (f, r) = survey("hardware");
+            Job::Survey(f, r)
+        }
+        1 => Job::Shot(snapshot_under(&dir, &script, "hardware.png", "hardware")),
+        2 => {
+            let (f, r) = survey("software");
+            Job::Survey(f, r)
+        }
+        3 => Job::Shot(snapshot_under(&dir, &script, "software.png", "software")),
+        4 => {
+            let (f, r) = survey("auto");
+            Job::Survey(f, r)
+        }
+        5 => Job::Shot(snapshot_under(&dir, &script, "auto.png", "auto")),
+        _ => {
+            let (f, r) = survey("cpu");
+            Job::Survey(f, r)
+        }
+    });
+    let mut it = results.into_iter();
     for policy in ["hardware", "software"] {
-        let (found, report) = survey(policy);
-        let output = snapshot_under(&dir, &script, &format!("{policy}.png"), policy);
+        let Job::Survey(found, report) = it.next().unwrap() else { unreachable!() };
+        let Job::Shot(output) = it.next().unwrap() else { unreachable!() };
         let stderr = String::from_utf8_lossy(&output.stderr);
         if found {
             assert!(output.status.success(), "{policy}: {stderr}");
@@ -571,13 +663,13 @@ fn a_strict_policy_never_falls_to_the_cpu() {
             assert!(!dir.0.join(format!("{policy}.png")).exists());
         }
     }
-    let (found, report) = survey("auto");
+    let Job::Survey(found, report) = it.next().unwrap() else { unreachable!() };
+    let Job::Shot(output) = it.next().unwrap() else { unreachable!() };
     assert!(found, "auto always lands somewhere: {report}");
-    let output = snapshot_under(&dir, &script, "auto.png", "auto");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(reply["renderer"], report["renderer"], "{reply} vs {report}");
-    let (_, cpu) = survey("cpu");
+    let Job::Survey(_, cpu) = it.next().unwrap() else { unreachable!() };
     assert_eq!((cpu["lands_on"].clone(), cpu["renderer"].clone()), (json!("cpu"), json!("cpu")), "{cpu}");
 }
 
@@ -651,12 +743,12 @@ fn a_view_or_a_camera_that_cannot_be_used_is_an_error_and_writes_nothing() {
         (&["--camera", "{\"target\": [0, 0, 0], \"yaw\": 0, \"pitch\": 0, \"distance\": 50, \"fov\": -1}"], "camera"),
         (&["--camera", "[1, 2, 3]"], "camera"),
     ];
-    for (extra, expect) in cases {
-        let output = dir.run(&script, "never.png", extra);
+    let outputs = crate::cli_support::run_parallel(cases.len(), |i| dir.run(&script, &format!("never-{i}.png"), cases[i].0));
+    for (i, ((extra, expect), output)) in cases.into_iter().zip(outputs).enumerate() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
         assert!(stderr.contains(expect), "{extra:?}: {stderr}");
-        assert!(output.stdout.is_empty() && !dir.0.join("never.png").exists(), "{extra:?}");
+        assert!(output.stdout.is_empty() && !dir.0.join(format!("never-{i}.png")).exists(), "{extra:?}");
     }
 }
 
@@ -676,13 +768,13 @@ fn repeated_snapshot_options_are_refused_without_writing_a_picture() {
         (&["--section", "z=0", "--section", "z=5"], "--section"),
         (&["--quality", "normal", "--quality", "fine"], "--quality"),
     ];
-    for (extra, option) in cases {
-        let output = dir.run(&script, "never.png", extra);
+    let outputs = crate::cli_support::run_parallel(cases.len(), |i| dir.run(&script, &format!("never-{i}.png"), cases[i].0));
+    for (i, ((extra, option), output)) in cases.into_iter().zip(outputs).enumerate() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
         assert!(stderr.contains(&format!("{option} may be given only once")), "{extra:?}: {stderr}");
         assert!(output.stdout.is_empty(), "{extra:?}");
-        assert!(!dir.0.join("never.png").exists() && !Path::new(second).exists(), "{extra:?}");
+        assert!(!dir.0.join(format!("never-{i}.png")).exists() && !Path::new(second).exists(), "{extra:?}");
     }
 }
 

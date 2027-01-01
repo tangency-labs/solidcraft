@@ -46,7 +46,7 @@ fn assert_line_geometry(h: &Harness, command: &str) {
 
 #[test]
 fn selected_lines_apply_constraints_with_one_undo_step() {
-    for command in ["parallel", "perpendicular", "equal", "collinear"] {
+    support::run_parallel(&["parallel", "perpendicular", "equal", "collinear"], |&command| {
         let mut h = lines();
         select_lines(&mut h);
         let before = h.app.session.doc.clone();
@@ -73,12 +73,12 @@ fn selected_lines_apply_constraints_with_one_undo_step() {
         h.app.session.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), serde_json::to_value(after).unwrap());
         assert_line_geometry(&h, command);
-    }
+    });
 }
 
 #[test]
 fn selected_circles_apply_constraints() {
-    for command in ["tangent", "concentric", "equal"] {
+    support::run_parallel(&["tangent", "concentric", "equal"], |&command| {
         let mut h = Harness::new();
         h.run(&json!([
             {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
@@ -101,7 +101,7 @@ fn selected_circles_apply_constraints() {
             _ => matches!(c.kind, ConstraintKind::Equal { .. }),
         }));
         assert!(h.app.session.selection.is_empty());
-    }
+    });
 }
 
 /// #4985: Equal with three or more curves selected makes them all equal, in one undo step. With
@@ -139,48 +139,54 @@ fn selected_circles_all_become_equal() {
 
 #[test]
 fn ambiguous_selection_preserves_tool_first_workflow() {
-    let mut h = lines();
-    let undo = h.app.session.undo.len();
-    h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo);
-    assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
-    h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo + 1);
-    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-
-    // A single compatible curve seeds the pick list so only one remaining click is needed,
-    // and completing the constraint unselects the operator.
-    let mut h = lines();
-    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
-    let undo = h.app.session.undo.len();
-    h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo);
-    assert_eq!(h.app.tool.as_ref().unwrap().picks, vec!["l1"]);
-    assert!(h.app.session.selection.is_empty());
-    // Clicking the already-seeded curve ignores duplicates, then clicking the second applies Parallel
-    // and exits the preselected constraint operator.
-    h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo + 1);
-    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-    assert!(h.app.tool.is_none());
-
-    // Over-limit / incompatible preselections are automatically unselected and start tool-first
-    // picking (leaving the operator selected afterwards).
-    let mut h = lines();
-    h.app.session.selection = vec![
-        Sel::SketchCurve { id: "l1".into(), sketch: None },
-        Sel::SketchCurve { id: "l2".into(), sketch: None },
-        Sel::SketchPoint { id: "origin".into() },
-    ];
-    let undo = h.app.session.undo.len();
-    h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo);
-    assert!(h.app.session.selection.is_empty());
-    assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
-    h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
-    assert_eq!(h.app.session.undo.len(), undo + 1);
-    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.parallel" && t.picks.is_empty()));
+    support::run_parallel(&[0usize, 1, 2], |&case| match case {
+        0 => {
+            let mut h = lines();
+            let undo = h.app.session.undo.len();
+            h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
+            h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        }
+        1 => {
+            // A single compatible curve seeds the pick list so only one remaining click is needed,
+            // and completing the constraint unselects the operator.
+            let mut h = lines();
+            h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
+            let undo = h.app.session.undo.len();
+            h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert_eq!(h.app.tool.as_ref().unwrap().picks, vec!["l1"]);
+            assert!(h.app.session.selection.is_empty());
+            // Clicking the already-seeded curve ignores duplicates, then clicking the second applies Parallel
+            // and exits the preselected constraint operator.
+            h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+            assert!(h.app.tool.is_none());
+        }
+        _ => {
+            // Over-limit / incompatible preselections are automatically unselected and start tool-first
+            // picking (leaving the operator selected afterwards).
+            let mut h = lines();
+            h.app.session.selection = vec![
+                Sel::SketchCurve { id: "l1".into(), sketch: None },
+                Sel::SketchCurve { id: "l2".into(), sketch: None },
+                Sel::SketchPoint { id: "origin".into() },
+            ];
+            let undo = h.app.session.undo.len();
+            h.run(&json!([{"start":"sketch.constraint.parallel"}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo);
+            assert!(h.app.session.selection.is_empty());
+            assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
+            h.run(&json!([{"click":{"sketch":[25,10]}}, {"click":{"sketch":[25,32.5]}}])).unwrap();
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+            assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.constraint.parallel" && t.picks.is_empty()));
+        }
+    });
 }
 
 /// #12092: a tool that constrains two curves takes the line when the click lands on its end
@@ -188,41 +194,47 @@ fn ambiguous_selection_preserves_tool_first_workflow() {
 /// `l1.end`"). Tangent keeps the end: the line's end then moves onto the circle, tangent there.
 #[test]
 fn a_click_on_a_line_end_picks_the_line_for_two_curve_constraints() {
-    for command in ["parallel", "perpendicular", "equal", "collinear"] {
-        let mut h = lines();
-        let undo = h.app.session.undo.len();
-        h.run(&json!([{"start":format!("sketch.constraint.{command}")}, {"click":{"sketch":[40,10]}}, {"click":{"sketch":[40,35]}}])).unwrap();
-        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{command}: {:?}", h.app.status);
-        assert_eq!(h.app.session.undo.len(), undo + 1, "{command}");
-        assert_line_geometry(&h, command);
-    }
-    let mut h = Harness::new();
-    h.run(&json!([
-        {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
-        {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,20],[30,20]],"infer":false}}},
-        {"call":"engine.execute","params":{"command":"sketch.circle.center","params":{"center":[50,0],"radius":10}}},
-        {"call":"ui.view","params":{"view":"top"}},
-        {"start":"sketch.constraint.tangent"},
-        {"click":{"sketch":[30,20]}},
-        {"click":{"sketch":[60,0]}}
-    ]))
-    .unwrap();
-    assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "tangent: {:?}", h.app.status);
-    let sk = &h.app.session.model.state().sketches[0].sketch;
-    assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Tangent { .. })), "tangent");
-    // The line now touches the circle: its distance from the centre is the radius.
-    let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
-    let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
-    let circle = sk.curves.iter().position(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. })).unwrap();
-    let centre = sk.point(sk.resolve_point(&format!("{}.center", sk.curves[circle].id)).unwrap()).unwrap();
-    let radius = sk.radius(circle).unwrap();
-    let distance = (b - a).normalized().unwrap().cross(centre - a).abs();
-    assert!((distance - radius).abs() < 1e-6, "line {a:?}..{b:?} is {distance} from the centre, radius {radius}");
-    // The clicked end lies on the circle, where the line touches it.
-    assert!((b.dist(centre) - radius).abs() < 1e-6, "the line's end {b:?} is {} from the centre, radius {radius}", b.dist(centre));
-    // Only that end moved: the line turned about its other end, and the circle stayed.
-    assert!(a.x.abs() < 1e-9 && (a.y - 20.0).abs() < 1e-9, "the line's other end moved to {a:?}");
-    assert!((centre.x - 50.0).abs() < 1e-9 && centre.y.abs() < 1e-9 && (radius - 10.0).abs() < 1e-9, "the circle moved: {centre:?}, radius {radius}");
+    support::run_parallel(&["parallel", "perpendicular", "equal", "collinear", "tangent"], |&command| {
+        if command != "tangent" {
+            let mut h = lines();
+            let undo = h.app.session.undo.len();
+            h.run(&json!([{"start":format!("sketch.constraint.{command}")}, {"click":{"sketch":[40,10]}}, {"click":{"sketch":[40,35]}}])).unwrap();
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{command}: {:?}", h.app.status);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{command}");
+            assert_line_geometry(&h, command);
+            return;
+        }
+        let mut h = Harness::new();
+        h.run(&json!([
+            {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
+            {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,20],[30,20]],"infer":false}}},
+            {"call":"engine.execute","params":{"command":"sketch.circle.center","params":{"center":[50,0],"radius":10}}},
+            {"call":"ui.view","params":{"view":"top"}},
+            {"start":"sketch.constraint.tangent"},
+            {"click":{"sketch":[30,20]}},
+            {"click":{"sketch":[60,0]}}
+        ]))
+        .unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "tangent: {:?}", h.app.status);
+        let sk = &h.app.session.model.state().sketches[0].sketch;
+        assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Tangent { .. })), "tangent");
+        // The line now touches the circle: its distance from the centre is the radius.
+        let a = sk.point(sk.resolve_point("l1.start").unwrap()).unwrap();
+        let b = sk.point(sk.resolve_point("l1.end").unwrap()).unwrap();
+        let circle = sk.curves.iter().position(|c| matches!(c.kind, solidcraft_engine::sketch::CurveKind::Circle { .. })).unwrap();
+        let centre = sk.point(sk.resolve_point(&format!("{}.center", sk.curves[circle].id)).unwrap()).unwrap();
+        let radius = sk.radius(circle).unwrap();
+        let distance = (b - a).normalized().unwrap().cross(centre - a).abs();
+        assert!((distance - radius).abs() < 1e-6, "line {a:?}..{b:?} is {distance} from the centre, radius {radius}");
+        // The clicked end lies on the circle, where the line touches it.
+        assert!((b.dist(centre) - radius).abs() < 1e-6, "the line's end {b:?} is {} from the centre, radius {radius}", b.dist(centre));
+        // Only that end moved: the line turned about its other end, and the circle stayed.
+        assert!(a.x.abs() < 1e-9 && (a.y - 20.0).abs() < 1e-9, "the line's other end moved to {a:?}");
+        assert!(
+            (centre.x - 50.0).abs() < 1e-9 && centre.y.abs() < 1e-9 && (radius - 10.0).abs() < 1e-9,
+            "the circle moved: {centre:?}, radius {radius}"
+        );
+    });
 }
 
 #[test]
@@ -247,7 +259,7 @@ fn rejected_preselection_preserves_document_and_error() {
 
 #[test]
 fn curvature_polygon_and_fix_consume_clicked_operands_atomically() {
-    for command in ["fix", "curvature", "polygon"] {
+    support::run_parallel(&["fix", "curvature", "polygon"], |&command| {
         let mut h = Harness::new();
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         let picks = match command {
@@ -319,34 +331,37 @@ fn curvature_polygon_and_fix_consume_clicked_operands_atomically() {
         assert_eq!(h.app.session.doc.to_json(), before);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), after);
-    }
+    });
 }
 
 #[test]
 fn remaining_constraints_clear_invalid_selections_and_preserve_rejected_geometry() {
-    for command in ["fix", "curvature", "polygon"] {
+    support::run_parallel(&["fix", "curvature", "polygon", "missing"], |&command| {
+        if command != "missing" {
+            let mut h = lines();
+            let before = h.app.session.doc.to_json();
+            let undo = h.app.session.undo.len();
+            let mixed = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, Sel::Body { name: "missing".into() }];
+            h.app.session.selection = mixed;
+            h.step(&json!({"start":format!("sketch.constraint.{command}")})).unwrap();
+            assert!(h.app.tool.is_some());
+            assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
+            assert!(h.app.session.selection.is_empty());
+            assert_eq!(h.app.session.doc.to_json(), before);
+            assert_eq!(h.app.session.undo.len(), undo);
+            return;
+        }
         let mut h = lines();
+        let selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, Sel::SketchCurve { id: "missing".into(), sketch: None }];
+        h.app.session.selection = selection.clone();
         let before = h.app.session.doc.to_json();
         let undo = h.app.session.undo.len();
-        let mixed = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, Sel::Body { name: "missing".into() }];
-        h.app.session.selection = mixed;
-        h.step(&json!({"start":format!("sketch.constraint.{command}")})).unwrap();
-        assert!(h.app.tool.is_some());
-        assert!(h.app.tool.as_ref().unwrap().picks.is_empty());
-        assert!(h.app.session.selection.is_empty());
+        h.step(&json!({"start":"sketch.constraint.curvature"})).unwrap();
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        assert_eq!(h.app.session.selection, selection);
         assert_eq!(h.app.session.doc.to_json(), before);
         assert_eq!(h.app.session.undo.len(), undo);
-    }
-    let mut h = lines();
-    let selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }, Sel::SketchCurve { id: "missing".into(), sketch: None }];
-    h.app.session.selection = selection.clone();
-    let before = h.app.session.doc.to_json();
-    let undo = h.app.session.undo.len();
-    h.step(&json!({"start":"sketch.constraint.curvature"})).unwrap();
-    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
-    assert_eq!(h.app.session.selection, selection);
-    assert_eq!(h.app.session.doc.to_json(), before);
-    assert_eq!(h.app.session.undo.len(), undo);
+    });
 }
 
 #[test]
@@ -415,40 +430,44 @@ fn constraint_pick_tools_suppress_snap_hint_and_keep_picks_until_finished() {
 
 #[test]
 fn incompatible_curve_or_preselected_dimension_clears_or_exits() {
-    // Circles cannot participate in line-only constraints: auto-unselect and enter tool empty.
-    for command in ["parallel", "perpendicular", "collinear", "horizontal_vertical"] {
-        let mut h = Harness::new();
-        h.run(&json!([
-            {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
-            {"call":"engine.execute","params":{"command":"sketch.circle.center","params":{"center":[20,20],"radius":8}}},
-            {"call":"ui.view","params":{"view":"top"}}
-        ]))
-        .unwrap();
-        h.app.session.selection = vec![Sel::SketchCurve { id: "c1".into(), sketch: None }];
-        h.step(&json!({"start": format!("sketch.constraint.{command}")})).unwrap();
-        assert!(h.app.session.selection.is_empty(), "{command} should unselect incompatible circle");
-        assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty() && t.point_picks.is_empty()), "{command}");
-        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{command}: {:?}", h.app.status);
-    }
-
-    // Invalid selection before Dimension auto-unselects and enters sticky Dimension empty.
-    let mut h = lines();
-    h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
-    h.step(&json!({"start": "sketch.dimension"})).unwrap();
-    assert!(h.app.session.selection.is_empty());
-    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.dimension" && t.picks.is_empty() && !t.preselected));
-
-    // Preselected line in Dimension places once and exits the Dimension operator.
-    let mut h = lines();
-    h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
-    h.step(&json!({"start": "sketch.dimension"})).unwrap();
-    assert!(h.app.session.selection.is_empty());
-    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks == vec!["l1"] && t.preselected));
-    h.step(&json!({"click": {"sketch": [25.0, 2.0]}})).unwrap();
-    h.frames(1);
-    h.step(&json!({"key": "Return"})).unwrap();
-    h.frames(1);
-    assert!(h.app.tool.is_none(), "preselected dimension should exit tool after committing");
+    support::run_parallel(&["parallel", "perpendicular", "collinear", "horizontal_vertical", "dim_invalid", "dim_preselected"], |&case| match case {
+        "dim_invalid" => {
+            // Invalid selection before Dimension auto-unselects and enters sticky Dimension empty.
+            let mut h = lines();
+            h.app.session.selection = vec![Sel::Body { name: "Body1".into() }];
+            h.step(&json!({"start": "sketch.dimension"})).unwrap();
+            assert!(h.app.session.selection.is_empty());
+            assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.dimension" && t.picks.is_empty() && !t.preselected));
+        }
+        "dim_preselected" => {
+            // Preselected line in Dimension places once and exits the Dimension operator.
+            let mut h = lines();
+            h.app.session.selection = vec![Sel::SketchCurve { id: "l1".into(), sketch: None }];
+            h.step(&json!({"start": "sketch.dimension"})).unwrap();
+            assert!(h.app.session.selection.is_empty());
+            assert!(h.app.tool.as_ref().is_some_and(|t| t.picks == vec!["l1"] && t.preselected));
+            h.step(&json!({"click": {"sketch": [25.0, 2.0]}})).unwrap();
+            h.frames(1);
+            h.step(&json!({"key": "Return"})).unwrap();
+            h.frames(1);
+            assert!(h.app.tool.is_none(), "preselected dimension should exit tool after committing");
+        }
+        command => {
+            // Circles cannot participate in line-only constraints: auto-unselect and enter tool empty.
+            let mut h = Harness::new();
+            h.run(&json!([
+                {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
+                {"call":"engine.execute","params":{"command":"sketch.circle.center","params":{"center":[20,20],"radius":8}}},
+                {"call":"ui.view","params":{"view":"top"}}
+            ]))
+            .unwrap();
+            h.app.session.selection = vec![Sel::SketchCurve { id: "c1".into(), sketch: None }];
+            h.step(&json!({"start": format!("sketch.constraint.{command}")})).unwrap();
+            assert!(h.app.session.selection.is_empty(), "{command} should unselect incompatible circle");
+            assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty() && t.point_picks.is_empty()), "{command}");
+            assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{command}: {:?}", h.app.status);
+        }
+    });
 }
 
 #[test]

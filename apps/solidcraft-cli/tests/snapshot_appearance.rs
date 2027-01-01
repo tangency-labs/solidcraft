@@ -136,18 +136,21 @@ fn a_body_drawn_see_through_is_the_picture_of_the_same_appearance_assigned() {
     let plain = dir.script("plain.json", &[]);
     let assigned =
         dir.script("assigned.json", &[json!({"command": "appearance.assign", "params": {"bodies": ["Target"], "color": "#b0bac6", "opacity": 0.3}})]);
-    let solid = dir.snapshot(&plain, "solid.png", &[]);
-    let see_through = dir.snapshot(&plain, "see-through.png", &["--body", "Target:opacity=0.3"]);
-    assert_differs(&see_through, &solid, "--body opacity was ignored");
-    assert_same(&see_through, &dir.snapshot(&assigned, "by-script.png", &[]), "the same appearance assigned by a script");
-
-    // The option's colour is the design's too. It names the target, not the tool: the tool is
-    // inside the target, so a solid target hides whatever colour the tool is given.
     let painted =
         dir.script("painted.json", &[json!({"command": "appearance.assign", "params": {"bodies": ["Target"], "color": "#00aa33", "opacity": 1.0}})]);
-    let by_option = dir.snapshot(&plain, "painted.png", &["--body", "Target:color=#00aa33"]);
-    assert_differs(&by_option, &solid, "--body color was ignored");
-    assert_same(&by_option, &dir.snapshot(&painted, "painted-script.png", &[]), "the same colour assigned by a script");
+    let shots = crate::cli_support::run_parallel(5, |idx| match idx {
+        0 => dir.snapshot(&plain, "solid.png", &[]),
+        1 => dir.snapshot(&plain, "see-through.png", &["--body", "Target:opacity=0.3"]),
+        2 => dir.snapshot(&assigned, "by-script.png", &[]),
+        3 => dir.snapshot(&plain, "painted.png", &["--body", "Target:color=#00aa33"]),
+        _ => dir.snapshot(&painted, "painted-script.png", &[]),
+    });
+    assert_differs(&shots[1], &shots[0], "--body opacity was ignored");
+    assert_same(&shots[1], &shots[2], "the same appearance assigned by a script");
+    // The option's colour is the design's too. It names the target, not the tool: the tool is
+    // inside the target, so a solid target hides whatever colour the tool is given.
+    assert_differs(&shots[3], &shots[0], "--body color was ignored");
+    assert_same(&shots[3], &shots[4], "the same colour assigned by a script");
 }
 
 /// A finish is part of the appearance: a body with a metallic finish gives a different picture
@@ -171,11 +174,13 @@ fn a_pbr_finish_changes_the_picture_and_an_appearance_without_one_does_not() {
             "params": {"bodies": ["Target"], "color": "#b0bac6", "opacity": 1.0, "pbr": {"metallic": 1.0, "roughness": 0.4, "dielectric_ior": 1.5}}
         })],
     );
-    let plain_png = dir.snapshot(&plain, "plain.png", &[]);
-    let same_png = dir.snapshot(&same, "same.png", &[]);
-    let metal_png = dir.snapshot(&metal, "metal.png", &[]);
-    assert_same(&same_png, &plain_png, "an appearance without a finish");
-    assert_differs(&metal_png, &same_png, "the finish was ignored");
+    let shots = crate::cli_support::run_parallel(3, |idx| match idx {
+        0 => dir.snapshot(&plain, "plain.png", &[]),
+        1 => dir.snapshot(&same, "same.png", &[]),
+        _ => dir.snapshot(&metal, "metal.png", &[]),
+    });
+    assert_same(&shots[1], &shots[0], "an appearance without a finish");
+    assert_differs(&shots[2], &shots[1], "the finish was ignored");
 }
 
 #[test]
@@ -189,10 +194,14 @@ fn body_and_tool_options_can_still_be_repeated() {
             json!({"command": "appearance.assign", "params": {"bodies": ["Tool"], "color": "#2255cc", "opacity": 1.0}}),
         ],
     );
-    let painted = dir.snapshot(&script, "painted.png", &["--body", "Target:color=#00aa33", "--body", "Tool:color=#2255cc"]);
-    assert_same(&painted, &dir.snapshot(&by_script, "by-script.png", &[]), "both body appearances apply");
-    let tools = dir.snapshot(&script, "tools.png", &["--tool", "Target", "--tool", "Tool"]);
-    assert!(tool_pixels(&tools) > tool_pixels(&dir.snapshot(&script, "one-tool.png", &["--tool", "Tool"])), "both tool bodies are solid");
+    let shots = crate::cli_support::run_parallel(4, |idx| match idx {
+        0 => dir.snapshot(&script, "painted.png", &["--body", "Target:color=#00aa33", "--body", "Tool:color=#2255cc"]),
+        1 => dir.snapshot(&by_script, "by-script.png", &[]),
+        2 => dir.snapshot(&script, "tools.png", &["--tool", "Target", "--tool", "Tool"]),
+        _ => dir.snapshot(&script, "one-tool.png", &["--tool", "Tool"]),
+    });
+    assert_same(&shots[0], &shots[1], "both body appearances apply");
+    assert!(tool_pixels(&shots[2]) > tool_pixels(&shots[3]), "both tool bodies are solid");
 }
 
 /// A body whose name holds a colon is drawn by `--body`: the name is what comes before the
@@ -201,9 +210,6 @@ fn body_and_tool_options_can_still_be_repeated() {
 fn a_body_whose_name_holds_a_colon_is_drawn_by_the_option() {
     let dir = Scratch::new();
     let renamed = dir.script("renamed.json", &[json!({"command": "body.rename", "params": {"body": "Target", "name": "Bracket:2"}})]);
-    let solid = dir.snapshot(&renamed, "solid.png", &[]);
-    let see_through = dir.snapshot(&renamed, "see-through.png", &["--body", "Bracket:2:opacity=0.3"]);
-    assert_differs(&see_through, &solid, "--body could not address the body named `Bracket:2`");
     // The option is still the command: a script that assigns the same appearance draws the same
     // picture.
     let assigned = dir.script(
@@ -213,7 +219,13 @@ fn a_body_whose_name_holds_a_colon_is_drawn_by_the_option() {
             json!({"command": "appearance.assign", "params": {"bodies": ["Bracket:2"], "color": "#b0bac6", "opacity": 0.3}}),
         ],
     );
-    assert_same(&see_through, &dir.snapshot(&assigned, "by-script.png", &[]), "the same appearance assigned by a script");
+    let shots = crate::cli_support::run_parallel(3, |idx| match idx {
+        0 => dir.snapshot(&renamed, "solid.png", &[]),
+        1 => dir.snapshot(&renamed, "see-through.png", &["--body", "Bracket:2:opacity=0.3"]),
+        _ => dir.snapshot(&assigned, "by-script.png", &[]),
+    });
+    assert_differs(&shots[1], &shots[0], "--body could not address the body named `Bracket:2`");
+    assert_same(&shots[1], &shots[2], "the same appearance assigned by a script");
 }
 
 /// `--tool NAME` is the whole point: the tool solid in the tool colour, every other body
@@ -223,13 +235,6 @@ fn a_body_whose_name_holds_a_colon_is_drawn_by_the_option() {
 fn a_tool_shows_through_the_bodies_around_it() {
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
-    let plain = dir.snapshot(&script, "plain.png", &["--view", "front"]);
-    let preview = dir.snapshot(&script, "preview.png", &["--view", "front", "--tool", "Tool"]);
-    assert_differs(&preview, &plain, "--tool was ignored");
-    // Seen from the front the plate hides the pin completely; the preview shows all of it.
-    assert_eq!(tool_pixels(&plain), 0, "nothing is the tool colour before the option");
-    assert!(tool_pixels(&preview) > 200, "the tool shows through the target: {} pixels", tool_pixels(&preview));
-
     // It is the two commands it stands for, run in that order.
     let by_script = dir.script(
         "by-script.json",
@@ -238,11 +243,19 @@ fn a_tool_shows_through_the_bodies_around_it() {
             json!({"command": "appearance.assign", "params": {"bodies": ["Tool"], "color": "#e8542c", "opacity": 1.0}}),
         ],
     );
-    assert_same(&preview, &dir.snapshot(&by_script, "script.png", &["--view", "front"]), "the appearances --tool assigns");
-
+    let shots = crate::cli_support::run_parallel(4, |idx| match idx {
+        0 => dir.snapshot(&script, "plain.png", &["--view", "front"]),
+        1 => dir.snapshot(&script, "preview.png", &["--view", "front", "--tool", "Tool"]),
+        2 => dir.snapshot(&by_script, "script.png", &["--view", "front"]),
+        _ => dir.snapshot(&script, "override.png", &["--view", "front", "--tool", "Tool", "--body", "Tool:color=#2255cc"]),
+    });
+    assert_differs(&shots[1], &shots[0], "--tool was ignored");
+    // Seen from the front the plate hides the pin completely; the preview shows all of it.
+    assert_eq!(tool_pixels(&shots[0]), 0, "nothing is the tool colour before the option");
+    assert!(tool_pixels(&shots[1]) > 200, "the tool shows through the target: {} pixels", tool_pixels(&shots[1]));
+    assert_same(&shots[1], &shots[2], "the appearances --tool assigns");
     // A later --body overrides what --tool said.
-    let overridden = dir.snapshot(&script, "override.png", &["--view", "front", "--tool", "Tool", "--body", "Tool:color=#2255cc"]);
-    assert!(tool_pixels(&overridden) < 50, "--body after --tool decides the tool's colour");
+    assert!(tool_pixels(&shots[3]) < 50, "--body after --tool decides the tool's colour");
 }
 
 /// `--tool NAME` also takes the name a part was given. `parts.insert` and `file.insert_step`
@@ -262,30 +275,11 @@ fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
             json!({"command": "component.rename", "params": {"component": "Tool", "name": "Pin"}}),
         ],
     );
-    let by_body = dir.snapshot(&in_component, "by-body.png", &["--view", "front", "--tool", "Tool"]);
-    let by_part = dir.snapshot(&in_component, "by-part.png", &["--view", "front", "--tool", "Pin"]);
-    assert_same(&by_part, &by_body, "the part's name and the body inside it draw the same picture");
-    assert!(tool_pixels(&by_part) > 200, "the part is drawn solid: {} pixels", tool_pixels(&by_part));
-
     // A part from the library, named: the case of the report, where no body name is in sight.
     let step = dir.script(
         "assembly-step.json",
         &[json!({"command": "parts.insert", "params": {"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [15, 0, 0], "name": "Motor screw"}})],
     );
-    let plain = dir.snapshot(&step, "plain.png", &["--view", "front"]);
-    let shown = dir.snapshot(&step, "shown.png", &["--view", "front", "--tool", "Motor screw"]);
-    assert_differs(&shown, &plain, "--tool named the part but drew nothing");
-    assert_eq!(tool_pixels(&plain), 0, "nothing is the tool colour before the option");
-    assert!(tool_pixels(&shown) > 50, "the screw shows through the target: {} pixels", tool_pixels(&shown));
-
-    // An unknown name says what the design does have, parts included.
-    let output = dir.run(&step, "nothing.png", &["--tool", "Nowhere"]);
-    assert!(!output.status.success(), "a name the design doesn't have");
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert!(err.contains("no body `Nowhere`"), "{err}");
-    assert!(err.contains("Motor screw"), "the error names the parts too: {err}");
-    assert!(!dir.0.join("nothing.png").exists(), "a name that cannot be used writes no picture");
-
     // A part inside a part: what an imported STEP assembly looks like, where the name in sight is
     // the top component's and every body sits in a component below it.
     let nested = dir.script(
@@ -296,11 +290,6 @@ fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
             json!({"command": "solid.cylinder", "params": {"diameter": 12, "height": 14, "base": [70, 0, 0], "operation": "new_body", "body_name": "Inner"}}),
         ],
     );
-    let inner = dir.snapshot(&nested, "inner.png", &["--view", "front", "--tool", "Inner"]);
-    let by_top = dir.snapshot(&nested, "by-top.png", &["--view", "front", "--tool", "Holder"]);
-    assert_same(&by_top, &inner, "the top part draws what sits in the part under it");
-    assert!(tool_pixels(&by_top) > 50, "the body two levels down is drawn solid: {} pixels", tool_pixels(&by_top));
-
     // Two parts with the same name: a part's name is not checked against the other parts', so the
     // name means every part it matches, not the first one found.
     let twins = dir.script(
@@ -312,14 +301,42 @@ fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
             json!({"command": "component.rename", "params": {"component": "Second", "name": "Pin"}}),
         ],
     );
-    let both = dir.snapshot(&twins, "both.png", &["--view", "front", "--tool", "Pin"]);
-    let one = dir.snapshot(&twins, "one.png", &["--view", "front", "--tool", "Tool"]);
-    assert_differs(&both, &one, "only one of the parts named Pin was drawn");
-    assert_same(
-        &both,
-        &dir.snapshot(&twins, "by-bodies.png", &["--view", "front", "--tool", "Tool", "--tool", "Second"]),
-        "both parts named Pin draw the same picture as their bodies",
-    );
+    enum Outcome {
+        Png(Vec<u8>),
+        Err(Output),
+    }
+    let results = crate::cli_support::run_parallel(10, |idx| match idx {
+        0 => Outcome::Png(dir.snapshot(&in_component, "by-body.png", &["--view", "front", "--tool", "Tool"])),
+        1 => Outcome::Png(dir.snapshot(&in_component, "by-part.png", &["--view", "front", "--tool", "Pin"])),
+        2 => Outcome::Png(dir.snapshot(&step, "plain.png", &["--view", "front"])),
+        3 => Outcome::Png(dir.snapshot(&step, "shown.png", &["--view", "front", "--tool", "Motor screw"])),
+        4 => Outcome::Err(dir.run(&step, "nothing.png", &["--tool", "Nowhere"])),
+        5 => Outcome::Png(dir.snapshot(&nested, "inner.png", &["--view", "front", "--tool", "Inner"])),
+        6 => Outcome::Png(dir.snapshot(&nested, "by-top.png", &["--view", "front", "--tool", "Holder"])),
+        7 => Outcome::Png(dir.snapshot(&twins, "both.png", &["--view", "front", "--tool", "Pin"])),
+        8 => Outcome::Png(dir.snapshot(&twins, "one.png", &["--view", "front", "--tool", "Tool"])),
+        _ => Outcome::Png(dir.snapshot(&twins, "by-bodies.png", &["--view", "front", "--tool", "Tool", "--tool", "Second"])),
+    });
+    let png = |i: usize| match &results[i] {
+        Outcome::Png(p) => p,
+        Outcome::Err(_) => unreachable!(),
+    };
+    assert_same(png(1), png(0), "the part's name and the body inside it draw the same picture");
+    assert!(tool_pixels(png(1)) > 200, "the part is drawn solid: {} pixels", tool_pixels(png(1)));
+    assert_differs(png(3), png(2), "--tool named the part but drew nothing");
+    assert_eq!(tool_pixels(png(2)), 0, "nothing is the tool colour before the option");
+    assert!(tool_pixels(png(3)) > 50, "the screw shows through the target: {} pixels", tool_pixels(png(3)));
+    // An unknown name says what the design does have, parts included.
+    let Outcome::Err(output) = &results[4] else { unreachable!() };
+    assert!(!output.status.success(), "a name the design doesn't have");
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(err.contains("no body `Nowhere`"), "{err}");
+    assert!(err.contains("Motor screw"), "the error names the parts too: {err}");
+    assert!(!dir.0.join("nothing.png").exists(), "a name that cannot be used writes no picture");
+    assert_same(png(6), png(5), "the top part draws what sits in the part under it");
+    assert!(tool_pixels(png(6)) > 50, "the body two levels down is drawn solid: {} pixels", tool_pixels(png(6)));
+    assert_differs(png(7), png(8), "only one of the parts named Pin was drawn");
+    assert_same(png(7), png(9), "both parts named Pin draw the same picture as their bodies");
 }
 
 /// `--section` cuts the model where `inspect.section` would, and the same spec written as the
@@ -328,21 +345,23 @@ fn a_tool_named_by_an_inserted_part_draws_the_bodies_inside_it() {
 fn a_section_cuts_the_model_as_inspect_section_does() {
     let dir = Scratch::new();
     let script = dir.script("part.json", &[]);
-    let whole = dir.snapshot(&script, "whole.png", &[]);
-    let cut = dir.snapshot(&script, "cut.png", &["--section", "z=12"]);
-    assert_differs(&cut, &whole, "--section was ignored");
-    assert_same(&cut, &dir.snapshot(&script, "cut-json.png", &["--section", r#"{"plane": "XY", "at": 12}"#]), "the command's own JSON");
     let by_script = dir.script("sectioned.json", &[json!({"command": "inspect.section", "params": {"plane": "XY", "at": 12}})]);
-    assert_same(&cut, &dir.snapshot(&by_script, "by-script.png", &[]), "inspect.section in a script");
-
+    let shots = crate::cli_support::run_parallel(6, |idx| match idx {
+        0 => dir.snapshot(&script, "whole.png", &[]),
+        1 => dir.snapshot(&script, "cut.png", &["--section", "z=12"]),
+        2 => dir.snapshot(&script, "cut-json.png", &["--section", r#"{"plane": "XY", "at": 12}"#]),
+        3 => dir.snapshot(&by_script, "by-script.png", &[]),
+        4 => dir.snapshot(&script, "flipped.png", &["--section", "z=12,flip"]),
+        _ => dir.snapshot(&script, "both.png", &["--section", "z=12", "--tool", "Tool"]),
+    });
+    assert_differs(&shots[1], &shots[0], "--section was ignored");
+    assert_same(&shots[1], &shots[2], "the command's own JSON");
+    assert_same(&shots[1], &shots[3], "inspect.section in a script");
     // The other side of the same plane is a different picture.
-    let flipped = dir.snapshot(&script, "flipped.png", &["--section", "z=12,flip"]);
-    assert_differs(&flipped, &cut, "flip keeps the other side");
-
+    assert_differs(&shots[4], &shots[1], "flip keeps the other side");
     // A section through a see-through target still shows the tool inside it.
-    let both = dir.snapshot(&script, "both.png", &["--section", "z=12", "--tool", "Tool"]);
-    assert_differs(&both, &cut, "--tool and --section together");
-    assert!(tool_pixels(&both) > 100, "the tool is in the cut picture");
+    assert_differs(&shots[5], &shots[1], "--tool and --section together");
+    assert!(tool_pixels(&shots[5]) > 100, "the tool is in the cut picture");
 }
 
 /// Every way of getting the options wrong is an error that says what it takes, and writes no
@@ -361,15 +380,15 @@ fn a_body_tool_or_section_that_cannot_be_used_is_an_error_and_writes_nothing() {
         (&["--section", "q=1"], "unknown axis `q`"),
         (&["--section", "nonsense"], "z=27"),
     ];
-    for (extra, expect) in cases {
-        let output = dir.run(&script, "never.png", extra);
+    let outputs = crate::cli_support::run_parallel(cases.len(), |i| dir.run(&script, &format!("never-{i}.png"), cases[i].0));
+    for (i, ((extra, expect), output)) in cases.into_iter().zip(&outputs).enumerate() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
         assert!(stderr.contains(expect), "{extra:?}: {stderr}");
-        assert!(output.stdout.is_empty() && !dir.0.join("never.png").exists(), "{extra:?}");
+        assert!(output.stdout.is_empty() && !dir.0.join(format!("never-{i}.png")).exists(), "{extra:?}");
     }
     // An error naming a body says which bodies the design has.
-    let stderr = String::from_utf8_lossy(&dir.run(&script, "never.png", &["--tool", "Nowhere"]).stderr).to_string();
+    let stderr = String::from_utf8_lossy(&outputs[5].stderr);
     assert!(stderr.contains("Target") && stderr.contains("Tool"), "{stderr}");
 }
 

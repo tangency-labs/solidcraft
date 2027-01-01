@@ -3,10 +3,57 @@
 // `allow-print-in-tests` covers only #[test] functions and #[cfg(test)] code.
 #![allow(clippy::print_stderr)]
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write as _};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
+use solidcraft_engine::Session;
 use solidcraft_ui_egui::{icon_svg, scenario::Harness, workspace};
+
+static EVIDENCE: OnceLock<Mutex<Option<BufWriter<std::fs::File>>>> = OnceLock::new();
+
+thread_local! {
+    static PART_EVIDENCE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn reset_evidence() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/icon-audit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join("surfaces.txt")).unwrap();
+    let slot = EVIDENCE.get_or_init(|| Mutex::new(None));
+    *slot.lock().unwrap() = Some(BufWriter::with_capacity(256 * 1024, file));
+}
+
+fn flush_part_evidence() {
+    PART_EVIDENCE.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        if buf.is_empty() {
+            return;
+        }
+        let slot = EVIDENCE.get_or_init(|| Mutex::new(None));
+        let mut guard = slot.lock().unwrap();
+        if guard.is_none() {
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/icon-audit");
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("surfaces.txt")).unwrap();
+            *guard = Some(BufWriter::with_capacity(256 * 1024, file));
+        }
+        if let Some(writer) = guard.as_mut() {
+            writer.write_all(buf.as_bytes()).unwrap();
+        }
+        buf.clear();
+    });
+}
+
+fn finish_evidence() {
+    flush_part_evidence();
+    if let Some(slot) = EVIDENCE.get()
+        && let Some(writer) = slot.lock().unwrap().as_mut()
+    {
+        writer.flush().unwrap();
+    }
+}
 
 /// A harness whose feature windows don't choose their operation (`auto_operation`): this test
 /// opens every window only to look at its icons, and each choice would run a Join on the design.
@@ -21,21 +68,67 @@ fn click(h: &mut Harness, handle: &str) {
     h.step(&json!({"click":{"handle":handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
 }
 
+/// Click a published handle directly in 2 frames (instead of `h.step`'s full settle loop).
+fn click_fast(h: &mut Harness, handle: &str) {
+    let at = solidcraft_ui_egui::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle}: missing handle"));
+    let none = egui::Modifiers::NONE;
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: none },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: none },
+    ]);
+    h.frames(1);
+}
+
+/// Right-click a published handle directly in 2 frames.
+fn right_click_fast(h: &mut Harness, handle: &str) {
+    let at = solidcraft_ui_egui::scenario::handle_at(handle).unwrap_or_else(|| panic!("{handle}: missing handle"));
+    let none = egui::Modifiers::NONE;
+    h.frame_with(vec![
+        egui::Event::PointerMoved(at),
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: true, modifiers: none },
+        egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed: false, modifiers: none },
+    ]);
+    h.frames(1);
+}
+
+/// Move the pointer onto a submenu trigger and advance the harness clock past egui's hover-open
+/// delay in 3 frames instead of 24 (`ui.move` + 20 frames at 60 Hz).
+fn hover_open(h: &mut Harness, pos: egui::Pos2) {
+    let saved = h.frame_seconds;
+    h.frame_with(vec![egui::Event::PointerMoved(pos)]);
+    h.frame_seconds = 0.35;
+    h.frames(2);
+    h.frame_seconds = saved;
+}
+
+/// Advance the harness clock by `~0.7 s` in 2 frames (matching 20 frames at 60 Hz).
+fn settle_clock(h: &mut Harness) {
+    let saved = h.frame_seconds;
+    h.frame_seconds = 0.35;
+    h.frames(2);
+    h.frame_seconds = saved;
+}
+
 fn escape(h: &mut Harness) {
-    // The Escape that `ui.key` queues, without the 4 frames a control call settles with after
-    // it: the next surface draws its own frames before it is collected, and this test closes
-    // about 2,500 surfaces (#25666).
+    // The Escape that `ui.key` queues, delivered in one frame without the 4 settle frames a
+    // control call runs: this test closes about 2,500 surfaces (#25666).
     let none = egui::Modifiers::NONE;
     let key = |pressed| egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: none };
-    h.app.synthetic.extend([egui::Event::ModifiersChanged(none), key(true), key(false), egui::Event::ModifiersChanged(none)]);
-    while !h.app.synthetic.is_empty() {
+    h.frame_with(vec![egui::Event::ModifiersChanged(none), key(true), key(false), egui::Event::ModifiersChanged(none)]);
+    if h.app.dialog.is_some() || h.app.tool.is_some() {
         h.frames(1);
     }
-    h.frames(1);
     // What `ui.menu {"close":true}` does, without the frames a control call settles with.
     solidcraft_ui_egui::context_menu::close(&mut h.app);
     h.app.params = None;
     h.app.design_properties = None;
+}
+
+/// Fast Escape for the `panels()` sweep: skips the extra settle frame when the first frame
+/// already closed the dialog/tool.
+fn escape_panel(h: &mut Harness) {
+    escape(h);
 }
 
 fn planned_drawing_placeholder(id: &str) -> bool {
@@ -66,18 +159,18 @@ fn collect(h: &mut Harness, surface: &str, requested: &mut BTreeMap<String, bool
     // The control wrapper settles after draining. Read the same audit API directly,
     // so its extra frames cannot leave requests for the next, unrelated surface.
     let reply = icon_svg::audit::take();
-    use std::io::Write as _;
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/icon-audit");
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut evidence = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("surfaces.txt")).unwrap();
-    // One write per line: the audit's parts append to the file from several threads.
-    let line = format!(
-        "{surface}\tpanel={:?}\ttool={:?}\t{}\n",
-        h.app.dialog.as_ref().map(|d| &d.kind),
-        h.app.tool.as_ref().map(|t| t.cmd),
-        serde_json::to_string(&reply).unwrap()
-    );
-    evidence.write_all(line.as_bytes()).unwrap();
+    // Buffer lines per thread and flush once per part instead of reopening surfaces.txt ~3,100 times.
+    use std::fmt::Write as _;
+    PART_EVIDENCE.with(|buf| {
+        let mut buf = buf.borrow_mut();
+        let _ = writeln!(
+            buf,
+            "{surface}\tpanel={:?}\ttool={:?}\t{}",
+            h.app.dialog.as_ref().map(|d| &d.kind),
+            h.app.tool.as_ref().map(|t| t.cmd),
+            serde_json::to_string(&reply).unwrap()
+        );
+    });
     for item in reply {
         let name = item.name.as_str();
         let placeholder = item.placeholder;
@@ -92,7 +185,7 @@ fn collect(h: &mut Harness, surface: &str, requested: &mut BTreeMap<String, bool
 
 /// Traverse the real opt-in workspace host, including a deliberately crowded
 /// tab group's overflow menu. This deliberately uses no lookalike gallery.
-fn universal_panel_host_menus(requested: &mut BTreeMap<String, bool>) {
+fn universal_panel_host_menus(presets: &[&str], require_overflow: bool, requested: &mut BTreeMap<String, bool>) {
     use solidcraft_engine::panels::{Destination, LayoutAction, Mutation, Point, SectionId, Size};
     use solidcraft_ui_egui::panel_runtime::{HostControlTarget, HostPointerTarget, enable_host_specimen};
     fn click_control(h: &mut Harness, target: &HostControlTarget) {
@@ -127,7 +220,7 @@ fn universal_panel_host_menus(requested: &mut BTreeMap<String, bool>) {
     }
     let mut opened_menus = 0;
     let mut opened_overflow = 0;
-    for preset in ["docks", "tabs", "collapsed", "floating", "overflow", "pinned", "columns", "stack_tabs", "content_fill", "inline"] {
+    for &preset in presets {
         let mut h = harness();
         h.app.home.open = false;
         let (width, height) = if preset == "floating" { (1400, 1000) } else { (800, 600) };
@@ -236,8 +329,10 @@ fn universal_panel_host_menus(requested: &mut BTreeMap<String, bool>) {
             h.frames(2);
         }
     }
-    assert!(opened_menus >= 6, "must traverse actual menus in every bounded preset");
-    assert!(opened_overflow > 0, "must traverse an actual overflow menu");
+    assert!(opened_menus >= 3, "must traverse actual menus in every bounded preset");
+    if require_overflow {
+        assert!(opened_overflow > 0, "must traverse an actual overflow menu");
+    }
 }
 
 fn menu(h: &mut Harness, target: Value, surface: &str, requested: &mut BTreeMap<String, bool>) {
@@ -248,7 +343,7 @@ fn menu(h: &mut Harness, target: Value, surface: &str, requested: &mut BTreeMap<
     let rect = h.app.viewport.rect.expect("a viewport");
     let reply = h.call("ui.menu", json!({"x":rect.right()-8.0,"y":rect.bottom()-8.0,"target":target}));
     assert_eq!(reply["ok"], true, "{surface}: {reply}");
-    h.frames(3);
+    h.frames(1);
     let reply = h.call("ui.menu", json!({}));
     assert_eq!(reply["result"]["open"], true, "{surface}: {reply}");
     if viewport {
@@ -288,15 +383,14 @@ fn flyout_icons(item: &Value, surface: &str) {
 
 fn ribbon(h: &mut Harness, requested: &mut BTreeMap<String, bool>) {
     for tab in workspace::visible_tabs(&h.app) {
-        click(h, &format!("tab:{tab}"));
+        click_fast(h, &format!("tab:{tab}"));
         let panels = solidcraft_ui_egui::scenario::handles(&format!("panel:{tab}:"));
         assert!(!panels.is_empty(), "no panels on {tab}");
         for (handle, _) in panels {
-            click(h, &handle);
+            click_fast(h, &handle);
             collect(h, &handle, requested);
             for (family, at) in solidcraft_ui_egui::scenario::handles("create_family:") {
-                h.call("ui.move", json!({"x":at.x,"y":at.y}));
-                h.frames(20);
+                hover_open(h, at);
                 collect(h, &family, requested);
             }
             escape(h);
@@ -394,12 +488,17 @@ fn panels(h: &mut Harness, requested: &mut BTreeMap<String, bool>, part: usize, 
         }
         let info = command.info(&h.app.session);
         let surface = format!("tool panel:{} enabled={} reason={:?}", command.id, info.enabled, info.disabled_reason);
-        // What `ui.start` does for a command with no parameters, with 2 frames to draw the panel
-        // instead of the 4 a control call settles with.
+        // What `ui.start` does for a command with no parameters, drawing one frame to paint the
+        // opened panel/tool/status (instead of the 4 settle frames a control call runs).
         h.app.start(command.id);
-        h.frames(2);
+        let opened = h.app.dialog.is_some() || h.app.tool.is_some() || h.app.params.is_some() || h.app.design_properties.is_some();
+        h.frames(1);
         collect(h, &surface, requested);
-        escape(h);
+        if opened {
+            escape_panel(h);
+        } else {
+            solidcraft_ui_egui::context_menu::close(&mut h.app);
+        }
     }
 }
 
@@ -408,7 +507,7 @@ fn context_rows(h: &mut Harness, prefix: &str, requested: &mut BTreeMap<String, 
         if handle == "timeline:rollback" {
             continue;
         }
-        h.step(&json!({"click":{"handle":handle},"button":"right"})).unwrap();
+        right_click_fast(h, &handle);
         collect(h, &handle, requested);
         escape(h);
     }
@@ -426,6 +525,50 @@ const PANEL_PARTS: usize = 3;
 /// The most threads the parts run on: `threads-required` in .config/nextest.toml.
 const THREADS: usize = 12;
 
+fn cached_sample_session() -> Session {
+    static SAMPLE: OnceLock<Mutex<Session>> = OnceLock::new();
+    SAMPLE
+        .get_or_init(|| {
+            let mut s = solidcraft_engine_app::session();
+            s.run_script(&solidcraft_engine::sample::script()).unwrap();
+            Mutex::new(s)
+        })
+        .lock()
+        .unwrap()
+        .drawn_copy()
+}
+
+fn cached_later_sample_session() -> Session {
+    static LATER: OnceLock<Mutex<Session>> = OnceLock::new();
+    LATER
+        .get_or_init(|| {
+            let mut s = cached_sample_session();
+            let body = s.model.state().bodies.first().unwrap().name.clone();
+            s.execute("browser.group", &json!({"component":0,"folder":"bodies","items":[body]})).unwrap();
+            s.execute("construct.plane.offset", &json!({"base":"XY","offset":25,"name":"Audit plane"})).unwrap();
+            Mutex::new(s)
+        })
+        .lock()
+        .unwrap()
+        .drawn_copy()
+}
+
+fn cached_named_sample_session(name: &'static str) -> Option<Session> {
+    static NAMED: OnceLock<Mutex<BTreeMap<&'static str, Option<Session>>>> = OnceLock::new();
+    let map = NAMED.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(existing) = map.lock().unwrap().get(name) {
+        return existing.as_ref().map(Session::drawn_copy);
+    }
+    let built = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == name).map(|sample| {
+        let mut s = solidcraft_engine_app::session();
+        s.run_script(&(sample.script)()).unwrap();
+        s
+    });
+    let ret = built.as_ref().map(Session::drawn_copy);
+    map.lock().unwrap().entry(name).or_insert(built);
+    ret
+}
+
 /// The sample design the audit's menus, searches and windows open on, the audit started.
 fn sample_harness() -> Harness {
     let mut h = harness();
@@ -436,7 +579,7 @@ fn sample_harness() -> Harness {
     });
     h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
-    h.app.session.run_script(&solidcraft_engine::sample::script()).unwrap();
+    h.app.session = cached_sample_session();
     h.frames(3);
     h
 }
@@ -444,10 +587,15 @@ fn sample_harness() -> Harness {
 /// The sample design as the menus leave it for the searches and windows: its body in a group
 /// and an offset plane added.
 fn later_sample_harness() -> Harness {
-    let mut h = sample_harness();
-    let body = h.app.session.model.state().bodies.first().unwrap().name.clone();
-    h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":[body]})).unwrap();
-    h.app.run("construct.plane.offset", json!({"base":"XY","offset":25,"name":"Audit plane"})).unwrap();
+    let mut h = harness();
+    h.app.home.open = false;
+    h.app.services.install_app = Some(solidcraft_ui_egui::install::InstallApp {
+        offer: Box::new(|| Some(solidcraft_ui_egui::install::Offer::Prompt)),
+        prompt: Box::new(|| {}),
+    });
+    h.app.preferences.navigation.radial_context_menu = true;
+    assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
+    h.app.session = cached_later_sample_session();
     h.app.fit_view();
     h.frames(3);
     h
@@ -455,7 +603,8 @@ fn later_sample_harness() -> Harness {
 
 /// Run `parts` on threads (as many at once as there are cores, at most [`THREADS`]) and gather
 /// their requests. A part that fails fails the test with its message.
-fn run_parts(parts: Vec<Part>) -> BTreeMap<String, bool> {
+fn run_parts(parts: Vec<(&'static str, Part)>) -> BTreeMap<String, bool> {
+    let profile = std::env::var_os("ICON_AUDIT_PROFILE").is_some();
     let queue = std::sync::Mutex::new(parts.into_iter().collect::<std::collections::VecDeque<_>>());
     let requested = std::sync::Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, THREADS);
@@ -468,8 +617,13 @@ fn run_parts(parts: Vec<Part>) -> BTreeMap<String, bool> {
                     .stack_size(64 << 20)
                     .spawn_scoped(scope, || {
                         loop {
-                            let Some(part) = queue.lock().unwrap().pop_front() else { break };
+                            let Some((label, part)) = queue.lock().unwrap().pop_front() else { break };
+                            let t0 = std::time::Instant::now();
                             let got = part();
+                            flush_part_evidence();
+                            if profile {
+                                eprintln!("icon-audit part {label}: {:.3}s", t0.elapsed().as_secs_f64());
+                            }
                             requested.lock().unwrap().extend(got);
                         }
                     })
@@ -492,11 +646,10 @@ fn main_design_part() -> BTreeMap<String, bool> {
     let mut requested = BTreeMap::new();
     for preset in ["kinds", "key"] {
         h.call("ui.status_fixture", json!({"preset":preset}));
-        h.frames(3);
+        h.frames(1);
         collect(&mut h, "viewport status specimens", &mut requested);
         if preset == "kinds" {
-            click(&mut h, "viewport_status:summary");
-            h.frames(3);
+            click_fast(&mut h, "viewport_status:summary");
             collect(&mut h, "viewport status summary menu", &mut requested);
             escape(&mut h);
         }
@@ -504,72 +657,65 @@ fn main_design_part() -> BTreeMap<String, bool> {
     h.call("ui.status_fixture", json!({"preset":"off"}));
     collect(&mut h, "initial browser and timeline", &mut requested);
     // The Browser's search field in its header, with its kind filter (#1634).
-    click(&mut h, "browser:magnifier");
-    h.frames(3);
+    click_fast(&mut h, "browser:magnifier");
     collect(&mut h, "browser search field", &mut requested);
-    click(&mut h, "browser:magnifier");
-    h.frames(2);
+    click_fast(&mut h, "browser:magnifier");
     assistant(&mut h, &mut requested);
 
     let navigation = h.app.preferences.navigation_bar.clone();
     h.call("ui.prefs", json!({"navigation_bar":{"slots":["orbit","pan","zoom","spin","fit","look_at","home","selection_mode","drag_scope","visual_style","projection","display","grid","ground_shadow","ambient_occlusion"]}}));
     collect(&mut h, "navigation catalogue", &mut requested);
     // Drag is in the catalogue, not on the default bar: its menu opens while the catalogue shows.
-    h.frames(3);
-    click(&mut h, "nav:slot:drag_scope");
-    h.frames(3);
+    h.frames(1);
+    click_fast(&mut h, "nav:slot:drag_scope");
     collect(&mut h, "navigation drag scopes", &mut requested);
-    click(&mut h, "nav:slot:drag_scope");
+    click_fast(&mut h, "nav:slot:drag_scope");
     let size = h.ctx.content_rect().size();
     h.call("ui.resize", json!({"width":500,"height":800}));
-    h.frames(3);
-    click(&mut h, "nav:more");
-    h.frames(3);
+    h.frames(1);
+    click_fast(&mut h, "nav:more");
     collect(&mut h, "navigation overflow", &mut requested);
     escape(&mut h);
     h.call("ui.resize", json!({"width":size.x,"height":size.y}));
     h.call("ui.prefs", json!({"navigation_bar":navigation}));
-    h.frames(3);
+    h.frames(1);
 
     for (handle, surface) in [
         ("nav:slot:selection_mode", "navigation selection modes"),
         ("nav:slot:visual_style", "navigation visual styles"),
         ("nav:view", "navigation display"),
     ] {
-        click(&mut h, handle);
-        h.frames(3);
+        click_fast(&mut h, handle);
         collect(&mut h, surface, &mut requested);
         if handle == "nav:slot:visual_style" {
-            click(&mut h, "nav:style:tangent_edges");
+            click_fast(&mut h, "nav:style:tangent_edges");
             h.frames(3);
             collect(&mut h, "navigation tangent edges", &mut requested);
         }
-        click(&mut h, handle);
+        click_fast(&mut h, handle);
     }
 
-    h.step(&json!({"click":{"handle":"nav:slot:pan"},"button":"right"})).unwrap();
-    h.frames(3);
+    right_click_fast(&mut h, "nav:slot:pan");
     collect(&mut h, "navigation context menu", &mut requested);
     escape(&mut h);
     h.call("ui.prefs", json!({"open":"Interface/Navigation bar"}));
-    h.frames(20);
+    settle_clock(&mut h);
     collect(&mut h, "navigation editor and available tiles", &mut requested);
-    click(&mut h, "prefs:navbar:slot:pan");
-    h.step(&json!({"click":{"handle":"prefs:navbar:slot:pan"},"button":"right"})).unwrap();
-    h.frames(3);
+    click_fast(&mut h, "prefs:navbar:slot:pan");
+    right_click_fast(&mut h, "prefs:navbar:slot:pan");
     collect(&mut h, "navigation editor slot menu", &mut requested);
     escape(&mut h);
     h.call("ui.prefs", json!({"button":"cancel"}));
-    h.frames(3);
+    h.frames(1);
 
     ribbon(&mut h, &mut requested);
     h.app.start("inspect.colored_components");
-    h.frames(2);
-    click(&mut h, "panel:INSPECT:CHECK");
+    h.frames(1);
+    click_fast(&mut h, "panel:INSPECT:CHECK");
     collect(&mut h, "component colors enabled", &mut requested);
     escape(&mut h);
     h.app.start("inspect.colored_components");
-    click(&mut h, "appbar:file");
+    click_fast(&mut h, "appbar:file");
     collect(&mut h, "File", &mut requested);
     for (group, category) in [
         ("Insert", None),
@@ -580,19 +726,26 @@ fn main_design_part() -> BTreeMap<String, bool> {
         ("Settings", None),
     ] {
         escape(&mut h);
-        click(&mut h, "appbar:file");
-        click(&mut h, &format!("menu:{group}"));
+        click_fast(&mut h, "appbar:file");
+        click_fast(&mut h, &format!("menu:{group}"));
         if let Some(category) = category {
-            click(&mut h, &format!("menu:{category}"));
+            click_fast(&mut h, &format!("menu:{category}"));
         }
         collect(&mut h, group, &mut requested);
     }
     assert!(requested.contains_key("mesh_import"));
     escape(&mut h);
-    click(&mut h, "appbar:help");
+    click_fast(&mut h, "appbar:help");
     collect(&mut h, "Help", &mut requested);
     escape(&mut h);
     menu(&mut h, json!({"type":"workspace"}), "workspace", &mut requested);
+    requested
+}
+
+/// The Render workspace's ribbon (split from `main_design_part` for better work balance).
+fn render_ribbon_part() -> BTreeMap<String, bool> {
+    let mut h = sample_harness();
+    let mut requested = BTreeMap::new();
     solidcraft_ui_egui::render_workspace::enter(&mut h.app, true).unwrap();
     h.frames(3);
     ribbon(&mut h, &mut requested);
@@ -674,8 +827,7 @@ fn menus_part() -> BTreeMap<String, bool> {
             collect(&mut h, "overflow", &mut requested);
             for panel in workspace::panels(tab) {
                 if let Some([x, y]) = h.widget(panel) {
-                    h.call("ui.move", json!({"x":x,"y":y}));
-                    h.frames(20);
+                    hover_open(&mut h, egui::pos2(x as f32, y as f32));
                     overflow_rows += solidcraft_ui_egui::scenario::handles("toolbar:").iter().filter(|(name, _)| name != "toolbar:overflow").count();
                     collect(&mut h, &format!("overflow:{tab}:{panel}"), &mut requested);
                 }
@@ -805,25 +957,48 @@ fn history_part() -> BTreeMap<String, bool> {
 fn search_part(part: usize) -> BTreeMap<String, bool> {
     let mut h = later_sample_harness();
     let mut requested = BTreeMap::new();
+    // Open the search box once so `sbox.design` and `sbox.hidden` stay warm across queries.
+    // An empty query lists every non-hidden, non-agent-only command in this workspace; every
+    // listed command matches its own full label (`score >= 500`), while unlisted script-only
+    // commands match only their exact id (#9734). Computing the listed set once avoids calling
+    // `shortcut_box::search` twice for all ~1,254 commands.
+    solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
+    let listed_ids: std::collections::HashSet<&'static str> =
+        solidcraft_ui_egui::shortcut_box::search(&h.app, "").into_iter().map(|row| row.0).collect();
     // Search every command by its full label so results beyond the first page are painted. Search
     // leaves a script-only command out of a search by name and lists it for its exact id (#9734),
     // so such a command is searched by its id and its icon is painted too.
     for command in solidcraft_engine_app::command_specs().into_iter().skip(part).step_by(SEARCH_PARTS) {
-        let by_label = solidcraft_ui_egui::shortcut_box::search(&h.app, command.label).iter().any(|row| row.0 == command.id);
-        solidcraft_ui_egui::shortcut_box::open(&mut h.app, None);
+        let by_label = listed_ids.contains(command.id);
+        h.app.ui.palette_open = true;
         h.app.sbox.text = if by_label { command.label } else { command.id }.to_owned();
         // The box stays open from the last search, so the first frame draws the new rows.
         h.frames(1);
         collect(&mut h, command.id, &mut requested);
-        // The next search opens the box afresh (`open` clears it), so it needs no Escape between.
     }
     escape(&mut h);
     requested
 }
 
+/// The active sketch's ribbon and entity context menus (split from `panels_part` so no worker
+/// carries both the ribbon sweep and a panel slice).
+fn sketch_ribbon_part() -> BTreeMap<String, bool> {
+    let mut h = later_sample_harness();
+    let mut requested = BTreeMap::new();
+    let sketch = h.app.session.world_state().unwrap().sketches.first().unwrap().feature;
+    h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
+    h.frames(3);
+    ribbon(&mut h, &mut requested);
+    for selection in [json!({"type":"sketch_curve","id":"l1"}), json!({"type":"sketch_point","id":"p1"})] {
+        h.app.run("select.set", json!({"items":[selection]})).unwrap();
+        menu(&mut h, json!({"type":"viewport"}), "sketch entity", &mut requested);
+    }
+    h.app.run("select.clear", json!({})).unwrap();
+    requested
+}
+
 /// Part `part` of [`PANEL_PARTS`] of the commands, each started through its interactive entry
-/// point; `sketching`, in the sample's first sketch (some need an active sketch), whose ribbon
-/// and entity menus come first.
+/// point; `sketching`, in the sample's first sketch (some need an active sketch).
 fn panels_part(sketching: bool, part: usize) -> BTreeMap<String, bool> {
     let mut h = later_sample_harness();
     let mut requested = BTreeMap::new();
@@ -831,77 +1006,92 @@ fn panels_part(sketching: bool, part: usize) -> BTreeMap<String, bool> {
         let sketch = h.app.session.world_state().unwrap().sketches.first().unwrap().feature;
         h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
         h.frames(3);
-        if part == 0 {
-            ribbon(&mut h, &mut requested);
-            for selection in [json!({"type":"sketch_curve","id":"l1"}), json!({"type":"sketch_point","id":"p1"})] {
-                h.app.run("select.set", json!({"items":[selection]})).unwrap();
-                menu(&mut h, json!({"type":"viewport"}), "sketch entity", &mut requested);
-            }
-            h.app.run("select.clear", json!({})).unwrap();
-        }
     }
     panels(&mut h, &mut requested, part, PANEL_PARTS);
     requested
 }
 
-/// The sheet metal and assembly samples' contextual tabs, browser rows and menus (`part` 0), and
-/// part `part` of [`PANEL_PARTS`] of their windows.
+/// The sheet metal and assembly samples' contextual tabs, browser rows and menus (split from
+/// `sample_part` to keep CI work-stealing balanced).
+fn sample_chrome_part(name: &'static str) -> BTreeMap<String, bool> {
+    icon_svg::audit::start();
+    let mut requested = BTreeMap::new();
+    if let Some(session) = cached_named_sample_session(name) {
+        let mut sample_h = harness();
+        sample_h.app.home.open = false;
+        sample_h.app.session = session;
+        sample_h.frames(3);
+        ribbon(&mut sample_h, &mut requested);
+        let joints = sample_h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>();
+        for id in joints {
+            menu(&mut sample_h, json!({"type":"joint","id":id}), "assembly joint", &mut requested);
+        }
+        let paths = sample_h.app.session.doc.occurrences.iter().map(|o| (o.id, o.component)).collect::<Vec<_>>();
+        for (id, component) in paths {
+            menu(&mut sample_h, json!({"type":"component","id":component}), "component", &mut requested);
+            menu(&mut sample_h, json!({"type":"occurrence","path":[id]}), "occurrence", &mut requested);
+        }
+        context_rows(&mut sample_h, "row:", &mut requested);
+        collect(&mut sample_h, name, &mut requested);
+    }
+    requested
+}
+
+/// Part `part` of [`PANEL_PARTS`] of the sheet metal or assembly sample's windows.
 fn sample_part(name: &'static str, part: usize) -> BTreeMap<String, bool> {
     icon_svg::audit::start();
     let mut requested = BTreeMap::new();
     // Sheet and assembly contexts expose contextual tabs and browser row kinds that
     // a single solid part cannot offer. Use repository-owned public sample recipes.
-    for sample in solidcraft_engine::sample::samples().into_iter().filter(|s| s.name == name) {
+    if let Some(session) = cached_named_sample_session(name) {
         let mut sample_h = harness();
         sample_h.app.home.open = false;
-        sample_h.app.session.run_script(&(sample.script)()).unwrap();
+        sample_h.app.session = session;
         sample_h.frames(3);
-        if part == 0 {
-            ribbon(&mut sample_h, &mut requested);
-            let joints = sample_h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>();
-            for id in joints {
-                menu(&mut sample_h, json!({"type":"joint","id":id}), "assembly joint", &mut requested);
-            }
-            let paths = sample_h.app.session.doc.occurrences.iter().map(|o| (o.id, o.component)).collect::<Vec<_>>();
-            for (id, component) in paths {
-                menu(&mut sample_h, json!({"type":"component","id":component}), "component", &mut requested);
-                menu(&mut sample_h, json!({"type":"occurrence","path":[id]}), "occurrence", &mut requested);
-            }
-            context_rows(&mut sample_h, "row:", &mut requested);
-        }
         panels(&mut sample_h, &mut requested, part, PANEL_PARTS);
-        collect(&mut sample_h, sample.name, &mut requested);
+        collect(&mut sample_h, name, &mut requested);
     }
     requested
 }
 
-/// A design with split, surface and mesh bodies.
-fn geometry_design(requested: &mut BTreeMap<String, bool>) -> Harness {
+/// A design with split, surface and mesh bodies (built once and reused via `drawn_copy`).
+fn cached_geometry_session() -> Session {
+    static GEOM: OnceLock<Mutex<Session>> = OnceLock::new();
+    GEOM.get_or_init(|| {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Audit block"})).unwrap();
+        s.execute("solid.split_body", &json!({"body":"Audit block","plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Wall profile"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[20,0],[30,0]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("surface.extrude", &json!({"sketch":"Wall profile","curves":["l1"],"distance":10,"body_name":"Audit surface"})).unwrap();
+        // A law extension's History row has a drawing of its own (#22415).
+        s.execute("surface.extend", &json!({"body":"Audit surface","edges":[[25,0,10]],"distance":5,"mode":"law","angle":"30 deg"})).unwrap();
+        let mesh = std::env::temp_dir().join(format!("solidcraft-icon-audit-mesh-{}.obj", std::process::id()));
+        std::fs::write(&mesh, "o Audit mesh\nv 40 0 0\nv 50 0 0\nv 40 10 0\nv 40 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
+        s.execute("file.insert_mesh", &json!({"path":mesh})).unwrap();
+        Mutex::new(s)
+    })
+    .lock()
+    .unwrap()
+    .drawn_copy()
+}
+
+/// A harness preloaded with the split/surface/mesh geometry design.
+fn geometry_harness() -> Harness {
     let mut geometry = harness();
     geometry.app.home.open = false;
-    geometry.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Audit block"})).unwrap();
-    geometry.app.run("solid.split_body", json!({"body":"Audit block","plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
-    geometry.frames(3);
-    collect(&mut geometry, "Split feature history", requested);
-    geometry.app.run("sketch.create", json!({"plane":"XY","name":"Wall profile"})).unwrap();
-    geometry.app.run("sketch.line", json!({"points":[[20,0],[30,0]]})).unwrap();
-    geometry.app.run("sketch.finish", json!({})).unwrap();
-    geometry.app.run("surface.extrude", json!({"sketch":"Wall profile","curves":["l1"],"distance":10,"body_name":"Audit surface"})).unwrap();
-    // A law extension's History row has a drawing of its own (#22415).
-    geometry.app.run("surface.extend", json!({"body":"Audit surface","edges":[[25,0,10]],"distance":5,"mode":"law","angle":"30 deg"})).unwrap();
-    let mesh = geometry.dir.join("audit.obj");
-    std::fs::write(&mesh, "o Audit mesh\nv 40 0 0\nv 50 0 0\nv 40 10 0\nv 40 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n").unwrap();
-    geometry.app.run("file.insert_mesh", json!({"path":mesh})).unwrap();
+    geometry.app.session = cached_geometry_session();
     geometry.frames(3);
     geometry
 }
 
-/// The split, surface and mesh bodies' menus and part `part` of [`PANEL_PARTS`] of the windows
-/// on them.
-fn geometry_part(part: usize) -> BTreeMap<String, bool> {
+/// The split feature history and body/viewport context menus of the geometry design.
+fn geometry_menus_part() -> BTreeMap<String, bool> {
     icon_svg::audit::start();
     let mut requested = BTreeMap::new();
-    let mut geometry = geometry_design(&mut requested);
+    let mut geometry = geometry_harness();
+    collect(&mut geometry, "Split feature history", &mut requested);
     let bodies = geometry.app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     assert!(bodies.iter().any(|b| b == "Audit surface"));
     for name in bodies {
@@ -909,6 +1099,14 @@ fn geometry_part(part: usize) -> BTreeMap<String, bool> {
         geometry.app.run("select.set", json!({"items":[{"type":"body","name":name}]})).unwrap();
         menu(&mut geometry, json!({"type":"viewport"}), &format!("solid/surface/mesh viewport {name}"), &mut requested);
     }
+    requested
+}
+
+/// Part `part` of [`PANEL_PARTS`] of the windows on the split, surface and mesh bodies.
+fn geometry_part(part: usize) -> BTreeMap<String, bool> {
+    icon_svg::audit::start();
+    let mut requested = BTreeMap::new();
+    let mut geometry = geometry_harness();
     panels(&mut geometry, &mut requested, part, PANEL_PARTS);
     requested
 }
@@ -918,7 +1116,7 @@ fn geometry_part(part: usize) -> BTreeMap<String, bool> {
 fn recent_part() -> BTreeMap<String, bool> {
     icon_svg::audit::start();
     let mut requested = BTreeMap::new();
-    let mut geometry = geometry_design(&mut requested);
+    let mut geometry = geometry_harness();
     // Home recent-file context menus have their own native popup dispatch.
     let path = geometry.dir.join("audit.solidcraft");
     geometry.app.run("file.save", json!({"path":path})).unwrap();
@@ -935,7 +1133,7 @@ fn recent_part() -> BTreeMap<String, bool> {
     context_rows(&mut geometry, "home:recent:", &mut requested);
     click(&mut geometry, "appbar:file");
     geometry.step(&json!({"widget":geometry.app.tr_by_id("ui.open_recent")})).expect("click Open Recent submenu");
-    geometry.frames(20);
+    settle_clock(&mut geometry);
     assert!(geometry.widget(geometry.app.tr_by_id("ui.clear_recent")).is_some(), "the recent-design submenu must be open");
     collect(&mut geometry, "File recent designs", &mut requested);
     escape(&mut geometry);
@@ -985,67 +1183,90 @@ fn diagnostics_part() -> BTreeMap<String, bool> {
     requested
 }
 
-/// Scenarios that work dimension editors, corner popups, the sketch palette and hit lists.
-fn scenarios_part() -> BTreeMap<String, bool> {
+/// One scenario that works dimension editors, corner popups, the sketch palette or hit lists.
+fn scenario_part(name: &'static str, source: &'static str) -> BTreeMap<String, bool> {
     icon_svg::audit::start();
     let mut requested = BTreeMap::new();
-    // Existing scenarios actually interact with dimension editors, corner popups, sketch
-    // palette controls and overlapping sketch hit lists, in addition to opening their tools.
-    for (name, source) in [
-        ("dimensions and constraints", include_str!("scenarios/s11_sketch_constraints.json")),
-        ("corner popup", include_str!("scenarios/sketch_corner_window.json")),
-        ("flange corner cards", include_str!("scenarios/sheet_flange_corner_cards.json")),
-        ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
-        ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
-        ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
-        ("T-spline cage menu", include_str!("scenarios/surface_tspline_split_from_menu.json")),
-    ] {
-        let mut scenario = harness();
-        scenario.run(&serde_json::from_str(source).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
-        collect(&mut scenario, name, &mut requested);
-    }
+    let mut scenario = harness();
+    scenario.run(&serde_json::from_str(source).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    collect(&mut scenario, name, &mut requested);
     requested
 }
 
 #[test]
 fn requested_menu_icons_have_artwork_and_match_manifest() {
-    let evidence = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/icon-audit/surfaces.txt");
-    if evidence.exists() {
-        std::fs::remove_file(&evidence).unwrap();
-    }
-    // The longest first, so no thread is left with a long one at the end.
-    let mut parts: Vec<Part> = vec![Box::new(recent_part), Box::new(main_design_part), Box::new(menus_part)];
+    reset_evidence();
+    // Longest parts first (LPT) so no worker sits on a long tail at the end.
+    let mut parts: Vec<(&'static str, Part)> = Vec::new();
+    parts.extend((0..SEARCH_PARTS).map(|part| ("search", Box::new(move || search_part(part)) as Part)));
+    parts.extend([
+        ("corner popup", Box::new(|| scenario_part("corner popup", include_str!("scenarios/sketch_corner_window.json"))) as Part),
+        ("main_design", Box::new(main_design_part)),
+        ("menus", Box::new(menus_part)),
+        (
+            "dimensions and constraints",
+            Box::new(|| scenario_part("dimensions and constraints", include_str!("scenarios/s11_sketch_constraints.json"))),
+        ),
+    ]);
     for part in 0..PANEL_PARTS {
-        parts.extend([
-            Box::new(move || sample_part("Sheet Metal Bracket", part)) as Part,
-            Box::new(move || sample_part("Hinge Assembly", part)),
-            Box::new(move || geometry_part(part)),
-        ]);
-    }
-    parts.extend((0..SEARCH_PARTS).map(|part| Box::new(move || search_part(part)) as Part));
-    for sketching in [false, true] {
-        parts.extend((0..PANEL_PARTS).map(|part| Box::new(move || panels_part(sketching, part)) as Part));
+        parts.push(("panels", Box::new(move || panels_part(false, part)) as Part));
+        parts.push(("panels_sketch", Box::new(move || panels_part(true, part)) as Part));
+        parts.push(("geometry", Box::new(move || geometry_part(part)) as Part));
+        parts.push(("sample_sheet", Box::new(move || sample_part("Sheet Metal Bracket", part)) as Part));
+        parts.push(("sample_hinge", Box::new(move || sample_part("Hinge Assembly", part)) as Part));
     }
     parts.extend([
-        Box::new(scenarios_part) as Part,
-        Box::new(|| {
-            icon_svg::audit::start();
-            let mut requested = BTreeMap::new();
-            universal_panel_host_menus(&mut requested);
-            requested
-        }),
-        Box::new(diagnostics_part),
-        Box::new(history_part),
-        Box::new(drawing_part),
-        Box::new(documents_part),
-        Box::new(|| {
-            icon_svg::audit::start();
-            let mut requested = BTreeMap::new();
-            plugin_slot_menus_and_ribbon(&mut requested);
-            requested
-        }),
+        (
+            "universal_host_a",
+            Box::new(|| {
+                icon_svg::audit::start();
+                let mut requested = BTreeMap::new();
+                universal_panel_host_menus(&["docks", "tabs", "collapsed", "floating", "overflow"], true, &mut requested);
+                requested
+            }) as Part,
+        ),
+        ("sample_hinge_chrome", Box::new(|| sample_chrome_part("Hinge Assembly"))),
+        (
+            "universal_host_b",
+            Box::new(|| {
+                icon_svg::audit::start();
+                let mut requested = BTreeMap::new();
+                universal_panel_host_menus(&["pinned", "columns", "stack_tabs", "content_fill", "inline"], false, &mut requested);
+                requested
+            }),
+        ),
+        ("sketch_ribbon", Box::new(sketch_ribbon_part)),
+        (
+            "plugin_slots",
+            Box::new(|| {
+                icon_svg::audit::start();
+                let mut requested = BTreeMap::new();
+                plugin_slot_menus_and_ribbon(&mut requested);
+                requested
+            }),
+        ),
+        ("sample_sheet_chrome", Box::new(|| sample_chrome_part("Sheet Metal Bracket"))),
+    ]);
+    for (name, source) in [
+        ("sketch palette", include_str!("scenarios/sketch_palette_linetype_icons.json")),
+        ("sketch Select Other", include_str!("scenarios/select_other_coincident_lines.json")),
+        ("T-spline cage menu", include_str!("scenarios/surface_tspline_split_from_menu.json")),
+        ("flange corner cards", include_str!("scenarios/sheet_flange_corner_cards.json")),
+        ("canvas calibration", include_str!("scenarios/s19_canvas_calibrate.json")),
+    ] {
+        parts.push((name, Box::new(move || scenario_part(name, source)) as Part));
+    }
+    parts.extend([
+        ("geometry_menus", Box::new(geometry_menus_part) as Part),
+        ("diagnostics", Box::new(diagnostics_part)),
+        ("history", Box::new(history_part)),
+        ("drawing", Box::new(drawing_part)),
+        ("recent", Box::new(recent_part)),
+        ("render_ribbon", Box::new(render_ribbon_part)),
+        ("documents", Box::new(documents_part)),
     ]);
     let requested = run_parts(parts);
+    finish_evidence();
     icon_svg::audit::stop();
     let manifest = requested.iter().map(|(name, placeholder)| format!("{name}\t{placeholder}\n")).collect::<String>();
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../look/icons/design/requested_icons.txt");

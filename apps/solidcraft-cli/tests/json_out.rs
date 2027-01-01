@@ -108,8 +108,15 @@ fn run_results_json_out_holds_what_stdout_would() {
     let dir = Scratch::new();
     let script = dir.script();
     let file = dir.0.join("results.json");
-    let on_stdout = stdout_of(cli().arg("run").arg(&script).arg("--results").output().unwrap());
-    let output = cli().arg("run").arg(&script).arg("--results").arg("--json-out").arg(&file).output().unwrap();
+    let mut outputs = crate::cli_support::run_parallel(2, |i| {
+        if i == 0 {
+            cli().arg("run").arg(&script).arg("--results").output().unwrap()
+        } else {
+            cli().arg("run").arg(&script).arg("--results").arg("--json-out").arg(&file).output().unwrap()
+        }
+    });
+    let output = outputs.pop().unwrap();
+    let on_stdout = stdout_of(outputs.pop().unwrap());
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(output.stdout.is_empty(), "the JSON goes to the file, not to stdout");
     let results = assert_plain_utf8_json(&file, &on_stdout);
@@ -120,13 +127,18 @@ fn run_results_json_out_holds_what_stdout_would() {
 fn run_json_out_without_results_holds_the_measurement_even_when_quiet() {
     let dir = Scratch::new();
     let script = dir.script();
-    let on_stdout = stdout_of(cli().arg("run").arg(&script).output().unwrap());
-    for (name, extra) in [("plain", &[][..]), ("quiet", &["--quiet"][..])] {
-        let file = dir.0.join(format!("measure-{name}.json"));
-        let output = cli().arg("run").arg(&script).args(extra).arg("--json-out").arg(&file).output().unwrap();
+    let files = [dir.0.join("measure-plain.json"), dir.0.join("measure-quiet.json")];
+    let mut outputs = crate::cli_support::run_parallel(3, |i| match i {
+        0 => cli().arg("run").arg(&script).output().unwrap(),
+        1 => cli().arg("run").arg(&script).arg("--json-out").arg(&files[0]).output().unwrap(),
+        _ => cli().arg("run").arg(&script).arg("--quiet").arg("--json-out").arg(&files[1]).output().unwrap(),
+    });
+    let on_stdout = stdout_of(outputs.remove(0));
+    for (idx, name) in ["plain", "quiet"].into_iter().enumerate() {
+        let output = &outputs[idx];
         assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
         assert!(output.stdout.is_empty(), "{name}");
-        let measure = assert_plain_utf8_json(&file, &on_stdout);
+        let measure = assert_plain_utf8_json(&files[idx], &on_stdout);
         assert_eq!(measure["body_count"], 1, "{name}");
     }
 }
@@ -135,17 +147,22 @@ fn run_json_out_without_results_holds_the_measurement_even_when_quiet() {
 fn eval_json_out_holds_what_stdout_would() {
     let dir = Scratch::new();
     let script = dir.script();
-    let on_stdout = stdout_of(cli().arg("eval").arg(&script).output().unwrap());
+    let files = [dir.0.join("eval.json"), dir.0.join("inspect.json")];
+    let mut outputs = crate::cli_support::run_parallel(3, |i| match i {
+        0 => cli().arg("eval").arg(&script).output().unwrap(),
+        1 => cli().arg("eval").arg("--json-out").arg(&files[0]).arg(&script).output().unwrap(),
+        _ => cli().arg("inspect").arg("--json-out").arg(&files[1]).arg(&script).output().unwrap(),
+    });
+    let on_stdout = stdout_of(outputs.remove(0));
     // The option may come before the file to evaluate, and `inspect` is the same command.
-    for name in ["eval", "inspect"] {
-        let file = dir.0.join(format!("{name}.json"));
-        let output = cli().arg(name).arg("--json-out").arg(&file).arg(&script).output().unwrap();
+    for (idx, name) in ["eval", "inspect"].into_iter().enumerate() {
+        let output = &outputs[idx];
         assert!(output.status.success(), "{name}: {}", String::from_utf8_lossy(&output.stderr));
         assert!(output.stdout.is_empty(), "{name}");
-        let measured = assert_plain_utf8_json(&file, &on_stdout);
+        let measured = assert_plain_utf8_json(&files[idx], &on_stdout);
         assert_eq!(measured["body_count"], 1, "{name}");
         // A character outside ASCII is written as it is, in UTF-8.
-        assert!(std::fs::read_to_string(&file).unwrap().contains("\u{d8} of the bore"), "{name}");
+        assert!(std::fs::read_to_string(&files[idx]).unwrap().contains("\u{d8} of the bore"), "{name}");
     }
 }
 
@@ -153,21 +170,32 @@ fn eval_json_out_holds_what_stdout_would() {
 fn json_out_needs_a_file_and_fails_when_it_cannot_write() {
     let dir = Scratch::new();
     let script = dir.script();
-    for cmd in ["run", "eval", "inspect"] {
-        for trailing in [&[][..], &["--in"][..]] {
-            let output = cli().arg(cmd).arg(&script).arg("--json-out").args(trailing).output().unwrap();
-            assert_eq!(output.status.code(), Some(1), "{cmd}");
-            assert!(String::from_utf8_lossy(&output.stderr).contains("--json-out needs a FILE"), "{cmd}");
-            assert!(output.stdout.is_empty(), "{cmd}");
+    let cmds = ["run", "eval", "inspect"];
+    crate::cli_support::run_parallel(cmds.len() * 3, |idx| {
+        let cmd = cmds[idx / 3];
+        match idx % 3 {
+            0 => {
+                let output = cli().arg(cmd).arg(&script).arg("--json-out").output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{cmd}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains("--json-out needs a FILE"), "{cmd}");
+                assert!(output.stdout.is_empty(), "{cmd}");
+            }
+            1 => {
+                let output = cli().arg(cmd).arg(&script).arg("--json-out").arg("--in").output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{cmd}");
+                assert!(String::from_utf8_lossy(&output.stderr).contains("--json-out needs a FILE"), "{cmd}");
+                assert!(output.stdout.is_empty(), "{cmd}");
+            }
+            _ => {
+                let missing = dir.0.join(format!("missing-{cmd}")).join("out.json");
+                let output = cli().arg(cmd).arg(&script).arg("--json-out").arg(&missing).output().unwrap();
+                assert_eq!(output.status.code(), Some(1), "{cmd}");
+                assert!(!output.stderr.is_empty(), "{cmd}");
+                assert!(output.stdout.is_empty(), "{cmd}");
+                assert!(!missing.exists(), "{cmd}");
+            }
         }
-
-        let missing = dir.0.join("missing").join("out.json");
-        let output = cli().arg(cmd).arg(&script).arg("--json-out").arg(&missing).output().unwrap();
-        assert_eq!(output.status.code(), Some(1), "{cmd}");
-        assert!(!output.stderr.is_empty(), "{cmd}");
-        assert!(output.stdout.is_empty(), "{cmd}");
-        assert!(!missing.exists(), "{cmd}");
-    }
+    });
 }
 
 /// A report that cannot be written in full (a full disk) leaves the file that was there whole:
@@ -250,13 +278,15 @@ fn json_out_does_not_replace_a_file_the_caller_cannot_write() {
 fn run_json_out_is_not_written_when_a_feature_fails() {
     let dir = Scratch::new();
     let script = dir.broken_script();
-    for (name, extra) in [("plain", &[][..]), ("results", &["--results"][..])] {
+    let cases = [("plain", &[][..]), ("results", &["--results"][..])];
+    crate::cli_support::run_parallel(cases.len(), |i| {
+        let (name, extra) = cases[i];
         let file = dir.0.join(format!("failed-{name}.json"));
         let output = cli().arg("run").arg(&script).args(extra).arg("--json-out").arg(&file).output().unwrap();
         assert_eq!(output.status.code(), Some(1), "{name}");
         assert!(String::from_utf8_lossy(&output.stderr).contains("nothing was written"), "{name}");
         assert!(!file.exists(), "{name}");
-    }
+    });
 }
 
 /// #19964: a step that fails still hands over the results of the steps before it, with its
@@ -266,21 +296,39 @@ fn run_json_out_is_not_written_when_a_feature_fails() {
 fn run_results_keep_the_steps_before_a_failing_step_and_its_error() {
     let dir = Scratch::new();
     let script = dir.failing_step_script();
-    let on_stdout = cli().arg("run").arg(&script).arg("--results").output().unwrap();
+    let cases = [("plain", &[][..]), ("allow-errors", &["--allow-errors"][..])];
+    let files = [dir.0.join("results-plain.json"), dir.0.join("results-allow-errors.json")];
+    let parts = [dir.0.join("part-plain.stl"), dir.0.join("part-allow-errors.stl")];
+    let outputs = crate::cli_support::run_parallel(3, |i| {
+        if i == 0 {
+            cli().arg("run").arg(&script).arg("--results").output().unwrap()
+        } else {
+            let (_, extra) = cases[i - 1];
+            cli()
+                .arg("run")
+                .arg(&script)
+                .arg("--results")
+                .args(extra)
+                .arg("--out")
+                .arg(&parts[i - 1])
+                .arg("--json-out")
+                .arg(&files[i - 1])
+                .output()
+                .unwrap()
+        }
+    });
+    let on_stdout = &outputs[0];
     assert_eq!(on_stdout.status.code(), Some(1));
     let mut printed: Value = serde_json::from_slice(&on_stdout.stdout).unwrap();
     without_timings(&mut printed);
-    for (name, extra) in [("plain", &[][..]), ("allow-errors", &["--allow-errors"][..])] {
-        let file = dir.0.join(format!("results-{name}.json"));
-        let part = dir.0.join(format!("part-{name}.stl"));
-        let output =
-            cli().arg("run").arg(&script).arg("--results").args(extra).arg("--out").arg(&part).arg("--json-out").arg(&file).output().unwrap();
+    for (idx, (name, _)) in cases.iter().enumerate() {
+        let output = &outputs[idx + 1];
         assert_eq!(output.status.code(), Some(1), "{name}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("step 3 (solid.extrude)"), "{name}: {stderr}");
         assert!(output.stdout.is_empty(), "{name}: the JSON goes to the file");
-        assert!(!part.exists(), "{name}: no part is written from a script that stopped");
-        let mut written: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(!parts[idx].exists(), "{name}: no part is written from a script that stopped");
+        let mut written: Value = serde_json::from_str(&std::fs::read_to_string(&files[idx]).unwrap()).unwrap();
         without_timings(&mut written);
         assert_eq!(written, printed, "{name}: the file is what stdout carried");
         let results = written["results"].as_array().unwrap();
@@ -298,20 +346,25 @@ fn run_results_keep_the_steps_before_a_failing_step_and_its_error() {
 fn run_timings_keep_the_failing_step_and_a_step_without_a_command() {
     let dir = Scratch::new();
     let script = dir.failing_step_script();
-    let output = cli().arg("run").arg(&script).arg("--timings").arg("--results").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let nameless = dir.0.join("nameless.json");
+    std::fs::write(&nameless, json!([{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}, {"params": {}}]).to_string())
+        .unwrap();
+    let outputs = crate::cli_support::run_parallel(2, |i| {
+        if i == 0 {
+            cli().arg("run").arg(&script).arg("--timings").arg("--results").output().unwrap()
+        } else {
+            cli().arg("run").arg(&nameless).arg("--results").output().unwrap()
+        }
+    });
+    assert_eq!(outputs[0].status.code(), Some(1));
+    let printed: Value = serde_json::from_slice(&outputs[0].stdout).unwrap();
     assert_eq!(printed["timings"].as_array().map(Vec::len), Some(3), "the failing step is timed too");
     assert_eq!(printed["results"].as_array().map(Vec::len), Some(2));
     assert_eq!(printed["error"]["step"], 3);
 
-    let nameless = dir.0.join("nameless.json");
-    std::fs::write(&nameless, json!([{"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}, {"params": {}}]).to_string())
-        .unwrap();
-    let output = cli().arg("run").arg(&nameless).arg("--results").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("script step 2: missing `command`"));
-    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outputs[1].status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&outputs[1].stderr).contains("script step 2: missing `command`"));
+    let printed: Value = serde_json::from_slice(&outputs[1].stdout).unwrap();
     assert_eq!(printed["results"].as_array().map(Vec::len), Some(1));
     assert_eq!(printed["error"], json!({"step": 2, "error": "missing `command`"}));
 }

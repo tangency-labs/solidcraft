@@ -147,17 +147,26 @@ fn drawing_and_sheet_choose_what_is_checked() {
     let second = drawing(&mut s, "Second");
     without_chamfer(&mut s);
     let design = scratch.save(&mut s, "two.solidcraft");
-    let all = report(&check(&design, &[]));
+    let first_batch = crate::cli_support::run_parallel(3, |i| match i {
+        0 => check(&design, &[]),
+        1 => check(&design, &["--drawing", "Second"]),
+        _ => check(&design, &["--drawing", &first]),
+    });
+    let all = report(&first_batch[0]);
     assert_eq!(found(&all).iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["First", "Second"], "{all}");
-    let by_name = report(&check(&design, &["--drawing", "Second"]));
+    let by_name = report(&first_batch[1]);
     assert_eq!(by_name["drawings"].as_array().map(Vec::len), Some(1), "{by_name}");
     assert_eq!(by_name["drawings"][0]["id"], json!(second), "{by_name}");
-    assert_eq!(report(&check(&design, &["--drawing", &first]))["drawings"][0]["name"], json!("First"));
+    assert_eq!(report(&first_batch[2])["drawings"][0]["name"], json!("First"));
     // A sheet of the drawing: drawing.check echoes it.
     let sheet = all["drawings"][0]["check"]["findings"][0]["sheet"].clone();
-    let one_sheet = report(&check(&design, &["--drawing", "First", "--sheet", sheet.as_str().unwrap()]));
+    let sheet_str = sheet.as_str().unwrap();
+    let second_batch = crate::cli_support::run_parallel(2, |i| {
+        if i == 0 { check(&design, &["--drawing", "First", "--sheet", sheet_str]) } else { check(&design, &["--sheet", sheet_str]) }
+    });
+    let one_sheet = report(&second_batch[0]);
     assert_eq!(one_sheet["drawings"][0]["check"]["sheet"], sheet, "{one_sheet}");
-    let output = check(&design, &["--sheet", sheet.as_str().unwrap()]);
+    let output = &second_batch[1];
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--sheet needs --drawing"), "{}", String::from_utf8_lossy(&output.stderr));
@@ -179,11 +188,12 @@ fn what_cannot_be_checked_is_an_error_without_a_report() {
         (&design, &["--not-an-option"], "--not-an-option"),
         (&missing, &[], "missing.solidcraft"),
     ];
-    for (design, args, said) in cases {
+    crate::cli_support::run_parallel(cases.len(), |i| {
+        let (design, args, said) = cases[i];
         let output = check(design, args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
         assert!(output.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&output.stdout));
         assert!(stderr.starts_with("error: ") && stderr.contains(said), "{args:?}: {stderr}");
-    }
+    });
 }

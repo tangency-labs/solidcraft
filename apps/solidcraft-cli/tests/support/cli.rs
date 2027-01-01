@@ -47,6 +47,17 @@ pub fn command() -> Command {
     } else if cfg!(target_os = "macos") {
         command.env("HOME", kept.join("home"));
     } else {
+        // Redirecting XDG_CACHE_HOME isolates SolidCraft's own plugin-compile cache per test
+        // process, but would otherwise empty Mesa's shader cache on every process and force a
+        // full shader recompile per test. Preserve Mesa's shader cache directory when unset.
+        if std::env::var_os("MESA_SHADER_CACHE_DIR").is_none()
+            && let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").filter(|p| !p.is_empty()).map(|h| PathBuf::from(h).join(".cache")))
+        {
+            command.env("MESA_SHADER_CACHE_DIR", cache);
+        }
         command.env("XDG_CACHE_HOME", kept.join("cache")).env("XDG_DATA_HOME", kept.join("data"));
     }
     command
@@ -78,4 +89,31 @@ pub fn session_opened_at(
     solidcraft_engine::io::set_evaluation_source(solidcraft_cli::EVALUATION_SOURCE);
     solidcraft_engine::use_import_cache_dir(kept_here().join("imports"));
     solidcraft_engine_app::session_opened_at(doc, saved, path)
+}
+
+/// Runs `0..count` across a bounded worker pool and returns results in index order.
+pub fn run_parallel<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(count).max(1);
+    let next = AtomicUsize::new(0);
+    let slots: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        if i >= count {
+                            break;
+                        }
+                        *slots[i].lock().unwrap() = Some(f(i));
+                    }
+                })
+                .expect("spawn worker thread");
+        }
+    });
+    slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()
 }

@@ -101,14 +101,16 @@ fn run_within(limit: Duration, args: &[&str]) -> Option<(Option<i32>, String, St
 
 #[test]
 fn help_prints_usage_and_succeeds() {
-    for arg in ["--help", "-h", "help"] {
+    let args = ["--help", "-h", "help"];
+    crate::cli_support::run_parallel(args.len(), |i| {
+        let arg = args[i];
         let output = crate::cli_support::command().arg(arg).output().unwrap();
         assert!(output.status.success(), "{arg}: {}", String::from_utf8_lossy(&output.stderr));
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.starts_with("usage:"), "{arg}: {stdout}");
         assert!(stdout.contains("solidcraft-cli run"), "{arg}: {stdout}");
         assert!(output.stderr.is_empty(), "{arg}: {}", String::from_utf8_lossy(&output.stderr));
-    }
+    });
 }
 
 #[test]
@@ -121,16 +123,17 @@ fn unknown_command_still_fails_with_usage() {
 
 #[test]
 fn every_command_prints_its_own_usage() {
-    for (cmd, named) in COMMANDS {
-        for flag in ["--help", "-h"] {
-            let output = crate::cli_support::command().args([*cmd, flag]).output().unwrap();
-            assert!(output.status.success(), "{cmd} {flag}: {}", String::from_utf8_lossy(&output.stderr));
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.starts_with("usage:"), "{cmd} {flag}: {stdout}");
-            assert_eq!(mentioned(&stdout), vec![*named], "{cmd} {flag} printed another command's usage: {stdout}");
-            assert!(output.stderr.is_empty(), "{cmd} {flag}: {}", String::from_utf8_lossy(&output.stderr));
-        }
-    }
+    let flags = ["--help", "-h"];
+    crate::cli_support::run_parallel(COMMANDS.len() * flags.len(), |idx| {
+        let (cmd, named) = COMMANDS[idx / flags.len()];
+        let flag = flags[idx % flags.len()];
+        let output = crate::cli_support::command().args([cmd, flag]).output().unwrap();
+        assert!(output.status.success(), "{cmd} {flag}: {}", String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("usage:"), "{cmd} {flag}: {stdout}");
+        assert_eq!(mentioned(&stdout), vec![named], "{cmd} {flag} printed another command's usage: {stdout}");
+        assert!(output.stderr.is_empty(), "{cmd} {flag}: {}", String::from_utf8_lossy(&output.stderr));
+    });
 }
 
 #[test]
@@ -150,35 +153,46 @@ fn skill_prints_the_built_in_guides_and_the_usage_names_it_first() {
         let output = crate::cli_support::command().args(args).output().unwrap();
         (output.status.success(), String::from_utf8_lossy(&output.stdout).into_owned(), String::from_utf8_lossy(&output.stderr).into_owned())
     };
-    let (ok, usage, _) = run(&["--help"]);
-    assert!(ok);
+    let calls: [&[&str]; 8] = [
+        &["--help"],
+        &["skill"],
+        &["skill", "solidcraft-modeling"],
+        &["skill", "solidcraft-modeling", "reference.md"],
+        &["skill", "no-such-guide"],
+        &["skill", "solidcraft-modeling", "../SKILL.md"],
+        &["skill", "solidcraft-modeling", "reference.md", "more"],
+        &["skill", "--all"],
+    ];
+    let results = crate::cli_support::run_parallel(calls.len(), |i| run(calls[i]));
+    let (ok, usage, _) = &results[0];
+    assert!(*ok);
     assert!(usage.starts_with("usage:\n  solidcraft-cli skill "), "{usage}");
 
-    let (ok, list, stderr) = run(&["skill"]);
-    assert!(ok, "{stderr}");
+    let (ok, list, stderr) = &results[1];
+    assert!(*ok, "{stderr}");
     for (name, files) in solidcraft_mcp::skills() {
         assert!(list.contains(&format!("\n{name}\n")), "{name}: {list}");
         assert!(list.contains(&format!("  files: {}\n", files.join(", "))), "{name}: {list}");
     }
     assert!(list.contains("\nsolidcraft-modeling\n  Use when building a new part"), "{list}");
 
-    let (ok, guide, stderr) = run(&["skill", "solidcraft-modeling"]);
-    assert!(ok, "{stderr}");
-    assert_eq!(guide, solidcraft_mcp::skill_file("solidcraft-modeling", "SKILL.md").unwrap());
-    let (ok, reference, stderr) = run(&["skill", "solidcraft-modeling", "reference.md"]);
-    assert!(ok, "{stderr}");
-    assert_eq!(reference, solidcraft_mcp::skill_file("solidcraft-modeling", "reference.md").unwrap());
+    let (ok, guide, stderr) = &results[2];
+    assert!(*ok, "{stderr}");
+    assert_eq!(guide.as_str(), solidcraft_mcp::skill_file("solidcraft-modeling", "SKILL.md").unwrap());
+    let (ok, reference, stderr) = &results[3];
+    assert!(*ok, "{stderr}");
+    assert_eq!(reference.as_str(), solidcraft_mcp::skill_file("solidcraft-modeling", "reference.md").unwrap());
 
-    for (args, said) in [
-        (vec!["skill", "no-such-guide"], "Available skills: solidcraft-checking"),
-        (vec!["skill", "solidcraft-modeling", "../SKILL.md"], "Available files: SKILL.md, reference.md"),
-        (vec!["skill", "solidcraft-modeling", "reference.md", "more"], "at most"),
-        (vec!["skill", "--all"], "skill doesn't take --all"),
+    for (idx, said) in [
+        (4, "Available skills: solidcraft-checking"),
+        (5, "Available files: SKILL.md, reference.md"),
+        (6, "at most"),
+        (7, "skill doesn't take --all"),
     ] {
-        let (ok, stdout, stderr) = run(&args);
-        assert!(!ok, "{args:?} succeeded");
-        assert!(stdout.is_empty(), "{args:?}: {stdout}");
-        assert!(stderr.contains(said), "{args:?}: {stderr}");
+        let (ok, stdout, stderr) = &results[idx];
+        assert!(!*ok, "{:?} succeeded", calls[idx]);
+        assert!(stdout.is_empty(), "{:?}: {stdout}", calls[idx]);
+        assert!(stderr.contains(said), "{:?}: {stderr}", calls[idx]);
     }
 }
 
@@ -195,19 +209,23 @@ fn fuzz_help_does_not_start_a_fuzz_run() {
 
 #[test]
 fn fuzz_refuses_an_argument_it_does_not_take() {
-    for arg in ["--not-a-flag", "stray"] {
+    let args = ["--not-a-flag", "stray"];
+    crate::cli_support::run_parallel(args.len(), |i| {
+        let arg = args[i];
         let Some((code, _stdout, stderr)) = run_within(FUZZ_RUN, &["fuzz", arg]) else {
             panic!("`fuzz {arg}` kept running: it started a fuzz run instead of refusing the argument");
         };
         assert_ne!(code, Some(0), "`fuzz {arg}` succeeded");
         assert!(stderr.contains(arg), "`fuzz {arg}`: {stderr}");
-    }
+    });
 }
 
 #[test]
 fn render_help_keeps_the_registered_gpu_request_controls() {
-    for args in [vec!["--help"], vec!["render", "--help"]] {
-        let output = crate::cli_support::command().args(&args).output().unwrap();
+    let cases: [&[&str]; 2] = [&["--help"], &["render", "--help"]];
+    crate::cli_support::run_parallel(cases.len(), |i| {
+        let args = cases[i];
+        let output = crate::cli_support::command().args(args).output().unwrap();
         assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
         assert!(output.stderr.is_empty());
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -224,24 +242,13 @@ fn render_help_keeps_the_registered_gpu_request_controls() {
         ] {
             assert!(stdout.contains(flag), "{args:?} lost {flag}: {stdout}");
         }
-    }
+    });
 }
 
 /// `--max-file-size` (#4086), with any command: the usage names it, a bad size stops the run
 /// with the reason, and a design over the default limit opens once the flag raises it.
 #[test]
 fn max_file_size_raises_the_limit_and_refuses_bad_sizes() {
-    let output = crate::cli_support::command().arg("--help").output().unwrap();
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--max-file-size"));
-    for size in ["17GB", "2", "lots"] {
-        let output = crate::cli_support::command().args(["--max-file-size", size, "exec", "file.new"]).output().unwrap();
-        assert!(!output.status.success(), "{size} was accepted");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.starts_with("error: --max-file-size"), "{size}: {stderr}");
-    }
-    let output = crate::cli_support::command().args(["exec", "file.new", "--max-file-size=2GB"]).output().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-
     // A sparse design file just over the default 256 MB: refused unread, then read with the flag
     // (and refused for what it holds, which is no design).
     let dir = std::env::temp_dir().join(format!("solidcraft-cli-4086-{}", std::process::id()));
@@ -249,12 +256,34 @@ fn max_file_size_raises_the_limit_and_refuses_bad_sizes() {
     let path = dir.join("big.solidcraft");
     std::fs::File::create(&path).unwrap().set_len((256 << 20) + 1).unwrap();
     let path = path.to_string_lossy().to_string();
-    let output = crate::cli_support::command().args(["eval", &path]).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && stderr.contains("too large") && stderr.contains("--max-file-size"), "{stderr}");
-    let output = crate::cli_support::command().args(["--max-file-size", "1GB", "eval", &path]).output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && !stderr.contains("too large"), "{stderr}");
+
+    crate::cli_support::run_parallel(7, |i| match i {
+        0 => {
+            let output = crate::cli_support::command().arg("--help").output().unwrap();
+            assert!(String::from_utf8_lossy(&output.stdout).contains("--max-file-size"));
+        }
+        1..=3 => {
+            let size = ["17GB", "2", "lots"][i - 1];
+            let output = crate::cli_support::command().args(["--max-file-size", size, "exec", "file.new"]).output().unwrap();
+            assert!(!output.status.success(), "{size} was accepted");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.starts_with("error: --max-file-size"), "{size}: {stderr}");
+        }
+        4 => {
+            let output = crate::cli_support::command().args(["exec", "file.new", "--max-file-size=2GB"]).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        }
+        5 => {
+            let output = crate::cli_support::command().args(["eval", &path]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && stderr.contains("too large") && stderr.contains("--max-file-size"), "{stderr}");
+        }
+        _ => {
+            let output = crate::cli_support::command().args(["--max-file-size", "1GB", "eval", &path]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && !stderr.contains("too large"), "{stderr}");
+        }
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -264,10 +293,10 @@ fn max_file_size_raises_the_limit_and_refuses_bad_sizes() {
 /// panicked with "failed printing to stderr" (101).
 #[test]
 fn a_closed_stderr_does_not_stop_the_cli() {
-    for _ in 0..5 {
+    crate::cli_support::run_parallel(5, |_| {
         let mut child =
             crate::cli_support::command().args(["run", "no-such-script.json"]).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().unwrap();
         drop(child.stderr.take());
         assert_eq!(child.wait().unwrap().code(), Some(1));
-    }
+    });
 }
