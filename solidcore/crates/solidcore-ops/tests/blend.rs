@@ -24079,11 +24079,13 @@ fn both_edges_of_a_flat_beside_a_cone_s_axis_take_the_chamfer_asked() {
 /// The cone of radius `base` at z = 0 and `top` at z = `height`, revolved about +z or -z
 /// (`turn` 1 or -1) from its section at +x, cut by the plane through `at` of normal `normal` (the
 /// base of a cylinder turned by `roll` about its axis), and its edge at `pick` chamfered `d`: the
-/// volume that takes off, and the work it took ([`solidcore_ops::fuel`]).
+/// volume that takes off, and the work it took ([`solidcore_ops::fuel`]). With `read_back` the cut
+/// cone is first read back from its record, as SolidCraft reads each step's body: its flat then
+/// has its own size, not the cutting cylinder's.
 fn leaning_flat_chamfered(
     [base, top, height]: [f64; 3],
     (at, normal): ([f64; 3], [f64; 3]),
-    [turn, roll]: [f64; 2],
+    ([turn, roll], read_back): ([f64; 2], bool),
     pick: [f64; 3],
     d: f64,
 ) -> (f64, u64) {
@@ -24112,6 +24114,13 @@ fn leaning_flat_chamfered(
     ])
     .unwrap();
     let b = boolean(cone, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let b = if read_back {
+        Body::from_record(&b.to_record().unwrap().0, true)
+            .unwrap()
+            .0
+    } else {
+        b
+    };
     let whole = volume(&b);
     let edge = edge_at(&b, pick);
     let chamfer = || blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled);
@@ -24130,8 +24139,9 @@ fn leaning_flat_chamfered(
 /// every point of its edge was traced. Which of the two happens is down to the last bits, which the
 /// faces' parameter directions decide: each part is made in the two ways of which one showed each.
 /// The second part's foot crosses the cone's seam on one edge alone, which is work of its own.
-/// Read back from its record first, as SolidCraft makes it, that edge is still refused, for its
-/// intersection with a side face.
+/// There its rail ends on the base's rim past the seam, whose far end is the other edge. The
+/// search for that end started from the far end, and where the flat is read back from its record,
+/// so has no larger a domain than its face, it found the other edge's ball.
 #[test]
 fn both_edges_of_a_flat_leaning_on_a_cone_take_the_same_chamfer() {
     for (cone, at, normal, picks, d, crosses_seam) in [
@@ -24158,7 +24168,8 @@ fn both_edges_of_a_flat_leaning_on_a_cone_take_the_same_chamfer() {
             true,
         ),
     ] {
-        for way in [[1.0, 0.0], [-1.0, 0.6131]] {
+        let ways = [[1.0, 0.0], [-1.0, 0.6131]];
+        for way in ways.iter().flat_map(|&w| [(w, false), (w, true)]) {
             let [one, other] =
                 picks.map(|pick| leaning_flat_chamfered(cone, (at, normal), way, pick, d));
             assert!(rel(one.0, other.0) < 1e-6, "{one:?} {other:?}");
