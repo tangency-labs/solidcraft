@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.weld.notice.extent_past_end": "From/To runs past the end of the weld's path ({length} mm long): the weld ends there."
+  },
+  "ar": {
+    "ui.weld.notice.extent_past_end": "يمتد «من/إلى» إلى ما بعد نهاية مسار اللحام (طوله {length} مم): ينتهي اللحام هناك."
+  },
+  "he": {
+    "ui.weld.notice.extent_past_end": "הטווח מ/עד חורג מקצה מסלול הריתוך (באורך {length} מ\"מ): הריתוך מסתיים שם."
+  },
+  "ja": {
+    "ui.weld.notice.extent_past_end": "開始/終了の範囲が溶接経路の端（長さ {length} mm）を越えています。溶接はそこで終わります。"
+  },
+  "vi": {
+    "ui.weld.notice.extent_past_end": "Khoảng Từ/Đến vượt quá đầu mút đường hàn (dài {length} mm): mối hàn kết thúc tại đó."
+  },
+  "zh": {
+    "ui.weld.notice.extent_past_end": "“从/到”超出了焊缝路径的末端（长 {length} mm）：焊缝在该处结束。"
+  }
+}

@@ -1215,6 +1215,87 @@ fn meet_at_a_vertex(b: &crate::Brep, one: EdgeId, other: EdgeId) -> Result<bool>
         .any(|v| from == Some(v) || to == Some(v)))
 }
 
+/// The outer end vertices of an open chain of picked pieces of one whole edge: every vertex
+/// shared by an odd number of the chain's edges (its two outer ends, not interior split
+/// vertices where pieces meet across a seam or curve split).
+///
+/// # Errors
+///
+/// Those of the topology reads.
+fn open_chain_ends(
+    b: &crate::Brep,
+    edges: &[EdgeId],
+    on_chain: &[usize],
+) -> Result<Vec<crate::topology::VertexId>> {
+    let mut ends = Vec::new();
+    for &i in on_chain {
+        let Some(&id) = edges.get(i) else {
+            continue;
+        };
+        let (start, end) = edge::start_end_vertices(b, id)?;
+        for v in [start, end].into_iter().flatten() {
+            if ends.contains(&v) {
+                ends.retain(|&w| w != v);
+            } else {
+                ends.push(v);
+            }
+        }
+    }
+    Ok(ends)
+}
+
+/// Whether edge `edges[other]` (or another picked piece of its whole edge on the same tangent
+/// chain) ends at one of `chain_ends`: the two geometric edges meet at a real corner of this
+/// chamfer call even where a seam or curve split places `other` in the interior of its edge.
+///
+/// # Errors
+///
+/// Those of the topology reads and [`super::fit_size::whole_edge`].
+fn whole_edge_meets_ends(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    edges: &[EdgeId],
+    chains: &[usize],
+    on_chain: &[usize],
+    chain_ends: &[crate::topology::VertexId],
+    other: usize,
+) -> Result<bool> {
+    if chain_ends.is_empty() {
+        return Ok(false);
+    }
+    let Some(&id) = edges.get(other) else {
+        return Ok(false);
+    };
+    let (from, to) = edge::start_end_vertices(b, id)?;
+    if [from, to]
+        .into_iter()
+        .flatten()
+        .any(|v| chain_ends.contains(&v))
+    {
+        return Ok(true);
+    }
+    let other_chain = chains.get(other).copied();
+    let (whole, _) = super::fit_size::whole_edge(k, b, id)?;
+    for (j, &piece) in edges.iter().enumerate() {
+        if j == other
+            || on_chain.contains(&j)
+            || chains.get(j).copied() != other_chain
+            || !whole.contains(&piece)
+        {
+            continue;
+        }
+        let (p_from, p_to) = edge::start_end_vertices(b, piece)?;
+        if [p_from, p_to]
+            .into_iter()
+            .flatten()
+            .any(|v| chain_ends.contains(&v))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How many pairs of pieces [`edges_apart`] bounds before it leaves two edges undecided, which
 /// counts them as near: they keep the one offset they had.
 const MAX_PAIRS: usize = 4096;
@@ -1284,16 +1365,22 @@ fn edges_apart(
 /// face and no band of one comes near the other's (#37481). Two edges that end at one vertex
 /// are no such pair (#41144, a loft's upright edge and its foot): their bands do meet, at that
 /// corner, which trims both along one line, and the check between bands passes them over
-/// however each is sized. Any other edge with no stated reach is near.
+/// however each is sized. When `on_chain` is an open whole edge split across a seam or curve
+/// split (`!closed`), an interior piece of it (or of the other picked whole edge) is passed over
+/// the same way when the two picked whole edges meet at a corner (#45797). Any other edge with
+/// no stated reach is near.
 ///
 /// # Errors
 ///
 /// Those of the topology reads and the edges' boxes.
+#[allow(clippy::too_many_arguments)]
 fn shares_a_face_with_another(
     k: &Kernel,
-    b: &crate::Brep,
+    b: &mut crate::Brep,
     edges: &[EdgeId],
+    chains: &[usize],
     on_chain: &[usize],
+    closed: bool,
     sizes: &[ChamferSize],
     wedges: &[f64],
 ) -> Result<bool> {
@@ -1301,11 +1388,17 @@ fn shares_a_face_with_another(
         let size = value(OP_ALONG, sizes, i)?;
         Ok(wedges.get(i).and_then(|&w| chamfer_reach(size, w)))
     };
+    let chain_ends = if closed {
+        Vec::new()
+    } else {
+        open_chain_ends(b, edges, on_chain)?
+    };
     for (i, &id) in edges.iter().enumerate() {
         if on_chain.contains(&i) {
             continue;
         }
         let faces = edge::faces(b, id, None)?;
+        let mut checked_whole_corner = false;
         for &own in on_chain {
             let Some(&own_id) = edges.get(own) else {
                 continue;
@@ -1318,6 +1411,12 @@ fn shares_a_face_with_another(
             }
             if meet_at_a_vertex(b, own_id, id)? {
                 continue;
+            }
+            if !closed && !checked_whole_corner {
+                checked_whole_corner = true;
+                if whole_edge_meets_ends(k, b, edges, chains, on_chain, &chain_ends, i)? {
+                    break;
+                }
             }
             let (Some(r), Some(own_r)) = (reach(i)?, reach(own)?) else {
                 return Ok(true);
@@ -2621,16 +2720,6 @@ impl FilletSession<'_> {
                 // So too for an angle that closes no triangle there. The chain keeps its one
                 // offset there, as before.
                 let mut runs_out = false;
-                // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
-                // near enough for their bands to meet, other than at a corner of both, keeps its
-                // one offset, as before. The check that bands sharing a face stay apart
-                // (`BandsClearOtherRails`) does not yet see a band held station by station reach
-                // into another's
-                // (fillets/18823-…-s1p9-top4p98-d0p4: the chain's band, 0.4 off its straight
-                // edge, reaches 0.010 into the window chamfer's, and it built)
-                if shares_a_face_with_another(k, target, edges, &on_chain, sizes, &wedges)? {
-                    runs_out = true;
-                }
                 // COMPROMISE (T-7073): a chain of more than one edge keeps its one offset, as
                 // before. Where its pieces join, a piece's run-on past its own edge lies beside
                 // the next edge but still holds its setback against its own faces, so the band
@@ -2647,10 +2736,23 @@ impl FilletSession<'_> {
                     if let Some(&id) = on_chain.first().and_then(|&i| edges.get(i)) {
                         whole = super::fit_size::whole_edge(k, target, id)?.0;
                     }
-                    runs_out = runs_out
-                        || !on_chain
-                            .iter()
-                            .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
+                    runs_out = !on_chain
+                        .iter()
+                        .all(|&i| edges.get(i).is_some_and(|id| whole.contains(id)));
+                }
+                // COMPROMISE (T-7073): a chain that shares a face with another blend of the call
+                // near enough for their bands to meet, other than at a corner of both, keeps its
+                // one offset, as before. The check that bands sharing a face stay apart
+                // (`BandsClearOtherRails`) does not yet see a band held station by station reach
+                // into another's
+                // (fillets/18823-…-s1p9-top4p98-d0p4: the chain's band, 0.4 off its straight
+                // edge, reaches 0.010 into the window chamfer's, and it built)
+                if !runs_out
+                    && shares_a_face_with_another(
+                        k, target, edges, &chains, &on_chain, closed, sizes, &wedges,
+                    )?
+                {
+                    runs_out = true;
                 }
                 for &other in &on_chain {
                     if runs_out {

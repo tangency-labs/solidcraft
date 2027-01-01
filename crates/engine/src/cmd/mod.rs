@@ -90,6 +90,7 @@ pub(crate) use clipboard_foreign::length_with_unit;
 pub(crate) use component::inertia_about::{AboutForm, about_form};
 pub use component::matrix::axis_angle as placement_axis_angle;
 pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
+pub(crate) use selection::{edge_picks, follow_edge_picks};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod component_select;
@@ -190,6 +191,7 @@ pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
 pub use construct::point_has_other_side;
+pub(crate) use construct::scan_point_form;
 pub(crate) use construct::stored_axis_key;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
@@ -223,6 +225,7 @@ pub use features::MirrorContact;
 pub(crate) use features::PLANE_FORMS;
 pub(crate) use features::active_ancestor_frame;
 pub(crate) use features::and_list;
+pub(crate) use features::append_reply_warning;
 pub use features::auto_operation;
 #[cfg(test)]
 pub(crate) use features::auto_operation_point_tests;
@@ -414,7 +417,7 @@ pub(crate) mod measure_sel;
 pub(crate) mod measure_shape;
 mod measured_body;
 pub(crate) mod measurements;
-mod mesh;
+pub(crate) mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
 mod metadata;
@@ -597,8 +600,14 @@ pub use surface_tspline::{
     feature_after as tspline_feature_after, made_after as tspline_made_after, net as tspline_net, weight_range as tspline_weight_range,
     whole as tspline_whole,
 };
+pub use weld_on::outline::{
+    WeldPartAsked, WeldPartDim, WeldPartGhost, WeldPartGhosts, WeldPartInk, WeldPartOutline, WeldPartTop, weld_part_ghosts, weld_part_outline,
+};
+pub use weld_on::place_sketch::weld_part_step;
+pub use weld_on::weld_part_dimension_keys;
 mod surface_boundary;
 mod surface_match;
+mod surface_mirror;
 mod surface_morph;
 mod surface_offset_curve;
 mod surface_tspline;
@@ -616,8 +625,16 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 pub(crate) mod weld;
+pub(crate) mod weld_along;
+mod weld_check;
+mod weld_cover;
 mod weld_export;
 mod weld_import;
+mod weld_library;
+mod weld_limits;
+pub(crate) mod weld_on;
+pub mod weld_papers;
+mod weld_procedure;
 mod where_used;
 
 use serde::Serialize;
@@ -1157,8 +1174,13 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_along::COMMANDS.iter());
+    v.extend(weld_check::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
     v.extend(weld_import::COMMANDS.iter());
+    v.extend(weld_library::COMMANDS.iter());
+    v.extend(weld_procedure::COMMANDS.iter());
+    v.extend(weld_on::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(section_curves::COMMANDS.iter());

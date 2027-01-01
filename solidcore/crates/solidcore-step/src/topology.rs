@@ -3757,6 +3757,17 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
     let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
+    // A spline shorter than the file's tolerance, between two vertices whose projections give it
+    // no run the edge's way (both on one of its ends, or a hair inside it): within that
+    // tolerance it is the chord between its vertices, and its seam says nothing.
+    if !(if same_sense { ts + eps < te } else { te + eps < ts }) && short_open_spline(&curve, pa, pb, tol) {
+        let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
+        let chord = sub(pe, ps);
+        let length = dot(chord, chord).sqrt();
+        if v3(vf).dist(pa) <= tol && v3(vt).dist(pb) <= tol && length > 0.0 {
+            return map_line(ps, scale(chord, 1.0 / length), length, ps, pe, true, false);
+        }
+    }
     if !curve_closed {
         if !((te - ts).abs() > eps) {
             // Projection onto a bounded spline may snap two separated vertices to one end.
@@ -3828,6 +3839,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         return Ok(Mapped { curve, interval: [from, to + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
     Ok(Mapped { curve, interval: [from, to], with_step: same_sense, sense_mismatch: false })
+}
+
+/// Whether `c`, a B-spline running from `pa` to `pb`, is shorter than the file's tolerance with
+/// its ends apart: every control point, and so every point of it, lies within `tol` of `pa`, and
+/// `pb` is not `pa` to rounding. Between two vertices such a curve is a short open edge, though
+/// its ends are close enough to look like a closed curve's seam.
+fn short_open_spline(c: &BCurve, pa: Vec3, pb: Vec3, tol: f64) -> bool {
+    pa.dist(pb) > 1e-9 * (1.0 + pa.len()) && control_points(c).is_some_and(|points| points.iter().all(|&p| pa.dist(p) <= tol))
 }
 
 /// A closed spline or polyline (its ends within the tolerance of each other, as

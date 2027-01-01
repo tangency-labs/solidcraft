@@ -1092,6 +1092,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
         if welded {
             s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
                 id: 900,
+                tests: Vec::new(),
                 number: 1,
                 label: None,
                 settings,
@@ -1099,6 +1100,7 @@ fn a_part_in_a_turned_component_welded_to_a_root_part_moves_with_it_by_the_world
                 symbol_place: None,
                 suppressed: false,
                 symbol_deleted: false,
+                review: None,
             });
         }
         let bodies = if listed { json!([peg.clone()]) } else { json!(peg.clone()) };
@@ -1135,6 +1137,7 @@ fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
         settings.picks.insert("line".into(), vec![pick(a), pick(b)]);
         s.doc_mut().welds.push(solidcraft_doc::weld::WeldRecord {
             id: 900,
+            tests: Vec::new(),
             number: 1,
             label: None,
             settings,
@@ -1142,6 +1145,7 @@ fn a_welded_part_named_through_its_feature_takes_its_partner_along() {
             symbol_place: None,
             suppressed: false,
             symbol_deleted: false,
+            review: None,
         });
     };
     let min = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().mesh().bounds().min;

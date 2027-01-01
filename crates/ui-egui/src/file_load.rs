@@ -1817,7 +1817,7 @@ fn start(app: &mut SolveApp) {
         progress.want_partial();
         let (partial_tx, partial_rx) = std::sync::mpsc::channel();
         let (watch, finished) = (progress.clone(), finished.clone());
-        let _ = std::thread::Builder::new().name("file-load-picture".into()).spawn(move || {
+        let _ = solidcraft_engine::kernel::kernel_thread("file-load-picture").spawn(move || {
             let stop = || finished.load(Ordering::Relaxed) || watch.is_cancelled();
             while !stop() {
                 std::thread::sleep(std::time::Duration::from_millis(250));
@@ -1849,7 +1849,7 @@ fn start(app: &mut SolveApp) {
     let worker_gate = app.file_load.worker_gate.take();
     // A plugin's failure is worded on the worker, in the window's language.
     let language = app.preferences.language.clone();
-    let spawned = std::thread::Builder::new().name("file-load".into()).spawn(move || {
+    let spawned = solidcraft_engine::kernel::kernel_thread("file-load").spawn(move || {
         let _language = solidcraft_ui_text::scope(&language);
         #[cfg(test)]
         if let Some((started, release)) = worker_gate {
@@ -2716,18 +2716,33 @@ pub(crate) fn run_after_rebuild(app: &mut SolveApp) {
         say_dropped(app, params);
     }
     let tab = app.docs.current_tab();
-    if app.session.provisional || app.file_load_holds() || !app.rebuild_queue.iter().any(|(t, _, _)| *t == tab) {
+    // (one of them waits for a weld's bead: the ones after it stay here until it is done)
+    // (nor while a save is written, which would refuse them)
+    if app.session.provisional || app.file_load_holds() || app.file_picker_busy() || crate::weld_wait::waiting(app) || !rebuild_pending(app) {
         return;
     }
     let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut app.rebuild_queue).into_iter().partition(|(t, _, _)| *t == tab);
     app.rebuild_queue = rest;
-    for (_, id, params) in mine {
+    let mut mine = mine.into_iter();
+    while !crate::weld_wait::waiting(app)
+        && let Some((_, id, params)) = mine.next()
+    {
         match app.run(&id, params.clone()) {
             Ok(result) if writes_a_file(&id) && !waits_for_rebuild(&result) => say_after_rebuild(app, &id, &params, &result),
             Ok(_) => {}
-            Err(e) => app.set_status(crate::friendly_error(&id, &e), true),
+            Err(e) => {
+                app.set_status(crate::friendly_error(&id, &e), true);
+                crate::weld_wait::failed(app);
+            }
         }
     }
+    app.rebuild_queue.extend(mine);
+}
+
+/// Whether commands asked for during the active design's rebuild are still to run ([`run_after_rebuild`]).
+pub(crate) fn rebuild_pending(app: &SolveApp) -> bool {
+    let tab = app.docs.current_tab();
+    app.rebuild_queue.iter().any(|(t, _, _)| *t == tab)
 }
 
 /// A design just opened from a link is a clean copy under the link's name: its saved state is
@@ -3362,6 +3377,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.open_meshing_next = true;
                     crate::frame_watch::step(app, "before the open");
                     let tabs = app.docs.count();
+                    let cut_off = crate::documents::cuts_off_ok(app);
                     let pending_edit = !request.insert() && app.edit_in_place.pending_matches(&request.path);
                     if request.insert() {
                         let before = app.session.doc.clone();
@@ -3417,7 +3433,11 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         }
                         // Edit in place rejected the newly opened design (missing/replaced or broken
                         // configuration row) and closed its tab back to the assembly: keep that error status.
-                        if pending_edit && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path)) {
+                        // (one still pending waits for the part's weld beads, and the part stays open: W966)
+                        if pending_edit
+                            && !app.edit_in_place.pending_matches(&request.path)
+                            && !app.edit_in_place.active.as_ref().is_some_and(|c| crate::documents::same_path(&c.part, &request.path))
+                        {
                             app.open_meshing_next = false;
                             let err = app
                                 .edit_in_place
@@ -3500,7 +3520,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             } else {
                                 "file_load.opened"
                             };
-                            app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            // (an OK the new tab cut off was told, `switch`: that stays)
+                            if !cut_off || app.docs.count() == tabs {
+                                app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            }
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, true);
                             }

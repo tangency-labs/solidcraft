@@ -583,7 +583,7 @@ fn take_back(app: &mut SolveApp, k: &mut Ap) {
     let Some(preview) = k.live.take() else { return };
     let part = app.session.history_part();
     let next = app.session.undo.iter().rev().find(|step| step.part == part).map(|step| step.id);
-    if next != Some(preview) || app.run("edit.undo", json!({})).is_err() {
+    if next != Some(preview) || app.run_now("edit.undo", json!({})).is_err() {
         k.kept.push(preview);
     }
 }

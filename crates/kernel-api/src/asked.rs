@@ -193,6 +193,16 @@ pub fn noted(notes: Vec<crate::Note>) {
     }
 }
 
+/// `f` run as another attempt at the work under way. Where its outcome is `kept`, its notes stand in the
+/// place of all that were said before it ([`noted`]), of bodies nobody keeps; else its own are let go.
+pub fn instead<R>(f: impl FnOnce() -> R, kept: impl FnOnce(&R) -> bool) -> R {
+    let (made, said) = noting(f);
+    if let Some(before) = NOTES.with(|n| n.borrow().clone()).filter(|_| kept(&made)) {
+        *before.lock().unwrap_or_else(PoisonError::into_inner) = said;
+    }
+    made
+}
+
 /// `f` run where bodies of two kernels may meet in one operation, as the kernel of the work takes
 /// the other's in. Work on one kernel ([`WorkKernel::run`]) refuses that everywhere else. Each
 /// place that calls this is a crossing by design; it says there which bodies cross and why.
@@ -723,6 +733,22 @@ mod tests {
         assert_eq!(said, ["a", "b", "c", "d"].map(note));
         noted(vec![note("f")]);
         assert_eq!(noting(|| ()).1, []);
+    }
+
+    /// Of two attempts only the one that is kept says something about the result.
+    #[test]
+    fn an_attempt_that_is_kept_takes_the_notes_of_the_one_before() {
+        let note = |text: &str| crate::Note { text: text.into(), at: Vec::new() };
+        let after = |kept: bool| {
+            let work = || {
+                noted(vec![note("first")]);
+                instead(|| noted(vec![note("again")]), |()| kept);
+                noted(vec![note("after")]);
+            };
+            noting(work).1
+        };
+        assert_eq!(after(true), ["again", "after"].map(note));
+        assert_eq!(after(false), ["first", "after"].map(note));
     }
 
     /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,
