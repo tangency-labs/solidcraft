@@ -37,6 +37,9 @@ pub struct Draft {
     pub picked: Option<Sel>,
     /// The text as typed.
     pub text: String,
+    /// Part of the requirements (#36559): an instruction for whoever makes the part. Off for a
+    /// new note, which is personal.
+    pub requirement: bool,
     /// The colour its callout is filled with, when it has one.
     pub color: Option<NoteColor>,
     /// The colour the edited note had when the edit began: only a choice made since is sent.
@@ -84,14 +87,14 @@ pub(crate) fn start_at(app: &mut SolveApp, at: [f64; 3]) {
 /// Edit a note's text and colour in place, in the box at its callout (a double-click on it, or Edit Note).
 pub(crate) fn edit(app: &mut SolveApp, note: ObjectId) {
     let Some(n) = app.session.doc.notes.iter().find(|n| n.id == note) else { return };
-    let (anchor, text, color) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone(), n.color);
+    let (anchor, text, color, requirement) = ([n.anchor.x, n.anchor.y, n.anchor.z], n.text.clone(), n.color, n.requirement);
     select(app, Some(note));
     app.start(ADD);
     if let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::Note(_))) {
-        // The point stays where it is: only the text and the colour are edited.
+        // The point stays where it is: only the text, the colour and the requirement switch are edited.
         d.inputs.clear();
         d.active = 0;
-        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, color, color_before: color });
+        d.kind = Kind::Note(Draft { note: Some(note), anchor: Some(anchor), picked: None, text, color, color_before: color, requirement });
     }
 }
 
@@ -146,7 +149,7 @@ pub(crate) fn picked(d: &mut crate::dialogs::Dialog, hit: &Hit) {
     }
 }
 
-/// The tool's panel: what to do next, and the note's colour.
+/// The tool's panel: what to do next, the note's colour, and whether it is part of the requirements.
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Draft, inputs: &[SelInput]) -> bool {
     let hint = if k.note.is_none() && anchor(app, k, inputs).is_none() { tr!(app, "ui.note_pick_hint") } else { tr!(app, "ui.note_type_hint") };
     let label = |c: NoteColor| match c {
@@ -163,13 +166,16 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Draft, inputs: &[S
     host.show([
         Field::hint("note_hint", hint),
         Field::choice("note_color", tr!(app, "ui.note_color"), &mut chosen, &labels).with_help(tr!(app, "ui.note_color_tip")),
+        Field::toggle("note_requirement", tr!(app, "ui.note_requirement"), &mut k.requirement)
+            .with_help(tr!(app, "ui.note_requirement_tip"))
+            .target("dialog:note_requirement"),
     ]);
     k.color = chosen.checked_sub(1).and_then(|i| NoteColor::ALL.get(i)).copied();
     false
 }
 
-/// The command OK runs: `note.add` at the anchor, or `note.update` with the new
-/// text and, when it was changed, the colour.
+/// The command OK runs: `note.add` at the anchor, or `note.update` with the new text and, when
+/// they were changed, the colour and the requirement flag.
 pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(String, Value)>, String> {
     let text = k.text.trim();
     if let Some(note) = k.note {
@@ -179,6 +185,9 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
         let mut params = json!({"note": note, "text": text});
         if k.color != k.color_before {
             params["color"] = json!(k.color.map_or("default", NoteColor::name));
+        }
+        if app.session.doc.notes.iter().any(|n| n.id == note && n.requirement != k.requirement) {
+            params["requirement"] = json!(k.requirement);
         }
         return Ok(vec![("note.update".into(), params)]);
     }
@@ -190,6 +199,9 @@ pub fn commands(app: &SolveApp, k: &Draft, inputs: &[SelInput]) -> Result<Vec<(S
     // In Annotate mode, the note lies on the mode's plane, and is its component's.
     if let Some(plane) = app.session.annotation_plane_active() {
         params["plane"] = json!(plane);
+    }
+    if k.requirement {
+        params["requirement"] = json!(true);
     }
     if let Some(color) = k.color {
         params["color"] = json!(color.name());

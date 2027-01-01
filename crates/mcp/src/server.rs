@@ -900,6 +900,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel = flag;
+    }
+
     fn holds_work(&mut self) -> bool {
         self.backend.holds_work()
     }

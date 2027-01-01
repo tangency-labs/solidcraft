@@ -58,6 +58,15 @@ macro_rules! unpaged_preferences {
             /// shows or resets it. Values already placed, and a value dragged afterwards, stay where they
             /// are. Off (the default): the value goes where the pointer is, as before.
             dimension_values_centred: bool = false;
+            /// A driven (reference) dimension the Dimension tool places gets the readable name the name prompt
+            /// suggests (`sketch1_length`) as its read-only parameter, and a click on one without a name while a
+            /// value is typed names it without asking (#37434). A mode of the Dimension tool, set in the Sketch
+            /// Palette while it runs and kept; no Preferences page shows or resets it. Off (the default): a driven
+            /// dimension has no name until it is given one.
+            driven_dimension_auto_names: bool = false;
+            /// With `driven_dimension_auto_names`: the name starts with `sketch_`, unless it starts with `sketch`
+            /// already, as one made in Sketch1 does. Set below it in the Sketch Palette. Off by default.
+            driven_dimension_name_prefix: bool = false;
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
@@ -189,6 +198,9 @@ macro_rules! unpaged_preferences {
             /// Save as mesh: the last quality (`standard`, `fine` or `finest`, #4747; `custom` uses
             /// `save_mesh_tolerance`, #11654).
             save_mesh_quality: String = "standard".into();
+            /// Save as mesh: whether the last file had its parts laid out side by side (#36380). A choice of that
+            /// window, kept for its next opening; no Preferences page shows it.
+            save_mesh_side_by_side: bool = false;
             /// Save as mesh: the Custom quality's last tolerance, in mm (#11654).
             save_mesh_tolerance: f64 = crate::dialogs_save_mesh::START_TOLERANCE;
             /// Send to App: the last app used (an app target's id).
@@ -210,6 +222,11 @@ macro_rules! unpaged_preferences {
             /// the arc's centre. Off (the default): the tool is as it always was, its point snaps on the curve and
             /// shows only the pointer's coordinates.
             sketch_arc_tangent_snap: bool = false;
+            /// The open sketch's degrees of freedom, in the Sketch Palette, the status bar and the Sketch
+            /// Report, leave out those that move construction geometry only (#28954). Set in the Sketch
+            /// Palette and kept for the next sketch; no Preferences page shows or resets it. Off (the
+            /// default): they count everything the constraints leave free.
+            sketch_dof_without_construction: bool = false;
             /// A new sketch starts with its Sketch Grid off (#28838): the choice made last in an open sketch,
             /// in the Sketch Palette or with the Display menu's Grid. Each sketch saves its own option, so one
             /// that is already there keeps it; no Preferences page shows or resets this. Off (the default): a
