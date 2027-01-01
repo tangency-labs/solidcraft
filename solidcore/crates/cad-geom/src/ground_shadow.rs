@@ -3,13 +3,15 @@
 //! Every body has an ellipse of its own, darkest in the middle, and where ellipses overlap the
 //! darkest one counts. So a body that moves changes only its own share of the picture, and two
 //! that pass each other never change from one wide shadow into two small ones. A body over or
-//! under a larger one has no shadow of its own there: it fades in as it comes out from it.
+//! under a larger one, whose ellipse lies well within the larger one's, has no shadow of its own:
+//! it fades in as it or its ellipse comes out.
 //!
 //! Many bodies apart ([`MOST`]) would take too many ellipses. They are drawn in groups of bodies
 //! near each other instead, and a group of groups fades in while its parts fade out.
 //!
 //! Everything here is a continuous function of the boxes, whatever their order: a small step of a
-//! body is a small change of the picture.
+//! body is a small change of the picture. So where ellipses overlap each draws its part of the
+//! darkness there, and none is drawn as what another one left.
 
 use crate::det::DetMath as _;
 use crate::values::Aabb3;
@@ -20,6 +22,24 @@ pub const MOST: usize = 64;
 
 /// Past [`MOST`], how many more it takes until the coarser shadow has replaced the finer one.
 const CROWDING: f64 = 8.0;
+
+/// The most ellipses kept, however faint: as many as it takes until the coarser shadow is all
+/// there. The same number of bodies, the largest, are looked at for covering another one.
+const KEPT: usize = MOST + 8;
+
+/// How faint the faintest of more than [`KEPT`] ellipses must be for the coarser shadow not to
+/// have replaced them all.
+const FAINT: f64 = 0.25;
+
+/// The most pairs of ellipses that overlap, each of them drawn with a look at all the others over
+/// it. Beyond, the coarser shadow replaces them over the next quarter as many.
+const PAIRS: f64 = 400.0;
+
+/// How much smaller ellipses are from one [`Class`] to the next.
+const FINER: f64 = 1.5;
+
+/// How near the rim of a larger ellipse, 1 being on it, a covered one comes until it fades in.
+const WITHIN: f64 = 0.75;
 
 /// The gap over which two groups blend into one, and how far a body comes out from a larger one
 /// until its own shadow is there, as a share of their mean side.
@@ -81,22 +101,35 @@ impl Ellipse {
         })
     }
 
-    /// How dark it is at `p`.
-    fn depth(&self, [x, y]: [f64; 2]) -> f64 {
-        let ([cx, cy], [rx, ry]) = (self.centre, self.radii);
-        let (u, v) = ((x - cx) / rx, (y - cy) / ry);
-        let r = (u * u + v * v).sqrt();
-        let ring = RINGS.iter().find(|[_, (r1, _)]| r < *r1);
-        let depth = ring.map_or(0.0, |[(r0, d0), (r1, d1)]| {
-            d0 + (d1 - d0) * (r - r0) / (r1 - r0)
-        });
-        self.share * depth
+    /// They are the same but for rounding.
+    fn same(&self, other: &Ellipse) -> bool {
+        let values = |e: &Ellipse| {
+            let ([x, y], [rx, ry]) = (e.centre, e.radii);
+            [x, y, rx, ry]
+        };
+        let [_, _, rx, ry] = values(self);
+        let mut pairs = values(self).into_iter().zip(values(other));
+        (self.share - other.share).abs() <= 1e-9
+            && pairs.all(|(a, b)| (a - b).abs() <= 1e-9 * (rx + ry))
     }
 
-    fn meets(&self, other: &Ellipse) -> bool {
+    /// How far they overlap: 0 when the boxes round them meet at most, 1 from a tenth of the way
+    /// to one middle lying on the other.
+    fn overlap(&self, other: &Ellipse) -> f64 {
         let ([ax, ay], [arx, ary]) = (self.centre, self.radii);
         let ([bx, by], [brx, bry]) = (other.centre, other.radii);
-        (ax - bx).abs() < arx + brx && (ay - by).abs() < ary + bry
+        let apart = ((ax - bx).abs() / (arx + brx)).max((ay - by).abs() / (ary + bry));
+        ((1.0 - apart) * 10.0).clamp(0.0, 1.0)
+    }
+
+    /// How far it lies within `by`: 1 well within, 0 as soon as it could reach over the rim. So
+    /// what it darkens beyond `by` is never left out.
+    fn within(&self, by: &Ellipse) -> f64 {
+        let ([x, y], [rx, ry]) = (self.centre, self.radii);
+        let ([bx, by_], [brx, bry]) = (by.centre, by.radii);
+        let (u, v) = ((x - bx) / brx, (y - by_) / bry);
+        let reach = (u * u + v * v).sqrt() + (rx / brx).max(ry / bry);
+        1.0 - eased((reach - WITHIN) / (1.0 - WITHIN))
     }
 
     /// Its triangles, each ring in `parts`. `opacity` is asked for a place and how dark the
@@ -143,6 +176,128 @@ impl Ellipse {
     }
 }
 
+/// Which ellipses are drawn before others: those of a lower class, each class [`FINER`] times
+/// finer than the one before. An ellipse between two classes belongs to both, `first` of it to
+/// `class` and the rest to the next. So where a small one lies over a large one, its own fine
+/// triangles draw what it is darker, and growing past each other two change places bit by bit.
+#[derive(Clone, Copy, Debug)]
+struct Class {
+    class: f64,
+    first: f64,
+}
+
+impl Class {
+    fn of(e: &Ellipse) -> Class {
+        let [rx, ry] = e.radii;
+        let at = -0.5 * (rx.det_ln() + ry.det_ln()) / FINER.det_ln();
+        let class = at.floor();
+        Class {
+            class,
+            first: 1.0 - eased(at - class),
+        }
+    }
+
+    /// How much of it belongs to `class`.
+    fn part(&self, class: f64) -> f64 {
+        self.reached(class) - self.reached(class - 1.0)
+    }
+
+    /// How much of it belongs to `class` and those before.
+    fn reached(&self, class: f64) -> f64 {
+        if class < self.class {
+            0.0
+        } else if class > self.class {
+            1.0
+        } else {
+            self.first
+        }
+    }
+}
+
+/// An ellipse among those it overlaps. Of the darkest depth at a place each class draws what the
+/// classes before have left, and each ellipse of a class the part its own depth is of them all.
+/// One over the other, in any order, they let as much light through as the darkest alone.
+struct Overlap {
+    /// Of the ellipse: how much of it belongs to its class and the next.
+    parts: [f64; 2],
+    others: Vec<Other>,
+}
+
+struct Other {
+    centre: [f64; 2],
+    /// One over its radii.
+    per: [f64; 2],
+    share: f64,
+    /// How much of it belongs to the class before the first ellipse's and those before that, and
+    /// so for that class and the next.
+    reached: [f64; 3],
+    /// How much of it belongs to the first ellipse's class and the next.
+    parts: [f64; 2],
+}
+
+impl Other {
+    /// How dark it is at `p`: between the [`DEPTHS`] it gets lighter the faster the farther out,
+    /// so it is the least of what the lines through each two of them give.
+    fn depth(&self, [x, y]: [f64; 2]) -> f64 {
+        let ([cx, cy], [px, py]) = (self.centre, self.per);
+        let (u, v) = ((x - cx) * px, (y - cy) * py);
+        let r = (u * u + v * v).sqrt();
+        let line = |[(r0, d0), (r1, d1)]: [(f64, f64); 2]| d0 + (d1 - d0) / (r1 - r0) * (r - r0);
+        let depth = RINGS.iter().map(|ring| line(*ring)).fold(1.0, f64::min);
+        self.share * depth.max(0.0)
+    }
+}
+
+impl Overlap {
+    fn new<'a>(e: &Ellipse, others: impl Iterator<Item = &'a Ellipse>) -> Overlap {
+        let own = Class::of(e);
+        let other = |o: &Ellipse| {
+            let (at, k) = (Class::of(o), own.class);
+            Other {
+                centre: o.centre,
+                per: o.radii.map(f64::recip),
+                share: o.share,
+                reached: [at.reached(k - 1.0), at.reached(k), at.reached(k + 1.0)],
+                parts: [at.part(k), at.part(k + 1.0)],
+            }
+        };
+        Overlap {
+            parts: [own.first, 1.0 - own.first],
+            others: others.map(other).collect(),
+        }
+    }
+
+    /// How opaque the ellipse is drawn at `p`, where it has the depth `depth` and the darkest
+    /// place of all is `dark`.
+    fn opacity(&self, p: [f64; 2], depth: f64, dark: f64) -> f64 {
+        let [first, next] = self.parts.map(|part| part * depth);
+        let (mut before, mut with, mut after) = (0.0_f64, first, depth);
+        let (mut all_first, mut all_next) = (first, next);
+        for o in &self.others {
+            let there = o.depth(p);
+            if there > 0.0 {
+                let ([r0, r1, r2], [p1, p2]) = (o.reached, o.parts);
+                before = before.max(there * r0);
+                with = with.max(there * r1);
+                after = after.max(there * r2);
+                all_first += there * p1;
+                all_next += there * p2;
+            }
+        }
+        let own = |own: f64, all: f64| if own < all { own / all } else { 1.0 };
+        let (first, next) = (own(first, all_first), own(next, all_next));
+        let clear = [before, with, after].map(|depth| 1.0 - dark * depth);
+        // What light each class lets through of what came to it, and the ellipse of that.
+        let light = if first >= 1.0 && next >= 1.0 {
+            clear[2] / clear[0]
+        } else {
+            let [l0, l1, l2] = clear.map(f64::det_ln);
+            ((l1 - l0) * first + (l2 - l1) * next).det_exp()
+        };
+        (1.0 - light).clamp(0.0, 1.0)
+    }
+}
+
 /// Each corner of a closed ring with the next.
 fn sides(ring: &[Corner]) -> impl Iterator<Item = (Corner, Corner)> + '_ {
     let next = ring.iter().cycle().skip(1);
@@ -164,18 +319,20 @@ pub fn triangles(boxes: &[Aabb3], dark: f64) -> Vec<[Corner; 3]> {
         .map(|a| [a.det_cos(), a.det_sin()])
         .collect();
     let sound: Vec<Aabb3> = boxes.iter().filter(|b| !b.is_empty()).copied().collect();
-    let (own, crowd) = bodies(&sound);
+    let (mut own, crowd) = bodies(&sound);
+    // (bodies on top of each other, each as large as the other, draw one for them all)
+    own.dedup_by(|b, a| b.same(a));
     let mut out = Vec::new();
     if crowd < 1.0 {
         for (i, e) in own.iter().enumerate() {
-            // Drawn over the larger ones, it adds what is missing to the darkest of them all.
-            let under: Vec<&Ellipse> = own.iter().take(i).filter(|o| o.meets(e)).collect();
-            let opacity = |p: [f64; 2], depth: f64| {
-                let there = under.iter().map(|o| o.depth(p)).fold(0.0, f64::max);
-                let more = (dark * (depth - there)).max(0.0) / (1.0 - dark * there);
-                part_of(more, 1.0 - crowd)
-            };
-            let parts = if under.is_empty() { 1 } else { 2 };
+            let others = own
+                .iter()
+                .enumerate()
+                .filter(|(k, o)| *k != i && o.overlap(e) > 0.0);
+            let over = Overlap::new(e, others.map(|(_, o)| o));
+            let opacity =
+                |p: [f64; 2], depth: f64| part_of(over.opacity(p, depth, dark), 1.0 - crowd);
+            let parts = if over.others.is_empty() { 1 } else { 2 };
             e.triangles(&turns, parts, opacity, &mut out);
         }
     }
@@ -216,32 +373,83 @@ fn crowding(count: f64) -> f64 {
     ((count - MOST as f64) / CROWDING).clamp(0.0, 1.0)
 }
 
-/// The ellipse of each body that has one, the largest first, and how far there are too many.
+/// The ellipse of each body that has one, the largest first, at most [`KEPT`], and how far there
+/// are too many.
 fn bodies(boxes: &[Aabb3]) -> (Vec<Ellipse>, f64) {
     let mut order: Vec<&Aabb3> = boxes.iter().collect();
-    let place = |b: &Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y];
+    let place = |b: &Aabb3| {
+        let height = b.max.z - b.min.z;
+        [b.min.x, b.min.y, b.max.x, b.max.y, height, b.min.z]
+    };
     order.sort_by(|a, b| {
         let places = place(a).into_iter().zip(place(b));
         let first = side(b).total_cmp(&side(a));
         places.fold(first, |o, (p, q)| o.then(p.total_cmp(&q)))
     });
-    let mut kept: Vec<(&Aabb3, Ellipse)> = Vec::new();
+    // The largest cover others, less the nearer they are in size to the first that does not.
+    let least = order.get(KEPT).map_or(0.0, |b| side(b));
+    let covers = |b: &Aabb3| {
+        if least > 0.0 {
+            eased((side(b) / least - 1.0) / BLEND)
+        } else {
+            1.0
+        }
+    };
+    let whole = |b: &Aabb3| Some((covers(b), *b, Ellipse::under(b, 1.0)?));
+    let large: Vec<_> = order.iter().take(KEPT).filter_map(|b| whole(b)).collect();
+    let mut kept: Vec<Ellipse> = Vec::new();
     let mut count = 0.0;
     for b in order {
-        let covered = kept.iter().map(|(o, _)| covered(b, o)).fold(0.0, f64::max);
-        if covered >= 1.0 {
-            continue;
-        }
-        let Some(e) = Ellipse::under(b, 1.0 - covered) else {
+        let Some(mut e) = Ellipse::under(b, 1.0) else {
             continue;
         };
-        kept.push((b, e));
-        count += e.share;
+        let larger = large.iter().take_while(|(_, by, _)| side(by) > side(b));
+        for (covers, by, ellipse) in larger {
+            e.share = e
+                .share
+                .min(1.0 - covers * covered(b, by) * e.within(ellipse));
+            if e.share <= 0.0 {
+                break;
+            }
+        }
+        if e.share > 0.0 {
+            count += e.share;
+            kept.push(e);
+        }
         if crowding(count) >= 1.0 {
             break;
         }
     }
-    (kept.into_iter().map(|(_, e)| e).collect(), crowding(count))
+    let crowd = crowding(count).max(faintest(&mut kept) / FAINT);
+    let crowd = crowd.max((overlaps(&kept) - PAIRS) / (PAIRS * BLEND));
+    (kept, crowd.clamp(0.0, 1.0))
+}
+
+/// How many pairs of ellipses overlap, those that do so a little or are faint only in part.
+fn overlaps(kept: &[Ellipse]) -> f64 {
+    let there = |e: &Ellipse| (e.share / FAINT).min(1.0);
+    let mut pairs = 0.0;
+    for (i, a) in kept.iter().enumerate() {
+        let after = kept.iter().skip(i + 1);
+        pairs += there(a) * after.map(|b| there(b) * a.overlap(b)).sum::<f64>();
+    }
+    pairs
+}
+
+/// Keeps the [`KEPT`] ellipses with the largest shares, each less the largest share of those left
+/// out, which is given back: one that comes in or goes out has no share then.
+fn faintest(kept: &mut Vec<Ellipse>) -> f64 {
+    if kept.len() <= KEPT {
+        return 0.0;
+    }
+    let mut shares: Vec<f64> = kept.iter().map(|e| e.share).collect();
+    shares.sort_unstable_by(|a, b| b.total_cmp(a));
+    let out = shares.get(KEPT).copied().unwrap_or(0.0);
+    for e in kept.iter_mut() {
+        e.share -= out;
+    }
+    kept.retain(|e| e.share > 0.0);
+    out
 }
 
 /// How far the body in `b` is within the larger one in `by`, seen from above: 1 all within.
@@ -537,16 +745,16 @@ mod tests {
         }
     }
 
-    /// Bodies within a larger one's outline take no ellipse, and however many there are the shadow
-    /// stays small; the order they come in makes no difference.
+    /// Bodies well within a larger one's outline take no ellipse, and however many there are the
+    /// shadow stays small; the order they come in makes no difference.
     #[test]
     fn the_shadow_stays_small_and_does_not_depend_on_the_order() {
         let housing = block(0.0, 0.0, [200.0, 100.0, 50.0]);
         let mut boxes = vec![housing];
         boxes.extend((0..300).map(|k| {
             block(
-                f64::from(k % 20) * 9.0 - 86.0,
-                f64::from(k / 20) * 6.0 - 42.0,
+                f64::from(k % 20) * 6.0 - 57.0,
+                f64::from(k / 20) * 4.0 - 28.0,
                 [5.0; 3],
             )
         }));
@@ -568,6 +776,123 @@ mod tests {
         let mut turned = some.clone();
         turned.reverse();
         assert_eq!(triangles(&some, DARK), triangles(&turned, DARK));
+    }
+
+    /// The darkness of the darkest of the bodies' ellipses, each alone.
+    fn darkest(boxes: &[Aabb3], reach: f64) -> Vec<f64> {
+        let alone: Vec<_> = boxes.iter().map(|b| picture(&[*b], reach)).collect();
+        (0..625)
+            .map(|k| alone.iter().map(|a| a[k]).fold(0.0, f64::max))
+            .collect()
+    }
+
+    /// Bodies that become larger than each other, and bodies as large as each other in any order.
+    #[test]
+    fn which_of_two_bodies_is_larger_makes_no_jump() {
+        for (a, b) in [
+            ([40.0, 40.0, 1.0], [40.0, 40.0, 100.0]),
+            ([40.0, 20.0, 1.0], [20.0, 40.0, 60.0]),
+            ([60.0, 8.0, 8.0], [34.0, 34.0, 10.0]),
+        ] {
+            for x in [0.0, 9.0] {
+                let boxes = |more: f64| {
+                    vec![
+                        block(0.0, 0.0, a),
+                        block(x, 2.0, [b[0] + more, b[1] + more, b[2]]),
+                    ]
+                };
+                let (less, more) = (picture(&boxes(-1e-7), 60.0), picture(&boxes(1e-7), 60.0));
+                let jump = change(&less, &more);
+                assert!(jump < 1e-4, "{a:?} {b:?} at {x}: {jump}");
+                let off = change(&less, &darkest(&boxes(-1e-7), 60.0));
+
+                assert!(off < 0.06, "{a:?} {b:?} at {x}: {off} off the darker");
+                let mut turned = boxes(0.0);
+                turned.reverse();
+                assert_eq!(triangles(&boxes(0.0), DARK), triangles(&turned, DARK));
+            }
+        }
+    }
+
+    /// Equal bodies on top of each other have one ellipse, and pushing one aside makes no jump.
+    #[test]
+    fn a_stack_has_the_shadow_of_one_body() {
+        let stack = |aside: f64| -> Vec<Aabb3> {
+            let plate = |k: u32| {
+                let b = block(f64::from(k % 2) * aside, 0.0, [50.0, 30.0, 0.7]);
+                let up = Vec3::new(0.0, 0.0, f64::from(k) * 0.7);
+                Aabb3 {
+                    min: b.min + up,
+                    max: b.max + up,
+                }
+            };
+            (0..20).map(plate).collect()
+        };
+        let one = triangles(&[block(0.0, 0.0, [50.0, 30.0, 0.7])], DARK);
+        assert_eq!(triangles(&stack(0.0), DARK).len(), one.len());
+        let jump = change(&picture(&stack(0.0), 40.0), &picture(&stack(1e-6), 40.0));
+        assert!(jump < 0.012, "{jump}");
+    }
+
+    /// A tall body on a low larger one throws its shadow beyond the larger one's.
+    #[test]
+    fn a_larger_body_takes_no_shadow_from_beyond_its_own() {
+        let low = block(0.0, 0.0, [60.0, 40.0, 10.0]);
+        for (size, at) in [([20.0, 20.0, 300.0], 0.0), ([20.0, 20.0, 60.0], 18.0)] {
+            let tall = block(at, 0.0, size);
+            let (alone, both) = (picture(&[tall], 80.0), picture(&[low, tall], 80.0));
+            let lost = alone.iter().zip(&both).map(|(a, b)| a - b);
+            let lost = lost.fold(0.0, f64::max);
+            assert!(lost < 0.03, "{size:?}: {lost}");
+        }
+        let tall = block(0.0, 0.0, [20.0, 20.0, 300.0]);
+        let seen = seen(&triangles(&[low, tall], DARK), [43.1, 0.123]);
+        assert!((seen - 0.277).abs() < 0.01, "{seen}");
+        // A screw well within the plate it is in has none of its own.
+        let screw = block(4.0, 3.0, [5.0, 5.0, 12.0]);
+        assert_eq!(triangles(&[low, screw], DARK), triangles(&[low], DARK));
+    }
+
+    /// However many bodies have a faint ellipse, few are kept, and they give way to the coarser
+    /// shadow bit by bit.
+    #[test]
+    fn many_faint_ellipses_are_few_and_show_no_jump() {
+        let boxes = |t: f64, count: u32| {
+            let mut all = vec![block(0.0, 0.0, [100.0, 100.0, 5.0])];
+            all.extend((0..count).map(|k| {
+                let side = 78.0 + t * 2.0 + f64::from(k % 7) * 0.1;
+                block(f64::from(k) * 0.01, 0.0, [side, side, 5.0])
+            }));
+            all
+        };
+        for count in [71, 72, 73, 200, 1000] {
+            for t in 0..12 {
+                let (own, _) = bodies(&boxes(f64::from(t), count));
+                assert!(own.len() <= KEPT, "{count} bodies at {t}: {}", own.len());
+            }
+        }
+        let most = jump(11, 80.0, |t| boxes(t, 90));
+        assert!(most < 0.012, "{most}");
+    }
+
+    /// Bodies that close in until they all lie over each other go over to the coarser shadow before
+    /// too many pairs are to be looked at, bit by bit.
+    #[test]
+    fn many_bodies_over_each_other_show_no_jump() {
+        let boxes = |t: f64| {
+            let out = 1.2 - t * 0.1;
+            let at = |k: u32| (f64::from(k % 7) - 3.0, f64::from(k / 7) - 3.0);
+            let body = |k: u32| block(at(k).0 * 30.0 * out, at(k).1 * 30.0 * out, [30.0; 3]);
+            (0..49).map(body).collect::<Vec<_>>()
+        };
+        let crowd: Vec<f64> = (0..=12).map(|t| bodies(&boxes(f64::from(t))).1).collect();
+        assert!(crowd[0] == 0.0 && crowd[12] == 1.0, "{crowd:?}");
+        for t in 0..=120 {
+            let (kept, crowd) = bodies(&boxes(f64::from(t) * 0.1));
+            assert!(crowd >= 1.0 || overlaps(&kept) < PAIRS * 1.25);
+        }
+        let most = jump(12, 140.0, boxes);
+        assert!(most < 0.012, "{most}");
     }
 
     #[test]

@@ -30,7 +30,7 @@ struct Rest {
     design: u64,
     up: UpAxis,
     follows_model: bool,
-    level: f64,
+    height: f64,
 }
 
 /// Something the view shows is on the move: dragged by a joint, a triad or by itself, shown where
@@ -43,20 +43,24 @@ pub(super) fn moving(app: &SolveApp) -> bool {
         || crate::occurrence_rotate::active(app)
 }
 
-/// The height the ground lies at under bodies down to `lowest` (in the camera's Z-up frame): the
-/// origin's for raised bodies unless the ground follows the model. While something moves it stays
-/// where it was before.
-pub(super) fn level(app: &SolveApp, lowest: f64) -> f64 {
+/// The height of the ground under bodies with the box `bounds` (in the camera's Z-up frame): a
+/// little under the lowest, or under the origin for raised ones unless the ground follows the
+/// model. While something moves all of it stays as it was before, the little gap too, which grows
+/// with the box round the bodies.
+pub(super) fn height(app: &SolveApp, bounds: Aabb3) -> f64 {
     let follows_model = app.preferences.ground_shadow_follows_model;
-    let level = if follows_model { lowest } else { lowest.min(0.0) };
-    let Ok(mut rest) = app.viewport.ground.rest.lock() else { return level };
+    // Raised bodies cast onto the origin. Keep the plane below lower bodies, and
+    // retain the former floating ground when requested.
+    let level = if follows_model { bounds.min.z } else { bounds.min.z.min(0.0) };
+    let height = level - 1e-3 * (1.0 + bounds.diagonal());
+    let Ok(mut rest) = app.viewport.ground.rest.lock() else { return height };
     let (design, up) = (app.session.uid, app.cam.up);
     if moving(app) {
         let same = |r: &&Rest| r.design == design && r.up == up && r.follows_model == follows_model;
-        return rest.as_ref().filter(same).map_or(level, |r| r.level);
+        return rest.as_ref().filter(same).map_or(height, |r| r.height);
     }
-    *rest = lowest.is_finite().then_some(Rest { design, up, follows_model, level });
-    level
+    *rest = height.is_finite().then_some(Rest { design, up, follows_model, height });
+    height
 }
 
 /// The view shows no ground, so the height it had says nothing any more.
@@ -117,6 +121,11 @@ impl MovedBody {
     /// Its box is that of its outline, for want of a mesh at the quality it is drawn at.
     pub(super) fn cold(&self) -> bool {
         self.points.is_none()
+    }
+
+    #[cfg(test)]
+    pub(super) fn forget_mesh(&mut self) {
+        self.points = None;
     }
 
     /// Takes its points from the mesh [`super::body_bounds`] measures it by, when that is made; one

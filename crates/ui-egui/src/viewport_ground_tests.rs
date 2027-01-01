@@ -226,19 +226,37 @@ fn corners(app: &SolveApp, bytes: &[u8]) -> Vec<Vec3> {
     bytes.as_chunks::<{ crate::gpu::TRI_SIZE }>().0.iter().map(point).collect()
 }
 
+/// The ground the ambient occlusion darkens in the next frame: the frame's own before the one of
+/// the scene the renderer was handed last. Without a GPU none is handed over, and one is built.
+fn darkened_ground(app: &SolveApp) -> solidcraft_viewport_gpu::view::GroundAo {
+    let handed = || {
+        if app.viewport.gpu.is_none() {
+            return build_scene(app).ground_ao;
+        }
+        app.viewport.last_scene.lock().unwrap().as_ref().expect("a scene was handed over").ground_ao
+    };
+    joint_motions::ground(app).or_else(|| ground::settled(app)).or_else(handed).unwrap()
+}
+
 /// The height of the shadow, which the ground the ambient occlusion darkens must share.
 fn shown_ground(app: &SolveApp) -> f64 {
     let shadow = shadow_corners(app)[0].z;
-    let ao = joint_motions::ground(app).or_else(|| ground::settled(app)).or_else(|| build_scene(app).ground_ao).unwrap();
-    let darkened = corners(app, &ao.vertices(None))[0].z;
-    // (the gap between a ground and its bodies grows with them, a preview's only for its shadow)
-    assert!((shadow - darkened).abs() < 0.01, "one ground for the shadow at {shadow} and the ambient occlusion at {darkened}");
+    let darkened = corners(app, &darkened_ground(app).vertices(None))[0].z;
+    assert!((shadow - darkened).abs() < HELD, "one ground for the shadow at {shadow} and the ambient occlusion at {darkened}");
     shadow
 }
 
-/// The largest body's ellipse: its 48 segments of five triangles come first.
+/// The 48 corners of the outline of the ellipse under the base.
 fn base_shadow(app: &SolveApp) -> Vec<Vec3> {
-    shadow_corners(app).into_iter().take(48 * 5 * 3).collect()
+    let drawn = shadow_corners(app);
+    let [rx, ry] = cad_geom::ground_shadow::radii(&solidcraft_engine::geom::Aabb3 { min: Vec3::ZERO, max: Vec3::new(60.0, 40.0, 10.0) });
+    let corner = |k: u32| {
+        let turn = f64::from(k) * std::f64::consts::TAU / 48.0;
+        let (x, y) = (30.0 + rx * turn.det_cos(), 20.0 + ry * turn.det_sin());
+        let there = drawn.iter().find(|p| (p.x - x).abs().max((p.y - y).abs()) < HELD);
+        *there.unwrap_or_else(|| panic!("the base's ellipse goes through {x}, {y}"))
+    };
+    (0..48).map(corner).collect()
 }
 
 fn assert_same(a: &[Vec3], b: &[Vec3], within: f64, what: &str) {
@@ -247,9 +265,11 @@ fn assert_same(a: &[Vec3], b: &[Vec3], within: f64, what: &str) {
     assert!(off < within, "{what}: {off} mm apart");
 }
 
-/// A micrometre a millimetre of the model's diagonal lies between it and its ground, and the
-/// diagonal changes as the arm turns.
+/// A micrometre a millimetre of the model's diagonal lies between it and its ground.
 const GROUND_GAP: f64 = 0.2;
+
+/// What the ground and a shadow that stay may move: the rounding of the corners.
+const HELD: f64 = 1e-4;
 
 /// #46160: an arm dragged about its joint swings under the ground and up again. The base's shadow
 /// stays as it was, the arm's is the one the same pose has at rest, and only letting go of an arm
@@ -267,8 +287,8 @@ fn the_ground_stays_while_a_joint_drag_swings_a_part_under_it() {
             pointer(&mut h, arm_end(degrees), None);
             assert_eq!(joint_motions::ground(&h.app).is_some(), gpu, "{what}: drawn moved on the GPU");
             let ground = shown_ground(&h.app);
-            assert!((ground - rest).abs() < GROUND_GAP, "{what}: the ground at {ground}, not {rest}, at {degrees} degrees");
-            assert_same(&base_shadow(&h.app), &base, GROUND_GAP, &format!("{what}: the base's shadow at {degrees} degrees"));
+            assert!((ground - rest).abs() < HELD, "{what}: the ground at {ground}, not {rest}, at {degrees} degrees");
+            assert_same(&base_shadow(&h.app), &base, HELD, &format!("{what}: the base's shadow at {degrees} degrees"));
         }
         let_go(&mut h, arm_end(60.0));
         let (low, lowest) = (shown_ground(&h.app), 28.0 - 56.0 * 60f64.to_radians().det_sin() - 4.0 * 60f64.to_radians().det_cos());
@@ -279,7 +299,7 @@ fn the_ground_stays_while_a_joint_drag_swings_a_part_under_it() {
         pointer(&mut h, arm_end(60.0), Some(true));
         pointer(&mut h, arm_end(0.0), None);
         let ground = shown_ground(&h.app);
-        assert!((ground - low).abs() < GROUND_GAP, "{what}: the ground stays while the arm comes up: {ground}, not {low}");
+        assert!((ground - low).abs() < HELD, "{what}: the ground stays while the arm comes up: {ground}, not {low}");
         let dragged = shadow_corners(&h.app);
         let_go(&mut h, arm_end(0.0));
         let ground = shown_ground(&h.app);
@@ -287,6 +307,68 @@ fn the_ground_stays_while_a_joint_drag_swings_a_part_under_it() {
         let flat = |c: Vec<Vec3>| -> Vec<Vec3> { c.into_iter().map(|p| Vec3::new(p.x, p.y, 0.0)).collect() };
         assert_same(&flat(dragged), &flat(shadow_corners(&h.app)), 0.01, &format!("{what}: letting go changes the height alone"));
     }
+}
+
+/// The whole height of the ground stays, its little gap too, however far a part goes: 1 m along
+/// the ground, which makes that gap a millimetre wider once it is let go.
+#[test]
+fn the_ground_stays_under_a_part_dragged_far_along_it() {
+    use crate::prefs::GroundShadowStyle::{Ellipse, Projected};
+    for (gpu, style) in [(true, Ellipse), (false, Ellipse), (true, Projected)] {
+        let mut h = base_and_arm(false, gpu, style);
+        h.app.cam.distance = 4000.0;
+        h.frames(2);
+        let (base, rest) = (base_shadow(&h.app), shown_ground(&h.app));
+        let from = arm_end(0.0);
+        pointer(&mut h, from, Some(true));
+        for along in [200.0, 1000.0] {
+            pointer(&mut h, from + Vec3::new(along, 0.0, 0.0), None);
+            assert!(crate::occurrence_drag::active(&h.app), "the loose arm is dragged");
+            let ground = shown_ground(&h.app);
+            assert!((ground - rest).abs() < HELD, "gpu {gpu}, {style:?}: {ground}, not {rest}, {along} mm along");
+            assert_same(&base_shadow(&h.app), &base, HELD, "the base's shadow");
+        }
+        let_go(&mut h, from + Vec3::new(1000.0, 0.0, 0.0));
+        let gap = 1e-3 * (1.0 + ground_bounds(&h.app, &crate::open_meshing::shown_world(&h.app)).diagonal());
+        let ground = shown_ground(&h.app);
+        assert!(gap > 1.0 && (ground + gap).abs() < HELD, "gpu {gpu}, {style:?}: let go, it is measured again: {ground}, not {gap} down");
+    }
+}
+
+/// A turned part's box is the one round its outline until its mesh is made, and the shadow is
+/// drawn again when it is, though nothing moved since.
+#[test]
+fn the_shadow_of_a_held_part_follows_its_mesh() {
+    let mut h = base_and_arm(true, true, crate::prefs::GroundShadowStyle::Ellipse);
+    pointer(&mut h, arm_end(0.0), Some(true));
+    pointer(&mut h, arm_end(60.0), None);
+    let_go(&mut h, arm_end(60.0));
+    pointer(&mut h, arm_end(60.0), Some(true));
+    pointer(&mut h, arm_end(0.0), None);
+    let exact = shadow_corners(&h.app);
+    joint_motions::without_meshes(&mut h.app);
+    let reach = |corners: &[Vec3]| corners.iter().map(|p| p.x).fold(f64::MIN, f64::max);
+    let outlined = reach(&shadow_corners(&h.app));
+    assert!(outlined > reach(&exact) + 1.0, "the turned corners reach farther: {outlined}, not {}", reach(&exact));
+    h.frames(1);
+    assert_same(&shadow_corners(&h.app), &exact, HELD, "the mesh is measured though the pointer rests");
+}
+
+/// So it is for a body that lies still: its shadow comes from the outline until the mesh is made.
+#[test]
+fn a_shadow_from_an_outline_is_drawn_again_from_the_mesh() {
+    let mut session = solidcraft_engine_app::session();
+    session.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "operation": "new"})).unwrap();
+    let mut app = SolveApp::new(session, crate::Services::default());
+    app.preferences.display_quality = "fine".into();
+    let fine = crate::prefs::drawn_quality(&app);
+    let world = crate::open_meshing::shown_world(&app);
+    let outlined = shadow_geometry(&app, &world).bytes;
+    assert!(std::sync::Arc::ptr_eq(&outlined, &shadow_geometry(&app, &world).bytes), "kept while nothing changes");
+    assert!(world.bodies[0].plan_mesh_in_place_at(fine).is_some());
+    let meshed = shadow_geometry(&app, &world).bytes;
+    assert!(!std::sync::Arc::ptr_eq(&outlined, &meshed), "drawn again");
+    assert!(std::sync::Arc::ptr_eq(&meshed, &shadow_geometry(&app, &world).bytes), "and kept");
 }
 
 /// So it stays while a loose part is dragged through the ground in Assemble mode, and while a
@@ -301,8 +383,8 @@ fn the_ground_stays_while_a_loose_part_is_dragged_and_a_motion_is_played() {
         for down in [10.0, 40.0, 60.0] {
             pointer(&mut h, from - Vec3::new(0.0, 0.0, down), None);
             assert!(crate::occurrence_drag::active(&h.app), "the loose arm is dragged");
-            assert!((shown_ground(&h.app) - rest).abs() < GROUND_GAP, "gpu {gpu}: {down} mm down");
-            assert_same(&base_shadow(&h.app), &base, GROUND_GAP, "the base's shadow");
+            assert!((shown_ground(&h.app) - rest).abs() < HELD, "gpu {gpu}: {down} mm down");
+            assert_same(&base_shadow(&h.app), &base, HELD, "the base's shadow");
         }
         let_go(&mut h, from - Vec3::new(0.0, 0.0, 60.0));
         let low = shown_ground(&h.app);
@@ -317,8 +399,8 @@ fn the_ground_stays_while_a_loose_part_is_dragged_and_a_motion_is_played() {
             h.app.run("motion.play", json!({"study": "Swing", "step": step, "preview": true})).unwrap();
             h.frames(2);
             assert!(h.app.session.play_preview.is_some());
-            assert!((shown_ground(&h.app) - rest).abs() < GROUND_GAP, "gpu {gpu}: step {step}");
-            assert_same(&base_shadow(&h.app), &base, GROUND_GAP, "the base's shadow");
+            assert!((shown_ground(&h.app) - rest).abs() < HELD, "gpu {gpu}: step {step}");
+            assert_same(&base_shadow(&h.app), &base, HELD, "the base's shadow");
         }
     }
 }
@@ -333,6 +415,9 @@ fn the_ground_stays_until_a_move_triad_is_let_go_in_both_up_axes() {
         let arm = h.app.run("occurrence.copy", json!({"occurrence": "Arm", "translate": [0, 60, 0]})).unwrap()["occurrence"].as_u64().unwrap();
         h.frames(2);
         h.app.cam.up = up;
+        // (the scene of the turned view, without a frame)
+        let key = scene_key(&h.app);
+        publish_model_scene(&mut h.app, key);
         drag_layer::whole_scene_built(&mut h.app);
         let rest = shown_ground(&h.app);
         let placed = h.app.session.doc.occurrences.iter().find(|o| o.id == arm).unwrap().transform;
@@ -344,7 +429,7 @@ fn the_ground_stays_until_a_move_triad_is_let_go_in_both_up_axes() {
             drag_layer::follow(&mut h.app);
             h.app.viewport.ground.dragging = true;
             assert!(drag_layer::scenes(&mut h.app).is_some(), "{up:?}: drawn as a layer at {degrees} degrees");
-            assert!((shown_ground(&h.app) - rest).abs() < GROUND_GAP, "{up:?}: {degrees} degrees");
+            assert!((shown_ground(&h.app) - rest).abs() < HELD, "{up:?}: {degrees} degrees");
             let world = crate::open_meshing::shown_world(&h.app);
             for (body, (name, bounds)) in world.bodies.iter().zip(body_bounds(&h.app, &world).iter()) {
                 let exact = body.mesh_bounds();
@@ -355,12 +440,12 @@ fn the_ground_stays_until_a_move_triad_is_let_go_in_both_up_axes() {
         let height = |app: &SolveApp, ao: solidcraft_viewport_gpu::view::GroundAo| corners(app, &ao.vertices(None))[0].z;
         ground::scene_built(&mut h.app);
         let held = build_scene(&h.app).ground_ao.unwrap();
-        assert!((height(&h.app, held) - rest).abs() < GROUND_GAP && ground::settled(&h.app).is_none(), "{up:?}: held");
+        assert!((height(&h.app, held) - rest).abs() < HELD && ground::settled(&h.app).is_none(), "{up:?}: held");
         h.app.viewport.ground.dragging = false;
         let low = shown_ground(&h.app);
         assert!(low < rest - 20.0, "{up:?}: let go, the ground lies under the part: {low}");
         let settled = ground::settled(&h.app).expect("the ambient occlusion moves to the new ground without a new scene");
-        assert!((height(&h.app, settled) - low).abs() < 0.01, "{up:?}: on the same ground as the shadow");
+        assert!((height(&h.app, settled) - low).abs() < HELD, "{up:?}: on the same ground as the shadow");
         ground::scene_built(&mut h.app);
         assert!(ground::settled(&h.app).is_none(), "{up:?}: a scene built at rest has its ground");
     }
@@ -388,11 +473,11 @@ fn the_ground_stays_while_align_shows_a_body_under_it() {
     // (the body glides there, and the ground stays all the way)
     for _ in 0..60 {
         h.frames_after_preview(1);
-        assert!((shown_ground(&h.app) - rest).abs() < GROUND_GAP);
+        assert!((shown_ground(&h.app) - rest).abs() < HELD);
     }
     let casts = h.app.preview.shadow_casts().unwrap();
     assert!(casts.iter().any(|b| b.min.z < -9.0), "shown under the other body: {casts:?}");
-    assert!((shown_ground(&h.app) - rest).abs() < GROUND_GAP);
+    assert!((shown_ground(&h.app) - rest).abs() < HELD);
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
     let low = shown_ground(&h.app);

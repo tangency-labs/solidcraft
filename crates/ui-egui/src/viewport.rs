@@ -1828,7 +1828,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // The ground shadow lies under the bodies where a joint drag or a preview draws them.
     if ground_shadow_shown(app) {
         joint_motions::key(app).hash(&mut h);
-        hash_shadow_casts(app, &mut h);
+        hash_shadow_casts(app, &st, &mut h);
     }
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.sketch_line_scale.to_bits().hash(&mut h);
@@ -6731,11 +6731,12 @@ struct ShadowGeometry {
     projection: Option<std::sync::Arc<solidcraft_viewport_gpu::view::ground_shadow::Projection>>,
 }
 
-/// Where a preview shows its bodies and whether the ground keeps its height while some move, for
-/// the keys of what holds the ground shadow: a move's step changes only the one, letting go only
-/// the other.
-fn hash_shadow_casts(app: &SolveApp, h: &mut impl std::hash::Hasher) {
+/// Where a preview shows its bodies, whether the ground keeps its height while some move and how
+/// many of `st`'s boxes wait for their meshes, for the keys of what holds the ground shadow: a
+/// move's step changes only the first, letting go only the second.
+fn hash_shadow_casts(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>, h: &mut impl std::hash::Hasher) {
     ground::moving(app).hash(h);
+    cold_boxes(app, st).hash(h);
     let casts = app.preview.shadow_casts();
     casts.is_some().hash(h);
     for p in casts.into_iter().flatten().flat_map(|b| [b.min, b.max]) {
@@ -6750,7 +6751,7 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
     let key = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (scene_key(app), joint_motions::key(app), app.preferences.ground_shadow_style).hash(&mut h);
-        hash_shadow_casts(app, &mut h);
+        hash_shadow_casts(app, st, &mut h);
         h.finish()
     };
     if let Some(geometry) =
@@ -6846,9 +6847,7 @@ fn frame_bounds(app: &SolveApp, corners: impl Iterator<Item = Vec3>) -> solidcra
 
 /// Both ground effects share the selected plane, independent of the origin grid.
 fn ground_height(app: &SolveApp, bounds: solidcraft_engine::geom::Aabb3) -> f64 {
-    // Raised bodies cast onto the origin. Keep the plane below lower bodies, and
-    // retain the former floating ground when requested.
-    ground::level(app, bounds.min.z) - 1e-3 * (1.0 + bounds.diagonal())
+    ground::height(app, bounds)
 }
 
 /// A soft dark ellipse on the ground under each shown body ([`cad_geom::ground_shadow`]).
@@ -7996,6 +7995,14 @@ pub(crate) fn body_bounds(
         return b;
     }
     std::sync::Arc::new(Vec::new())
+}
+
+/// How many of the boxes [`body_bounds`] gives for `st` are those of outlines, until the meshes
+/// are made.
+fn cold_boxes(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::ModelState>) -> usize {
+    body_bounds(app, st);
+    let kept = app.viewport.pick_bounds.lock();
+    kept.map_or(0, |kept| kept.as_ref().map_or(0, |(_, _, cold)| cold.len()))
 }
 
 /// `boxes` are the boxes of `st`'s bodies, those at `cold` only until their meshes are made.

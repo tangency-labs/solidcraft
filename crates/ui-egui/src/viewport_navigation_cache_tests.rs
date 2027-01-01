@@ -789,6 +789,19 @@ fn same_shadow(a: &[Vec<[f32; 3]>], b: &[Vec<[f32; 3]>]) -> bool {
     a.len() == b.len() && a.iter().flatten().flatten().zip(b.iter().flatten().flatten()).all(|(a, b)| (a - b).abs() < 1e-3)
 }
 
+/// OK has left the shadow the preview `shown` it, but for the height of the ground. The preview
+/// held that as it was `before`; now it is measured again, for the gap under the bodies grows with
+/// the box round them (#46160).
+fn ok_measures_the_ground_again(app: &SolveApp, before: &[Vec<[f32; 3]>], shown: &[Vec<[f32; 3]>]) {
+    let height = |e: &[Vec<[f32; 3]>]| e[0][0][2];
+    assert_eq!(height(shown), height(before), "the preview leaves the ground");
+    let after = shadow_ellipses(app);
+    let gap = 1e-3 * (1.0 + ground_bounds(app, &crate::open_meshing::shown_world(app)).diagonal()) as f32;
+    assert!((height(&after) + gap).abs() < 1e-4, "{} under the bodies, not {gap}", height(&after));
+    let flat = |e: &[Vec<[f32; 3]>]| e.iter().map(|e| e.iter().map(|[x, y, _]| [*x, *y, 0.0]).collect()).collect::<Vec<Vec<_>>>();
+    assert!(same_shadow(&flat(shown), &flat(&after)), "OK leaves the shadow the preview showed");
+}
+
 /// Two blocks 80 mm apart with Ellipse shadows, and Move/Copy open on the first.
 fn moving_a_block(gpu: bool) -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
@@ -850,7 +863,7 @@ fn the_ground_shadow_follows_a_move_preview() {
         h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
         h.settle();
         assert!(h.app.dialog.is_none() && !h.app.preview.active);
-        assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed: gpu {gpu}, copy {copy}");
+        ok_measures_the_ground_again(&h.app, &before, &shown);
 
         let mut h = moving_a_block(gpu);
         type_move(&mut h, "50 mm");
@@ -875,9 +888,11 @@ fn the_ground_stays_while_move_copy_shows_a_body_under_it() {
             h.frames_after_preview(3);
             assert!(h.app.preview.shadow_casts().is_some_and(|c| c.iter().any(|b| b.min.z < -4.9)), "shown {z} down");
             let shown = shadow_ellipses(&h.app);
+            let count = |ellipses: &[Vec<[f32; 3]>]| ellipses.iter().map(Vec::len).collect::<Vec<_>>();
+            assert_eq!(count(&before), [48 * 5 * 3; 2], "an ellipse under each body");
+            assert_eq!(count(&shown), count(&before), "gpu {gpu}: {z}");
             let off = before.iter().flatten().zip(shown.iter().flatten()).flat_map(|(a, b)| [0, 1, 2].map(|i| (a[i] - b[i]).abs()));
-            // (the gap between a body and its ground is a thousandth of the model's diagonal)
-            assert!(off.fold(0.0, f32::max) < 0.05, "gpu {gpu}: {z}");
+            assert!(off.fold(0.0, f32::max) < 1e-4, "gpu {gpu}: {z}");
         }
         h.step(&json!({"click": {"handle": format!("dialog:{button}")}})).unwrap();
         h.settle();
@@ -917,6 +932,7 @@ fn the_ground_shadow_follows_a_joint_preview() {
     h.settle();
     let middles = |app: &SolveApp| shadow_ellipses(app).iter().map(|e| e[0][0].round()).collect::<Vec<f32>>();
     assert_eq!(middles(&h.app), [10.0, 70.0]);
+    let before = shadow_ellipses(&h.app);
     h.app.start("joint.create");
     let mut d = h.app.dialog.take().unwrap();
     for p in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(70.0, 10.0, 0.0)] {
@@ -933,5 +949,5 @@ fn the_ground_shadow_follows_a_joint_preview() {
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none() && !h.app.preview.active);
-    assert!(same_shadow(&shown, &shadow_ellipses(&h.app)), "OK leaves the shadow the preview showed");
+    ok_measures_the_ground_again(&h.app, &before, &shown);
 }

@@ -428,8 +428,8 @@ pub(crate) fn motions(app: &SolveApp) -> Motions {
     Motions::new(l.bodies.iter().filter_map(|b| Some((b.slot, *rows.get(b.carrier)?))))
 }
 
-/// Names where this frame draws the moving bodies (0: not moved): what is built from their
-/// places (the ground shadow) is built again when it changes.
+/// Names where this frame draws the moving bodies (0: not moved) and how many of their boxes wait
+/// for a mesh: what is built from those (the ground shadow) is built again when it changes.
 pub(crate) fn key(app: &SolveApp) -> u64 {
     let Some(l) = drawn(app) else { return 0 };
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -437,6 +437,7 @@ pub(crate) fn key(app: &SolveApp) -> u64 {
         c.delta.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
     }
     (l.carriers.len(), l.bodies.len(), l.shown).hash(&mut h);
+    l.bodies.iter().filter(|b| b.body.cold()).count().hash(&mut h);
     h.finish() | 1
 }
 
@@ -458,6 +459,15 @@ pub(crate) fn ground(app: &SolveApp) -> Option<solidcraft_viewport_gpu::view::Gr
 pub(crate) fn bodies_bounds(app: &SolveApp) -> Option<Aabb3> {
     let l = drawn(app)?;
     Some(l.drawn_boxes().fold(Aabb3::EMPTY, |a, b| a.union(b)))
+}
+
+/// The moving bodies' meshes not made yet, and their boxes those of the outlines.
+#[cfg(test)]
+pub(super) fn without_meshes(app: &mut SolveApp) {
+    let l = app.viewport.joint_motions.as_mut().unwrap();
+    l.bodies.iter_mut().for_each(|b| b.body.forget_mesh());
+    let moved = |b: &mut Moving| b.body.moved(&l.carriers[b.carrier].delta);
+    l.moved_boxes = l.bodies.iter_mut().map(moved).collect();
 }
 
 /// `m` as the motion table takes a move: its three rows, single precision.
