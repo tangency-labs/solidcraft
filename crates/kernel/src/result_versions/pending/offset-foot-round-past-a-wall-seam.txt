@@ -1,1 +1,0 @@
-offset: a moved face puts a boss's foot round back past the wall onto the round above, whichever end of the wall the foot is at (#43033)

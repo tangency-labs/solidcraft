@@ -94,8 +94,10 @@ fn a_knife_edge_0_69_0_rounds_is_rounded_the_same() {
     );
     let b = run(&mut s, "inspect.measure", json!({"bodies": ["Part"]}))["bodies"][0].clone();
     let volume = b["volume_mm3"].as_f64().expect("a volume");
-    // 0.69.0's own volume and faces
-    assert!((volume - 0.3109844699970844).abs() < 1e-7 && b["faces"] == 5, "{b}");
+    // 0.69.0's own volume and faces. The round is a fitted face, within 0.00001 mm of its place, and
+    // no larger than the part's 3.6 mm²: 0.00004 mm³ at most either way. The round takes
+    // about 0.11 mm³ off; 0.1 mm all along would take 0.026.
+    assert!((volume - 0.3109844699970844).abs() < 4e-5 && b["faces"] == 5, "{b}");
 }
 
 /// #32976: a post's rim cut by two notches, one of its arcs rounded 0.073 to 0.084 (at 0.47 of

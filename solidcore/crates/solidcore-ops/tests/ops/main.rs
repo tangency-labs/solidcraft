@@ -133,6 +133,8 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_bent_sheet.rs"]
 mod offset_bent_sheet;
+#[path = "../offset_face_sheet.rs"]
+mod offset_face_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
 #[path = "../offset_keeps_rounds.rs"]

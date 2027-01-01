@@ -909,6 +909,11 @@ pub fn find_radial_sector_between(
     // the answer of `beyond`
     let mut beyond: Option<RadialSector> = None;
     let mut parted = None;
+    // (not upstream, tangency-labs/solidcraft#43946) a coincidence of the classified face with a
+    // face on another surface, read where the steps never parted them, is kept in `held` and
+    // gives way to the first point of the edge where the faces have parted
+    // ([`coincidence_held`])
+    let mut held: Option<RadialSector> = None;
     for ii in 0u32..10 {
         let param = if ii == 0 { 0.5 } else { f64::from(ii) / 11.0 };
 
@@ -927,7 +932,7 @@ pub fn find_radial_sector_between(
                 Ok(c) => c,
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
                 // an answer is in hand: this point has none to put in its place
-                Err(_) if beyond.is_some() => break,
+                Err(_) if beyond.is_some() || held.is_some() => break,
                 Err(err) => {
                     return Err(Failure::new(OP, TopologyFailure::EdgeUseNotClassified)
                         .caused_by(err)
@@ -938,6 +943,19 @@ pub fn find_radial_sector_between(
             let Some(sector) = sector_of_class(b, e, eu, class)? else {
                 continue;
             };
+            if held.is_some() {
+                if side == SideRead::Parted {
+                    return Ok(sector);
+                }
+                break;
+            }
+            if beyond.is_none()
+                && side == SideRead::Other
+                && coincidence_held(b, other.as_deref(), class, &sector, classify_eu)?
+            {
+                held = Some(sector);
+                break;
+            }
             match beyond {
                 None if side == SideRead::CrossedBack => beyond = Some(sector),
                 None => return Ok(sector),
@@ -956,7 +974,56 @@ pub fn find_radial_sector_between(
     // No valid answers found is a valid case.
     parted
         .or(beyond)
+        .or(held)
         .ok_or_else(|| SolidError::topology(OP, TopologyFailure::NoRadialSectorBetween))
+}
+
+/// Not upstream (tangency-labs/solidcraft#43946): whether [`find_radial_sector_between`] holds a
+/// coincidence read at one point of the edge, to read the edge's other points: `class` puts the
+/// classified face (of `classify_eu`, in `other` or `b`) on the face of the sector's coincident
+/// edge use, and the two do not both lie on planes.
+///
+/// The steps off the edge go on until the faces part by more than the tolerance, and they read a
+/// coincidence where the faces never do within their reach. Two faces on planes that read so lie
+/// on one plane. Faces on other surfaces can also run within the tolerance of each other for a
+/// while at one point of an edge where they cross, and part further on: a plane that cuts a cap
+/// 0.0001 deep off the top of a torus, tilted 0.0001 rad, crosses it in a loop 9 long and 0.05
+/// wide whose ends meet the torus at 4.5e-5 rad, the faces there within 1e-5 of each other over
+/// 0.4 along it, though 0.008 rad apart at its sides. An edge of that loop between two vertices
+/// on the torus's seam has its middle at an end. The sector of an edge is one along it, and two
+/// faces that part by more than the tolerance at a point of it are not coincident there, so a
+/// point where they part ([`SideRead::Parted`]) decides.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn coincidence_held(
+    b: &Brep,
+    other: Option<&Brep>,
+    class: RadialSectorClass,
+    sector: &RadialSector,
+    classify_eu: EdgeuseId,
+) -> Result<bool> {
+    let coincident = matches!(
+        class,
+        RadialSectorClass::CoincidentSector
+            | RadialSectorClass::CoincidentSectorMate
+            | RadialSectorClass::CoincidentRadial
+            | RadialSectorClass::CoincidentRadialMate
+    );
+    let Some(eu) = sector.radial_edgeuse.filter(|_| coincident) else {
+        return Ok(false);
+    };
+    let on_plane = |brep: &Brep, eu: EdgeuseId| -> Result<bool> {
+        let Some(f) = eu1::face(brep, eu)? else {
+            return Ok(false);
+        };
+        match brep.face(f)?.surface.as_ref() {
+            Some(s) => s.is_kind_of(PLANE_TYPE),
+            None => Ok(false),
+        }
+    };
+    Ok(!(on_plane(b, eu)? && on_plane(other.unwrap_or(b), classify_eu)?))
 }
 
 /// The answer of [`find_radial_sector_between`] where the candidate `eu` of the edge `e`
@@ -2602,6 +2669,16 @@ fn is_topological_with(
         out.merged_face_domain =
             Some(face2::uv_domain(b, face1)?.union(&face2::uv_domain(b, face2_)?));
     } else {
+        // Two distinct analytic surface kinds (plane, cone/cylinder, sphere/torus) share
+        // no open patch: a narrow planar strip tangent to a cylinder may stray less than
+        // the cover tolerance over its width, yet merging it into the cylinder changes its
+        // surface definition and absorbs the face (#15669). Not asked of a fold: `folds_onto`
+        // drops a hairline lens between folded-back faces (such as a sphere end and a
+        // hair-thinner cylinder, #41755) without merging them.
+        if !folded && surf1.is_other_analytic_kind(&surf2) {
+            return Ok(out);
+        }
+
         // Get tolerance.
         let half_min = (0.5 * face2::tolerance(b, face1)?).min(0.5 * face2::tolerance(b, face2_)?);
         let mut approx_tol = gain.approx(half_min);
@@ -4594,6 +4671,88 @@ mod tests {
         let q1 = Point3::new(8.5, 2.0, 3.0);
         assert!(sub.evaluate_point(&k, sub_ivl.min()).unwrap().distance(q0) < 1e-12);
         assert!(sub.evaluate_point(&k, sub_ivl.max()).unwrap().distance(q1) < 1e-12);
+    }
+
+    /// #15669: `is_topological_without_growth` (and `is_topological`) must never merge faces
+    /// of distinct analytic surface kinds (such as a `1e-4` planar strip tangent to an R2
+    /// cylinder whose deviation `2.5e-9` lies under the `5e-9` plane cover tolerance), while
+    /// still accepting coplanar faces of the same analytic kind.
+    #[test]
+    fn is_topological_without_growth_rejects_distinct_analytic_kinds() {
+        use crate::boolean::api_brep::boolean_with_options;
+        use crate::boolean::merge::MergeOptions;
+        use crate::geom::a_object::BooleanOperation;
+        use crate::primitive::api_primitives::{create_box, create_partial_cylinder};
+        use crate::surface::surface::SurfaceKind;
+
+        let mut k = Kernel::default();
+        // R2 quarter-cylinder over x in [0, 2], y in [0, 2], tangent to y = 0 at (2, 0),
+        // joined to a 1e-4 wide box [2, 2.0001] x [0, 2] x [0, 10] without post-processing.
+        let cyl =
+            create_partial_cylinder(&mut k, Point3::new(2.0, 2.0, 0.0), 2.0, 10.0, 180.0, 270.0)
+                .unwrap();
+        let strip = create_box(&mut k, Point3::new(2.0, 0.0, 0.0), 1e-4, 2.0, 10.0).unwrap();
+        let mut joined = boolean_with_options(
+            &mut k,
+            cyl,
+            strip,
+            BooleanOperation::Union,
+            MergeOptions {
+                boolean_post_process: false,
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap()
+        .result;
+
+        // Find the vertical tangent edge at (2.0, 0.0, z in [0, 10]) between Cone and Plane.
+        let mut tangent_edge = None;
+        let mut coplanar_edge = None;
+        for &e in joined.edge_list() {
+            let fs = faces(&joined, e, None).unwrap();
+            if fs.len() != 2 {
+                continue;
+            }
+            let s0 = joined.face(fs[0]).unwrap().surface.as_ref().unwrap();
+            let s1 = joined.face(fs[1]).unwrap().surface.as_ref().unwrap();
+            if s0.is_other_analytic_kind(s1) {
+                let (v0, v1) = {
+                    let vs = vertices(&joined, e, None).unwrap();
+                    (
+                        joined.vertex(vs[0].unwrap()).unwrap().point,
+                        joined.vertex(vs[1].unwrap()).unwrap().point,
+                    )
+                };
+                if (v0.x - 2.0).abs() < 1e-3 && v0.y.abs() < 1e-3 && (v1.z - v0.z).abs() > 5.0 {
+                    tangent_edge = Some(e);
+                }
+            } else if matches!(
+                (s0.kind(), s1.kind()),
+                (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1))
+                    if p0.evaluate_normal().dot(p1.evaluate_normal()).abs() > 0.9999
+            ) {
+                coplanar_edge = Some(e);
+            }
+        }
+
+        let te = tangent_edge.expect("vertical tangent edge between R2 cylinder and 1e-4 plane");
+        assert!(
+            !is_topological_without_growth(&k, &mut joined, te)
+                .unwrap()
+                .is_topological
+        );
+        assert!(
+            !is_topological(&k, &mut joined, te, 10.0)
+                .unwrap()
+                .is_topological
+        );
+
+        let pe = coplanar_edge.expect("coplanar seam edge between z=0 or z=10 caps");
+        assert!(
+            is_topological_without_growth(&k, &mut joined, pe)
+                .unwrap()
+                .is_topological
+        );
     }
 
     /// tangency-labs/solidcraft#41741: the trimmed copy of an edge on an unbounded line, as every

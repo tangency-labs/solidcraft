@@ -23,6 +23,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_registry::{Format as Codec, build_encoder};
 
 use crate::export_build::{self, Writes};
+use crate::usd_joints;
 use crate::{ExchangeError, ExportModel, ExportOptions, Exported, FREECAD_REFUSED, RHINO_IN_BROWSER};
 
 /// What a model is written as: [`crate::Format`]'s writable formats, and STEP, which only
@@ -239,5 +240,15 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     }
     let mut out = Vec::new();
     plan.write_to(&mut out).map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
-    Ok(Exported { bytes: out, warnings })
+    let mut in_file: std::collections::HashMap<_, _> =
+        if built.joints.is_empty() { Default::default() } else { usd_joints::joints_of(&built.ir).into_iter().collect() };
+    let joints = built
+        .joints
+        .into_iter()
+        .filter_map(|w| {
+            let file = in_file.remove(&w.feature)?;
+            Some(crate::WrittenJoint { joint: w.joint, limits_from: w.limits_from, linked: w.linked, file })
+        })
+        .collect();
+    Ok(Exported { bytes: out, warnings, joints })
 }

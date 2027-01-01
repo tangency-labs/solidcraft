@@ -827,23 +827,6 @@ fn a_coil_of_a_spline_section_lying_along_a_rod_is_joined_and_cut() {
     }
 }
 
-/// `a` and `b` combined by `op` as the application combines them: a contact read one way is read
-/// the other way where the check refuses the result.
-fn settled(
-    a: &Body,
-    b: &Body,
-    op: solidcore_ops::boolean::BooleanOp,
-) -> solidcore_ops::Result<Option<Body>> {
-    solidcore_ops::session::settling_contacts(
-        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
-        |made| match made {
-            Ok(Some(body)) => body.check(CheckLevel::All).is_ok_and(|r| r.is_valid()),
-            Ok(None) => true,
-            Err(_) => false,
-        },
-    )
-}
-
 /// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
 /// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
 /// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
@@ -883,7 +866,7 @@ fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
             let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
             let case =
                 format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
-            let made = settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let made = common::settled(&rod, &coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
             let Some(made) = made else {
                 assert_eq!(want, 0.0, "{case}: nothing left");
                 continue;
@@ -939,7 +922,9 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
         let section = [circle([0.0, middle, 1.0], Z, [1.0, 0.0, 0.0], wire)];
         let coil = screw_sweep_with(&section, [0.0; 3], Z, pitch, turns, &options).unwrap();
         let rod = solidcore_ops::make_cylinder([0.0; 3], radius, height).unwrap();
-        let made = settled(&rod, &coil, BooleanOp::Subtract).unwrap().unwrap();
+        let made = common::settled(&rod, &coil, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
         let report = made.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{turns} turns: {}", report.text);
         let want = PI * (radius * radius * height - wire * wire * pitch * turns);
@@ -1109,7 +1094,7 @@ fn a_coil_with_a_straight_side_along_the_rod_is_no_single_touch() {
                     made.map(|b| b.map_or(0.0, |b| b.volume(1e-9).unwrap()))
                 };
                 let general = volume(boolean(rod.copy().unwrap(), coil.copy().unwrap(), op));
-                let got = volume(settled(&rod, &coil, op));
+                let got = volume(common::settled(&rod, &coil, op));
                 assert_eq!(
                     got.as_ref().ok(),
                     general.as_ref().ok(),

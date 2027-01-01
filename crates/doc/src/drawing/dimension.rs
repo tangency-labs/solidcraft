@@ -1681,15 +1681,15 @@ impl Document {
 
     /// The straight edge `pick` names, found as [`Document::edge_reference`] finds it: its two ends in
     /// the design's frame, exactly, from the body's record (a line's two vertices), never from its
-    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't a
-    /// line is refused.
+    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't
+    /// straight, whatever curve the body keeps it as, is refused.
     pub fn edge_line(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<[Vec3; 2]> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+        if !is_straight(b, edge) {
             return Err(not_straight());
         }
         self.placed_ends(b, edge, path)?.ok_or_else(not_straight)
@@ -2588,8 +2588,7 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight =
-                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
+                let straight = picker.state.bodies.get(body).is_some_and(|b| is_straight(b, edge));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
@@ -5136,10 +5135,19 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
-/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// Whether edge `e` of `b` runs along one straight line, whatever curve the body keeps it as: the
+/// straight side of a loft's section is a spline there (#39050). The kernel's exact answer, from the
+/// curve's own control points, never its mesh. Every reference that takes a straight edge asks this.
+fn is_straight(b: &ModelBody, e: usize) -> bool {
+    // A body another kernel holds says that its edge is a line, but gives no record for the rest.
+    b.body.edge_exact(e).is_some_and(|edge| matches!(edge.curve, Curve::Line { .. }) || solidcraft_kernel::datum::edge_line(&b.body, e).is_ok())
+}
+
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is straight ([`is_straight`]):
+/// exactly, its record's two vertices, never its mesh. A line of a virtual sharp and a midpoint read
+/// it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    is_straight(b, e).then_some(())?;
     let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
     let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])

@@ -4,7 +4,7 @@
     "ai.prefs.allowed_folders_add": "Dodaj folder…",
     "ai.prefs.allowed_folders_clear": "Wyczyść wszystkie",
     "ai.prefs.allowed_folders_none": "Nie dodano dodatkowych folderów.",
-    "ai.prefs.allowed_folders_note": "Dodatkowe foldery, w których Asystent może otwierać i zapisywać projekty oraz odczytywać połączone projekty (oprócz folderu otwartego projektu). Połącz ponownie lub rozpocznij nowy czat, aby narzędzia po stronie CLI uwzględniły zmiany.",
+    "ai.prefs.allowed_folders_note": "Foldery, w których model używany przez API może otwierać i zapisywać projekty oraz odczytywać połączone projekty, oprócz folderu otwartego projektu. Agenci zainstalowani na tym komputerze mogą otwierać i zapisywać projekty w każdym folderze, do którego masz dostęp; foldery z tej listy Claude Code może też odczytywać własnymi narzędziami.",
     "ai.prefs.allowed_folders_remove": "Usuń folder",
     "appearance.favorites": "Ulubione",
     "appearance.keep_library": "Wczytuj tę bibliotekę przy każdym otwarciu tego panelu",

@@ -1,9 +1,9 @@
 //! Quick measurement (#7000): what the selection measures, in the view's bottom right corner above
 //! History, so a simple size needs no Measure tool. One item gives the Measure tool's rows (an
-//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position); two
-//! give their distance and angle, two edges or sketch curves their total length as well (#6560);
-//! several edges or several faces their count and total length or area. A whole circle picked as
-//! the pieces of its rim is one edge.
+//! edge's length, ⌀ and R for a round one, a face's area and perimeter, a point's position, a
+//! body's volume); two give their distance and angle, two edges or sketch curves their total length
+//! as well (#6560); several edges or several faces their count and total length or area. A whole
+//! circle picked as the pieces of its rim is one edge.
 //! Computed off the window thread from a copy of the session ([`Session::measure_items`]) whenever
 //! the selection or the design changes; nothing shows while it computes, or for a selection with
 //! nothing to measure. A click copies the readout; on two items' distance it also opens or closes
@@ -84,7 +84,8 @@ fn wanted(app: &SolveApp) -> bool {
 
 /// Can `sel` be measured here? A sketch's curves, points and regions are, open or only shown, and
 /// so are origin and construction planes, axes and points, which the Measure tool measures too: a
-/// point and a plane give the distance square to the plane.
+/// point and a plane give the distance square to the plane. A whole body, picked in the Browser or
+/// the view, gives its volume alone and its distance to another item.
 fn measurable(sel: &Sel) -> bool {
     matches!(
         sel,
@@ -102,6 +103,7 @@ fn measurable(sel: &Sel) -> bool {
             | Sel::Plane { .. }
             | Sel::Axis { .. }
             | Sel::ConstructionPoint { .. }
+            | Sel::Body { .. }
     )
 }
 
@@ -168,8 +170,7 @@ fn start(app: &SolveApp, key: &Key) -> Option<std::sync::mpsc::Receiver<Option<V
 /// pieces of its rim is one edge: alone it measures as that circle, among others it counts once.
 /// `None`: nothing to show.
 fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
-    let lengths =
-        selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }));
+    let lengths = length_selection(selection);
     if selection.len() <= 2 {
         if selection.len() == 2 && lengths {
             let edges = distinct_edges(session, selection)?;
@@ -194,8 +195,7 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         return None;
     }
     if lengths {
-        let edges = distinct_edges(session, selection)?;
-        let mut r = json!({"count": edges.len(), "total_length_mm": edges.iter().map(|(_, length)| length).sum::<f64>()});
+        let mut r = length_total(session, selection)?;
         // Edges that close a flat loop: the area inside too (#37717).
         if let Some(enclosed) = session.measure_items(selection).get("enclosed") {
             r["enclosed"] = enclosed.clone();
@@ -208,6 +208,18 @@ fn measure(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Va
         total += r.get("items").and_then(|items| items.get(0))?["area_mm2"].as_f64()?;
     }
     Some(json!({"count": selection.len(), "total_area_mm2": total}))
+}
+
+pub(crate) fn length_selection(selection: &[Sel]) -> bool {
+    selection.iter().all(|s| matches!(s, Sel::Edge { .. } | Sel::CutEdge { .. } | Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. }))
+}
+
+/// Shared with Measure: a curve (including a spline) need only be measurable on its own.
+/// A missing length invalidates the whole sum.
+pub(crate) fn length_total(session: &solidcraft_engine::Session, selection: &[Sel]) -> Option<Value> {
+    let edges = distinct_edges(session, selection)?;
+    let total = edges.iter().map(|(_, length)| length).sum::<f64>();
+    total.is_finite().then(|| json!({"count": edges.len(), "total_length_mm": total}))
 }
 
 /// The selected edges and sketch curves with their lengths, a whole circle once however many
@@ -258,7 +270,7 @@ fn triple(v: &Value) -> Option<[f64; 3]> {
 
 /// One measured item's rows, each "label  value": ⌀, R and the length of a round one (its
 /// circumference, or an arc's length and angle), a slot's sizes, a straight edge's length, a face's
-/// area and perimeter, a point's position. The Measure tool lists the same.
+/// area and perimeter, a point's position, a closed body's volume. The Measure tool lists the same.
 pub(crate) fn item_lines(app: &SolveApp, it: &Value) -> Vec<String> {
     item_lines_with_units(app, it, false)
 }
@@ -322,6 +334,12 @@ pub(crate) fn item_values(app: &SolveApp, it: &Value, dual: bool) -> Vec<(String
             lines.push((format!("{}  {}, {}, {}", tr!("measure.at"), mm(&p[0]), mm(&p[1]), mm(&p[2])), None));
             let d = &it["direction"];
             lines.push((format!("Direction  {}, {}, {}", component(&d[0]), component(&d[1]), component(&d[2])), None));
+        }
+        // An open surface has no volume, so nothing to list.
+        Some("body") => {
+            if let Some(volume) = it["volume_mm3"].as_f64() {
+                lines.push((format!("{}  {}", tr_by_id("Volume"), crate::prefs::show_measure(app, volume, 3, dual)), Some("volume")));
+            }
         }
         _ => {}
     }

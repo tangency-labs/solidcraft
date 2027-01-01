@@ -7578,6 +7578,97 @@ fn plane_along_path_slides_with_the_handle() {
     assert!(plane.origin.dist(Vec3::new(30.4, 0.0, 0.0)) < 1e-6, "{plane:?}");
 }
 
+/// Point Along Path has the handle of Plane Along Path (#20225): at half of a 100 mm sketch line it
+/// stands at 50 mm, and pulled 25 mm along the line it writes 0.75. Editing the saved point starts
+/// with the handle where the point is, on a model edge too, in a component that was moved.
+#[test]
+fn point_along_path_slides_with_the_handle() {
+    let at = |h: &mut crate::scenario::Harness, q: serde_json::Value| {
+        let r = h.call("ui.at", q)["result"].clone();
+        egui::pos2(r[0].as_f64().unwrap() as f32, r[1].as_f64().unwrap() as f32)
+    };
+    let position = |h: &crate::scenario::Harness| {
+        let Kind::Construct { t: Some(t), .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("{:?}", h.app.dialog) };
+        t.clone()
+    };
+    let point = |h: &crate::scenario::Harness, id: u64| {
+        solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.0 == id).map(|p| p.2).unwrap()
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[100,0]],"ids":["rail"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.start("construct.point.along_path");
+    h.frames(2);
+    // A pick that names its sketch and one that doesn't both find the line.
+    for named in [None, Some(sketch)] {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { id: "rail".into(), sketch: named }];
+        h.frames(4);
+        let (handle, middle) = (at(&mut h, json!({"handle":"path_plane"})), at(&mut h, json!({"world":[50,0,0]})));
+        assert!(handle.distance(middle) < 2.0, "{named:?}: the handle stands at {handle:?}, not at the line's middle {middle:?}");
+    }
+    let picked = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[75,0,0]}]})).unwrap();
+    assert_eq!(position(&h), "0.75");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, picked, "the release picks nothing");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    let id = h.app.session.doc.features.last().unwrap().id;
+    assert!(point(&h, id).dist(Vec3::new(75.0, 0.0, 0.0)) < 1e-6, "{:?}", point(&h, id));
+
+    // Tangent chain runs on over the line that continues the picked one, and a 3D sketch line works
+    // like any other: at half, the handle stands at the middle of 100 mm, not of the 40 mm picked.
+    for wire in [false, true] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        let id = if wire {
+            h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+            h.app.run("sketch.line3d", json!({"points":[[0,0,0],[100,0,0]]})).unwrap()["curves"][0].as_str().unwrap().to_string()
+        } else {
+            h.app.run("sketch.line", json!({"points":[[0,0],[40,0],[100,0]],"ids":["first","second"]})).unwrap();
+            "first".to_string()
+        };
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view":"home"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.app.start("construct.point.along_path");
+        h.frames(2);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::SketchCurve { id, sketch: Some(sketch) }];
+        let Kind::Construct { chain, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        *chain = Some(!wire);
+        h.frames(4);
+        let (handle, middle) = (at(&mut h, json!({"handle":"path_plane"})), at(&mut h, json!({"world":[50,0,0]})));
+        assert!(handle.distance(middle) < 2.0, "3D sketch {wire}: the handle stands at {handle:?}, not at {middle:?}");
+    }
+
+    // A saved point on the edge of a part that was moved by 50 mm: the edge runs from 50 to 90 mm.
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0]})).unwrap();
+    h.app.run("construct.point.along_path", json!({"path": {"edge": [70, 0, 20]}, "t": 0.5})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.session.selection.clear();
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.edit_feature(id);
+    h.frames(4);
+    let (handle, middle) = (at(&mut h, json!({"handle":"path_plane"})), at(&mut h, json!({"world":[70,0,20]})));
+    assert!(handle.distance(middle) < 2.0, "the handle stands at {handle:?}, not on the moved edge's middle {middle:?}");
+    h.step(&json!({"drag":[{"handle":"path_plane"},{"world":[80,0,20]}]})).unwrap();
+    let t = position(&h);
+    assert!(t == "0.75" || t == "0.25", "{t}");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert!(point(&h, id).dist(Vec3::new(80.0, 0.0, 20.0)) < 1e-6, "{:?}", point(&h, id));
+}
+
 /// Plane at Angle from a body edge alone (#20233) puts its angle box beside the edge, as a picked
 /// plane does: the plane is measured from a face the engine finds, so there is no handle to drag.
 #[test]

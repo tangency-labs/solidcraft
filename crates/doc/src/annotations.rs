@@ -463,6 +463,40 @@ impl Annotations {
         })
     }
 
+    /// Follow simultaneous body renames (old name to new) in what frames and datums are on, in the
+    /// faces planes lie on, in the faces of a frame's saved flatness checks, and in the model
+    /// geometry a plane's dimensions are on, as a drawing's references do (#44672).
+    pub(crate) fn rename_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
+        if renames.is_empty() {
+            return;
+        }
+        let follow = |body: &mut String| {
+            if let Some(&new) = renames.get(body.as_str()) {
+                *body = new.to_string();
+            }
+        };
+        let links: BTreeMap<String, String> = renames.iter().map(|(old, new)| ((*old).to_string(), (*new).to_string())).collect();
+        for plane in &mut self.planes {
+            if let PlaneSource::Face { face, .. } = &mut plane.on {
+                follow(&mut face.body);
+            }
+            for frame in &mut plane.frames {
+                frame.checks.iter_mut().for_each(|check| follow(&mut check.face.body));
+            }
+            let frames = plane.frames.iter_mut().map(|f| &mut f.controls);
+            for controls in frames.chain(plane.datums.iter_mut().map(|d| &mut d.controls)) {
+                match controls {
+                    ModelControls::Face { face, .. } => follow(&mut face.body),
+                    ModelControls::Edge { edge, .. } => follow(&mut edge.body),
+                    ModelControls::Dimension { .. } => {}
+                }
+            }
+            for link in &mut plane.sketch.links {
+                crate::clipboard::remap_link(&mut link.source, &BTreeMap::new(), &links, 0);
+            }
+        }
+    }
+
     /// Every id the annotations use: planes, frames and datums.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.planes.iter().flat_map(|p| std::iter::once(p.id).chain(p.frames.iter().map(|f| f.id)).chain(p.datums.iter().map(|d| d.id)))

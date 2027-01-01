@@ -322,6 +322,47 @@ fn missing_sketch_font_warns_and_can_stop_an_export() {
     assert!(!dir.0.join("strict.stl").exists() && !dir.0.join("strict.sc").exists());
 }
 
+/// #44693: a plate grows, and the arms of a later sketch, fixed to its edge's ends, are too short to
+/// follow. The hole cut from that sketch stays in the old place and no feature fails, so `run` and
+/// `eval` name the sketch on stderr, from the script and from the saved design, and still exit 0.
+#[test]
+fn a_sketch_left_in_its_old_place_is_named_by_run_and_eval() {
+    let dir = Scratch::new();
+    let script = |length: &str| {
+        json!({"commands": [
+            {"command": "parameters.add", "params": {"name": "L", "expression": "15 mm"}},
+            {"command": "solid.box", "params": {"length": "L", "width": 20, "height": 5, "body_name": "Plate"}},
+            {"command": "sketch.create", "params": {"plane": "XY", "name": "Arms", "project_edges": false}},
+            {"command": "sketch.project", "params": {"refs": [{"edge": [7.5, 0, 0]}], "construction": true}},
+            {"command": "sketch.line", "params": {"points": [[0, 0], [7.5, 6.6], [15, 0]], "ids": ["m", "n"], "construction": true}},
+            {"command": "sketch.dimension", "params": {"entities": ["m"], "value": "10 mm"}},
+            {"command": "sketch.dimension", "params": {"entities": ["n"], "value": "10 mm"}},
+            {"command": "sketch.circle.center", "params": {"center": [7.5, 6.6], "radius": 1, "id": "h"}},
+            {"command": "sketch.constraint.coincident", "params": {"a": "h", "b": "m.end"}},
+            {"command": "sketch.finish"},
+            {"command": "solid.extrude", "params": {"sketch": "Arms", "distance": 5, "operation": "cut", "name": "Hole"}},
+            {"command": "parameters.change", "params": {"name": "L", "expression": length}}
+        ]})
+    };
+    for (length, stays) in [("30 mm", true), ("16 mm", false)] {
+        std::fs::write(dir.0.join("arms.json"), script(length).to_string()).unwrap();
+        for args in [
+            &["run", "arms.json", "--quiet", "--save", "arms.sc"][..],
+            &["run", "arms.json", "--results"],
+            &["run", "arms.sc", "--quiet", "--out", "arms.stl"],
+            &["eval", "arms.sc", "--quiet"],
+            &["eval", "arms.json", "--quiet"],
+        ] {
+            let output = cli().current_dir(&dir.0).args(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("Arms: warning: the sketch constraints conflict (").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+            assert_eq!(stderr.matches("warning:").count(), usize::from(stays), "{length} {args:?}: {stderr}");
+        }
+        assert!(dir.0.join("arms.stl").metadata().unwrap().len() > 0, "the file is still written");
+    }
+}
+
 #[test]
 fn missing_sketch_font_check_ignores_a_missing_glyph_in_an_available_font() {
     let dir = Scratch::new();

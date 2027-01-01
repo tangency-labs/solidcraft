@@ -1206,7 +1206,7 @@
   "ai.prefs.allowed_folders_add": "Přidat složku…",
   "ai.prefs.allowed_folders_clear": "Vymazat vše",
   "ai.prefs.allowed_folders_none": "Žádné další složky nejsou přidané.",
-  "ai.prefs.allowed_folders_note": "Další složky, ve kterých smí Asistent otevírat, ukládat a číst propojené návrhy (kromě složky otevřeného návrhu). Aby změny převzaly nástroje na straně CLI, připojte se znovu nebo začněte nový chat.",
+  "ai.prefs.allowed_folders_note": "Složky, ve kterých smí model používaný přes API otevírat a ukládat návrhy a číst propojené návrhy, kromě složky otevřeného návrhu. Agenti nainstalovaní v tomto počítači smí otevírat a ukládat návrhy v každé složce, ke které máte přístup; zde uvedené složky smí navíc Claude Code číst vlastními nástroji.",
   "ai.prefs.allowed_folders_remove": "Odebrat složku",
   "ai.prefs.availability": "Ovládání asistenta",
   "ai.prefs.background_commands": "Spouštět příkazy agenta na pozadí",

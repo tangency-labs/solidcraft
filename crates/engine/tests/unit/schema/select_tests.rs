@@ -103,6 +103,10 @@ fn strict_keeps_todays_errors() {
         ("select.same_look", json!({})),
         ("select.same_look", json!({"body": "Missing"})),
         ("select.same_look", json!({"body": "Box1", "face": 99})),
+        ("select.same_surface", json!({})),
+        ("select.same_surface", json!({"face": 0})),
+        ("select.same_surface", json!({"body": "Missing", "kind": "plane"})),
+        ("select.same_surface", json!({"body": "Box1", "face": 99})),
     ]);
 }
 
@@ -237,6 +241,28 @@ fn replies_match_the_output_schema() {
     assert!(error.contains("`ad`"), "{error}");
     let error = s.execute("select.clear", &json!({"all": true})).err().map(|e| e.to_string()).unwrap_or_default();
     assert!(error.contains("`all`"), "{error}");
+}
+
+/// #18104: `select.same_surface` describes its three optional keys and the kinds it knows, and
+/// answers the reply `select.set` publishes.
+#[test]
+fn same_surface_describes_its_keys_and_kinds() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Box1"})).unwrap();
+    let described = s.execute("engine.describe", &json!({"command": "select.same_surface"})).unwrap();
+    assert_eq!(described["input"]["additionalProperties"], false);
+    assert_eq!(described["input"]["properties"].as_object().map(|p| p.len()), Some(3));
+    assert!(described["input"].get("required").is_none(), "every key is optional");
+    let kinds = described["input"].to_string();
+    for kind in ["plane", "cylinder", "cone", "sphere", "torus", "freeform"] {
+        assert!(kinds.contains(&format!("\"{kind}\"")), "{kind}: {kinds}");
+    }
+    let output = output_schema_for::<SelectSetResult>().as_value().clone();
+    for p in [json!({"body": "Box1", "face": 0}), json!({"body": "Box1", "kind": "plane"})] {
+        let r = s.execute("select.same_surface", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r, json!({"selected": 6}), "{p}");
+        assert!(conforms(&output, &output, &r), "{r} doesn't match {output}");
+    }
 }
 
 /// #16578: `select.same_look` reads its two optional keys through the published type and answers the

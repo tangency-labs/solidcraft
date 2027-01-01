@@ -225,6 +225,10 @@ pub(crate) fn permission_lines(plugin: &Value) -> Vec<String> {
             other => other.to_string(),
         })
         .collect();
+    // Any spelling of the version the loader accepts, such as `@0.1.0`.
+    if list(plugin.get("capabilities")).iter().any(|capability| capability.split('@').next() == Some("panel-on-show")) {
+        lines.push(tr!("plugin_install.panel_on_show").to_owned());
+    }
     for workspace in plugin.get("workspaces").and_then(Value::as_array).into_iter().flatten() {
         let name = workspace.get("name").and_then(Value::as_str).unwrap_or_default();
         lines.push(tr!("ui.plugin_workspace.install", name = name));
@@ -722,6 +726,16 @@ mod tests {
                 "Refresh after design changes (refresh); cannot edit, write files or start jobs"
             ]
         );
+    }
+
+    #[test]
+    fn plugin_install_review_names_panel_on_show() {
+        // Each test runs in its own process under nextest: load the catalogs, or `tr` returns ids.
+        crate::i18n::install();
+        for capability in ["panel-on-show@0.1", "panel-on-show@0.1.0"] {
+            let lines = permission_lines(&json!({"capabilities":["commands@0.2", "ui@0.1", capability]}));
+            assert!(lines.iter().any(|line| line.contains("panel-on-show@0.1")), "{capability}: {lines:?}");
+        }
     }
 
     #[test]

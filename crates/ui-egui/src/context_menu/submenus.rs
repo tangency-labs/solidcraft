@@ -26,7 +26,7 @@ const TOP: Blocks = &[
 const END: Blocks = &[&["ui.show", "ui.hide", "body.visual_style", "ui.delete"]];
 
 const SELECT: Blocks = &[
-    &["select.set", "select.same_look"],
+    &["select.set", "select.same_look", "select.same_surface"],
     &["select.boundary", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
     &["select.invert", "ui.clear"],
     &["named_selection.save"],
@@ -228,6 +228,8 @@ mod tests {
                 "ui.delete",
             ]
         );
+        let select = menu.iter().find(|row| row.id == "ui.menu.select").unwrap();
+        assert!(top(&select.children).contains(&"select.same_surface"));
         let modify = menu.iter().find(|row| row.id == "ui.menu.modify").unwrap();
         for id in ["solid.shell", "solid.dome"] {
             assert!(top(&modify.children).contains(&id), "{id}");

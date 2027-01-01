@@ -3,6 +3,25 @@ use super::*;
 use solidcraft_engine::doc::{display_units, expr};
 use solidcraft_ui_kit::BackingTooltipExt as _;
 
+fn arrow_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let wheel = app.preferences.wheel_steps_values();
+    let response = setting::step_values(app, ui);
+    if response.changed() {
+        // Keep the inherited wheel choice when the buttons change for the first time.
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
+fn wheel_setting(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Response {
+    let mut wheel = app.preferences.wheel_steps_values();
+    let response = ui_kit::checkbox(ui, tr!(app, "prefs.step_wheel"), &mut wheel);
+    if response.changed() {
+        app.preferences.step_values_wheel = Some(wheel);
+    }
+    response
+}
+
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let label_width = [
@@ -116,12 +135,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     "default_units_for_imports",
                     "Open STEP and other files in the units of new designs",
                 ),
-                (
-                    setting::step_values as fn(&mut SolveApp, &mut egui::Ui) -> egui::Response,
-                    "ui.step_values_tip",
-                    "step_values",
-                    "Step values with the arrow keys and the wheel",
-                ),
+                (arrow_setting, "prefs.step_arrows_tip", "step_values", "Step values with the arrow keys and the wheel"),
+                (wheel_setting, "prefs.step_wheel_tip", "step_values_wheel", "Change values with the mouse wheel"),
                 (
                     setting::value_boxes_in_view,
                     "prefs.value_boxes_in_view_tip",
@@ -131,15 +146,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             ] {
                 ui.horizontal_wrapped(|ui| {
                     let response = setting(app, ui);
-                    let show_wheel = target == "step_values" && app.preferences.step_values;
-                    let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
+                    let wheel_steps = target == "step_values_wheel" && app.preferences.wheel_steps_values();
+                    let help = if wheel_steps && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
                     let response = response.backing_on_hover_text(app.tr_by_id(help));
                     crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
                     if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                         ui_kit::help_icon(ui, app.tr_by_id(help));
                     }
-                    if show_wheel {
+                    if wheel_steps {
                         let mut choice = usize::from(app.preferences.wheel_focused_only);
                         let options = [tr!(app, "prefs.wheel_on_hover"), tr!(app, "prefs.wheel_focused_only")];
                         let segments = ui_kit::Segments {
@@ -333,6 +348,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let unlock = setting::unlock_opened_assemblies(app, ui);
+            crate::scenario::publish_target("prefs:unlock_opened_assemblies", unlock.rect);
             let heal = setting::heal_tolerance_defects(app, ui).on_hover_text(tr!(app, "prefs.heal_tolerance_defects_note"));
             crate::scenario::publish_target("prefs:heal_tolerance_defects", heal.rect);
         });
@@ -362,6 +379,14 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     let response = ui_kit::settings_number(ui, &mut app.preferences.forms_cad_tolerance, 0.000001..=1.0, 0.001);
                     crate::scenario::publish_target("prefs:forms_cad_tolerance", response.rect);
                 });
+            });
+        });
+        ui_kit::settings_section(ui, "delete_checks", tr!(app, "prefs.delete_checks"), |ui| {
+            let to_marker = setting::delete_check_to_marker(app, ui);
+            crate::scenario::publish_target("prefs:delete_check_to_marker", to_marker.rect);
+            ui.add_enabled_ui(app.preferences.delete_check_to_marker, |ui| {
+                let names = setting::delete_names_unchecked(app, ui);
+                crate::scenario::publish_target("prefs:delete_names_unchecked", names.rect);
             });
         });
         ui_kit::settings_section(ui, "linked_designs", tr!(app, "prefs.linked_designs"), |ui| {

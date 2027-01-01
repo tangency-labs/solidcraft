@@ -1189,7 +1189,7 @@
   "ai.prefs.allowed_folders_add": "Ordner hinzufügen…",
   "ai.prefs.allowed_folders_clear": "Alle entfernen",
   "ai.prefs.allowed_folders_none": "Keine zusätzlichen Ordner hinzugefügt.",
-  "ai.prefs.allowed_folders_note": "Zusätzliche Ordner, in denen der Assistent verknüpfte Konstruktionen öffnen, speichern und lesen darf (zusätzlich zum Ordner der geöffneten Konstruktion). Für CLI-Werkzeuge neu verbinden oder einen neuen Chat starten.",
+  "ai.prefs.allowed_folders_note": "Ordner, in denen ein über eine API genutztes Modell Konstruktionen öffnen, speichern und verknüpfte Konstruktionen lesen darf, zusätzlich zum Ordner der geöffneten Konstruktion. Auf diesem Computer installierte Agenten dürfen Konstruktionen in jedem Ordner öffnen und speichern, auf den Sie Zugriff haben; Claude Code darf die hier aufgeführten Ordner außerdem mit seinen eigenen Werkzeugen lesen.",
   "ai.prefs.allowed_folders_remove": "Ordner entfernen",
   "ai.prefs.availability": "Verfügbarkeit",
   "ai.prefs.background_commands": "Langsame Befehle im Hintergrund ausführen",

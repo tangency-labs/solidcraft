@@ -529,6 +529,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 renamed_faces: _,
                 pieces_never_asked: _,
                 tangents_estimated: _,
+                unsure_picks: _,
                 threads_as_symbols: _,
                 joins_saved_as_one: _,
                 weld_touches: _,
@@ -538,6 +539,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 remade_log: _,
                 container_generator: _,
                 kernel: _,
+                kept_on_solidcore: _,
                 deleted_feature_names: _,
                 // Which rebuilt face a kept body's face is: only Use Rebuilt Body reads it.
                 kept_faces: _,

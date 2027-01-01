@@ -478,7 +478,7 @@
     "ai.prefs.allowed_folders_add": "Tilføj mappe …",
     "ai.prefs.allowed_folders_clear": "Fjern alle",
     "ai.prefs.allowed_folders_none": "Ingen ekstra mapper tilføjet.",
-    "ai.prefs.allowed_folders_note": "Ekstra mapper, hvor assistenten må åbne og gemme filer og læse tilknyttede designs ud over mappen med det åbne design. Tilslut igen, eller start en ny chat, før CLI-værktøjer bruger ændringerne.",
+    "ai.prefs.allowed_folders_note": "Mapper, hvor en model, der bruges via en API, må åbne og gemme designs og læse tilknyttede designs ud over mappen med det åbne design. Agenter, der er installeret på denne computer, må åbne og gemme designs i alle mapper, du har adgang til; mapperne her er også dem, Claude Code må læse med sine egne værktøjer.",
     "ai.prefs.allowed_folders_remove": "Fjern mappe",
     "ai.prefs.control_failed": "Kontrolkanalen kunne ikke starte: {error}",
     "ai.prefs.control_from_launch": "Startet med --control på port {port} ved denne kørsel. Ændringer her træder i kraft, næste gang SolidCraft starter uden --control.",

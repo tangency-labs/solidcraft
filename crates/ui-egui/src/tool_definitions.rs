@@ -61,6 +61,7 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             end_mode,
             end_offset,
             symmetric,
+            thickness_side,
             ..
         } => {
             const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
@@ -73,7 +74,8 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             if *direction == 0 && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            let by_vector = *direction == 3;
+            // A wall along a chosen direction is centred on its line.
+            let (by_vector, along_sketch) = (*direction == 3, *direction < 2);
             let mut fields = vec![
                 Field::choice("direction", "Direction", direction, &["In plane", "Normal", "ui.rib_direction_axis", "ui.rib_direction_vector"])
                     .reveals(&["Axis"]),
@@ -86,10 +88,11 @@ pub(crate) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                     Field::expr("growth_z", "Z", z, "").with_quantity(Quantity::Unitless),
                 ]);
             }
-            fields.extend([
-                Field::positive("thickness", "Thickness", thickness, ""),
-                Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
-            ]);
+            fields.push(Field::positive("thickness", "Thickness", thickness, ""));
+            if along_sketch {
+                fields.push(Field::choice("rib_thickness_side", "ui.rib_thickness_side", thickness_side, &super::RIB_THICKNESS_SIDE_LABELS));
+            }
+            fields.push(Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")));
             let has_distance = *start_mode == 2 || *end_mode == 2;
             for (key, label, mode, offset_key, offset, offset_label, gap_label) in [
                 ("start_mode", "ui.start", start_mode, "start_offset", start_offset, "ui.rib_start_offset", "ui.rib_start_gap"),

@@ -139,8 +139,12 @@ struct Chosen {
 fn chosen(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>]) -> Result<Chosen> {
     let made = |follow: Follow| -> Result<(bool, Chosen)> {
         let mut plan = planned(body, at, r, handles, follow)?;
-        let (follows, notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
-        Ok((follows, Chosen { handles, surface: built(body, r, plan), notes }))
+        let side = chain_side_state(body, &plan.chain, r.chain_side);
+        let (follows, mut notes, handles) = (plan.follows, std::mem::take(&mut plan.notes), handles_of(&plan));
+        if let ChainSideState::NotFound(at) = side {
+            notes.push(RuledNote::SideNotFound { at });
+        }
+        Ok((follows, Chosen { handles, surface: built_sheet(body, r, plan, matches!(side, ChainSideState::Flip)), notes }))
     };
     let valid = |made: &Result<Body>| made.as_ref().is_ok_and(|b| b.crossed_face_loops().is_ok_and(|n| n == 0));
     let (follows, mut first) = made(Follow::OrSmoother)?;
@@ -166,6 +170,12 @@ pub(crate) fn ruled_surface_close(body: &Body, at: &[Vec3], r: &Ruled, tol: f64)
 
 /// The ruled surface of `plan` (strips, joints and corner faces) as one surface body.
 fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
+    let flip_sheet = matches!(chain_side_state(body, &plan.chain, r.chain_side), ChainSideState::Flip);
+    built_sheet(body, r, plan, flip_sheet)
+}
+
+/// [`built`] with `flip_sheet` already decided from [`chain_side_state`].
+fn built_sheet(body: &Body, r: &Ruled, plan: Plan, flip_sheet: bool) -> Result<Body> {
     let Plan { chain, closed, mode, eps, strips, .. } = plan;
     let n = chain.len();
     let rec = body.record();
@@ -219,7 +229,100 @@ fn built(body: &Body, r: &Ruled, plan: Plan) -> Result<Body> {
             pieces.push((f, h));
         }
     }
-    sheet_of(pieces, true, &[body])
+    let sheet = sheet_of(pieces, true, &[body])?;
+    if !flip_sheet {
+        return Ok(sheet);
+    }
+    let srec = sheet.record();
+    let turn: Vec<(usize, bool)> = (0..srec.faces.len()).map(|f| (f, true)).collect();
+    let flipped = crate::surfaces::taken(&sheet, srec, &turn)?;
+    let history = sheet.history().and_then(|before| flipped.history().and_then(|after| after.clone().substituted(0, before).ok()));
+    Ok(flipped.with_checked_history(history, &record::counts(&[body])))
+}
+
+/// Tangent of edge `edge` oriented along `forward` at the parameter closest to `anchor` (or its
+/// midpoint if closest-point drops fail).
+fn chain_edge_tangent_at(rec: &Brep, edge: usize, forward: bool, anchor: Vec3, reach: f64) -> Option<Vec3> {
+    let e = rec.edges.get(edge)?;
+    let base = base_curve(rec, edge, forward).ok()?;
+    let [t0, t1] = e.interval;
+    let frac = if (t1 - t0).abs() > 1e-30
+        && let Ok(Some(c)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, anchor.into(), reach)
+    {
+        ((c.parameter - t0) / (t1 - t0)).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let f = if forward { frac } else { 1.0 - frac };
+    point_tangent(&base, f).map(|(_, der)| der)
+}
+
+/// How `chain` compares with a saved `(point, tangent)` anchor on one of its edges
+/// ([`Ruled::chain_side`], #43662).
+enum ChainSideState {
+    /// No saved anchor, or the chain runs the saved way along the anchored edge.
+    Keep,
+    /// The anchored edge lies on the chain and runs opposite to the saved direction: turn the
+    /// stitched sheet over.
+    Flip,
+    /// A saved anchor was given, but its point could not be matched to an edge of the built chain
+    /// (or its tangent could not be read), so the sheet fell back to its natural side.
+    NotFound(Vec3),
+}
+
+/// Compares `chain` against a saved `(point, tangent)` anchor (`Ruled::chain_side`, #43662).
+fn chain_side_state(body: &Body, chain: &[(usize, bool)], chain_side: Option<(Vec3, Vec3)>) -> ChainSideState {
+    let Some((anchor_p, anchor_tan)) = chain_side else { return ChainSideState::Keep };
+    let rec = body.record();
+    let reach = body.size() * 0.05 + 1e-6;
+    let Some((_, edge)) = crate::surfaces::nearest_rim_edge(rec, anchor_p, reach) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    let Some(&(_, forward)) = chain.iter().find(|&&(e, _)| e == edge) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    let Some(der) = chain_edge_tangent_at(rec, edge, forward, anchor_p, reach) else {
+        return ChainSideState::NotFound(anchor_p);
+    };
+    if solidcore_ops::ruled_strip::unit_tangent(a3(der)).is_none() || solidcore_ops::ruled_strip::unit_tangent(a3(anchor_tan)).is_none() {
+        return ChainSideState::NotFound(anchor_p);
+    }
+    if solidcore_ops::ruled_strip::chain_tangent_reverses(a3(der), a3(anchor_tan)) { ChainSideState::Flip } else { ChainSideState::Keep }
+}
+
+/// One staying edge's own pick and effective chain traversal direction before an edit changes a
+/// Ruled Surface's `edges` from `old_edges` (with `old_chain_side`) to `new_edges`, in `body`'s
+/// frame (#43662). Saving the staying edge's own pick (rather than its midpoint) ensures the
+/// anchor is still found whenever the edge pick itself survives a later resize. Returns `None` if
+/// no edge from the old chain is present in `new_edges` or the old chain cannot be read.
+pub fn ruled_chain_edge_direction(
+    body: &Body,
+    old_edges: &[Vec3],
+    old_chain_side: Option<(Vec3, Vec3)>,
+    new_edges: &[Vec3],
+) -> Result<Option<(Vec3, Vec3)>> {
+    if body.require_brep("ruled surface").is_err() {
+        return Ok(None);
+    }
+    let Ok((old_chain, _)) = picked_rim_chain(body, old_edges) else { return Ok(None) };
+    let rec = body.record();
+    let reach = body.size() * 0.05 + 1e-6;
+    let old_edge_ids: Vec<usize> = old_edges.iter().filter_map(|p| crate::surfaces::nearest_rim_edge(rec, *p, reach).map(|(_, e)| e)).collect();
+    let new_edge_picks: Vec<(Vec3, usize)> =
+        new_edges.iter().filter_map(|&p| crate::surfaces::nearest_rim_edge(rec, p, reach).map(|(_, e)| (p, e))).collect();
+    let new_edge_ids: Vec<usize> = new_edge_picks.iter().map(|&(_, e)| e).collect();
+    if old_edge_ids == new_edge_ids && old_chain_side.is_none() {
+        return Ok(None);
+    }
+    let Some((edge, forward, pick)) =
+        old_chain.iter().find_map(|&(e, forward)| new_edge_picks.iter().find(|&&(_, ne)| ne == e).map(|&(p, _)| (e, forward, p)))
+    else {
+        return Ok(None);
+    };
+    let flipped = matches!(chain_side_state(body, &old_chain, old_chain_side), ChainSideState::Flip);
+    let Some(der) = chain_edge_tangent_at(rec, edge, forward ^ flipped, pick, reach) else { return Ok(None) };
+    let Some([ux, uy, uz]) = solidcore_ops::ruled_strip::unit_tangent(a3(der)) else { return Ok(None) };
+    Ok(Some((pick, Vec3::new(ux, uy, uz))))
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
@@ -1657,7 +1760,7 @@ mod tests {
         (a - b).abs() / b.abs().max(1e-9)
     }
     fn ruled(mode: RuledMode, distance: f64, face: Vec3) -> Ruled {
-        Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face: Some(face) }
+        Ruled { distance, mode, flip: false, corners: RuledCorners::Mitre, face: Some(face), chain_side: None }
     }
     fn area(b: &Body) -> f64 {
         measure(b).unwrap().area
@@ -2084,7 +2187,7 @@ mod tests {
                 for width in [0.001, 0.5, 2.0, 5.0] {
                     let angle = f64::to_radians(degrees);
                     let mode = if degrees == 0.0 { RuledMode::Normal } else { RuledMode::Angle { angle, reference: None } };
-                    let r = Ruled { distance: width, mode, flip, corners: RuledCorners::Mitre, face: None };
+                    let r = Ruled { distance: width, mode, flip, corners: RuledCorners::Mitre, face: None, chain_side: None };
                     let s = ruled_surface(&b, &edge, &r).unwrap();
                     let told = format!("{degrees} degrees, {width} wide, flip {flip}");
                     assert!(s.is_surface() && s.face_count() == 1, "{told}");
@@ -2110,7 +2213,7 @@ mod tests {
         for mode in [RuledMode::Normal, RuledMode::Angle { angle: 70f64.to_radians(), reference: None }] {
             let strip = |span: [(f64, f64); 4]| {
                 let (middle, _) = cubic(&span, 0.5);
-                let r = Ruled { distance: 2.0, mode, flip: false, corners: RuledCorners::Mitre, face: None };
+                let r = Ruled { distance: 2.0, mode, flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
                 area(&ruled_surface(&wall(&[span], true), &[Vec3::new(middle.x, middle.y, 20.0)], &r).unwrap())
             };
             let (whole, halves) = (strip(WAVE), strip([p0, a, am, c]) + strip([c, mz, z, p3]));
@@ -2128,7 +2231,7 @@ mod tests {
         let b = spline_wall(&bends);
         assert_eq!(b.face_count(), 1);
         for flip in [false, true] {
-            let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+            let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None, chain_side: None };
             let s = ruled_surface(&b, &[Vec3::new(12.0, 8.0, 20.0)], &r).unwrap();
             let up = if flip { PI } else { 0.0 };
             let want = strip_area(&bends, 2.0, up, side_of(&s, &bends, 2.0, up));
@@ -2147,7 +2250,8 @@ mod tests {
         let b = wall(&spans, false);
         assert_eq!(b.face_count(), 2);
         let at = spans.map(|s| cubic(&s, 0.5).0).map(|p| Vec3::new(p.x, p.y, 20.0));
-        let normal = |distance: f64, flip: bool| Ruled { distance, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+        let normal =
+            |distance: f64, flip: bool| Ruled { distance, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None, chain_side: None };
         let mut inside = None;
         for flip in [false, true] {
             let s = ruled_surface(&b, &at, &normal(1.0, flip)).unwrap();
@@ -2183,7 +2287,7 @@ mod tests {
         let (middle, _) = cubic(&WAVE, 0.5);
         let edge = [Vec3::new(middle.x, middle.y, 20.0)];
         for flip in [false, true] {
-            let r = Ruled { distance: 20.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
+            let r = Ruled { distance: 20.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None, chain_side: None };
             assert!(matches!(planned(&b, &edge, &r, &[], Follow::Within(0.01)), Err(KernelError::Invalid(m)) if m.contains("fold over itself")));
             let [kept, smoother] = [Follow::OrSmoother, Follow::Smoother].map(|f| planned(&b, &edge, &r, &[], f).unwrap());
             assert!(!kept.follows);
@@ -2201,7 +2305,7 @@ mod tests {
         let b = wall(&[WAVE], true);
         let (middle, _) = cubic(&WAVE, 0.5);
         let edge = [Vec3::new(middle.x, middle.y, 20.0)];
-        let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip: false, corners: RuledCorners::Mitre, face: None };
+        let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip: false, corners: RuledCorners::Mitre, face: None, chain_side: None };
         let handles = ruled_far_handles(&b, &edge, &r).unwrap();
         let count = handles[0].as_ref().unwrap().len();
         assert!(count > 2, "{count}");
@@ -2234,7 +2338,14 @@ mod tests {
         assert_eq!(b.face_count(), 1);
         let edge = [Vec3::new(0.0, -12.0, 20.0)];
         // The side where the strip can follow its rulings is the inside: outside, it folds at the neck.
-        let sides = [false, true].map(|flip| Ruled { distance: 6.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None });
+        let sides = [false, true].map(|flip| Ruled {
+            distance: 6.0,
+            mode: RuledMode::Normal,
+            flip,
+            corners: RuledCorners::Mitre,
+            face: None,
+            chain_side: None,
+        });
         let inside: Vec<Ruled> = sides.into_iter().filter(|r| planned(&b, &edge, r, &[], Follow::OrSmoother).unwrap().follows).collect();
         let [r] = inside.as_slice() else { panic!("one side: {inside:?}") };
         let crossed = |s: &Body| s.crossed_face_loops().unwrap();
@@ -2257,7 +2368,7 @@ mod tests {
 
     /// The settings of a strip `d` wide along the face's normal.
     fn normal_strip(d: f64, flip: bool) -> Ruled {
-        Ruled { distance: d, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None }
+        Ruled { distance: d, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None, chain_side: None }
     }
 
     /// #40871: the parabola y = 8 - 0.08 (x - 10)² bends tightest at its top, to a radius of
@@ -2334,7 +2445,14 @@ mod tests {
             let wall = crate::extrude_sheet(&Plane::named("XY").unwrap(), &[vec![arc]], 0.0, 10.0).unwrap();
             let at = Vec3::new(10.0 * (sweep / 2.0).det_cos(), 10.0 * (sweep / 2.0).det_sin(), 10.0);
             for (direction, distance) in [(Vec3::X, 5.0), (Vec3::X, 1.0), (Vec3::X * -1.0, 5.0)] {
-                let r = Ruled { distance, mode: RuledMode::Direction(direction), flip: false, corners: RuledCorners::Mitre, face: None };
+                let r = Ruled {
+                    distance,
+                    mode: RuledMode::Direction(direction),
+                    flip: false,
+                    corners: RuledCorners::Mitre,
+                    face: None,
+                    chain_side: None,
+                };
                 let said = planned(&wall, &[at], &r, &[], Follow::OrSmoother).map_or(true, |plan| !plan.notes.is_empty());
                 assert_eq!(said, end > 90.0, "{end} {direction:?} {distance}");
             }
@@ -2374,7 +2492,14 @@ mod tests {
             ruled_surface(
                 &sheet,
                 &at,
-                &Ruled { distance: d, mode: RuledMode::Direction(direction), flip: false, corners: RuledCorners::Mitre, face: None },
+                &Ruled {
+                    distance: d,
+                    mode: RuledMode::Direction(direction),
+                    flip: false,
+                    corners: RuledCorners::Mitre,
+                    face: None,
+                    chain_side: None,
+                },
             )
         };
         for (end, rise) in [(60.0, 75f64.sqrt()), (85.0, 9.961946980917455), (89.9, 9.999984769132877)] {

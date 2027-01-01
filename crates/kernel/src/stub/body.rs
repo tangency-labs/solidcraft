@@ -616,6 +616,14 @@ impl Body {
         refused("the faces within reach of a point")
     }
 
+    /// For each point, the faces of `among` within `reach` of it.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn faces_within_each(&self, _points: &[Vec3], _among: &[usize], _reach: f64) -> Result<Vec<Vec<usize>>> {
+        refused("the faces within reach of points")
+    }
+
     /// Every edge within `reach` of `p`, by its exact distance to the edge's own curve.
     ///
     /// # Errors
@@ -718,6 +726,20 @@ impl Body {
     /// answers for a body another kernel holds.
     #[must_use]
     pub fn edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`:
+    /// always `true`, as [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
+        true
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: always `true`, as
+    /// [`Body::edges_may_reach`].
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, _p: Vec3, _reach: f64) -> bool {
         true
     }
 

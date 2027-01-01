@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Afegeix una carpeta…",
   "ai.prefs.allowed_folders_clear": "Esborra-ho tot",
   "ai.prefs.allowed_folders_none": "No s'han afegit carpetes extres.",
-  "ai.prefs.allowed_folders_note": "Carpetes extres que l'Assistent pot obrir, desar i llegir dissenys vinculats (a més de la carpeta del disseny obert). Reconecteu o inicieu un xat nou perquè les eines CLI recollin els canvis.",
+  "ai.prefs.allowed_folders_note": "Carpetes on un model utilitzat a través d'una API pot obrir i desar dissenys i llegir dissenys vinculats, a més de la carpeta del disseny obert. Els agents instal·lats en aquest ordinador poden obrir i desar dissenys a totes les carpetes a què teniu accés; les carpetes d'aquesta llista també són les que Claude Code pot llegir amb les seves pròpies eines.",
   "ai.prefs.allowed_folders_remove": "Treu la carpeta",
   "ai.prefs.availability": "Disponibilitat",
   "ai.prefs.background_commands": "Executar les ordres de l'agent en segon pla",

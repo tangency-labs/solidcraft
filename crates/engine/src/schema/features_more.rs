@@ -22,7 +22,8 @@ use super::motion::require;
 use super::types::{
     AngleExpr, AxisDir, CoilAxis, CoilEndCutParam, CoilHeightMeasureParam, CoilSectionParam, CoilSectionPositionParam, Direction3, DomeShapeParam,
     EmbossFacePoint, EmbossModeParam, FaceRef, FeatureCommon, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OperationParam, PlaneParam, Point3,
-    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, SketchRef, StringList, TouchingParam, feature_common, present,
+    PointExpr3, ProfilesParam, RibDirectionParam, RibOperationParam, RibThicknessSideParam, SketchRef, StringList, TouchingParam, feature_common,
+    present,
 };
 use crate::params::{self, MAX_STRING_LIST};
 
@@ -177,6 +178,10 @@ pub struct RibParams {
     /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
     #[serde(default)]
     pub symmetric: Option<bool>,
+    /// Which side of the sketch line (`direction: normal`) or sketch plane (`direction: in_plane`)
+    /// the wall places its thickness on: `center` (default), `side1`, or `side2` (#31936).
+    #[serde(default)]
+    pub thickness_side: Option<RibThicknessSideParam>,
     /// Default true: with `direction: normal`, a mirrored or patterned copy of a one-sided wall
     /// grows to the side of the sketch the wall itself took. False: each copy decides again, as
     /// ribs saved before it keep.
@@ -304,9 +309,7 @@ fn fill_tools_schema(_: &mut SchemaGenerator) -> Schema {
     names_schema("The tool bodies whose surfaces bound the cells, by name: 1 to 64.", MAX_TOOLS)
 }
 
-/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill. The handler skips an
-/// item that isn't a point and refuses the call only when none is left; the contract refuses
-/// any such item.
+/// Boundary Fill's `cells`: 1 to 1000 points, each inside one cell to fill.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FillCells(pub Vec<Value>);
 

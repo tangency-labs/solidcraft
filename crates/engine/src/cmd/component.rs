@@ -190,7 +190,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              same placement row by row: three rows, the translation in the last column of each",
         ),
     CommandSpec::new("component.properties", "Component Physical Properties", crate::checked!("component.properties", properties::component))
-        .icon("measure").noundo()
+        .icon("mass_properties").noundo()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<PropertiesResult>)
         .params("component?: id or name (default active); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (what to give the moment of inertia about too: a point in mm; point: {vertex: [x, y, z]} or a construction point's name; axis: {edge: [x, y, z]} (straight or circular), {face: [x, y, z]} (cylinder, cone or torus), X, Y, Z, a construction axis's name, {sketch, curve} (a sketch line) or {origin?, dir}. A pick is a point on it in world mm, and body beside it, the body's name as the view shows it such as `Block (Block:2)`, says which placement of a part is meant; one that finds nothing, or an edge with no axis, is refused with the reason); measures the first placement, or all placements for root, including pending moves; material-aware mass and center of mass in world coordinates; volume, density, mass, center of mass and inertia_g_mm2 (the inertia tensor about the body's center of mass, world axes, integrated on its exact surfaces; a mesh body's from its triangles) only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; a body the kernel cannot measure (degenerate or zero volume) is left out and named in unmeasured_bodies and warnings; when a closed body's inertia is unknown (a mesh body whose mesh does not close, or a failed exact integration, named in warnings), total.inertia_g_mm2 stays null and total.partial_inertia_g_mm2 (the other bodies, about the same centre) and total.inertia_omitted_bodies appear; total.first_moment_g_mm (mass × center of mass), inertia_g_mm2 about the total center of mass, principal_moments_g_mm2 (smallest first) and principal_axes (unit, right-handed); with about, total.inertia_about: {point, inertia_g_mm2} (the tensor about the point, world axes) or {axis: {origin, direction}, moment_g_mm2, radius_of_gyration_mm} (one moment about the line, the same either way along it); while total.inertia_g_mm2 is null, its inertia_g_mm2, or its moment_g_mm2 and radius_of_gyration_mm, are null too. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; the placement measured counts whatever its type"),
@@ -200,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyCollisionResult>)
         .params("body: its name, or component: id or name for all its bodies; shape: auto|mesh|box|cylinder|sphere|none: what it looks like to a simulator (URDF export; box, cylinder and sphere are set in the body's bounding box)"),
     CommandSpec::new("body.mass", "Include in Mass", crate::checked!("body.mass", properties::body_mass))
-        .icon("measure")
+        .icon("mass_properties")
         .contract(&properties::BODY_MASS_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyMassResult>)
         .params("body: its name, or bodies: several, or component: id or name for all its own bodies; include: bool: false leaves the bodies out of the mass (a body there only to be seen, such as a cable or tendon drawn along its route): they keep their material and look but add no mass, centre of mass or inertia to component.properties, occurrence.properties, assembly.mass_properties, the bill of materials' weight or a URDF, MJCF, SDF or USD export, where they are still drawn and collide as body.collision says; a link holding only such bodies is written as a link with no closed body is (URDF, MJCF and SDF give it their token mass, USD writes its placement with no rigid body or mass); true counts them again; mass?: kg (one body; null takes it off): the body weighs that instead of its volume times its material's density, in all of those and the joint tools, its centre of mass its shape's and its inertia scaled with it; include or mass or both; saved in the design"),
@@ -220,12 +220,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<crate::schema::component::BodyTriangleEdgesResult>)
         .params("body: a mesh body's name, or bodies: several; show?: bool (default true): true draws each side of their triangles as a faint line in every visual style, edge lines shown or not, to inspect a mesh; false draws only their outlines; refused for a body that is not a mesh; saved in the design"),
     CommandSpec::new("component.physical_override", "Mass Override", crate::checked!("component.physical_override", properties::physical_override))
-        .icon("measure")
+        .icon("mass_properties")
         .contract(&properties::PHYSICAL_OVERRIDE_CONTRACT)
         .output(crate::schema::output_schema_for::<crate::schema::component::PhysicalOverrideResult>)
         .params("component; mass?: kg; com?: [x, y, z] mm; inertia?: [xx, yy, zz, xy, xz, yz] kg m² (omit all to clear): what robot exports use for the component's own bodies"),
     CommandSpec::new("occurrence.properties", "Occurrence Physical Properties", crate::checked!("occurrence.properties", properties::occurrence))
-        .icon("measure").noundo()
+        .icon("mass_properties").noundo()
         .contract(&OCCURRENCE_PROPERTIES_CONTRACT)
         .output(output_schema_for::<OccurrencePropertiesResult>)
         .params("occurrence: id or name; path?: [occurrence ids] (required if nested under multiple instances); descendants?: bool (default true); about?: [x, y, z] | {point} | {axis} (a point in mm, or a point or axis picked or named, as in component.properties); with?: [[occurrence ids]…] (other placements measured together with this one, each a path from the top: bodies and total cover them all and placements has a row for each, with its mass, volume and area). Physical properties of this placement in world coordinates, including pending moves; volume, density, mass, center of mass and inertia_g_mm2 only for closed, consistently oriented bodies; total.open_bodies_skipped counts open bodies excluded from volume/mass totals; bodies the kernel cannot measure are left out and named in unmeasured_bodies and warnings; total inertia as in component.properties. A placement inside it that counts as a reference (its occurrence's bom_type, else its component's) adds nothing, nor does anything inside that; this placement counts whatever its type. placement: where the occurrence sits, in_parent and world, each {position (mm), axis, angle_deg, matrix (the 3×4 rows occurrence.move takes)}"),
@@ -1421,6 +1421,43 @@ fn move_sketches(s: &mut Session, p: &Value) -> Result<Value> {
     reply(MoveSketchesResult { sketches: ids, component: to, param_warnings: Vec::new() })
 }
 
+/// What a pattern places the copy `id` from, nearest first: its seed, then that one's seed when
+/// it is itself a copy, up to an occurrence no pattern placed. Empty for anything else.
+fn pattern_chain(seeds: &BTreeMap<u64, u64>, id: u64) -> Vec<u64> {
+    std::iter::successors(Some(id), |at| seeds.get(at).copied().filter(|seed| seed != at)).skip(1).take(seeds.len()).collect()
+}
+
+/// Whether a joint that is not suppressed names the occurrence `id`: the joint solve places it.
+fn jointed(s: &Session, id: u64) -> bool {
+    let ids = BTreeSet::from([id]);
+    s.doc.assembly.joints.iter().any(|j| !j.suppressed && j.uses_any_occurrence(&ids))
+}
+
+/// A copy a component pattern places, as a refusal to move it on its own: the pattern would put it
+/// straight back. A copy moved with what it is placed from (`moving`) goes where that takes it, and
+/// one a joint holds is the joint solve's to place.
+fn placed_by_pattern(s: &Session, id: u64, moving: &BTreeSet<u64>, cmd: &str) -> Result<()> {
+    let chain = pattern_chain(&s.doc.pattern_occurrence_seeds(), id);
+    let Some(&original) = chain.last() else { return Ok(()) };
+    if jointed(s, id) || chain.iter().any(|from| moving.contains(from)) {
+        return Ok(());
+    }
+    let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
+    Err(bad(cmd, format!("{} is a copy a pattern places: move {} instead, or edit the pattern", name(id), name(original))))
+}
+
+impl Session {
+    /// `paths` without the pattern copies chosen together with what their pattern places them from:
+    /// the pattern takes those along, and moving one as well is refused. For a front end that
+    /// moves several placements with one `occurrence.move` each.
+    pub fn without_carried_copies(&self, paths: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+        let seeds = self.doc.pattern_occurrence_seeds();
+        let chosen: BTreeSet<u64> = paths.iter().filter_map(|path| path.last().copied()).collect();
+        let carried = |id: u64| !jointed(self, id) && pattern_chain(&seeds, id).iter().any(|from| chosen.contains(from));
+        paths.into_iter().filter(|path| !path.last().is_some_and(|&id| carried(id))).collect()
+    }
+}
+
 /// `occurrence.copy`: one more occurrence of a component, sharing its contents, placed from the
 /// occurrence given or the component's first: at that one's transform, a pending move included,
 /// or with `in_place` where it is in the world.
@@ -1638,6 +1675,7 @@ fn move_occurrence(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} is held in {name} by a rigid group: move {name}, or Unlock Contents (component.unlock) first", o.name)));
     }
     mirror::placed_by_mirror(s, id, cmd)?;
+    placed_by_pattern(s, id, &BTreeSet::new(), cmd)?;
     if p.get("until_contact").is_some_and(|u| !u.is_null()) {
         return move_until_contact(s, p, id, cmd);
     }

@@ -448,6 +448,32 @@ fn auto_constrain_makes_a_line_tangent_to_the_arc_it_only_touches() {
     assert_eq!(sketch(&s).constraints.len(), before);
 }
 
+/// #43966: a circle centre that a distance holds on an axis of the origin gets the size across
+/// that axis, not a second one along it, so the distance can still be changed.
+#[test]
+fn auto_constrain_sizes_a_centre_on_an_axis_across_it() {
+    for (center, along) in [([10, 0], 'x'), ([0, 10], 'y'), ([-10, 0], 'x')] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center": center, "radius": 3}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": "6", "scale_sketch": false}));
+        run(&mut s, "sketch.dimension", json!({"entities": ["origin", "c1.center"], "type": "distance", "value": "10", "scale_sketch": false}));
+        let r = run(&mut s, "sketch.auto_constrain_from_datum", json!({}));
+        assert_eq!((&r["dof"], r["added"].as_array().map(Vec::len)), (&json!(0), Some(1)), "{center:?}: {r}");
+        let added = sketch(&s).constraints.last().unwrap().kind.clone();
+        let across = match added {
+            ConstraintKind::DistanceY { value, .. } => along == 'x' && value.abs() < 1e-9,
+            ConstraintKind::DistanceX { value, .. } => along == 'y' && value.abs() < 1e-9,
+            _ => false,
+        };
+        assert!(across, "{center:?}: {added:?}");
+        run(&mut s, "parameters.change", json!({"changes": {"d2": "11"}}));
+        let sk = sketch(&s);
+        let at = sk.center(sk.curve_index("c1").unwrap()).unwrap();
+        let want = center.map(|v| f64::from(v) * 1.1);
+        assert!((at.x - want[0]).abs() < 1e-7 && (at.y - want[1]).abs() < 1e-7, "{center:?}: {at:?}");
+    }
+}
+
 /// #43692: a freedom that only touching curves take away, and that Auto Constrain finds nothing
 /// for, is not one it reports: the reply's degrees of freedom are the sketch's.
 #[test]
@@ -5979,9 +6005,9 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     ];
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let kept = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), free: dof, touching: 0, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
-        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
+        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.free)
     };
     assert_eq!(kept(0), (vec![0, 1], dof - 2));
     assert_eq!(kept(super::MAX_TRIALS - 1), (vec![], dof));
@@ -6013,10 +6039,10 @@ fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
         .collect();
     let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
     let judge = |trials: usize| {
-        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, search: search(trials), kept: Vec::new() };
+        let mut dims = super::MeasuredDims { sk: sk.clone(), free: dof, touching: 0, search: search(trials), kept: Vec::new() };
         dims.keep(&group, None);
         let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
-        assert_eq!(dims.dof, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
+        assert_eq!(dims.free, fresh.dof, "{} solves", super::MAX_TRIALS - trials);
         (dims.kept.len(), dims.search.trials - trials)
     };
     let (all, needed) = judge(0);

@@ -365,6 +365,11 @@ sweep_options
     Twist = sweep.twist (Angle)
     Scale = sweep.scale (Unitless)
   expressions: sweep.twist, sweep.scale
+sweep_square_to_faces
+  inputs:
+    Angle to Faces = sweep.angle (Angle)
+    Twist = sweep.twist (Angle)
+  expressions: sweep.angle, sweep.twist
 shell
   inputs:
     Thickness = shell.thickness (Length)

@@ -432,15 +432,14 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 #[cfg(test)]
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_with_walls(b, open, thickness).map(|(made, _)| made)
+    shell_noted(b, open, thickness).map(|(made, _)| made)
 }
 
 /// A shell's refusal, with the kernel's own where the shell itself was refused.
 type ShellRefusal = Box<(KernelError, Option<SmError>)>;
 
-/// [`crate::shell`] through SMLib, with each place where a feature it left solid leaves the wall
-/// thicker than asked.
-pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, Vec<solidcraft_kernel_api::ThickWall>)> {
+/// [`crate::shell`] through SMLib, with what it made otherwise than asked.
+pub(crate) fn shell_noted(b: &Body, open: &[Vec3], thickness: f64) -> Result<(Body, solidcraft_kernel_api::ShellNotes)> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -455,9 +454,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // A refusal comes with the kernel's own, where the shell itself was refused.
     let once_open_at = |opened: &[usize], t: f64, rules: ShellRules| {
         crate::validation::validating(crate::Validation::EachStep, || {
-            let (result, walls) =
-                tagged.shell_faces_with_walls(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
-            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, walls)).map_err(|e| Box::new((e, None)))
+            let (result, notes) =
+                tagged.shell_faces_noted(opened, -t, rules).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;
+            finish_run("shell", b, &sb, order.clone(), result).map(|made| (made, notes)).map_err(|e| Box::new((e, None)))
         })
         .0
     };
@@ -567,7 +566,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             Box::new((crate::failure::remember(error, code), failure))
         })
     };
-    let ((r, h), walls) = match settled(first) {
+    let ((r, h), notes) = match settled(first) {
         Ok(done) => done,
         Err(refusal) => {
             let (first, failure) = *refusal;
@@ -619,15 +618,24 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         }
     };
     let h = h.and_then(|h| with_offsets(&r, b, h, thickness));
-    Ok((r.with_checked_history(h, &record::counts(&[b])), thick_walls(b, walls, thickness)))
+    let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let sharp_inside = notes.sharp_inside.into_iter().map(|c| solidcraft_kernel_api::SharpInside {
+        face: c.at.and_then(|p| b.nearest_face(point(p))).map(|(_, face)| face),
+        at: c.at.map(point),
+        radius: c.radius,
+        least: c.least,
+    });
+    let notes = solidcraft_kernel_api::ShellNotes { sharp_inside: sharp_inside.collect(), walls: thick_walls(b, notes.walls, thickness) };
+    Ok((r.with_checked_history(h, &record::counts(&[b])), notes))
 }
 
 /// The places `walls` where a shell of `b` left the wall thicker than the `thickness` asked, each
 /// with the face of `b` it is under.
 fn thick_walls(b: &Body, walls: Vec<solidcraft_smlib::ThickWall>, thickness: f64) -> Vec<solidcraft_kernel_api::ThickWall> {
     let point = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let face_at = |p: [f64; 3]| b.nearest_face(point(p)).map(|(_, face)| face);
     let walls = walls.into_iter().map(|w| solidcraft_kernel_api::ThickWall {
-        face: b.nearest_face(point(w.outside)).map(|(_, face)| face),
+        face: face_at(w.outside),
         at: point(w.at),
         thickness: w.thickness,
         asked: thickness,
@@ -651,12 +659,14 @@ pub(crate) fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<(
     let ((r, h), walls) = crate::validation::validating(crate::Validation::EachStep, || {
         let made = solidcore_ops::session::settling_narrow_gaps(
             || {
-                let once = || tagged.shell_faces_with_walls(&opened.smlib, thickness, ShellRules::Usual);
+                let once = || tagged.shell_faces_noted(&opened.smlib, thickness, ShellRules::Usual);
                 solidcore_ops::session::settling_node_ends(once, std::result::Result::is_ok)
             },
             std::result::Result::is_ok,
         );
-        let (result, walls) = made.map_err(|e| refused("shell", Some(thickness), e))?;
+        // (corners are left sharp inside a wall grown inward only: here just in a cavity of the body,
+        // which is not said)
+        let (result, solidcraft_smlib::ShellNotes { walls, .. }) = made.map_err(|e| refused("shell", Some(thickness), e))?;
         finish_run("shell", b, &sb, order.clone(), result).map(|finished| (finished, walls))
     })
     .0?;
@@ -1034,6 +1044,8 @@ pub fn rounds_left_on_edges(b: &Body, at: &[Vec3], motion: Option<(Vec3, Vec3, V
 /// numbering, and `at` the points that picked the faces, where points did.
 fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFaces, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
+    // A surface body that closes has no free edge: its faces move as a solid's do, and always did.
+    let sheet = b.is_surface() && b.open_edge_count()? > 0;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     // (only a body the boolean made of touching solids taken a few at a time is asked for the face meant)
     let apart = solidcore_ops::boolean::kept_so_far();
@@ -1046,6 +1058,8 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     let (r, extended) = match run.map_err(|e| refused(NAME, None, e)) {
         Ok(r) => r,
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        // (an open surface body sweeps no space to take from it or add to it)
+        Err(e) if sheet => return Err(e),
         // (no round is told of here: the kernel extended none)
         Err(e) => {
             let moved = match crate::swept_face::instead(NAME, b, &picked.input, distance)? {
@@ -1068,13 +1082,36 @@ fn offset_picked(b: &Body, (sb, order): (&Brep, Option<Order>), picked: PickedFa
     };
     let (r, h) = finish_run(NAME, b, sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+    if sheet {
+        sheet_crosses_nothing(b, &picked.input, &moved)?;
+    } else if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         one_meant(&settled)?;
         moved = settled;
     }
     // (on the settled body too: the same faces moved, beside the same rounds)
     moved.rounds_extended = (!extended.is_empty()).then(|| std::sync::Arc::new(extended));
     Ok((moved, picked.input))
+}
+
+/// Refuses `moved`, the open surface body `b` with its faces `faces` moved, where one of them, or a
+/// face up to two away from one (a round beside it, and the face the round runs into, extended or
+/// trimmed to meet it), now crosses another face or ends on it along an edge. Two faces that only
+/// touch at one point do not pass through each other, and are not looked for. A solid's moved faces are read
+/// against the space they swept ([`crate::swept_face::settled`]); a surface body encloses none.
+///
+/// # Errors
+/// The crossing; a face that could not be read against another.
+fn sheet_crosses_nothing(b: &Body, faces: &[usize], moved: &Body) -> Result<()> {
+    let mut changed: std::collections::BTreeSet<usize> = faces.iter().copied().collect();
+    for _ in 0..2 {
+        let beside = b.record().edges.iter().map(crate::history::faces_of).filter(|on| on.iter().any(|f| changed.contains(f)));
+        let beside: Vec<usize> = beside.flatten().collect();
+        changed.extend(beside);
+    }
+    match crate::surface_extend::face_crossed(moved, &changed)? {
+        Some(_) => Err(KernelError::Invalid("offset faces: the surface would pass through itself; try a smaller distance".into())),
+        None => Ok(()),
+    }
 }
 
 /// `r` with `history`, the picked faces recorded as moved (Modified).

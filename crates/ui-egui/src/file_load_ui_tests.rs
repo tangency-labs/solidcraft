@@ -1253,6 +1253,59 @@ fn open_timed(path: &str) -> (Win, (f64, &'static str)) {
     (w, slowest)
 }
 
+/// An assembly a person opens has its parts locked together, as before; with Preferences > Design >
+/// "Open assemblies with their parts unlocked" on they are free and the design starts in Assemble
+/// mode, so a drag moves one at once. An insert stays locked, and a program that opens the file gets what it asked for (#25335).
+#[test]
+fn a_person_opens_an_assembly_with_its_parts_unlocked_when_the_preference_says_so() {
+    let dir = scratch("open-unlocked");
+    let path = {
+        let mut s = solidcraft_engine_app::session();
+        for (name, corner) in [("Base", [0, 0, 0]), ("Cover", [0, 0, 20])] {
+            s.execute("component.create", &json!({"name": name})).unwrap();
+            s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8, "corner": corner, "operation": "new"})).unwrap();
+            s.execute("component.activate", &json!({"component": 0})).unwrap();
+        }
+        let path = dir.join("two-parts.step").to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        path
+    };
+    assert!(!crate::prefs::Prefs::default().unlock_opened_assemblies, "off by default");
+    for (on, insert, program, locked) in
+        [(false, false, false, true), (true, false, false, false), (true, true, false, true), (true, false, true, true)]
+    {
+        let mut w = Win::new();
+        w.app.preferences.ask_import_options = false;
+        w.app.preferences.unlock_opened_assemblies = on;
+        w.app.home.open = false;
+        if program {
+            w.app.run("doc.open", json!({"path": path})).unwrap();
+        } else {
+            crate::file_load::begin(&mut w.app, &path, insert);
+        }
+        frames_until(&mut w, "the assembly is in", |app| app.file_load.idle() && bodies(app) == 2);
+        let s = &w.app.session;
+        assert_eq!(s.doc.assembly.rigid_groups.len(), usize::from(locked), "preference {on}, insert {insert}, program {program}");
+        let cover = s.doc.occurrences.iter().find(|o| o.name.starts_with("Cover")).unwrap().id;
+        assert_eq!(s.held_by_rigid_group(cover).is_some(), locked);
+        assert_eq!(s.assembling(), !locked, "a drag moves a part in Assemble mode only");
+        assert_eq!(w.app.ui.tab == crate::workspace::ASSEMBLE_MODE_TAB, !locked);
+    }
+    // A file of a single part starts as it does without the preference.
+    let single = dir.join("single.step").to_string_lossy().to_string();
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 20, "height": 8})).unwrap();
+    s.execute("file.export", &json!({"path": single})).unwrap();
+    let mut w = Win::new();
+    w.app.preferences.ask_import_options = false;
+    w.app.preferences.unlock_opened_assemblies = true;
+    w.app.home.open = false;
+    crate::file_load::begin(&mut w.app, &single, false);
+    frames_until(&mut w, "the part is in", |app| app.file_load.idle() && bodies(app) == 1);
+    assert!(!w.app.session.assembling(), "one part has nothing to pull aside");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The window stays responsive through every phase of opening a design: a STEP assembly imported,
 /// the design saved with its model and opened again, and saved without it and opened again. No
 /// frame on the window thread takes longer than the budget (the test names the phase that did).
@@ -1819,6 +1872,30 @@ fn a_file_opened_while_a_dialog_is_open_goes_in_a_tab_behind() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file opened in a tab behind keeps its warnings in Messages, as one shown at once does.
+#[test]
+fn a_file_opened_behind_a_dialog_keeps_its_warnings_in_messages() {
+    let dir = scratch("open-behind-warnings");
+    let path = dir.join("triangle.obj");
+    std::fs::write(&path, "v 0 0 0\nv 10 0 0\nv 0 10 0\nv 1 nope 2\nf 1 2 3\n").unwrap();
+    let mut w = Win::new();
+    w.app.home.open = false;
+    let (started, release) = hold_next(&mut w);
+    w.app.open_path_async_with_options(&path.to_string_lossy(), json!({"units": "mm"}));
+    started.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    w.app.start("sketch.create");
+    for _ in 0..2 {
+        w.frame(vec![]);
+    }
+    assert!(w.app.dialog.is_some(), "a dialog opened while the file opens");
+    release.send(()).unwrap();
+    frames_until(&mut w, "the open lands", |app| app.file_load.idle());
+    assert_eq!((w.app.docs.count(), w.app.docs.active), (2, 0), "in a new tab, behind");
+    let kept = w.app.messages.iter().filter(|m| m.text.contains("could not be read and were left out")).count();
+    assert_eq!(kept, 1, "{:?}", w.app.messages.iter().map(|m| &m.text).collect::<Vec<_>>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An insert whose design changes while it runs runs again for the design as it is, and lands
 /// after the edit: the edit and the inserted body are both there.
 #[test]
@@ -2051,6 +2128,8 @@ fn control_sheet_export_to_file_lands_immediately_without_waiting() {
 
     // 2. Worker finishes while a modal dialog is open on the active tab.
     crate::documents::switch(&mut w.app, 0);
+    // The design comes back in its drawing (#44004); Extrude opens in the model.
+    crate::drawing_workspace::enter(&mut w.app, false).unwrap();
     let svg_dialog = dir.join("dialog.svg").to_string_lossy().into_owned();
     let (started, release) = hold_next(&mut w);
     let (req, reply_rx) = crate::control::ControlRequest::new(
@@ -2210,6 +2289,25 @@ fn settle_waits_for_the_stand_up_estimate_after_the_bodies_are_meshed() {
     assert!(h.app.stand_up_later.is_none(), "settled with the estimate still being made");
     assert!(h.app.stand_up.is_some() && h.app.stand_up_note, "the note is offered once settled");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design 0.40.0 saved, with many areas picked by a number that may mean another one now: the status line
+/// names three of the steps and counts the rest, and Messages has one message with all of them.
+#[test]
+fn an_older_design_with_many_areas_to_check_says_so_once() {
+    use solidcraft_engine::doc::old_profile_places::PicksToCheck;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/equal-areas-0.40.0.sc");
+    let mut window = Win::new();
+    window.app.open_path_with(&path.to_string_lossy(), &serde_json::Map::new()).unwrap();
+    let messages: Vec<&str> = window.app.messages.iter().map(|m| m.text.as_str()).collect();
+    let all: Vec<_> = messages.iter().filter_map(|text| PicksToCheck::read(text)).collect();
+    let [all] = &all[..] else { panic!("{messages:?}") };
+    assert!(all.more == 0 && all.steps.len() > 50, "{all:?}");
+    let status = &window.app.status.as_ref().unwrap().0;
+    let named = format!("`{}` and {} more: check which areas", all.steps[..3].join("`, `"), all.steps.len() - 3);
+    assert!(status.contains(&named), "{status}");
+    assert!(!status.contains(&format!("`{}`", all.steps[3])), "{status}");
 }
 
 /// An OBJ file with a line that can't be read opens with a warning. The web's open

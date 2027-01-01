@@ -1201,7 +1201,7 @@
   "ai.prefs.allowed_folders_add": "폴더 추가…",
   "ai.prefs.allowed_folders_clear": "모두 지우기",
   "ai.prefs.allowed_folders_none": "추가된 폴더가 없습니다.",
-  "ai.prefs.allowed_folders_note": "열린 설계의 폴더 외에 어시스턴트가 연결된 설계를 열고 저장하고 읽을 수 있는 추가 폴더입니다. CLI 도구에 변경 사항을 반영하려면 다시 연결하거나 새 대화를 시작하세요.",
+  "ai.prefs.allowed_folders_note": "API로 사용하는 모델이 열린 설계의 폴더 외에 설계를 열고 저장하고 연결된 설계를 읽을 수 있는 폴더입니다. 이 컴퓨터에 설치된 에이전트는 사용자가 접근할 수 있는 모든 폴더에서 설계를 열고 저장할 수 있습니다. Claude Code가 자체 도구로 읽을 수 있는 폴더도 여기에 등록한 폴더입니다.",
   "ai.prefs.allowed_folders_remove": "폴더 제거",
   "ai.prefs.availability": "사용 설정",
   "ai.prefs.background_commands": "느린 명령을 백그라운드에서 실행",

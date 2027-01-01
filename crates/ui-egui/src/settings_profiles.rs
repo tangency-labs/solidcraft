@@ -100,6 +100,7 @@ const PROFILE_KEYS: &[&str] = &[
     "navigation_bar",
     "navigator_fit",
     "navigator_position",
+    "navigator_size",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",

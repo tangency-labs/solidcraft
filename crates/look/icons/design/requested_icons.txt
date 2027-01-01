@@ -234,6 +234,7 @@ list	false
 living_hinge	false
 loft	false
 lookat	false
+mass_properties	false
 material	false
 measure	false
 merge_lines	false

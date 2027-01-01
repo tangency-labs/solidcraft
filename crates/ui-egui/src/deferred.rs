@@ -21,7 +21,8 @@
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components or features does the same: its checks of the copy would run here again
+//! ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -536,7 +537,17 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial);
+        // A paste pastes what was copied when it was asked for; what is copied by now stays copied.
+        let copied = crate::paste_job::prepare(self, serial);
+        let r = self.start_heavy(id, params, serial);
+        if let Some(copied) = copied {
+            self.session.replace_copied_features(copied);
+        }
+        r
+    }
+
+    /// Start a command whose turn it is: left computing (`Ok(Null)`), or run at once.
+    fn start_heavy(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {
@@ -881,8 +892,8 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
-                        if crate::paste_job::runs(&id) {
-                            // A paste selects what it pasted, whatever was picked before.
+                        if crate::paste_job::selects(&id) {
+                            // Such a paste selects what it pasted, whatever was picked before.
                             prepared.whatever_is_selected(&self.session);
                         }
                         // One of the copies computed with it was taken out of the queue.

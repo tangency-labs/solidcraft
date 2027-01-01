@@ -1962,17 +1962,18 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   and `{plugin, entry, refused_command}` for a read entry.
 - **An approved folder the agent can't reach is refused as that.** A run started by an agent or over
   MCP uses the plugin's approved folders only where the caller may go too (its `--allow-path` folders,
-  or **Preferences > Assistant > Allowed folders**). Outside them a plugin tool's error says that the
+  or **Preferences > Assistant > Allowed folders** for a model used through an API). Outside them a plugin tool's error says that the
   approval is there and how to allow the folder; approving the plugin again changes nothing. A direct
   `plugin.run` call (without `named`) is refused as well, but gives the plugin runtime's own error text.
 - **Marked as plugin tools.** Each definition has a `plugin` field
   (`{id, name, version, entry, kind, effect}`), and its description starts "Plugin tool" and puts
   the plugin's own description between `<plugin-text>` and `</plugin-text>`, as text to read, not
   instructions to follow.
-- **The assistant asks first.** In the assistant chat a plugin tool call goes through the same
-  approval as every other tool call, and it always asks, whatever the permission mode or an earlier
-  **Always allow**: running a plugin's code needs your go each time. An importer tool, and any
-`file.import` or `doc.open` that would run an importer plugin, asks the same way.
+- **The assistant asks first for a model used through an API.** In the assistant chat its plugin tool
+  calls always ask, whatever the permission mode or an earlier **Always allow**: running a plugin's
+  code needs your go each time. An importer tool, and any `file.import` or `doc.open` that would run
+  an importer plugin, asks the same way. An agent installed on your computer is asked only with
+  **Ask first**.
 
 - **Described like commands.** `engine.describe` (MCP `describe_command`) of `<plugin>.<entry>`
   returns the entry with the same schema as `tools/list` (`tool.input`): a command entry as the

@@ -10,7 +10,7 @@
 //! come from the evaluation's own per-feature results. Bridged to the app, the design is read
 //! through the same control methods the tools use:
 //!
-//! - every body's figures as `inspect.measure` gives them (volume, area, box, face and edge
+//! - every body's figures as `inspect.measure` gives them (volume, area, centre of mass, box, face and edge
 //!   counts, whether it encloses a volume). A body keeps its measure once worked out, so on a
 //!   design measured at the previous step only the bodies the command made or changed are
 //!   integrated again;
@@ -74,6 +74,7 @@ fn read_bodies(b: &mut dyn Backend) -> Result<BTreeMap<String, Figures>, String>
                 area: body["area_mm2"].as_f64(),
                 faces: body["faces"].as_u64(),
                 edges: body["edges"].as_u64(),
+                com: xyz(&body["center_of_mass"]),
                 bbox: xyz(&body["bbox"]["min"]).zip(xyz(&body["bbox"]["max"])),
                 error: body["error"].as_str().map(str::to_string),
                 notes: body["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),

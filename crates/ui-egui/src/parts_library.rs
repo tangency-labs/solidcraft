@@ -334,9 +334,11 @@ fn root(app: &SolveApp) -> Option<PathBuf> {
 
 /// Show the library from `folder` (kept in the preferences).
 pub fn set_folder(app: &mut SolveApp, folder: &str) {
-    app.preferences.library_folder = folder.to_string();
+    crate::prefs::remember_send_choice(app, |p| {
+        folder.clone_into(&mut p.library_folder);
+        p.library_subfolder.clear();
+    });
     app.preferences.library_open = true;
-    app.preferences.library_subfolder.clear();
     app.parts_library.current = None;
     app.parts_library.listed = None;
     app.parts_library.entries.clear();
@@ -371,8 +373,8 @@ fn current(app: &SolveApp) -> Option<PathBuf> {
 
 /// Browse into `dir` (the library folder or one inside it) and remember it.
 fn enter(app: &mut SolveApp, ctx: &egui::Context, dir: PathBuf) {
-    app.preferences.library_subfolder =
-        root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    let sub = root(app).and_then(|r| dir.strip_prefix(&r).ok().map(|rel| rel.to_string_lossy().replace('\\', "/"))).unwrap_or_default();
+    crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
     app.parts_library.current = Some(dir);
     app.parts_library.entries.clear();
     app.parts_library.error = None;
@@ -437,7 +439,7 @@ fn take_listing(app: &mut SolveApp, (dir, listing): Listing) {
         }
         Err(_) if app.parts_library.current.is_none() && !app.preferences.library_subfolder.is_empty() => {
             // The remembered subfolder is gone: the library folder instead.
-            app.preferences.library_subfolder.clear();
+            crate::prefs::remember_send_choice(app, |p| p.library_subfolder.clear());
             app.parts_library.listed = None;
         }
         Err(e) => {
@@ -1076,7 +1078,7 @@ fn size_menu(app: &mut SolveApp, ui: &mut egui::Ui, at: egui::Rect) {
                 ..Default::default()
             },
         ) {
-            app.preferences.library_size = LibrarySize::ALL[size];
+            crate::prefs::remember_send_choice(app, |p| p.library_size = LibrarySize::ALL[size]);
         }
     });
     crate::scenario::publish_handle("library:size", menu.response.rect.center());
@@ -1307,13 +1309,15 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         app.preferences.library_open = b;
     }
     if let Some(v) = p.get("size") {
-        app.preferences.library_size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        let size = v.as_str().and_then(LibrarySize::from_id).ok_or("`size` must be small, medium, large or list")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_size = size);
     }
     if let Some(v) = p.get("sort") {
-        app.preferences.library_sort = v
+        let sort = v
             .as_str()
             .and_then(LibrarySort::from_id)
             .ok_or("`sort` must be name_ascending, name_descending, modified_descending or modified_ascending")?;
+        crate::prefs::remember_send_choice(app, |p| p.library_sort = sort);
     }
     if let Some(sub) = p.get("subfolder").and_then(serde_json::Value::as_str) {
         let root = root(app).ok_or("no library folder set")?;
@@ -1323,7 +1327,8 @@ pub fn control(app: &mut SolveApp, p: &serde_json::Value) -> Result<serde_json::
         if !plain || !dir.is_dir() {
             return Err(format!("{sub} is not a folder in the library"));
         }
-        app.preferences.library_subfolder = sub.replace('\\', "/");
+        let sub = sub.replace('\\', "/");
+        crate::prefs::remember_send_choice(app, |p| sub.clone_into(&mut p.library_subfolder));
         app.parts_library.current = Some(dir.clone());
         take_listing(app, (dir.clone(), list(&dir)));
     }

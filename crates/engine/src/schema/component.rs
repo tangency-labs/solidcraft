@@ -714,7 +714,8 @@ pub struct BodyComponent {
 pub struct FromBodiesResult {
     /// The new components, in the order of `bodies`.
     pub components: Vec<BodyComponent>,
-    /// With `history`: each body that moved without its history, and why.
+    /// With `history`: each body that moved without its history, and why; and the sketches,
+    /// construction geometry and suppressed features that stay while the rest moves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

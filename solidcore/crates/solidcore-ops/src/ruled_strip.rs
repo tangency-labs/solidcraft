@@ -100,6 +100,18 @@ pub fn flat_strip_crosses(
     )
 }
 
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: [f64; 3]) -> Option<[f64; 3]> {
+    kernel::unit_tangent(vec(tangent)).map(|u| [u.x, u.y, u.z])
+}
+
+/// Whether `tangent` runs opposite to `saved` ([`kernel::chain_tangent_reverses`]).
+#[must_use]
+pub fn chain_tangent_reverses(tangent: [f64; 3], saved: [f64; 3]) -> bool {
+    kernel::chain_tangent_reverses(vec(tangent), vec(saved))
+}
+
 /// How many times a strip up to a target is halved while it folds ([`up_to_target`]).
 pub const FOLD_HALVINGS: usize = 60;
 /// How many times the length between the last strip that folded and the first that did not is

@@ -161,8 +161,13 @@ pub struct ExportStepParams {
     /// Default: false. A face cannot have two different names.
     #[serde(default)]
     pub named_selections: Option<bool>,
-    /// The file to write.
-    pub path: String,
+    /// The file to write. Required, but with `dry_run`, which writes none.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// True, with `pmi: true`, answers what the export would say of the PMI, what it leaves out
+    /// and why, without writing a file. Default: false.
+    #[serde(default)]
+    pub dry_run: Option<bool>,
     /// Name every exported face that `face_names` leaves out by its persistent name, the one
     /// `model.faces` lists. Default: false.
     #[serde(default)]
@@ -343,8 +348,9 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why, and one line with how many notes
-    /// were left out (notes are not written to STEP).
+    /// Each datum, frame or dimension not written, with why, and how many notes were left out
+    /// (notes are not written to STEP): one line for the notes that are part of the requirements,
+    /// one for the personal ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -892,6 +898,11 @@ pub struct ExportParams {
     /// (`physxArticulation:enabledSelfCollisions`). Default: not written, the simulator decides.
     #[serde(default)]
     pub self_collision: Option<bool>,
+    /// OpenUSD physics only: read the written file again and say of each joint setting in
+    /// `joint_settings` whether the file holds it: the same, another number, or none. It reads the
+    /// file with SolidCraft's own reader and runs no simulator. Default: false.
+    #[serde(default)]
+    pub read_back: Option<bool>,
     /// OpenUSD only: `occurrence` names each placement as the design does (`Arm_1`); `component`
     /// names a component placed once after the component (`Arm`). Default: occurrence.
     #[serde(default)]
@@ -1174,6 +1185,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             follower_margin: None,
             link_names: None,
             self_collision: None,
+            read_back: None,
             base_frame: None,
             writer: None,
             name: None,
@@ -1275,6 +1287,7 @@ impl<'de> Deserialize<'de> for ExportParams {
         out.floating_base = usd_flag("floating_base")?;
         out.physics_scene = usd_flag("physics_scene")?;
         out.self_collision = usd_flag("self_collision")?;
+        out.read_back = usd_flag("read_back")?;
         out.base_frame = usd_key("base_frame")?
             .map(|v| v.as_str().map(str::to_string).ok_or_else(|| refuse("`base_frame` must name a joint origin")))
             .transpose()?;
@@ -1462,6 +1475,44 @@ pub struct ExportResult {
     /// record its body).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modelled_threads: Option<usize>,
+    /// `file.export` of OpenUSD with `physics: true`, when it writes the physics: the saved settings
+    /// of the joints and where the file holds each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joint_settings: Option<Box<super::joint_settings::JointSettingsReport>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `file.export_step` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum StepExportResult {
+    // Boxed: the reply for a file is far larger than a dry run's (clippy::large_enum_variant).
+    /// The file written.
+    Written(Box<ExportResult>),
+    /// With `dry_run`: what the file would hold.
+    DryRun(StepDryRun),
+}
+
+/// What `file.export_step` with `dry_run: true` returns: the export's reply without a file.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StepDryRun {
+    /// Always true: no file was written.
+    pub dry_run: bool,
+    /// Always Step.
+    pub format: String,
+    /// The semantic PMI the file would hold and what it would leave out, as the export's reply says it.
+    pub pmi: PmiWritten,
+    /// Bodies the file would leave out: mesh bodies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
+    /// A line for each body left out, with why. What the export finds while it writes is not here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// With `ap242_edition`: the edition the file would declare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap242_edition: Option<u8>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1917,6 +1968,11 @@ pub struct OpenParams {
     /// bodies. Refused without `split_to_files`.
     #[serde(default)]
     pub structure: Option<bool>,
+    /// For an imported assembly (a STEP, IGES, glTF file and the like): true leaves its parts free,
+    /// as `component.unlock` does, so each can be moved at once. Ignored for other files and with
+    /// `split_to_files`. Default: false: a rigid group holds them where the file has them.
+    #[serde(default)]
+    pub unlocked: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
     /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
     /// it without reading or writing the model this build kept for it. Default: true.

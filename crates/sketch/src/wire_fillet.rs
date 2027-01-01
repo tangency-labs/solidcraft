@@ -53,6 +53,7 @@ fn own_points(kind: &mut WireConstraintKind) -> Vec<&mut WirePoint> {
         | WireConstraintKind::Fix { p, .. }
         | WireConstraintKind::OnPlane { p, .. }
         | WireConstraintKind::PlaneDistance { p, .. }
+        | WireConstraintKind::LineDistance { p, .. }
         | WireConstraintKind::PointOnCurve { p, .. } => vec![p],
         WireConstraintKind::AlongAxis { .. }
         | WireConstraintKind::Angle { .. }

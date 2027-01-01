@@ -16,7 +16,7 @@ use solidcraft_geom::cell::{Content, HAlign, Part};
 use solidcraft_geom::drawing_view::is_paper_coordinate;
 
 use super::CommandSpec;
-use super::drawing_note::answer;
+use super::drawing_note::{answer, picked_design};
 use super::drawing_view::check_drawn;
 use crate::params::bad;
 use crate::schema::drawing_hardware_callout::AddParams;
@@ -56,7 +56,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let record = s.drawing(ADD)?.clone();
     let view = request.view.resolve(s, ADD)?;
     let resolved = record.resolve_view(view).map_err(|_| bad(ADD, format!("the drawing has no view {}", solidcraft_doc::ids::encode(view))))?;
-    let state = s.model.state();
+    // The hole and its edge are read on the design the view draws.
+    let rebuilt = picked_design(s, &record, view, ADD)?;
+    let on = rebuilt.as_ref().unwrap_or(s);
+    let state = on.model.state();
     let read = hardware_callout::read(&state.surface_sheets, &hole).map_err(|why| bad(ADD, why))?;
     let anchor = match (&resolved.flat, request.corner) {
         (Some(of), None) if of.body == read.body => Anchor::View(view),
@@ -69,13 +72,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let points = hardware_callout::edge_points(&state.surface_sheets, &hole).map_err(|why| bad(ADD, why))?;
             let found = points.iter().find_map(|p| {
                 let pick = CornerPick::Centre(EdgePick::Point(*p));
-                let point = s.doc.corner_reference(&s.model, &pick, &[]).ok()?;
+                let point = on.doc.corner_reference(&on.model, &pick, &[]).ok()?;
                 Some(Anchor::Corner { view, point })
             });
             found.ok_or_else(|| bad(ADD, "the hole's circular edge was not found on the model: give `corner`, its centre"))?
         }
         (None, Some(corner)) => {
-            let point = s.doc.corner_reference(&s.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?;
+            let point = on.doc.corner_reference(&on.model, &corner.pick, &corner.path).map_err(|why| bad(ADD, why.to_string()))?;
             if !point.is_centre() {
                 return Err(bad(ADD, "`corner` is the centre of the hole's circular edge, not a corner"));
             }

@@ -332,6 +332,25 @@ pub fn flat_strip_crosses(
     })
 }
 
+/// Unit direction of `tangent`, or `None` when it is zero or non-finite.
+#[must_use]
+pub fn unit_tangent(tangent: Vec3) -> Option<Vec3> {
+    let u = tangent.normalized()?;
+    u.is_finite().then_some(u)
+}
+
+/// Whether `tangent` (an edge's traversal direction along the current chain) runs opposite to a
+/// saved direction `saved` (`dot < 0`), indicating that the stitched ruled sheet should be turned
+/// over to keep its side after an edge edit (solidcraft#43662). Zero or non-finite inputs never
+/// request a flip.
+#[must_use]
+pub fn chain_tangent_reverses(tangent: Vec3, saved: Vec3) -> bool {
+    let (Some(a), Some(b)) = (unit_tangent(tangent), unit_tangent(saved)) else {
+        return false;
+    };
+    a.dot(b) < 0.0
+}
+
 /// One straight piece of a flat outline, from its point `at` to the next.
 struct Piece {
     at: usize,
@@ -936,5 +955,17 @@ mod tests {
         assert!(!cut_away(Vec3::new(2.0, 1.0, 0.0), x, 1e-9));
         assert!(cut_away(Vec3::new(0.0, 1.0, 0.0), x, 1e-9));
         assert!(cut_away(Vec3::new(-2.0, 0.0, 0.0), x, 1e-9));
+    }
+
+    #[test]
+    fn chain_tangent_reverses_only_for_opposite_finite_directions() {
+        let y = Vec3::new(0.0, 1.0, 0.0);
+        assert!(!chain_tangent_reverses(y * 20.0, y));
+        assert!(chain_tangent_reverses(-y * 20.0, y));
+        assert!(!chain_tangent_reverses(Vec3::ZERO, y));
+        assert!(!chain_tangent_reverses(y, Vec3::ZERO));
+        assert!(!chain_tangent_reverses(Vec3::new(f64::NAN, 0.0, 0.0), y));
+        assert_eq!(unit_tangent(Vec3::new(0.0, 5.0, 0.0)), Some(y));
+        assert_eq!(unit_tangent(Vec3::ZERO), None);
     }
 }

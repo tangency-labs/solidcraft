@@ -1223,7 +1223,7 @@
   "ai.prefs.allowed_folders_add": "Adicionar pasta…",
   "ai.prefs.allowed_folders_clear": "Limpar tudo",
   "ai.prefs.allowed_folders_none": "Nenhuma pasta extra adicionada.",
-  "ai.prefs.allowed_folders_note": "Pastas extras que o Assistente pode abrir, salvar e ler projetos vinculados (além da pasta do projeto aberto). Reconecte ou inicie um novo chat para que as ferramentas de CLI percebam as mudanças.",
+  "ai.prefs.allowed_folders_note": "Pastas em que um modelo usado por meio de uma API pode abrir e salvar projetos e ler projetos vinculados, além da pasta do projeto aberto. Agentes instalados neste computador podem abrir e salvar projetos em todas as pastas a que você tem acesso; as pastas desta lista também são as que o Claude Code pode ler com as próprias ferramentas.",
   "ai.prefs.allowed_folders_remove": "Remover pasta",
   "ai.prefs.availability": "Controles do Assistente",
   "ai.prefs.background_commands": "Executar comandos do agente em segundo plano",

@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Add folder…",
   "ai.prefs.allowed_folders_clear": "Clear all",
   "ai.prefs.allowed_folders_none": "No extra folders added.",
-  "ai.prefs.allowed_folders_note": "Extra folders the Assistant may open, save, and read linked designs in (in addition to the open design's folder). Reconnect or start a new chat for CLI-side tools to pick up changes.",
+  "ai.prefs.allowed_folders_note": "Folders in which a model used through an API may open and save designs and read linked designs, besides the open design's folder. Agents installed on this computer may open and save designs in every folder you can; for Claude Code, the folders listed here are also those it may read with its own tools.",
   "ai.prefs.allowed_folders_remove": "Remove folder",
   "ai.prefs.availability": "Availability",
   "ai.prefs.background_commands": "Run slow commands in the background",

@@ -181,7 +181,7 @@ pub(super) fn from_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let found = super::body_history::Histories::of(s);
         scratch.active_component = s.active_component;
         for ((named, component), history) in bodies.iter().zip(&targets).zip(&mut histories) {
-            match found.move_along(&mut scratch, &named.own, *component) {
+            match found.move_along(&mut scratch, &named.own, *component, &mut notices) {
                 Ok(moved) => *history = moved,
                 Err(why) => notices.push(format!("{} moved without its history: {why}", named.own)),
             }

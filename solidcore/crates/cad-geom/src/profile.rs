@@ -2329,10 +2329,14 @@ pub enum BoundaryCurve {
         /// Start and end angle, in traversal order.
         interval: [f64; 2],
     },
+    /// Any other edge in the plane, in its coordinates and in traversal order: an ellipse's or a
+    /// spline's piece.
+    Piece(Seg2),
 }
 
 /// Exact enclosed area and probes just inside a planar loop and above its plane.
-/// Circular sectors contribute their analytic area, rather than a chord polygon's.
+/// Circular sectors contribute their analytic area, rather than a chord polygon's, and other
+/// pieces what they enclose with the plane's origin, a conic's exactly whatever its weight.
 pub fn boundary_area_and_probes(
     curves: &[BoundaryCurve],
     plane: &cad_values::Plane,
@@ -2343,6 +2347,21 @@ pub fn boundary_area_and_probes(
     let mut mids = Vec::new();
     for curve in curves {
         let (a, b, mid, tangent, sector) = match curve {
+            BoundaryCurve::Piece(s) => {
+                area += match *s {
+                    // (even steps miss the bend of a conic of large weight)
+                    Seg2::Conic { a, apex, b, w } => {
+                        let [segment, ..] = crate::conic_segment::moments(a, apex, b, w);
+                        a.cross(b) + 2.0 * segment
+                    }
+                    _ => 2.0 * s.area_term(),
+                };
+                mids.push((
+                    plane.to_world(s.point_at(0.5)),
+                    plane.dir_to_world(s.derivative(0.5)),
+                ));
+                continue;
+            }
             BoundaryCurve::Line(a, b) => (*a, *b, (*a + *b) * 0.5, *b - *a, 0.0),
             BoundaryCurve::Circle {
                 centre,
@@ -2596,6 +2615,65 @@ pub fn trim_open_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loop of an ellipse with half axes 5 and 3, in four pieces, encloses 15π either way round
+    /// and wherever it is in the plane; its probes are just inside it and above the plane.
+    #[test]
+    fn a_boundary_of_ellipse_pieces_has_its_exact_area() {
+        let plane = cad_values::Plane::XY;
+        let quarter = |a: [f64; 2], apex: [f64; 2], b: [f64; 2]| Seg2::Conic {
+            a: Vec2::new(40.0 + a[0], a[1] - 7.0),
+            apex: Vec2::new(40.0 + apex[0], apex[1] - 7.0),
+            b: Vec2::new(40.0 + b[0], b[1] - 7.0),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let round = [
+            quarter([5.0, 0.0], [5.0, 3.0], [0.0, 3.0]),
+            quarter([0.0, 3.0], [-5.0, 3.0], [-5.0, 0.0]),
+            quarter([-5.0, 0.0], [-5.0, -3.0], [0.0, -3.0]),
+            quarter([0.0, -3.0], [5.0, -3.0], [5.0, 0.0]),
+        ];
+        let back: Vec<Seg2> = round.iter().rev().map(Seg2::reversed).collect();
+        for pieces in [round.to_vec(), back] {
+            let curves: Vec<BoundaryCurve> = pieces.into_iter().map(BoundaryCurve::Piece).collect();
+            let (area, probes) = boundary_area_and_probes(&curves, &plane, 0.01);
+            assert!((area - 15.0 * PI).abs() < 1e-11, "{area}");
+            assert_eq!(probes.len(), 3);
+            for p in probes {
+                let (x, y) = ((p.x - 40.0) / 5.0, (p.y + 7.0) / 3.0);
+                let from_centre = (x * x + y * y).sqrt();
+                assert!(from_centre < 1.0 && from_centre > 0.99, "{p:?}");
+                assert!((p.z - 0.01).abs() < 1e-12, "{p:?}");
+            }
+        }
+    }
+
+    /// A conic from (0, 0) to (10, 10) with its control point at (0, 10), closed by its chord. At
+    /// weight 1 it is a parabola's segment, two thirds of the triangle of its controls (100/3).
+    /// At weight `w` it is, with `k = sqrt(w² - 1)`, `50 (w² - w acosh(w) / k) / k²`: 49.99967 at
+    /// 1000, where the arc hugs the triangle's legs.
+    #[test]
+    fn a_boundary_with_a_heavy_conic_has_its_exact_area() {
+        let (a, apex, b) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, 10.0),
+            Vec2::new(10.0, 10.0),
+        );
+        for w in [1.0f64, 20.0, 1000.0] {
+            let k = w * w - 1.0;
+            let want = if k == 0.0 {
+                100.0 / 3.0
+            } else {
+                50.0 * (w * w - w * det::acosh(w) / k.sqrt()) / k
+            };
+            let curves = [
+                BoundaryCurve::Piece(Seg2::Conic { a, apex, b, w }),
+                BoundaryCurve::Piece(Seg2::Line { a: b, b: a }),
+            ];
+            let (area, _) = boundary_area_and_probes(&curves, &cad_values::Plane::XY, 0.01);
+            assert!((area - want).abs() < 1e-11, "{w}: {area} for {want}");
+        }
+    }
 
     /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
     /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,

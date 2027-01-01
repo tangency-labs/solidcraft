@@ -1222,7 +1222,7 @@
   "ai.prefs.allowed_folders_add": "Thêm thư mục…",
   "ai.prefs.allowed_folders_clear": "Xóa tất cả",
   "ai.prefs.allowed_folders_none": "Chưa thêm thư mục bổ sung nào.",
-  "ai.prefs.allowed_folders_note": "Các thư mục bổ sung mà Trợ lý có thể mở, lưu và đọc thiết kế liên kết (ngoài thư mục của thiết kế đang mở). Kết nối lại hoặc bắt đầu cuộc trò chuyện mới để công cụ CLI áp dụng thay đổi.",
+  "ai.prefs.allowed_folders_note": "Các thư mục mà mô hình dùng qua API có thể mở, lưu thiết kế và đọc thiết kế liên kết, ngoài thư mục của thiết kế đang mở. Các tác tử cài trên máy tính này có thể mở và lưu thiết kế trong mọi thư mục mà bạn truy cập được; các thư mục liệt kê ở đây cũng là những thư mục Claude Code được đọc bằng công cụ riêng của nó.",
   "ai.prefs.allowed_folders_remove": "Xóa thư mục",
   "ai.prefs.availability": "Khả dụng",
   "ai.prefs.background_commands": "Chạy lệnh chậm trong nền",

@@ -2439,6 +2439,76 @@ fn inspect_gives_the_stored_pick_names_beside_the_definition() {
     assert_eq!(inspect(&mut s, "Round")["pick_names"], round);
 }
 
+/// `timeline.inspect` says which bodies each feature made, changed and removed, from the model
+/// just before and just after it, as the creating command's reply does (#33876). A join with no
+/// `targets` and a fillet or chamfer whose picks name no body store no body in their definition.
+/// A rolled-back feature built nothing, so the read leaves the lists out.
+#[test]
+fn inspect_gives_the_bodies_each_feature_made_changed_and_removed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxA"}));
+    // One body: the fillet by a point alone stores no body.
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Lone"}));
+    run(&mut s, "solid.box", json!({"body_name": "B", "corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxB"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pad = run(&mut s, "solid.extrude", json!({"distance": 30, "operation": "join", "name": "Pad"}));
+    assert_eq!(pad["changed_bodies"], json!(["A"]), "{pad}");
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 0], [110, 0, 20]], "radius": 1, "name": "Round"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 10, 0], [110, 20, 20]], "distance": 1, "name": "Bevel"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 10, 0]], "radius": 1, "name": "Edge"}));
+    let bodies = |s: &mut Session, f: &str| {
+        let r = run(s, "timeline.inspect", json!({"feature": f}));
+        [&r["created_bodies"], &r["changed_bodies"], &r["removed_bodies"]].map(Clone::clone)
+    };
+    let none = json!([]);
+    for (feature, created, changed) in [
+        ("BoxA", json!(["A"]), none.clone()),
+        ("Lone", none.clone(), json!(["A"])),
+        ("BoxB", json!(["B"]), none.clone()),
+        ("Pad", none.clone(), json!(["A"])),
+        ("Round", none.clone(), json!(["A", "B"])),
+        ("Bevel", none.clone(), json!(["A", "B"])),
+        ("Edge", none.clone(), json!(["B"])),
+    ] {
+        assert_eq!(bodies(&mut s, feature), [created, changed, none.clone()], "{feature}");
+    }
+
+    // Rolled back: built nothing, so no lists, while the features before the marker keep theirs.
+    run(&mut s, "timeline.roll_to", json!({"feature": "Round"}));
+    let rolled = run(&mut s, "timeline.inspect", json!({"feature": "Bevel"}));
+    assert_eq!(rolled["rolled_back"], json!(true), "{rolled}");
+    for k in ["created_bodies", "changed_bodies", "removed_bodies"] {
+        assert!(rolled.get(k).is_none(), "{k}: {rolled}");
+    }
+    assert_eq!(bodies(&mut s, "Round")[1], json!(["A", "B"]));
+}
+
+/// The lists say the same on a reopened design whose file left out one feature's state (#33876):
+/// the round is built again, and the box after it keeps its saved state, which holds its own copy
+/// of `A`. That copy is another record of the same `A`, so the box still changed nothing, and the
+/// round, built again, still changed `A`.
+#[test]
+fn inspect_gives_the_same_bodies_once_an_earlier_feature_is_built_again_on_opening() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxA"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Lone"}));
+    run(&mut s, "solid.box", json!({"body_name": "B", "corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxB"}));
+    let bodies = |s: &mut Session, f: &str| {
+        let r = run(s, "timeline.inspect", json!({"feature": f}));
+        [&r["created_bodies"], &r["changed_bodies"], &r["removed_bodies"]].map(Clone::clone)
+    };
+    let fresh: Vec<_> = ["BoxA", "Lone", "BoxB"].map(|f| bodies(&mut s, f)).into();
+    assert_eq!(fresh[2], [json!(["B"]), json!([]), json!([])]);
+    let mut saved = s.model.saved(&s.doc).unwrap();
+    saved.records["features"][1].as_object_mut().unwrap().remove("state");
+    let mut reopened = Session::opened(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), Some(&saved));
+    assert_eq!(reopened.model.last_recomputed, 1, "only the round is built again");
+    let again: Vec<_> = ["BoxA", "Lone", "BoxB"].map(|f| bodies(&mut reopened, f)).into();
+    assert_eq!(again, fresh);
+}
+
 /// `timeline.inspect {features}` reads several features at one state of the design (#33000): each
 /// item is what the read of that one feature gives, plus its component (0 for the root), and the
 /// reply carries `document.revision`'s identity and revision. An id that names no feature goes
@@ -3558,6 +3628,85 @@ fn select_parallel_edges_takes_a_box_edges_four_parallels_and_refuses_a_curved_e
         assert_eq!(s.selection, selected);
     }
     assert_eq!(history, (s.undo.len(), s.redo.len()));
+}
+
+/// A plate with two holes of different radii, a rounded corner, a chamfered rim, a filleted rim and
+/// a dent of a ball: every kind of surface but a freeform one.
+fn plate_of_many_surfaces(s: &mut Session) {
+    run(s, "solid.box", json!({"corner":[0,0,0],"length":60,"width":40,"height":10,"body_name":"Plate"}));
+    run(s, "solid.cylinder", json!({"base":[15,20,0],"radius":4,"height":10,"operation":"cut"}));
+    run(s, "solid.cylinder", json!({"base":[45,20,0],"radius":6,"height":10,"operation":"cut"}));
+    run(s, "solid.sphere", json!({"center":[30,8,10],"radius":3,"operation":"cut"}));
+    run(s, "solid.fillet", json!({"edges":[[0,0,5]],"radius":5}));
+    run(s, "solid.chamfer", json!({"edges":[[19,20,10]],"distance":1}));
+    run(s, "solid.fillet", json!({"edges":[[51,20,10]],"radius":1}));
+}
+
+/// #18104: Select Same Surface Type takes every face of a body on the picked face's kind of surface,
+/// whatever its radius, and each selected face adds its own kind. A kind can be named instead.
+#[test]
+fn select_same_surface_takes_every_face_on_that_kind_of_surface() {
+    let mut s = Session::default();
+    plate_of_many_surfaces(&mut s);
+    run(&mut s, "solid.cylinder", json!({"base":[100,0,0],"radius":5,"height":10,"operation":"new","body_name":"Rod"}));
+    // An oval post: its side is no cylinder.
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.ellipse", json!({"center":[150,0],"major":[160,0],"minor_radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":10,"operation":"new","body_name":"Oval"}));
+    let history = (s.undo.len(), s.redo.len());
+    let face = |point: [f64; 3]| json!({"type":"face","body":"Plate","point":point});
+    let hole = face([11.0, 20.0, 4.0]);
+    run(&mut s, "select.set", json!({"items":[hole.clone()]}));
+    // Both holes and the rounded corner, not the rod's side.
+    assert_eq!(run(&mut s, "select.same_surface", json!({}))["selected"], 3);
+    assert!(s.selection.iter().all(|sel| matches!(sel, Sel::Face { body, .. } if body == "Plate")), "{:?}", s.selection);
+    assert_eq!(run(&mut s, "select.same_surface", Value::Null)["selected"], 3, "again from what it selected");
+    let Some(Sel::Face { index, .. }) = s.selection.first().cloned() else { panic!("no face selected") };
+    // A hole and the top: the three round faces and the six flat ones.
+    run(&mut s, "select.set", json!({"items":[hole, face([30.0, 30.0, 10.0])]}));
+    assert_eq!(run(&mut s, "select.same_surface", json!({}))["selected"], 9);
+    assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Plate","face":index}))["selected"], 3);
+    for (kind, count) in [("plane", 6), ("cylinder", 3), ("cone", 1), ("sphere", 1), ("torus", 1), ("freeform", 0)] {
+        assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Plate","kind":kind}))["selected"], count, "{kind}");
+    }
+    assert_eq!(run(&mut s, "select.same_surface", json!({"body":"Oval","kind":"freeform"}))["selected"], 1);
+    // A kind with no body named: the selected bodies, or the bodies of the selected faces.
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Plate"},{"type":"body","name":"Rod"}]}));
+    assert_eq!(run(&mut s, "select.same_surface", json!({"kind":"cylinder"}))["selected"], 4);
+    assert_eq!(run(&mut s, "select.same_surface", json!({"kind":"plane"}))["selected"], 8);
+    assert_eq!(history, (s.undo.len(), s.redo.len()), "a selection is no undo step");
+}
+
+/// What Select Same Surface Type refuses leaves the selection as it was.
+#[test]
+fn select_same_surface_refuses_what_it_cannot_judge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":20,"width":10,"height":5,"body_name":"Block"}));
+    let path = std::env::temp_dir().join(format!("solidcraft-same-surface-{}.stl", std::process::id()));
+    run(&mut s, "file.export_stl", json!({"path": path.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    std::fs::remove_file(&path).unwrap();
+    let net = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).expect("a mesh body");
+    run(&mut s, "select.set", json!({"items":[{"type":"body","name":"Block"}]}));
+    let selected = s.selection.clone();
+    for params in [
+        json!({}),
+        json!({"body":"Block"}),
+        json!({"face":0}),
+        json!({"body":"Block","face":6}),
+        json!({"body":"Block","face":-1}),
+        json!({"body":"Block","face":0,"kind":"plane"}),
+        json!({"body":"Block","kind":"flat"}),
+        json!({"body":"missing","kind":"plane"}),
+        json!({"body":net,"kind":"plane"}),
+        json!({"body":net,"face":0}),
+        json!({"body":"Block","kind":"plane","extra":1}),
+        json!([]),
+    ] {
+        assert!(s.execute("select.same_surface", &params).is_err(), "{params}");
+        assert_eq!(s.selection, selected, "{params}");
+    }
 }
 
 /// A body changed by a few hundred features in a row whose names nothing asks for, then
@@ -9003,6 +9152,186 @@ fn bodies_renamed_in_their_feature_keep_their_own_material() {
     let mut s = foot(json!("Pad"));
     edit_feet(&mut s, &[0, 40], json!({"body_name": "Pad"}));
     assert_eq!(made_of(&s), rows(&[("Pad (2)", 0, "Steel"), ("Pad (2) (2)", 40, "Brass"), ("Pad", 200, "Default")]));
+}
+
+/// #42775: profiles taken out, added or picked in another order leave every body its material, and a new
+/// one has none, whether the edit gives the names again or not. It is one undo step.
+#[test]
+fn bodies_keep_their_material_when_other_profiles_are_picked() {
+    type Want<'a> = &'a [(&'a str, i64, &'a str)];
+    let keep = json!({});
+    let again = json!({"body_name": "Foot"});
+    let edits: [(&[i64], &Value, Want); 10] = [
+        (&[40, 0], &keep, &[("Foot (2)", 40, "Brass"), ("Foot", 0, "Steel")]),
+        (&[40], &keep, &[("Foot (2)", 40, "Brass")]),
+        (&[80, 0, 40], &keep, &[("Foot (3)", 80, "Default"), ("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass")]),
+        (&[0, 40, 80], &keep, &[("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass"), ("Foot (3)", 80, "Default")]),
+        (&[0, 80], &keep, &[("Foot", 0, "Steel"), ("Foot (3)", 80, "Default")]),
+        (&[40, 0], &again, &[("Foot", 40, "Brass"), ("Foot (2)", 0, "Steel")]),
+        (&[40], &again, &[("Foot", 40, "Brass")]),
+        (&[80, 0, 40], &again, &[("Foot", 80, "Default"), ("Foot (2)", 0, "Steel"), ("Foot (3)", 40, "Brass")]),
+        (&[0, 40, 80], &again, &[("Foot", 0, "Steel"), ("Foot (2)", 40, "Brass"), ("Foot (3)", 80, "Default")]),
+        (&[0, 80], &again, &[("Foot", 0, "Steel"), ("Foot (2)", 80, "Default")]),
+    ];
+    for (picks, names, want) in edits {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        let (before, undo) = (made_of(&s), s.undo.len());
+        let reply = edit_feet(&mut s, picks, names.clone());
+        assert_eq!(made_of(&s), rows(want), "{picks:?} {names}");
+        assert!(reply.get("note").is_none(), "{picks:?} {names}: {reply}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(made_of(&reopened), rows(want), "{picks:?} {names} reopened");
+        assert_eq!(s.undo.len(), undo + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(made_of(&s), before, "{picks:?} {names} undone");
+    }
+    // A profile picked again after its body was gone makes a new body, one more in front of a single
+    // body too; and so do the names the design counts.
+    for (named, first, second, third) in [(json!({"body_name": "Foot"}), "Foot", "Foot (2)", "Foot (3)"), (json!({}), "Body1", "Body2", "Body3")] {
+        let mut s = feet(&[0, 40], named);
+        run(&mut s, "material.assign", json!({"bodies": [first], "material": "Steel"}));
+        edit_feet(&mut s, &[40], json!({}));
+        edit_feet(&mut s, &[0, 40], json!({}));
+        assert_eq!(made_of(&s), rows(&[(third, 0, "Default"), (second, 40, "Default")]));
+    }
+    // One body whose profile is taken out for two others is gone: neither of them is it.
+    let mut s = feet(&[0], json!({"body_name": "Foot"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+    edit_feet(&mut s, &[40, 80], json!({}));
+    assert_eq!(made_of(&s), rows(&[("Foot (2)", 40, "Default"), ("Foot (3)", 80, "Default")]));
+    // Taking every profile of the sketch and then some of them tells the bodies apart as well.
+    let every = |s: &mut Session| {
+        let mut params = foot_params(&[], json!({"body_name": "Foot"}));
+        params.as_object_mut().unwrap().remove("profiles");
+        run(s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": params}))
+    };
+    let mut s = feet(&[0, 40, 80], json!({"body_name": "Foot"}));
+    every(&mut s);
+    run(&mut s, "material.assign", json!({"bodies": ["Foot (3)"], "material": "Brass"}));
+    edit_feet(&mut s, &[80], json!({}));
+    assert_eq!(made_of(&s), rows(&[("Foot (3)", 80, "Brass")]));
+    // So does going from picked profiles to every one of them, under the same name.
+    let mut s = feet(&[40, 0], json!({"body_name": "Foot"}));
+    run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+    every(&mut s);
+    assert_eq!(made_of(&s), rows(&[("Foot", 0, "Default"), ("Foot (2)", 40, "Steel"), ("Foot (3)", 80, "Default")]));
+}
+
+/// #42775: an Extrude of every profile of a sketch on a face takes the drawn ones, not the face's outline
+/// around them: its bodies are told apart too when some are picked, or in another order.
+#[test]
+fn bodies_of_every_profile_on_a_face_keep_their_material_when_some_are_picked() {
+    for names in [json!({}), json!({"body_name": "Foot"})] {
+        for picks in [&[18, 6][..], &[18][..]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 5, "operation": "new", "body_name": "Plate"}));
+            let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [50, 20, 5]}, "name": "Feet"}))["sketch"].as_u64().unwrap();
+            for x in [2, 14] {
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 2], "p1": [x + 8, 10]}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            let params = |more: &Value| {
+                let mut params = json!({"sketch": "Feet", "distance": 10, "operation": "new"});
+                params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                params
+            };
+            run(&mut s, "solid.extrude", params(&json!({"name": "F", "body_name": "Foot"})));
+            assert!(s.model.state().sketch(sketch).unwrap().profiles.len() > 2, "the face's outline is a profile too");
+            run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+            run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+            let mut want = placed(&s);
+            if picks.len() == 1 {
+                want.retain(|(.., material)| material != "Steel");
+            }
+            let mut edit = params(&names);
+            edit["profiles"] = picks.iter().map(|x| json!({"point": [x, 6]})).collect();
+            let reply = run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "solid.extrude", "params": edit}));
+            assert_eq!(placed(&s), want, "{picks:?} {names}");
+            assert!(reply.get("note").is_none(), "{picks:?} {names}: {reply}");
+        }
+    }
+}
+
+/// #42775: the names go along with the profiles as well where the edit doesn't build the bodies: with the
+/// history rolled back to before them, and when the edit is kept though it fails. One that gives names
+/// while rolled back says what it leaves behind.
+#[test]
+fn bodies_keep_their_material_when_the_edit_does_not_build_them() {
+    let steel_and_brass = || {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Foot (2)"], "material": "Brass"}));
+        s
+    };
+    let want = rows(&[("Foot (2)", 40, "Brass"), ("Foot", 0, "Steel")]);
+    let mut s = steel_and_brass();
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    edit_feet(&mut s, &[40, 0], json!({}));
+    run(&mut s, "timeline.roll_to", json!({"position": "end"}));
+    assert_eq!(made_of(&s), want, "rolled back");
+
+    let mut s = steel_and_brass();
+    s.set_keep_failed_features(true);
+    let reply = edit_feet(&mut s, &[40, 0], json!({"distance": 0}));
+    assert!(reply["error"].is_string(), "{reply}");
+    edit_feet(&mut s, &[40, 0], json!({}));
+    assert_eq!(made_of(&s), want, "failed, then mended");
+
+    let mut s = steel_and_brass();
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    let reply = edit_feet(&mut s, &[40, 0], json!({"body_name": "Foot"}));
+    let note = reply["note"].as_str().unwrap();
+    assert!(note.contains("what was set on `Foot`, `Foot (2)`"), "{note}");
+}
+
+/// #42775: the pieces a cut leaves are not its profiles' bodies: picking the same profiles in another
+/// order leaves each piece its name and material.
+#[test]
+fn a_cuts_pieces_keep_their_material_when_its_profiles_are_reordered() {
+    let mut s = feet(&[80], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, 5, 20], "length": 100, "width": 10, "height": 10, "operation": "new", "body_name": "Plate"}));
+    let cut = |picks: &[i64]| foot_params(picks, json!({"distance": 40, "operation": "cut", "targets": ["Plate"]}));
+    let mut params = cut(&[0, 40]);
+    params["name"] = json!("C");
+    run(&mut s, "solid.extrude", params);
+    let pieces: Vec<String> = made_of(&s).into_iter().map(|(name, ..)| name).filter(|name| name != "Foot" && name != "Plate").collect();
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    for (piece, material) in pieces.iter().zip(["Steel", "Brass"]) {
+        run(&mut s, "material.assign", json!({"bodies": [piece], "material": material}));
+    }
+    let before = made_of(&s);
+    let reply = run(&mut s, "timeline.redefine", json!({"feature": "C", "command": "solid.extrude", "params": cut(&[40, 0])}));
+    assert_eq!(made_of(&s), before);
+    assert!(reply.get("note").is_none(), "{reply}");
+}
+
+/// #42775: a later step goes on acting on the body it named, and fails when that body's profile is taken out.
+#[test]
+fn later_steps_stay_on_their_body_when_other_profiles_are_picked() {
+    let moved = |names: &Value, picks: &[i64]| {
+        let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+        let step = run(&mut s, "solid.move", json!({"bodies": ["Foot"], "translate": [0, 0, 50]}))["feature"].as_u64().unwrap();
+        let reply = edit_feet(&mut s, picks, names.clone());
+        let at: Vec<_> = placed(&s).into_iter().map(|(low, ..)| (low[0], low[2])).collect();
+        (at, s.model.result(step).unwrap().error.is_some(), reply["note"].as_str().unwrap_or_default().to_string())
+    };
+    for names in [json!({}), json!({"body_name": "Foot"})] {
+        assert_eq!(moved(&names, &[40, 0]), (vec![(0, 50), (40, 0)], false, String::new()), "{names}");
+        assert_eq!(moved(&names, &[80, 0, 40]), (vec![(0, 50), (40, 0), (80, 0)], false, String::new()), "{names}");
+    }
+    assert_eq!(moved(&json!({}), &[40]), (vec![(40, 0)], true, String::new()));
+    // An edit that gives the name of the body it takes out to another one: the step goes by the name.
+    let (at, failed, note) = moved(&json!({"body_name": "Foot"}), &[40]);
+    assert_eq!((at, failed), (vec![(40, 50)], false));
+    assert!(note.starts_with("later steps that name `Foot` act on"), "{note}");
+    // So does a pipe along an edge of the body, which names it as its path alone.
+    let mut s = feet(&[0, 40], json!({"body_name": "Foot"}));
+    run(&mut s, "solid.pipe", json!({"path_body": "Foot", "path_edges": [[10, 0, 10]], "diameter": 1, "operation": "new", "body_name": "Tube"}));
+    let reply = edit_feet(&mut s, &[40], json!({"body_name": "Foot"}));
+    let note = reply["note"].as_str().unwrap_or_default();
+    assert!(note.contains("later steps that name `Foot` act on"), "{reply}");
 }
 
 /// #42755: where an edit doesn't tell which body is which, none takes another's material, and the

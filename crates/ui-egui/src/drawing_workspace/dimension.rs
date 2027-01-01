@@ -2317,6 +2317,38 @@ mod tests {
         }
     }
 
+    /// A post of radius 8 at x = 15 on a 60 x 10 block: it overhangs the block, which splits its
+    /// lower rim. Its sides at x = 7 and 23 are 7 and 23 from the block's left end at x = 0, and 53
+    /// and 37 from its right end at x = 60, whichever is picked first (#33143).
+    #[test]
+    fn an_overhanging_cylinders_outline_measures_with_an_edge_on_either_side() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 10, "height": 10})).unwrap();
+        s.execute("solid.cylinder", &json!({"radius": 8, "height": 30, "base": [15, 5, 10], "operation": "join"})).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+        let view = s.execute("drawing.view.base", &base).unwrap()["view"].clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let (sheet, id) = (app.session.doc.drawings[0].sheets[0].id, app.session.doc.drawings[0].views[0].id);
+        // At 1:1 the part's box (x 0..60, z 0..40) is centred on (200, 150).
+        let place = |x: f64, z: f64| Vec2::new(200.0 + x - 30.0, 150.0 + z - 20.0);
+        let mut picked = |x: f64, z: f64| {
+            let (picked_view, picked) = pick(&mut app, sheet, place(x, z), 0.5, true).unwrap().unwrap_or_else(|| panic!("nothing at {x}, {z}"));
+            with_outline(&app, picked_view, picked)
+        };
+        let (near, far, left, right) = (picked(7.0, 25.0), picked(23.0, 25.0), picked(0.0, 5.0), picked(60.0, 5.0));
+        assert!(near.is_outline() && far.is_outline() && !left.is_outline() && !right.is_outline());
+        for (side, edge, want) in [(&near, &left, 7.0), (&far, &left, 23.0), (&near, &right, 53.0), (&far, &right, 37.0)] {
+            for picks in [[side.clone(), edge.clone()], [edge.clone(), side.clone()]] {
+                let kind = made_kind(&app, id, &picks, place(30.0, 60.0), RoundEnd::Centre);
+                let kind = kind.unwrap_or_else(|| panic!("no kind for {want}: {picks:?}"));
+                let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+                let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+                assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
+            }
+        }
+    }
+
     /// One outline line with the pointer beside it gives its own length (#23177): in the Sample
     /// Plate's front view, the boss's side line its 14 mm height (from the plate's top at z = 8 to
     /// its own at z = 22), a rounded corner's line the plate's 8 mm thickness. Past the line's end

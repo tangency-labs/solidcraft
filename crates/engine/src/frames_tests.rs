@@ -3957,8 +3957,15 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let mut sweep = edge;
             sweep["sketch"] = json!("Prof");
             sweep["body_name"] = json!("Rail");
+            run(&mut s, "solid.sweep", sweep.clone());
+            // Square to the block's underside, which the edge lies on (#40204): the face is found
+            // where the part is shown too, or the path would be off it and refused.
+            let under = shown(&frame, 20.0, 15.0, 0.0);
+            let under = if object { json!({"x": under[0], "y": under[1], "z": under[2]}) } else { under };
+            sweep["orientation"] = json!({"faces": [under], "body": "Block"});
+            sweep["body_name"] = json!("Square");
             run(&mut s, "solid.sweep", sweep);
-            for body in ["Tube", "Rail"] {
+            for body in ["Tube", "Rail", "Square"] {
                 let got = body_volume(&s, body);
                 assert!((got - want).abs() < 1e-3 * want, "{placing:?}: {body} holds {got}, want {want}");
             }
@@ -3966,7 +3973,7 @@ fn a_pipe_and_a_sweep_along_a_body_edge_find_it_where_the_part_is_shown() {
             let designed = Vec3::new(20.0, 0.0, 0.0);
             let shown_middle = solidcraft_doc::apply_point(&frame, designed);
             let lies_about = |s: &Session, about: Vec3| {
-                for body in ["Tube", "Rail"] {
+                for body in ["Tube", "Rail", "Square"] {
                     let (lo, hi) = world_bbox(s, body);
                     let middle = (lo + hi) * 0.5;
                     assert!(middle.dist(about) < 0.1, "{placing:?}: {body} lies about {middle:?}, want {about:?}");
