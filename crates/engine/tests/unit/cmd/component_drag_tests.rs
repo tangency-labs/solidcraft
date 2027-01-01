@@ -620,3 +620,159 @@ fn assemble_mode_drags_are_captured_and_keep_earlier_cuts_on_the_part() {
     assert_eq!(markers, vec![1], "one marker with one move of B");
     assert!(s.pending_moves.is_empty() && !s.has_uncaptured_positions());
 }
+
+/// #42112, #23730: `timeline: false` keeps every pending move as the placement and adds no entry; one Undo step takes
+/// it back. A move that follows a parameter is left pending, because only an entry keeps what it follows. The fields
+/// that describe an entry are refused with it.
+#[test]
+fn a_position_is_captured_without_a_timeline_entry() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "7 mm"}));
+    let (_, a) = part(&mut s, "A", [0.0, 0.0, 0.0]);
+    let (_, b) = part(&mut s, "B", [20.0, 0.0, 0.0]);
+    let (_, c) = part(&mut s, "C", [40.0, 0.0, 0.0]);
+    for (id, by) in [(a, json!([5, 0, 0])), (b, json!([0, 6, 0])), (c, json!([0, 0, "gap"]))] {
+        run(&mut s, "occurrence.move", json!({"occurrence": id, "translate": by, "capture": false, "move_grounded": true}));
+    }
+    let features = s.doc.features.len();
+    let stored = |s: &Session, id: u64| {
+        let m = s.doc.occurrences.iter().find(|o| o.id == id).unwrap().transform;
+        [m[3][0], m[3][1], m[3][2]]
+    };
+    for wrong in [json!({"timeline": false, "name": "Here"}), json!({"timeline": false, "moves": [{"occurrence": a, "translate": [1, 0, 0]}]})] {
+        assert!(s.execute("component.capture_position", &wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(s.pending_moves.len(), 3, "a refused call changes nothing");
+
+    let out = run(&mut s, "component.capture_position", json!({"timeline": false}));
+    assert_eq!((&out["captured"], &out["pending"], out.get("feature")), (&json!(2), &json!(1), None), "{out}");
+    assert_eq!(s.doc.features.len(), features, "no entry");
+    assert_eq!((stored(&s, a), stored(&s, b), stored(&s, c)), ([5.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0; 3]));
+    assert_eq!(s.pending_moves.keys().copied().collect::<Vec<_>>(), [c], "it waits for an entry");
+    run(&mut s, "parameters.change", json!({"name": "gap", "expression": "9 mm"}));
+    assert_eq!(origin(&s, &[c]), [0.0, 0.0, 9.0], "and still follows");
+
+    // An entry for the one that is left takes nothing from the other two.
+    let entry = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+    assert_eq!((origin(&s, &[a]), origin(&s, &[b]), origin(&s, &[c])), ([5.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 9.0]));
+    run(&mut s, "timeline.delete", json!({"feature": entry}));
+    assert_eq!((origin(&s, &[a]), origin(&s, &[b]), origin(&s, &[c])), ([5.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0; 3]));
+}
+
+/// #42112: a part placed again after a Capture Position entry stays where it was put when that entry is deleted. The
+/// entry holds a move of 50 mm in X and not a place, so before, the part jumped back by it. A part that was not placed
+/// again goes back as before, and with two entries only the ones before the placing lose their hold.
+#[test]
+fn deleting_a_capture_leaves_a_part_that_was_placed_again() {
+    let mut s = Session::default();
+    let (_, held) = part(&mut s, "Held", [0.0, 0.0, 0.0]);
+    let (_, again) = part(&mut s, "Again", [20.0, 0.0, 0.0]);
+    let capture = |s: &mut Session, by: [f64; 3]| {
+        for id in [held, again] {
+            run(s, "occurrence.move", json!({"occurrence": id, "translate": by, "capture": false, "move_grounded": true}));
+        }
+        run(s, "component.capture_position", json!({}))["feature"].as_u64().unwrap()
+    };
+    let first = capture(&mut s, [50.0, 0.0, 0.0]);
+    let second = capture(&mut s, [0.0, 0.0, 4.0]);
+    // Placed again, turned a quarter as well: 30 mm in Y.
+    run(&mut s, "occurrence.move", json!({"occurrence": again, "translate": [0, 30, 0], "axis": [0, 0, 1], "angle": "90 deg", "origin": [50, 0, 0]}));
+    let place = s.occurrence_placement(&[again]).unwrap().world;
+    let stands = |s: &Session, why: &str| {
+        let now = s.occurrence_placement(&[again]).unwrap().world;
+        assert!(now.iter().flatten().zip(place.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9), "{why}: {now:?} for {place:?}");
+    };
+    assert!((origin(&s, &[again])[1] - 30.0).abs() < 1e-9);
+
+    let text = s.doc.to_json();
+    assert!(text.contains("placed_after"), "a saved design keeps what is needed");
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    stands(&s, "the first entry deleted");
+    assert_eq!(origin(&s, &[held]), [0.0, 0.0, 4.0], "not placed again: it goes back by the 50 mm");
+    run(&mut s, "timeline.delete", json!({"feature": second}));
+    stands(&s, "and the second");
+    assert_eq!(origin(&s, &[held]), [0.0; 3]);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    stands(&s, "both back");
+    assert_eq!(origin(&s, &[held]), [50.0, 0.0, 4.0]);
+
+    // An entry made after the placing moves the part from there, and goes with its own move alone.
+    let third = capture(&mut s, [1.0, 2.0, 3.0]);
+    run(&mut s, "timeline.delete", json!({"feature": third}));
+    stands(&s, "an entry after the placing deleted");
+}
+
+/// #42112: three more ways a deletion could move a part that was placed again. An entry made after the placing and
+/// deleted together with an earlier one takes its own move along. A deletion while the timeline is rolled back to
+/// before the entry the placing followed holds after rolling forward. And a move that would pass the range of
+/// placements if it started from the old base does not stop the deletion.
+#[test]
+fn a_part_placed_again_stays_where_entries_go_together_or_behind_the_marker() {
+    let scene = |by: [f64; 3], place: [f64; 3], later: [f64; 3]| {
+        let mut s = Session::default();
+        let (_, id) = part(&mut s, "P", [0.0, 0.0, 0.0]);
+        let capture = |s: &mut Session, by: [f64; 3]| {
+            run(s, "occurrence.move", json!({"occurrence": id, "translate": by, "capture": false, "move_grounded": true}));
+            run(s, "component.capture_position", json!({}))["feature"].as_u64().unwrap()
+        };
+        let first = capture(&mut s, by);
+        let second = capture(&mut s, [0.0, 0.0, 4.0]);
+        run(&mut s, "occurrence.move", json!({"occurrence": id, "translate": place, "move_grounded": true}));
+        let third = capture(&mut s, later);
+        (s, id, [first, second, third])
+    };
+
+    let (mut s, id, [first, _, third]) = scene([50.0, 0.0, 0.0], [0.0, 30.0, 0.0], [1.0, 2.0, 3.0]);
+    near(origin(&s, &[id]), [51.0, 32.0, 7.0]);
+    let script = run(&mut s, "timeline.export_script", json!({}));
+    assert!(script["omitted"].to_string().contains("stay in place"), "a script says what it leaves out: {}", script["omitted"]);
+    run(&mut s, "timeline.delete", json!({"features": [first, third]}));
+    near(origin(&s, &[id]), [50.0, 30.0, 4.0]);
+
+    // The timeline is rolled back to between the first two entries.
+    let (mut s, id, [first, second, _]) = scene([50.0, 0.0, 0.0], [0.0, 30.0, 0.0], [1.0, 2.0, 3.0]);
+    let at = s.doc.features.iter().position(|f| f.id == second).unwrap();
+    run(&mut s, "timeline.roll_to", json!({"position": at}));
+    run(&mut s, "timeline.delete", json!({"feature": second}));
+    let end = s.doc.features.len();
+    run(&mut s, "timeline.roll_to", json!({"position": end}));
+    near(origin(&s, &[id]), [51.0, 32.0, 7.0]);
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    near(origin(&s, &[id]), [51.0, 32.0, 7.0]);
+
+    // From the new base the last entry alone would pass 1,000,000,000 mm on its way.
+    let (mut s, id, [first, ..]) = scene([-9e8, 0.0, 0.0], [2e8, 0.0, 0.0], [9e8, 0.0, 0.0]);
+    let stood = origin(&s, &[id]);
+    run(&mut s, "timeline.delete", json!({"feature": first}));
+    assert!((origin(&s, &[id])[0] - stood[0]).abs() < 1e-6, "{:?} for {stood:?}", origin(&s, &[id]));
+}
+
+/// #42112: a joint's value kept without an entry stays when the entry that set it before is suppressed or deleted, and
+/// is in the saved design.
+#[test]
+fn a_joint_kept_without_an_entry_does_not_depend_on_the_entry_before() {
+    for suppressed in [false, true] {
+        let mut s = crate::session();
+        let (_, base) = part(&mut s, "Base", [0.0, 0.0, 0.0]);
+        let (_, arm) = part(&mut s, "Arm", [0.0, 0.0, 10.0]);
+        let at = |o: u64| json!({"occurrence": o, "point": [0, 0, 10], "z": [0, 0, 1]});
+        run(&mut s, "joint.create", json!({"type": "revolute", "a": at(base), "b": at(arm), "flip": true, "name": "Hinge"}));
+        let value = |s: &Session| {
+            let id = s.doc.assembly.joints[0].id;
+            solidcraft_doc::joints::joint_values(&s.doc.assembly)[&id][0]
+        };
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 20}));
+        let entry = run(&mut s, "component.capture_position", json!({}))["feature"].as_u64().unwrap();
+        if suppressed {
+            run(&mut s, "timeline.suppress", json!({"feature": entry, "suppressed": true}));
+        }
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 50}));
+        let kept = value(&s);
+        run(&mut s, "component.capture_position", json!({"timeline": false}));
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((value(&again) - kept).abs() < 1e-9, "suppressed {suppressed}: {} for {kept} after a reopen", value(&again));
+        run(&mut s, "timeline.delete", json!({"feature": entry}));
+        assert!((value(&s) - kept).abs() < 1e-9, "suppressed {suppressed}: {} for {kept} after the delete", value(&s));
+    }
+}

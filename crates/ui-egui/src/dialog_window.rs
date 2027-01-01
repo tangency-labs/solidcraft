@@ -377,7 +377,9 @@ pub(crate) fn run_keys(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let Some(id) = ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id)) else {
+        let Some(id) =
+            ["ui.dialog_ok", "ui.dialog_pop_out", "edit.undo", "edit.redo"].into_iter().find(|id| commands.contains(id))
+        else {
             continue;
         };
         // Undo and Redo step the dialog's own drags and picks first, as in the window: an earlier

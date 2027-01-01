@@ -1,0 +1,18 @@
+{
+  "about": "Lengths in mm, colours as sRGB bytes. Worked out by hand from the script's numbers, not read from an import. No colours are set. Top and bottom are one face each, with an outline and two inner loops.",
+  "bodies": [
+    {"volume": 5367.300918301, "by_hand": "(1200 − 25π − 48)·5", "faces": [
+      {"surface": "plane", "normal": [0, 0, -1], "area": 1073.46018366, "centre": [20.227599062, 15.0, 0.0], "by_hand": "40·30 − π·5² − 8·6; centre x (1200·20 − 25π·12 − 48·28) / area"},
+      {"surface": "plane", "normal": [0, 0, 1], "area": 1073.46018366, "centre": [20.227599062, 15.0, 5.0], "by_hand": "40·30 − π·5² − 8·6; centre x (1200·20 − 25π·12 − 48·28) / area"},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 150, "centre": [0.0, 15.0, 2.5]},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 150, "centre": [40.0, 15.0, 2.5]},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 200, "centre": [20.0, 0.0, 2.5]},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 200, "centre": [20.0, 30.0, 2.5]},
+      {"surface": "cylinder", "radius": 5, "axis_through": [12, 15, 0], "axis": [0, 0, 1], "points": [[17, 15, 2.5], [7, 15, 2.5]], "area": 157.079632679, "centre": [12.0, 15.0, 2.5], "by_hand": "2π·5·5"},
+      {"surface": "plane", "normal": [1, 0, 0], "area": 30, "centre": [24.0, 15.0, 2.5], "by_hand": "window, x = 24"},
+      {"surface": "plane", "normal": [-1, 0, 0], "area": 30, "centre": [32.0, 15.0, 2.5], "by_hand": "window, x = 32"},
+      {"surface": "plane", "normal": [0, 1, 0], "area": 40, "centre": [28.0, 12.0, 2.5], "by_hand": "window, y = 12"},
+      {"surface": "plane", "normal": [0, -1, 0], "area": 40, "centre": [28.0, 18.0, 2.5], "by_hand": "window, y = 18"}
+    ]}
+  ]
+}

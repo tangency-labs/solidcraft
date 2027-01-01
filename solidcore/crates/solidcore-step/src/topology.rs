@@ -1029,14 +1029,19 @@ fn read_at_joined<'a>(
         skipped |= any;
         shells.push(faces);
         if let Ok((listed, _)) = shell_faces(ex, s) {
-            expected.extend(listed.into_iter().map(|f| (f, b.face_entity(f, 0))));
+            expected.extend(listed.into_iter().map(|f| (f, face_entity(ex, f, 0))));
         }
     }
     // Check provenance after all cleanup, including faces deliberately left out by a
     // recovery read. A successful build must never hide a missing source face.
     let solid = b
         .finish(item, name, shells, if skipped || sheets { Kind::Open { voids: kind == Kind::Voids, outer: true } } else { kind }, joined)
-        .map(|mut solid| {
+        .and_then(|mut solid| {
+            // not doubled facets kept as open surfaces ([`Assembly::finish_exterior_facets`]):
+            // each is a shell of its own there, and none encloses the others
+            if kind == Kind::Voids && !skipped && !sheets && !solid.sheet {
+                leave_outside_voids(&mut solid)?;
+            }
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for (listed, resolved) in expected {
                 let (source, reason) = match resolved {
@@ -1057,12 +1062,48 @@ fn read_at_joined<'a>(
                 }
             }
             solid.notes = one_note_per_reason(std::mem::take(&mut solid.notes));
-            solid
+            Ok(solid)
         });
     if solidcore_ops::cancel::is_cancelled() {
         return Err("STEP import cancelled".into());
     }
     solid
+}
+
+/// A proved exterior void bounds no cavity. Keep the remaining regions and renumber their
+/// topology together with its provenance. Inconclusive containment leaves the record alone.
+fn leave_outside_voids(solid: &mut Solid) -> R<()> {
+    let outside: HashSet<usize> = crate::kernel::outside_voids(&solid.brep).into_iter().collect();
+    if outside.is_empty() {
+        return Ok(());
+    }
+    let mut kept = solid.brep.clone();
+    for region in &mut kept.regions {
+        region.shells.retain(|s| !outside.contains(&(*s as usize)));
+    }
+    // The infinite region is always retained. Only the discarded cavities become empty.
+    let mut region = 0;
+    kept.regions.retain(|r| {
+        let keep = region == 0 || !r.shells.is_empty();
+        region += 1;
+        keep
+    });
+    let part = kept.canonical().map_err(|e| e.to_string())?;
+    let retained: HashSet<u32> = part.faces.iter().copied().collect();
+    for (face, origin) in solid.face_origin.iter().enumerate() {
+        if !retained.contains(&index(face)?) {
+            solid.notes.push(format!("face #{origin} not imported: its void shell lies wholly outside the outer shell and bounds no cavity"));
+        }
+    }
+    solid.face_origin = part.faces.iter().map(|&f| solid.face_origin.get(f as usize).copied().ok_or("face reference")).collect::<Result<_, _>>()?;
+    if !solid.edge_origin.is_empty() {
+        solid.edge_origin =
+            part.edges.iter().map(|&e| solid.edge_origin.get(e as usize).copied().ok_or("edge reference")).collect::<Result<_, _>>()?;
+    }
+    solid.turned = part.faces.iter().enumerate().filter(|(_, f)| solid.turned.contains(f)).map(|(f, _)| index(f)).collect::<R<_>>()?;
+    solid.brep = part.brep;
+    solid.enclosing_shell_first &= solid.brep.shells.len() > 1;
+    Ok(())
 }
 
 /// A face of a solid read on its own ([`read_faces_with`]).
@@ -1080,13 +1121,18 @@ pub struct FaceRead {
     /// The face's edges the file writes as an arc's chord, read as the arc, each its EDGE_CURVE,
     /// for [`chords_note`].
     pub chords: Vec<u64>,
+    /// How many more times the solid's shells list the face (a shell listed again lists its
+    /// faces again): it is read once.
+    pub again: usize,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
 /// shown of a solid that cannot be read whole, or whose body the kernel refuses. A face is read
 /// as [`read_solid_with`] reads it, with its own edges and vertices (so its tolerances cover its
 /// own gaps only) but the curves its item has for them ([`Builder::item_chord_arcs`]); a face that
-/// cannot be read on its own says why and the others are still read.
+/// cannot be read on its own says why and the others are still read. A face the shells list more
+/// than once is read once, at its first use ([`FaceRead::again`]), so the work follows the faces the
+/// file has, not how often they are listed.
 pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims: &dyn Trims) -> R<Vec<FaceRead>> {
     let (shells, _) = item_shells(ex, item)?;
     let mut reader = Reader::new(ex, context.units);
@@ -1095,12 +1141,28 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
     let edge_partners = EdgePartners::new();
     let arcs = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners).item_chord_arcs(&shells);
     let arcs = std::sync::Arc::new(arcs);
+    let mut read_at: HashMap<u64, usize> = HashMap::new();
+    let mut listed = 0usize;
     for s in shells {
+        if solidcore_ops::cancel::is_cancelled() {
+            return Err("STEP import cancelled".into());
+        }
         let (faces, flip) = shell_faces(ex, s)?;
+        listed = listed.saturating_add(faces.len());
+        if listed > MAX_FILE_FACES {
+            return Err(format!("shells that list more than {MAX_FILE_FACES} faces"));
+        }
         for f in faces {
+            let entity = face_entity(ex, f, 0).unwrap_or(f);
+            if let Some(first) = read_at.get(&entity).and_then(|&at| out.get_mut(at)) {
+                let first: &mut FaceRead = first;
+                first.again += 1;
+                continue;
+            }
             if out.len() >= MAX_FACES {
                 return Err(format!("more than {MAX_FACES} faces"));
             }
+            read_at.insert(entity, out.len());
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             b.chords = std::sync::Arc::clone(&arcs);
             let made = b.face(f, 0);
@@ -1108,8 +1170,8 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
             let read = made.and_then(|(face, forward)| b.finish_alone(item, (face, forward != flip)));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords, again: 0 },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new(), again: 0 },
             });
         }
     }
@@ -1959,7 +2021,11 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// A POLY_LOOP (ISO 10303-42: a closed polygon of points) as edge uses: a line from each
     /// point to the next and from the last back to the first, a point written twice in a row
     /// skipped. Each point is a vertex and each side an edge, shared with every other loop that
-    /// has the same two points, as the faces of a FACETED_BREP share them.
+    /// has the same two points, as the faces of a FACETED_BREP share them. A side shorter than the
+    /// tolerance is an edge too, as a short EDGE_CURVE is: [`feature_tolerance`] then has the solid
+    /// read at a tolerance that tells its ends apart. Two points closer than any edge the kernel
+    /// keeps ([`SHORTEST_EDGE`]) are one corner: joined, and the loop runs on without that side, as
+    /// an EDGE_LOOP does without a line of no length.
     fn poly_loop(&mut self, lp_id: u64, edges_so_far: &mut usize) -> R<Vec<(u32, bool)>> {
         let lp = entity(self.ex, lp_id)?;
         let mut pts = refs(lp.params().get(1), "poly loop")?;
@@ -1982,8 +2048,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             let (va, vb) = (self.point_vertex(key.0)?, self.point_vertex(key.1)?);
             let (pa, pb) = (self.asm.point(va)?, self.asm.point(vb)?);
-            if v3(pa).dist(v3(pb)) <= self.asm.tol {
-                return Err(format!("poly loop #{lp_id}: a side of no length"));
+            if v3(pa).dist(v3(pb)) < SHORTEST_EDGE && self.meet(va, vb)? {
+                continue;
             }
             let e = index(self.asm.edges.len())?;
             self.asm.edges.push(EdgeB {
@@ -1997,6 +2063,9 @@ impl<'b, 'a> Builder<'b, 'a> {
             });
             self.poly_edges.insert(key, e);
             uses.push((e, forward));
+        }
+        if uses.is_empty() {
+            return Err(format!("poly loop #{lp_id} has only sides of no length"));
         }
         Ok(uses)
     }
@@ -2153,7 +2222,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
-            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&self.face_entity(f, 0)?)) {
+            if !left_out.is_empty() && (left_out.contains(&f) || left_out.contains(&face_entity(self.ex, f, 0)?)) {
                 skipped = true;
                 continue;
             }
@@ -2162,18 +2231,18 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         Ok((out, skipped))
     }
+}
 
-    /// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
-    fn face_entity(&self, id: u64, depth: usize) -> R<u64> {
-        if depth > MAX_NESTING {
-            return Err("oriented faces nested too deeply".into());
-        }
-        let e = entity(self.ex, id)?;
-        if e.name() == "ORIENTED_FACE" {
-            return self.face_entity(rid(e.params().get(2), "oriented face element")?, depth + 1);
-        }
-        Ok(id)
+/// The ADVANCED_FACE or FACE_SURFACE a shell's face `id` is (through its ORIENTED_FACEs).
+fn face_entity(ex: &Exchange, id: u64, depth: usize) -> R<u64> {
+    if depth > MAX_NESTING {
+        return Err("oriented faces nested too deeply".into());
     }
+    let e = entity(ex, id)?;
+    if e.name() == "ORIENTED_FACE" {
+        return face_entity(ex, rid(e.params().get(2), "oriented face element")?, depth + 1);
+    }
+    Ok(id)
 }
 
 fn frame(p: &Placement) -> Frame {
@@ -3688,6 +3757,17 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
     let ts = project(&eval, a, b, &knots, v3(ps), curve_closed).ok_or("no parameter for the edge's start")?;
     let te = project(&eval, a, b, &knots, v3(pe), curve_closed).ok_or("no parameter for the edge's end")?;
     let eps = 1e-9 * (b - a);
+    // A spline shorter than the file's tolerance, between two vertices whose projections give it
+    // no run the edge's way (both on one of its ends, or a hair inside it): within that
+    // tolerance it is the chord between its vertices, and its seam says nothing.
+    if !(if same_sense { ts + eps < te } else { te + eps < ts }) && short_open_spline(&curve, pa, pb, tol) {
+        let (vf, vt) = if same_sense { (ps, pe) } else { (pe, ps) };
+        let chord = sub(pe, ps);
+        let length = dot(chord, chord).sqrt();
+        if v3(vf).dist(pa) <= tol && v3(vt).dist(pb) <= tol && length > 0.0 {
+            return map_line(ps, scale(chord, 1.0 / length), length, ps, pe, true, false);
+        }
+    }
     if !curve_closed {
         if !((te - ts).abs() > eps) {
             // Projection onto a bounded spline may snap two separated vertices to one end.
@@ -3759,6 +3839,14 @@ fn open_or_closed(curve: BCurve, ps: P3, pe: P3, same_sense: bool, closed: bool,
         return Ok(Mapped { curve, interval: [from, to + (b - a)], with_step: same_sense, sense_mismatch: false });
     }
     Ok(Mapped { curve, interval: [from, to], with_step: same_sense, sense_mismatch: false })
+}
+
+/// Whether `c`, a B-spline running from `pa` to `pb`, is shorter than the file's tolerance with
+/// its ends apart: every control point, and so every point of it, lies within `tol` of `pa`, and
+/// `pb` is not `pa` to rounding. Between two vertices such a curve is a short open edge, though
+/// its ends are close enough to look like a closed curve's seam.
+fn short_open_spline(c: &BCurve, pa: Vec3, pb: Vec3, tol: f64) -> bool {
+    pa.dist(pb) > 1e-9 * (1.0 + pa.len()) && control_points(c).is_some_and(|points| points.iter().all(|&p| pa.dist(p) <= tol))
 }
 
 /// A closed spline or polyline (its ends within the tolerance of each other, as

@@ -3469,6 +3469,14 @@ impl FilletBrep {
                     continue;
                 }
 
+                // Not upstream (#16948): a side that rides an edge up to a point takes nothing off
+                // the face beyond the edge, the rail's own here. What goes lies on the face the
+                // ball rolled off, between that edge and the round's: the other side's walk reaches
+                // it across the round's edge
+                if crate::blend::ride_to_point::riding_side(fs) == Some(ii) {
+                    continue;
+                }
+
                 // Get the m_pFilletBrep->Edge binormal pointing into the fillet
                 let ivl = edge::interval(fillet_brep, fb_edge)?;
                 let fillet_eval = evaluate_binormal(
@@ -3518,8 +3526,9 @@ impl FilletBrep {
                 let mut pieces = Vec::new();
                 for (index, &eu) in edgeuses.iter().enumerate().step_by(2) {
                     let eu_face = eu1::face(target, eu)?;
-                    let on_rail_face =
-                        eu_face == orig_face || eu_face.is_some_and(|f| splt_faces.contains(&f));
+                    let on_rail_face = eu_face == orig_face
+                        || eu_face.is_some_and(|f| splt_faces.contains(&f))
+                        || coplanar_rolled_neighbour(target, fs, ii, orig_face, eu_face)?;
                     if !(both_on_edges || on_rail_face) {
                         continue;
                     }
@@ -4015,6 +4024,45 @@ fn beyond_rolled_edge(solver: &FilletSolver, rail: usize, face: Option<FaceId>) 
         && face.is_some()
         && solver.rolled_edges.get(rail).is_some_and(Option::is_some)
         && solver.rolled_faces.get(rail).copied().flatten() == face
+}
+
+/// Whether `eu_face` lies on the same plane as `orig_face` across a split edge that rail `rail`
+/// of `solver` rolled onto (`FilletSolver::rolled_faces`, not onto a sharp edge): when the
+/// rolled rail coincides with an existing coplanar split edge, `orig_face` is not split so the
+/// covered coplanar piece across that edge is not in `splt_faces`, yet must still be eligible for
+/// deletion by [`chosen_piece`] so the covered floor pieces and low wall are removed cleanly.
+fn coplanar_rolled_neighbour(
+    target: &Brep,
+    solver: &FilletSolver,
+    rail: usize,
+    orig_face: Option<FaceId>,
+    eu_face: Option<FaceId>,
+) -> Result<bool> {
+    use crate::surface::surface::SurfaceKind;
+    let (Some(orig), Some(other)) = (orig_face, eu_face) else {
+        return Ok(false);
+    };
+    if orig == other
+        || solver.rolled_edges.get(rail).is_some_and(Option::is_some)
+        || solver.rolled_faces.get(rail).copied().flatten() != Some(orig)
+    {
+        return Ok(false);
+    }
+    let (Some(s0), Some(s1)) = (
+        crate::topology::face::p2::surface(target, orig)?,
+        crate::topology::face::p2::surface(target, other)?,
+    ) else {
+        return Ok(false);
+    };
+    let (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1)) = (s0.kind(), s1.kind()) else {
+        return Ok(false);
+    };
+    let (o0, n0, _) = p0.is_planar();
+    let (o1, n1, _) = p1.is_planar();
+    let (Ok(u0), Ok(u1)) = (n0.unitize(), n1.unitize()) else {
+        return Ok(false);
+    };
+    Ok(u0.cross(u1).length() <= 1e-6 && (o1 - o0).dot(u0).abs() <= target.tolerance())
 }
 
 /// The piece the trim deletes along a rail, of `pieces` ([`inside_piece`]): the one on

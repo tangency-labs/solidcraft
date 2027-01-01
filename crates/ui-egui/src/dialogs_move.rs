@@ -10,6 +10,7 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+pub(crate) mod contact;
 pub(crate) mod coordinates;
 
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -150,10 +151,11 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
     let Kind::Move { mode, .. } = d.kind else { return };
     let enabled = matches!(move_constraint, MoveConstraint::Free);
-    let mut m = mode;
+    let mut m = contact::type_chosen(d).filter(|_| enabled).unwrap_or(mode);
     render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
-    if enabled && m != mode {
+    if !contact::type_after(app, d, m) && enabled && m != mode {
         switch_type(app, d, m);
+        host.request_repaint();
     } else if enabled && mode == FREE && d.editing.is_none() && !bodies_empty(d) {
         let mut clicked = false;
         let ready = can_start_from_pivot(d);
@@ -185,11 +187,12 @@ pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl Tool
     }
     let enabled = matches!(constraint(app, d), MoveConstraint::Free);
     let current = usize::from(along_picked(&d.kind, &d.inputs));
-    let mut choice = current;
+    let mut choice = contact::direction_chosen(d).filter(|_| enabled).unwrap_or(current);
     let help = solidcraft_ui_text::tr_by_id("move.translate_direction_help");
     render(host, [Field::choice("move_direction", "Direction", &mut choice, &DIRECTIONS).enabled(enabled).with_help(help)]);
-    if enabled && choice != current {
+    if !contact::direction_after(app, d, choice, current) && enabled && choice != current {
         switch_direction(app, d, choice == 1);
+        host.request_repaint();
     }
 }
 
@@ -202,7 +205,7 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.push(SelInput::axis_or_face("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -324,7 +327,10 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     let carried = match (m, &d.kind) {
         _ if coordinates::active(d) => None,
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !along_picked(&d.kind, &d.inputs) => Some([x.clone(), y.clone(), z.clone()]),
+        // Stopped at contact, the move made so far is as far as it went, not the distances typed.
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !contact::active(app, d) && !along_picked(&d.kind, &d.inputs) => {
+            Some([x.clone(), y.clone(), z.clone()])
+        }
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -336,17 +342,24 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove("chain");
     }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
+    let made = if contact::active(app, d) {
+        contact::reached(app, d)
+    } else if let Ok(Step::Made(p)) = step(app, d) {
+        transform(app, &p).ok()
+    } else {
+        None
+    };
     if carried.is_none()
         && !restart
         && validate_directions(app, d).is_ok()
-        && let Ok(Step::Made(p)) = step(app, d)
-        && let Ok(made) = transform(app, &p)
+        && let Some(made) = made
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     coordinates::clear(d);
+    contact::clear_chosen(d);
     if d.extra.remove(FROM_PIVOT).is_some() {
         d.awaiting_pick = false;
         d.pick_refused = None;
@@ -566,8 +579,12 @@ pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.extra.contains_key("drag0") || coordinates::dragging(d)))
 }
 
-/// The current type's own move, when its picks and values make one.
+/// The current type's own move, when its picks and values make one. Stopped at contact, it is the
+/// one the preview shows, which can be for inputs since changed.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    if contact::active(app, d) {
+        return contact::drawn(app, d);
+    }
     if coordinates::active(d) {
         return coordinates::motion(app, d).ok();
     }
@@ -722,6 +739,18 @@ fn captures(d: &Dialog) -> bool {
     d.extra.get("capture").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Whether the captured moves go into a Capture Position entry in the timeline. Without one the components keep
+/// their new places all the same (#42112). The choice is remembered for the next move and for the question before a
+/// save or a joint ([`crate::prefs::Prefs::capture_in_timeline`]).
+fn in_timeline(app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("capture_in_timeline").and_then(Value::as_bool).unwrap_or(app.preferences.capture_in_timeline)
+}
+
+/// The Capture Position command that OK runs, with a timeline entry or without one.
+pub(crate) fn capture_command(in_timeline: bool) -> (String, Value) {
+    ("component.capture_position".to_string(), if in_timeline { json!({}) } else { json!({ "timeline": false }) })
+}
+
 /// The components picked without Create Copy, which move by their placement
 /// (`occurrence.move`) rather than by a Move feature on their bodies, as their exact
 /// placements. A component inside another picked one moves with it, so it is left out. An
@@ -868,7 +897,11 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
 /// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
 /// most once per edit/selection instead of multiple times per frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
-    let places = placements(d);
+    constraint_of(app, placements(d))
+}
+
+/// What the joints leave free of the components placed at `places` (see [`constraint`]).
+pub(crate) fn constraint_of(app: &SolveApp, places: Vec<Vec<u64>>) -> MoveConstraint {
     if places.is_empty() {
         return MoveConstraint::Free;
     }
@@ -1162,7 +1195,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
             }
             let changed = !out.is_empty();
             if captures(d) && (changed || !app.session.pending_moves.is_empty()) {
-                out.push(("component.capture_position".to_string(), json!({})));
+                out.push(capture_command(in_timeline(app, d)));
             }
             let bodies = items(d, 0).body_names();
             if !bodies.is_empty()
@@ -1177,16 +1210,20 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     }
 
     let p = params(app, d)?;
+    if contact::active(app, d) {
+        return contact::commands(app, d, &p);
+    }
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, &p)? };
         let capture = captures(d);
         let chained = chain(d).is_some();
         let has_expr = !chained && ["translate", "origin", "angle"].into_iter().filter_map(|k| p.get(k)).any(has_param_ref);
+        let turns = p.get("angle").is_some_and(has_param_ref);
         let mut moved = Vec::new();
         if !is_identity(&m) || has_expr {
             let matrix = chained.then(|| matrix_rows(&m));
-            let mut expanded = expanded_placements(app, &places);
+            let mut expanded = app.session.without_carried_copies(expanded_placements(app, &places));
             if coordinates::active(d) {
                 // A joint may add a child before its selected ancestor. Set the
                 // parent first so the child receives its final world target once.
@@ -1199,7 +1236,9 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
                     "occurrence": occurrence,
                     "path": path,
                     "space": "world",
-                    "capture": false,
+                    // Without an entry to hold it, a move that follows a parameter is kept by the placement. It keeps
+                    // lengths alone: a turn that follows one stays pending, for an entry to hold.
+                    "capture": capture && has_expr && !turns && !in_timeline(app, d),
                 });
                 if is_grounded(app, occurrence) {
                     cmd_params["move_grounded"] = json!(true);
@@ -1226,7 +1265,7 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
         // Capture All Positions: record moved components and any pre-existing pending moves/joints
         // into one editable CapturePosition timeline feature.
         if capture && (!moved.is_empty() || !app.session.uncaptured_moves().is_empty() || app.session.uncaptured_joint_count() > 0) {
-            out.push(("component.capture_position".to_string(), json!({})));
+            out.push(capture_command(in_timeline(app, d)));
         }
     }
     let moves_bodies = p.get("bodies").and_then(Value::as_array).is_some_and(|b| !b.is_empty()) || p.get("occurrences").is_some();
@@ -1269,6 +1308,11 @@ fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    if contact::active(app, d) {
+        // The command itself, on the preview's worker: only it knows where the component stops.
+        cmds.retain(|(id, _)| id == "occurrence.move");
+        return;
+    }
     let places = placements(d);
     if !places.is_empty() {
         match constraint(app, d) {
@@ -1750,7 +1794,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)
@@ -1977,7 +2021,7 @@ pub(crate) fn step_degrees(v: f64) -> String {
 /// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
 /// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
 /// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
-fn saved_deg(v: f64) -> String {
+pub(crate) fn saved_deg(v: f64) -> String {
     let d = v.to_degrees();
     if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
         return deg(v);
@@ -2922,10 +2966,39 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine
         }
     }
     if g.done {
-        for key in ["drag0", "drag0_fields", "ring_set"] {
+        for key in ["drag0", "drag0_fields", HANDLES_OFF, "ring_set"] {
             d.extra.remove(key);
         }
     }
+}
+
+/// How far from the pivot a drag took hold of the handles (see [`handles`]).
+const HANDLES_OFF: &str = "drag0_handles";
+
+/// Keep the handles as far from the pivot as they are drawn, as long as the drag lasts.
+pub(crate) fn hold_handles(app: &SolveApp, d: &mut Dialog, drawn: &gizmo::Triad) {
+    if let Some(t) = triad(app, d) {
+        let off = drawn.center - t.center;
+        d.extra.insert(HANDLES_OFF.into(), json!([off.x, off.y, off.z]));
+    }
+}
+
+/// The [`triad`] as it is drawn. Close up, the pivot can be far outside the view: the arrows then
+/// show at the view's edge nearest to it, so the bodies can still be moved (#15113). The rings
+/// stay away there: they turn about the pivot, which can't be seen.
+pub(crate) fn handles(app: &SolveApp, d: &Dialog, proj: &crate::viewport::Proj) -> Option<gizmo::Triad> {
+    let mut t = triad(app, d)?;
+    let off = if d.extra.contains_key("drag0") {
+        d.extra.get(HANDLES_OFF).and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map_or(Vec3::ZERO, Vec3::from)
+    } else {
+        let free = app.viewport.layout.as_ref().map(|l| l.drawable.intersect(proj.rect)).filter(|r| r.is_finite() && r.is_positive());
+        gizmo::way_into_view(proj, t.center, free.unwrap_or(proj.rect))
+    };
+    if t.translate && off != Vec3::ZERO {
+        t.center += off;
+        t.rotate = false;
+    }
+    Some(t)
 }
 
 /// Before a ring's first turn: let its angle add, or start it over on the turns so far.

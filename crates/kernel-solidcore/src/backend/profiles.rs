@@ -69,6 +69,8 @@ impl Profiles for Solidcore {
     }
 
     fn extrude_curves(&self, profile: &[ProfileCurve], direction: [f64; 3], distance: f64, cap: bool) -> Result<Body, ProfileRefused> {
+        // (with the kernel's fix set, also as a process's first call: without it an arc swept along is no cylinder)
+        solidcraft_smlib::start();
         body(sweep::extrude(&ops_curves(profile), direction, distance, 0.0, sweep::DraftCorner::default(), cap), None)
     }
 
