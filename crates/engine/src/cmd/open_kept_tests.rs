@@ -1602,8 +1602,9 @@ fn a_hidden_body_stays_known_while_its_remove_feature_is_suppressed() {
     crate::wait_for_kept_designs();
 }
 
-/// Another cut takes the name of the piece while its own cut is suppressed. The piece still comes
-/// back once that one is suppressed too.
+/// Another cut has the name of the piece, given while the piece's own cut was suppressed, as in a design
+/// 0.79.0 saved: a new cut leaves it that name now. The piece still comes back once that one is
+/// suppressed too.
 #[test]
 fn a_piece_comes_back_after_another_cut_had_its_name() {
     let dir = tempfile::tempdir().unwrap();
@@ -1612,10 +1613,71 @@ fn a_piece_comes_back_after_another_cut_had_its_name() {
     s.execute("timeline.rollback", &json!({"position": 4})).unwrap();
     let slit = json!({"corner": [-3.4, -6, -1], "length": 0.4, "width": 12, "height": 12, "operation": "cut", "targets": ["P"], "name": "Slit"});
     s.execute("solid.box", &slit).unwrap();
+    let id = s.doc.find_feature("Slit").unwrap().id;
+    let cut = s.doc_mut().feature_mut(id).unwrap();
+    let names = cut.body_names.iter_mut().chain(&mut cut.kept_names).chain(&mut cut.split_names);
+    let renamed = names.filter(|name| *name == "P (2)").map(|name| *name = "P (1)".into()).count();
+    assert_eq!(renamed, 1, "the new cut's piece is numbered past the one that is out");
+    s.refresh();
     s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
     s.execute("timeline.suppress", &json!({"feature": "Slit", "suppressed": true})).unwrap();
     s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": false})).unwrap();
     both_pieces(&s, "after another cut");
+    crate::wait_for_kept_designs();
+}
+
+/// A copy made while the piece beside a kept body is out of the model takes the next number, and the
+/// piece comes back under its own name with its material (#41596): also in the design saved and
+/// opened again before the piece is back.
+#[test]
+fn a_copy_made_while_a_piece_beside_a_kept_body_is_out_leaves_it_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = bars_cut_in_two(dir.path());
+    s.execute("material.assign", &json!({"bodies": ["P (1)"], "material": "Steel"})).unwrap();
+    s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": true})).unwrap();
+    s.execute("solid.move", &json!({"bodies": ["P"], "translate": [0, 40, 0], "copy": true})).unwrap();
+    let path = dir.path().join("copied.sc");
+    s.execute("file.save_as", &json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    again.execute("doc.open", &json!({"path": path})).unwrap();
+    for (s, when) in [(&mut s, "in the session"), (&mut again, "opened again")] {
+        s.execute("timeline.suppress", &json!({"feature": "Box1", "suppressed": false})).unwrap();
+        let now = volumes(s);
+        let is = |name: &str, volume: f64, within: f64| now.iter().any(|(n, v)| n == name && (v - volume).abs() < within);
+        assert!(now.len() == 3 && is("P", 745.62, 1e-2) && is("P (1)", 81.112364, 1e-4) && is("P (2)", 745.62, 1e-2), "{when}: {now:?}");
+        let steel: Vec<&str> = now.iter().map(|(n, _)| n.as_str()).filter(|n| s.doc.body_material(n) == "Steel").collect();
+        assert_eq!(steel, ["P (1)"], "{when}");
+    }
+    crate::wait_for_kept_designs();
+}
+
+/// The pin `B` is hidden in the kept `A`. A body made while the pin's feature is suppressed is there
+/// when it is back, also under the pin's name, and the pin stays hidden (#44254).
+#[test]
+fn a_body_made_while_a_hidden_one_is_out_is_shown_and_the_hidden_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pin.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/hex-pin-through-sleeve-0.70.0.sc")).unwrap();
+    for name in [None, Some("B")] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        let suppress = |s: &mut Session, suppressed: bool| {
+            s.execute("timeline.suppress", &json!({"feature": "Cylinder2", "suppressed": suppressed})).unwrap();
+        };
+        suppress(&mut s, true);
+        let mut cube = json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new"});
+        if let Some(name) = name {
+            cube["body_name"] = json!(name);
+        }
+        s.execute("solid.box", &cube).unwrap();
+        for round in 0..2 {
+            suppress(&mut s, false);
+            let now = volumes(&s);
+            let has = |volume: f64| now.iter().filter(|(_, v)| (v - volume).abs() < 1e-2).count() == 1;
+            assert!(now.len() == 2 && (volume(&s, "A") - 8302.475).abs() < 1e-2 && has(1000.0), "{name:?}, round {round}: {now:?}");
+            suppress(&mut s, true);
+        }
+    }
     crate::wait_for_kept_designs();
 }
 
