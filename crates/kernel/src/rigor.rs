@@ -41,6 +41,34 @@ pub fn second_try<R>(on: bool, f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Runs `f` with the profile curves this thread sweeps cut near an end they turn too tightly at or
+/// beside, where `on`, and swept whole where not. For work whose bodies the check refused with
+/// [`end_bends_left_whole`] moved: the pieces are the same curve and pass the check whichever way
+/// they lie (#15301). The thread's own setting is back afterwards, also when `f` panics.
+pub fn cutting_end_bends<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::cutting_end_bends(on, f),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = on;
+            f()
+        }
+    }
+}
+
+/// How many profile curves this thread has swept whole so far that [`cutting_end_bends`] cuts: a
+/// count that only grows. The stub build sweeps none.
+#[must_use]
+pub fn end_bends_left_whole() -> u64 {
+    match which(OpKind::Runtime) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => solidcraft_kernel_solidcore::rigor::end_bends_left_whole(),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => 0,
+    }
+}
+
 /// `body` with its blend faces unchecked when this thread is [`Rigor::Fast`] and the body does not
 /// already name any; a certified thread, a mesh, and a body that already names unchecked faces are
 /// unchanged. The stub build builds no faces, so its bodies are unchanged.

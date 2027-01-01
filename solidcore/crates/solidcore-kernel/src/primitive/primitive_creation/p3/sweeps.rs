@@ -22,6 +22,10 @@
 //! Not upstream (#22184): the profile's split at its discontinuities also cuts a
 //! B-spline piece exactly where it turns too sharply at an end for the result's check
 //! (`BSplineCurve::split_sharp_ends`), so each edge passes it with the same geometry.
+//! Not upstream (#15301): a piece that turns too sharply just inside an end, or passes that check
+//! only in some directions, is swept whole and counted. Where the caller asks for it
+//! (`EndBends`), it is cut near the end too (`BSplineCurve::split_bends_beside_ends`), in pieces
+//! that pass whichever way they lie.
 //! Not upstream (WR-409, tangency-labs/solidcore#1113): a profile that bounds no planar
 //! face becomes wires joined where its curves meet (`join_profile_wire_ends`).
 //! Not upstream (WR-442, tangency-labs/solidcore#478): after a full turn's
@@ -320,6 +324,29 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
     Ok(out)
 }
 
+/// `pieces` of a profile curve, each that turns too tightly at an end or beside one for the check
+/// of the result in some direction cut there, where the kernel is asked to
+/// ([`crate::kernel::EndBends`]). Otherwise they stay whole, and each that could be cut is counted.
+fn cut_bends_beside_ends(k: &Kernel, pieces: Vec<BSplineCurve>) -> Result<Vec<BSplineCurve>> {
+    let mut out = Vec::new();
+    for piece in pieces {
+        let cut = match piece.split_bends_beside_ends(k) {
+            // (only counting: what the cut cannot do does not stop a curve that stays whole)
+            Err(e) if !k.end_bends.cuts() && !e.is_cancelled() => None,
+            cut => cut?,
+        };
+        match cut {
+            Some(more) if k.end_bends.cuts() => out.extend(more),
+            Some(_) => {
+                k.end_bends.note_whole();
+                out.push(piece);
+            }
+            None => out.push(piece),
+        }
+    }
+    Ok(out)
+}
+
 fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -> Result<()> {
     let mut index = 0;
     while let Some(slot) = curves.get(index) {
@@ -346,7 +373,7 @@ fn split(a: &impl PrimitiveAccess, b: BrepId, curves: &mut Vec<Option<Curve>>) -
                     None => cut.push(piece),
                 }
             }
-            pieces = cut;
+            pieces = cut_bends_beside_ends(k, cut)?;
         }
         if pieces.len() > 1 {
             let count = pieces.len();

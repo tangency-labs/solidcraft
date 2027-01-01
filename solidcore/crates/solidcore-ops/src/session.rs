@@ -50,8 +50,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, CornerEnds, DifferencedSpans,
-    Dip, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings, NodeEnds,
-    PoleReading, PoleReadings, UpstreamFixes,
+    Dip, EndBends, GapClosing, Grazes, HookTurns, KeptShort, Kernel, KernelOptions, Meetings,
+    NodeEnds, PoleReading, PoleReadings, UpstreamFixes,
 };
 pub use solidcore::surface::sphere::BallTurn;
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
@@ -290,6 +290,44 @@ pub fn trying_sizes<R>(f: impl FnOnce() -> R) -> R {
 #[must_use]
 pub fn tries_sizes() -> bool {
     TRYING_SIZES.with(Cell::get)
+}
+
+/// Runs `f` with this thread's sweeps cutting the profile curves that turn too tightly beside an
+/// end, where `on`, and sweeping them whole where not (solidcore's `Kernel::end_bends`,
+/// tangency-labs/solidcraft#15301). For work whose result the body check refused with
+/// [`end_bends_left_whole`] moved. The thread's own setting is back afterwards, also when `f`
+/// panics.
+pub fn cutting_end_bends<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CUTTING_END_BENDS.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(CUTTING_END_BENDS.with(|c| c.replace(on)));
+    f()
+}
+
+/// Whether this thread's sweeps cut such curves ([`cutting_end_bends`]), for the work it hands to
+/// other threads.
+#[must_use]
+pub fn cuts_end_bends() -> bool {
+    CUTTING_END_BENDS.with(Cell::get)
+}
+
+/// How many profile curves this thread's sweeps have left whole so far that
+/// [`cutting_end_bends`] cuts: a count that only grows. Compared before and after some work, it
+/// says whether that work would come out otherwise with them cut.
+#[must_use]
+pub fn end_bends_left_whole() -> u64 {
+    END_BENDS_WHOLE.with(Cell::get)
+}
+
+/// Counts on this thread the curves left whole by work it handed to other threads: `before` is
+/// its own count as the work started, and `during` how many all of that work left whole, on this
+/// thread and on others. What this thread counted itself meanwhile is not counted twice.
+pub fn carry_end_bends_left_whole(before: u64, during: u64) {
+    END_BENDS_WHOLE.with(|c| c.set(c.get().max(before.saturating_add(during))));
 }
 
 /// How many chamfers this thread has held station by station so far
@@ -1678,6 +1716,7 @@ where
         let memoize = k.memoize_curve_caches;
         let certify = k.certify_geometry;
         let trying = k.trying_size;
+        let cut_end_bends = k.end_bends.cuts();
         let at_vertex = k.trims_meet_at_vertex();
         let sunk_apart = k.sunk_cylinders_apart();
         let contacts = k.contact_readings().clone();
@@ -1729,6 +1768,7 @@ where
                     wk.memoize_curve_caches = memoize;
                     wk.certify_geometry = certify;
                     wk.trying_size = trying;
+                    wk.end_bends = EndBends::cutting(cut_end_bends);
                     wk.set_trims_meet_at_vertex(at_vertex);
                     wk.set_sunk_cylinders_apart(sunk_apart);
                     wk.set_contact_readings(contacts);
@@ -1816,6 +1856,11 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// Whether this thread's calls only try sizes ([`trying_sizes`]).
     static TRYING_SIZES: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread's sweeps cut curves that turn too tightly beside an end
+    /// ([`cutting_end_bends`]).
+    static CUTTING_END_BENDS: Cell<bool> = const { Cell::new(false) };
+    /// How many of them they left whole ([`end_bends_left_whole`]).
+    static END_BENDS_WHOLE: Cell<u64> = const { Cell::new(0) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
     /// Whether this thread's calls try work the body check refused again ([`second_try`]).
@@ -2340,6 +2385,7 @@ fn run_work(
     k.fixes = current_fixes();
     k.certify_geometry = certifies();
     k.trying_size = TRYING_SIZES.with(Cell::get);
+    k.end_bends = EndBends::cutting(cuts_end_bends());
     k.set_trims_meet_at_vertex(crate::blend::in_looser_try());
     k.set_contact_readings(CONTACTS.with(|c| c.borrow().clone().with_grazes(&grazes())));
     k.set_sunk_cylinders_apart(SUNK_APART.with(Cell::get));
@@ -2385,6 +2431,8 @@ fn run_work(
         let _scope = profiling.then(|| k.profiler.scope(call));
         work.run(&mut k)
     }));
+    let whole = k.end_bends.left_whole();
+    END_BENDS_WHOLE.with(|c| c.set(c.get().saturating_add(whole)));
     // (its scope closed with the closure, a panic's unwinding included)
     #[cfg(feature = "profile")]
     if profiling {

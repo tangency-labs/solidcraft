@@ -58,6 +58,19 @@ pub(crate) fn is_second_try() -> bool {
     solidcore_ops::session::second_try()
 }
 
+/// Runs `f` with the profile curves this thread sweeps cut near an end they turn too tightly at or
+/// beside, where `on`, and swept whole where not (`solidcore_ops::session::cutting_end_bends`,
+/// #15301), the thread's own setting back afterwards, also when `f` panics.
+pub fn cutting_end_bends<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    solidcore_ops::session::cutting_end_bends(on, f)
+}
+
+/// How many such curves this thread has swept whole so far, a count that only grows.
+#[must_use]
+pub fn end_bends_left_whole() -> u64 {
+    solidcore_ops::session::end_bends_left_whole()
+}
+
 /// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
 /// build with no kernel names it too.
 pub use solidcraft_kernel_api::rigor::Proved;

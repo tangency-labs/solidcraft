@@ -86,9 +86,10 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     // caller's validation mode (`crate::validation`), rigor
     // (`crate::rigor`), stop token, watch (`crate::watch`), test heal preference and
     // traced run (`solidcraft_smlib::trace`), as a second try where it is one
-    // (`crate::rigor::second_try`), and inside its certified-retry scope
+    // (`crate::rigor::second_try`), with end bends cut where it cuts them
+    // (`crate::rigor::cutting_end_bends`), and inside its certified-retry scope
     // (`crate::rigor::within_retry`): a refusal an item words by its rigor is noted on the
-    // caller's thread once all items are done.
+    // caller's thread once all items are done, and so are the end bends the items left whole.
     let kernels = thread_kernels();
     let scope = crate::validation::current();
     let stop = solidcraft_smlib::stop::current();
@@ -98,8 +99,12 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     let rigor = crate::rigor::rigor();
     let retried = crate::rigor::retry_follows();
     let second = crate::rigor::is_second_try();
+    let cut_bends = solidcore_ops::session::cuts_end_bends();
+    let bends_before = solidcore_ops::session::end_bends_left_whole();
+    let bends_during = std::sync::atomic::AtomicU64::new(0);
     let worded = std::sync::atomic::AtomicBool::new(false);
     let one = |item: &T| {
+        let bends = solidcore_ops::session::end_bends_left_whole();
         let (r, w) = kernels.within(|| {
             crate::rigor::within_retry(retried, || {
                 crate::rigor::with_rigor(rigor, || {
@@ -108,7 +113,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
                             solidcraft_smlib::trace::scoped(traced.clone(), || {
                                 solidcraft_smlib::stop::scoped(stop.clone(), || {
                                     crate::validation::within(scope.clone(), || {
-                                        crate::rigor::second_try(second, || guard("parallel item", || Ok(f(item))).ok())
+                                        crate::rigor::second_try(second, || {
+                                            crate::rigor::cutting_end_bends(cut_bends, || guard("parallel item", || Ok(f(item))).ok())
+                                        })
                                     })
                                 })
                             })
@@ -120,6 +127,8 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
         if w {
             worded.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        let bends = solidcore_ops::session::end_bends_left_whole().saturating_sub(bends);
+        bends_during.fetch_add(bends, std::sync::atomic::Ordering::Relaxed);
         r
     };
     // Std threads on the desktop, the browser build's worker pool, or this thread
@@ -128,6 +137,7 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
     if worded.load(std::sync::atomic::Ordering::Relaxed) {
         crate::rigor::worded_by_rigor();
     }
+    solidcore_ops::session::carry_end_bends_left_whole(bends_before, bends_during.load(std::sync::atomic::Ordering::Relaxed));
     out
 }
 
@@ -361,6 +371,36 @@ mod tests {
         assert!(second_try(true, seen).iter().all(|r| *r == Some(true)));
         assert!(!is_second_try());
         assert!(seen().iter().all(|r| *r == Some(false)));
+    }
+
+    /// An outline whose cubic turns tightly just inside its end, extruded on worker threads: each
+    /// curve swept whole there is counted on the caller's thread, once, and with such curves cut
+    /// none is (#15301). The cubic is `x = 3t - t^3`, `y = 0.01 t^3`, whose smallest radius of
+    /// curvature is `1.5 * 0.01^2` = 1.5e-4, below its size, 2, over 1e4.
+    #[test]
+    fn map_on_threads_counts_the_end_bends_its_items_leave_whole() {
+        use crate::rigor::{cutting_end_bends, end_bends_left_whole};
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let v = Vec2::new;
+        let segs = vec![
+            Seg2::Cubic { p0: v(0.0, 0.0), p1: v(1.0, 0.0), p2: v(2.0, 0.0), p3: v(2.0, 0.01) },
+            Seg2::Line { a: v(2.0, 0.01), b: v(2.0, 1.0) },
+            Seg2::Line { a: v(2.0, 1.0), b: v(0.0, 1.0) },
+            Seg2::Line { a: v(0.0, 1.0), b: v(0.0, 0.0) },
+        ];
+        let outline = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        // (whether the body passes its check is not asked: only what the sweep did)
+        let sweep = || drop(crate::extrude(&Plane::XY, std::slice::from_ref(&outline), 0.0, 2.0));
+        let counted = |f: &dyn Fn()| {
+            let before = end_bends_left_whole();
+            f();
+            end_bends_left_whole() - before
+        };
+        let one = counted(&sweep);
+        assert!(one > 0, "the cubic is counted");
+        let on_threads = || drop(map_on_threads(&[0_u8; 8], 4, |_| sweep()));
+        assert_eq!(counted(&on_threads), 8 * one);
+        assert_eq!(counted(&|| cutting_end_bends(true, on_threads)), 0);
     }
 
     /// A fast feature whose failure is run again certified hands that to its worker threads, and a
