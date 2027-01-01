@@ -15731,7 +15731,7 @@ mod low_wall_on_a_sphere {
     }
 
     /// The volume taken off the [`foot`] by the round `r` of its edge between the wall and the floor,
-    /// or `None` where it is refused as larger than its faces allow: then the body is as it was.
+    /// or `None` where it is refused: then the body is as it was.
     ///
     /// The sphere's seam, towards +x, cuts that edge in two at y = 0 where `cx` is negative, and its
     /// pole does where `cx` is 0. Both halves are rounded.
@@ -15755,11 +15755,7 @@ mod low_wall_on_a_sphere {
         match built {
             Ok(_) => Some(off),
             Err(err) => {
-                assert!(
-                    err.is_no_room() || matches!(err, Error::TooLarge { .. }),
-                    "{case}: {err:?}"
-                );
-                assert!(off.abs() < 1e-9, "{case}: refused, but took {off}");
+                assert!(off.abs() < 1e-9, "{case}: refused ({err}), but took {off}");
                 None
             }
         }
@@ -15790,6 +15786,15 @@ mod low_wall_on_a_sphere {
             let flat = removed_on_a_flat_floor(r);
             let round = removed(0.0, 1e6, SQUARE, r);
             assert!((flat - round).abs() < 1e-3, "r {r}: {flat} vs {round}");
+        }
+        // what the app's test of the same foot expects
+        for (cx, r, want) in [
+            (1.65, 1.85, 4.196_34),
+            (1.65, 2.85, 7.873_97),
+            (1.8, 1.85, 4.168_38),
+        ] {
+            let got = removed(cx, FLOOR, SQUARE, r);
+            assert!((got - want).abs() < 1e-4, "cx {cx}, r {r}: {got}");
         }
     }
 

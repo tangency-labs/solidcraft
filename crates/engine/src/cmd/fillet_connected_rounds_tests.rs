@@ -3499,6 +3499,29 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
 
+/// #44820: a foot under a plate, the corner under the plate rounded 2.35, so that the foot's wall is
+/// only 1.15 high and runs on into that hollow round. It stands on a floor hollowed to a sphere of 43
+/// about (`cx`, 0), and the wall's bottom edge gets a round larger than the wall. The round's contact
+/// runs along the floor within 0.16 of the sphere's pole, right over it at `cx` = 1.8. It touches the
+/// hollow round above the wall; up to 0.79.0 it was cut as if the wall went straight on up (4.815 mm³
+/// for the first). The volumes are those integrated in solidcore's `low_wall_on_a_sphere`.
+#[test]
+fn a_round_past_a_low_wall_builds_over_the_pole_of_a_spherical_floor() {
+    for (cx, radius, want) in [(1.65_f64, 1.85, 4.196_34), (1.65, 2.85, 7.873_97), (1.8, 1.85, 4.168_38)] {
+        let mut s = Session::default();
+        let level = 43.0 * 43.0 - cx * cx;
+        run(&mut s, "solid.box", json!({"corner":[0, -3.35, -3], "length":8.5, "width":6.7, "height":8.5, "operation":"new", "body_name":"Foot"}));
+        run(&mut s, "solid.box", json!({"corner":[-4.4, -3.35, 3.5], "length":12.9, "width":6.7, "height":2, "operation":"join"}));
+        run(&mut s, "solid.fillet", json!({"edges":[[0, 0, 3.5]], "radius":2.35}));
+        run(&mut s, "solid.sphere", json!({"center":[cx, 0, level.sqrt()], "diameter":86, "body_name":"Ball"}));
+        run(&mut s, "solid.combine", json!({"target":"Foot", "tools":["Ball"], "operation":"intersect"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges":[[0, 1, level.sqrt() - (level - 1.0).sqrt()]], "radius":radius}));
+        let taken = before - volume(&mut s);
+        assert!((taken - want).abs() < 1e-3, "sphere at {cx}, radius {radius}: took {taken}, by hand {want}");
+    }
+}
+
 /// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
 /// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
 /// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
