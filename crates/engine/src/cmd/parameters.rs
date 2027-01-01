@@ -470,6 +470,11 @@ pub fn is_taper_dimension(doc: &solidcraft_doc::Document, name: &str) -> bool {
     })
 }
 
+/// `parameters.change`, for a command that changes parameters as part of its own step.
+pub(super) fn change(s: &mut Session, p: &Value) -> Result<Value> {
+    change_param(s, p)
+}
+
 fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.change";
     // The joints as they were before the deferred edits this one evaluates too.
