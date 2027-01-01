@@ -18,8 +18,7 @@
 //! never changed in place (`Arc::get_mut` refuses, `Arc::make_mut` moves it out), so the set kept
 //! for an address is always that state's.
 
-use super::{ModelBody, ModelState};
-use std::collections::{HashMap, HashSet};
+use super::{Addresses, ByAddress, ModelBody, ModelState};
 use std::sync::{Arc, Weak};
 
 /// Solids in one block of a set.
@@ -104,17 +103,25 @@ enum Reached {
 }
 
 impl Reached {
-    fn of(b: &ModelBody) -> impl Iterator<Item = Reached> + '_ {
-        let state = b.names.origin.as_ref().map(|o| Reached::State(o.before.clone()));
-        let copy = b.names.copy_source().map(|c| Reached::Copy(c.clone()));
-        state.into_iter().chain(copy)
-    }
-
-    fn address(&self) -> (bool, usize) {
-        match self {
-            Reached::State(s) => (true, Arc::as_ptr(s) as usize),
-            Reached::Copy(b) => (false, Arc::as_ptr(b) as usize),
+    /// Keep the first occurrence of each link in body order. Many bodies can
+    /// share a source, so only take a strong reference on its first visit.
+    fn unique<'a>(bodies: impl Iterator<Item = &'a ModelBody>) -> Vec<Self> {
+        let mut states = Addresses::default();
+        let mut copies = Addresses::default();
+        let mut reached = Vec::new();
+        for b in bodies {
+            if let Some(o) = &b.names.origin
+                && states.insert(Arc::as_ptr(&o.before) as usize)
+            {
+                reached.push(Self::State(o.before.clone()));
+            }
+            if let Some(c) = b.names.copy_source()
+                && copies.insert(Arc::as_ptr(c) as usize)
+            {
+                reached.push(Self::Copy(c.clone()));
+            }
         }
+        reached
     }
 }
 
@@ -122,11 +129,11 @@ impl Reached {
 #[derive(Default)]
 pub(super) struct Ancestry {
     /// Each solid's number, by [`kernel::Body::solid_id`](solidcraft_kernel::Body::solid_id).
-    numbers: HashMap<usize, usize>,
+    numbers: ByAddress<usize>,
     /// Each numbered solid's bytes.
     weights: Vec<usize>,
-    states: HashMap<usize, (Weak<ModelState>, Arc<Solids>)>,
-    copies: HashMap<usize, (Weak<ModelBody>, Arc<Solids>)>,
+    states: ByAddress<(Weak<ModelState>, Arc<Solids>)>,
+    copies: ByAddress<(Weak<ModelBody>, Arc<Solids>)>,
     /// Sets kept after the last time those of values gone were dropped.
     kept_after_prune: usize,
 }
@@ -165,19 +172,26 @@ impl Ancestry {
     pub(super) fn pinned_after(&mut self, state: &ModelState, detach: &[bool]) -> usize {
         let linked =
             state.retained_bodies().enumerate().filter_map(|(i, b)| (b.names.retains_ancestors() && detach.get(i) != Some(&true)).then_some(b));
-        let mut seen = HashSet::new();
-        let reached: Vec<Reached> = linked.flat_map(Reached::of).filter(|r| seen.insert(r.address())).collect();
+        let reached = Reached::unique(linked);
         if reached.is_empty() {
             return 0;
         }
         let reach = self.union_of(&reached);
-        let own: HashSet<usize> = state.retained_bodies().map(|b| b.body.solid_id()).collect();
+        // Only numbered solids can be in reach. An address always maps to a
+        // single number for this walk. Mark it once even if two bodies or the
+        // joint stock share the same record.
+        let mut counted = vec![0u64; self.weights.len().div_ceil(64)];
         let mut bytes = reach.bytes;
-        for id in own {
-            if let Some(&n) = self.numbers.get(&id)
+        for b in state.retained_bodies() {
+            if let Some(&n) = self.numbers.get(&b.body.solid_id())
                 && reach.contains(n)
             {
-                bytes = bytes.saturating_sub(self.weights[n]);
+                let bit = 1u64 << (n % 64);
+                let word = &mut counted[n / 64];
+                if *word & bit == 0 {
+                    *word |= bit;
+                    bytes = bytes.saturating_sub(self.weights[n]);
+                }
             }
         }
         self.prune();
@@ -201,10 +215,10 @@ impl Ancestry {
         }
     }
 
-    fn kept(&self, r: &Reached) -> Option<Arc<Solids>> {
+    fn kept(&self, r: &Reached) -> Option<&Arc<Solids>> {
         match r {
-            Reached::State(s) => self.states.get(&(Arc::as_ptr(s) as usize)).map(|(_, set)| set.clone()),
-            Reached::Copy(b) => self.copies.get(&(Arc::as_ptr(b) as usize)).map(|(_, set)| set.clone()),
+            Reached::State(s) => self.states.get(&(Arc::as_ptr(s) as usize)).map(|(_, set)| set),
+            Reached::Copy(b) => self.copies.get(&(Arc::as_ptr(b) as usize)).map(|(_, set)| set),
         }
     }
 
@@ -224,7 +238,7 @@ impl Ancestry {
     /// without recursion: a timeline thousands of features long is that deep.
     fn set_of(&mut self, root: &Reached) -> Arc<Solids> {
         if let Some(set) = self.kept(root) {
-            return set;
+            return set.clone();
         }
         let mut stack: Vec<(Reached, bool)> = vec![(root.clone(), false)];
         while let Some((r, ready)) = stack.pop() {
@@ -235,9 +249,10 @@ impl Ancestry {
                 Reached::State(s) => s.retained_bodies().collect(),
                 Reached::Copy(b) => vec![&**b],
             };
-            let mut seen = HashSet::new();
-            let needs: Vec<Reached> = bodies.iter().flat_map(|b| Reached::of(b)).filter(|n| seen.insert(n.address())).collect();
-            if !ready {
+            let needs = Reached::unique(bodies.iter().copied());
+            // With predecessors already in the cache (the usual forward walk),
+            // use these lists immediately instead of rebuilding them on a revisit.
+            if !ready && needs.iter().any(|n| self.kept(n).is_none()) {
                 stack.push((r.clone(), true));
                 stack.extend(needs.into_iter().filter(|n| self.kept(n).is_none()).map(|n| (n, false)));
                 continue;
@@ -257,7 +272,7 @@ impl Ancestry {
                 }
             }
         }
-        self.kept(root).unwrap_or_default()
+        self.kept(root).cloned().unwrap_or_default()
     }
 
     /// Drops the sets of states and bodies gone, once there are twice as many as last time; and

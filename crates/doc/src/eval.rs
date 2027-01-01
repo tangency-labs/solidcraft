@@ -52898,6 +52898,25 @@ mod cache_retention_tests {
     }
 
     #[test]
+    fn ancestry_charges_each_shared_solid_once_with_partly_detached_copies() {
+        let make = |name: &str, width| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(width, 2.0, 3.0)).unwrap(), 1);
+        let own = make("own", 1.0);
+        let pinned = make("pinned", 2.0);
+        let mut a = make("A", 3.0);
+        a.names = crate::naming::NameCell::same(&own);
+        let mut b = make("B", 4.0);
+        b.names = crate::naming::NameCell::same(&pinned);
+        let state = ModelState { bodies: vec![own.clone(), own, a, b.clone(), b], ..Default::default() };
+        let expected = pinned.body.retained_bytes();
+        assert!(expected > 0);
+        let mut cache = ancestry::Ancestry::default();
+        assert_eq!(cache.pinned(&state), pinned_ancestor_bytes(&state));
+        assert_eq!(cache.pinned_after(&state, &[false, false, false, true, false]), expected);
+        assert_eq!(cache.pinned_after(&state, &[false, false, false, true, true]), 0);
+        assert_eq!(cache.pinned(&state), expected);
+    }
+
+    #[test]
     fn ancestry_charges_what_walking_the_chain_charges() {
         let doc = multi_feature_plate();
         let mut model = Model::new();
