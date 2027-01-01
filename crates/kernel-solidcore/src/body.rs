@@ -6057,7 +6057,8 @@ impl Body {
     ///
     /// # Errors
     ///
-    /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate).
+    /// [`KernelError::Failed`] for the kernel's failure (a face it cannot integrate), and
+    /// [`KernelError::Stopped`] for work told to stop.
     pub fn face_area(&self, face_index: usize) -> Result<Option<f64>> {
         if let Some(area) = self.kept_face_area(face_index) {
             return Ok(Some(area));
@@ -6105,9 +6106,11 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        guard("face area", || match body.face_area(order, face_index, FACE_AREA_ACCURACY) {
+        // One face can take very long to integrate: stopped work stops there too (#46269).
+        guard("face area", || match crate::watch::under_stop(|| body.face_area(order, face_index, FACE_AREA_ACCURACY)) {
             Ok(a) => Ok(Some(a)),
             Err(solidcore_ops::Error::Argument) => Ok(None),
+            Err(e) if ops_stopped(&e) => Err(ops_failure("face area", e)),
             Err(e) => Err(KernelError::Failed(format!("face area: {e}"))),
         })
     }

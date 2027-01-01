@@ -574,7 +574,10 @@ fn a_stopped_measurement_leaves_the_next_one_exact() {
         assert!(body(&h).cached_mesh().is_none(), "{key}: no mesh yet, or this test shows nothing");
         let stopped = running();
         stopped.cancel();
-        crate::quick_measure::measured(&h.app, &pick, stopped);
+        let cut_short = size(crate::quick_measure::measured(&h.app, &pick, stopped), key);
+        if key == "area_mm2" {
+            assert_ne!(cut_short.map(f64::to_bits), Some(want.to_bits()), "the face was integrated to its end: it doesn't read the signal");
+        }
         assert!(!body(&h).mesh().triangles.is_empty(), "{key}: the body is drawn");
         let after = size(crate::quick_measure::measured(&h.app, &pick, running()), key).expect("measured");
         assert_eq!(after.to_bits(), want.to_bits(), "{key}: {after} after a stop, {want} without");
