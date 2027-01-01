@@ -971,7 +971,7 @@ impl SurfaceSheet {
                 return Ok(false);
             };
             // The end they share between the other two, not a fold back on itself.
-            if i == j || n < 4 || dist_to_segment(shared, from, to) > IN_LINE {
+            if i == j || n < 4 || shared.extend(0.0).dist_to_segment(from.extend(0.0), to.extend(0.0)) > IN_LINE {
                 return Ok(false);
             }
             if let Some(s) = l.segs.get_mut(first) {
