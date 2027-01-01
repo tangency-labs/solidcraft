@@ -505,7 +505,8 @@ impl Snap {
             out.extend(names.iter());
         }
         if let Snap::Axis { axis, .. } = self
-            && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { name, .. } }) = axis.as_ref()
+            && let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { name, .. } | crate::construct::GeoRef::Edge { name, .. } }) =
+                axis.as_ref()
         {
             out.extend(name.iter());
         }
@@ -546,7 +547,10 @@ impl Snap {
                 }
             }
             Snap::Axis { axis, x, .. } => {
-                if let AxisRef::Target(AxisTarget::Geo { geo: crate::construct::GeoRef::Face { name, .. } }) = axis.as_mut() {
+                if let AxisRef::Target(AxisTarget::Geo {
+                    geo: crate::construct::GeoRef::Face { name, .. } | crate::construct::GeoRef::Edge { name, .. },
+                }) = axis.as_mut()
+                {
                     out.extend(name.iter_mut());
                 }
                 out.extend(x.as_mut().into_iter().flat_map(XRef::geometry_names_mut));

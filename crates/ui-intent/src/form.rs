@@ -909,6 +909,7 @@ pub enum Control<'a> {
         label: &'a str,
         choices: Vec<SymbolOption>,
         selected: &'a mut usize,
+        picked: &'a mut bool,
     },
     Results {
         id: &'a str,

@@ -1752,7 +1752,14 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
 /// kept.
 fn step_align(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.preview.ease_placement {
-        app.preview.align_ease = None;
+        if let Some(AlignEase { key, built, .. }) = app.preview.align_ease.take()
+            && app.dialog.as_ref().is_some_and(|d| {
+                d.preview_enabled
+                    && matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) if f.editing.is_none() && !f.as_built)
+            })
+        {
+            app.preview.show(key, Ok(built));
+        }
         app.preview.align_pose = None;
         return;
     }

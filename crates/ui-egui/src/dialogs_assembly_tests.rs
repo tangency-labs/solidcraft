@@ -1674,6 +1674,49 @@ fn straight_edge_pairs_suggest_cylindrical_until_the_type_is_chosen() {
     }
 }
 
+/// Clicking the currently displayed Type is still a user's choice, on either control.
+#[test]
+fn explicitly_reselecting_the_current_joint_type_prevents_automatic_suggestions() {
+    for icons in [false, true] {
+        for selected in [JointKind::Rigid, JointKind::Cylindrical] {
+            let mut h = crate::scenario::Harness::new();
+            *h.app = two_boxes();
+            h.app.home.open = false;
+            h.app.start("joint.create");
+            let first = edge_sel(&h.app.session, Vec3::new(20.0, 10.0, 10.0)).unwrap();
+            let second = edge_sel(&h.app.session, Vec3::new(30.0, 10.0, 10.0)).unwrap();
+            let face = face_sel(&h.app.session, Vec3::new(40.0, 10.0, 10.0)).unwrap();
+            if selected == JointKind::Cylindrical {
+                let mut d = h.app.dialog.take().unwrap();
+                d.pick(&h.app.session, first.clone());
+                d.pick(&h.app.session, second.clone());
+                h.app.dialog = Some(d);
+            }
+            h.frames(1);
+            if icons {
+                let name = if selected == JointKind::Rigid { "rigid" } else { "cylindrical" };
+                h.step(&json!({"click":{"handle":format!("joint-kind:{name}")}})).unwrap();
+            } else {
+                let name = if selected == JointKind::Rigid { "Rigid" } else { "Cylindrical" };
+                h.step(&json!({"click":{"handle":"dialog:Type"}})).unwrap();
+                h.step(&json!({"click":{"handle":format!("dialog:Type:{name}")}})).unwrap();
+            }
+            let mut d = h.app.dialog.take().unwrap();
+            let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+            assert_eq!(f.edge_kind_choice, EdgeKindChoice::Manual);
+            if selected == JointKind::Rigid {
+                d.pick(&h.app.session, first);
+                d.pick(&h.app.session, second);
+            } else {
+                crate::dialogs::clear_input(&mut d, 1);
+                d.pick(&h.app.session, face);
+            }
+            let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+            assert_eq!(f.joint_kind(), selected);
+        }
+    }
+}
+
 #[test]
 fn revolute_joint_uses_the_picked_straight_edges() {
     let mut app = two_boxes();
@@ -9452,7 +9495,7 @@ fn planar_face_joint_cylindrical_wall_tangent_to_plane() {
 /// The opt-in animation shows a new joint moving, then hands off the exact solved preview.
 #[test]
 fn planar_face_joint_placement_animation_is_optional_and_settles() {
-    for enabled in [false, true] {
+    for (enabled, disable_during_ease) in [(false, false), (true, false), (true, true)] {
         let mut h = crate::scenario::Harness::new();
         *h.app = two_boxes();
         h.app.home.open = false;
@@ -9475,6 +9518,10 @@ fn planar_face_joint_placement_animation_is_optional_and_settles() {
             let (easing, _) = h.app.preview.align_ease();
             if easing && !eased {
                 assert!(h.ctx.has_requested_repaint(), "the first eased frame must schedule another frame");
+                if disable_during_ease {
+                    let Kind::Assembly(Asm::Joint(f)) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("expected Joint") };
+                    f.animate_placement = false;
+                }
             }
             eased |= easing;
             if !easing && h.app.preview.interaction.is_some() && !h.app.preview.busy {
@@ -9505,6 +9552,28 @@ fn snap_of_torus_face_gives_circle_center_at_torus_centre_and_axis() {
     assert!(snap.at.dist(Vec3::new(10.0, 20.0, 30.0)) < 1e-6, "at={:?}", snap.at);
     assert!(snap.z.dist(Vec3::Z) < 1e-6, "z={:?}", snap.z);
     assert!(snap.param.get("circle").is_some(), "param={:?}", snap.param);
+}
+
+#[test]
+fn matched_round_faces_do_not_infer_cylindrical_for_a_torus_wall() {
+    let mut s = solidcraft_engine_app::session();
+    for (name, body, center) in [("A", "T", [10, 20, 30]), ("B", "U", [60, 20, 30])] {
+        s.execute("component.create", &json!({"name":name})).unwrap();
+        s.execute("solid.torus", &json!({"center":center,"major":8,"minor":2,"body_name":body})).unwrap();
+        s.execute("component.activate", &json!({"component":"root"})).unwrap();
+    }
+    let mut app = SolveApp::new(s, Services::default());
+    app.joint_match_faces = true;
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    for point in [Vec3::new(20.0, 20.0, 30.0), Vec3::new(70.0, 20.0, 30.0)] {
+        d.pick(&app.session, face_sel(&app.session, point).unwrap());
+    }
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { panic!("expected Joint") };
+    assert_eq!(f.matched_face_kind(&app, &d.inputs), None);
+    let commands = apply_commands(&app, &d).unwrap();
+    assert_eq!(commands[0].1["type"], "rigid");
+    assert_ne!(commands[0].1["match_round_faces"], true);
 }
 
 /// A joint at the middle of a horizontal cylinder needs its axis rather than

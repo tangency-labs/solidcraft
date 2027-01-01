@@ -102,7 +102,7 @@ fn kind_body(name: &str) -> &'static str {
 }
 
 /// The joint menu and viewport use the same normalized pictograms.
-fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
+fn kind_icons(host: &mut impl ToolBody, selected: &mut usize, picked: &mut bool) {
     let choices = TYPES
         .iter()
         .zip(TYPE_LABELS)
@@ -118,7 +118,7 @@ fn kind_icons(host: &mut impl ToolBody, selected: &mut usize) {
             })
         })
         .collect();
-    host.show([Field::control("joint_symbols", Control::SymbolChoices { label: "Type", choices, selected })]);
+    host.show([Field::control("joint_symbols", Control::SymbolChoices { label: "Type", choices, selected, picked })]);
 }
 
 /// A joint as the joint lists name it: its name, and its type in the user's language.
@@ -531,10 +531,8 @@ impl JointForm {
     }
 
     fn select_kind_by_user(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
-        if kind != self.kind {
-            self.edge_kind_choice = EdgeKindChoice::Manual;
-            self.select_kind(kind, doc);
-        }
+        self.edge_kind_choice = EdgeKindChoice::Manual;
+        self.select_kind(kind, doc);
     }
 
     /// An edge pair suggests a cylindrical joint (rotation and translation along the edge).
@@ -617,10 +615,23 @@ impl JointForm {
         }
         let kind = |row| {
             let input: &SelInput = inputs.get(row)?;
-            let snap = snap_in(app, input, input.items.first()?)?;
+            let selected = input.items.first()?;
+            let snap = snap_in(app, input, selected)?;
             match snap.kind {
                 SnapKind::FaceCenter if snap.param.get("face").is_some() => Some(JointKind::Planar),
-                SnapKind::CircleCenter if snap.param.get("circle").is_some() => Some(JointKind::Cylindrical),
+                SnapKind::CircleCenter if snap.param.get("circle").is_some() => {
+                    if let Sel::Face { body, index, .. } = selected {
+                        let state = crate::open_meshing::session_world(&app.session);
+                        let body = state.body(body)?;
+                        if !matches!(
+                            solidcraft_engine::kernel::face_surface(&body.body, *index),
+                            Some(solidcraft_engine::kernel::FaceSurface::Cylinder { .. } | solidcraft_engine::kernel::FaceSurface::Cone { .. })
+                        ) {
+                            return None;
+                        }
+                    }
+                    Some(JointKind::Cylindrical)
+                }
                 _ => None,
             }
         };
@@ -2484,10 +2495,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             if face_match == Some(JointKind::LineOnPlane) {
                 labels[selected] = "constrain.rule_tangent";
             }
-            host.show([Field::choice("jt_type", "Type", &mut selected, &labels).enabled(face_match.is_none())]);
+            let mut picked = false;
+            host.show([Field::pick_choice("jt_type", "Type", &mut selected, &labels, &mut picked).enabled(face_match.is_none())]);
             if face_match.is_none() {
-                kind_icons(host, &mut selected);
-                f.select_kind_by_user(selected, &app.session.doc);
+                kind_icons(host, &mut selected, &mut picked);
+                if picked {
+                    f.select_kind_by_user(selected, &app.session.doc);
+                }
             }
             let hint = f.unnamed(&app.session.doc);
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);

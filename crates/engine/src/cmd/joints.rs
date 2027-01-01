@@ -3219,7 +3219,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, picked: Vec<String>, cmd:
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if given_values(p).is_none() && p.get("value").is_none() && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j)) {
+    if given_values(p).is_none()
+        && p.get("value").is_none_or(Value::is_null)
+        && (match_faces || j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
+    {
         if let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j) {
             j.values = q;
         } else if match_faces {

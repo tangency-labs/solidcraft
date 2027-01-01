@@ -514,6 +514,54 @@ fn a_new_mate_closes_the_gap_and_keeps_the_parts_in_plane_position() {
     }
 }
 
+/// A JSON null means the same as an omitted coordinate list. An actual list still sets
+/// the initial coordinates, even when every entry is zero.
+#[test]
+fn matched_planar_null_values_preserve_in_plane_position() {
+    let create = |values: Option<Value>| {
+        let mut s = plate_and_block_beside();
+        let mut p = json!({"type":"planar", "match_planar_faces":true,
+            "a":{"occurrence":"Plate","face":[50,50,10]}, "b":{"occurrence":"Block","face":[140,50,50]}});
+        if let Some(values) = values {
+            p["values"] = values;
+        }
+        let r = run(&mut s, "joint.create", p);
+        assert!(clean(&r), "{r}");
+        place(&s, "Block", Vec3::new(140.0, 50.0, 50.0))
+    };
+    let omitted = create(None);
+    assert!(near(omitted, Vec3::new(140.0, 50.0, 10.0), 1e-6), "{omitted:?}");
+    assert!(near(create(Some(Value::Null)), omitted, 1e-6));
+    let centred = create(Some(json!([0, 0, 0])));
+    assert!(near(centred, Vec3::new(50.0, 50.0, 10.0), 1e-6), "{centred:?}");
+}
+
+#[test]
+fn matched_round_null_values_preserve_axial_position() {
+    let create = |values: Option<Value>| {
+        let mut s = Session::default();
+        for (name, base, height) in [("Shaft", [0, 0, 0], 20), ("Collar", [50, 10, 30], 10)] {
+            run(&mut s, "component.create", json!({"name":name}));
+            run(&mut s, "solid.cylinder", json!({"base":base,"axis":[0,0,1],"radius":5,"height":height,"operation":"new"}));
+            run(&mut s, "component.activate", json!({"component":"root"}));
+        }
+        let shaft = occ(&s, "Shaft");
+        run(&mut s, "occurrence.ground", json!({"occurrence":shaft,"grounded":true}));
+        let mut p = json!({"type":"cylindrical", "match_round_faces":true,
+            "a":{"occurrence":"Shaft","circle":[5,0,10]}, "b":{"occurrence":"Collar","circle":[55,10,35]}});
+        if let Some(values) = values {
+            p["values"] = values;
+        }
+        let r = run(&mut s, "joint.create", p);
+        assert!(clean(&r), "{r}");
+        place(&s, "Collar", Vec3::new(50.0, 10.0, 30.0))
+    };
+    let omitted = create(None);
+    assert!(near(omitted, Vec3::new(0.0, 0.0, 30.0), 1e-6), "{omitted:?}");
+    assert!(near(create(Some(Value::Null)), omitted, 1e-6));
+    assert!(!near(create(Some(json!([0, 0]))), omitted, 1e-6));
+}
+
 /// The Mate's centre-to-centre option centres the two faces: the block's bottom face centre
 /// lands on the plate's top face centre, so the block moves sideways as well as down (#14939).
 #[test]
