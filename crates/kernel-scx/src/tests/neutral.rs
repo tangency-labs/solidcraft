@@ -80,14 +80,16 @@ fn a_body_in_the_neutral_model_is_read_face_for_face() {
 }
 
 /// A wall the model holds only as a net is named with what it is: one turned as it goes along its
-/// axis by its screw motion, one narrowing on the way as a construction. The flat ends cross whole.
+/// axis by its screw motion, one narrowing on the way as a construction. The flat ends cross whole, and
+/// so does a wall that scx itself holds as a spline surface: neither is named.
 #[test]
 fn a_wall_that_crosses_only_as_a_net_is_named() {
     for (what, body, kind, count) in [
-        ("a coil", samples::coil(), DefinitionKind::ScrewWall, 4),
-        ("a spring", samples::spring(), DefinitionKind::ScrewWall, 1),
-        ("a twisted bar", samples::twisted_bar(), DefinitionKind::ScrewWall, 4),
-        ("a narrowing bar", samples::narrowing_bar(), DefinitionKind::Construction, 4),
+        ("a coil", samples::coil(), Some(DefinitionKind::ScrewWall), 4),
+        ("a spring", samples::spring(), Some(DefinitionKind::ScrewWall), 1),
+        ("a wire along a helix", samples::wire_along_a_helix(), None, 1),
+        ("a twisted bar", samples::twisted_bar(), Some(DefinitionKind::ScrewWall), 4),
+        ("a narrowing bar", samples::narrowing_bar(), Some(DefinitionKind::Construction), 4),
     ] {
         let given = body.unwrap_or_else(|e| panic!("{what}: {e}")).to_neutral().unwrap().unwrap();
         let mut walls: Vec<u64> = given
@@ -104,8 +106,8 @@ fn a_wall_that_crosses_only_as_a_net_is_named() {
         assert_eq!((walls.len(), given.faces.len()), (count, count + 2), "{what}");
         let mut lost = given.not_kept.clone();
         lost.sort_by_key(|l| if let Item::Face(id) = l.item { id } else { panic!("{what}: {l:?}") });
-        let named = |id| NotKept { item: Item::Face(id), kind, reason: NotKeptReason::NotCarried };
-        assert_eq!(lost, walls.into_iter().map(named).collect::<Vec<_>>(), "{what}");
+        let named = |id| kind.map(|kind| NotKept { item: Item::Face(id), kind, reason: NotKeptReason::NotCarried });
+        assert_eq!(lost, walls.into_iter().filter_map(named).collect::<Vec<_>>(), "{what}");
     }
 }
 

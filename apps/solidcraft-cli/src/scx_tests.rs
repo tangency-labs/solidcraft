@@ -197,15 +197,19 @@ impl HeldKernel for Sample {
     }
 }
 
-/// Walls the neutral model holds only as nets are read by solidcore as such, and its measure of the
-/// body is the volume worked out by hand: a coil's is its section's area times the way the middle of
-/// it goes round the axis, a twisted bar's that of the straight one, a narrowing one's that of a
-/// pyramid cut off.
+/// Walls that are spline surfaces in the neutral model, most of them nets of something else, are read
+/// by solidcore as such, and its measure of the body is the volume worked out by hand: a coil's is its
+/// section's area times the way the middle of it goes round the axis, that of a wire along a helix its
+/// section's times the helix's length, a twisted bar's that of the straight one, and a narrowing one's
+/// that of a pyramid cut off.
 #[test]
 fn solidcore_reads_walls_scx_gives_as_nets() {
-    let samples: [(_, fn() -> Made, _, _); 4] = [
+    // Three turns, each the slanted side over 20 pi round and 5 up.
+    let helix = 3.0 * (400.0 * PI * PI + 25.0).sqrt();
+    let samples: [(_, fn() -> Made, _, _); 5] = [
         ("a coil", samples::coil, 0.5 * 5.5 * 4.0 * PI, 4),
         ("a spring", samples::spring, 60.0 * PI * PI, 1),
+        ("a wire along a helix", samples::wire_along_a_helix, PI * helix, 1),
         ("a twisted bar", samples::twisted_bar, 5000.0, 4),
         ("a narrowing bar", samples::narrowing_bar, 8750.0 / 3.0, 4),
     ];
