@@ -4104,7 +4104,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
             .collect()
     };
-    let before = super::motion::positions(s);
+    let before = s.doc.clone();
     let (r, drive_sol) = if hold {
         (json!({"stopped_by_contact": null, "stopped_by_loop": null}), None)
     } else {
@@ -4154,7 +4154,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         stopped_by_contact,
         stopped_by_loop,
         stopped_by_budget,
-        moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
+        moved: !super::motion::moved_between(&before, &s.doc).is_empty(),
         requested: None,
         held: None,
         followed: Vec::new(),
@@ -4474,7 +4474,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|j| j.kind != JointKind::Rigid && (j.captured.is_none() || j.base_values.is_none()))
         .map(|j| (j.id, j.values.clone(), crate::normalize_joint_exprs(&j.exprs.values, j.kind.dofs().len())))
         .collect();
-    let before = super::motion::positions(s);
+    let before = s.doc.clone();
     // Only the joints that start elsewhere than the design has them: a `from` that names where
     // they are already changes nothing (and so adds no undo step).
     let from: Vec<(u64, Vec<f64>)> =
@@ -4615,7 +4615,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         error_deg,
         reached: there,
         values,
-        moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
+        moved: !super::motion::moved_between(&before, &s.doc).is_empty(),
         stopped_by_limit,
         stopped_by_loop: reached.stopped_by_loop.filter(|_| !stopped_first).and_then(name).map(|j| ReachLoopStop { joint: j.name.clone() }),
         stopped_by_expression,

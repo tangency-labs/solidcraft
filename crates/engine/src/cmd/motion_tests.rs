@@ -7726,6 +7726,41 @@ fn moved_names_what_it_did_with_a_text_for_each_name() {
     }
 }
 
+/// A step that moves one hinge lists where no part is, by a drive, a reach and a study's step, with contact sets on
+/// and off, however many parts stand beside the hinge. (That what moved is what the lists of every part say is
+/// checked at each of them, in every test.)
+#[test]
+fn a_step_lists_no_part_that_does_not_move() {
+    let listed = |idle: u64, contact: bool| {
+        let mut s = hinged_plates(20.0);
+        run(&mut s, "motion.study", json!({"name": "Open", "steps": 10, "keys": [{"joint": "Hinge", "points": [[0, 0], [10, 100]]}]}));
+        let doc = s.doc_mut();
+        doc.assembly.contact_enabled = contact;
+        let (lid, from) = (doc.occurrences.iter().find(|o| o.name == "Lid:1").unwrap().clone(), doc.next_id);
+        doc.next_id += idle;
+        doc.occurrences.extend((0..idle).map(|k| {
+            let mut still = solidcraft_doc::Occurrence { id: from + k, name: format!("Still:{k}"), ..lid.clone() };
+            still.transform = solidcraft_doc::rigid(Vec3::new(100.0 * (k + 1) as f64, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+            still
+        }));
+        let edge = super::world_point(&s, lid.id, Vec3::new(0.0, 40.0, 3.0));
+        let steps = [
+            ("joint.drive", json!({"joint": "Hinge", "value": 30, "quiet": true})),
+            ("joint.reach", json!({"occurrence": "Lid:1", "at": [edge.x, edge.y, edge.z], "point": [0, 0, 50], "quiet": true})),
+            ("motion.play", json!({"study": "Open", "step": 6, "quiet": true})),
+        ];
+        steps.map(|(command, p)| {
+            super::LISTED.with(|listed| listed.set(0));
+            let reply = run(&mut s, command, p);
+            assert_eq!(reply["moved"], true, "{command}: {reply}");
+            super::LISTED.with(std::cell::Cell::get)
+        })
+    };
+    for contact in [false, true] {
+        assert_eq!([5, 60].map(|idle| listed(idle, contact)), [[0; 3]; 2], "contact sets on: {contact}");
+    }
+}
+
 /// #27896: each occurrence's world is looked up once for the design, and `positions` puts it
 /// where the search for each one did, to the bit.
 #[test]
