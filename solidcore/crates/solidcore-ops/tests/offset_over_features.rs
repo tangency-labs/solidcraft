@@ -858,12 +858,17 @@ fn a_wall_moves_beside_bosses_with_rounded_edges() {
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
-    let b = walled_boss(WALL, WALL + 7.7, (1.0, 0.4), &[[0.0, 0.5, 0.2]]);
-    round(&b, [6.846, WALL + 7.7, TOP + 0.4], 0.1);
-    round_foot(&b, WALL, 6.0).unwrap();
-    if let Ok(b) = moved(b, [1.0, WALL, 18.5], 5.0) {
-        let in_hole = b.classify_point([6.346, WALL + 7.7, TOP + 0.3]).unwrap();
-        assert_eq!(in_hole, solidcore_ops::PointClass::Outside);
+    // the boss 18.8 and 25.0 from the world's axis, which the points that watch the hole once
+    // followed
+    for wall in [WALL, 16.5] {
+        let y = wall + 7.7;
+        let b = walled_boss(wall, y, (1.0, 0.4), &[[0.0, 0.5, 0.2]]);
+        round(&b, [6.846, y, TOP + 0.4], 0.1);
+        round_foot(&b, wall, 6.0).unwrap();
+        if let Ok(b) = moved(b, [1.0, wall, 18.5], 5.0) {
+            let in_hole = b.classify_point([6.346, y, TOP + 0.3]).unwrap();
+            assert_eq!(in_hole, solidcore_ops::PointClass::Outside, "{wall}");
+        }
     }
 }
 

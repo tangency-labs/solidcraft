@@ -45369,6 +45369,42 @@ fn a_foot_rounds_beside_tubes_whose_edges_are_rounded_already() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// A boss 0.4 high, 2.7 from a wall, is all under a round of 6 at the wall's foot, which is
+/// `6 - sqrt(36 - 2.3^2)`, 0.458, high over its far side. The blind hole in its top, of radius 0.5
+/// and 0.2 deep, has its mouth rounded 0.1: the hole stays open or the round is refused, never made
+/// over it without a message, wherever the part stands. The points that watch the hole were taken a
+/// share of its distance from the world's axis aside, out of it where that is 20 to 30
+/// (tangency-labs/solidcraft#45730).
+#[test]
+fn a_round_never_fills_a_blind_hole_with_a_rounded_mouth() {
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    all_fixes();
+    for y in [0.0, 18.0, 25.0, 40.0] {
+        let mut b = make_box([-5.0, -60.0, -5.0], [45.0, 120.0, 5.0]).unwrap();
+        for (tool, op) in [
+            (make_box([-5.0, -60.0, 0.0], [5.0, 120.0, 20.0]), Union),
+            (make_cylinder([2.7, y, 0.0], 1.0, 0.4), Union),
+            (make_cylinder([2.7, y, 0.2], 0.5, 5.0), Subtract),
+        ] {
+            b = solidcore_ops::boolean::boolean(b, tool.unwrap(), op)
+                .unwrap()
+                .unwrap();
+        }
+        let round = |at: [f64; 3], r: f64| {
+            let e = edge_at(&b, at);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        };
+        round([3.2, y, 0.4], 0.1).unwrap();
+        let before = volume(&b);
+        let made = round([0.0, -50.0, 0.0], 6.0);
+        let in_hole = b.classify_point([2.7, y, 0.3]).unwrap();
+        assert_eq!(in_hole, solidcore_ops::PointClass::Outside, "{y}: {made:?}");
+        if made.is_err() {
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{y}");
+        }
+    }
+}
+
 /// #38840: a boss 0.7 high and 1.1 in radius, 1.7 from the wall, is all under a round of 6, which
 /// is `6 - sqrt(36 - 3.2^2)`, 0.925, high over its far side. A hole of radius 0.45 in its top, that
 /// ends in the boss (0.25 up) or 2 down in the floor, goes on up through the round, and nothing else

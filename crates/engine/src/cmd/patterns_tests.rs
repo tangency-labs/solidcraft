@@ -19021,3 +19021,41 @@ fn copies_of_a_split_face_follow_its_tool_face_when_the_tool_moves() {
         }
     }
 }
+
+/// #45730: a boss, a hole in it, a smaller one on through the plate and the round at its foot,
+/// copied twice along the plate. With a third boss still sharp at its foot, the rounds made before
+/// it refused the next one. By hand: the plate, and three times the boss 4 high less its holes, 6
+/// and 3 deep, with its round of 2 at radius 5, `2 pi (7 (4 - pi) - 4/3)`.
+#[test]
+fn a_pattern_of_a_boss_with_holes_and_a_rounded_foot_builds() {
+    for together in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-60, -20, 0], "length": 120, "width": 40, "height": 5}));
+        let cylinder = |s: &mut Session, name: &str, z: f64, radius: f64, height: f64, operation: &str| {
+            let base = [-40.0, 0.0, z];
+            run(
+                s,
+                "solid.cylinder",
+                json!({"base": base, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": operation, "name": name}),
+            );
+        };
+        cylinder(&mut s, "Boss", 5.0, 5.0, 4.0, "join");
+        cylinder(&mut s, "Hole", 3.0, 2.0, 6.0, "cut");
+        cylinder(&mut s, "Through", 0.0, 1.2, 5.0, "cut");
+        run(&mut s, "solid.fillet", json!({"edges": [[-45, 0, 5]], "radius": 2, "name": "Foot"}));
+        let features = ["Boss", "Hole", "Through", "Foot"];
+        run(&mut s, "solid.pattern.rectangular", json!({"features": features, "dir1": [1, 0, 0], "count1": 3, "spacing1": 35}));
+        if !together {
+            // as a design from before copies were rounded together
+            let mut doc = (*s.doc).clone();
+            if let solidcraft_doc::FeatureKind::Pattern { blend_copies_together, .. } = &mut doc.features.last_mut().unwrap().kind {
+                *blend_copies_together = false;
+            }
+            s = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        }
+        let round = 2.0 * PI * (7.0 * (4.0 - PI) - 4.0 / 3.0);
+        let want = 24_000.0 + 3.0 * (PI * (100.0 - 24.0 - 1.44 * 3.0) + round);
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "together {together}: {got} for {want}");
+    }
+}
