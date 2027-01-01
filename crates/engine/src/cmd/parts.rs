@@ -6557,8 +6557,9 @@ mod tests {
             .map(|a| a.iter().filter(|x| x["in_standard"] == false).filter_map(|x| x["size"].as_str()).collect())
             .unwrap_or_default();
         assert_eq!(off, ["M2", "M2.5"]);
-        // Insert Part still opens the button head, countersunk and set screws on M3, as before
-        // the smaller sizes came first; every other metric family opens on its first size.
+        // A family that gained sizes before its old first one still opens where it did: the button
+        // head, countersunk and set screws on M3, and the socket head cap screw, hex bolt, hex nut
+        // and washer on M2, now that M1.6 comes first. Every other metric family opens on its first size.
         let all = run(&mut Session::default(), "parts.library", json!({}));
         let opening: Vec<(String, String)> = all["families"]
             .as_array()
@@ -6570,7 +6571,15 @@ mod tests {
                 f["sizes"].as_array().into_iter().flatten().filter(|x| x["default_size"] == true).map(move |x| (id.clone(), x["size"].to_string()))
             })
             .collect();
-        let want = [("button_head_cap_screw", "\"M3\""), ("countersunk_socket_screw", "\"M3\""), ("set_screw", "\"M3\"")];
+        let want = [
+            ("socket_head_cap_screw", "\"M2\""),
+            ("button_head_cap_screw", "\"M3\""),
+            ("countersunk_socket_screw", "\"M3\""),
+            ("hex_bolt", "\"M2\""),
+            ("hex_nut", "\"M2\""),
+            ("washer", "\"M2\""),
+            ("set_screw", "\"M3\""),
+        ];
         assert_eq!(opening, want.map(|(a, b)| (a.to_string(), b.to_string())));
         // An M2 x 5: head Ø3.5, 1.3 high, and a part number that names no standard.
         let mut small = Session::default();

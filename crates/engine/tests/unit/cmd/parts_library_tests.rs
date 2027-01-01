@@ -809,7 +809,8 @@ fn iso_screws_bolts_nuts_and_washers_come_from_m1_6_to_m64() {
     // The families that gained a smaller first row still open on M2.
     for family in ["socket_head_cap_screw", "hex_bolt", "hex_nut", "washer"] {
         let listed = run(&mut crate::session(), "parts.library", json!({"family": family}));
-        let opens: Vec<_> = listed["family"]["sizes"].as_array().unwrap().iter().filter(|r| r["default_size"] == true).map(|r| r["size"].clone()).collect();
+        let opens: Vec<_> =
+            listed["family"]["sizes"].as_array().unwrap().iter().filter(|r| r["default_size"] == true).map(|r| r["size"].clone()).collect();
         assert_eq!(opens, ["M2"], "{family}");
     }
 }
