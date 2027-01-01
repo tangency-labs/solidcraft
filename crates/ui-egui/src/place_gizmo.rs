@@ -152,12 +152,11 @@ fn input_move(app: &SolveApp, d: &mut Dialog, hits: &[Hit], i: usize) -> bool {
     if let Sel::Face { body, index, .. } = &to
         && let Some((_, nn)) = crate::dialogs::planar_face(s, body, *index)
     {
-        d.extra = crate::dialogs_surface::extra_on_body(s, &d.extra, Some(body));
         if d.extra.contains_key("direction") {
-            d.extra.insert("direction".into(), pt(nn));
+            crate::dialogs_surface::put_chosen(&mut d.extra, "direction", pt(nn));
         }
         if let Some(a) = turned {
-            d.extra.insert("along".into(), pt(dir_at(nn, a)));
+            crate::dialogs_surface::put_chosen(&mut d.extra, "along", pt(dir_at(nn, a)));
         }
     }
     if let Some(inp) = d.inputs.get_mut(i) {

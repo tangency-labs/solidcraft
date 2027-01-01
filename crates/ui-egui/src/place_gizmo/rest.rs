@@ -46,10 +46,9 @@ fn angle(app: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
     crate::dialogs_surface::extra_on_pick(&app.session, d).get("along").and_then(vec3_of).map(|a| angle_of(a, n)).unwrap_or(0.0)
 }
 
-fn set(app: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, free: bool) -> f64 {
-    d.extra = crate::dialogs_surface::extra_on_pick(&app.session, d);
+fn set(_: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, free: bool) -> f64 {
     let a = pulled(raw.to_degrees(), n, STEP_DEG, free).to_radians();
-    d.extra.insert("along".into(), pt(dir_at(n, a)));
+    crate::dialogs_surface::put_chosen(&mut d.extra, "along", pt(dir_at(n, a)));
     a
 }
 

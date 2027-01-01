@@ -43,7 +43,7 @@ fn frame(app: &mut SolveApp, ctx: &egui::Context, kind: &mut Kind, labels: &[&st
         scenario::clear_handles();
         crate::ui_kit::scope(ui, |ui| match kind {
             Kind::Sheet(k) => assert!(!crate::dialogs_sheet::rows(app, ui, k, &mut Vec::new(), &Default::default())),
-            Kind::Plastic(k) => assert!(!crate::dialogs_plastic::rows(app, ui, k, &[])),
+            Kind::Plastic(k) => assert!(!crate::dialogs_plastic::rows(app, ui, k, &[], &serde_json::Map::new())),
             _ => panic!("rule dialog"),
         });
     });

@@ -2684,6 +2684,21 @@ pub(crate) fn extra_on_body(s: &solidcraft_engine::Session, extra: &Map<String, 
     out
 }
 
+/// Puts `value`, chosen now where the design shows it, in place of the direction `key` in `extra`: it
+/// goes as it is, whatever body it is for.
+pub(crate) fn put_chosen(extra: &mut Map<String, Value>, key: &str, value: Value) {
+    if let Some(values) = extra.get_mut(SHOWN_ON).and_then(|shown| shown.get_mut("values")).and_then(Value::as_object_mut) {
+        values.remove(key);
+    }
+    extra.insert(key.into(), value);
+}
+
+/// The frame of the body the directions in `extra` are shown on, while `body` is turned as it is.
+pub(crate) fn shown_on_frame(s: &solidcraft_engine::Session, extra: &Map<String, Value>, body: &str) -> Option<Mat> {
+    let on = extra.get(SHOWN_ON)?.get("body")?.as_str()?;
+    (on == body || placed_alike(s, on, body)).then(|| shown_frame(s, on, &solidcraft_engine::doc::IDENTITY))
+}
+
 /// [`extra_on_body`] for the body picked first in `d`, as a marker in the view shows it.
 pub(crate) fn extra_on_pick(s: &solidcraft_engine::Session, d: &crate::dialogs::Dialog) -> Map<String, Value> {
     let body = match d.inputs.first().and_then(|input| input.items.first()) {

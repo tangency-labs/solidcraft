@@ -142,11 +142,27 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 pub fn hook_dirs(n: Vec3) -> Vec<(String, Vec3)> {
     let u = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| (a - n * a.dot(n)).normalized()).next().unwrap_or_else(|| n.any_perp());
     let v = n.cross(u);
-    let name = |d: Vec3| -> String {
-        let (axis, c) = [("X", d.x), ("Y", d.y), ("Z", d.z)].into_iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap_or(("X", 0.0));
-        format!("{}{axis}", if c < 0.0 { "−" } else { "+" })
+    [u, -u, v, -v].into_iter().map(|d| (axis_name(d), d)).collect()
+}
+
+/// The world axis `d` runs along most, with its sign.
+fn axis_name(d: Vec3) -> String {
+    let (axis, c) = [("X", d.x), ("Y", d.y), ("Z", d.z)].into_iter().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap_or(("X", 0.0));
+    format!("{}{axis}", if c < 0.0 { "−" } else { "+" })
+}
+
+/// [`hook_dirs`] for the face picked in `inputs`, in the order an edited feature's catch is counted in:
+/// that of its body's own frame, turned to where the design shows the body (#46137). On a body turned
+/// otherwise, and for a new feature, it is the order of [`hook_dirs`] itself.
+pub(crate) fn hook_dirs_on(app: &SolveApp, extra: &Map<String, Value>, inputs: &[SelInput], n: Vec3) -> Vec<(String, Vec3)> {
+    let frame = match inputs.first().and_then(|i| i.items.first()) {
+        Some(Sel::Face { body, .. }) => crate::dialogs_surface::shown_on_frame(&app.session, extra, body),
+        _ => None,
     };
-    [u, -u, v, -v].into_iter().map(|d| (name(d), d)).collect()
+    match frame.and_then(|m| Some((m, solidcraft_engine::doc::mat_inverse(&m)?))) {
+        Some((m, back)) => hook_dirs(apply_vector(&back, n)).into_iter().map(|(_, d)| apply_vector(&m, d)).map(|d| (axis_name(d), d)).collect(),
+        None => hook_dirs(n),
+    }
 }
 
 fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
@@ -157,7 +173,7 @@ fn face_normal(app: &SolveApp, inputs: &[SelInput]) -> Option<Vec3> {
 }
 
 /// The dialog's own rows (after the selection inputs); true when Enter was pressed in a value.
-pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput]) -> bool {
+pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[SelInput], extra: &Map<String, Value>) -> bool {
     let mut enter = false;
     let unit = crate::length_input::unit(&app.session.doc);
     let inherited = |unit: &str, fallback: &str| format!("{unit}, {}", solidcraft_ui_text::tr_label(fallback));
@@ -217,7 +233,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Pl, inputs: &[
             }
         }
         Pl::SnapFit { hook, length, thickness, width, catch_depth, catch_length, base_height, new_body } => {
-            let dirs = face_normal(app, inputs).map(hook_dirs).unwrap_or_default();
+            let dirs = face_normal(app, inputs).map(|n| hook_dirs_on(app, extra, inputs, n)).unwrap_or_default();
             let names: Vec<_> = dirs.iter().map(|(name, _)| name.as_str()).collect();
             let mut fields = Vec::new();
             if !names.is_empty() {
@@ -346,6 +362,7 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
         .first()
         .and_then(|i| i.items.first())
         .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), *point)) } else { None });
+    let kept = extra;
     let extra = &crate::dialogs_surface::extra_on_body(&app.session, extra, face.as_ref().map(|(body, _)| body.as_str()));
     let placed = |what: &str| -> Result<Value, String> {
         let (body, at) = face.clone().ok_or_else(|| format!("select {what} first"))?;
@@ -374,7 +391,7 @@ pub fn commands(app: &SolveApp, k: &Pl, inputs: &[SelInput], extra: &Map<String,
                 .get("direction")
                 .and_then(|v| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?)))
                 .or(face_normal(app, inputs));
-            match n.map(hook_dirs).and_then(|d| d.get(*hook).map(|x| x.1)) {
+            match n.map(|n| hook_dirs_on(app, kept, inputs, n)).and_then(|d| d.get(*hook).map(|x| x.1)) {
                 Some(dir) => p["hook"] = pt(dir),
                 // Edit Feature on a catch pointing none of the four ways listed: it keeps its own.
                 None if extra.contains_key("hook") => {}
@@ -495,11 +512,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
             }
-            let dirs = hook_dirs(shown(direction.0));
-            let catch = shown(hook.0);
-            let h = dirs.iter().position(|(_, d)| d.dist(catch) < 1e-6);
+            // Its place in the list is that in the body's own frame ([`hook_dirs_on`]).
+            let dirs = hook_dirs(direction.0);
+            let h = dirs.iter().position(|(_, d)| d.dist(hook.0) < 1e-6);
             if h.is_none() {
-                extra.insert("hook".into(), pt(catch));
+                extra.insert("hook".into(), pt(shown(hook.0)));
             }
             Pl::SnapFit {
                 // None of the four listed (past their end): OK keeps the feature's own catch.

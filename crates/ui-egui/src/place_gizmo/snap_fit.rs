@@ -7,7 +7,7 @@ use cad_values::Vec3;
 use super::{PlaceSource, Spec, Turn, angle_of, len, rect};
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
-use crate::dialogs_plastic::{Pl, hook_dirs};
+use crate::dialogs_plastic::{Pl, hook_dirs_on};
 
 pub(super) static SPEC: Spec = Spec {
     name: "snap_fit",
@@ -26,7 +26,7 @@ pub(super) static SPEC: Spec = Spec {
 /// combo does not list (none chosen) is the feature's own, which OK keeps.
 fn catch(app: &SolveApp, d: &Dialog, n: Vec3) -> Option<Vec3> {
     let Kind::Plastic(Pl::SnapFit { hook, .. }) = &d.kind else { return None };
-    hook_dirs(n)
+    hook_dirs_on(app, &d.extra, &d.inputs, n)
         .get(*hook)
         .map(|h| h.1)
         .or_else(|| crate::dialogs_surface::extra_on_pick(&app.session, d).get("hook").and_then(crate::dialogs::vec3_of))
@@ -52,8 +52,8 @@ fn angle(app: &SolveApp, d: &Dialog, n: Vec3) -> f64 {
 
 /// The catch direction nearest the pointer; free turning is not offered, the command keeps only
 /// the combo's four directions.
-fn set(_: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, _free: bool) -> f64 {
-    let dirs = hook_dirs(n);
+fn set(app: &SolveApp, d: &mut Dialog, n: Vec3, raw: f64, _free: bool) -> f64 {
+    let dirs = hook_dirs_on(app, &d.extra, &d.inputs, n);
     let off = |a: f64| (a - raw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
     let best = dirs.iter().map(|h| angle_of(h.1, n)).enumerate().min_by(|a, b| off(a.1).abs().total_cmp(&off(b.1).abs()));
     let Some((i, a)) = best else { return raw };
