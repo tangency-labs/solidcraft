@@ -48892,6 +48892,132 @@ mod round_into_wall {
         assert!(rel(volume(&b), before) < 1e-12);
     }
 
+    /// A plate 40 x 30 x 10 with a step across it, y 10..20 and 3 high, and in front of the step
+    /// an arm over each of `arms` (its x range): from a leg on the plate (y 2..4) to the step's
+    /// side, level with the step's top, its underside 0.5 above the plate. `solid`: a rib in an
+    /// arm's place, down to the plate. The step's top edge (y = 10, z = 13) is cut in two by each.
+    fn step_behind_arms(arms: &[[f64; 2]], solid: bool) -> Body {
+        let mut b = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+        let mut boxes = vec![([0.0, 10.0, 10.0], [40.0, 10.0, 3.0])];
+        for &[from, to] in arms {
+            let wide = to - from;
+            if solid {
+                boxes.push(([from, 2.0, 10.0], [wide, 8.0, 3.0]));
+            } else {
+                boxes.push(([from, 2.0, 10.0], [wide, 2.0, 3.0]));
+                boxes.push(([from, 4.0, 10.5], [wide, 6.0, 2.5]));
+            }
+        }
+        for (corner, size) in boxes {
+            let more = make_box(corner, size).unwrap();
+            b = boolean(b, more, BooleanOp::Union).unwrap().unwrap();
+        }
+        b
+    }
+
+    /// What the blend `size` of the step's top edge at `x` takes off `b`, asked with the caller's
+    /// last try. The body built is valid and one solid, the top edge is as it was at each `x` of
+    /// `left`, and it is taken off at the picked one.
+    fn step_blend_takes(b: &Body, kind: Blend, x: f64, size: f64, left: &[f64], at: &str) -> f64 {
+        use solidcore_ops::PointClass::{Inside, Outside};
+        let before = volume(b);
+        let edge = edge_at(b, [x, 10.0, 13.0]);
+        let last_try = BlendOptions {
+            square_wall_runs: true,
+            ..BlendOptions::default()
+        };
+        blend_with(b, kind, &[edge], &[size], &[], Corners::Filled, last_try)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{at}");
+        let corner = |x: f64| b.classify_point([x, 10.1, 12.9]).unwrap();
+        assert_eq!(corner(x), Outside, "{at}: the picked edge");
+        for &x in left {
+            assert_eq!(corner(x), Inside, "{at}: the edge at x = {x}, not picked");
+        }
+        before - volume(b)
+    }
+
+    /// SolidCraft #46298: a chamfer wider than the step is high, on the step's top edge beside an
+    /// arm, ends at the arm's side as a smaller one does. It was cut off by the arm's two sides and
+    /// its underside together, so it ran on under the arm, and took the edge beyond the arm too,
+    /// which is one edge with the picked one where the arm is taken away: 278.75 for the first.
+    ///
+    /// By hand: the triangle `size^2 / 2` along the picked edge, 18 long to the right of the arm,
+    /// 16 to the left of it and 12 between two. The rib never took this way, and takes the same.
+    #[test]
+    fn a_chamfer_wider_than_its_step_ends_at_an_arm_level_with_the_step() {
+        all_fixes();
+        let one: &[[f64; 2]] = &[[16.0, 22.0]];
+        let two: &[[f64; 2]] = &[[8.0, 14.0], [26.0, 32.0]];
+        // at the step's end: no edge beyond it, and nothing taken from under it
+        let end: &[[f64; 2]] = &[[0.0, 22.0]];
+        // (the arms, a rib or an arm, where the edge is picked, the size, its length, the others)
+        for (arms, solid, x, size, long, left) in [
+            (one, false, 30.0, 4.0, 18.0, &[8.0, 19.0][..]),
+            (one, false, 30.0, 3.1, 18.0, &[8.0, 19.0][..]),
+            (one, false, 30.0, 2.0, 18.0, &[8.0, 19.0][..]),
+            (one, false, 8.0, 4.0, 16.0, &[19.0, 30.0][..]),
+            (one, true, 30.0, 4.0, 18.0, &[8.0, 19.0][..]),
+            (one, true, 8.0, 4.0, 16.0, &[19.0, 30.0][..]),
+            (two, false, 20.0, 4.0, 12.0, &[4.0, 11.0, 29.0, 36.0][..]),
+            (end, false, 30.0, 4.0, 18.0, &[10.0][..]),
+        ] {
+            let at = format!("arms {arms:?} solid {solid}, {size} at {x}");
+            let b = step_behind_arms(arms, solid);
+            let got = step_blend_takes(&b, Blend::Chamfer, x, size, left, &at);
+            let expect = size * size / 2.0 * long;
+            assert!(rel(got, expect) < 1e-9, "{at}: took {got}, not {expect}");
+        }
+    }
+
+    /// The arm lying on the step as well, 2 thick above its top and 5 in from its side: it stands
+    /// on both of the picked edge's faces, by three walls on each, and the chamfer ends at its side
+    /// on both (272 with the edge beyond it).
+    #[test]
+    fn a_chamfer_wider_than_its_step_ends_at_an_arm_lying_on_the_step() {
+        all_fixes();
+        let over = make_box([16.0, 4.0, 13.0], [6.0, 11.0, 2.0]).unwrap();
+        let b = boolean(
+            step_behind_arms(&[[16.0, 22.0]], false),
+            over,
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap();
+        let got = step_blend_takes(&b, Blend::Chamfer, 30.0, 4.0, &[8.0, 19.0], "on the step");
+        assert!(rel(got, 144.0) < 1e-9, "took {got}, not 144");
+    }
+
+    /// A round of 4 on the step 3 high leaves the edge beyond the arm alone as the chamfer does
+    /// (117.61 with that edge). Its section is that of a round of 4 on a higher step,
+    /// `(1 - pi / 4) 4^2`. The last 1 of it lies below the plate's top, `4 - sqrt(16 - h^2)` wide
+    /// at `h` from its lower end. The rib's round stops on the plate's top, without that part. How
+    /// much of it the round beside the arm takes is not held here, only that it takes the rest.
+    #[test]
+    fn a_round_larger_than_its_step_ends_at_an_arm_level_with_the_step() {
+        all_fixes();
+        let whole = (1.0 - PI / 4.0) * 16.0;
+        // (the integral of `sqrt(16 - h^2)` from 0 to 1 is `(sqrt(15) + 16 asin(1 / 4)) / 2`)
+        let below = 4.0 - f64::midpoint(15.0_f64.sqrt(), 16.0 * 0.25_f64.asin());
+        for (x, long, left) in [(30.0, 18.0, [8.0, 19.0]), (8.0, 16.0, [19.0, 30.0])] {
+            let rib = step_behind_arms(&[[16.0, 22.0]], true);
+            let got = step_blend_takes(&rib, Blend::Round, x, 4.0, &left, "the rib");
+            let stops = (whole - below) * long;
+            assert!(
+                rel(got, stops) < 1e-7,
+                "{x}: the rib's {got}, by hand {stops}"
+            );
+            let b = step_behind_arms(&[[16.0, 22.0]], false);
+            let got = step_blend_takes(&b, Blend::Round, x, 4.0, &left, "the arm");
+            assert!(
+                got > stops * (1.0 - 1e-7) && got < whole * long * (1.0 + 1e-7),
+                "{x}: the arm's {got}, by hand {stops} to {}",
+                whole * long
+            );
+        }
+    }
+
     /// A flat arm x 0..20, y -6.3..6.3 running into a round hub of radius 7 about the z axis
     /// (its top at z = 8.5), both on a plate, the arm's top `step` above the hub's. Over the hub
     /// (x up to `sqrt(7^2 - 6.3^2)` = 3.05 on the arm's sides) an arm's side is only `step`
