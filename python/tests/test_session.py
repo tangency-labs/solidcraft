@@ -207,6 +207,23 @@ def test_changes_reports_a_hole_moved_inside_a_body(d):
     assert "~ Plate" in d.changes() and "centre of mass" in d.changes(), d.changes()
 
 
+def test_changes_reports_holes_moved_apart_symmetrically(d):
+    d.cmd.parameters.change(name="s", expression="20 mm")
+    d.cmd.solid.box(length=40, width=30, height=10, corner=[0, 0, 0], body_name="Plate")
+    d.cmd.solid.hole(position=["20 mm - s / 2", "15 mm", "10 mm"], diameter=5, depth=10)
+    d.cmd.solid.hole(position=["20 mm + s / 2", "15 mm", "10 mm"], diameter=5, depth=10)
+    d.mark()
+    d.cmd.parameters.change(name="s", expression="26 mm")
+    assert "~ Plate" in d.changes() and "inertia changed" in d.changes(), d.changes()
+    d.mark()
+    d.cmd.parameters.change(name="s", expression="13 mm * 2")
+    assert d.changes().startswith("no geometry changed"), d.changes()
+    # A mass of its own scales the inertia and moves nothing.
+    d.mark()
+    d.cmd.body.mass(body="Plate", mass=2.0)
+    assert d.changes().startswith("no geometry changed"), d.changes()
+
+
 def test_changes_compares_centres_of_mass_before_rounding_them():
     def body(x):
         return {"P": {"volume": 1, "bbox": [[0, 0, 0], [1, 1, 1]], "faces": 7, "part": None, "com": [x, 0.0, 0.0]}}

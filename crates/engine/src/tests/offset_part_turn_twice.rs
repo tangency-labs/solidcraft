@@ -427,6 +427,30 @@ fn a_turned_wall_moved_out_less_than_its_groove_is_deep_is_refused_and_the_part_
     }
 }
 
+/// The turned part of #40027, drawn the other way up. Its wall moved in, the groove beside the flat end
+/// gets wider: the wall meets the end's plane nearer the axis (at 8.487 by 0.2 and 6.217 by 0.5, from 10),
+/// and on the groove's far side at 11.170 and 11.794, where it crosses the plane the other way. The far
+/// side is the nearer of the two to the end's old edge, but on the other side of it. 0.79.0 took it to lie
+/// before the right meeting and refused the move; 0.78.0 built it. The volumes are pi times the integral of
+/// the moved wall's radius squared, from the meeting nearer the axis.
+#[test]
+fn a_turned_wall_moved_in_past_its_grooves_far_side_is_built() {
+    for (d, want) in [(-0.2, 8_511.725_496), (-0.5, 8_032.802_749)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[18, 0], [13.5, -17], [13, -9.6], [10, -10]], "connect": false}));
+        for line in [[[10, -10], [0, -10]], [[0, -10], [0, 0]], [[0, 0], [18, 0]]] {
+            run(&mut s, "sketch.line", json!({"points": line}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": "360 deg"}));
+        run(&mut s, "solid.offset_face", json!({"faces": [[-15.018112, 0, 9.2479744]], "distance": d}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - want).abs() < 1e-3 && m["total"]["faces"].as_u64() == Some(3), "by {d}: {m}, not {want}");
+    }
+}
+
 /// Three more parts whose wall leans over the moved end by 0.0024, 0.0093 and 0.0198 mm. Two moves in
 /// give the volume of one, or the second is refused. The volumes are half the turn times the integral of
 /// the radius squared round the wall's circle, from the inside of the lip; from its far side they would
