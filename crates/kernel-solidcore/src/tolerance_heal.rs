@@ -22,6 +22,8 @@
 
 use std::collections::BTreeMap;
 
+use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Loop, Surface};
+
 use crate::body::Body;
 use crate::validation::CheckFailure;
 use crate::{KernelError, Result};
@@ -422,6 +424,70 @@ fn stoppable<T>(run: impl FnOnce() -> solidcore_ops::Result<T>) -> Result<T> {
     })
 }
 
+/// Whether any edge curve or UV trim in `rec` is a B-spline that can fail `SmBSplineCurve`
+/// tests #13 or #14: a degree 0 or 1 B-spline with at most two control points is a straight
+/// line, and a record keeps every straight UV trim as one. A record with none is left without
+/// converting it to solidcore-ops' body first.
+fn spline_may_fail_cusp(knots: usize, controls: usize) -> bool {
+    match knots.checked_sub(controls.saturating_add(1)) {
+        Some(degree) => !(degree <= 1 && controls <= 2),
+        // A malformed knot vector is left for the kernel's own check.
+        None => true,
+    }
+}
+
+/// Whether `pcurve` is a rational quadratic (conic) B-spline.
+fn pcurve_is_conic(pcurve: &Curve2) -> bool {
+    match pcurve {
+        Curve2::RationalSpline { knots, homogeneous } => knots.len().checked_sub(homogeneous.len().saturating_add(1)) == Some(2),
+        Curve2::Spline { .. } => false,
+    }
+}
+
+/// Whether `e` is an analytic circle or ellipse: its label is a conic and its NURBS form,
+/// when present, is the rational quadratic conic form, so the kernel converts it to its
+/// analytic ellipse (not a B-spline) and tests #13/#14 never examine it.
+fn edge_is_analytic_conic(e: &Edge) -> bool {
+    if !matches!(e.curve, Curve::Circle { .. } | Curve::Ellipse { .. }) {
+        return false;
+    }
+    match e.nurbs.as_deref() {
+        None => true,
+        Some(Curve::RationalSpline { knots, homogeneous }) => knots.len().checked_sub(homogeneous.len().saturating_add(1)) == Some(2),
+        Some(_) => false,
+    }
+}
+
+fn record_may_have_curve_cusp(rec: &Brep) -> bool {
+    rec.edges.iter().any(|e| {
+        if edge_is_analytic_conic(e) {
+            return false;
+        }
+        match e.nurbs.as_deref().unwrap_or(&e.curve) {
+            Curve::Spline { knots, points } => spline_may_fail_cusp(knots.len(), points.len()),
+            Curve::RationalSpline { knots, homogeneous } => spline_may_fail_cusp(knots.len(), homogeneous.len()),
+            // A polyline is converted to a degree-1 B-spline with one control point per point.
+            Curve::Polyline { points } => points.len() > 2,
+            _ => false,
+        }
+    }) || rec.faces.iter().any(|face| {
+        let planar = face.nurbs.is_none() && matches!(&face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. });
+        face.loops.iter().any(|l| match l {
+            Loop::Edges { edges } => edges.iter().any(|oe| {
+                if planar && pcurve_is_conic(&oe.pcurve) && rec.edges.get(oe.edge as usize).is_some_and(edge_is_analytic_conic) {
+                    return false;
+                }
+                let (knots, controls) = match &*oe.pcurve {
+                    Curve2::Spline { knots, points } => (knots.len(), points.len()),
+                    Curve2::RationalSpline { knots, homogeneous } => (knots.len(), homogeneous.len()),
+                };
+                spline_may_fail_cusp(knots, controls)
+            }),
+            Loop::Vertex { .. } => false,
+        })
+    })
+}
+
 /// Heals B-spline curve cusps (`SmBSplineCurve::Test #13` and `#14`) on `body` without raising any
 /// edge, vertex, or face tolerance, returning `None` when nothing can be healed or SMLib's check
 /// is not strictly improved.
@@ -468,7 +534,7 @@ pub(crate) struct OpsCusps(
 /// (under this thread's token), for a caller that runs it ahead. `None` for a body with no form,
 /// and where `unneeded` is already stopped (as [`heal_ahead_unless`]).
 fn cusps_ahead(body: &Body, unneeded: &solidcore_ops::cancel::CancelToken) -> Option<OpsCusps> {
-    if unneeded.is_cancelled() {
+    if unneeded.is_cancelled() || !record_may_have_curve_cusp(body.record()) {
         return None;
     }
     let form = body.ops_body()?;
@@ -498,6 +564,9 @@ pub(crate) fn heal_curve_cusps_given_check_ahead(
     // As [`heal_given_check`]: tried on this record and check before, and nothing kept.
     if let Some(heal) = crate::validation::tried(body).cusps.filter(|h| h.on == crate::validation::decided_on(body, own)) {
         return heal.untaken.again();
+    }
+    if !record_may_have_curve_cusp(body.record()) {
+        return Ok(None);
     }
     let healed = curve_cusp_heal_of(body, own, ahead);
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| crate::validation::settled(body)) {
@@ -1278,5 +1347,55 @@ mod tests {
         let stripped = without_exempt(mixed, &[5, 6, 59, 82]).expect("non-exempt test kept");
         assert_eq!(stripped.failures, 1);
         assert_eq!(stripped.tests.len(), 1);
+    }
+
+    /// A body of lines and circles (a box) has no B-spline curve that tests #13 or #14 examine:
+    /// the cusp heal leaves it without converting it to solidcore-ops' form.
+    #[test]
+    fn a_plain_box_curve_cusp_heal_makes_no_form() {
+        let v = solidcore_record::Vec3::new;
+        let body = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        assert!(!record_may_have_curve_cusp(body.record()));
+        assert!(!body.ops_settled());
+        assert!(heal_curve_cusps(&body).unwrap().is_none());
+        assert!(!body.ops_settled(), "the cusp heal converted a body with no spline candidate");
+    }
+
+    /// Straight degree-1 two-control B-spline curves and UV trims are skipped; a spline with
+    /// three controls is a candidate for the cusp tests.
+    #[test]
+    fn record_may_have_curve_cusp_skips_straight_splines() {
+        let v = solidcore_record::Vec3::new;
+        let made = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        assert!(!record_may_have_curve_cusp(made.record()));
+        let mut rec = made.record().clone();
+        rec.edges[0].curve = Curve::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]] };
+        assert!(!record_may_have_curve_cusp(&rec));
+        rec.edges[0].curve =
+            Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]] };
+        assert!(record_may_have_curve_cusp(&rec));
+        let mut rec = made.record().clone();
+        let Loop::Edges { edges } = &mut rec.faces[0].loops[0] else {
+            panic!("a box face has an edge loop");
+        };
+        edges[0].pcurve = Curve2::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 0.0], [0.5, 0.0], [1.0, 0.0]] }.into();
+        assert!(record_may_have_curve_cusp(&rec));
+    }
+
+    /// A cylinder and a plate with a round hole have analytic circle edges and planar
+    /// circular trims: no B-spline cusp candidate, so the heal leaves them without a form.
+    #[test]
+    fn a_cylinder_and_round_hole_have_no_curve_cusp_candidate() {
+        let v = solidcore_record::Vec3::new;
+        let cylinder = crate::build::cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 5.0, 10.0).unwrap();
+        assert!(!record_may_have_curve_cusp(cylinder.record()), "a cylinder is not a cusp candidate");
+        assert!(!cylinder.ops_settled());
+        assert!(heal_curve_cusps(&cylinder).unwrap().is_none());
+        assert!(!cylinder.ops_settled(), "the cusp heal converted a cylinder");
+
+        let plate = crate::box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 2.0)).unwrap();
+        let hole = crate::build::cylinder(v(10.0, 10.0, -1.0), v(0.0, 0.0, 1.0), 3.0, 4.0).unwrap();
+        let cut = crate::boolean(&plate, &hole, crate::BoolOp::Cut).unwrap().unwrap();
+        assert!(!record_may_have_curve_cusp(cut.record()), "a plate with a round hole is not a cusp candidate");
     }
 }

@@ -6285,3 +6285,23 @@ fn a_heal_under_a_fuel_limit_asks_for_no_work_beside_it() {
         assert_eq!(beside(Fuel::Unlimited), (whole, 1));
     }
 }
+
+/// A body whose edges and trims are lines or circles has nothing the curve-cusp heal examines, so
+/// it returns at once without copying the body, checking it, or asking its caller to run work
+/// beside the edit.
+#[test]
+fn heal_curve_cusps_leaves_a_body_without_bspline_curves_alone() {
+    let body = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let order = body.own_order();
+    let join = Counted::default();
+    let (healed, report) =
+        solidcore_ops::heal::heal_curve_cusps_beside(&body, &order, Some(&join)).unwrap();
+    assert!(healed.is_none(), "{report:?}");
+    assert_eq!(
+        report.why_not.as_deref(),
+        Some("no B-spline edge curve or UV trim fails the curve check")
+    );
+    assert!(report.before.is_none(), "{report:?}");
+    assert!(report.after.is_none(), "{report:?}");
+    assert_eq!(join.0.load(std::sync::atomic::Ordering::Relaxed), 0);
+}

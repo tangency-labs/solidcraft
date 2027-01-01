@@ -25,7 +25,8 @@ use std::collections::BTreeMap;
 
 use solidcore::heal::bad_gaps::{heal_bad_gaps, BadGapHealed, GapRefusal};
 use solidcore::heal::curve_cusps::{
-    heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed, CuspRefusal,
+    has_curve_cusp_failure, heal_curve_cusps as kernel_heal_curve_cusps, CurveCuspHealed,
+    CuspRefusal,
 };
 use solidcore::heal::face_loops::{heal_face_loops as core_heal_face_loops, LoopRefusal};
 use solidcore::heal::periodic_seams::{
@@ -1011,6 +1012,18 @@ pub fn heal_curve_cusps_beside(
         {
             return Err(Error::Argument);
         }
+    }
+    let has_candidate = run_on("heal_curve_cusps", &[("brep", body)], |k| {
+        let g = body.lock();
+        has_curve_cusp_failure(k, &g)
+    });
+    match has_candidate {
+        Ok(false) => {
+            report.why_not = Some("no B-spline edge curve or UV trim fails the curve check".into());
+            return Ok((None, report));
+        }
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        _ => {}
     }
     let edit = || {
         run_on("heal_curve_cusps", &[("brep", body)], |k| {

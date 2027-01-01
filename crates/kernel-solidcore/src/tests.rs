@@ -8928,6 +8928,177 @@ fn boxes_whose_edges_cross_by_a_hair_combine_in_every_turn() {
     }
 }
 
+/// `solidcore#3421`: a boolean's result can carry a curve cusp that SMLib's check refuses
+/// (`SmBSplineCurve::Test #13`/`#14`). The certified cusp heal runs on the result before the
+/// feature's end, where the check would otherwise refuse it. The synthetic case is a 10 mm box
+/// whose bottom-front edge has a 1.5e-3 mm bump (within its 5e-3 mm tolerance), joined with a lug
+/// on its top face so the boolean keeps that edge and its cusp as they are; the union's 2D trim of
+/// the edge then fails Test #13 too, as the ticket's curve does.
+#[test]
+fn a_boolean_result_with_a_curve_cusp_is_healed_before_the_feature_check() {
+    let cusped = box_with_bottom_front_spline_cusp(1.0);
+    let before = cusped.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(before.text.contains("SmBSplineCurve::Test #14"), "the fixture fails Test #14: {}", before.text);
+
+    let lug = box_solid(Vec3::new(8.0, 8.0, 10.0), Vec3::new(12.0, 12.0, 12.0)).unwrap();
+    // The union as SMLib leaves it fails the check; the validated union is the healed result.
+    let raw = crate::boolean(&cusped, &lug, BoolOp::Union).unwrap().unwrap();
+    let raw_check = raw.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(raw_check.failures > 0, "the unhealed union passes the check: {}", raw_check.text);
+    let joined = crate::validating(Validation::EachFeature, || crate::boolean(&cusped, &lug, BoolOp::Union)).0.unwrap().unwrap();
+    crate::check_kept(&joined).unwrap();
+    let after = joined.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "the boolean result still fails the check: {}", after.text);
+    assert!(joined.history().is_some(), "the heal kept the boolean's history");
+}
+
+/// A box `scale` times the 10 mm fixture (1.0 is 10 mm, 0.1 is 1 mm) whose bottom-front edge
+/// carries the clamped cubic of
+/// [`a_boolean_result_with_a_curve_cusp_is_healed_before_the_feature_check`], with the same knot
+/// domain `[0, 1]` and the geometry scaled with the box.
+fn box_with_bottom_front_spline_cusp(scale: f64) -> Body {
+    let side = 10.0 * scale;
+    let mut rec = box_solid(Vec3::ZERO, Vec3::new(side, side, side)).unwrap().record().clone();
+    let (edge, ends) = rec
+        .edges
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e.curve {
+            Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [side, 0.0, 0.0]) || (start == [side, 0.0, 0.0] && end == [0.0, 0.0, 0.0]) =>
+            {
+                Some((i as u32, [start, end]))
+            }
+            _ => None,
+        })
+        .expect("the bottom-front edge");
+    let lerp =
+        |t: f64| [ends[0][0] + t * (ends[1][0] - ends[0][0]), ends[0][1] + t * (ends[1][1] - ends[0][1]), ends[0][2] + t * (ends[1][2] - ends[0][2])];
+    let bump = |t: f64, dz: f64| {
+        let p = lerp(t);
+        [p[0], p[1], p[2] + dz]
+    };
+    // The heal's own 3D-cusp fixture: a clamped cubic whose middle three control points bump
+    // 0.3, 1 and 0.3 times the amplitude, inside the edge's 5e-3 mm tolerance.
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.4999, 0.49995, 0.5, 0.50005, 0.5001, 0.75, 1.0, 1.0, 1.0, 1.0];
+    let points = vec![
+        lerp(0.0),
+        lerp(0.08),
+        lerp(0.20),
+        lerp(0.35),
+        bump(0.4999, 0.3 * 1.5e-3 * scale),
+        bump(0.5, 1.5e-3 * scale),
+        bump(0.5001, 0.3 * 1.5e-3 * scale),
+        lerp(0.65),
+        lerp(0.80),
+        lerp(0.92),
+        lerp(1.0),
+    ];
+    rec.edges[edge as usize].interval = [0.0, 1.0];
+    rec.edges[edge as usize].curve = Curve::Spline { knots, points };
+    // The heal's own test box: a 5e-3 mm edge tolerance, so the 1.5e-3 mm bump is a cusp within it.
+    rec.tolerance = 1e-4 * scale;
+    for edge in &mut rec.edges {
+        edge.tolerance = 5e-3 * scale;
+    }
+    for vertex in &mut rec.vertices {
+        vertex.tolerance = 5e-3 * scale;
+    }
+    Body::from_record(rec).unwrap()
+}
+
+/// A 1 mm box whose bottom-front edge is the #22184 sharp-end cubic of solidcore's
+/// `split_sharp_ends` test, mapped along the edge with its perpendicular deviation scaled by
+/// 1e-4 (inside half its 5e-5 mm edge tolerance) and its UV trims projected exactly, so the edge
+/// fails `SmBSplineCurve::Test #13`/`#14` and the cusp heal fixes it by splitting it.
+fn box_with_sharp_end_spline_cusp() -> Body {
+    let mut rec = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap().record().clone();
+    let (edge, ends) = rec
+        .edges
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| match e.curve {
+            Curve::Line { start, end }
+                if (start == [0.0, 0.0, 0.0] && end == [1.0, 0.0, 0.0]) || (start == [1.0, 0.0, 0.0] && end == [0.0, 0.0, 0.0]) =>
+            {
+                Some((i as u32, [start, end]))
+            }
+            _ => None,
+        })
+        .expect("the bottom-front edge");
+    let diag = -0.5_f64.sqrt();
+    let leg = 0.002_f64;
+    let k = 1e-4_f64;
+    let src = [[-30.0_f64, -20.0_f64], [-10.0_f64, 20.0_f64], [30.0 + leg * diag, 15.0 + leg * diag], [30.0_f64, 15.0_f64]];
+    let chord2 = 60.0_f64 * 60.0 + 35.0 * 35.0;
+    let points = src
+        .iter()
+        .map(|&[x, y]| {
+            let dx = x + 30.0;
+            let dy = y + 20.0;
+            let s = (dx * 60.0 + dy * 35.0) / chord2;
+            let t = (dx * -35.0 + dy * 60.0) / chord2;
+            let base =
+                [ends[0][0] + s * (ends[1][0] - ends[0][0]), ends[0][1] + s * (ends[1][1] - ends[0][1]), ends[0][2] + s * (ends[1][2] - ends[0][2])];
+            [base[0], base[1], base[2] + k * t]
+        })
+        .collect::<Vec<[f64; 3]>>();
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    rec.edges[edge as usize].interval = [0.0, 1.0];
+    rec.edges[edge as usize].curve = Curve::Spline { knots: knots.clone(), points: points.clone() };
+    for face in &mut rec.faces {
+        let Surface::Plane { origin, u_axis, v_axis } = &face.surface else { continue };
+        let project = |p: [f64; 3]| -> [f64; 2] {
+            let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            [d[0] * u_axis[0] + d[1] * u_axis[1] + d[2] * u_axis[2], d[0] * v_axis[0] + d[1] * v_axis[1] + d[2] * v_axis[2]]
+        };
+        let uv = points.iter().map(|&p| project(p)).collect::<Vec<[f64; 2]>>();
+        for loop_ in &mut face.loops {
+            if let brep::Loop::Edges { edges } = loop_ {
+                for oe in edges {
+                    if oe.edge == edge {
+                        oe.pcurve = brep::Curve2::Spline { knots: knots.clone(), points: uv.clone() }.into();
+                    }
+                }
+            }
+        }
+    }
+    rec.tolerance = 1e-6;
+    for edge in &mut rec.edges {
+        edge.tolerance = 5e-5;
+    }
+    for vertex in &mut rec.vertices {
+        vertex.tolerance = 5e-5;
+    }
+    Body::from_record(rec).unwrap()
+}
+
+/// A cusp the heal fixes by splitting an edge changes the result's edge count, so the boolean's
+/// history cannot describe the split result and is not kept. The split result passes SMLib's
+/// check on its own, and the union still builds and passes the feature's end check.
+#[test]
+fn a_split_cusp_heal_of_a_union_result_passes_without_mismatched_history() {
+    let cusped = box_with_sharp_end_spline_cusp();
+    let before = cusped.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(before.text.contains("SmBSplineCurve::Test #14"), "the fixture fails Test #14: {}", before.text);
+    assert!(before.text.contains("SmBSplineCurve::Test #13"), "the fixture fails Test #13: {}", before.text);
+
+    let lug = box_solid(Vec3::new(0.8, 0.8, 1.0), Vec3::new(1.2, 1.2, 1.2)).unwrap();
+    let raw = crate::boolean(&cusped, &lug, BoolOp::Union).unwrap().unwrap();
+    assert!(raw.history().is_some(), "the unhealed union has its history");
+    let raw_check = raw.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(raw_check.failures > 0, "the unhealed union fails the check: {}", raw_check.text);
+    let (healed, report) = crate::heal_curve_cusps(&raw).unwrap().expect("the split cusp heals");
+    assert!(report.split_edges > 0, "the heal splits the cusped edge: {report:?}");
+    assert_eq!(healed.edge_count(), raw.edge_count() + report.split_edges);
+
+    let joined = crate::validating(Validation::EachStep, || crate::boolean(&cusped, &lug, BoolOp::Union)).0.unwrap().unwrap();
+    let after = joined.ops_body().unwrap().0.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert_eq!(after.failures, 0, "the split union result fails the check: {}", after.text);
+    assert_eq!(joined.edge_count(), healed.edge_count(), "the union kept the split heal");
+    assert!(joined.history().is_none(), "a split heal does not keep the unsplit boolean history");
+}
+
 /// #29806: two boxes whose edges cross deeper than the tolerance (1e-5) join to one body, whichever
 /// way the scene is turned. From 1.16e-5 to 1.41e-5 the first reading, of the short lines between
 /// the crossings as running along the edges, makes two valid bodies that touch at a point. Up to
