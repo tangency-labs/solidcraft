@@ -706,6 +706,8 @@ const START_PROBE_MM: f64 = 0.1;
 /// "Goes into a body" is decided where the extrude starts: just past the profile in the
 /// direction it grows, or halfway along it. With the halfway point alone, a cut dragged far
 /// past a body's far side read as a Join (#1257).
+/// An extrude To Object that comes to the picked face from the open is asked halfway to that face
+/// (`reach_from_the_open`), not halfway to the pick (#45707).
 ///
 /// Faces picked in the world are probed in the placed model; one that cannot be placed is the
 /// error.
@@ -860,6 +862,33 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
         }
         return Some(if into(d.abs()) || into(-d.abs()) { "cut" } else { "join" });
     }
+    // Whether the way from the profile to `reach` along `travel` meets none of the bodies: one it
+    // goes through first is cut.
+    let nothing_before = |travel: Vec3, reach: f64| {
+        bodies.iter().zip(&frames).all(|(b, m)| {
+            let into = |m: &solidcraft_doc::Mat| (solidcraft_doc::apply_point(m, base), solidcraft_doc::apply_vector(m, travel));
+            let (from, along) = m.as_ref().map_or((base, travel), into);
+            let mut way = solidcraft_geom::Aabb3::EMPTY;
+            way.add(from);
+            way.add(from + along * reach);
+            // (a mesh body answers no ray: its box stands for it)
+            let tol = b.body.tolerance();
+            b.body.exact_bounds().is_ok_and(|bx| !bx.may_penetrate(&way, tol))
+                || b.body.face_hits_by_ray(from.into(), along.into()).is_ok_and(|hits| !meets_before(&hits, reach, tol))
+        })
+    };
+    // Halfway to a To pick can lie inside a body the extrude only comes up to: it is then asked
+    // halfway to where it meets the picked face.
+    let half = base + n * (d * 0.5);
+    let d = match p.get("to").and_then(vec3) {
+        Some(to) if !inside(base + n * near(d)) && inside(half) => {
+            let frame = grouped.is_none().then_some(frame);
+            let travel = n * d.signum();
+            let reach = reach_from_the_open(s, st, frame, (base, half), travel, to).filter(|&reach| nothing_before(travel, reach));
+            reach.map_or(d, |reach| reach * d.signum())
+        }
+        _ => d,
+    };
     // To Next ends at the first face in its way: only what lies right in front of the profile
     // tells a cut from an addition.
     if to_next_given(p) {
@@ -898,6 +927,62 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn auto_operation_point_tests() -> usize {
     AUTO_OPERATION_POINT_TESTS.with(std::cell::Cell::get)
+}
+
+/// Whether a ray's `hits` hold one between its start and `reach`, off both by more than `tol`.
+fn meets_before(hits: &[solidcraft_kernel::api::FaceHit], reach: f64, tol: f64) -> bool {
+    hits.iter().any(|h| h.distance > tol && reach - h.distance > tol)
+}
+
+/// How far an extrude To Object goes from its start `base` along `travel` before it first meets
+/// the face picked at `to`, when it comes to that face from the open. A pick on a round or
+/// slanted face says nothing of that by its own height: one on the upper half of a lying shaft is
+/// higher than the shaft's middle, so for a profile under the shaft halfway to it lies inside the
+/// shaft, and a post up to the shaft read as a Cut (#45707).
+///
+/// `None` when the pick's height stands: on no face, on a mesh body, on an edge whose level is the
+/// end, on a face the line from `base` misses, or on one it meets after other faces of the body (a
+/// bore's wall, a part's far side), where the extrude goes through the body to get there. Also
+/// when `half`, the point halfway to the pick, is not in the picked body: another one is there.
+///
+/// `st` is seen from the component `frame`, as the evaluator finds the face; `None` for the
+/// placed model, where grouped faces are picked.
+fn reach_from_the_open(
+    s: &Session,
+    st: &solidcraft_doc::ModelState,
+    frame: Option<u64>,
+    (base, half): (Vec3, Vec3),
+    travel: Vec3,
+    to: Vec3,
+) -> Option<f64> {
+    let seen = match frame {
+        Some(component) => solidcraft_doc::state_in_frame(&s.doc, st, component).ok()?,
+        None => std::borrow::Cow::Borrowed(st),
+    };
+    let hit = super::face::face_at_state(&seen, to, None).ok().flatten().filter(super::face::FaceHit::near)?;
+    let body = &seen.body(&hit.body)?.body;
+    if body.is_mesh() || !matches!(body.classify_point(half), Ok(solidcraft_kernel::PointClass::Inside)) {
+        return None;
+    }
+    let plane = cad_values::Plane::from_normal(base, travel)?;
+    let on_edge = solidcraft_kernel::comb_edge_near(body, to).ok()?.is_some_and(|(off, _)| off <= hit.tolerance());
+    if on_edge && solidcraft_doc::to_end_is_flat(&seen, &plane, to) {
+        return None;
+    }
+    // A round side can be several faces of one surface, as on many imported shafts: the half that
+    // faces the profile is met first, whichever half was picked.
+    let picked = hit.face as usize;
+    let surface = solidcraft_kernel::face_surface(body, picked);
+    let region = body.exact_bounds().ok()?;
+    let is_picked = |face: usize| {
+        let same = |a, b| solidcraft_kernel::same_surface(a, &b, body.tolerance(), &region);
+        face == picked || surface.as_ref().zip(solidcraft_kernel::face_surface(body, face)).is_some_and(|(a, b)| same(a, b))
+    };
+    let hits = body.face_hits_by_ray(base.into(), travel.into()).ok()?;
+    let reach = hits.iter().find(|h| h.distance > body.tolerance() && is_picked(h.face))?.distance;
+    let before = base + travel * (reach * 0.5);
+    let open = !meets_before(&hits, reach, body.tolerance()) && matches!(body.classify_point(before), Ok(solidcraft_kernel::PointClass::Outside));
+    open.then_some(reach)
 }
 
 /// How far a Through All extrude with no distance reaches from `base`, signed by its
@@ -5510,7 +5595,13 @@ pub(crate) fn feature_body_refs(s: &Session, p: &Value, key: &str, cmd: &str) ->
                 solidcraft_doc::FeatureId(id)
             }
             Value::String(name) => {
-                let f = s.doc.find_feature(name).ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
+                let f = s
+                    .doc
+                    .features
+                    .iter()
+                    .find(|f| f.component == s.active_component && f.name == *name)
+                    .or_else(|| s.doc.find_feature(name))
+                    .ok_or_else(|| bad(cmd, format!("no feature `{name}`")))?;
                 solidcraft_doc::FeatureId(f.id)
             }
             _ => return Err(bad(cmd, format!("`{key}` entries must be feature ids or names"))),
@@ -6022,8 +6113,9 @@ pub(crate) fn move_matrix_params(p: &Value) -> Result<Option<Value>> {
 
 fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.finger_joint";
+    let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     let bodies = match p.get("bodies") {
-        None | Some(Value::Null) => s
+        None | Some(Value::Null) if body_features.is_empty() => s
             .selection
             .iter()
             .filter_map(|selection| match selection {
@@ -6031,14 +6123,40 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => None,
             })
             .collect(),
+        None | Some(Value::Null) => Vec::new(),
         Some(_) => string_list(cmd, p, "bodies")?,
     };
-    if bodies.len() < 2 || bodies.len() > solidcraft_doc::MAX_FINGER_JOINT_BODIES {
-        return Err(bad(cmd, format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES)));
-    }
     let mut seen = std::collections::BTreeSet::new();
     if bodies.iter().any(|name| !seen.insert(name)) {
         return Err(bad(cmd, "`bodies` must not repeat a body"));
+    }
+    let resolved = if body_features.is_empty() { bodies.clone() } else { resolved_body_names(s, &bodies, &body_features) };
+    if !(2..=solidcraft_doc::MAX_FINGER_JOINT_BODIES).contains(&resolved.len()) {
+        let base = format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES);
+        let detail = if !body_features.is_empty() && resolved.len() < 2 {
+            let st = s.model.state();
+            let reasons: Vec<String> = body_features
+                .iter()
+                .filter_map(|id| {
+                    let f = s.doc.feature(id.0)?;
+                    if f.suppressed {
+                        Some(format!("`{}` is suppressed", f.name))
+                    } else if st.feature_body_names(id.0).is_empty() {
+                        Some(format!("`{}` currently has no bodies", f.name))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if reasons.is_empty() { None } else { Some(reasons.join("; ")) }
+        } else {
+            None
+        };
+        let msg = match detail {
+            Some(why) => format!("{base}: {why}"),
+            None => base,
+        };
+        return Err(bad(cmd, msg));
     }
     let count = match p.get("count") {
         None | Some(Value::Null) => 3,
@@ -6049,7 +6167,7 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(cmd, "`count` must be an integer from 1 to 64"))?,
     };
     let state = s.model.state();
-    for name in &bodies {
+    for name in &resolved {
         let body = state.body(name).ok_or_else(|| bad(cmd, format!("body `{name}` does not exist")))?;
         if s.doc.model_body_component(body) != s.active_component {
             return Err(bad(cmd, format!("body `{name}` does not belong to the active component")));
@@ -6075,7 +6193,24 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`inverted` must be true or false")),
     };
-    add_feature(s, p, FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), count, clearance, inverted, edge_offset })
+    let features_first = match p.get("features_first") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value && !body_features.is_empty(),
+        Some(_) => return Err(bad(cmd, "`features_first` must be true or false")),
+    };
+    add_feature(
+        s,
+        p,
+        FeatureKind::FingerJoint {
+            bodies: bodies.into_iter().map(BodyName).collect(),
+            body_features,
+            features_first,
+            count,
+            clearance,
+            inverted,
+            edge_offset,
+        },
+    )
 }
 
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
