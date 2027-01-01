@@ -248,9 +248,11 @@ impl Session {
         }
         #[cfg(test)]
         probe(doc.occurrences.len() + doc.components.len());
-        // Welded parts move as one: each weld between two placements is a rigid joint of the chain.
-        let welded = doc.weld_joints(&self.model.state(), &[]);
-        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(&welded).collect();
+        // Welded parts move as one: each weld between two placements is a rigid joint of the chain,
+        // and so is what holds a part in the component it sits in. (Not a rigid group's: above.)
+        let held = doc.held_joints(&self.model.state());
+        let tied = held.iter().skip(doc.rigid_group_joints().len());
+        let joints: Vec<_> = doc.assembly.joints.iter().filter(|j| !j.suppressed).chain(tied).collect();
         let mut by_parent: HashMap<u64, Vec<u64>> = HashMap::new();
         let mut around: HashMap<u64, Vec<u64>> = HashMap::new();
         for id in std::iter::once(dragged).chain(joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence])) {
@@ -397,6 +399,10 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         super::mirror::placed_by_mirror(s, *id, cmd)?;
     }
     let group = s.drag_group(&path).map_err(|e| bad(cmd, e.to_string()))?;
+    // A copy welded to what it is placed from drags it along, and so moves.
+    if let Some(&id) = path.last() {
+        super::placed_by_pattern(s, id, &group.iter().filter_map(|member| member.last().copied()).collect(), cmd)?;
+    }
     let dragged = s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
     let inverse = mat_inverse(&dragged.parent_world).ok_or_else(|| bad(cmd, "parent frame is singular"))?;
     let local_delta = mat_mul(&mat_mul(&inverse, &world_move), &dragged.parent_world);
@@ -441,6 +447,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
                     moved.push((id, prev));
                 } else {
                     o.adjust_base_for_direct_move(&prev, &next);
+                    s.doc_mut().note_placed(id);
                 }
             }
         }

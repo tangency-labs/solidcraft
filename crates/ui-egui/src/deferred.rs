@@ -21,7 +21,8 @@
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
 //! commands instead ([`computes_whole`]), and the window takes them as a dialog's OK does. So does
 //! Auto Constrain, whose time goes into solving the sketch and not into features (#40053). A paste of
-//! components does the same: its checks of the copy would run here again ([`crate::paste_job`]).
+//! components or features does the same: its checks of the copy would run here again
+//! ([`crate::paste_job`]).
 //!
 //! A delete first checks what it takes with it and what it would make fail (#2678): the
 //! timeline's Delete asks `timeline.dependents`, Delete on the selection runs `selection.delete`
@@ -536,7 +537,17 @@ impl SolveApp {
             self.deferred_queue.push((id.to_string(), params, serial));
             return Ok(Value::Null);
         }
-        crate::paste_job::prepare(self, serial);
+        // A paste pastes what was copied when it was asked for; what is copied by now stays copied.
+        let copied = crate::paste_job::prepare(self, serial);
+        let r = self.start_heavy(id, params, serial);
+        if let Some(copied) = copied {
+            self.session.replace_copied_features(copied);
+        }
+        r
+    }
+
+    /// Start a command whose turn it is: left computing (`Ok(Null)`), or run at once.
+    fn start_heavy(&mut self, id: &str, params: Value, serial: u64) -> Result<Value, String> {
         let start = if computes_whole(id) { self.begin_whole(id, &params, serial)? } else { self.begin_deferred(id, &params, serial) };
         match start {
             Start::Later(job) => {
@@ -708,7 +719,7 @@ impl SolveApp {
             let checks = commands.clone();
             let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
             let watching = progress.clone();
-            let spawned = std::thread::Builder::new().name("delete check".into()).spawn(move || {
+            let spawned = solidcraft_engine::kernel::kernel_thread("delete check").spawn(move || {
                 let replies = solidcraft_engine::doc::progress::watch(watching, || ahead.replies(&checks));
                 let _ = tx.send(replies.into_iter().map(|r| r.map_err(|e| e.to_string())).collect());
             });
@@ -881,8 +892,8 @@ impl SolveApp {
                     // What was hidden, turned or picked meanwhile is no change of the design.
                     Some(Ok(prepared)) => {
                         prepared.keep_live_selection(&self.session);
-                        if crate::paste_job::runs(&id) {
-                            // A paste selects what it pasted, whatever was picked before.
+                        if crate::paste_job::selects(&id) {
+                            // Such a paste selects what it pasted, whatever was picked before.
                             prepared.whatever_is_selected(&self.session);
                         }
                         // One of the copies computed with it was taken out of the queue.
@@ -989,7 +1000,7 @@ impl SolveApp {
         // cannot find the work already in where the command should still be computing.
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let spawned = std::thread::Builder::new().name("history".into()).spawn(move || {
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let cancelled = watching.clone();
             let evaluated = solidcraft_engine::doc::progress::watch(watching, || ahead.evaluate(&commands).ok());
             #[cfg(test)]
@@ -1059,12 +1070,9 @@ impl SolveApp {
         let window = wake.clone();
         #[cfg(test)]
         let gate = self.apply_gate.clone();
-        let worker = std::thread::Builder::new().name("history".into());
         // It evaluates and meshes a design as OK's worker does (`dialogs::start_applying`), which
-        // the default Windows stack is too small for.
-        #[cfg(target_os = "windows")]
-        let worker = worker.stack_size(8 * 1024 * 1024);
-        let spawned = worker.spawn(move || {
+        // a thread's default stack is too small for.
+        let spawned = solidcraft_engine::kernel::kernel_thread("history").spawn(move || {
             let since = std::time::Instant::now();
             let result = solidcraft_engine::doc::progress::watch(watching.clone(), || {
                 files.run(|| {
