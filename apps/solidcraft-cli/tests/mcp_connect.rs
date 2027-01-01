@@ -318,6 +318,8 @@ mod scratch_cleanup {
     fn command(case: &str) -> (PathBuf, Command) {
         let dir = std::env::temp_dir().join(format!("solidcraft-mcp-lifecycle-{case}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
+        // A server with `--allow-path` refuses short (8.3) names, as the temporary folder can have.
+        let dir = solidcraft_engine::io::vfs::long_names(&dir);
         let command = plain_again(&dir);
         (dir, command)
     }
@@ -379,7 +381,9 @@ mod scratch_cleanup {
             writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})).unwrap();
             let mut line = String::new();
             replies.read_line(&mut line).unwrap();
-            serde_json::from_str::<Value>(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))["result"].take()
+            let mut reply: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+            assert!(reply["result"].is_object(), "{name}: {reply}");
+            reply["result"].take()
         }
     }
 
@@ -569,8 +573,6 @@ mod scratch_cleanup {
         };
         for from_file in [false, true] {
             let (dir, mut command) = command(if from_file { "named-in-script" } else { "named" });
-            // The server refuses paths with short (8.3) names, as the temporary folder can have.
-            let dir = solidcraft_engine::io::vfs::long_names(&dir);
             let mut child = command.arg("--allow-path").arg(&dir).spawn().unwrap();
             let mut input = child.stdin.take().unwrap();
             let mut replies = BufReader::new(child.stdout.take().unwrap());
