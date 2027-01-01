@@ -6,13 +6,16 @@
 
 pub use solidcraft_kernel_api::bead_values::{
     AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size,
-    StopCause,
+    StopCause, ToeUnproved,
 };
 
 use super::body::{Body, refused};
 use crate::Result;
 
 const WHAT: &str = "a weld bead";
+
+/// What [`weld_among`] gives, as the adapter's.
+pub type BuiltAmong = (Body, Vec<PlacedStop>, Vec<CornerRead>, Vec<ToeUnproved>);
 
 /// How two beads round an outside corner meet, as the adapter's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,7 +152,7 @@ pub fn weld(
     _within: &[Option<Vec<[f64; 2]>>],
     _ends: [End; 2],
     _corner: &OutsideCorners,
-) -> Result<(Body, Vec<CornerRead>)> {
+) -> Result<(Body, Vec<CornerRead>, Vec<ToeUnproved>)> {
     refused(WHAT)
 }
 
@@ -167,7 +170,7 @@ pub fn weld_among(
     _stops: &[Option<f64>],
     _along: &[Option<Vec<[f64; 2]>>],
     _corner: &OutsideCorners,
-) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+) -> Result<BuiltAmong> {
     refused(WHAT)
 }
 

@@ -10,6 +10,7 @@
 //! | [`centre_of`]        | (none)   |
 //! | [`foot_and_normal`]  | (none)   |
 //! | [`facing_point`]     | (none)   |
+//! | [`shared_tangent`]   | (none)   |
 //!
 //! Deviations: no upstream counterpart. No recursion.
 
@@ -342,6 +343,98 @@ pub fn facing_point(
             Ok(centre + t * radius)
         }
     }
+}
+
+/// The points where a plane that touches cylinders `a` and `b` touches them, at the heights of
+/// `at_a` and `at_b` along the axes. Two cylinders side by side have up to four such planes, two
+/// with both on one side and two between them. `sides` names the one to take: whether it runs
+/// between them, and whether it touches `a` on the left, seen along `a`'s axis from `a` towards
+/// `b`. With none, it is the one whose touching lines turn least from `at_a` and `at_b` about
+/// their axes. The sides taken come back with the points. Refuses `AxesNotParallel`,
+/// `NoSharedTangent` where the cylinders have no such plane or share an axis (within
+/// `tol.linear`), and `invalid_input` for a surface that is no cylinder or a non-finite input.
+pub fn shared_tangent(
+    a: &Analytic,
+    at_a: Point3,
+    b: &Analytic,
+    at_b: Point3,
+    sides: Option<[bool; 2]>,
+    tol: &Tolerances,
+) -> Result<([Point3; 2], [bool; 2])> {
+    ensure_finite(&[at_a, at_b])?;
+    let (
+        Analytic::Cylinder {
+            origin: oa,
+            axis,
+            radius: ra,
+        },
+        Analytic::Cylinder {
+            origin: ob,
+            axis: axis_b,
+            radius: rb,
+        },
+    ) = (*a, *b)
+    else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a shared tangent plane needs two cylinders",
+        ));
+    };
+    let reach = extent(&[at_a, at_b, oa, ob], tol);
+    if !tilt_within(axis.cross(axis_b).length(), reach, tol) {
+        return Err(SolidError::datum(OP, DatumFailure::AxesNotParallel));
+    }
+    let square = |w: Vec3| w - axis * w.dot(axis);
+    let apart = square(ob - oa);
+    let distance = apart.length();
+    if distance <= tol.linear {
+        return Err(SolidError::datum(OP, DatumFailure::NoSharedTangent));
+    }
+    let along = unit(apart)?;
+    let across = axis.cross(along);
+    // The way each pick lies from its axis; one on the axis says nothing.
+    let way = |at: Point3, origin: Point3| {
+        let r = square(at - origin);
+        if r.length() > tol.linear {
+            unit(r)
+        } else {
+            Ok(r * 0.0)
+        }
+    };
+    let (way_a, way_b) = (way(at_a, oa)?, way(at_b, ob)?);
+    let mut best: Option<(f64, Vec3, [bool; 2])> = None;
+    // `side`: 1 where both cylinders lie on one side of the plane, -1 where it runs between them.
+    // A normal `n` from `a`'s axis has n . apart = ra - side rb.
+    for side in [1.0, -1.0] {
+        let reach_along = ra - side * rb;
+        if reach_along.abs() > distance + tol.linear {
+            continue;
+        }
+        let cos = (reach_along / distance).clamp(-1.0, 1.0);
+        let sin = (1.0 - cos * cos).max(0.0).sqrt();
+        for turn in [1.0, -1.0] {
+            let these = [side < 0.0, turn > 0.0];
+            if sides.is_some_and(|wanted| wanted != these) {
+                continue;
+            }
+            let n = along * cos + across * (sin * turn);
+            let score = n.dot(way_a) + side * n.dot(way_b);
+            if best.is_none_or(|(least, ..)| score > least) {
+                best = Some((score, n, these));
+            }
+        }
+    }
+    let Some((_, n, taken)) = best else {
+        return Err(SolidError::datum(OP, DatumFailure::NoSharedTangent));
+    };
+    let n = unit(n)?;
+    let foot = |at: Point3, origin: Point3| origin + axis * (at - origin).dot(axis);
+    // Between the cylinders, `b` lies on the other side of the plane.
+    let reach_b = if taken[0] { -rb } else { rb };
+    Ok((
+        [foot(at_a, oa) + n * ra, foot(at_b, ob) + n * reach_b],
+        taken,
+    ))
 }
 
 /// The direction round `axis` through `anchor` that `towards` picks out, turned `angle` about
