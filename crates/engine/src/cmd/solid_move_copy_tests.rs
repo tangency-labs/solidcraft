@@ -1704,6 +1704,24 @@ fn a_copy_turned_about_an_edge_keeps_its_placement_when_the_edge_is_picked_again
     assert_copy_at(&s, &copy, at, "the edge picked again");
 }
 
+/// Edit Feature after the block was made longer, which moves its edge: another placement's edge turns
+/// the copy about that one, and its own about its own.
+#[test]
+fn a_copy_turned_about_an_edge_takes_the_picked_edge_after_the_part_was_edited() {
+    for (picked, edge, x) in [(1, 112, [212.0, 224.0]), (0, 12, [12.0, 24.0])] {
+        let (mut s, _, names) = block_twice_beside_a_post();
+        let copy = copy_about_edge(&mut s, &names[0], &names[0], [10, 0], "180 deg");
+        let block = s.doc.find_feature("Block box").unwrap().id;
+        run(&mut s, "timeline.edit", json!({"feature": block, "set": {"length": 12}}));
+        assert_copy_at(&s, &copy, [[12.0, 24.0], [-6.0, 0.0], [0.0, 4.0]], "the block made longer");
+        let id = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Move { .. })).unwrap().id;
+        let about = json!({"edge": [edge, 0, 2], "body": names[picked]});
+        let params = json!({"bodies": ["Block"], "origin": [edge, 0, 0], "axis": [0, 0, 1], "angle": "180 deg", "about": about, "copy": true});
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.move", "params": params}));
+        assert_copy_at(&s, &copy, [x, [-6.0, 0.0], [0.0, 4.0]], &format!("the edge at {edge} picked"));
+    }
+}
+
 /// Edit Feature with the same edge of another placement: the turn goes about that one. An older copy
 /// keeps, without an `origin`, the line it turns about for when the edge is gone.
 #[test]

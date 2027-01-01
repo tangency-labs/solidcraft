@@ -452,7 +452,7 @@ pub use eval::{PatternArc, PatternGuide, PatternRun, PatternTurn, pattern_guide_
 #[doc(hidden)]
 pub use eval::{SpoiledImports, with_spoiled_imports};
 pub use eval::{ThreadStartAsk, thread_start_in};
-pub use eval::{at_same_placement, move_turn_point, turn_seen_from, turn_seen_still, turn_seen_within};
+pub use eval::{at_same_placement, move_turn_point, stands_where_copied, turn_seen_from, turn_seen_still, turn_seen_within};
 pub use eval::{cable_centreline_now, installation_now, part_frame, solved_shape};
 #[doc(hidden)]
 pub use eval::{cable_part_frame_salt, edge_flange_cut_salt, mirror_torus_salt, refold_cut_salt};

@@ -6633,7 +6633,8 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<(solidcra
 }
 
 /// What the turn of a copy goes with (`turn_seen_from`, #45276). An edit that keeps the bodies and
-/// the edge keeps what was saved, or that none was: the copied part can have moved since.
+/// the edge keeps what was saved, or that none was: the copied part can have moved since. Where the
+/// edge saved is no longer where it was picked, it is found anew while the part is where it was copied.
 fn copy_turn_seen_from(
     s: &Session,
     bodies: &[BodyName],
@@ -6647,14 +6648,17 @@ fn copy_turn_seen_from(
         (GeoRef::Face { name: Some(a), body: of, .. }, GeoRef::Face { name: Some(b), body: on, .. }) => a == b && of == on,
         _ => was == about,
     };
+    let copied_at = solidcraft_doc::mat_mul(&s.active_component_frame(), copy_frames.first()?);
     if let Some(FeatureKind::Move { rotate_about: Some(was), copy_frames: frames, turn_seen_from, .. }) = redefined(s)
         && frames.as_slice() == copy_frames
         && same_edge(was)
-        && (was == about || solidcraft_doc::at_same_placement(&s.doc, &s.model.state(), s.active_component, was, about))
+        && (was == about
+            || solidcraft_doc::at_same_placement(&s.doc, &s.model.state(), s.active_component, was, about).unwrap_or_else(|| {
+                turn_seen_from.is_none() || !solidcraft_doc::stands_where_copied(&s.doc, &s.placed_document(), &s.model.state(), bodies, &copied_at)
+            }))
     {
         return *turn_seen_from;
     }
-    let copied_at = solidcraft_doc::mat_mul(&s.active_component_frame(), copy_frames.first()?);
     let made_in = (s.active_component, s.active_path());
     solidcraft_doc::turn_seen_from(&s.doc, &s.placed_document(), &s.model.state(), (made_in.0, &made_in.1), bodies, &copied_at, about, line)
 }
