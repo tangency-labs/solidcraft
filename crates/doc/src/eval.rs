@@ -1058,6 +1058,50 @@ impl ModelBody {
         out
     }
 
+    /// [`ModelBody::blend_chain`] of each of `picks` (an edge and the point picked on it), in their
+    /// order. The kernel makes the body ready once for them all. Where it refuses one of them, the
+    /// others keep their chains, as when each is asked for alone.
+    pub fn blend_chains(&self, picks: &[(usize, Vec3)]) -> Vec<Vec<usize>> {
+        if self.body.is_mesh() {
+            // No edge of a mesh has a chain: nothing to ask.
+            return picks.iter().map(|(edge, _)| vec![*edge]).collect();
+        }
+        let mut out = Vec::with_capacity(picks.len());
+        for picks in picks.chunks(KERNEL_MAX_PICKS) {
+            self.add_blend_chains(picks, &mut out);
+        }
+        out
+    }
+
+    /// The chains of `picks`, no more than the kernel takes at once, added to `out`. Picks refused
+    /// together are asked for in halves, down to the one refused.
+    fn add_blend_chains(&self, picks: &[(usize, Vec3)], out: &mut Vec<Vec<usize>>) {
+        if let [(edge, at)] = picks {
+            out.push(self.blend_chain(*edge, *at));
+            return;
+        }
+        let groups: Vec<Vec<Vec3>> = picks.iter().map(|(_, at)| vec![*at]).collect();
+        match kernel::tangent_chains(&self.body, &groups) {
+            Ok(chains) if chains.len() == picks.len() => {
+                for ((edge, _), chain) in picks.iter().zip(chains) {
+                    let mut edges = vec![*edge];
+                    for (i, _) in chain {
+                        if !edges.contains(&i) {
+                            edges.push(i);
+                        }
+                    }
+                    out.push(edges);
+                }
+            }
+            _ => {
+                let (first, rest) = picks.split_at(picks.len() / 2);
+                for half in [first, rest].into_iter().filter(|half| !half.is_empty()) {
+                    self.add_blend_chains(half, out);
+                }
+            }
+        }
+    }
+
     /// The display edges' ends where one piece of an edge runs on into the next
     /// ([`kernel::running_on_vertices`]): no vertex to the user, as where a sphere's seam ends on
     /// a slot's rim (#18508). Hover, click, `view.pick`, the vertex markers and an edge's snap
@@ -50953,6 +50997,32 @@ mod chain_tests {
             assert_eq!(crate::appearance::face_index_at(b, *point), Some(*index));
         }
         assert_eq!(tangent_face_chain(b, &[Vec3::new(20.0, 15.0, 20.0); 2]), pts);
+    }
+
+    /// Chains asked for together are those asked for one by one, in the picks' order: every edge of
+    /// a box with two rounded corners, last first, one twice, and picks the kernel refuses among
+    /// them (#46247).
+    #[test]
+    #[cfg(feature = "solidcore")]
+    fn blend_chains_asked_for_together_are_those_asked_for_alone() {
+        let block = kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let round = kernel::fillet(&block, &[Vec3::new(0.0, 0.0, 5.0), Vec3::new(40.0, 0.0, 5.0)], 5.0).unwrap();
+        let b = ModelBody::new("B".into(), round, 1);
+        let mut picks: Vec<(usize, Vec3)> =
+            b.mesh().edges.iter().enumerate().rev().map(|(i, e)| (i, if e.len() == 2 { (e[0] + e[1]) / 2.0 } else { e[e.len() / 2] })).collect();
+        picks.push(picks[1]);
+        let alone = |picks: &[(usize, Vec3)]| -> Vec<Vec<usize>> { picks.iter().map(|(e, at)| b.blend_chain(*e, *at)).collect() };
+        let chains = alone(&picks);
+        assert!(chains.iter().any(|c| c.len() > 2) && chains.iter().any(|c| c.len() == 1), "{chains:?}");
+        assert_eq!(b.blend_chains(&picks), chains);
+        for at in [0, 5, picks.len()] {
+            picks.insert(at, (3, Vec3::new(1e4, 0.0, 0.0)));
+        }
+        picks.insert(2, (4, Vec3::new(f64::NAN, 0.0, 0.0)));
+        let chains = alone(&picks);
+        assert_eq!((chains[0].as_slice(), chains[2].as_slice()), ([3].as_slice(), [4].as_slice()), "a refused pick is its edge alone");
+        assert_eq!(b.blend_chains(&picks), chains);
+        assert!(b.blend_chains(&[]).is_empty());
     }
 
     /// A boss on a stepped plate: the boss's concave side edge at x 20 (z 20…40) runs on in a
