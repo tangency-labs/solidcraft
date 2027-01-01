@@ -43907,23 +43907,26 @@ fn eval_feature_on_any(
             let scope = kernel::fillet_overflow_scope(overflow);
             let (mut again_st, mut again_warning) = (st0.clone(), warning0.clone());
             JOINED_TARGETS.with(|n| n.borrow_mut().clear());
-            let made = eval_feature_kind(
-                doc,
-                vals,
-                f,
-                &mut again_st,
-                &mut again_warning,
-                import_report,
-                repair,
-                heal,
-                prepared_meshes,
-                prepared_import,
-                previous_import,
-                history,
-                sources,
-                Some(&scope),
-                &sides,
-            );
+            let attempt = || {
+                eval_feature_kind(
+                    doc,
+                    vals,
+                    f,
+                    &mut again_st,
+                    &mut again_warning,
+                    import_report,
+                    repair,
+                    heal,
+                    prepared_meshes,
+                    prepared_import,
+                    previous_import,
+                    history,
+                    sources,
+                    Some(&scope),
+                    &sides,
+                )
+            };
+            let made = kernel::held_kernel::instead(attempt, Result::is_ok);
             made.ok().map(|()| (again_st, again_warning))
         };
         // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
@@ -43969,23 +43972,26 @@ fn eval_feature_on_any(
         (*st, *warning) = (st0, warning0);
         kernel::failure::clear();
         let nearest = surface::SeamSides::new(kernel::ShortSides::Nearest);
-        result = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            st,
-            warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &nearest,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                st,
+                warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &nearest,
+            )
+        };
+        result = kernel::held_kernel::instead(attempt, Result::is_ok);
         left_short = short;
     }
     if result.is_ok() {
@@ -44002,23 +44008,26 @@ fn eval_feature_on_any(
         let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
         let slivers = LeftOutSlivers::scope();
         let (mut again_st, mut again_warning) = (st0, warning0);
-        let made = eval_feature_kind(
-            doc,
-            vals,
-            f,
-            &mut again_st,
-            &mut again_warning,
-            import_report,
-            repair,
-            heal,
-            prepared_meshes,
-            prepared_import,
-            previous_import,
-            history,
-            sources,
-            overflow_scope.as_ref(),
-            &sides,
-        );
+        let attempt = || {
+            eval_feature_kind(
+                doc,
+                vals,
+                f,
+                &mut again_st,
+                &mut again_warning,
+                import_report,
+                repair,
+                heal,
+                prepared_meshes,
+                prepared_import,
+                previous_import,
+                history,
+                sources,
+                overflow_scope.as_ref(),
+                &sides,
+            )
+        };
+        let made = kernel::held_kernel::instead(attempt, |made| made.is_ok() && slivers.any());
         if made.is_ok() && slivers.any() {
             *st = again_st;
             *warning = again_warning;
@@ -44057,24 +44066,27 @@ fn eval_feature_on_any(
                 let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
                 let (mut again_st, mut again_warning) = (st0.clone(), warning0);
                 let off_the_edge = RibStepsScope::new(true);
-                let made = eval_feature_kind(
-                    doc,
-                    vals,
-                    f,
-                    &mut again_st,
-                    &mut again_warning,
-                    import_report,
-                    repair,
-                    heal,
-                    prepared_meshes,
-                    prepared_import,
-                    previous_import,
-                    history,
-                    sources,
-                    overflow_scope.as_ref(),
-                    &sides,
-                )
-                .and_then(|()| checked(&again_st));
+                let attempt = || {
+                    eval_feature_kind(
+                        doc,
+                        vals,
+                        f,
+                        &mut again_st,
+                        &mut again_warning,
+                        import_report,
+                        repair,
+                        heal,
+                        prepared_meshes,
+                        prepared_import,
+                        previous_import,
+                        history,
+                        sources,
+                        overflow_scope.as_ref(),
+                        &sides,
+                    )
+                    .and_then(|()| checked(&again_st))
+                };
+                let made = kernel::held_kernel::instead(attempt, Result::is_ok);
                 drop(off_the_edge);
                 match made {
                     Ok(()) => {

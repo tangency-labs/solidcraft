@@ -2349,6 +2349,11 @@ impl<'a> Tried<'a> {
 /// radius found, each size rounded by `rounds`.
 fn fillet_max_why_removing(body: &Body, edges: &[Vec3], radius: f64, hint: Option<f64>, rounds: &Tried<'_>) -> Result<(FitSearch, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
+    // The round before may have been refused because the work was stopped. With no round left to try
+    // the search below would not ask, and find that no size fits.
+    if crate::watch::cancelled() {
+        return Err(search_cancelled());
+    }
     // What each size that built removed, where it did: the search keeps the body alone.
     let removed = std::cell::RefCell::new(Vec::new());
     let blend = |r: f64| -> Result<Body> {
