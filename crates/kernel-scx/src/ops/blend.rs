@@ -31,7 +31,7 @@ use crate::body::ScxBody;
 use crate::call::with_cx;
 use crate::frame::vector;
 use crate::picks;
-use crate::refusal::{fault, not_asked, sorted};
+use crate::refusal::{fault, not_asked, sorted, two_faces_at_most};
 
 const FILLET: &str = "fillet";
 const CHAMFER: &str = "chamfer";
@@ -114,7 +114,11 @@ pub(crate) fn chamfer_sides(
     }
     // An ask's first face has to be one of the two at each of its edges.
     let mut by_face: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
-    for (edge, face) in first_faces(body, picks::edges(CHAMFER, body, edges)?, first)? {
+    let edges = picks::edges(CHAMFER, body, edges)?;
+    for &edge in &edges {
+        two_faces_at_most(CHAMFER, 0, body, edge)?;
+    }
+    for (edge, face) in first_faces(body, edges, first)? {
         by_face.entry(face).or_default().push(edge);
     }
     let asks: Vec<BlendAsk> = by_face
@@ -223,6 +227,9 @@ struct Made {
 
 /// `asks` blended on `body`.
 fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOptions) -> Result<Made, BackendError> {
+    for &edge in asks.iter().flat_map(|a| &a.edges) {
+        two_faces_at_most(what, 0, body, edge)?;
+    }
     let attempt = |opts: &BlendOptions| with_cx(what, &Document::default(), |cx| Ok(scx_blend::blend_with(body.brep(), asks, opts, cx)));
     let several_sizes = asks.iter().any(|a| matches!(a.size, Size::Chamfer(Chamfer::Distances { .. } | Chamfer::DistanceAngle { .. })));
     let refused = |e: &InsertError| refusal::of(what, several_sizes, body, e);

@@ -43,7 +43,6 @@ pub(crate) fn not_asked(what: &str, why: impl Display) -> BackendError {
 ///
 /// # Errors
 /// More than two faces meet there; the error names the place.
-#[cfg_attr(not(test), expect(dead_code, reason = "for the operations that work along an edge"))]
 pub(crate) fn two_faces_at_most(what: &str, operand: usize, body: &ScxBody, edge: EdgeId) -> Result<(), BackendError> {
     let faces: BTreeSet<FaceId> = body.brep().edge(edge).into_iter().flat_map(|e| e.fins()).map(|fin| fin.face).collect();
     if faces.len() <= 2 {
