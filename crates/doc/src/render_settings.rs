@@ -40,6 +40,57 @@ pub struct RenderSetup {
     pub coats: crate::render_coat::CoatBindings,
     #[serde(skip_serializing_if = "solidcraft_render::stage::Stage::is_empty")]
     pub stage: solidcraft_render::stage::Stage,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::render_surface::bounded_sequence::<_, PresentationPose, MAX_POSES>")]
+    pub poses: Vec<PresentationPose>,
+}
+
+pub const MAX_POSES: usize = 128;
+
+/// Rigid world-space adjustment after evaluating motion. Copy zero is the
+/// occurrence itself. Other numbers identify independent presentation copies.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentationPose {
+    pub target: crate::render_surface::RenderBodyTarget,
+    #[serde(default)]
+    pub copy: u16,
+    pub translation_mm: [f64; 3],
+    pub pivot_mm: [f64; 3],
+    pub axis: [f64; 3],
+    pub angle_deg: f64,
+}
+
+impl PresentationPose {
+    pub fn matrix(&self) -> crate::Mat {
+        crate::rigid(self.translation_mm.into(), self.pivot_mm.into(), self.axis.into(), self.angle_deg.to_radians())
+    }
+
+    /// The picked body anchors an entire placed instance. Independent bodies
+    /// in the root have no occurrence, so each uses its own definition.
+    pub fn includes(&self, body: &crate::render_surface::RenderBodyTarget) -> bool {
+        if self.target.occurrence_path.is_empty() { &self.target == body } else { body.occurrence_path.starts_with(&self.target.occurrence_path) }
+    }
+}
+
+pub fn validate_poses(poses: &[PresentationPose]) -> Result<()> {
+    if poses.len() > MAX_POSES {
+        return Err(DocError::Invalid(format!("a shot accepts at most {MAX_POSES} presentation poses")));
+    }
+    for (index, pose) in poses.iter().enumerate() {
+        pose.target.validate()?;
+        if !pose.translation_mm.iter().chain(&pose.pivot_mm).all(|x| x.is_finite() && x.abs() <= 1e9)
+            || !pose.angle_deg.is_finite()
+            || pose.angle_deg.abs() > 360.0
+            || !pose.axis.iter().all(|x| x.is_finite() && x.abs() <= 1.0)
+            || !(1e-12..=3.0).contains(&cad_geom::vector::length_squared(pose.axis))
+        {
+            return Err(DocError::Invalid("invalid presentation translation, pivot, rotation axis or angle".into()));
+        }
+        if poses[..index].iter().any(|other| other.copy == pose.copy && (other.includes(&pose.target) || pose.includes(&other.target))) {
+            return Err(DocError::Invalid("overlapping presentation poses for the same instance and copy".into()));
+        }
+    }
+    Ok(())
 }
 
 /// The CPU request a size check belongs to, so a refusal can name the profile that admits it.
@@ -86,6 +137,7 @@ impl Default for RenderSetup {
             coats: Default::default(),
             surfaces: Default::default(),
             stage: Default::default(),
+            poses: Vec::new(),
         }
     }
 }
@@ -148,6 +200,7 @@ impl RenderSetup {
     }
 
     fn validate_with_limits(&self, limits: RenderLimits, cpu: Option<CpuSize>) -> Result<()> {
+        validate_poses(&self.poses)?;
         self.surfaces.validate()?;
         self.optics.validate()?;
         self.coats.validate()?;
@@ -364,6 +417,34 @@ mod tests {
     use super::*;
     use crate::Document;
     use std::sync::Arc;
+
+    #[test]
+    fn presentation_poses_are_optional_bounded_and_distinguish_occurrences_and_copies() {
+        use serde_json::json;
+        let old: RenderSetup = serde_json::from_value(json!({})).unwrap();
+        assert!(serde_json::to_value(old).unwrap().get("poses").is_none());
+        let row = json!({"target":{"definition":"Cap","feature":5,"component":4,"occurrence_path":[1,2]},
+            "translation_mm":[50,0,0],"pivot_mm":[1,0,0],"axis":[0,0,1],"angle_deg":90});
+        let mut pose: PresentationPose = serde_json::from_value(row.clone()).unwrap();
+        let point = crate::apply_point(&pose.matrix(), Vec3::new(2., 0., 0.));
+        assert_eq!(point, Vec3::new(51., 1., 0.));
+        let mut rows = vec![pose.clone()];
+        pose.target.occurrence_path = vec![1, 3];
+        rows.push(pose.clone());
+        pose.copy = 1;
+        rows.push(pose.clone());
+        validate_poses(&rows).unwrap();
+        pose.target.occurrence_path.push(7);
+        rows.push(pose);
+        assert!(validate_poses(&rows).is_err());
+        for (field, invalid) in [("axis", json!([0, 0, 0])), ("angle_deg", json!(361)), ("translation_mm", json!([0, 0, 1e10]))] {
+            let mut bad = row.clone();
+            bad[field] = invalid;
+            let setup: RenderSetup = serde_json::from_value(json!({"poses":[bad]})).unwrap();
+            assert!(setup.validate().is_err());
+        }
+        assert!(serde_json::from_value::<RenderSetup>(json!({"poses":vec![row; MAX_POSES+1]})).is_err());
+    }
 
     #[test]
     fn saved_light_coordinates_are_admitted_only_when_the_document_can_reopen() {

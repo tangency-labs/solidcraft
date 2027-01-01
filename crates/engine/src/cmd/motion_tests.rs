@@ -1142,6 +1142,67 @@ fn motion_play_preview_shows_a_step_without_changing_the_design() {
     assert!(s.play_preview.is_none() && s.drag_moves().is_empty() && s.undo.len() == undo + 1, "applying a step ends the preview");
 }
 
+#[test]
+fn presentation_poses_keep_the_preview_frame_without_writing_a_key() {
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name":"Push","steps":100,"keys":[{"joint":"Rail","points":[[0,10],[100,-5]]}]}));
+    run(&mut s, "motion.play", json!({"study":"Push","step":50,"preview":true}));
+    let before = s.doc.clone();
+    let moves = s.drag_moves().clone();
+    assert!(!moves.is_empty());
+    let id = occ(&s, "B");
+    let sources = crate::product_scene::pose_sources(&s).unwrap();
+    let target = sources.keys().find(|t| t.occurrence_path == [id]).unwrap();
+    let row = json!({"target":target,"translation_mm":[50,0,0],"pivot_mm":[0,0,0],"axis":[0,0,1],"angle_deg":0});
+    run(&mut s, "render.settings.set", json!({"name":"Still","set":{"poses":[row]}}));
+    assert_eq!(s.drag_moves(), &moves);
+    assert_eq!(s.doc.assembly, before.assembly);
+    let mut capture = crate::product_scene::extract(&s.drawn_copy()).unwrap();
+    assert!((capture.bounds.max.x - 22.5).abs() < 1e-6);
+    crate::product_scene::arrange(&s, &mut capture, &s.doc.render.setups["Still"].poses).unwrap();
+    assert!((capture.bounds.max.x - 72.5).abs() < 1e-6);
+    run(&mut s, "motion.play", json!({"study":"Push","step":75}));
+    assert!(s.play_preview.is_none() && s.drag_moves().is_empty());
+}
+
+#[test]
+fn render_still_uses_the_shown_step_but_an_animation_evaluates_its_own_frame() {
+    use crate::render_preparation::{Kind, finish, prepare};
+    use solidcraft_render::job::{CancelToken, CpuHost};
+
+    let mut s = rail();
+    let host = CpuHost::cooperative();
+    s.set_render_job_host(Some(host.clone())).unwrap();
+    run(&mut s, "motion.study", json!({"name":"Push","steps":100,"keys":[{"joint":"Rail","points":[[0,10],[100,-5]]}]}));
+    run(&mut s, "motion.play", json!({"study":"Push","step":50,"preview":true}));
+    let design = s.doc.clone();
+    let history = (s.revision, s.undo.len(), s.redo.len());
+    // Two 10 mm blocks. The slider's gap halfway through the study is 2.5 mm.
+    let right = |session: &Session| crate::product_scene::extract(session).unwrap().bounds.max.x;
+    assert!((right(&s.drawn_copy()) - 22.5).abs() < 1e-6);
+    let mut frames = Vec::new();
+    s.visit_animation_poses(
+        &json!({"study":"Push"}),
+        3,
+        0..1,
+        || false,
+        |_, frame| {
+            frames.push(right(frame));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(frames.len(), 1);
+    assert!((frames[0] - 30.0).abs() < 1e-6, "frame zero starts at a 10 mm gap");
+    let params = json!({"settings":{"width":16,"height":16}});
+    let prepared = prepare(s.drawn_copy(), Kind::Start, params, CancelToken::default()).unwrap();
+    s.drag_preview = None;
+    assert!(finish(&mut s, prepared).unwrap_err().to_string().contains("render source changed"));
+    assert_eq!(host.admitted_bytes(), 0);
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &design));
+    assert_eq!((s.revision, s.undo.len(), s.redo.len()), history);
+}
+
 /// A part an exploded view shows apart keeps the view's shift in a previewed step, as it does in
 /// an applied one (#25873): B shown 50 mm up is previewed 50 mm up where the step puts it, not
 /// back on the rail, so applying the step moves nothing that was shown.

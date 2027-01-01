@@ -8362,6 +8362,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     crate::render_workspace::active(app).hash(&mut h);
+    crate::render_workspace::poses::hash_picks(app, &mut h);
     pos.x.to_bits().hash(&mut h);
     pos.y.to_bits().hash(&mut h);
     for v in [app.cam.yaw, app.cam.pitch, app.cam.roll, app.cam.distance, app.cam.target.x, app.cam.target.y, app.cam.target.z] {
@@ -8930,7 +8931,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Bodies a Move dialog's earlier types moved are picked where they stand, as the preview
     // draws them: their mesh placed, and their box, moved on by that move.
     let chained = crate::dialogs_move::chained(app);
-    let carry = |b: &solidcraft_engine::doc::ModelBody| chain_of(chained.as_ref(), &b.name);
+    let shot_frames = crate::render_workspace::poses::pick_frames(app);
+    let carry = |b: &solidcraft_engine::doc::ModelBody| {
+        shot_frames.as_ref().and_then(|frames| frames.get(&b.name)).copied().or_else(|| chain_of(chained.as_ref(), &b.name))
+    };
     let placed = |b: &solidcraft_engine::doc::ModelBody| {
         let (m, place) = b.mesh_in_place();
         (m, carry(b).map_or(place, |c| solidcraft_engine::doc::mat_mul(&c, &place)))
@@ -9317,7 +9321,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Bounds retain the state's body order. When no chained Move transform shifts body boxes,
     // query the cached `BodyTree` BVH (which yields matching indices in strictly ascending order,
     // preserving tie-breaking identically to a linear scan).
-    let tree = (use_tree && chained.is_none() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
+    let tree = (use_tree && chained.is_none() && shot_frames.is_none() && bounds.len() == st.bodies.len()).then(|| body_tree(app, &bounds));
     let face_bodies = match &tree {
         Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some()).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),

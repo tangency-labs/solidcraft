@@ -76,6 +76,9 @@ pub(super) fn edit_settings(app: &mut SolveApp, name: &str, patch: Value) -> Res
         let saved = setup(app, name);
         let view = &mut app.render_workspace.view;
         for draft in std::iter::once(&mut view.draft).chain(view.clean_setup.iter_mut()) {
+            if patch.get("poses").is_some() {
+                draft.poses = saved.poses.clone();
+            }
             if patch.get("width").is_some() {
                 draft.width = saved.width;
             }
@@ -249,6 +252,7 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str) {
             }
         }
     });
+    super::poses::controls(app, ui, shot);
     let title = tr!(app, "render.page_camera").to_string();
     ui_kit::section(ui, "render_shot_camera", &title, true, |ui| camera(app, ui, shot));
     let title = tr!(app, "render.shot_lens").to_string();

@@ -39,7 +39,8 @@ impl Prepared {
     }
 }
 
-/// Consumes Session::scratch, not the live window Session. The caller carries its
+/// A still uses [`Session::drawn_copy`] so the worker sees the displayed motion
+/// frame, including the poses inside flexible occurrences. The caller carries its
 /// VFS scope and cancellation token onto its native preparation worker.
 pub fn prepare(snapshot: Session, kind: Kind, params: Value, cancel: CancelToken) -> Result<Prepared> {
     prepare_with_metadata(snapshot, kind, params, cancel, None)
@@ -109,6 +110,8 @@ fn current(source: &Session, session: &Session) -> bool {
         && source.visibility == session.visibility
         && same_moves(&source.pending_moves, &session.pending_moves)
         && same_moves(&source.exploded, &session.exploded)
+        && same_moves(source.drag_moves(), session.drag_moves())
+        && source.pending_poses == session.pending_poses
         && camera_bits(source.camera) == camera_bits(session.camera)
         && camera_bits(source.render_camera) == camera_bits(session.render_camera)
 }

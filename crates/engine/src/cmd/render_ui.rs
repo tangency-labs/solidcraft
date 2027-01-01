@@ -181,11 +181,22 @@ fn divider(_: &mut Session, params: &Value) -> Result<Value> {
 /// the camera rows. Both native passes use the same immutable document.
 pub(crate) fn saved_batch_rows<'a>(
     s: &'a Session,
+    common: Option<&'a Value>,
     cancel: &'a solidcraft_render::job::CancelToken,
 ) -> impl ExactSizeIterator<Item = Result<Value>> + 'a {
     s.doc.render.setups.iter().map(move |(name, setup)| {
         cancel.check().map_err(crate::render_jobs::job_error)?;
         let refusal = |why: &str| bad("render.batch", format!("shot {name}: {why}"));
+        // Shared image settings still use each shot's own arrangement.
+        if let Some(common) = common {
+            let mut row = common.clone();
+            let settings = row.get_mut("settings").and_then(Value::as_object_mut).ok_or_else(|| refusal("missing image settings"))?;
+            settings.remove("poses");
+            if !setup.poses.is_empty() {
+                settings.insert("poses".into(), json!(setup.poses));
+            }
+            return Ok(row);
+        }
         let Some(solidcraft_doc::render_settings::RenderJob::GpuPath { options, .. }) = &setup.job else {
             return Err(refusal("save GPU path settings before rendering this batch"));
         };
@@ -247,11 +258,11 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
 
 fn batch(s: &mut Session, params: &Value) -> Result<Value> {
     let requests = match shared_batch_request(s, params)? {
-        Some(common) => {
+        Some(common) if s.doc.render.setups.values().all(|shot| shot.poses.is_empty()) => {
             let shared = std::sync::Arc::new(common);
             vec![shared; s.doc.render.setups.len()]
         }
-        None => saved_batch_rows(s, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
+        common => saved_batch_rows(s, common.as_ref(), &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
     };
     let shots = s
         .doc
@@ -605,8 +616,8 @@ fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     assert_eq!(common, Some(json!({"settings":original.render.setups["Shot 00"]})));
     assert_eq!(common, shared_batch_request(&s, &json!({"saved_settings":false})).unwrap());
     assert!(shared_batch_request(&s, &json!({"saved_settings":true})).unwrap().is_none());
-    let (first, counts) = batch_payload::count_rows(saved_batch_rows(&s, &token), &token).unwrap();
-    let arena = batch_payload::Payload::from_rows(saved_batch_rows(&s, &token), counts, &token).unwrap();
+    let (first, counts) = batch_payload::count_rows(saved_batch_rows(&s, None, &token), &token).unwrap();
+    let arena = batch_payload::Payload::from_rows(saved_batch_rows(&s, None, &token), counts, &token).unwrap();
     assert_eq!(first, arena.shot(0, &token).unwrap());
     assert_eq!(arena.heap_bytes().unwrap(), counts.bytes().unwrap());
     s.execute("render.settings.set", &json!({"name":"Shot 01","set":{"width":128}})).unwrap();
@@ -616,7 +627,7 @@ fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     assert!(arena.shot(2, &token).is_err());
     token.cancel();
     assert!(arena.shot(1, &token).is_err());
-    assert!(batch_payload::count_rows(saved_batch_rows(&s, &token), &token).is_err());
+    assert!(batch_payload::count_rows(saved_batch_rows(&s, None, &token), &token).is_err());
 }
 
 #[cfg(test)]

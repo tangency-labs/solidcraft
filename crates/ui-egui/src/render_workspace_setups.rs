@@ -714,6 +714,7 @@ pub(super) fn sync_revision(app: &mut SolveApp) {
         draft.optics,
         draft.coats,
         draft.stage,
+        draft.poses,
         raytrace.budget,
         raytrace.environment_importance_sampling,
         raytrace.denoise,

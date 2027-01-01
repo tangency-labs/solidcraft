@@ -338,19 +338,24 @@ impl PlacedMesh {
 
     /// `source` (in the definition's place) moved by this placement.
     pub(super) fn moved(&self, source: &Mesh) -> Mesh {
-        Mesh {
-            positions: source.positions.iter().map(|p| crate::apply_point(&self.transform, *p)).collect(),
-            normals: source.normals.iter().map(|n| crate::apply_vector(&self.transform, *n)).collect(),
-            edges: source.edges.iter().map(|edge| edge.iter().map(|p| crate::apply_point(&self.transform, *p)).collect()).collect(),
-            display_only_edges: source.display_only_edges,
-            triangles: source.triangles.clone(),
-            tri_face: source.tri_face.clone(),
-            edge_faces: source.edge_faces.clone(),
-            seams: source.seams.clone(),
-            smooth_edges: source.smooth_edges.clone(),
-            tangent_edges: source.tangent_edges.clone(),
-            sharp_edges: source.sharp_edges.clone(),
-        }
+        moved_mesh(source, &self.transform)
+    }
+}
+
+/// Move a copy of the display triangles and their edges together, preserving topology.
+pub fn moved_mesh(source: &Mesh, transform: &crate::Mat) -> Mesh {
+    Mesh {
+        positions: source.positions.iter().map(|p| crate::apply_point(transform, *p)).collect(),
+        normals: source.normals.iter().map(|n| crate::apply_vector(transform, *n)).collect(),
+        edges: source.edges.iter().map(|edge| edge.iter().map(|p| crate::apply_point(transform, *p)).collect()).collect(),
+        display_only_edges: source.display_only_edges,
+        triangles: source.triangles.clone(),
+        tri_face: source.tri_face.clone(),
+        edge_faces: source.edge_faces.clone(),
+        seams: source.seams.clone(),
+        smooth_edges: source.smooth_edges.clone(),
+        tangent_edges: source.tangent_edges.clone(),
+        sharp_edges: source.sharp_edges.clone(),
     }
 }
 

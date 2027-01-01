@@ -1897,6 +1897,28 @@ fn an_export_with_model_threads_writes_the_previewed_poses() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn render_still_rechecks_the_flexible_arm_even_when_no_occurrence_moved() {
+    use crate::render_preparation::{Kind, finish, prepare};
+    use solidcraft_render::job::{CancelToken, CpuHost};
+
+    let dir = scratch("render-preview-poses");
+    let (mut s, top, first, _) = two_hinges(&dir);
+    let (_, name) = joint_of(&s, top, first);
+    s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
+    run(&mut s, "motion.study", json!({"name":"Swing","steps":10,"keys":[{"joint":name,"points":[[0,0],[10,90]]}]}));
+    run(&mut s, "motion.play", json!({"study":"Swing","step":10,"preview":true}));
+    let shown = s.drawn_copy();
+    let saved = mm(&[[0, 0, 0, 40, 20, 5], [0, 8, 5, 30, 12, 9]]);
+    let up = mm(&[[0, 0, 0, 40, 20, 5], [-2, 10, 5, 2, 40, 9]]);
+    assert_eq!(boxes(&shown), together(shifted(&up, [0, 0, 50]), shifted(&saved, [0, 100, 50])));
+    assert!(s.drag_moves().is_empty() && s.pending_moves.is_empty());
+    let check = prepare(shown, Kind::Check, json!({"settings":{"width":16,"height":16}}), CancelToken::default()).unwrap();
+    s.pending_poses = None;
+    assert!(finish(&mut s, check).unwrap_err().to_string().contains("render source changed"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `motion.play` with `preview` shows a flexible occurrence's parts the same way: the arm turns
 /// by the copy's poses, which counts as moving, while the design and its history stay. Applying
 /// a step ends the preview's poses with it.

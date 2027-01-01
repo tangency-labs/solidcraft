@@ -207,6 +207,7 @@ struct ProgressiveSceneKey {
     coats: solidcraft_doc::render_coat::CoatBindings,
     saved_aging: solidcraft_doc::render_aging::SavedAgingStack,
     stage: solidcraft_render::stage::Stage,
+    poses: Vec<solidcraft_doc::render_settings::PresentationPose>,
     raytrace_json: Option<Value>,
     render_ptr: usize,
     texture_resources: solidcraft_doc::render_texture_resources::TextureResources,
@@ -223,6 +224,7 @@ impl ProgressiveSceneKey {
             && self.coats == other.coats
             && self.saved_aging == other.saved_aging
             && self.stage == other.stage
+            && self.poses == other.poses
             && self.raytrace_json == other.raytrace_json
             && self.screen_pictures == other.screen_pictures
             && (self.render_ptr == other.render_ptr || self.texture_resources == other.texture_resources)
@@ -1010,6 +1012,7 @@ fn prepare_setup(
     if input.integrator == Integrator::Raster && !settings.stage.is_empty() {
         return Err(bad(command, "passive stages require a raytrace executor"));
     }
+    crate::product_scene::arrange(s, &mut scene, &settings.poses)?;
     super::staging::apply(&mut scene, &settings, command)?;
     let budget = input.raytrace.as_ref().map_or(solidcraft_render::job::CpuBudget::Compact, |o| o.budget);
     if input.integrator == Integrator::Raytrace {
@@ -1343,6 +1346,7 @@ fn prepare_progressive(
         coats: coats.clone(),
         saved_aging: input.aging.clone(),
         stage: settings.stage.clone(),
+        poses: settings.poses.clone(),
         raytrace_json,
         render_ptr: Arc::as_ptr(&s.doc.render) as usize,
         texture_resources: s.doc.render.texture_resources.clone(),
@@ -1394,6 +1398,7 @@ fn prepare_progressive(
         if !input.progressive && (input.samples.is_some() || input.max_depth.is_some() || input.seed.is_some() || settings.exposure_ev != 0.0) {
             return Err(bad(command, "sampling and exposure controls require progressive rendering"));
         }
+        crate::product_scene::arrange(s, &mut scene, &settings.poses)?;
         super::staging::apply(&mut scene, &settings, command)?;
         let aging = super::effects::resolve_aging(s, &scene, &input.aging, command)?;
         (scene, None, aging)
@@ -2267,6 +2272,7 @@ mod capture_cache_tests {
                 coats: Default::default(),
                 saved_aging: Default::default(),
                 stage: Default::default(),
+                poses: Vec::new(),
                 raytrace_json: None,
                 render_ptr: idx as usize,
                 texture_resources: Default::default(),

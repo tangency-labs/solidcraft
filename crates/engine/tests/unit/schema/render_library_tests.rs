@@ -639,7 +639,7 @@ fn the_id_pattern_the_confirmations_and_the_set_cap_are_pinned() {
         ("studio apply", input_schema_for::<StudioApplyParams>()),
     ] {
         let set = property(schema, "set");
-        assert_eq!(set["maxProperties"], json!(15), "{name}");
+        assert_eq!(set["maxProperties"], json!(16), "{name}");
         assert_eq!(set["type"], json!("object"), "{name}");
     }
     // The schema says what the handlers do about them.
