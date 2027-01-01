@@ -2192,6 +2192,37 @@ fn rib_root_fillet_reopens_with_its_radius_and_can_be_cleared() {
     }
 }
 
+/// #36517: a new Rib or Web has its thickness at the sketch. The supporting face is sent only with a
+/// draft, shows again in the edit window, and goes with the draft.
+#[test]
+fn rib_thickness_reference_needs_a_draft_and_reopens() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        assert!(matches!(Dialog::for_command(&h.app, command).unwrap().kind, Kind::Rib { at_support: false, .. }));
+        let given = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "direction": "normal", "draft": "2 deg", "thickness_at": "support"});
+        let made = h.app.run(command, given).unwrap();
+        h.app.edit_feature(made["feature"].as_u64().unwrap());
+        h.frames(4);
+        let sent = |h: &Harness| {
+            let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            commands.last().unwrap().1["params"].get("thickness_at").cloned()
+        };
+        assert_eq!(sent(&h), Some(json!("support")));
+        let choice = |h: &mut Harness, support: bool, angle: &str| {
+            let Kind::Rib { at_support, draft, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("a rib or web") };
+            (*at_support, *draft) = (support, angle.into());
+        };
+        choice(&mut h, false, "2 deg");
+        assert_eq!(sent(&h), None);
+        choice(&mut h, true, "");
+        assert_eq!(sent(&h), None);
+    }
+}
+
 /// A wall kept as a body of its own has no root on the part: the radius typed before is not sent.
 #[test]
 fn rib_root_fillet_is_left_out_for_a_new_body() {
@@ -3252,6 +3283,7 @@ fn the_loft_dialog_widens_its_label_column_for_the_current_language() {
 #[test]
 fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
     for command in [
+        "weld.part.place",
         "contact.create",
         "motion.study",
         "explode.create",
@@ -3287,6 +3319,7 @@ fn remaining_dialogs_keep_kit_chrome_and_cancel_restores_preview() {
 #[test]
 fn top_dialog_buttons_keep_every_cards_states_handles_and_close() {
     for command in [
+        "weld.part.place",
         "solid.revolve",
         "solid.shell",
         "solid.box",
@@ -4940,6 +4973,63 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
     assert_eq!(focus_ids[0], focus_ids[2]);
     let Kind::PatternRect { spacing, spacing2, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected a rectangular pattern") };
     assert_eq!((spacing.as_str(), spacing2.as_str()), ("41 mm", "29 mm"));
+}
+
+/// w531: a coloured pick box low in a dense form (the Weld panel's), with next to no room left under it:
+/// the box whole in its row, its three rows all in view, the colour bars beside their text. A row is 28 and
+/// takes the spacing of 8 twice, so the third ends 2 x 44 + 28 = 116 under the first's top (it showed 64).
+#[test]
+fn coloured_pick_box_and_list_are_whole_low_in_a_dense_form_w531() {
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickColour, PickList, PickOutcome};
+    let h = Harness::new();
+    let label = |index: usize| format!("Face {index}");
+    let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut outcome = PickOutcome::default();
+        let pick = GeometryPick {
+            label: "Faces",
+            prompt: "Selected",
+            help: "",
+            active: false,
+            filled: true,
+            available: true,
+            clearable: true,
+            expanded: None,
+            chain: None,
+            listed: Some(PickList {
+                count: 3,
+                label: &label,
+                detail: None,
+                tone: None,
+                missing: 0,
+                lit: None,
+                turn: None,
+                flip: false,
+                rows: Some(4),
+            }),
+            colour: Some(PickColour::FirstAxis),
+        };
+        let room = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(300.0, 60.0));
+        let mut form = crate::tool_form::groups::region(ui, room, "dense");
+        crate::tool_form::render(&mut form, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
+    });
+    output.textures_delta.clear();
+    let at = |key: &str| scenario::rect_of(key).unwrap_or_else(|| panic!("{key} is shown"));
+    let (row, field) = (at("dialog:control:Faces"), at("dialog:field:Faces"));
+    assert!(row.expand(0.5).contains_rect(field), "the box {field:?} is cut by its row {row:?}");
+    let (first, third, view) = (at("dialog:list:Faces:0"), at("dialog:list:Faces:2"), at("dialog:list_view:Faces"));
+    assert!((third.bottom() - first.top() - 116.0).abs() < 0.5, "{first:?} {third:?}");
+    assert!(third.bottom() <= view.bottom() + 0.5, "the third row {third:?} is cut by the list {view:?}");
+    let ink = solidcraft_theme::Tokens::get().principal_axis_1;
+    let bars: Vec<egui::Rect> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Rect(bar) if bar.fill == ink => Some(bar.rect),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bars.len(), 4, "the box's and one for each row");
+    assert!(bars.iter().skip(1).all(|bar| bar.right() < first.left()), "over the first letter of {first:?}: {bars:?}");
 }
 
 #[test]
@@ -6964,6 +7054,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
+        Purpose::PlaneOrCylinder => Some(selection::PLANES | selection::FACES),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -7008,6 +7099,8 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "solid.sweep: Direction",
             "surface.ruled: Direction",
             "surface.sweep: Direction",
+            "weld.part.library: ui.weld_part.direction",
+            "weld.part.place: ui.weld_part.direction",
         ],
         "the fields for a direction"
     );
@@ -7023,7 +7116,6 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "construct.plane.midplane: Second plane",
             "construct.plane.offset: Plane",
             "construct.plane.perpendicular: Plane",
-            "construct.plane.tangent: Reference plane",
             "construct.point.edge_plane: Plane",
             "construct.point.three_planes: First plane",
             "construct.point.three_planes: Second plane",

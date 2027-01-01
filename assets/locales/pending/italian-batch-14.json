@@ -1337,7 +1337,7 @@
     "help.surface.offset_curve": "Aggiunge allo schizzo attivo una curva 3D a una distanza da uno spigolo di una faccia, o da una curva che vi giace, misurata lungo la faccia. Usalo per linee di rifilatura a una distanza fissa da uno spigolo.",
     "help.view.browser": "Mostra o nasconde il pannello ad albero della Struttura, con i componenti, i corpi e gli schizzi del progetto. Usalo per riportare la Struttura dopo averla chiusa dal suo menu.",
     "help.view.parts_library": "Mostra o nasconde la libreria delle parti. Trascina una parte salvata dalla sua cartella nel progetto.",
-    "help.weld.create": "Aggiunge un simbolo di saldatura con le sue dimensioni e impostazioni di fabbricazione. Usalo per tenere le istruzioni di saldatura insieme al progetto.",
+    "help.weld.create": "Crea un cordone di saldatura sul giunto scelto, con il suo simbolo di saldatura. Imposta tipo, dimensione e procedimento nel pannello.",
     "hole.clearance_tip": "Foro passante ISO 273 per {size}, accoppiamento {fit}: {diameter} mm. Digita un altro diametro per usarlo al suo posto.",
     "hole.no_head": "{standard} non ha una testa per {size}.",
     "hole.remember_last": "Ricorda le impostazioni dell'ultimo foro",

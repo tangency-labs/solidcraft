@@ -170,7 +170,8 @@ use crate::EntityRef;
 
 use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
-    crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
+    crossing_inside_coincident_pair, missing_strip_edges, seam_strip_contacts, strip_contacts,
+    Matched,
 };
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::{
@@ -1812,6 +1813,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // proto topology of theirs yet), so that the contacts a rule declares from them are
         // known before the first of their proto vertices is made.
         let mut intersections = Vec::new();
+        // the pairs whose crossing lies inside a coincident pair of their faces
+        let mut dropped_crossings: Vec<(O, O)> = Vec::new();
         // Not upstream: each face's edge piece boxes and control net span boxes, made the
         // first time a pair asks (`chords_apart`, `spans_apart`).
         let mut edge_pieces: std::collections::BTreeMap<O, Option<EdgePieces>> =
@@ -1997,6 +2000,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // whose crossing lies inside a coincident pair of their faces make no curve,
                 // no edge definition and no vertex definitions for it
                 if !are_coincident && crossing_inside_coincident_pair(k, brep, f1, f2)? {
+                    dropped_crossings.push((f1, f2));
                     continue;
                 }
 
@@ -2093,6 +2097,21 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // whose UV piece is certified outside E's trim on the face right before E's vertex V,
         // unsupported by E's other faces Z or any other event at its free end, is no edge.
         drop_grazing_edge_spurs(k, brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcraft#43110): the edges of a strip whose crossing was
+        // dropped above, where the curves of the faces beside it stop short of them (module docs
+        // of `coincident_strip`).
+        deleted.extend(missing_strip_edges(
+            k,
+            brep,
+            &dropped_crossings,
+            Matched {
+                corners: &self.vertices_on_edges,
+                edges: &self.coincident_line_edges,
+            },
+            &mut intersections,
+            approx_tol,
+        )?);
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.

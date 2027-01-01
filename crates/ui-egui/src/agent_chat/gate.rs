@@ -267,9 +267,11 @@ fn reads_only(id: &str) -> bool {
                 | "drawing.dimension.compare"
                 | "library.entry.status"
                 | "library.entry.picks"
+                | "mesh.check"
                 | "motion.load_case"
                 | "motion.motor_check"
                 | "canvas.check_dimensions"
+                | "scan.mesh_source"
                 | "view.camera"
                 | "tolerance.study.evaluate"
                 | "tolerance.study.simulate"
@@ -520,6 +522,7 @@ fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved:
     let file_command = id.starts_with("file.")
         || id.starts_with("doc.")
         || matches!(id, "render.export" | "render.start" | "document.close")
+        || matches!(id, "weld.library.set" | "weld.library.delete" | "weld.library.import")
         || crate::library_places::writes(id);
     // The question says which program a send to a slicer would start.
     // An app is named by its `target`: the user added it, and the question says which one starts.
@@ -1183,6 +1186,15 @@ mod tests {
         // A hostile name is shown without its control characters and cut at 200 characters.
         let Verdict::Ask(question) = exec("library.create", json!({"place": "/srv/lib", "name": long})) else { panic!("a write asks") };
         assert_eq!(question, format!("library.create: /srv/lib, Steel{}", "x".repeat(195)));
+        // The user's weld library: no undo brings an entry back.
+        for (id, p) in [
+            ("weld.library.set", json!({"procedure": {"number": "WPS-017"}})),
+            ("weld.library.delete", json!({"procedure": "WPS-017"})),
+            ("weld.library.import", json!({"text": "{}"})),
+        ] {
+            assert_eq!(exec(id, p), Verdict::Ask(id.into()));
+        }
+        assert_eq!(exec("weld.library.list", json!({})), Verdict::Run { change: false });
         // Nothing named: the command alone, as before.
         assert_eq!(exec("library.entry.remove", json!({})), Verdict::Ask("library.entry.remove".into()));
         assert_eq!(exec("library.entry.list", json!({"library": "user.shop"})), Verdict::Run { change: false });
@@ -1464,6 +1476,7 @@ mod tests {
             "tab.window.set_options",
             "ui.appBarCustomize",
             "ui.assistant",
+            "ui.dialog_apply",
             "ui.dialog_ok",
             "ui.palette",
             "ui.toggle_visibility",

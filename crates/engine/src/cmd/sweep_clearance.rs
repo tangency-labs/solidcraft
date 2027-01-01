@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
     .contract(&CONTRACT)
     .output(output_schema_for::<SweepClearance>)
     .params(
-        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; exactly one of direction and joint); \
+        "occurrence: id|name (the occurrence that moves); direction?: [x,y,z] (a pure translation: from, to and step are distances along it in mm, from where the occurrence is) or joint?: id|name (drive that joint instead: from, to and step are values of its first coordinate, as joint.drive takes them, degrees or mm; refused with the reason joint.drive gives when the joint can move nothing; exactly one of direction and joint); \
          from: number; to: number; step: number above 0 (the positions tried are from, from ± step, … and to; at most 1000); \
          bodies?: [bodies of the occurrence, or occurrences inside it] (the moving bodies checked; the rest of it moves with them and is not checked; default: all of them); against?: [bodies or occurrences] (default: every other body); clearance?: mm (default 0: a pair is in contact when it overlaps; with a clearance, also when closer than it); \
          contact_tolerance?: above 0 (refine each pair's first contact by bisection between the last clear position and the first in contact until the interval is no longer than this); \
@@ -105,8 +105,8 @@ fn design_parts(doc: &Document) -> usize {
 enum Motion {
     /// Along a unit direction.
     Slide { occurrence: u64, direction: Vec3 },
-    /// By driving a joint.
-    Joint { id: u64 },
+    /// By driving a joint (with the sweep step in degrees or mm for probing coincident poses).
+    Joint { id: u64, step: f64 },
 }
 
 /// A copy of the design with the occurrence at position `x` of its travel.
@@ -130,7 +130,7 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
                 }
             }
         }
-        Motion::Joint { id } => {
+        Motion::Joint { id, step } => {
             // Contact sets would stop the drive short of the position asked for.
             t.doc_mut().assembly.contact_enabled = false;
             let r = t.execute("joint.drive", &json!({"joint": id, "value": x, "quiet": true}))?;
@@ -141,6 +141,22 @@ fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> 
             }
             if r.get("stopped_by_loop").is_some_and(Value::is_object) {
                 return Err(bad(CMD, format!("the joint cannot be driven to {x}: a closed loop stops it")));
+            }
+            // A joint that can move nothing (its chain joined to nothing grounded, suppressed, both
+            // sides grounded, its origins lost) leaves the parts where they are: measured, every
+            // position would read as clear as the design is.
+            if let Some(why) = r.get("reason").and_then(Value::as_str) {
+                return Err(bad(CMD, format!("the joint cannot be driven to {x}: {why}")));
+            }
+            // Nor is a position reached when nothing moved toward it and no reason is given (motion
+            // links between chains joined to nothing grounded). A position that lands back at the
+            // start (such as a full turn through a motion link) is real if probing further moves a part.
+            if r.get("moved").and_then(Value::as_bool) == Some(false) {
+                let angle = s.doc.assembly.joints.iter().find(|j| j.id == *id).is_some_and(|j| j.kind.is_angle(0));
+                let (from_v, step_v) = if angle { (x.to_radians(), step.to_radians()) } else { (x, *step) };
+                if !super::motion::drive_can_move_anything(s, *id, 0, from_v, step_v, false) {
+                    return Err(bad(CMD, format!("the joint cannot be driven to {x}: driving it moves nothing")));
+                }
             }
         }
     }
@@ -571,7 +587,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             let direction = solidcraft_doc::unit_direction(direction).ok_or_else(|| bad(CMD, "`direction` must not be zero"))?;
             Motion::Slide { occurrence, direction }
         }
-        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)? },
+        (false, true) => Motion::Joint { id: super::joints::joint_id(s, p.get("joint"), CMD)?, step },
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 
@@ -1027,7 +1043,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         sampling: format!(
             "Measured only at the {} positions tried, at most {step} {} apart: a closer pass between two positions is not ruled out.",
             positions.len(),
-            if matches!(&motion, Motion::Joint { id } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
+            if matches!(&motion, Motion::Joint { id, .. } if s.doc.assembly.joints.iter().any(|j| j.id == *id && j.kind.is_angle(0))) {
                 "degrees"
             } else {
                 "mm"

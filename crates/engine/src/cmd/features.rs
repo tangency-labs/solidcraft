@@ -2043,6 +2043,14 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.exact_box_pick = false;
         f.profile_frame = profile_frame;
     }
+    // Made before the history marker, it would stay where a plane on a face that comes after the
+    // marker was saved, not follow the plane. An edit checks its own (`edit::refuse_later_face_plane`).
+    if s.redefining.is_none()
+        && let Some(f) = s.doc.feature(id)
+        && let Some(plane) = s.doc.later_face_plane(f.kind.referenced_features(), id)
+    {
+        return Err(EngineError::Other(format!("{plane} is after the history marker: roll the history forward past it first")));
+    }
     s.doc_mut().name_feature_inputs(id);
     let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
@@ -2075,6 +2083,12 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         let mut taken: Vec<String> = names.iter().filter(|n| n.is_empty() || !numbered(n)).cloned().collect();
         for n in names.iter_mut().filter(|n| !n.is_empty() && numbered(n)) {
             let free = solidcraft_doc::copy_name(n, |c| later.contains(c) || state.body(c).is_some() || taken.iter().any(|t| t == c));
+            if free.chars().count() > super::browser::MAX_BODY_NAME {
+                return Err(EngineError::Other(format!(
+                    "body name `{n}` is kept for another body of the history, and with a number it is longer than {} characters; choose a shorter name",
+                    super::browser::MAX_BODY_NAME
+                )));
+            }
             if gone.contains(n) {
                 renumbered
                     .push(format!("`{n}` still keeps the material or other settings of a body that is gone, so the new body is called `{free}`"));
@@ -8803,7 +8817,7 @@ impl Session {
 type BodyFrameEntry = (String, String, u64, Vec<u64>, solidcraft_doc::Mat);
 
 /// Attach a command-level warning to a feature reply without overwriting an evaluator warning.
-fn append_reply_warning(reply: &mut Value, note: &str) {
+pub(crate) fn append_reply_warning(reply: &mut Value, note: &str) {
     let Some(obj) = reply.as_object_mut() else { return };
     match obj.get("warning").and_then(Value::as_str) {
         Some(existing) if !existing.is_empty() => {

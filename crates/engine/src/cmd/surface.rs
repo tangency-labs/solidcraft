@@ -2901,6 +2901,50 @@ mod tests {
         assert!((area(&cold, "A") - got).abs() < 1e-6);
     }
 
+    /// SolidCraft #44305: Surface Fillet between a leaning flat sheet and a 5 mm trough near the
+    /// largest radius that fits must decrease smoothly in area across `0.885..=0.920 mm`, without
+    /// jumping at radii where the rational spine subdivides a segment to unfold its control net.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn surface_fillet_near_largest_radius_changes_smoothly_across_radii() {
+        let mut prev_area = f64::INFINITY;
+        let mut prev_step: Option<f64> = None;
+        for r in [0.885, 0.890, 0.895, 0.900, 0.905, 0.910, 0.915, 0.920] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "S1", "plane": {"origin": [0, 8, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+            run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [0.0, -5.0], "sweep": 90, "id": "arc1"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S1", "curves": ["arc1"], "distance": 6, "body_name": "Trough"}));
+            run(
+                &mut s,
+                "sketch.create",
+                json!({"name": "SS", "plane": {"origin": [0, 2, -1], "x_dir": [1, 0, 0], "y_dir": [0, 0.9486832980505138, -0.31622776601683794]}}),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [[0, 0], [5.498979485566355, 0], [4.6, 6.324555320336759], [0, 6.324555320336759]], "closed": true}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SS", "body_name": "Sheet"}));
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "Sheet", "point": [1.0, 5.0, -2.0]}, "b": {"body": "Trough", "point": [1, 5, -4.898979485566356]}, "radius": r, "extend": true}),
+            );
+            let got = area(&s, "Sheet");
+            if prev_area.is_finite() {
+                let step = prev_area - got;
+                assert!(step > 0.05 && step < 0.08, "r={r:.3}: non-smooth area step {step:.4} (prev={prev_area:.4}, got={got:.4})");
+                if let Some(ps) = prev_step {
+                    assert!((step - ps).abs() < 0.01, "r={r:.3}: second difference jump {step:.4} vs {ps:.4}");
+                }
+                prev_step = Some(step);
+            }
+            prev_area = got;
+        }
+    }
+
     /// Surface Fillet with a hold line (#30367): the sheets of
     /// `surface_fillet_rounds_the_seam_of_two_crossing_sheets` (A in XY, B in XZ, kept at y > 0 and
     /// z > 0), the round held to the line y = 2 + (x + 10) / 10 on A, drawn from x = -10 to 10. A
@@ -9688,6 +9732,38 @@ mod tests {
             assert!((order_results[0].0 - order_results[1].0).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
             assert!((order_results[0].1 - order_results[1].1).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
         }
+    }
+
+    /// The pieces are in the order of the numbers in their names: a hole made by feature 12 before the
+    /// Unstitch puts its two faces after the box's six (feature 1), not before them, so Body1 to Body6
+    /// stay the faces they were and the Thicken of Body1, a 30 x 20 mm side by 1 mm, stays 600 mm³.
+    #[test]
+    fn a_hole_added_before_an_unstitch_leaves_the_pieces_in_place_past_ten_features() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20, "body_name": "P", "name": "Base"}));
+        run(&mut s, "surface.unstitch", json!({"body": "P"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body1"], "thickness": 1, "body_name": "T"}));
+        for i in 0..8 {
+            let far =
+                json!({"corner": [100 + 20 * i, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": format!("Far{i}")});
+            run(&mut s, "solid.box", far);
+        }
+        let places = |s: &Session| -> Vec<[f64; 6]> {
+            let st = s.world_state().unwrap();
+            let of = |k: usize| st.body(&format!("Body{k}")).unwrap().body.exact_bounds().unwrap();
+            (1..=6).map(of).map(|b| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]).collect()
+        };
+        let before = places(&s);
+        run(&mut s, "timeline.rollback", json!({"feature": "Base"}));
+        let hole = json!({"base": [10, 10, 15], "radius": 2, "height": 10, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"], "name": "Hole"});
+        run(&mut s, "solid.cylinder", hole);
+        assert!(s.doc.features.iter().any(|f| f.name == "Hole" && f.id == 12), "the hole is feature 12");
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        for (k, (was, now)) in before.iter().zip(places(&s)).enumerate() {
+            assert!(was.iter().zip(now).all(|(a, b)| (a - b).abs() < 1e-6), "Body{}: {was:?}, now {now:?}", k + 1);
+        }
+        let thick = solidcraft_kernel::measure(&s.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
+        assert!((thick - 600.0).abs() < 1e-6, "{thick}");
     }
 
     /// #42831: opening a design saved before deterministic Unstitch ordering whose saved `Body1`
