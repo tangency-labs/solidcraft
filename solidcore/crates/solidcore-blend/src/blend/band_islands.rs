@@ -93,16 +93,16 @@ pub fn chamfer_radius(k: &Kernel, b: &mut Brep, e: EdgeId, size: &ChamferSize) -
         ChamferSize::Distances([first, second]) => first.max(second),
         // the law of sines in the section, the faces `pi - wedge` apart inside the body
         ChamferSize::DistanceAngle { distance, angle } => {
-            let third = crate::math::det::sin(wedge - angle);
+            let third = det::sin(wedge - angle);
             if third > 0.0 {
-                distance.max(distance * crate::math::det::sin(angle) / third)
+                distance.max(distance * det::sin(angle) / third)
             } else {
                 distance
             }
         }
-        ChamferSize::Chord(chord) => chord / (2.0 * crate::math::det::cos(half)),
+        ChamferSize::Chord(chord) => chord / (2.0 * det::cos(half)),
     };
-    Ok(setback / crate::math::det::tan(half))
+    Ok(setback / det::tan(half))
 }
 
 /// [`chord_radius`] between faces whose outward normals are `wedge` apart.
