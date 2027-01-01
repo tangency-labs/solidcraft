@@ -2043,9 +2043,9 @@ pub fn dialog_open(app: &SolveApp) -> bool {
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
 /// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
-/// alone edits. It goes into the live settings and, while Preferences is open, into what its
-/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
-/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// alone edits, or the layout Save As Mesh remembers for its next file. It goes into the live
+/// settings and, while Preferences is open, into what its Cancel puts back as well: Cancel keeps it
+/// and a save while the dialog is open writes it, while an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
 /// the one of them a policy can recommend, goes through [`remember_send_slicer`].
 pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
     set(&mut app.preferences);
@@ -9049,6 +9049,7 @@ mod tests {
             ("ui_font", json!("test font"), PAGE_APPEARANCE),
             ("layout", json!("compact"), PAGE_LAYOUT),
             ("live_panel_drag_preview", json!(false), PAGE_LAYOUT),
+            ("drawing_dimension_card", json!(true), PAGE_LAYOUT),
             ("ribbon_labels", json!(false), PAGE_LAYOUT),
             ("persistent_ribbon_pressed", json!(false), PAGE_LAYOUT),
             ("viewport_analysis_status", json!(false), PAGE_GRAPHICS),

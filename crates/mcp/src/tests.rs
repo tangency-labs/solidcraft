@@ -1069,6 +1069,12 @@ fn export_tool_lays_bodies_on_their_print_faces() {
     let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": {"path": at("laid.3mf"), "lay_on_print_faces": true}}]}));
     assert_eq!(r["completed"], 1, "{r}");
     assert_eq!(r["results"][0]["print_faces"], json!(["Block"]), "a batch step lays it too: {r}");
+    // `side_by_side` goes the same two ways (#36380), and lays the body on its print face too.
+    let apart = json!({"path": at("apart.stl"), "side_by_side": true});
+    let r = tool(&mut s, "export", apart.clone());
+    assert_eq!((&r["print_faces"], &r["side_by_side"]["parts"]), (&json!(["Block"]), &json!(1)), "{r}");
+    let r = tool(&mut s, "batch", json!({"commands": [{"command": "export", "params": apart}]}));
+    assert_eq!(r["results"][0]["side_by_side"]["parts"], 1, "{r}");
     // Without it the body is written as it lies, as before.
     let r = tool(&mut s, "export", json!({"path": at("as-is.stl")}));
     assert!(r.get("print_faces").is_none_or(|p| p.as_array().is_some_and(Vec::is_empty)), "{r}");
@@ -3114,6 +3120,26 @@ fn batch_report_sees_holes_moved_apart_symmetrically() {
     assert!(changed.get("volume_mm3").is_none() && changed.get("center_of_mass").is_none(), "{report}");
     let iyy = |k: &str| changed["inertia_g_mm2"][k][1][1].as_f64().unwrap();
     assert!(iyy("after") < iyy("before"), "the holes moved out: {report}");
+}
+
+/// The same symmetric edit with `delta`: the body is listed for its inertia alone. A step that
+/// rebuilds it where it was lists nothing.
+#[test]
+fn execute_delta_sees_holes_moved_apart_symmetrically() {
+    let mut s = server();
+    tool(&mut s, "set_parameter", json!({"name": "s", "value": "20 mm"}));
+    let hole = |x: &str| json!({"command": "solid.hole", "params": {"position": [x, "15 mm", "10 mm"], "diameter": 5, "depth": 10}});
+    let box_ = json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}});
+    tool(&mut s, "batch", json!({"commands": [box_, hole("20 mm - s / 2"), hole("20 mm + s / 2")]}));
+    let mut widen = |to: &str| {
+        let params = json!({"name": "s", "expression": to});
+        tool(&mut s, "execute", json!({"command": "parameters.change", "params": params, "delta": true}))
+    };
+    let r = widen("26 mm");
+    let changed = &r["delta"]["bodies"]["changed"];
+    assert_eq!(changed, &json!([{"name": "Body1", "inertia_changed": true}]), "{r}");
+    let r = widen("13 mm * 2");
+    assert_eq!(r["delta"]["bodies"]["changed"], json!([]), "{r}");
 }
 
 /// Step mode: `delta` says what one command did. A 40 x 30 x 10 box is one new body of

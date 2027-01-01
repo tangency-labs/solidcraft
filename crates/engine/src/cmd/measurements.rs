@@ -604,6 +604,7 @@ impl Session {
             | Sel::ExternalSketchCurve { .. }
             | Sel::ExternalSketchPoint { .. }
             | Sel::SketchConstraint { .. }
+            | Sel::SketchPattern { .. }
             | Sel::Profile { .. } => Some(NotKept::Sketch),
             Sel::Plane { .. }
             | Sel::ConstructionPoint { .. }

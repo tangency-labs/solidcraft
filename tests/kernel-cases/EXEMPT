@@ -134,6 +134,7 @@ config.rebuild_all                configuration rebuild bookkeeping; tested in c
 config.update_from_design         configuration table bookkeeping; tested in crates/engine/src/cmd/config.rs
 construct.axis                    builds with the first construct.axis.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.plane                   builds with the first construct.plane.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
+construct.plane.best_fit          the plane nearest points: tested in solidcore/crates/solidcore-kernel/src/geom/datum/tests.rs and crates/engine/tests/unit/construct_tests.rs
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.point.average           the point at the average of two or more points: tested in crates/engine/tests/unit/construct_tests.rs
@@ -322,6 +323,7 @@ file.gpg_keys                     GnuPG key listing: tested in crates/engine/src
 file.import                       opens a file through an importer plugin: tested in crates/engine/src/plugin/tests.rs
 file.import_cache_clear           clears a cache of imported files
 file.insert_gerber                board import, tested in crates/engine/src/cmd/board_import_tests.rs
+file.list                        lists a folder's entries inside allowed paths: tested in crates/engine/src/cmd/file_library.rs and crates/engine/src/plugin/tests.rs
 file.locks                        lists a folder's design lock files and deletes the stale ones: tested in crates/engine/tests/unit/schema/file_locks_tests.rs
 file.move                        file operations: tested in crates/engine/src/cmd/file_library.rs tests
 file.open_in_easyprint            hands the file to another program
@@ -574,6 +576,7 @@ plugin.inspect                    plugins: a package's manifest and entries, no 
 plugin.install                    plugins: unpacks a plugin .zip into the plugins folder, no geometry; crates/engine/src/plugin/tests.rs
 plugin.last_failure               plugins: the calling plugin's last failed run, no geometry; crates/engine/src/plugin/tests.rs
 plugin.list                       plugins: the installed plugins and their declared inputs; crates/engine/src/plugin/tests.rs
+plugin.own_grants                 plugins: the calling plugin's own approvals, folder names only, no geometry; crates/engine/src/plugin/tests.rs
 plugin.precompile                 plugins: compiles an installed plugin into the compile cache, no geometry; crates/craft-plugin-wasm/src/native/tests.rs
 plugin.preview                    plugins: whether the plugin run under way is a dialog's live preview, no geometry; crates/engine/src/plugin/tests.rs
 plugin.remove                     plugins: removes an installed plugin and its grants, no geometry; crates/engine/src/plugin/tests.rs
@@ -583,6 +586,7 @@ plugin.screen                     plugins: marks the face a live screen is drawn
 plugin.screen_run                 plugins: starts, pauses or stops a live screen in the app, no geometry; crates/ui-egui/src/plugin_screens.rs tests
 plugin.screens                    plugins: lists live screens and whether their faces are still there, no geometry; crates/engine/src/plugin/tests.rs
 plugin.tools                      plugins: lists installed plugin entries as tools for agents, no geometry; crates/engine/src/plugin/tests.rs
+plugin.undo_own                   plugins: undoes the calling plugin's own newest step, no geometry; crates/engine/src/plugin/tests.rs
 pointcloud.delete                 point clouds: points drawn, never a body
 pointcloud.deviation              point clouds: reads distances, changes nothing; tested in crates/engine/src/cmd/point_cloud_deviation.rs
 pointcloud.edit                   point clouds: points drawn, never a body
@@ -674,10 +678,12 @@ select.filter                     the selection
 select.invert                     the selection
 select.mode                       the selection: engine cmd/edit_tests.rs, ui-egui selection_mode_tests.rs
 select.parallel_edges             the selection; crates/engine/src/cmd/edit_tests.rs
+select.region                     the selection; crates/engine/src/cmd/edit_tests.rs::select_region_takes_the_inside_or_the_outside_of_a_shell
 select.same_look                  the selection
 select.same_surface               the selection; crates/engine/src/cmd/edit_tests.rs
 select.set                        the selection
 select.sharp_edges                the selection; crates/engine/src/cmd/edit_tests.rs
+select.tangent_faces              the selection; crates/engine/src/cmd/edit_tests.rs::select_tangent_faces_runs_round_rounded_walls_and_stops_at_sharp_edges
 selection.delete                  deletes what is selected through the commands that own each kind
 selection.get                     reads the selection, read only; crates/engine/src/cmd/edit_tests.rs
 settings.profile.apply            settings profiles: preferences saved, applied and shared
