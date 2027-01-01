@@ -96,7 +96,8 @@ pub struct Ring {
 pub struct RimEndCut {
     /// Dimensions measured from the corner of the box.
     pub size: [f64; 3],
-    /// The box's frame, a row-vector matrix: across, along the axis, into the cut, and corner.
+    /// The box's frame, a row-vector matrix with axes across, along the cylinder axis, and into
+    /// the cut, followed by its corner.
     pub frame: [[f64; 4]; 4],
 }
 
@@ -311,19 +312,34 @@ impl RimRound {
     /// The part of the uncut ring to reserve is between two sections. Each section contains
     /// the vertical through an unpicked end and the chord of the ball tangent to the wall and
     /// the slanted plane there. The direction of that chord is the difference of the normals.
+    /// The boolean says whether the sections enclose a reflex sector about their common axis.
     #[must_use]
-    pub fn unpicked_cuts(&self, distance: f64) -> Option<[RimEndCut; 2]> {
+    pub fn unpicked_cuts(&self, distance: f64) -> Option<([RimEndCut; 2], bool)> {
         let [start, end] = self.unpicked?;
         let up = self.axis.dot(self.normal);
-        let span = 8.0 * (self.radius + distance) / up;
-        let cut = |p: Point3, direction: f64| {
+        let lean = self.normal - self.axis * up;
+        let chord = |p: Point3| {
             let radial = p - self.centre;
-            let radial = (radial - self.axis * radial.dot(self.axis)) / self.radius;
-            let x = (radial - self.normal + self.axis * up).unitize().ok()? * direction;
+            (radial - self.axis * radial.dot(self.axis)) / self.radius - lean
+        };
+        let a = chord(start).unitize().ok()?;
+        let z = chord(end).unitize().ok()?;
+        // All projected chords point towards centre + radius * lean, inside the circle. Their
+        // directions turn once round in the same sense as the rim. A short arc about the cylinder
+        // axis can still turn through more than half a turn about that inner point.
+        let turn = self.axis.dot(a.cross(z));
+        if turn.abs() <= SAME_DIRECTION {
+            return None;
+        }
+        // A cylinder diameter bounds the horizontal reach. The slanted plane changes height by
+        // at most diameter * tan(lean angle). The band adds at most distance / up below it.
+        let diameter = 2.0 * self.radius;
+        let span = diameter.max((diameter * lean.length() + distance) / up) + self.zone;
+        let cut = |p: Point3, x: Vec3| {
             let y = self.axis * -1.0;
             let normal = x.cross(y);
             let origin = p - (x + y) * span;
-            Some(RimEndCut {
+            RimEndCut {
                 size: [2.0 * span, 2.0 * span, span],
                 frame: [
                     [x.x, x.y, x.z, 0.0],
@@ -331,9 +347,9 @@ impl RimRound {
                     [normal.x, normal.y, normal.z, 0.0],
                     [origin.x, origin.y, origin.z, 1.0],
                 ],
-            })
+            }
         };
-        Some([cut(start, 1.0)?, cut(end, -1.0)?])
+        Some(([cut(start, a), cut(end, z * -1.0)], turn < 0.0))
     }
 
     /// Check that the only rim left is the same open, unpicked arc with the two original ends.

@@ -104,12 +104,17 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
     let Some(mut taken) = boolean(ring, left, BooleanOp::Subtract)? else {
         return Ok(None);
     };
-    if let Some([start, end]) = rim.unpicked_cuts(on_plane) {
+    if let Some(([start, end], reflex)) = rim.unpicked_cuts(on_plane) {
         let a = make_box([0.0; 3], start.size)?;
         a.transform(&start.frame)?;
         let z = make_box([0.0; 3], end.size)?;
         z.transform(&end.frame)?;
-        let Some(reserved) = boolean(a, z, BooleanOp::Intersect)? else {
+        let op = if reflex {
+            BooleanOp::Union
+        } else {
+            BooleanOp::Intersect
+        };
+        let Some(reserved) = boolean(a, z, op)? else {
             return Ok(None);
         };
         let Some(selected) = boolean(taken, reserved, BooleanOp::Subtract)? else {
