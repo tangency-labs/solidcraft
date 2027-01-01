@@ -7644,6 +7644,69 @@ fn a_chamfer_a_hair_larger_than_the_step_beside_it_builds_on_a_taper_extrusion()
     }
 }
 
+/// tangency-labs/solidcraft#45133: a blend of a bar's top edge that ends at a round notch, 1.5
+/// deep and leaning 10 degrees along the edge, ends at the notch's wall, continued below its floor.
+/// The line at `y` behind the front and `t` below the top meets that cylinder, of radius 5 about
+/// an axis through `(40, 0)` in the top, at `x = 40 - sqrt(25 - y^2) / cos 10 - t tan 10`. Summed
+/// over `t` to the section's depth `h(y)` that is `(40 - sqrt(25 - y^2) / cos 10) h - tan 10 h^2 / 2`,
+/// and Simpson's rule sums it over `y = r (1 - sin p)`, which takes the round's root out. The wall
+/// used to be continued only past the blend's corners at the notch, which lie high up on the
+/// leaning axis, and the blend ran on across the notch's floor.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_blend_ends_at_the_wall_of_a_shallow_notch_that_leans_along_its_edge() {
+    all_fixes();
+    let (sin, cos) = (10.0_f64.to_radians().sin(), 10.0_f64.to_radians().cos());
+    for (kind, r) in [
+        (Blend::Chamfer, 1.0),
+        (Blend::Chamfer, 1.5),
+        (Blend::Chamfer, 2.0),
+        (Blend::Chamfer, 3.0),
+        (Blend::Round, 2.0),
+        (Blend::Round, 3.0),
+    ] {
+        let notch = make_cylinder([0.0, 0.0, -1.5], 5.0, 10.0).unwrap();
+        let notch = placed(notch, [40.0, 0.0, 20.0], [sin, 0.0, cos]);
+        let bar = make_box([0.0; 3], [60.0, 20.0, 20.0]).unwrap();
+        let b = with_tool(bar, notch, BooleanOp::Subtract);
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [20.0, 0.0, 20.0]);
+        blend(&b, kind, &[e], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{kind:?} {r}: {report}");
+        let got = before - b.volume(1e-12).unwrap();
+
+        let slice = |p: f64| {
+            let y = r * (1.0 - p.sin());
+            let h = match kind {
+                Blend::Round => r * (1.0 - p.cos()),
+                _ => r - y,
+            };
+            let wall = 40.0 - (25.0 - y * y).sqrt() / cos;
+            (wall * h - 0.5 * h * h * sin / cos) * r * p.cos()
+        };
+        let steps = 400;
+        let step = std::f64::consts::FRAC_PI_2 / f64::from(steps);
+        let want = (0..=steps)
+            .map(|i| {
+                let weight = match i {
+                    _ if i == 0 || i == steps => 1.0,
+                    _ if i % 2 == 1 => 4.0,
+                    _ => 2.0,
+                };
+                weight * slice(f64::from(i) * step)
+            })
+            .sum::<f64>()
+            * step
+            / 3.0;
+        assert!(
+            (got - want).abs() < 1e-6 * want,
+            "{kind:?} {r}: took off {got}, not {want}"
+        );
+    }
+}
+
 /// A wall whose inner side is upright at `x` = 89 above z = 8 and leans away from the spoke by 3
 /// below it, from z = 0 to 30, with a spoke |y| <= 8, z from 4 to 16, joined to that side: the
 /// wall flat, or turned about z as a wheel's rim, or a hub with the spoke outside it. `FlatTwice`
