@@ -2897,15 +2897,15 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
             round - pin_column - pocket_strip + under_pocket,
         ),
         (
-            "pin, and a peg nothing holds, round",
+            "pin, and a peg on the side, round",
             Blend::Round,
             0.2,
             1.0,
             EdgeOverflow::RollPast,
             ((9.1, 9.5), (5.0, 5.4)),
             false,
-            2,
-            round - pin_column,
+            1,
+            round - pin_column - peg_column(9.0),
         ),
         (
             "pin at the middle of the edge, round",
@@ -2955,8 +2955,9 @@ fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
                 BooleanOp::Subtract,
             );
         }
-        if solids == 2 {
-            // on the step's side wall alone, clear of the floor and the top
+        if label.contains("peg") {
+            // on the step's side wall alone, clear of the floor and the top: it keeps the part
+            // behind it as far as the round's face ([`peg_column`])
             b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
         }
         let before = b.volume(1e-12).unwrap();
@@ -5604,8 +5605,8 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
 /// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
 /// the strip changes nothing but the hole's share. A pocket 4 x 4 from x = 19.5, 1 deep, takes
 /// 80 / 3 of the strip and leaves 12 under its floor, 2 / 3 deep on average under a pin at 21.5.
-/// A peg on the step's side cannot be held: the chamfer goes the way of one rolled past, the same
-/// answer and body. Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
+/// A peg on the step's side, 11 to 12 high and 2 wide, keeps what is behind it up to the chamfer, 1.5
+/// for each 1 over the step's foot: `2 x 1.5 x (2^2 - 1^2) / 2 = 4.5` (#46313). Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
 /// leaves the top: 6 from the edge rolled past, `sqrt(36 - 4)` keeping the foot.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
@@ -5671,18 +5672,13 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
         let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
         assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
     }
-    // held by the step's side alone, which the chamfer takes whole
+    // on the step's side alone, which the chamfer takes whole
     let peg = union(
         step(),
         make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
     );
-    let (past, past_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
-    let (kept, kept_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
-    assert_eq!(kept, past, "peg");
-    assert!(
-        kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
-        "peg: not the body rolled past gives"
-    );
+    let got = took("peg", &peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert!((got - (full - 4.5)).abs() < 1e-6, "peg: {got}");
     for (overflow, reach) in [
         (EdgeOverflow::RollPast, 6.0),
         (EdgeOverflow::KeepEdges, 32.0_f64.sqrt()),
@@ -5713,13 +5709,20 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
     }
 }
 
+/// What a peg 0.1 high and 1 long on the side wall `x = 10` of a step 0.2 high, 0.05 over its floor,
+/// keeps behind it where a round of 1 takes the wall whole: from the round's face to the wall, the
+/// round's centre at `x = centre`, 0.8 under the floor. `0.1 (10 - centre)` less the integral of
+/// `sqrt(1 - u^2)` over `u` from 0.85 to 0.95.
+fn peg_column(centre: f64) -> f64 {
+    let under = |u: f64| 0.5 * (u * det::sqrt(1.0 - u * u) + det::asin(u));
+    0.1 * (10.0 - centre) - (under(0.95) - under(0.85))
+}
+
 /// #36434: a peg 1 long and 0.1 high stands 0.5 off the side wall of a step 0.2 high, from
-/// 0.05 to 0.15 over the floor, and 0.1 into the step. A round of 1 takes the wall whole, so
-/// the peg comes loose, but all of it past the wall stays: the round takes
-/// [`step_round_taken`] along the step's 10 and nothing more. Of the body's
-/// `20 x 10 x 20 + 10 x 10 x 0.2 + 0.5 x 1 x 0.1 = 4020.05` that leaves `4019.667506` keeping
-/// the foot and `4018.867506` rolled past it. The round's tool closed through the air past the
-/// wall, 0.1 out from the foot, and took 0.007678 of the peg's foot.
+/// 0.05 to 0.15 over the floor, and 0.1 into the step. A round of 1 takes the wall whole. All of
+/// the peg past the wall stays: the round takes [`step_round_taken`] along the step's 10, less what
+/// the peg keeps behind it ([`peg_column`], #46313; before that the peg came loose). The round
+/// rolled past has its centre at `x = 9`, the one through the foot at `10 - sqrt(1 - 0.8^2) = 9.4`.
 #[test]
 fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
     all_fixes();
@@ -5737,7 +5740,7 @@ fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
         )
     };
     for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
-        for (peg, solids) in [(false, 1), (true, 2)] {
+        for peg in [false, true] {
             let mut b = step();
             if peg {
                 let p = make_box([9.9, 20.05, 5.0], [0.6, 0.1, 1.0]).unwrap();
@@ -5762,9 +5765,14 @@ fn a_round_wider_than_a_low_step_takes_nothing_off_a_peg_on_its_side() {
             .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{label}: {report}");
-            assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{label}");
             let keep = overflow == EdgeOverflow::KeepEdges;
-            let want = before - 10.0 * step_round_taken(1.0, 0.2, keep);
+            let column = if peg {
+                peg_column(if keep { 9.4 } else { 9.0 })
+            } else {
+                0.0
+            };
+            let want = before - 10.0 * step_round_taken(1.0, 0.2, keep) + column;
             let got = b.volume(1e-12).unwrap();
             assert!(
                 (got - want).abs() < 1e-9 * want,
