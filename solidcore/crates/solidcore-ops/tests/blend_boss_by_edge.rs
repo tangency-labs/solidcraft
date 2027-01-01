@@ -1,0 +1,81 @@
+//! Blends of several edges of a plate in one call, a boss standing within one edge's band: what
+//! stands at one edge counts only for that edge (SolidCraft's two-edge chamfer).
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
+
+mod common;
+
+use common::*;
+use solidcore::math::det;
+use solidcore_ops::boolean::boolean;
+use solidcore_ops::*;
+
+/// The plate 20 x 20 x 10 with a boss of radius `r`, 10 high, on its top at (`x`, 10).
+fn plate_with_boss(x: f64, r: f64) -> Body {
+    let plate = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+    let boss = make_cylinder([x, 10.0, 10.0], r, 10.0).unwrap();
+    boolean(plate, boss, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// What stays under the boss within the band of the top edge at x = 0: the band's depth at each x
+/// times the boss's chord there, from the boss's foot to the band's end (the chord as x = a + r
+/// (1 - cos t), which takes its root out at the foot).
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn kept_under(kind: Blend, size: f64, x: f64, r: f64) -> f64 {
+    let depth = |at: f64| match kind {
+        Blend::Chamfer => size - at,
+        _ => size - (size * size - (size - at) * (size - at)).max(0.0).sqrt(),
+    };
+    let foot = x - r;
+    if foot >= size {
+        return 0.0;
+    }
+    let end = det::acos((1.0 - (size - foot) / r).max(-1.0));
+    let n = 20_000;
+    let h = end / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * h;
+            let s = det::sin(t);
+            depth(foot + r * (1.0 - det::cos(t))) * 2.0 * r * s * r * s
+        })
+        .sum::<f64>()
+        * h
+}
+
+#[test]
+fn a_boss_at_the_top_edge_leaves_nothing_at_the_bottom_edge() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    for kind in [Blend::Chamfer, Blend::Round] {
+        for size in [5.0, 6.0, 7.0] {
+            for (x, r) in [(10.0, 6.0), (10.98, 5.0), (12.0, 7.5)] {
+                let part = plate_with_boss(x, r);
+                let before = volume(&part);
+                let picks = [
+                    edge_at(&part, [0.0, 3.0, 10.0]),
+                    edge_at(&part, [20.0, 10.0, 0.0]),
+                ];
+                let _ = attempts::take_jsonl();
+                let made = blend(&part, kind, &picks, &[size], &[], Corners::Filled);
+                let log = attempts::take_jsonl();
+                let section = match kind {
+                    Blend::Chamfer => size * size / 2.0,
+                    _ => (1.0 - std::f64::consts::FRAC_PI_4) * size * size,
+                };
+                let want = 40.0 * section - kept_under(kind, size, x, r);
+                let what = format!("{kind:?} {size}, boss {r} at {x}");
+                match made {
+                    Ok(_) => {
+                        let off = before - volume(&part);
+                        if (off - want).abs() > 1e-4 {
+                            wrong.push(format!("{what}: {off}, not {want}"));
+                        }
+                    }
+                    Err(e) => wrong.push(format!("{what}: {e:?}")),
+                }
+                println!("== {what}\n{log}");
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
