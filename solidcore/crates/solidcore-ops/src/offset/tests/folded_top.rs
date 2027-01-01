@@ -393,12 +393,14 @@ fn a_pockets_wall_moved_on_a_slight_fold_ends_on_the_half_it_lies_on() {
 }
 
 /// A flat top split along the line through the corner: its halves are one plane, and the split ends
-/// on the moved wall.
+/// on the moved wall. The part is longer than the issue's: drafted in, the second wall moves the
+/// corner 20.4 along the first one, past the issue's end at x = 0.
 #[test]
 fn a_wall_moved_under_a_split_flat_top_ends_on_it() {
     all_fixes();
     let part = Part {
         top: (32.0, FLAT),
+        ends: [-10.0, 50.0],
         ..ISSUE
     };
     let mut said = Vec::new();
