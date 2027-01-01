@@ -31442,7 +31442,12 @@ fn blind_hole_cut_again(
         // (the new floor lies under the old one where it is turned to smaller x)
         let middle = dz + 13.0 * tilt;
         let under = |z: f64| (-tilt * (z - middle)).max(0.0);
-        middles(8.0, end, 40, &height) + middles(middle - two, middle + two, 40, &under)
+        // (and over it where it is turned to larger x: up to there only the old hole is cut)
+        let over = |z: f64| (tilt * (z - middle)).max(0.0);
+        let beside = |from: f64, to: f64| middles(from, to.max(from), 400, &over);
+        let uncut = beside(middle - two, (-one).min(middle + two))
+            + beside(one.max(middle - two), middle + two);
+        middles(8.0, end, 40, &height) + middles(middle - two, middle + two, 40, &under) - uncut
     };
     // (`y = most cos a`, for the square roots at the ends)
     let holes = middles(0.0, PI, 3000, &|a| {

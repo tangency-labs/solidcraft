@@ -1621,7 +1621,7 @@ What the port does today:
   tolerance past touching at the outer equator, share a stretch of the seam line, and the merge
   refuses them.
   Two planes crossing at a small angle θ can also cross away from the edge the sector turns about
-  (#32811, `planes_cross_at_another_edge`). A blind hole cut again by a cylinder tilted θ has two
+  (`planes_cross_at_another_edge`). A blind hole cut again by a cylinder tilted θ has two
   floors that cross along a chord and lie up to 2rθ apart at their rims. Where that is under the
   intersection tolerance, the rims are related to edges of the other operand though they lie off its
   floor. The sector there steps towards the chord, where the floors come together, and read them as
@@ -1632,10 +1632,11 @@ What the port does today:
   planes, where θ is under the 0.01° that the sector's steps read as no angle. Floors not proved to
   part by the coincidence tolerance stay the coincident case of §5. The sector at the rim can be right
   too, so this is a second try, of an operation whose first answer did not stand
-  (`ContactReadings::at_crossings`). Its answer is refused where a face's own edge goes through the
-  other operand's other side by more than the tolerances (`across_by_its_edges`): the two walls can
-  cross along a curve that was not found, and a wall kept or deleted whole then takes a thin piece
-  with it.
+  (`ContactReadings::at_crossings`). Its answer is refused where a point of a face's own
+  edge, at a quarter, a half or three quarters of it, lies on the other operand's other side by more
+  than the tolerances (`across_by_its_edges`): the two walls can cross along a curve that was not
+  found, and a wall kept or deleted whole then takes a thin piece with it. Three points of each edge
+  are a check and no proof: an edge that crosses only between them is not seen.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the

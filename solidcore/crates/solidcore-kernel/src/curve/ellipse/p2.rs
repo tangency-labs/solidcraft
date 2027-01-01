@@ -912,7 +912,7 @@ impl PolarConversion {
             // `Ellipse::assert_valid` lets it be (its test 1), the nearest is taken of it, the guess
             // and one plain Newton step from the nearer of the two.
             let read = |t: f64| -> Result<(f64, [Vec3; 2])> {
-                curve.base.charge_query_point(k, OP_TO_NURBS)?;
+                curve.base.charge_query_native(k, 1, false, OP_TO_NURBS)?;
                 let mut at = [Vec3::ZERO; 2];
                 curve.base.evaluate_into(t, true, false, &mut at)?;
                 let [p, along] = at;
