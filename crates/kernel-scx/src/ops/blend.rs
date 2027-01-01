@@ -33,6 +33,7 @@ use solidcraft_kernel_api::{
 use crate::body::ScxBody;
 use crate::call::with_cx;
 use crate::frame::vector;
+use crate::history::ALONG;
 use crate::picks;
 use crate::refusal::{fault, not_asked, sorted, two_faces_at_most};
 
@@ -311,6 +312,7 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
         }
         let under = run(&BlendOptions { wall_foot: WallFoot::CutUnder, ..opts.clone() })?;
         Ok(match (stopped, under) {
+            (_, Err(e)) if cut_short(&e) => Err(e),
             (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Ok(stopped),
             (Ok(stopped), Ok(under)) if keeps && ends_at_the_foot(asks, &stopped, &under) => Ok(stopped),
             // Which of the two the chamfer reached isn't told, so only a body where nothing stands on a
@@ -330,10 +332,11 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     let (blended, gave_up_edge) = match attempt(opts)? {
         Ok(blended) => (blended, false),
         // Keeping the edge is a wish: where it can't be, the blend goes past it, and says so. Where
-        // that fails too, the first refusal is the one that answers what was asked.
-        Err(e @ InsertError::KeptEdge { .. }) if !matches!(e.kind(), ErrorKind::Cancelled | ErrorKind::Exhausted) => {
+        // that fails too, the first refusal is the one that answers what was asked. Where it was cut short,
+        // nobody knows whether it fails.
+        Err(e @ InsertError::KeptEdge { .. }) if !cut_short(&e) => {
             let past = BlendOptions { edge_overflow: EdgeOverflow::RollPast, ..opts.clone() };
-            (attempt(&past)?.map_err(|_| refused(&e))?, true)
+            (attempt(&past)?.map_err(|past| refused(if cut_short(&past) { &past } else { &e }))?, true)
         }
         Err(e) => return Err(refused(&e)),
     };
@@ -355,10 +358,21 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     let faced: BTreeSet<EdgeId> = blended.made.iter().map(MadeFace::edge).collect();
     let without = asks.iter().flat_map(|a| &a.edges).copied().filter(|e| !faced.contains(e) && !taken.contains(e));
     let (left, lost): (Vec<EdgeId>, Vec<EdgeId>) = without.partition(|&e| blended.done.body.edge(e).is_some());
-    if !left.is_empty() || faced.is_empty() {
-        return Err(fault(what, format_args!("{} of the picked edges are as they were", left.len())));
+    let at = |error, edges: &[EdgeId]| BackendError::Located { error: Box::new(error), at: edges.iter().map(|&e| warned::edge(body, e)).collect() };
+    if !left.is_empty() {
+        return Err(at(fault(what, format_args!("{} of the picked edges are as they were", left.len())), &left));
+    }
+    if faced.is_empty() {
+        let name = if what == FILLET { "round" } else { what };
+        let why = format!("none of the picked edges has a {name}: they are gone from the body, and scx doesn't say why");
+        return Err(at(fault(what, why), &asks.iter().flat_map(|a| &a.edges).copied().collect::<Vec<_>>()));
     }
     Ok(Made { what, blended, taken, lost, gave_up_edge })
+}
+
+/// Whether scx stopped before it knew: on a cancel, or at the most work one call may take.
+fn cut_short(e: &InsertError) -> bool {
+    matches!(e.kind(), ErrorKind::Cancelled | ErrorKind::Exhausted)
 }
 
 /// Whether two blends of one body came out as the same shape: as many faces, edges and corners, and every
@@ -438,7 +452,11 @@ impl Made {
 /// The faces of `made` that scx names no origin of, each with the face of `body` it was, by number. scx
 /// takes a hole or a boss that a wide blend runs over off the body and puts it back, and then calls its
 /// faces new (<https://github.com/tangency-labs/scx/issues/1077>). Such a face is the one of `body` on the
-/// same surface, or of several there the one that is gone; where that is none or not one, it is left out.
+/// same surface. Of several there it is the one that is gone, and of several gone the one that it still
+/// shares an edge with ([`still_along`]).
+///
+/// # Errors
+/// More than one face it can be, or none of several: the blend is refused, with the place.
 fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Result<BTreeMap<FaceId, usize>, BackendError> {
     let faces = &changes.faces;
     let unnamed = |f: FaceId| faces.origins(f).is_some_and(|from| from.iter().all(|o| matches!(o, Origin::Free)));
@@ -456,8 +474,21 @@ fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Resul
         let old = if let [one] = there[..] {
             Some(one)
         } else {
-            let mut went = there.into_iter().filter(|f| gone.contains(f));
-            went.next().filter(|_| went.next().is_none())
+            let went: Vec<FaceId> = there.into_iter().filter(|f| gone.contains(f)).collect();
+            match went[..] {
+                [] => None,
+                [one] => Some(one),
+                _ => {
+                    let along = still_along(what, body.brep(), &went, made, face.id())?;
+                    let [one] = along[..] else {
+                        let error =
+                            not_asked(what, "the blend runs over a part that is put back after it, and which of its faces is which can't be told");
+                        let at = went.iter().map(|&f| warned::face(body, f)).collect();
+                        return Err(BackendError::Located { error: Box::new(error), at });
+                    };
+                    Some(one)
+                }
+            }
         };
         if let Some(old) = old {
             let number = usize::try_from(body.ids().face(old)?).map_err(|_| fault(what, "a body with too many faces to number"))?;
@@ -465,6 +496,30 @@ fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Resul
         }
     }
     Ok(was)
+}
+
+/// Those of the faces `were` of `before`, all on one surface, that face `new` of `after` still has an edge
+/// of: the middle of one of its edges lies on an edge that only that one of them had.
+fn still_along(what: &str, before: &Brep, were: &[FaceId], after: &Brep, new: FaceId) -> Result<Vec<FaceId>, BackendError> {
+    let edges = |body: &Brep, f: FaceId| body.face(f).into_iter().flat_map(|f| f.uses()).map(|u| u.edge().id()).collect::<BTreeSet<EdgeId>>();
+    let middles: Vec<Point3> = edges(after, new).into_iter().filter_map(|e| edge_middle(after, e)).collect();
+    let had: Vec<(FaceId, BTreeSet<EdgeId>)> = were.iter().map(|&f| (f, edges(before, f))).collect();
+    with_cx(what, &Document::default(), |cx| {
+        let mut budget = cx.budget();
+        let mut along = Vec::new();
+        for (f, own) in &had {
+            let alone = own.iter().filter(|e| !had.iter().any(|(other, theirs)| other != f && theirs.contains(e)));
+            let mut near = false;
+            for (&e, &p) in alone.flat_map(|e| middles.iter().map(move |p| (e, p))) {
+                let away = scx_bodyq::edge_distance(before, e, p, &mut budget, cx.stop).map_err(|e| sorted(what, e.kind(), e))?;
+                near |= away.mm() <= ALONG;
+            }
+            if near {
+                along.push(*f);
+            }
+        }
+        Ok(along)
+    })
 }
 
 /// An edge that lies in a face and bounds nothing of it, if `body` has one: a loop that runs there and

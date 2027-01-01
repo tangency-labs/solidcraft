@@ -1,6 +1,8 @@
 //! Fillets and chamfers of bodies scx holds, against volumes worked out by hand and against
 //! solidcore's own.
 
+use std::collections::BTreeSet;
+
 use solidcraft_kernel::api::history::FaceOrigin;
 use solidcraft_kernel::{
     ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, chamfer, chamfer_corner_scope, chamfer_sides, chamfers_as_before_scope, fillet,
@@ -320,6 +322,13 @@ fn a_wide_chamfer_keeps_to_the_foot_of_a_whole_wall_only() {
     }
 }
 
+/// `blend` made by scx of a part that solidcore made. [`by_scx`] would leave such a part with solidcore.
+fn by_scx_of_solidcores(blend: impl FnOnce() -> solidcraft_kernel::Result<Body>) -> Body {
+    let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), blend)).unwrap();
+    assert!(made.held_body().is_some(), "scx didn't make it");
+    made
+}
+
 /// A small chamfer on a hole's rim in a slanted wall reaches no wall, so nothing has to be told apart and it is
 /// built, asked either way. scx measures along the hole's wall, so the volume is its own by a little.
 #[test]
@@ -332,7 +341,7 @@ fn a_small_chamfer_on_a_rim_in_a_slanted_wall_is_built() {
             let _how = fillet_overflow_scope(how);
             chamfer(&part, &[v(1.62, 8.09, 11.42)], 0.5)
         };
-        let (made, own) = (by_scx(run).unwrap(), WorkKernel::solidcore().run(run).unwrap());
+        let (made, own) = (by_scx_of_solidcores(run), WorkKernel::solidcore().run(run).unwrap());
         let volume = |b: &Body| measure_mass(b).unwrap().volume;
         assert!((volume(&made) - volume(&own)).abs() < 0.01, "{how:?}: {} {}", volume(&made), volume(&own));
         assert!(made.validity().is_empty(), "{how:?}: {:?}", made.validity());
@@ -351,4 +360,72 @@ fn a_chamfer_over_a_holes_mouth_keeps_the_names() {
     let made_along = from.iter().filter(|(_, from)| from.starts_with("Generated from the edge")).count();
     let wall = from.iter().filter(|(_, from)| from == "Modified from the face at [5000, 10000, 15000]").count();
     assert_eq!((from.len(), made_along, wall), (8, 1, 1), "{from:?}");
+}
+
+/// A round of 7 on the 3 wide strip beside a slot runs over the slot, which scx then puts back. The strip on
+/// the slot's other side lies in the same plane as the one that is used up, and is still told from it.
+#[test]
+fn a_round_over_a_slot_keeps_the_names() {
+    let part = by_scx(|| less(block(), box_solid(v(3.0, -1.0, 24.0), v(7.0, 21.0, 31.0)))).unwrap();
+    let strip = ([8500, 10000, 30000], "the face at [8500, 10000, 30000]");
+    let round = |how| {
+        let run = || {
+            let _how = fillet_overflow_scope(how);
+            fillet(&part, &[v(3.0, 10.0, 30.0)], 7.0)
+        };
+        let made = by_scx(run).unwrap();
+        assert!(made.validity().is_empty(), "{how:?}: {:?}", made.validity());
+        let from = came_from(&part, &made);
+        assert!(from.iter().any(|(at, from)| *at == strip.0 && from.ends_with(strip.1)), "{how:?}: {from:?}");
+        assert_eq!(from.iter().filter(|(_, from)| from.starts_with("Generated from the edge")).count(), 1, "{how:?}: {from:?}");
+        measure_mass(&made).unwrap().volume
+    };
+    // Past the edges: of the strip's section above the slot's floor stays what is in the circle of radius 7 about
+    // (-4, 23). It meets the floor at a height of 1 above its middle, and the box's side at the root of 33.
+    let under = |t: f64| 0.5 * (t * (49.0 - t * t).sqrt() + 49.0 * (t / 7.0).asin()) - 4.0 * t;
+    let section = 10.0 * 24.0 + 3.0 * 6.0 + under(33f64.sqrt()) - under(1.0);
+    let volume = round(FilletOverflow::RollPast);
+    assert!((volume - 20.0 * section).abs() < 1e-6, "{volume}");
+    // With its edges kept the circle goes through the strip's far edge (0, 30) and is upright at the slot's wall.
+    let under = |t: f64| 0.5 * (t * (49.0 - t * t).sqrt() + 49.0 * (t / 7.0).asin()) - 4.0 * t;
+    let low = 30.0 - 33f64.sqrt();
+    let section = 10.0 * 24.0 + 3.0 * 6.0 + 3.0 * (low - 24.0) + under(33f64.sqrt()) - under(0.0);
+    let volume = round(FilletOverflow::KeepEdges);
+    assert!((volume - 20.0 * section).abs() < 1e-6, "{volume}");
+}
+
+/// A round of 7 that runs under a half round boss, whose wall solidcore holds as two faces on one cylinder: each
+/// is still told from the other.
+#[test]
+fn a_round_under_a_boss_tells_the_halves_of_its_wall_apart() {
+    let boss = || -> solidcraft_kernel::Result<Body> {
+        let whole = cylinder(v(10.0, 0.0, 9.0), Vec3::Z, 6.0, 11.0)?;
+        Ok(boolean(&whole, &box_solid(v(-1.0, 0.0, -1.0), v(20.0, 20.0, 40.0))?, BoolOp::Intersect)?.expect("half of it"))
+    };
+    let part = || -> solidcraft_kernel::Result<Body> {
+        Ok(boolean(&box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0))?, &boss()?, BoolOp::Union)?.expect("one body"))
+    };
+    let part = WorkKernel::solidcore().run(part).unwrap();
+    let run = || {
+        let _how = fillet_overflow_scope(FilletOverflow::RollPast);
+        fillet(&part, &[v(0.0, 10.0, 10.0)], 7.0)
+    };
+    let made = by_scx_of_solidcores(run);
+    assert!(made.validity().is_empty(), "{:?}", made.validity());
+    // The round takes its depth at each place along x, but for where the boss stands.
+    let steps = 100_000;
+    let taken: f64 = (0..steps)
+        .map(|i| {
+            let x = 7.0 * (f64::from(i) + 0.5) / f64::from(steps);
+            let boss = (36.0 - (x - 10.0).powi(2)).max(0.0).sqrt();
+            (7.0 - (49.0 - (7.0 - x).powi(2)).sqrt()) * (20.0 - boss) * 7.0 / f64::from(steps)
+        })
+        .sum();
+    let volume = measure_mass(&made).unwrap().volume;
+    assert!((volume - (4000.0 + 180.0 * PI - taken)).abs() < 1e-3, "{volume} {taken}");
+    // The half the round doesn't reach stays where it was; the other one is longer at its foot.
+    let from = came_from(&part, &made);
+    let wall: BTreeSet<&str> = from.iter().filter(|(at, _)| at[2] > 10_500 && at[2] < 19_500).map(|(_, from)| from.as_str()).collect();
+    assert_eq!(wall.len(), 2, "{from:?}");
+    assert!(wall.iter().all(|from| from.contains("from the face at") && !from.contains(" and ")), "{from:?}");
 }

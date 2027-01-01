@@ -16,7 +16,7 @@ use crate::call::with_cx;
 use crate::refusal::fault;
 
 /// How far a place may be from an edge and still lie along it, mm.
-const ALONG: f64 = 1e-7;
+pub(crate) const ALONG: f64 = 1e-7;
 /// The most work the look for one edge's place among a face's old ones may do, in scx's units.
 const LOOK: u64 = 100_000;
 
