@@ -245,7 +245,12 @@ pub fn surface_closest_point(
         }
     }
     if uvs.is_empty() {
-        return Err(SolidError::query(OP, QueryFailure::Defect { why: "the best solution's own parameters evaluate to the selected point, so at least they are within the zone tolerance of it" }));
+        return Err(SolidError::query(
+            OP,
+            QueryFailure::Defect {
+                why: "the best solution's own parameters evaluate to the selected point, so at least they are within the zone tolerance of it",
+            },
+        ));
     }
     Ok(SurfaceClosestPoint {
         closest: ClosestPoint {
@@ -339,7 +344,12 @@ fn solution_point<O: SolutionObject>(
             _ => 0,
         };
     }
-    Err(SolidError::query(OP, QueryFailure::Defect { why: "a solution the topology solver returns names one object per B-rep, face set or probe it was solved on, and every caller asks for the index of one of them (a solution a caller hands brep_relationship_classify reaches here only under ignored)" }))
+    Err(SolidError::query(
+        OP,
+        QueryFailure::Defect {
+            why: "a solution the topology solver returns names one object per B-rep, face set or probe it was solved on, and every caller asks for the index of one of them (a solution a caller hands brep_relationship_classify reaches here only under ignored)",
+        },
+    ))
 }
 
 /// Closest point on a B-rep (`SmApiGetClosestPoint`); the adapter supplies its cache.
@@ -2173,6 +2183,25 @@ pub(crate) fn face_distances_or_beyond(
     points: &[Point3],
     reach: f64,
 ) -> Result<Vec<Vec<FaceDistance>>> {
+    face_distances_picked(k, brep, id, faces, points, reach, &mut |_, _| Ok(()))
+}
+
+/// [`face_distances_or_beyond`], where `pick` is shown each face with the points its box holds within
+/// `reach`, by position, before any is solved on. It may take points out, which are then
+/// [`FaceDistance::NotMeasured`] there, and what it fails with fails the pass.
+///
+/// # Errors
+///
+/// Those of [`face_distances_or_beyond`] and of `pick`.
+pub(crate) fn face_distances_picked(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+    reach: f64,
+    pick: &mut dyn FnMut(FaceId, &mut Vec<usize>) -> Result<()>,
+) -> Result<Vec<Vec<FaceDistance>>> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
@@ -2187,7 +2216,9 @@ pub(crate) fn face_distances_or_beyond(
             .filter(|(_, p)| box3.contains_point(**p, reach))
             .map(|(j, _)| j)
             .collect();
-        let shape = if near.is_empty() {
+        let mut picked = near.clone();
+        pick(*face, &mut picked)?;
+        let shape = if picked.is_empty() {
             None
         } else {
             let made = Shape::new(k, &(id, &*brep), &[], &[(id, *face)], &[], &[]);
@@ -2195,22 +2226,26 @@ pub(crate) fn face_distances_or_beyond(
             let made = forced::on_shape(fi, made);
             status_is_no_answer(made)?
         };
-        work.push((fi, *face, near, shape));
+        work.push((fi, *face, near, picked, shape));
     }
     let query = qbrep::BrepQuery::of_brep(brep);
     let identity = query.effective_identity();
     let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
     let mut out = Vec::new();
-    for (fi, face, near, shape) in work {
+    for (fi, face, near, picked, shape) in work {
         // the index only names the pair for a forced failure in this module's tests
         #[cfg(not(test))]
         let _ = fi;
         let mut row = vec![FaceDistance::Beyond; points.len()];
         for j in near {
+            if let Some(slot) = row.get_mut(j) {
+                *slot = FaceDistance::NotMeasured;
+            }
+        }
+        for j in picked {
             let (Some(p), Some(slot)) = (points.get(j), row.get_mut(j)) else {
                 continue;
             };
-            *slot = FaceDistance::NotMeasured;
             let Some(shape) = &shape else { continue };
             let solved = face_closest_point_in_shape(&*k, shape, &objects, (id, face), *p);
             #[cfg(test)]

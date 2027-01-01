@@ -11302,6 +11302,34 @@ mod tests {
         }
     }
 
+    /// A curved wall from z 2 to 22 over the curved side of a floor at z 0, cut along the wall's foot:
+    /// the wall stops 2 short of the floor, whether the floor's side runs under the whole wall, its
+    /// middle or either end. An arc of radius 40 over 60 degrees, and a cubic about as long. The
+    /// shortest side is a quarter of the wall, 10 and more long, and so a gap of 2 is narrow for it.
+    #[test]
+    fn a_curved_wall_short_of_a_side_under_any_part_of_it_is_found() {
+        let z = |z: f64| Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap();
+        let (start, sweep) = (60.0_f64.to_radians(), 60.0_f64.to_radians());
+        let arc = Seg2::Arc { center: Vec2::new(0.0, -36.0), radius: 40.0, start, sweep };
+        let [p0, p1, p2, p3] = [(20.0, 0.0), (7.0, 8.0), (-7.0, 8.0), (-20.0, 0.0)].map(|(x, y)| Vec2::new(x, y));
+        for (what, curve) in [("an arc", arc), ("a cubic", Seg2::Cubic { p0, p1, p2, p3 })] {
+            let wall = extrude_sheet(&z(2.0), &[vec![curve.clone()]], 0.0, 20.0).unwrap();
+            for (t0, t1) in [(0.0, 1.0), (0.375, 0.625), (0.0, 0.25), (0.75, 1.0)] {
+                let side = curve.part(t0, t1);
+                let (a, b) = (side.start(), side.end());
+                let (far_b, far_a) = (Vec2::new(b.x, 50.0), Vec2::new(a.x, 50.0));
+                let sides = vec![side, Seg2::Line { a: b, b: far_b }, Seg2::Line { a: far_b, b: far_a }, Seg2::Line { a: far_a, b: a }];
+                let region = Region2 { outer: Loop2 { segs: sides }, holes: Vec::new() };
+                let block = crate::extrude(&z(0.0), &[region], 0.0, 5.0).unwrap();
+                let inside = Vec3::new(0.5 * (a.x + b.x), 30.0, 0.0);
+                let floor = face_sheet(&block[0], nearest_face(&block[0], inside).unwrap()).unwrap();
+                let found = gaps_between(&[&wall, &floor]);
+                let [(0, 1, false, width)] = found[..] else { panic!("{what} {t0} to {t1}: {found:?}") };
+                assert!((width - 2.0).abs() < 1e-6, "{what} {t0} to {t1}: {width}");
+            }
+        }
+    }
+
     /// A gap of 0.05 at a corner is found whatever else is sewn with it: with a sheet 1e5 away the
     /// working tolerance of the whole is over 0.1, but the sheets were stitched at 5.8e-5.
     #[test]

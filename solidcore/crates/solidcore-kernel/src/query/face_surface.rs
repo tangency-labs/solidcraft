@@ -8,7 +8,7 @@
 //! |------|----------|
 //! | [`face_surface_intersect`] | `SmSurface::GlobalSurfaceIntersect` on a face's surface |
 //! | [`face_surface_feet`] | not upstream: `SmSurface::GlobalPointSolve` (minimize) on a face's surface, untrimmed |
-//! | [`face_surface_heights`] | not upstream: the same solve, the offset along the normal at the nearest point |
+//! | [`face_surface_heights`], [`Continued`] | not upstream: the same solve, the offset along the normal at the nearest point |
 //! | [`face_line_hits`], [`FaceLineHit`] | not upstream: `SmFace::GlobalLineIntersect` over the whole line, each place once |
 //!
 //! Deviations: this convenience entry point binds the arena face and its trimmed
@@ -18,13 +18,14 @@ use crate::error::query::QueryFailure;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
+use crate::math::det;
 use crate::nurbs::knots::Side;
 use crate::query::brep::BrepFaceServices;
 use crate::surface::extend::Continuity;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::p4::NoObject;
-use crate::surface::surface::{Surface, SurfaceIntersection};
+use crate::surface::surface::{Surface, SurfaceIntersection, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::face;
 use crate::{Brep, FaceId, Kernel, Point2, Point3, Result, SolidError, Vec3};
@@ -215,14 +216,24 @@ pub fn face_surface_feet(
 /// `c` turned about the axis to the point's side, no further from the point than `c`) than
 /// the point is. So no foot is cut off by a side the continuation added.
 fn untrimmed(k: &Kernel, surface: Surface, points: &[Point3]) -> Result<Surface> {
-    if AnalyticSupport::of(&surface).is_none() {
-        return Ok(surface);
+    let reach = reach_of(k, &surface, points)?;
+    continued_by(k, surface, reach)
+}
+
+/// How far [`untrimmed`] continues `surface` for `points`; 0 for one that is not an analytic kind.
+fn reach_of(k: &Kernel, surface: &Surface, points: &[Point3]) -> Result<f64> {
+    if AnalyticSupport::of(surface).is_none() {
+        return Ok(0.0);
     }
     let middle = surface
         .natural_uv_domain_with_nurb(k)?
         .evaluate(MIDDLE, MIDDLE);
     let c = surface.evaluate_point(k, middle)?;
-    let reach = points.iter().map(|p| p.distance(c)).fold(0.0, f64::max);
+    Ok(points.iter().map(|p| p.distance(c)).fold(0.0, f64::max))
+}
+
+/// `surface` continued by `reach` past every side of its box ([`untrimmed`]).
+fn continued_by(k: &Kernel, surface: Surface, reach: f64) -> Result<Surface> {
     // every point at the middle: the box already holds each foot
     if reach <= 0.0 {
         return Ok(surface);
@@ -313,36 +324,198 @@ pub fn face_surface_heights(
     id: FaceId,
     points: &[Point3],
 ) -> Result<Vec<Option<SurfaceHeight>>> {
-    let stored = face::surface(brep, id)?
-        .ok_or_else(|| {
-            SolidError::query(
-                "query::face_surface_heights",
-                QueryFailure::FaceWithoutSurface,
-            )
-        })?
-        .clone_for_evaluation()?;
-    // A plane needs no solve: its nearest point is the projection.
-    if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(&stored) {
-        let (origin, normal) = (placement.origin(), placement.z_axis());
-        let over = |p: &Point3| {
-            let height = (*p - origin).dot(normal).abs();
-            Some(SurfaceHeight { height, normal })
+    let mut over = Continued::over(k, brep, id, points)?;
+    points.iter().map(|&p| over.height(k, p)).collect()
+}
+
+/// Face `id`'s surface continued for some points ([`face_surface_heights`]), to ask for the height
+/// of one at a time. The surface is continued when the first height is asked for.
+pub(super) struct Continued(Over);
+
+enum Over {
+    /// A plane needs no solve: a point's nearest point is its projection.
+    Flat {
+        origin: Point3,
+        normal: Vec3,
+    },
+    Curved(Box<Curved>),
+}
+
+struct Curved {
+    /// The face's own surface.
+    stored: Surface,
+    /// How far it is to be continued for the points ([`reach_of`]).
+    reach: f64,
+    /// The face's.
+    tolerance: f64,
+    /// The surface continued, with its domain, once a height was asked for.
+    made: Option<(Surface, Extent2d)>,
+    sweep: Option<Sweep>,
+}
+
+/// The part of a cylinder's turn that it surely covers once continued ([`Continued::misses`]).
+struct Sweep {
+    origin: Point3,
+    x: Vec3,
+    y: Vec3,
+    /// Its middle and its half, radians.
+    middle: f64,
+    half: f64,
+}
+
+/// A full turn, radians.
+const TURN: f64 = 2.0 * std::f64::consts::PI;
+
+impl Sweep {
+    /// `None` for a surface that is no cylinder, or whose form does not prove that it is one.
+    ///
+    /// The continuation turns a cylinder on past either side by `reach` along its circle, and by no
+    /// more than a quarter of the turn it leaves open ([`Surface::extended_sides`]). Half of that is
+    /// taken here, far from how exactly the continuation meets its distance.
+    fn of(k: &Kernel, surface: &Surface, reach: f64) -> Result<Option<Self>> {
+        let Some(AnalyticSupport::Cylinder { placement, radius }) = AnalyticSupport::of(surface)
+        else {
+            return Ok(None);
         };
-        return Ok(points.iter().map(over).collect());
+        if !AnalyticSupport::label_stands(k, surface)? {
+            return Ok(None);
+        }
+        let box_side = surface.step_uv_domain().u_interval();
+        let covered = box_side.length().to_radians();
+        let past = (reach / radius.abs()).min(0.25 * (TURN - covered)).max(0.0);
+        Ok(Some(Self {
+            origin: placement.origin(),
+            x: placement.x_axis(),
+            y: placement.y_axis(),
+            middle: box_side.evaluate(MIDDLE).to_radians(),
+            half: 0.5 * covered + 0.5 * past,
+        }))
     }
-    let surface = untrimmed(k, stored, points)?;
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let tolerance = face::tolerance(brep, id)?;
-    points
-        .iter()
-        .map(|&p| {
-            let nearest = nearest_on(k, &surface, &domain, tolerance, p)?;
-            Ok(nearest.map(|(foot, normal)| SurfaceHeight {
-                height: (p - foot.point).dot(normal).abs(),
-                normal,
-            }))
-        })
-        .collect()
+
+    /// Whether the cylinder's ruling nearest `p` is one it covers.
+    fn faces(&self, p: Point3) -> bool {
+        let d = p - self.origin;
+        let off = det::atan2(d.dot(self.y), d.dot(self.x)) - self.middle;
+        (off - TURN * (off / TURN).round()).abs() <= self.half
+    }
+}
+
+impl Continued {
+    /// The surface of face `id`, to be continued as far as `points` need.
+    ///
+    /// # Errors
+    /// Those of [`face_surface_heights`] but the continuation's and the solves'.
+    pub(super) fn over(k: &Kernel, brep: &Brep, id: FaceId, points: &[Point3]) -> Result<Self> {
+        let stored = face::surface(brep, id)?
+            .ok_or_else(|| {
+                SolidError::query(
+                    "query::face_surface_heights",
+                    QueryFailure::FaceWithoutSurface,
+                )
+            })?
+            .clone_for_evaluation()?;
+        if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(&stored) {
+            let (origin, normal) = (placement.origin(), placement.z_axis());
+            return Ok(Self(Over::Flat { origin, normal }));
+        }
+        let reach = reach_of(k, &stored, points)?;
+        let sweep = Sweep::of(k, &stored, reach)?;
+        let tolerance = face::tolerance(brep, id)?;
+        Ok(Self(Over::Curved(Box::new(Curved {
+            stored,
+            reach,
+            tolerance,
+            made: None,
+            sweep,
+        }))))
+    }
+
+    /// Whether a height over it takes a solve: it is no plane.
+    pub(super) fn is_curved(&self) -> bool {
+        matches!(self.0, Over::Curved(_))
+    }
+
+    /// Whether it is a cylinder, which [`Continued::misses`] answers for.
+    pub(super) fn is_cylinder(&self) -> bool {
+        matches!(&self.0, Over::Curved(c) if c.sweep.is_some())
+    }
+
+    /// Whether it is the same surface whatever points it is continued for.
+    pub(super) fn is_whole(&self) -> bool {
+        match &self.0 {
+            Over::Flat { .. } => true,
+            Over::Curved(c) => AnalyticSupport::of(&c.stored).is_none(),
+        }
+    }
+
+    /// Whether `p`, one of the points it is continued for, is known without a solve to be higher
+    /// over it than `tolerance`; `false` says nothing.
+    ///
+    /// Known of a cylinder only, and of a point that faces a ruling the continued cylinder covers
+    /// ([`Sweep`]). It covers the point's place along the axis too ([`untrimmed`]), so the nearest
+    /// point is the one square below, and the height is the distance to the whole cylinder, which
+    /// has a closed form. Twice the tolerance is asked for, so that the solve's rounding does not
+    /// decide otherwise.
+    pub(super) fn misses(&self, p: Point3, tolerance: f64) -> bool {
+        let Over::Curved(c) = &self.0 else {
+            return false;
+        };
+        match (c.stored.kind(), &c.sweep) {
+            (SurfaceKind::Cone(cylinder), Some(sweep)) => {
+                cylinder.misses_by(p, 2.0 * tolerance) && sweep.faces(p)
+            }
+            _ => false,
+        }
+    }
+
+    /// The height of `p`, one of the points it is continued for; `None` where the solve finds no
+    /// nearest point.
+    ///
+    /// # Errors
+    /// Those of the continuation and of the solve.
+    pub(super) fn height(&mut self, k: &Kernel, p: Point3) -> Result<Option<SurfaceHeight>> {
+        let c = match &mut self.0 {
+            Over::Flat { origin, normal } => {
+                let (height, normal) = ((p - *origin).dot(*normal).abs(), *normal);
+                return Ok(Some(SurfaceHeight { height, normal }));
+            }
+            Over::Curved(c) => c,
+        };
+        if c.made.is_none() {
+            let surface = continued_by(k, c.stored.clone_for_evaluation()?, c.reach)?;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            c.made = Some((surface, domain));
+        }
+        let Some((surface, domain)) = &c.made else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        counted::add();
+        let nearest = nearest_on(k, surface, domain, c.tolerance, p)?;
+        Ok(nearest.map(|(foot, normal)| SurfaceHeight {
+            height: (p - foot.point).dot(normal).abs(),
+            normal,
+        }))
+    }
+}
+
+/// The solves [`Continued::height`] made on this thread, for the tests that count them.
+#[cfg(test)]
+pub(super) mod counted {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SOLVES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add() {
+        SOLVES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The solves since the last ask.
+    pub(in crate::query) fn take() -> usize {
+        SOLVES.with(|c| c.replace(0))
+    }
 }
 
 #[cfg(test)]

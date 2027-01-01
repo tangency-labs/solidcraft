@@ -9087,6 +9087,39 @@ mod tests {
         }
     }
 
+    /// The same three sheets stitched with curved walls beside them, 0.2 apart, each near all the
+    /// others. With 3 walls the gap is named as without them. 50 of them ask for 50 x 49 x 4 sides and
+    /// as many corners, 19600 nearest points on curved faces, which is more than one search may take:
+    /// then the Stitch says only that its result is open, and is the same body, 10 and 4 free edges a
+    /// wall and 3080 and the walls' area (#37078).
+    #[test]
+    fn a_stitch_of_very_many_curved_walls_says_only_that_it_is_open() {
+        for walls in [3, 50] {
+            let mut s = Session::default();
+            rectangle(&mut s, "Base", [[0.0, 0.0, 0.0], X, Y], 40.0, 40.0);
+            rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, Z], 37.0, 20.0);
+            rectangle(&mut s, "SheetB", [[0.0, 40.0, 0.0], [0.0, -1.0, 0.0], Z], 37.0, 20.0);
+            let mut bodies = vec!["Base".to_string(), "SheetA".into(), "SheetB".into()];
+            for i in 0..walls {
+                let name = format!("Wall{i}");
+                let curve = ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 4], [30, 4], [40, 0]]}));
+                wall(&mut s, &name, [[200.0, 0.2 * f64::from(i), 0.0], X, Y], curve, 25.0);
+                bodies.push(name);
+            }
+            let apart: f64 = bodies.iter().map(|b| area(&s, b)).sum();
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": bodies}));
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            let open = format!("Stitch result `Base` remains open (boundary edges: {}).", 10 + 4 * walls);
+            if walls == 3 {
+                assert!(said.starts_with(&open), "{said}");
+                assert_eq!(gap_named(said).1, 3.0, "{said}");
+            } else {
+                assert_eq!(said, open);
+            }
+            assert!((area(&s, "Base") - apart).abs() < 1e-6, "{walls}: {} for {apart}", area(&s, "Base"));
+        }
+    }
+
     /// The floors and walls of #38412 with a fifth sheet `W4` standing on floor A's far edge x = -50,
     /// 3 short of W1 at the corner (-50, 0). Picked A first, B faces the other way and the seam is sewn
     /// again; picked B first with A given turned over, the four joined to A are turned over whole. The

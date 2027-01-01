@@ -172,6 +172,8 @@ pub enum QueryFailure {
     /// tangent is parallel to the edge's, so it has no direction across the sector. Class
     /// `failed`.
     TangentAlongEdge,
+    /// The search would take more solves than it may, so it has no answer. Class `failed`.
+    TooManySolves,
     /// The scale given is undefined. Upstream returns `SM_ERR_INVALID_INPUT` as a status
     /// here. [`ErrorKind::InvalidInput`].
     UndefinedScale,
@@ -231,6 +233,7 @@ impl QueryFailure {
             | Self::SteppedOffOnFirstStep
             | Self::SurfaceWithoutNurbs
             | Self::TangentAlongEdge
+            | Self::TooManySolves
             | Self::UnsupportedObjectKind
             | Self::VertexSectorsDisagree => SM_ERR,
             Self::EdgeWithoutCurve
@@ -283,6 +286,7 @@ impl QueryFailure {
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
             | Self::TangentAlongEdge
+            | Self::TooManySolves
             | Self::VertexSectorsDisagree
             | Self::NoTrimmedCache => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
@@ -384,6 +388,7 @@ impl core::fmt::Display for QueryFailure {
             Self::TangentAlongEdge => {
                 f.write_str("the curve's tangent is parallel to the edge's tangent")
             }
+            Self::TooManySolves => f.write_str("the search takes more solves than it may"),
             Self::UndefinedScale => f.write_str("the scale is undefined"),
             Self::UnsupportedObjectKind => {
                 f.write_str("the solution's object is not a vertex, curve, edge, surface or face")
@@ -459,6 +464,7 @@ pub(super) mod tests {
             (QueryFailure::SegmentOutsideTree, ErrorKind::Failed),
             (QueryFailure::SteppedOffOnFirstStep, ErrorKind::Failed),
             (QueryFailure::TangentAlongEdge, ErrorKind::Failed),
+            (QueryFailure::TooManySolves, ErrorKind::Failed),
             (QueryFailure::VertexSectorsDisagree, ErrorKind::Failed),
             (QueryFailure::ZeroLengthVector, ErrorKind::InvalidInput),
         ]);
@@ -538,6 +544,7 @@ pub(super) mod tests {
             (F::NoFoot, SM_ERR, K::Failed),
             (F::SteppedOffOnFirstStep, SM_ERR, K::Failed),
             (F::TangentAlongEdge, SM_ERR, K::Failed),
+            (F::TooManySolves, SM_ERR, K::Failed),
             (F::RayAlongFace, SM_ERR, K::Failed),
             (F::VertexSectorsDisagree, SM_ERR, K::Failed),
             (F::RegionWithoutShells, SM_ERR, K::Failed),

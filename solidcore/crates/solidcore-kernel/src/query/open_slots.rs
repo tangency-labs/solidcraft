@@ -33,8 +33,17 @@
 //! The points are samples ([`STATIONS`]) and the feet are solves: this finds slots to tell a
 //! person of, and proves nothing.
 //!
+//! **What it costs.** A height over a plane is a projection; over any other surface it is a
+//! nearest-point solve. Every free edge and every free vertex near a face is asked for its height
+//! over the face's surface, so walls close together ask for a number that grows with the square of
+//! theirs. A cylinder clears most of them by a closed form ([`Continued::misses`]). On any other
+//! curved surface an edge is asked for at its middle, and not further where that is off the surface.
+//! What is left is counted before it is asked, and a search that would take more than
+//! [`MOST_SOLVES`] has no answer.
+//!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
@@ -43,11 +52,12 @@ use crate::error::query::QueryFailure;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
-use crate::query::api_queries::{face_distances_or_beyond, get_edges, get_faces, FaceDistance};
+use crate::query::api_queries::{face_distances_picked, get_edges, get_faces, FaceDistance};
 use crate::query::edge::{calculate_bounding_box, closest_point};
-use crate::query::face_surface::{face_surface_heights, SurfaceHeight};
+use crate::query::face_surface::{face_surface_heights, Continued, SurfaceHeight};
+use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edgeuse::p1::edge_is_lamina;
-use crate::topology::{edge, vertex, Brep, BrepId, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, FaceId, VertexId};
 use crate::{Point3, Result, SolidError, Vec3};
 
 const OP: &str = "query::open_slots";
@@ -73,6 +83,39 @@ const LEAVES_SURFACE: f64 = 1e-3;
 /// The widest a slot may be, as a part of the shorter of its two sides: the tangent of 22.5
 /// degrees, half the angle that tells along from across.
 const NARROW: f64 = SQRT_2 - 1.0;
+
+/// The most nearest-point solves on curved faces one search may take.
+///
+/// `n` four-sided walls that are no cylinders, all near each other, ask each of their `n` surfaces for
+/// the middle of each of the 4 sides of the `n - 1` others and for each of their 4 corners: `8 n (n -
+/// 1)` solves, 12480 for 40 walls. This lets those 40 through, with a quarter over for what follows.
+/// A solve takes some hundredths of a millisecond, so a search at the limit takes a good part of a
+/// second. Without a limit 160 such walls would take 203520.
+const MOST_SOLVES: usize = 16_000;
+
+/// The solves on curved faces that a search may still take.
+struct Solves {
+    left: Cell<usize>,
+}
+
+impl Solves {
+    fn of(most: usize) -> Self {
+        Self {
+            left: Cell::new(most),
+        }
+    }
+
+    /// Takes `n` off what is left, before they are made.
+    ///
+    /// # Errors
+    /// [`QueryFailure::TooManySolves`] where fewer are left.
+    fn take(&self, n: usize) -> Result<()> {
+        let left = self.left.get().checked_sub(n);
+        self.left
+            .set(left.ok_or_else(|| SolidError::query(OP, QueryFailure::TooManySolves))?);
+        Ok(())
+    }
+}
 
 /// A side that stops short.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +229,8 @@ struct ShortOf {
     /// The rim's middle.
     middle: Point3,
     tolerance: f64,
+    /// Whether the rim's own face has the vertex after all: no corner it stops short of.
+    held: bool,
 }
 
 /// The slots left open in `brep` between faces of different members. `members` names the faces to
@@ -196,25 +241,57 @@ struct ShortOf {
 /// A curve or a surface the kernel has no answer for is passed over: the slot is not told of.
 ///
 /// # Errors
-/// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero; a dangling
-/// id; a cancellation.
+/// [`QueryFailure::InvalidReach`] for a `reach` that is not finite and at least zero;
+/// [`QueryFailure::TooManySolves`] where more than [`MOST_SOLVES`] would be needed, so that it is not
+/// known what is open; a dangling id; a cancellation.
 pub fn open_slots(
     k: &mut Kernel,
     brep: &mut Brep,
     members: &[(FaceId, usize)],
     reach: f64,
 ) -> Result<Vec<OpenSlot>> {
+    search(k, brep, members, reach, &Solves::of(MOST_SOLVES))
+}
+
+/// [`open_slots`] with as many solves as `solves` has left.
+fn search(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    members: &[(FaceId, usize)],
+    reach: f64,
+    solves: &Solves,
+) -> Result<Vec<OpenSlot>> {
     if !reach.is_finite() || reach < 0.0 {
         return Err(SolidError::query(OP, QueryFailure::InvalidReach));
     }
     let member: BTreeMap<FaceId, usize> = members.iter().copied().collect();
     let rims = rims(k, brep, &member)?;
-    let edges = waiting_edges(k, brep, &rims, reach)?;
-    let corners = short_of_corners(k, brep, &rims, reach)?;
-    if edges.is_empty() && corners.is_empty() {
+    // What is asked of every pair is counted for both before the first solve.
+    let (mut near_edges, mut near_corners) = (
+        edges_near(k, brep, &rims.list, reach)?,
+        corners_near(k, brep, &rims, reach)?,
+    );
+    solves.take(near_edges.iter().map(NearEdges::solves).sum())?;
+    solves.take(near_corners.surfaces.iter().map(AtVertices::solves).sum())?;
+    let pairs = on_the_same_surface(k, &mut near_edges)?;
+    let mut edges = waiting_edges(k, brep, &rims, &pairs, reach, solves)?;
+    let mut corners = short_of_corners(k, brep, &rims, &mut near_corners)?;
+    let tolerances = edges.iter().map(|w| w.tolerance);
+    let widest = tolerances
+        .chain(corners.iter().map(|c| c.tolerance))
+        .fold(0.0, f64::max);
+    drop_held(
+        k,
+        brep,
+        &rims.list,
+        (&mut edges, &mut corners),
+        widest,
+        solves,
+    )?;
+    if edges.is_empty() && corners.iter().all(|c| c.held) {
         return Ok(Vec::new());
     }
-    let near = Near::of(k, brep, &edges, &corners)?;
+    let near = Near::of_all(k, brep, &edges, &corners, widest, solves)?;
     let mut found = Vec::new();
     for w in &edges {
         found.extend(edge_slot(&rims.list, w, &near));
@@ -224,18 +301,21 @@ pub fn open_slots(
         brep,
         &rims,
         (corners.as_slice(), reach),
-        &near,
+        (&near, solves),
         &member,
         &mut found,
     )?;
     one_per_gap(brep, &member, found)
 }
 
-/// `answer`, or `None` where the kernel has none; a cancellation is passed on.
+/// `answer`, or `None` where the kernel has none; a cancellation is passed on, and so is a search
+/// that has no answer as a whole ([`QueryFailure::TooManySolves`]).
 pub(super) fn known<T>(answer: Result<T>) -> Result<Option<T>> {
     match answer {
         Ok(answer) => Ok(Some(answer)),
-        Err(e) if e.is_cancelled() => Err(e),
+        Err(e) if e.is_cancelled() || e.query_failure() == Some(&QueryFailure::TooManySolves) => {
+            Err(e)
+        }
         Err(_) => Ok(None),
     }
 }
@@ -404,6 +484,68 @@ pub(super) fn heights(
     Ok(known(face_surface_heights(k, brep, f, points))?.unwrap_or_default())
 }
 
+/// The heights of those of `points` that `asked` names, by position, over face `f`'s surface
+/// continued for them all; `None` for the others and where the surface has none. One the kernel
+/// fails at leaves them all without.
+fn heights_of(
+    k: &Kernel,
+    brep: &Brep,
+    f: FaceId,
+    points: &[Point3],
+    asked: &dyn Fn(usize, &Continued) -> bool,
+    solves: &Solves,
+) -> Result<Vec<Option<SurfaceHeight>>> {
+    let none = vec![None; points.len()];
+    let Some(mut over) = known(Continued::over(k, brep, f, points))? else {
+        return Ok(none);
+    };
+    let asked: Vec<bool> = (0..points.len()).map(|i| asked(i, &over)).collect();
+    if over.is_curved() {
+        solves.take(asked.iter().filter(|a| **a).count())?;
+    }
+    let mut out = Vec::new();
+    for (&p, asked) in points.iter().zip(asked) {
+        let height = if asked {
+            known(over.height(k, p))?
+        } else {
+            Some(None)
+        };
+        let Some(height) = height else {
+            return Ok(none);
+        };
+        out.push(height);
+    }
+    Ok(out)
+}
+
+/// Whether all of `points`, and there are some, are known to lie on face `f`'s surface continued,
+/// within `tolerance`. The first that doesn't is the last asked.
+fn all_on(
+    k: &Kernel,
+    brep: &Brep,
+    f: FaceId,
+    points: &[Point3],
+    tolerance: f64,
+    solves: &Solves,
+) -> Result<bool> {
+    let Some(mut over) = known(Continued::over(k, brep, f, points))? else {
+        return Ok(false);
+    };
+    if points.is_empty() || points.iter().any(|p| over.misses(*p, tolerance)) {
+        return Ok(false);
+    }
+    for &p in points {
+        if over.is_curved() {
+            solves.take(1)?;
+        }
+        let height = known(over.height(k, p))?.flatten();
+        if height.is_none_or(|h| h.height > tolerance) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the point a height was taken of lies off the surface by more than a gap that runs in
 /// the surface would. Its distance would not do: past a side of a B-spline, where the surface goes
 /// on, that is the distance to the side.
@@ -417,6 +559,7 @@ struct Runs<'a> {
     brep: &'a Brep,
     rims: &'a Rims,
     reach: f64,
+    solves: &'a Solves,
     /// Whether a rim, by position, lies on a face's surface: asked once.
     on: BTreeMap<(usize, FaceId), bool>,
     /// Whether the first face goes on in the second's surface: asked once.
@@ -424,12 +567,13 @@ struct Runs<'a> {
 }
 
 impl<'a> Runs<'a> {
-    fn new(k: &'a Kernel, brep: &'a Brep, rims: &'a Rims, reach: f64) -> Self {
+    fn new(k: &'a Kernel, brep: &'a Brep, rims: &'a Rims, reach: f64, solves: &'a Solves) -> Self {
         Self {
             k,
             brep,
             rims,
             reach,
+            solves,
             on: BTreeMap::new(),
             goes_on: BTreeMap::new(),
         }
@@ -444,12 +588,8 @@ impl<'a> Runs<'a> {
             return Ok(false);
         };
         let points: Vec<Point3> = r.stations.iter().map(|s| s.0).collect();
-        let over = heights(self.k, self.brep, f, &points)?;
         let tolerance = self.reach.max(2.0 * r.tolerance);
-        let on = !over.is_empty()
-            && over
-                .iter()
-                .all(|h| h.is_some_and(|h| h.height <= tolerance));
+        let on = all_on(self.k, self.brep, f, &points, tolerance, self.solves)?;
         self.on.insert((i, f), on);
         Ok(on)
     }
@@ -473,13 +613,7 @@ impl<'a> Runs<'a> {
                 }
             }
         }
-        let on = whole && !points.is_empty() && {
-            let over = heights(self.k, self.brep, f, &points)?;
-            !over.is_empty()
-                && over
-                    .iter()
-                    .all(|h| h.is_some_and(|h| h.height <= tolerance))
-        };
+        let on = whole && all_on(self.k, self.brep, f, &points, tolerance, self.solves)?;
         self.goes_on.insert((h, f), on);
         Ok(on)
     }
@@ -550,14 +684,38 @@ impl<'a> Runs<'a> {
     }
 }
 
-/// The pairs of rims, the short one first, of different members, where the second comes near
-/// enough the first and lies on its face's surface continued.
-fn on_the_same_surface(
-    k: &Kernel,
-    brep: &Brep,
-    rims: &[Rim],
-    reach: f64,
-) -> Result<Vec<(usize, usize)>> {
+/// A rim near a face, with where it is asked for on the face's surface.
+struct NearRim {
+    /// Its position in the rims.
+    rim: usize,
+    tolerance: f64,
+    /// Its middle first. It lies on the surface where one of them does.
+    asked: Vec<Point3>,
+}
+
+/// The rims of other members near a face's own.
+struct NearEdges {
+    /// The pairs of rims, one of the face first.
+    pairs: Vec<(usize, usize)>,
+    /// The face's surface, and the rims that may lie on it.
+    surface: Continued,
+    rims: Vec<NearRim>,
+}
+
+impl NearEdges {
+    /// The most solves it takes to ask for them.
+    fn solves(&self) -> usize {
+        if self.surface.is_curved() {
+            self.rims.iter().map(|r| r.asked.len()).sum()
+        } else {
+            0
+        }
+    }
+}
+
+/// For each face with a rim that a rim of another member comes near enough, those pairs. A face
+/// whose surface the kernel has no answer for is left out.
+fn edges_near(k: &Kernel, brep: &Brep, rims: &[Rim], reach: f64) -> Result<Vec<NearEdges>> {
     let mut order: Vec<(usize, &Rim)> = rims.iter().enumerate().collect();
     order.sort_by(|a, b| a.1.holds.min.x.total_cmp(&b.1.holds.min.x));
     let mut near: BTreeMap<FaceId, Vec<(usize, usize)>> = BTreeMap::new();
@@ -576,27 +734,64 @@ fn on_the_same_surface(
     let mut out = Vec::new();
     for (face, pairs) in near {
         k.check_cancelled(OP)?;
-        // Each rim is asked about once for the face, at its first, middle and last station.
-        let asked: BTreeSet<usize> = pairs.iter().map(|p| p.1).collect();
-        let mut points = Vec::new();
-        let mut whose = Vec::new();
-        for &i in &asked {
-            let Some(r) = rims.get(i) else { continue };
-            for s in [0, 4, 8] {
-                if let Some(&(p, _)) = r.stations.get(s) {
-                    points.push(p);
-                    whose.push((i, reach.max(2.0 * r.tolerance)));
+        // Each rim is asked about once for the face, at its middle, first and last station.
+        let others: BTreeSet<usize> = pairs.iter().map(|p| p.1).collect();
+        let stations = |i: &usize| {
+            let rim = rims.get(*i);
+            [4, 0, 8].map(|s| rim.and_then(|r| r.stations.get(s)).map(|s| s.0))
+        };
+        let points: Vec<Point3> = others.iter().flat_map(stations).flatten().collect();
+        let Some(surface) = known(Continued::over(k, brep, face, &points))? else {
+            continue;
+        };
+        // The ends cost nothing on a plane and little on a cylinder.
+        let at_most = if surface.is_curved() && !surface.is_cylinder() {
+            1
+        } else {
+            3
+        };
+        let mut asked = Vec::new();
+        for i in &others {
+            let Some(r) = rims.get(*i) else { continue };
+            let tolerance = reach.max(2.0 * r.tolerance);
+            let stations = stations(i).into_iter().take(at_most).flatten();
+            asked.push(NearRim {
+                rim: *i,
+                tolerance,
+                asked: stations
+                    .filter(|p| !surface.misses(*p, tolerance))
+                    .collect(),
+            });
+        }
+        out.push(NearEdges {
+            pairs,
+            surface,
+            rims: asked,
+        });
+    }
+    Ok(out)
+}
+
+/// The pairs of rims, the short one first, of different members, where the second comes near
+/// enough the first and lies on its face's surface continued.
+fn on_the_same_surface(k: &Kernel, near: &mut [NearEdges]) -> Result<Vec<(usize, usize)>> {
+    let mut out = Vec::new();
+    'faces: for n in near {
+        k.check_cancelled(OP)?;
+        let mut on = BTreeSet::new();
+        for r in &n.rims {
+            for &p in &r.asked {
+                // One the kernel fails at leaves the face without an answer.
+                let Some(height) = known(n.surface.height(k, p))? else {
+                    continue 'faces;
+                };
+                if height.is_some_and(|h| h.height <= r.tolerance) {
+                    on.insert(r.rim);
+                    break;
                 }
             }
         }
-        let over = heights(k, brep, face, &points)?;
-        let on: BTreeSet<usize> = whose
-            .iter()
-            .zip(&over)
-            .filter(|((_, tolerance), h)| h.is_some_and(|h| h.height <= *tolerance))
-            .map(|((i, _), _)| *i)
-            .collect();
-        out.extend(pairs.into_iter().filter(|p| on.contains(&p.1)));
+        out.extend(n.pairs.iter().filter(|p| on.contains(&p.1)));
     }
     out.sort_unstable();
     Ok(out)
@@ -604,10 +799,17 @@ fn on_the_same_surface(
 
 /// The free edges that wait beyond a rim of another member, on its surface and along it, with a
 /// narrow gap between.
-fn waiting_edges(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec<Waiting>> {
+fn waiting_edges(
+    k: &Kernel,
+    brep: &Brep,
+    rims: &Rims,
+    pairs: &[(usize, usize)],
+    reach: f64,
+    solves: &Solves,
+) -> Result<Vec<Waiting>> {
     let mut out = Vec::new();
-    let mut runs = Runs::new(k, brep, rims, reach);
-    for (short, waits) in on_the_same_surface(k, brep, &rims.list, reach)? {
+    let mut runs = Runs::new(k, brep, rims, reach, solves);
+    for &(short, waits) in pairs {
         k.check_cancelled(OP)?;
         let (Some(e), Some(g)) = (rims.list.get(short), rims.list.get(waits)) else {
             continue;
@@ -630,16 +832,25 @@ fn waiting_edges(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec
         }
         let tos: Vec<Point3> = places.iter().map(|p| p.to).collect();
         let ats: Vec<Point3> = places.iter().map(|p| p.at).collect();
-        let over_short = heights(k, brep, e.face, &tos)?;
-        let over_other = heights(k, brep, g.face, &ats)?;
+        let may_be_on =
+            |i: usize, s: &Continued| tos.get(i).is_some_and(|p| !s.misses(*p, tolerance));
+        let over_short = heights_of(k, brep, e.face, &tos, &may_be_on, solves)?;
+        let on: Vec<bool> = over_short
+            .iter()
+            .map(|h| h.is_some_and(|h| h.height <= tolerance))
+            .collect();
+        if !on.contains(&true) {
+            continue;
+        }
+        let is_on = |i: usize, _: &Continued| on.get(i) == Some(&true);
+        let over_other = heights_of(k, brep, g.face, &ats, &is_on, solves)?;
         let mut kept = Vec::new();
-        for ((p, over), other) in places.into_iter().zip(over_short).zip(over_other) {
-            let (Some(over), Some(other)) = (over, other) else {
+        for (p, other) in places.into_iter().zip(over_other) {
+            // One that is not on the short side's surface was not asked for here.
+            let Some(other) = other else {
                 continue;
             };
-            if over.height <= tolerance
-                && leaves(&other, p.gap, tolerance)
-                && is_nearest(k, brep, own, p.to, p.gap, tolerance)?
+            if leaves(&other, p.gap, tolerance) && is_nearest(k, brep, own, p.to, p.gap, tolerance)?
             {
                 kept.push(p);
             }
@@ -674,14 +885,51 @@ fn waiting_edges(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec
     Ok(out)
 }
 
-/// The free vertices a rim stops narrowly short of, each on the rim's surface continued.
-fn short_of_corners(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<Vec<ShortOf>> {
+/// A free vertex near a rim, that may lie on the rim's surface.
+struct NearCorner {
+    vertex: VertexId,
+    to: Point3,
+    tolerance: f64,
+}
+
+/// A face's surface with the vertices it is asked for, each once.
+struct AtVertices {
+    surface: Continued,
+    asked: BTreeMap<VertexId, Point3>,
+}
+
+impl AtVertices {
+    /// The solves it takes to ask for them.
+    fn solves(&self) -> usize {
+        if self.surface.is_curved() {
+            self.asked.len()
+        } else {
+            0
+        }
+    }
+}
+
+/// The free vertices near the rims.
+struct NearCorners {
+    surfaces: Vec<AtVertices>,
+    /// The rims in their order, each with the position of its surface.
+    rims: Vec<(usize, usize, Vec<NearCorner>)>,
+}
+
+/// The free vertices narrowly beyond each rim that may lie on the rim's surface continued. A rim
+/// whose surface the kernel has no answer for is left out.
+fn corners_near(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<NearCorners> {
     let mut corners = Vec::new();
     for &v in rims.at.keys() {
         corners.push((v, vertex::point(brep, v)?, vertex::tolerance(brep, v)?));
     }
     corners.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
-    let mut out = Vec::new();
+    let mut out = NearCorners {
+        surfaces: Vec::new(),
+        rims: Vec::new(),
+    };
+    // The rims of one face share its surface where that is the same for any points.
+    let mut whole: BTreeMap<FaceId, usize> = BTreeMap::new();
     for (i, e) in rims.list.iter().enumerate() {
         k.check_cancelled(OP)?;
         let within = e.within();
@@ -691,16 +939,90 @@ fn short_of_corners(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<
             .filter(|c| within.contains_point(c.1, 0.0))
             .copied()
             .collect();
+        if near.is_empty() {
+            continue;
+        }
+        let at = if let Some(&at) = whole.get(&e.face) {
+            at
+        } else {
+            let points: Vec<Point3> = near.iter().map(|c| c.1).collect();
+            let Some(surface) = known(Continued::over(k, brep, e.face, &points))? else {
+                continue;
+            };
+            if surface.is_whole() {
+                whole.insert(e.face, out.surfaces.len());
+            }
+            out.surfaces.push(AtVertices {
+                surface,
+                asked: BTreeMap::new(),
+            });
+            out.surfaces.len() - 1
+        };
+        let Some(AtVertices { surface, asked }) = out.surfaces.get_mut(at) else {
+            continue;
+        };
+        let mut may = Vec::new();
+        for (vertex, to, own) in near {
+            let tolerance = reach.max(e.tolerance + own);
+            // A vertex of the rim's own face is nothing it stops short of.
+            let faces = rims.faces_at.get(&vertex);
+            if faces.is_some_and(|f| f.contains(&(e.member, e.face)))
+                || surface.misses(to, tolerance)
+            {
+                continue;
+            }
+            asked.insert(vertex, to);
+            may.push(NearCorner {
+                vertex,
+                to,
+                tolerance,
+            });
+        }
+        out.rims.push((i, at, may));
+    }
+    Ok(out)
+}
+
+/// The free vertices a rim stops narrowly short of, each on the rim's surface continued.
+fn short_of_corners(
+    k: &Kernel,
+    brep: &Brep,
+    rims: &Rims,
+    near: &mut NearCorners,
+) -> Result<Vec<ShortOf>> {
+    // `None` for a vertex the kernel failed at.
+    let mut heights = Vec::new();
+    for AtVertices { surface, asked } in &mut near.surfaces {
+        k.check_cancelled(OP)?;
+        let mut over = BTreeMap::new();
+        for (v, p) in asked {
+            over.insert(*v, known(surface.height(k, *p))?);
+        }
+        heights.push(over);
+    }
+    let mut out = Vec::new();
+    for (i, at, corners) in &near.rims {
+        k.check_cancelled(OP)?;
+        let (Some(e), Some(over)) = (rims.list.get(*i), heights.get(*at)) else {
+            continue;
+        };
         let Some(&(middle, _)) = e.stations.get(4) else {
             continue;
         };
-        let points: Vec<Point3> = near.iter().map(|c| c.1).collect();
-        if points.is_empty() {
+        // One the kernel failed at leaves the rim without an answer.
+        if corners
+            .iter()
+            .any(|c| over.get(&c.vertex).is_none_or(Option::is_none))
+        {
             continue;
         }
-        let over = heights(k, brep, e.face, &points)?;
-        for ((v, to, own), over) in near.into_iter().zip(over) {
-            let tolerance = reach.max(e.tolerance + own);
+        for &NearCorner {
+            vertex,
+            to,
+            tolerance,
+        } in corners
+        {
+            let over = over.get(&vertex).copied().flatten().flatten();
             let Some(over) = over.filter(|o| o.height <= tolerance) else {
                 continue;
             };
@@ -714,18 +1036,65 @@ fn short_of_corners(k: &Kernel, brep: &Brep, rims: &Rims, reach: f64) -> Result<
                 && is_nearest(k, brep, rims.edges_of.get(&e.face), to, gap, tolerance)?
             {
                 out.push(ShortOf {
-                    rim: i,
-                    vertex: v,
+                    rim: *i,
+                    vertex,
                     place: Place { at: f.at, to, gap },
                     tangent: f.tangent,
                     normal: over.normal,
                     middle,
                     tolerance,
+                    held: false,
                 });
             }
         }
     }
     Ok(out)
+}
+
+/// Takes out the places where the short side's own face has what waits beyond the side, and marks
+/// the corners it has ([`ShortOf::held`]): most candidates on a sheet that goes on past its side's
+/// neighbours, each for one solve on that face instead of one on every face near.
+fn drop_held(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    rims: &[Rim],
+    (edges, corners): (&mut Vec<Waiting>, &mut Vec<ShortOf>),
+    widest: f64,
+    solves: &Solves,
+) -> Result<()> {
+    let face_of = |rim: usize| rims.get(rim).map(|r| r.face);
+    let mut wanted: BTreeMap<FaceId, BTreeSet<[u64; 3]>> = BTreeMap::new();
+    let mut points = Vec::new();
+    for w in edges.iter() {
+        let Some(f) = face_of(w.short) else { continue };
+        for p in &w.places {
+            wanted.entry(f).or_default().insert(bits(p.to));
+            points.push(p.to);
+        }
+    }
+    for c in corners.iter() {
+        let Some(f) = face_of(c.rim) else { continue };
+        wanted.entry(f).or_default().insert(bits(c.place.to));
+        points.push(c.place.to);
+    }
+    let faces: Vec<FaceId> = wanted.keys().copied().collect();
+    let asked = |f: FaceId, p: Point3| {
+        wanted
+            .get(&f)
+            .is_some_and(|points| points.contains(&bits(p)))
+    };
+    let near = Near::of(k, brep, (faces, points), widest, &asked, solves)?;
+    for w in edges.iter_mut() {
+        if let Some(f) = face_of(w.short) {
+            let tolerance = w.tolerance;
+            w.places.retain(|p| !near.has(f, p.to, tolerance));
+        }
+    }
+    edges.retain(|w| !w.places.is_empty());
+    for c in corners.iter_mut() {
+        c.held = face_of(c.rim).is_some_and(|f| near.has(f, c.place.to, c.tolerance));
+    }
+    Ok(())
 }
 
 /// The faces of the body near the points the candidates name.
@@ -742,32 +1111,80 @@ fn bits(p: Point3) -> [u64; 3] {
 }
 
 impl Near {
-    /// Measured once, for every point of every candidate together.
-    fn of(k: &mut Kernel, brep: &mut Brep, edges: &[Waiting], corners: &[ShortOf]) -> Result<Self> {
+    /// Measured once, for every point of every candidate together, but a corner that is held
+    /// ([`ShortOf::held`]): there only the rim's middle, for the others at the vertex.
+    fn of_all(
+        k: &mut Kernel,
+        brep: &mut Brep,
+        edges: &[Waiting],
+        corners: &[ShortOf],
+        widest: f64,
+        solves: &Solves,
+    ) -> Result<Self> {
         let faces = known(get_faces(brep))?.unwrap_or_default();
-        let mut at = BTreeMap::new();
-        let mut points = Vec::new();
+        let free: BTreeSet<VertexId> = corners
+            .iter()
+            .filter(|c| !c.held)
+            .map(|c| c.vertex)
+            .collect();
         let named = edges
             .iter()
             .flat_map(|w| w.places.iter().flat_map(|p| [p.at, p.to]))
-            .chain(corners.iter().flat_map(|c| [c.place.to, c.middle]));
+            .chain(
+                corners
+                    .iter()
+                    .filter(|c| free.contains(&c.vertex))
+                    .flat_map(|c| [(!c.held).then_some(c.place.to), Some(c.middle)])
+                    .flatten(),
+            )
+            .collect();
+        Self::of(k, brep, (faces, named), widest, &|_, _| true, solves)
+    }
+
+    /// How far each of `points` is from each of `faces`, for the pairs `asked` names; the others are
+    /// not measured.
+    fn of(
+        k: &mut Kernel,
+        brep: &mut Brep,
+        (faces, named): (Vec<FaceId>, Vec<Point3>),
+        widest: f64,
+        asked: &dyn Fn(FaceId, Point3) -> bool,
+        solves: &Solves,
+    ) -> Result<Self> {
+        let mut at = BTreeMap::new();
+        let mut points = Vec::new();
         for p in named {
             at.entry(bits(p)).or_insert_with(|| {
                 points.push(p);
                 points.len() - 1
             });
         }
-        let widest = edges
-            .iter()
-            .map(|w| w.tolerance)
-            .chain(corners.iter().map(|c| c.tolerance))
-            .fold(0.0, f64::max);
+        let mut curved = BTreeSet::new();
+        for &f in &faces {
+            let support = face::surface(brep, f)?.and_then(AnalyticSupport::of);
+            if !matches!(support, Some(AnalyticSupport::Plane { .. })) {
+                curved.insert(f);
+            }
+        }
+        let mut pick = |f: FaceId, near: &mut Vec<usize>| {
+            near.retain(|j| points.get(*j).is_some_and(|p| asked(f, *p)));
+            solves.take(if curved.contains(&f) { near.len() } else { 0 })
+        };
         let id = BrepId::from_index(0);
-        let rows = known(face_distances_or_beyond(
-            k, brep, id, &faces, &points, widest,
+        let rows = known(face_distances_picked(
+            k, brep, id, &faces, &points, widest, &mut pick,
         ))?
         .unwrap_or_default();
         Ok(Self { faces, rows, at })
+    }
+
+    /// Whether `p` is known to be within `tolerance` of face `f`.
+    fn has(&self, f: FaceId, p: Point3, tolerance: f64) -> bool {
+        let row = self.faces.iter().position(|g| *g == f);
+        let row = row.and_then(|i| self.rows.get(i));
+        let j = self.at.get(&bits(p));
+        let distance = row.zip(j).and_then(|(row, j)| row.get(*j));
+        matches!(distance, Some(FaceDistance::Measured(d)) if *d <= tolerance)
     }
 
     /// The faces within `tolerance` of `p`; `None` where that was not measured, of any face that
@@ -851,12 +1268,12 @@ fn corner_slots(
     brep: &Brep,
     rims: &Rims,
     (corners, reach): (&[ShortOf], f64),
-    near: &Near,
+    (near, solves): (&Near, &Solves),
     member: &BTreeMap<FaceId, usize>,
     found: &mut Vec<OpenSlot>,
 ) -> Result<()> {
-    let mut runs = Runs::new(k, brep, rims, reach);
-    for c in corners {
+    let mut runs = Runs::new(k, brep, rims, reach, solves);
+    for c in corners.iter().filter(|c| !c.held) {
         let Some(e) = rims.list.get(c.rim) else {
             continue;
         };
@@ -897,7 +1314,8 @@ fn corner_slots(
             if found.iter().any(pair) {
                 continue;
             }
-            let over = heights(k, brep, other, &[c.place.to, c.place.at])?;
+            let ends = [c.place.to, c.place.at];
+            let over = heights_of(k, brep, other, &ends, &|_, _| true, solves)?;
             let [Some(corner), Some(rim)] = over.as_slice() else {
                 continue;
             };
@@ -1035,8 +1453,12 @@ fn widest_of_each(mut found: Vec<Found>) -> Vec<OpenSlot> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::primitive::api_primitives::{create_box, create_plane};
+    use crate::blend::fillet_section::station::as_b_spline;
+    use crate::math::det;
+    use crate::primitive::api_primitives::{create_box, create_partial_cylinder, create_plane};
     use crate::query::api_queries::{face_bounding_box, forced};
+    use crate::query::face_surface::counted;
+    use crate::surface::surface::Surface;
     use crate::topology::brep::p7::copy_faces_carrying;
 
     /// Nine places 2 apart up an edge, z 1 to 17. As wide all along but for rounding, the middle
@@ -1104,6 +1526,101 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `n` walls 0.5 apart along y, each the part of a cylinder of radius 100 from 60 to 120 degrees,
+    /// 40 high: a chord of 100 and an arc of 104.7. Each is a member of its own; `spline` makes their
+    /// surfaces the same as B-splines. A plate far off, of no member, is in the body too.
+    fn walls(k: &mut Kernel, n: usize, spline: bool) -> (Brep, Vec<(FaceId, usize)>) {
+        let mut b = create_plane(k, Point3::new(0.0, 0.0, -1e4), 1.0, 1.0).unwrap();
+        let mut members: Vec<(FaceId, usize)> = Vec::new();
+        for i in 0..n {
+            let at = Point3::new(0.0, 0.5 * i as f64, 0.0);
+            let mut part = create_partial_cylinder(k, at, 100.0, 40.0, 60.0, 120.0).unwrap();
+            let round = |b: &Brep, f: &FaceId| {
+                let support = AnalyticSupport::of(face::surface(b, *f).unwrap().unwrap());
+                matches!(support, Some(AnalyticSupport::Cylinder { .. }))
+            };
+            let mut wall = get_faces(&part).unwrap();
+            wall.retain(|f| round(&part, f));
+            assert_eq!(wall.len(), 1);
+            copy_faces_carrying(k, &mut part, &wall, &mut b).unwrap();
+            let all = get_faces(&b).unwrap();
+            let new = all
+                .iter()
+                .find(|f| round(&b, f) && members.iter().all(|m| m.0 != **f))
+                .unwrap();
+            members.push((*new, i));
+        }
+        for (f, _) in members.iter().filter(|_| spline) {
+            let surface = face::surface(&b, *f).unwrap().unwrap();
+            let form = as_b_spline(k, surface).unwrap().unwrap().into_owned();
+            b.face_mut(*f).unwrap().surface = Some(Surface::from(form));
+        }
+        (b, members)
+    }
+
+    /// 40 curved walls 0.5 apart, each near all the others: their arcs reach 43.4 to every side, the
+    /// walls stand within 19.5. As B-splines each of the 40 surfaces is asked once for the middle of
+    /// each of the 4 sides of the 39 others, and once for each of their 4 corners: 2 x 40 x 39 x 4 =
+    /// 12480 solves, and no more, as nothing lies on another's surface. With one fewer allowed there
+    /// is no answer, and not one solve is made. As cylinders none is needed.
+    #[test]
+    fn curved_walls_side_by_side_take_a_solve_for_each_side_and_corner_near() {
+        let mut k = Kernel::default();
+        let k = &mut k;
+        for (spline, want) in [(true, 12_480), (false, 0)] {
+            let (mut b, members) = walls(k, 40, spline);
+            counted::take();
+            let solves = Solves::of(want);
+            let found = search(k, &mut b, &members, 1e-5, &solves).unwrap();
+            assert!(found.is_empty(), "{spline}: {found:?}");
+            assert_eq!(counted::take(), want, "{spline}");
+            assert_eq!(solves.left.get(), 0, "{spline}");
+            if spline {
+                let few = Solves::of(want - 1);
+                let refused = search(k, &mut b, &members, 1e-5, &few).unwrap_err();
+                let why = refused.query_failure();
+                assert_eq!(why, Some(&QueryFailure::TooManySolves), "{refused}");
+                assert_eq!(counted::take(), 0);
+            }
+            assert!(open_slots(k, &mut b, &members, 1e-5).unwrap().is_empty());
+        }
+    }
+
+    /// A point that a cylinder's closed form clears is one the solve finds higher than asked for, and
+    /// one that it doesn't clear is either near the surface or faces no ruling that the continued
+    /// cylinder surely covers. Round a cylinder of radius 100 that covers 60 to 120 degrees, all the
+    /// way and at seven distances from its axis.
+    #[test]
+    fn what_a_closed_form_clears_the_solve_finds_off_the_surface() {
+        let mut k = Kernel::default();
+        let (b, members) = walls(&mut k, 1, false);
+        let tolerance = 1e-5;
+        let mut points = Vec::new();
+        for i in 0..36 {
+            let turn = (10.0 * f64::from(i)).to_radians();
+            for radius in [40.0, 99.0, 100.0 - 1e-4, 100.0, 100.0 + 1e-4, 101.0, 180.0] {
+                let (x, y) = (radius * det::cos(turn), radius * det::sin(turn));
+                points.push((i, radius, Point3::new(x, y, f64::from(i) - 5.0)));
+            }
+        }
+        let at: Vec<Point3> = points.iter().map(|p| p.2).collect();
+        let mut over = Continued::over(&k, &b, members[0].0, &at).unwrap();
+        let mut cleared = 0;
+        for (i, radius, p) in points {
+            let height = over.height(&k, p).unwrap().unwrap().height;
+            let off = (radius - 100.0_f64).abs();
+            if over.misses(p, tolerance) {
+                cleared += 1;
+                assert!((height - off).abs() < 1e-6, "{i}, {radius}: {height}");
+                assert!(height > tolerance, "{i}, {radius}: {height}");
+            } else if (6..=12).contains(&i) {
+                assert!(off < 1e-9, "{i}, {radius}");
+            }
+        }
+        // The 7 turns over the wall at least, of the 6 distances off it.
+        assert!(cleared >= 42, "{cleared}");
     }
 
     /// Two gaps joined by a narrower slot that meets both are one gap, told at its widest: the
