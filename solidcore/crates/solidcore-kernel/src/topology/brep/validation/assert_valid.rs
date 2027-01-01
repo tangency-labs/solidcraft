@@ -23,6 +23,7 @@
 //! | `edge::edge`, `edge::edgeuse`, `edge::curve` (private) | `SmEdge::AssertValid`, `sm_AssertTestEdge14`, `SmEdgeuse::AssertValid`, the virtual `SmCurve::AssertValid` |
 //! | `vertex::vertex`, `vertex::vertexuse` (private) | `SmVertex::AssertValid`, `SmVertexuse::AssertValid` |
 //! | [`curve_assert_valid`] | the virtual `SmCurve::AssertValid` of a free-standing curve |
+//! | [`edge_curve_assert_valid`] | none (the same check of a curve or a UV trim an edge is about to be given, with the edge's ends) |
 //! | `curves` (private) | `SmOffsetCurve`, `SmProjectedCurve`, `SmHermiteCurve`, `SmCrvOnSurf`, `SmCrvInVolume::AssertValid` |
 //! | `seams` (private) | the callees other packages port (see that module) |
 //!
@@ -74,6 +75,37 @@ use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::UNDEF_DOUBLE;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
+
+/// Gather independent geometry checks in input order. A missing result falls
+/// back to the serial walk. Ordinary failures are reported at the entity's
+/// position in that walk. An unported step is left to it too, so that whatever
+/// the walk finds or fails on first still comes first; only a cancel stops here.
+fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
+    k: &Kernel,
+    work: &[T],
+    check: impl Fn(&Kernel, &T) -> (Id, Result<Value>) + Sync,
+) -> Result<BTreeMap<Id, Result<Value>>> {
+    let mut out = BTreeMap::new();
+    if work.len() < 4 {
+        return Ok(out);
+    }
+    if let Some(results) = crate::beside::work_beside(k, work.len(), |wk, i| {
+        work.get(i).map(|item| check(wk, item))
+    }) {
+        for (result, counted) in results {
+            k.work_counters.add_counted(&counted);
+            let Some((id, result)) = result else { continue };
+            match result {
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) if err.is_unported_or_cancelled() => {}
+                other => {
+                    out.insert(id, other);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// The existing virtual curve check for owned geometry outside an edge or UV trim.
 /// A curve-bounded surface uses it for its contained 3D and UV boundary curves.
@@ -519,7 +551,7 @@ pub fn check_brep_local(
     let mut ok = brep::edge_tolerances(k, b, &mut cx, &edge_list)?;
     for f in face_list {
         k.check_cancelled(OP)?;
-        ok &= face::face(k, b, &mut cx, f)?;
+        ok &= face::face(k, b, &mut cx, f, None)?;
     }
     for l in loop_list {
         k.check_cancelled(OP)?;
@@ -527,7 +559,7 @@ pub fn check_brep_local(
     }
     for e in edge_list {
         k.check_cancelled(OP)?;
-        ok &= edge::edge(k, b, &mut cx, e)?;
+        ok &= edge::edge(k, b, &mut cx, e, None)?;
     }
     for v in vertex_list {
         k.check_cancelled(OP)?;
@@ -1067,6 +1099,30 @@ pub fn curve_assert_valid(
     edge::curve_in_walk(
         k, curve, reports, level, key, polar_key, None, None, &mut walk,
     )
+}
+
+/// Whether the check of `b` would pass `curve` as the 3D curve of its edge `e`, or with
+/// `trim_surface` as a UV trim of `e` on that surface (not upstream): the virtual curve check
+/// as the edge and edge-use checks run it on their own curves, at [`CheckLevel::Level2`] with
+/// the edge's ends ([`edge_ends`], WR-668). For a caller that chooses an edge's curve before it
+/// puts it in the body.
+///
+/// # Errors
+///
+/// As [`curve_assert_valid`], and the arena lookups of the edge's ends.
+pub fn edge_curve_assert_valid(
+    k: &Kernel,
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    curve: &mut crate::curve::curve::Curve,
+    trim_surface: Option<&crate::surface::surface::Surface>,
+) -> Result<bool> {
+    let ends = edge_ends(k, b, e)?;
+    let key = ObjectKey(0);
+    let polar_key = curves::Walk::new(key).next_key()?;
+    let level = CheckLevel::Level2.code();
+    let ends = Some(&ends);
+    edge::curve(k, curve, None, level, key, polar_key, trim_surface, ends)
 }
 
 /// Per-run upper bounds computed via certified B-spline nets during a validate-only

@@ -482,6 +482,42 @@ fn circles_tangent_equal_concentric() {
     assert!(sk.center(c3).unwrap().dist(sk.center(c2).unwrap()) < 1e-7);
 }
 
+#[test]
+fn equal_to_an_arc_opens_a_collapsed_line() {
+    for length in [0.0, 0.001] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(length, 10.0), None, None, None).unwrap();
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(-5.0, 0.0), [Some(0), None, None], None).unwrap();
+        sk.curves[b].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok(), "{report:?}");
+        let (p, q) = sk.curves[a].kind.ends().unwrap();
+        assert!((sk.points[p].pos.dist(sk.points[q].pos) - 5.0 * PI).abs() < 1e-6);
+        if length > 0.0 {
+            assert!((sk.points[p].pos.y - sk.points[q].pos.y).abs() < 1e-6);
+        }
+    }
+}
+
+/// #37699: the free end starts within a derivative step of the start, on either side.
+/// With radius 5 the line calls for a quarter turn or three quarters of a turn.
+#[test]
+fn equal_line_arc_solves_on_both_sides_of_a_full_turn() {
+    for (dy, sweep, y) in [(1e-8, FRAC_PI_2, 5.0), (-1e-8, 3.0 * FRAC_PI_2, -5.0)] {
+        let mut sk = Sketch::new();
+        let a = sk.add_line(v(0.0, 10.0), v(5.0 * sweep, 10.0), None, None, None).unwrap();
+        sk.curves[a].fixed = true;
+        let b = sk.add_arc(Vec2::ZERO, v(5.0, 0.0), v(5.0, dy), [Some(0), None, None], None).unwrap();
+        let (start, end) = sk.curves[b].kind.ends().unwrap();
+        sk.points[start].fixed = true;
+        sk.add_constraint(ConstraintKind::EqualLineArc { a, b }, None).unwrap();
+        let report = solve(&mut sk);
+        assert!(report.ok() && report.dof == 0, "{report:?}");
+        assert!(sk.points[end].pos.dist(v(0.0, y)) < 1e-6, "{:?}", sk.points[end].pos);
+    }
+}
+
 /// The major and minor half-axes of ellipse `e`.
 fn ellipse_axes(sk: &Sketch, e: usize) -> (f64, f64) {
     let CurveKind::Ellipse { c, m, r } = sk.curves[e].kind else { panic!("not an ellipse") };
@@ -612,6 +648,105 @@ fn a_tangent_to_an_ellipse_or_a_conic_touches_and_never_crosses() {
     if solve(&mut sk).ok() {
         let (a, b) = line_pts(&sk, l);
         assert_touches("the line across the conic", freeform_gap_range(&sk, k, side(a, b)));
+    }
+}
+
+/// How far open curve `c`, read from its exact pieces, is from touching the other curve: the least
+/// `gap` where the gap turns along the curve, or at an end where the two directions agree.
+/// `across(q, u)` is the sine between the curve's direction `u` at `q` and the other curve's.
+fn touch_miss(sk: &Sketch, c: usize, gap: impl Fn(Vec2) -> f64, across: impl Fn(Vec2, Vec2) -> f64) -> f64 {
+    let n = 20_000;
+    let segs = sk.exact_segs(c).unwrap();
+    let at: Vec<(Vec2, Vec2)> = segs
+        .iter()
+        .flat_map(|seg| (0..=n).map(move |i| i as f64 / n as f64).map(move |t| (seg.point_at(t), seg.derivative(t).normalized().unwrap())))
+        .collect();
+    let turns = at.windows(2).filter(|w| across(w[0].0, w[0].1) * across(w[1].0, w[1].1) <= 0.0).map(|w| gap(w[0].0).abs());
+    let ends = [at[0], at[at.len() - 1]].into_iter().filter(|(q, u)| across(*q, *u).abs() < 1e-3).map(|(q, _)| gap(q).abs());
+    turns.chain(ends).fold(f64::INFINITY, f64::min)
+}
+
+/// A control-point spline over `at`, held where it is.
+fn held_control_spline(sk: &mut Sketch, at: &[Vec2]) -> usize {
+    let pts = at.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+    for p in &mut sk.points {
+        p.fixed = true;
+    }
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+}
+
+/// A circle tangent to an open spline touches it, however small it is beside the spline's samples:
+/// one of radius 3 mm ended up 0.5 mm inside the spline (#39671).
+#[test]
+fn a_circle_tangent_to_a_spline_touches_it_at_any_size() {
+    let mut wrong = Vec::new();
+    for r in [1.0, 3.0, 6.0, 10.0, 20.0] {
+        for at in [v(-30.0, 20.0), v(100.0, 30.0), v(-10.0, 40.0), v(40.0, 60.0)] {
+            let mut sk = Sketch::new();
+            let s = held_control_spline(&mut sk, &[v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)]);
+            let c = sk.add_circle(at, r, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Radius { c, value: r }, None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+            let rep = solve(&mut sk);
+            let center = sk.center(c).unwrap();
+            let miss = touch_miss(&sk, s, |q| q.dist(center) - r, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u));
+            if !rep.ok() || miss > 1e-3 {
+                wrong.push(format!("radius {r} from {at:?}: solved {}, {miss:.4} mm from touching, centre {center:?}", rep.ok()));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same beside every kind of free-form curve, a weighted cubic spline (no exact pieces) among
+/// them, and within the last of the solver's steps before a spline's end; the tangent takes one
+/// freedom each time (#39671).
+#[test]
+fn a_small_circle_touches_every_kind_of_freeform_curve() {
+    let arch = [v(0.0, 0.0), v(20.0, 40.0), v(60.0, 40.0), v(80.0, 0.0)];
+    let weights = [1.0, 2.0, 1.0, 1.0];
+    for (kind, at) in [
+        ("control spline", v(12.0, 26.0)),
+        ("near the end", v(81.5, 2.2)),
+        ("fit spline", v(12.0, 26.0)),
+        ("weighted spline", v(12.0, 30.0)),
+        ("closed control spline", v(12.0, 26.0)),
+        ("conic", v(12.0, 26.0)),
+        ("ellipse", v(12.0, 26.0)),
+    ] {
+        let mut sk = Sketch::new();
+        let pts: Vec<usize> = arch.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+        let curve = match kind {
+            "conic" => CurveKind::Conic { a: pts[0], apex: pts[1], b: pts[3], rho: 0.5 },
+            "ellipse" => CurveKind::Ellipse { c: pts[0], m: pts[3], r: 15.0 },
+            _ => CurveKind::Spline {
+                pts: pts.clone(),
+                control: kind != "fit spline",
+                degree: 3,
+                periodic: kind == "closed control spline",
+                nurbs: (kind == "weighted spline").then(|| Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], weights: weights.to_vec() }),
+                handles: Vec::new(),
+            },
+        };
+        let s = sk.add_curve(curve, None).unwrap();
+        for p in &mut sk.points {
+            p.fixed = true;
+        }
+        sk.curves[s].fixed = true;
+        let c = sk.add_circle(at, 2.0, None, None).unwrap();
+        sk.add_constraint(ConstraintKind::Radius { c, value: 2.0 }, None).unwrap();
+        let free = solve(&mut sk).dof;
+        sk.add_constraint(ConstraintKind::Tangent { a: c, b: s }, None).unwrap();
+        let rep = solve(&mut sk);
+        assert!(rep.ok(), "{kind}: {rep:?}");
+        assert_eq!(rep.dof + 1, free, "{kind}: the tangent takes one freedom");
+        let center = sk.center(c).unwrap();
+        let miss = if kind == "weighted spline" {
+            (rational_bezier_tangent_nearest(arch, weights, center).1 - 2.0).abs()
+        } else {
+            touch_miss(&sk, s, |q| q.dist(center) - 2.0, |q, u| (q - center).normalized().unwrap_or(Vec2::X).dot(u))
+        };
+        assert!(miss < 1e-5, "{kind}: {miss} mm from touching, centre {center:?}");
     }
 }
 
@@ -771,6 +906,95 @@ fn line_tangent_to_circle_and_angles() {
     assert!(solve(&mut sk).ok());
     let (p2, q2) = line_pts(&sk, n2);
     assert!(((q2 - p2).angle() - (PI / 6.0 + FRAC_PI_2)).abs() < 1e-6 || ((q2 - p2).angle() - (PI / 6.0 - FRAC_PI_2)).abs() < 1e-6);
+}
+
+/// Line `a` along x from the origin and line `b` from it at `at` degrees, every point fixed, with
+/// an angle between them. `inwards` draws `b` towards the corner, so the angle takes its flip.
+fn fixed_corner(at: f64, value: f64, driven: bool, inwards: bool) -> Sketch {
+    let mut sk = Sketch::new();
+    let corner = 0;
+    let (x, end) = (sk.add_point(v(10.0, 0.0), None).unwrap(), sk.add_point(v(7.0, 0.0), None).unwrap());
+    let a = sk.add_line_pts(corner, x, None).unwrap();
+    let b = if inwards { sk.add_line_pts(end, corner, None) } else { sk.add_line_pts(corner, end, None) }.unwrap();
+    sk.points.iter_mut().for_each(|p| p.fixed = true);
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: value.to_radians(), flip: inwards }, None).unwrap();
+    sk.constraints[0].driven = driven;
+    turn_corner(&mut sk, at);
+    sk
+}
+
+/// Points line `b` of a [`fixed_corner`] at `at` degrees and solves.
+fn turn_corner(sk: &mut Sketch, at: f64) {
+    sk.points.last_mut().unwrap().pos = Vec2::from_angle(at.to_radians()) * 7.0;
+    let report = solve(sk);
+    assert!(report.ok(), "at {at}: {report:?}");
+}
+
+/// What the corner's angle is stored with, measures and is drawn over, in degrees: all the same.
+fn corner_reads(sk: &Sketch) -> f64 {
+    let k = &sk.constraints[0].kind;
+    let Some(DimFrame::Angular { sweep, .. }) = dim_frame(sk, k) else { panic!("no arc for {k:?}") };
+    let stored = k.value().unwrap();
+    let apart = (stored - measure_dimension(sk, k).unwrap()).abs().max((stored - sweep).abs());
+    assert!(apart < 1e-9, "stored {stored}, arc {sweep}: {k:?}");
+    stored.to_degrees()
+}
+
+/// #39568: a driven angle that reads the angle between its lines goes on doing so when they pass
+/// each other, either way, in line with each other and opposite: never 360° less it.
+#[test]
+fn a_driven_angle_reads_the_angle_between_its_lines_after_they_pass_each_other() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(33.7, 33.7, true, inwards);
+        for (at, want) in [
+            (33.7, 33.7),
+            (-33.7, 33.7),
+            (33.7, 33.7),
+            (0.0, 0.0),
+            (-20.0, 20.0),
+            (-100.0, 100.0),
+            (100.0, 100.0),
+            (170.0, 170.0),
+            (190.0, 170.0),
+            (180.0, 180.0),
+            (170.0, 170.0),
+        ] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+            // A second solve of the same lines changes nothing, also where rounding could.
+            let settled = sk.constraints.clone();
+            assert!(solve(&mut sk).ok());
+            assert_eq!(sk.constraints, settled, "inwards {inwards}, at {at}");
+        }
+        // Made driving after they passed, it holds the lines where they are.
+        turn_corner(&mut sk, -33.7);
+        sk.constraints[0].driven = false;
+        assert!(solve(&mut sk).ok());
+        assert!((corner_reads(&sk) - 33.7).abs() < 1e-9);
+    }
+}
+
+/// #39568: an angle above 180° is only ever asked for. Typed, it keeps its lines and its value,
+/// and made driven it goes on reading the outside of the corner while that is above 180°. Once an
+/// edit brings it to 180° or less it is a driven angle like any other.
+#[test]
+fn an_angle_above_half_a_turn_stays_when_it_drives_and_when_it_is_made_driven() {
+    for inwards in [false, true] {
+        let mut sk = fixed_corner(270.0, 270.0, false, inwards);
+        let typed = sk.constraints.clone();
+        assert!((corner_reads(&sk) - 270.0).abs() < 1e-9);
+        assert_eq!(typed[0].kind, ConstraintKind::Angle { a: 0, b: 1, value: 270f64.to_radians(), flip: inwards }, "it stays as typed");
+        sk.constraints[0].driven = true;
+        for at in [270.0, 200.0, 326.3] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - at).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+        assert_eq!(sk.constraints[0].kind.indices(), typed[0].kind.indices(), "its lines keep their order");
+        for (at, want) in [(170.0, 170.0), (200.0, 160.0)] {
+            turn_corner(&mut sk, at);
+            assert!((corner_reads(&sk) - want).abs() < 1e-9, "inwards {inwards}, at {at}: {}", corner_reads(&sk));
+        }
+    }
 }
 
 #[test]
@@ -1427,6 +1651,52 @@ fn a_line_ending_where_a_circle_touches_a_side_keeps_the_disc() {
                     let found = ps.iter().find(|p| p.contains(at)).unwrap_or_else(|| panic!("{case}: no region at {at:?}"));
                     assert!((found.area - area).abs() < 1e-4, "{case}: area {} at {at:?}, not {area}", found.area);
                 }
+            }
+        }
+    }
+}
+
+/// A circle of radius 5 whose top lies a hair over a line crosses it twice, about 0.004 mm apart.
+/// Where the cap between the two is thinner than the merge tolerance, it is no region of its own:
+/// the disc and what is around it are, they still make up the whole plate, and the disc is found by
+/// the curves it was picked by. A cap that is wider stays a region of 2/3 of its width times its
+/// height. The rectangle's top is the line, or the line divides a taller rectangle.
+#[test]
+fn a_circle_a_hair_over_a_line_leaves_no_region_without_width() {
+    let disc = 25.0 * PI;
+    for (rise, cap) in [(5e-7, false), (1e-6, false), (1e-5, true), (1e-4, true)] {
+        for (height, circle_first) in [(15.0, false), (15.0, true), (20.0, false), (20.0, true)] {
+            let divided = height > 15.0;
+            let mut sk = Sketch::new();
+            let circle = |sk: &mut Sketch| sk.add_circle(v(10.0, 10.0 + rise), 5.0, None, None).unwrap();
+            if circle_first {
+                circle(&mut sk);
+            }
+            rect(&mut sk, [v(0.0, height), v(0.0, 0.0), v(20.0, 0.0), v(20.0, height)]);
+            if divided {
+                sk.add_line(v(0.0, 15.0), v(20.0, 15.0), None, None, None).unwrap();
+            }
+            if !circle_first {
+                circle(&mut sk);
+            }
+            let case = format!("rise {rise:e}, height {height}, circle first {circle_first}");
+            let ps = find_profiles(&sk);
+            let areas = sorted_areas(&ps);
+            assert_eq!(areas.len(), 2 + usize::from(divided) + usize::from(cap), "{case}: {areas:?}");
+            assert_areas_at(&sk, &[(v(10.0, 10.0), disc), (v(1.0, 1.0), 300.0 - disc)], &case);
+            if cap {
+                let want = 2.0 / 3.0 * 2.0 * (10.0 * rise - rise * rise).sqrt() * rise;
+                assert!((areas[0] - want).abs() < 1e-4 * want, "{case}: cap {} not {want}", areas[0]);
+                continue;
+            }
+            let whole = merge_regions(&ps.iter().map(|p| p.region.clone()).collect::<Vec<_>>());
+            assert_eq!(whole.len(), 1, "{case}");
+            assert!(whole[0].holes.is_empty() && (whole[0].area() - 20.0 * height).abs() < 1e-7, "{case}: {}", whole[0].area());
+            let id = |wanted: &dyn Fn(&CurveKind) -> bool| sk.curves.iter().rev().find(|c| wanted(&c.kind)).map(|c| c.id.clone()).unwrap();
+            if divided {
+                let picked = [id(&|k| matches!(k, CurveKind::Circle { .. })), id(&|k| matches!(k, CurveKind::Line { .. }))];
+                let found = profile_by_curves(&ps, &picked).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!((ps[found].area - disc).abs() < 1e-4, "{case}: {}", ps[found].area);
             }
         }
     }
@@ -3009,6 +3279,40 @@ fn a_fillet_follows_its_corner_when_the_corner_mirrors() {
     assert!(sk.center(arc).unwrap().dist(v(35.0, 15.0)) < 1e-6, "{:?}", sk.center(arc));
 }
 
+/// #39568: the corner above mirrors in two solves, and the first is given up. A driven angle is
+/// read from a line at the end of the arc (from (60, 10)) to one at the far end of the vertical
+/// line (from (60, -20)). Before, the lines point at 166.0° and 111.8°, so it reads 305.8°, chosen
+/// that way round. The first solve moves only the far end, to (40, -20): 180° - 166.0° = 14.0°. The
+/// second has the arc's end at (40, 5) as well: 180° - 194.0° = 346.0°. An angle left at the 14.0°
+/// that was given up would have its lines swapped there and read 14.0°.
+#[test]
+fn a_driven_angle_above_half_a_turn_stays_when_a_corner_mirrors_in_two_solves() {
+    let (mut sk, _, arc, _, _, far2) = filleted_corner();
+    let CurveKind::Arc { b: tb, .. } = sk.curves[arc].kind else { panic!() };
+    let [a, b] = [(v(60.0, 10.0), tb), (v(60.0, -20.0), far2)].map(|(from, to)| {
+        let p = sk.add_point(from, None).unwrap();
+        sk.points[p].fixed = true;
+        sk.add_line_pts(p, to, None).unwrap()
+    });
+    let k = sk.constraints.len();
+    sk.add_constraint(ConstraintKind::Angle { a, b, value: 305.8f64.to_radians(), flip: false }, None).unwrap();
+    sk.constraints[k].driven = true;
+    let reads = |sk: &Sketch| match sk.constraints[k].kind {
+        ConstraintKind::Angle { a, b, value, .. } => (a, b, value.to_degrees()),
+        _ => panic!("{:?}", sk.constraints[k]),
+    };
+    assert!(solve(&mut sk).ok());
+    assert!((reads(&sk).2 - 305.838).abs() < 1e-3, "{:?}", reads(&sk));
+    let q = sk.add_point(v(40.0, -20.0), None).unwrap();
+    sk.points[q].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: far2, q }, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    assert!(sk.points[tb].pos.dist(v(40.0, 5.0)) < 1e-6, "the corner mirrored: {:?}", sk.points[tb].pos);
+    let (first, second, degrees) = reads(&sk);
+    assert_eq!((first, second), (a, b), "its lines keep their order");
+    assert!((degrees - 345.964).abs() < 1e-3, "{degrees}");
+}
+
 #[test]
 fn a_midpoint_on_a_fillet_stays_satisfied_when_the_corner_mirrors() {
     // The fillet carries a point at its middle. When the corner mirrors, the arc is stored the
@@ -3308,6 +3612,18 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
     let [Seg2::Conic { w: cw, .. }] = quarter.segs(&arc, 2).unwrap()[..] else { panic!("conic") };
     assert!((cw - w).abs() < 1e-12);
     assert!((quarter.point(&arc, 2, 0.5).unwrap().len() - 2.0).abs() < 1e-12);
+    // Chords follow every knot span, however short: here the middle one, a millionth of the domain, is
+    // a loop 40 mm high that even steps over the whole domain step over.
+    let short = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.5, 0.5, 0.500_001, 0.500_001, 1.0, 1.0, 1.0], weights: vec![1.0, 2.0, 1.0, 3.0, 1.0, 2.0, 1.0] };
+    let loops = [v(0.0, 0.0), v(5.0, 1.0), v(10.0, 0.0), v(15.0, 40.0), v(20.0, 0.0), v(25.0, 1.0), v(30.0, 0.0)];
+    let top = short.point(&loops, 2, 0.500_000_5).unwrap();
+    assert!((top.y - 30.0).abs() < 1e-3, "{top:?}");
+    assert!((0..=1000).all(|i| short.point(&loops, 2, f64::from(i) / 1000.0).unwrap().y < 1.0), "stepped over");
+    let (points, left) = short.chords(&loops, 2, 0.01).unwrap();
+    assert!(left > 0.0 && left <= 0.01, "{left}");
+    let high = points.iter().map(|p| p.y).fold(0.0, f64::max);
+    assert!((high - 30.0).abs() < 0.01, "{high}");
+    assert!(points.first().unwrap().dist(loops[0]) < 1e-12 && points.last().unwrap().dist(loops[6]) < 1e-12);
     // Knots that don't fit: the wrong count, not clamped, decreasing, not finite, an interior knot
     // past the degree, a weight that isn't positive; and knots on a fit spline.
     let bad = [
@@ -3329,6 +3645,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
             "{i}"
         );
         assert!(k.point(&ctrl, 3, 0.5).is_none() && k.segs(&ctrl, 3).is_none() && k.polyline(&ctrl, 3).is_empty(), "{i}");
+        assert!(k.chords(&ctrl, 3, 0.01).is_none(), "{i}");
     }
     let fourfold = Nurbs { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 3.0, 3.0, 3.0, 3.0], weights: Vec::new() };
     assert!(fourfold.check(8, 3).is_err());
@@ -3543,7 +3860,15 @@ fn pattern_upkeep_does_not_search_ids_per_copy() {
         reversed: false,
     };
     let id = sk.fresh("pat").unwrap();
-    sk.patterns.push(SketchPattern { id, entities, kind: kind.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.patterns.push(SketchPattern {
+        id,
+        entities,
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
     sk.update_pattern(0, kind).unwrap();
     assert_eq!(sk.curves.len(), 50);
     sk.curves[arc].reversed = true;
@@ -3579,7 +3904,15 @@ fn rectangular_pattern_rows_place_copies_at_their_offsets() {
     };
     let id = sk.fresh("pat").unwrap();
     let first = kind(3, vec![0.0, 10.0, 30.0], vec![]);
-    sk.patterns.push(SketchPattern { id, entities, kind: first.clone(), count_expression: None, instances: vec![], expressions: Default::default() });
+    sk.patterns.push(SketchPattern {
+        id,
+        entities,
+        kind: first.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
     sk.update_pattern(0, first).unwrap();
     sk.validate_patterns().unwrap();
     let centres = |sk: &Sketch| -> Vec<([usize; 2], Vec2)> {
@@ -3630,8 +3963,13 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
     let relation = ConstraintKind::PatternPoint { p: 0, q: a, center: Some(0), angle: PI, offset: Vec2::ZERO, directions: [None, None] };
     sk.constraints.push(constraint("kz".into(), relation));
     let (p, c) = (format!("q{}", n - 1), format!("c{}", n - 1));
-    let instance =
-        PatternInstance { index: [1, 0], curves: vec![c.clone(); n], points: vec![(p.clone(), p); n], constraints: vec!["kz".into(); 2 * n] };
+    let instance = PatternInstance {
+        index: [1, 0],
+        curves: vec![c.clone(); n],
+        points: vec![(p.clone(), p); n],
+        constraints: vec!["kz".into(); 2 * n],
+        groups: vec![],
+    };
     let kind = SketchPatternKind::Circular { center: "origin".into(), count: 2, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
     sk.patterns.push(SketchPattern {
         id: "pat".into(),
@@ -3640,6 +3978,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
         count_expression: None,
         instances: vec![instance],
         expressions: Default::default(),
+        groups: vec![],
     });
     sk.patterns.extend((0..m).map(|i| {
         let kind = if i % 2 == 0 {
@@ -3669,6 +4008,7 @@ fn sketch_naming_its_last_ids(n: usize, m: usize) -> Sketch {
             count_expression: None,
             instances: vec![],
             expressions: Default::default(),
+            groups: vec![],
         }
     }));
     sk
@@ -3811,8 +4151,9 @@ fn pruning_drops_exactly_the_patterns_that_lost_a_curve() {
             row2: Default::default(),
         },
         count_expression: None,
-        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")] }],
+        instances: vec![PatternInstance { index: [1, 0], curves: vec![], points: vec![], constraints: vec![format!("f{i}")], groups: vec![] }],
         expressions: Default::default(),
+        groups: vec![],
     }));
     sk.prune_patterns();
     let kept: Vec<_> = sk.patterns.iter().map(|p| p.id.clone()).collect();
@@ -5196,6 +5537,167 @@ fn a_cap_whose_arcs_leave_a_ring_along_its_sides_closes_a_profile() {
     }
 }
 
+/// #44850: two arcs whose ends miss by 2e-5 at a corner, where the second starts on the first a
+/// hair short of its end. The second arc's start lies 5.9e-6 inside the first one's circle, and
+/// it is 1.9e-5 back from that arc's end; the two circles cross 2.5e-5 back from it. Drawn in
+/// either order, the profile is the first arc up to the crossing and the second arc whole. With the
+/// first arc drawn first, the outline also ran on to the first arc's end and back to the crossing,
+/// a third piece, and an extrusion with a taper was refused.
+#[test]
+fn an_arc_starting_on_another_short_of_its_end_meets_it_where_they_cross() {
+    let (c0, s0) = (v(-0.1635039705907087, -5.518077011735267), v(8.875008325668947, -4.602083832065425));
+    let e0 = v(-9.13192380149508, -4.068527505343759);
+    let (c1, s1) = (v(0.06206633061310751, 2.0943099551591935), v(-9.131914955288222, -4.068509568102494));
+    let (r0, r1, d) = (c0.dist(s0), c1.dist(s1), c0.dist(c1));
+    // The circles' common chord is square to the line of centres, `a` from c0 and `d - a` from
+    // c1, and `h` long on each side of it. Its end at this corner is the one nearer e0.
+    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h = (r0 * r0 - a * a).sqrt();
+    let (along, across) = ((c1 - c0) / d, (c1 - c0).perp() / d);
+    let crossing = [c0 + along * a + across * h, c0 + along * a - across * h].into_iter().min_by(|p, q| p.dist(e0).total_cmp(&q.dist(e0))).unwrap();
+    // Each arc is the part of its circle inside the other circle, so the region is where the two
+    // discs overlap: the segment of each disc beyond the chord, a sector less a triangle.
+    let lens = r0 * r0 * (a / r0).det_acos() - a * h + r1 * r1 * ((d - a) / r1).det_acos() - (d - a) * h;
+    for first in [0, 1] {
+        let mut sk = Sketch::new();
+        let shared = sk.add_point(s0, None).unwrap();
+        for k in [first, 1 - first] {
+            match k {
+                0 => sk.add_arc(c0, s0, e0, [None, Some(shared), None], Some("c0")),
+                _ => sk.add_arc(c1, s1, s0, [None, None, Some(shared)], Some("c1")),
+            }
+            .unwrap();
+        }
+        let ps = find_profiles(&sk);
+        assert_eq!(ps.len(), 1, "arc {first} first: {ps:?}");
+        assert!((ps[0].area - lens).abs() < 1e-9, "arc {first} first: {} vs {lens}", ps[0].area);
+        let pieces = ps[0].outer_pieces(&sk).unwrap();
+        let piece = |id: &str| pieces.iter().find(|p| p.curve == id).unwrap();
+        assert_eq!(pieces.len(), 2, "arc {first} first: {pieces:?}");
+        assert!(piece("c0").start.dist(s0) < 1e-9 && piece("c0").end.dist(crossing) < 1e-9, "arc {first} first: {pieces:?}");
+        assert!(piece("c1").start.dist(crossing) < 1e-9 && piece("c1").end.dist(s0) < 1e-9, "arc {first} first: {pieces:?}");
+    }
+}
+
+/// #44850 with more curves at that corner: a line from the first arc's end, and a chord from the
+/// second arc's start to a point further along that arc, so that two curves start there. Drawn in
+/// any of the 24 orders, and mirrored (the first arc then runs from that corner, not to it), the
+/// profiles are the same two: the segment the chord cuts off the second arc, and the rest of the
+/// lens. No piece of either runs on past the crossing to the first arc's end. With the line drawn
+/// before the first arc, the second arc's start took the corner's node before the cut had one, and
+/// a curve that started there later took the cut's node: one point was two nodes.
+#[test]
+fn curves_at_the_corner_of_an_arc_starting_on_another_meet_there_in_any_order() {
+    let (c0, s0) = (v(-0.1635039705907087, -5.518077011735267), v(8.875008325668947, -4.602083832065425));
+    let e0 = v(-9.13192380149508, -4.068527505343759);
+    let (c1, s1) = (v(0.06206633061310751, 2.0943099551591935), v(-9.131914955288222, -4.068509568102494));
+    let (r0, r1, d) = (c0.dist(s0), c1.dist(s1), c0.dist(c1));
+    // The lens the two arcs bound, as in the test above; the chord splits it in two. The chord's
+    // start goes onto the corner, which can be as far from it as the 2e-5 between the two arcs'
+    // ends: over the chord's 2 r1 sin 0.3 = 6.5 mm, that moves the areas by 2e-5 * 6.5 / 2 at most.
+    let a = (d * d + r0 * r0 - r1 * r1) / (2.0 * d);
+    let h = (r0 * r0 - a * a).sqrt();
+    let lens = r0 * r0 * (a / r0).det_acos() - a * h + r1 * r1 * ((d - a) / r1).det_acos() - (d - a) * h;
+    // The chord's far end, on the second arc 0.6 rad on from its start.
+    let q = c1 + Vec2::from_angle((s1 - c1).angle() + 0.6) * r1;
+    let line_end = e0 + v(-3.0, 0.5);
+    for mirror in [false, true] {
+        let m = |p: Vec2| if mirror { v(-p.x, p.y) } else { p };
+        let mut seen: Option<Vec<(Vec<String>, f64)>> = None;
+        let mut orders: Vec<Vec<usize>> = vec![vec![0]];
+        for k in 1..4 {
+            orders = orders.into_iter().flat_map(|o| (0..=k).map(move |at| [&o[..at], &[k], &o[at..]].concat())).collect();
+        }
+        assert_eq!(orders.len(), 24);
+        for order in orders {
+            let mut sk = Sketch::new();
+            let [shared, corner, start, far, chord_end] = [s0, e0, s1, line_end, q].map(|p| sk.add_point(m(p), None).unwrap());
+            for k in &order {
+                match (k, mirror) {
+                    (0, false) => sk.add_arc(c0, s0, e0, [None, Some(shared), Some(corner)], Some("c0")),
+                    (0, true) => sk.add_arc(m(c0), m(e0), m(s0), [None, Some(corner), Some(shared)], Some("c0")),
+                    (1, false) => sk.add_arc(c1, s1, s0, [None, Some(start), Some(shared)], Some("c1")),
+                    (1, true) => sk.add_arc(m(c1), m(s0), m(s1), [None, Some(shared), Some(start)], Some("c1")),
+                    (2, _) => sk.add_line_pts(corner, far, Some("line")),
+                    _ => sk.add_line_pts(start, chord_end, Some("chord")),
+                }
+                .unwrap();
+            }
+            let what = format!("mirrored {mirror}, order {order:?}");
+            let ps = find_profiles(&sk);
+            let mut got: Vec<(Vec<String>, f64)> = ps
+                .iter()
+                .map(|p| {
+                    let pieces = p.outer_pieces(&sk).unwrap();
+                    assert!(pieces.iter().all(|x| x.start.dist(x.end) > ENDPOINT_JOIN_TOL), "{what}: {pieces:?}");
+                    let mut ids: Vec<String> = pieces.iter().map(|x| x.curve.clone()).collect();
+                    ids.sort();
+                    (ids, p.area)
+                })
+                .collect();
+            got.sort_by(|x, y| x.1.total_cmp(&y.1));
+            assert_eq!(got.len(), 2, "{what}: {got:?}");
+            assert!((got.iter().map(|g| g.1).sum::<f64>() - lens).abs() < 6.6e-5, "{what}: {got:?} against {lens}");
+            if let Some(first) = &seen {
+                assert!(first.iter().zip(&got).all(|(x, y)| x.0 == y.0 && (x.1 - y.1).abs() < 1e-9), "{what}: {got:?} against {first:?}");
+            }
+            seen.get_or_insert(got);
+        }
+    }
+}
+
+/// An arc that starts on a line 1.2e-5 before the line's end, with a second line from that end to
+/// the outline's far corner. The second line cuts the arc next to its start. That cut had no node
+/// of the corner's, so both profiles were lost in some drawing orders. In all 120 orders, and
+/// mirrored, the two are the triangle under the second line and what the arcs bound over it.
+#[test]
+fn a_line_from_the_corner_an_arc_starts_short_of_keeps_both_profiles_in_any_order() {
+    let (a, b) = (v(-7.372380444568892, 3.9935717075138344), v(100.06314882895266, 7.403175293189622));
+    let (start, c, d) = (v(100.06313683499125, 7.403174912545955), v(100.11722075490127, 71.19521415489086), v(-1.5400297098465656, 76.817492228347));
+    let (c1, c2) = (v(51.714549036168044, 39.3402081729835), v(45.02503465015644, -3.0837284108148424));
+    let triangle = |p: Vec2, q: Vec2, r: Vec2| 0.5 * (q - p).cross(r - p);
+    // Between an arc and its chord.
+    let bulge = |o: Vec2, p: Vec2, q: Vec2| {
+        let turn = 2.0 * (p.dist(q) / (2.0 * o.dist(p))).det_asin();
+        0.5 * o.dist(p).det_powi(2) * (turn - turn.det_sin())
+    };
+    let mut want = [triangle(a, b, d), triangle(b, c, d) + bulge(c1, start, c) + bulge(c2, c, d)];
+    want.sort_by(f64::total_cmp);
+    let mut orders: Vec<Vec<usize>> = vec![vec![0]];
+    for k in 1..5 {
+        orders = orders.into_iter().flat_map(|o| (0..=k).map(move |at| [&o[..at], &[k], &o[at..]].concat())).collect();
+    }
+    assert_eq!(orders.len(), 120);
+    let mut wrong = Vec::new();
+    for mirror in [false, true] {
+        let m = |p: Vec2| if mirror { v(-p.x, p.y) } else { p };
+        for order in &orders {
+            let mut sk = Sketch::new();
+            let [pa, pb, ps, pc, pd] = [a, b, start, c, d].map(|p| sk.add_point(m(p), None).unwrap());
+            for k in order {
+                match (k, mirror) {
+                    (0, _) => sk.add_line_pts(pa, pb, None),
+                    (1, false) => sk.add_arc(c1, start, c, [None, Some(ps), Some(pc)], None),
+                    (1, true) => sk.add_arc(m(c1), m(c), m(start), [None, Some(pc), Some(ps)], None),
+                    (2, false) => sk.add_arc(c2, c, d, [None, Some(pc), Some(pd)], None),
+                    (2, true) => sk.add_arc(m(c2), m(d), m(c), [None, Some(pd), Some(pc)], None),
+                    (3, _) => sk.add_line_pts(pd, pa, None),
+                    _ => sk.add_line_pts(pb, pd, None),
+                }
+                .unwrap();
+            }
+            let mut got: Vec<f64> = find_profiles(&sk).iter().map(|p| p.area).collect();
+            got.sort_by(f64::total_cmp);
+            // The corner moves by at most the gap, over sides no longer than 130.
+            let near = got.len() == 2 && got.iter().zip(&want).all(|(g, w)| (g - w).abs() < 1.2e-5 * 130.0);
+            if !near {
+                wrong.push((mirror, order, got));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of 240 (mirrored, order, areas) are not {want:?}: {wrong:?}", wrong.len());
+}
+
 /// Two corner arcs of one outline that leave their shared corner along one tangent: an arc of
 /// radius 15 and one of radius 6 inside it, touching at the origin, with 1e-10 of round-off
 /// between their ends there. The outline's corner stays at the origin. Joined at the two circles'
@@ -6059,6 +6561,1195 @@ fn group_text_round_trips_and_refuses_bad_saved_data() {
     }
 }
 
+/// Rectangular pattern inside a sketch group (#38115): naming only a copy pulls in the seed and
+/// all copies with exact DOF, rotating turns `dir`/`dir2` and detaches an external direction line,
+/// ungrouping leaves a live pattern at the rotated pose, and Free scaling doubles the pattern's
+/// spacings while dropping mismatched parameter-driven `PatternSpacing` and keeping driven ones.
+#[test]
+fn a_group_of_a_rectangular_pattern_moves_turns_scales_and_ungroups() {
+    let build_rect_grid = |with_dir_line: bool| -> (Sketch, String, String, String, String) {
+        let mut sk = Sketch::new();
+        let dir_line_id = if with_dir_line {
+            let end = sk.add_point(v(10.0, 0.0), None).unwrap();
+            sk.points[end].fixed = true;
+            let l = sk.add_line_pts(0, end, None).unwrap();
+            sk.curves[l].construction = true;
+            Some(sk.curves[l].id.clone())
+        } else {
+            None
+        };
+        let seed = sk.add_circle(v(10.0, 10.0), 3.0, None, None).unwrap();
+        let seed_id = sk.curves[seed].id.clone();
+        let pat_id = sk.fresh("pat").unwrap();
+        let kind = SketchPatternKind::Rectangular {
+            dir: v(1.0, 0.0),
+            dir2: Some(v(0.0, 1.0)),
+            direction: dir_line_id,
+            direction2: None,
+            count: 2,
+            spacing: 20.0,
+            count2: 2,
+            spacing2: 15.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        };
+        sk.patterns.push(SketchPattern {
+            id: pat_id.clone(),
+            entities: vec![seed_id],
+            kind: kind.clone(),
+            count_expression: None,
+            instances: vec![],
+            expressions: Default::default(),
+            groups: vec![],
+        });
+        sk.update_pattern(0, kind).unwrap();
+        let sp1 = sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pat_id.clone(), second: false, value: 20.0 }, None).unwrap();
+        let sp2 = sk.add_constraint(ConstraintKind::PatternSpacing { pattern: pat_id.clone(), second: true, value: 15.0 }, None).unwrap();
+        let copy_curve = sk.patterns[0].instances[0].curves[0].clone();
+        (sk, pat_id, copy_curve, sp1, sp2)
+    };
+
+    // Fixed group created by naming only one copy curve of a 2x2 rectangular pattern with an
+    // external direction line.
+    let (mut sk, pat_id, copy_curve, sp1, sp2) = build_rect_grid(true);
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Fixed, None, Some("Grid".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 4, "all seed and copy curves joined");
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].patterns[0].pattern, pat_id);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep_parity) = same_as_kept_in(&sk);
+    assert!(rep_parity.ok() && rep_parity.dof == 3 && rep_parity.redundant.is_empty(), "{rep_parity:?}");
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Place origin and rotate axis 90 degrees: dir/dir2 turn, external direction line detaches,
+    // and ungrouping leaves a live pattern solving cleanly at the rotated pose.
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let target = sk.add_point(sk.point(origin).unwrap() + v(25.0, -10.0), None).unwrap();
+    sk.points[target].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: target }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let (_, rep_placed) = same_as_kept_in(&sk);
+    assert!(rep_placed.ok() && rep_placed.dof == 0 && rep_placed.redundant.is_empty(), "{rep_placed:?}");
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let SketchPatternKind::Rectangular { dir, dir2, direction, spacing, spacing2, .. } = &sk.patterns[0].kind else {
+        panic!("expected rectangular pattern");
+    };
+    assert!(direction.is_none(), "external direction line detaches when the group turns");
+    assert!(dir.dist(v(0.0, 1.0)) < 1e-6, "dir turned 90 deg: {dir:?}");
+    assert!(dir2.is_some_and(|d| d.dist(v(-1.0, 0.0)) < 1e-6), "dir2 turned 90 deg: {dir2:?}");
+    assert!((*spacing - 20.0).abs() < 1e-6 && (*spacing2 - 15.0).abs() < 1e-6);
+
+    let (curves_out, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(curves_out.len(), 4);
+    assert!(sk.groups.is_empty());
+    assert_eq!(sk.patterns.len(), 1, "ungroup restores a live pattern");
+    assert!(released.dropped.is_empty() && released.restored.contains(&sp1) && released.restored.contains(&sp2), "{released:?}");
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "live rotated pattern solves cleanly: {rep:?}");
+    let seed_c = sk.point(sk.resolve_point(&format!("{}.center", sk.patterns[0].entities[0])).unwrap()).unwrap();
+    let c10_id = sk.patterns[0].instances.iter().find(|i| i.index == [1, 0]).unwrap().curves[0].clone();
+    let c01_id = sk.patterns[0].instances.iter().find(|i| i.index == [0, 1]).unwrap().curves[0].clone();
+    let c10 = sk.point(sk.resolve_point(&format!("{c10_id}.center")).unwrap()).unwrap();
+    let c01 = sk.point(sk.resolve_point(&format!("{c01_id}.center")).unwrap()).unwrap();
+    assert!((c10 - seed_c).dist(v(0.0, 20.0)) < 1e-6, "slot [1, 0] offset after ungroup: {:?}", c10 - seed_c);
+    assert!((c01 - seed_c).dist(v(-15.0, 0.0)) < 1e-6, "slot [0, 1] offset after ungroup: {:?}", c01 - seed_c);
+
+    // Free group: scaling the axis to 2x doubles pattern spacings, and ungrouping keeps 2x spacing.
+    let (mut sk, _, copy_curve, sp1, sp2) = build_rect_grid(false);
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Free, None, Some("FreeGrid".into())).unwrap();
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 4 && rep.redundant.is_empty(), "{rep:?}");
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6, "spacings doubled: {spacing}, {spacing2}");
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(sk.patterns.len(), 1);
+    assert!(released.dropped.is_empty() && released.restored.contains(&sp1) && released.restored.contains(&sp2), "{released:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6);
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+
+    // Free scaling with a parameter-driven PatternSpacing (dropped on ungroup when mismatched)
+    // and a driven PatternSpacing (kept on ungroup and measuring 2x).
+    let (mut sk, _, copy_curve, sp1, sp2) = build_rect_grid(false);
+    sk.constraints.iter_mut().find(|c| c.id == sp1).unwrap().param = Some("pitch".into());
+    sk.constraints.iter_mut().find(|c| c.id == sp2).unwrap().driven = true;
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Free, None, None).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert_eq!(sk.patterns.len(), 1, "pattern survives at 2x spacing");
+    assert!(released.dropped.contains(&sp1) && !sk.constraints.iter().any(|c| c.id == sp1), "param spacing dropped: {released:?}");
+    assert!(released.restored.contains(&sp2) && sk.constraints.iter().any(|c| c.id == sp2 && c.driven), "driven spacing stays: {released:?}");
+    let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert!((*spacing - 40.0).abs() < 1e-6 && (*spacing2 - 30.0).abs() < 1e-6);
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    let sp2_val = sk.constraints.iter().find(|c| c.id == sp2).unwrap().kind.value().unwrap();
+    assert!((sp2_val - 30.0).abs() < 1e-6, "driven spacing measures 2x: {sp2_val}");
+
+    // Free-scale group carrying `SpacingExtent` (occupied span 20, authored extent 25 mm) and
+    // `CountList` (count 2, full cycle `[10 mm, 20 mm]`): scaling by 2x scales the authored
+    // extent to `50 mm` (not `40 mm`) and preserves the complete `[20 mm, 40 mm]` spacing cycle.
+    let mut sk = Sketch::new();
+    let c1 = sk.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+    let c1_id = sk.curves[c1].id.clone();
+    let se_id = sk.fresh("pat").unwrap();
+    let se_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::new(crate::pattern::SketchPatternRow {
+            distance: crate::pattern::PatternDistance::SpacingExtent,
+            extent: Some("25 mm".into()),
+            spacing_list: Vec::new(),
+            copy_at_end: false,
+            offsets: vec![0.0, 10.0, 20.0],
+        }),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: se_id,
+        entities: vec![c1_id.clone()],
+        kind: se_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, se_kind).unwrap();
+
+    let c2 = sk.add_circle(v(0.0, 15.0), 1.0, None, None).unwrap();
+    let c2_id = sk.curves[c2].id.clone();
+    let cl_id = sk.fresh("pat").unwrap();
+    let cl_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::new(crate::pattern::SketchPatternRow {
+            distance: crate::pattern::PatternDistance::CountList,
+            extent: None,
+            spacing_list: vec!["10 mm".into(), "20 mm".into()],
+            copy_at_end: false,
+            offsets: vec![0.0, 10.0],
+        }),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: cl_id,
+        entities: vec![c2_id.clone()],
+        kind: cl_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(1, cl_kind).unwrap();
+
+    let made = sk.make_group(&[c1_id, c2_id], GroupScale::Free, None, None).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let l0 = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: l0 * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    let SketchPatternKind::Rectangular { row: se_row, .. } = &sk.patterns[0].kind else { panic!("rect") };
+    assert_eq!(se_row.extent.as_deref(), Some("50 mm"), "SpacingExtent must scale authored extent 25->50, not occupied span 40");
+    let SketchPatternKind::Rectangular { row: cl_row, .. } = &sk.patterns[1].kind else { panic!("rect") };
+    assert_eq!(cl_row.spacing_list, vec!["20 mm", "40 mm"], "CountList must preserve and scale the complete authored cycle");
+
+    // `scale_group_lengths` (used by `sketch.scale` and uniform `sketch.transform`) also updates
+    // captured `extent` and `spacing_list` baselines before `sync_group_sources`.
+    let mut scaled_sk = sk.clone();
+    let gid = scaled_sk.groups[0].id.clone();
+    let (ao, ax) = scaled_sk.curves[axis].kind.ends().unwrap();
+    let o_pos = scaled_sk.points[ao].pos;
+    scaled_sk.points[ax].pos = o_pos + (scaled_sk.points[ax].pos - o_pos) * 1.5;
+    scaled_sk.scale_group_lengths(std::slice::from_ref(&gid), 1.5).unwrap();
+    assert!(scaled_sk.sync_group_sources());
+    let SketchPatternKind::Rectangular { row: se_row, .. } = &scaled_sk.patterns[0].kind else { panic!("rect") };
+    assert_eq!(se_row.extent.as_deref(), Some("75 mm"), "scale_group_lengths + sync_group_sources must scale captured extent");
+    let SketchPatternKind::Rectangular { row: cl_row, .. } = &scaled_sk.patterns[1].kind else { panic!("rect") };
+    assert_eq!(cl_row.spacing_list, vec!["30 mm", "60 mm"], "scale_group_lengths + sync_group_sources must scale full spacing list");
+
+    // Composed displacement validation: scaling a Free group carrying a 10-copy pattern so
+    // `spacing <= MAX_COORD` yet `(count - 1) * spacing > MAX_COORD` must fail `sync_group_sources`
+    // atomically without writing out-of-range offsets into `PatternPoint` constraints.
+    let mut overflow = Sketch::new();
+    let oc = overflow.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+    let oc_id = overflow.curves[oc].id.clone();
+    let op_id = overflow.fresh("pat").unwrap();
+    let op_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 10,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    overflow.patterns.push(SketchPattern {
+        id: op_id,
+        entities: vec![oc_id.clone()],
+        kind: op_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    overflow.update_pattern(0, op_kind).unwrap();
+    let omade = overflow.make_group(&[oc_id], GroupScale::Free, None, None).unwrap();
+    let oaxis = overflow.curve_index(&omade.axis).unwrap();
+    let (oo, ox) = overflow.curves[oaxis].kind.ends().unwrap();
+    let base_vec = overflow.points[ox].pos - overflow.points[oo].pos;
+    // Scale so spacing becomes 0.25 * MAX_COORD (<= MAX_COORD) while 9 * spacing = 2.25 * MAX_COORD (> MAX_COORD).
+    overflow.points[ox].pos = overflow.points[oo].pos + base_vec * (crate::MAX_COORD * 0.25 / 10.0);
+    let pats_before = overflow.patterns.clone();
+    let cons_before = overflow.constraints.clone();
+    assert!(!overflow.sync_group_sources(), "composed pattern displacement past MAX_COORD must reject");
+    assert_eq!(overflow.patterns, pats_before, "rejected sync_group_sources must leave patterns untouched");
+    assert_eq!(overflow.constraints, cons_before, "rejected sync_group_sources must leave constraints untouched");
+}
+
+/// Circular pattern inside a sketch group (#38115): a free loose center point is adopted into
+/// `group.loose`, moves and turns with the group, and stays valid after ungroup; the sketch origin
+/// (`p0`) and fixed/pinned centers are not adopted into `group.loose`.
+#[test]
+fn a_group_of_a_circular_pattern_carries_loose_center_and_spares_origin() {
+    // Free (loose) center point: adopted into group.loose and carried along when moving/turning.
+    let mut sk = Sketch::new();
+    let center = sk.add_point(v(10.0, 5.0), None).unwrap();
+    let center_id = sk.points[center].id.clone();
+    let seed = sk.add_circle(v(25.0, 5.0), 2.0, None, None).unwrap();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Circular { center: center_id.clone(), count: 3, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![sk.curves[seed].id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, kind).unwrap();
+    let copy_curve = sk.patterns[0].instances[0].curves[0].clone();
+    let made = sk.make_group(std::slice::from_ref(&copy_curve), GroupScale::Fixed, None, Some("Arc".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 3);
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].loose, vec![center_id.clone()]);
+    assert!(sk.groups[0].points.iter().any(|(id, _)| id == &center_id));
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    let o0 = sk.point(origin).unwrap();
+    let c_rel = sk.point(center).unwrap() - o0;
+    let target_pos = o0 + v(30.0, 20.0);
+    let target = sk.add_point(target_pos, None).unwrap();
+    sk.points[target].fixed = true;
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: target }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    let expected_center = target_pos + v(-c_rel.y, c_rel.x);
+    assert!(sk.point(center).unwrap().dist(expected_center) < 1e-6, "center moved with group: {:?} vs {expected_center:?}", sk.point(center));
+
+    let (_, released) = sk.ungroup(&made.group).unwrap();
+    assert!(sk.groups.is_empty());
+    assert_eq!(sk.patterns.len(), 1, "circular pattern stays valid at the new center");
+    assert!(released.dropped.is_empty(), "{released:?}");
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?}");
+    assert!(sk.point(center).unwrap().dist(expected_center) < 1e-6);
+
+    // Center == sketch origin (p0): must NOT be adopted into group.loose.
+    let mut sk = Sketch::new();
+    let seed = sk.add_circle(v(20.0, 0.0), 2.0, None, None).unwrap();
+    let seed_id = sk.curves[seed].id.clone();
+    let origin_id = sk.points[0].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Circular { center: origin_id.clone(), count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![seed_id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, kind).unwrap();
+    sk.make_group(std::slice::from_ref(&seed_id), GroupScale::Fixed, None, None).unwrap();
+    assert!(sk.groups[0].loose.is_empty(), "origin p0 must not join group.loose");
+    assert!(!sk.groups[0].points.iter().any(|(id, _)| id == &origin_id));
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Fixed center point (both fixed flag and Fix constraint): must NOT be adopted into group.loose.
+    for use_fix_constraint in [false, true] {
+        let mut sk = Sketch::new();
+        let cp = sk.add_point(v(10.0, 10.0), None).unwrap();
+        if use_fix_constraint {
+            sk.add_constraint(ConstraintKind::Fix { p: cp }, None).unwrap();
+        } else {
+            sk.points[cp].fixed = true;
+        }
+        let cp_id = sk.points[cp].id.clone();
+        let seed = sk.add_circle(v(25.0, 10.0), 2.0, None, None).unwrap();
+        let seed_id = sk.curves[seed].id.clone();
+        let pat_id = sk.fresh("pat").unwrap();
+        let kind = SketchPatternKind::Circular { center: cp_id.clone(), count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+        sk.patterns.push(SketchPattern {
+            id: pat_id,
+            entities: vec![seed_id.clone()],
+            kind: kind.clone(),
+            count_expression: None,
+            instances: vec![],
+            expressions: Default::default(),
+            groups: vec![],
+        });
+        sk.update_pattern(0, kind).unwrap();
+        sk.make_group(std::slice::from_ref(&seed_id), GroupScale::Fixed, None, None).unwrap();
+        assert!(sk.groups[0].loose.is_empty(), "fixed center must not join group.loose (fix={use_fix_constraint})");
+        assert!(!sk.groups[0].points.iter().any(|(id, _)| id == &cp_id));
+        assert_eq!(sk.groups[0].patterns.len(), 1);
+        assert!(sk.validate_groups().is_ok());
+        assert!(sk.validate_patterns().is_ok());
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+    }
+}
+
+/// Patterning closed sketch groups (#38115): rectangular and circular group patterns keep exact
+/// DOF and zero redundancy, propagate Free scaling to copy groups, sync open/edit/close edits on
+/// the seed group to every copy group, and compose cleanly with a pattern carried inside the group.
+#[test]
+fn a_closed_group_patterns_rectangularly_and_circularly_with_exact_dof() {
+    // 1. Closed Fixed group patterned 3x rectangularly.
+    let (mut sk, _l, c, o, axis) = profile_group(GroupScale::Fixed);
+    let seed_gid = sk.groups[0].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let rect_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 60.0,
+        count2: 1,
+        spacing2: 60.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: rect_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![seed_gid.clone()],
+    });
+    sk.update_pattern(0, rect_kind).unwrap();
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.patterns[0].instances.len(), 2);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let mut placed = sk.clone();
+    placed.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
+    placed.add_constraint(ConstraintKind::LineAngle { l: axis, value: 30f64.to_radians() }, None).unwrap();
+    let (solved, rep) = same_as_kept_in(&placed);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    for (k, inst) in solved.patterns[0].instances.iter().enumerate() {
+        let shift = v(60.0 * (k + 1) as f64, 0.0);
+        for (seed_pid, copy_pid) in &inst.points {
+            let sp = solved.point(solved.point_index(seed_pid).unwrap()).unwrap();
+            let cp = solved.point(solved.point_index(copy_pid).unwrap()).unwrap();
+            assert!(cp.dist(sp + shift) < 1e-7, "copy {k} point {copy_pid}: {cp:?} vs {:?}", sp + shift);
+        }
+        let copy_grp = solved.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        let copy_circle = solved.curve_index(&copy_grp.radii[0].0).unwrap();
+        assert!((solved.radius(copy_circle).unwrap() - 5.0).abs() < 1e-7);
+    }
+
+    // 2. Open the patterned seed group, delete a curve and add a line, close: copies update to match.
+    let seed_c_id = sk.curves[c].id.clone();
+    let old_copy_lines: Vec<Vec<String>> = sk.patterns[0]
+        .instances
+        .iter()
+        .map(|inst| {
+            let cg = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+            cg.curves[..4].to_vec()
+        })
+        .collect();
+    sk.open_group(&seed_gid).unwrap();
+    let c_idx = sk.curve_index(&seed_c_id).unwrap();
+    sk.remove_curves(&[c_idx]);
+    let diag = sk.add_line(v(15.0, 10.0), v(45.0, 20.0), None, None, None).unwrap();
+    let diag_id = sk.curves[diag].id.clone();
+    let closed = sk.close_group(&seed_gid).unwrap();
+    assert!(closed.made.is_some());
+    assert!(closed.added.contains(&diag_id));
+    assert_eq!(sk.patterns.len(), 1, "pattern survives editing open seed group");
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+    let seed_grp = sk.groups.iter().find(|b| b.id == seed_gid).unwrap();
+    assert_eq!(seed_grp.curves.len(), 5);
+    assert!(seed_grp.radii.is_empty());
+    for (k, inst) in sk.patterns[0].instances.iter().enumerate() {
+        let copy_grp = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        assert_eq!(copy_grp.curves.len(), 5, "copy {k} curve count matches edited seed");
+        assert!(copy_grp.radii.is_empty(), "deleted circle removed from copy {k}");
+        assert_eq!(&copy_grp.curves[..4], old_copy_lines[k].as_slice(), "surviving copy curve ids preserved");
+        let copy_diag = sk.curve_index(&copy_grp.curves[4]).unwrap();
+        let (da, db) = line_pts(&sk, copy_diag);
+        let shift = v(60.0 * (k + 1) as f64, 0.0);
+        assert!(da.dist(v(15.0, 10.0) + shift) < 1e-6 && db.dist(v(45.0, 20.0) + shift) < 1e-6);
+    }
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // 3. Closed Free group patterned 3x circularly around a free center point (4 + 2 = 6 DOF).
+    let (mut sk, l, c, _o, axis) = profile_group(GroupScale::Free);
+    let seed_gid = sk.groups[0].id.clone();
+    let center = sk.add_point(v(-20.0, 15.0), None).unwrap();
+    let center_id = sk.points[center].id.clone();
+    let pat_id = sk.fresh("pat").unwrap();
+    let circ_kind = SketchPatternKind::Circular { center: center_id, count: 3, angle: 360.0, alignment: PatternAlignment::Right, reversed: false };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: circ_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![seed_gid],
+    });
+    sk.update_pattern(0, circ_kind).unwrap();
+    assert_eq!(sk.groups.len(), 3);
+    assert_eq!(sk.patterns[0].instances.len(), 2);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 6 && rep.redundant.is_empty(), "Free group (4) + free center (2) = 6 DOF: {rep:?}");
+
+    let orig_len = sk.groups[0].length;
+    sk.add_constraint(ConstraintKind::Length { l: axis, value: orig_len * 2.0 }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert!(rep.ok() && rep.dof == 5 && rep.redundant.is_empty(), "{rep:?}");
+    assert!((sk.radius(c).unwrap() - 10.0).abs() < 1e-6);
+    let (sa, sb) = line_pts(&sk, l[0]);
+    assert!((sa.dist(sb) - 80.0).abs() < 1e-6);
+    let c_pos = sk.point(center).unwrap();
+    for (k, inst) in sk.patterns[0].instances.iter().enumerate() {
+        let copy_grp = sk.groups.iter().find(|b| b.id == inst.groups[0].1).unwrap();
+        let copy_axis = sk.curve_index(&copy_grp.axis).unwrap();
+        let (ao, ax) = line_pts(&sk, copy_axis);
+        assert!((ao.dist(ax) - orig_len * 2.0).abs() < 1e-6, "copy {k} axis scaled 2x: {}", ao.dist(ax));
+        let copy_circle = sk.curve_index(&copy_grp.radii[0].0).unwrap();
+        assert!((sk.radius(copy_circle).unwrap() - 10.0).abs() < 1e-6, "copy {k} circle scaled 2x");
+        let copy_side = sk.curve_index(&copy_grp.curves[0]).unwrap();
+        let (ca, cb) = line_pts(&sk, copy_side);
+        assert!((ca.dist(cb) - 80.0).abs() < 1e-6, "copy {k} side scaled 2x");
+        let ang = (120.0 * (k + 1) as f64).to_radians();
+        let (sin, cos) = ang.det_sin_cos();
+        for (seed_pid, copy_pid) in &inst.points {
+            let sp = sk.point(sk.point_index(seed_pid).unwrap()).unwrap();
+            let cp = sk.point(sk.point_index(copy_pid).unwrap()).unwrap();
+            let d = sp - c_pos;
+            let expected = c_pos + v(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+            assert!(cp.dist(expected) < 1e-6, "copy {k} point {copy_pid}: {cp:?} vs {expected:?}");
+        }
+    }
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    // 4. Combined: a closed group carrying a 2x1 pattern, itself patterned 2x into a copy group.
+    let mut sk = Sketch::new();
+    let seed_c = sk.add_circle(v(5.0, 5.0), 2.0, None, None).unwrap();
+    let seed_c_id = sk.curves[seed_c].id.clone();
+    let inner_id = sk.fresh("pat").unwrap();
+    let inner_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 15.0,
+        count2: 1,
+        spacing2: 15.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: inner_id.clone(),
+        entities: vec![seed_c_id.clone()],
+        kind: inner_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, inner_kind).unwrap();
+    let made = sk.make_group(std::slice::from_ref(&seed_c_id), GroupScale::Fixed, None, Some("Pair".into())).unwrap();
+    assert_eq!(sk.groups[0].curves.len(), 2);
+    assert_eq!(sk.groups[0].patterns.len(), 1);
+    assert_eq!(sk.groups[0].patterns[0].pattern, inner_id);
+
+    let outer_id = sk.fresh("pat").unwrap();
+    let outer_kind = SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: outer_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: outer_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.update_pattern(1, outer_kind).unwrap();
+    assert_eq!(sk.groups.len(), 2);
+    assert_eq!(sk.patterns[1].instances.len(), 1);
+    assert_eq!(sk.patterns[1].instances[0].groups.len(), 1);
+    assert!(sk.validate_groups().is_ok());
+    assert!(sk.validate_patterns().is_ok());
+
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    let origin = sk.point_index(&made.origin).unwrap();
+    let axis = sk.curve_index(&made.axis).unwrap();
+    sk.add_constraint(ConstraintKind::Coincident { p: origin, q: 0 }, None).unwrap();
+    sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: FRAC_PI_2 }, None).unwrap();
+    let (solved, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 0 && rep.redundant.is_empty(), "{rep:?}");
+    assert!(solved.validate_groups().is_ok());
+    assert!(solved.validate_patterns().is_ok());
+    let SketchPatternKind::Rectangular { dir: inner_dir, .. } = &solved.patterns[0].kind else { panic!("rect") };
+    assert!(inner_dir.dist(v(0.0, 1.0)) < 1e-6, "inner pattern rotated 90 deg: {inner_dir:?}");
+    for (seed_pid, copy_pid) in &solved.patterns[1].instances[0].points {
+        let sp = solved.point(solved.point_index(seed_pid).unwrap()).unwrap();
+        let cp = solved.point(solved.point_index(copy_pid).unwrap()).unwrap();
+        assert!(cp.dist(sp + v(0.0, 25.0)) < 1e-7, "copy group shifted by (0, 25): {cp:?} vs {:?}", sp + v(0.0, 25.0));
+    }
+
+    // Group created on an existing axis whose member shares an axis endpoint (`make_group_on`):
+    // patterning reuses the copied axis endpoints (exact DOF = 3, zero redundancy) and editing
+    // contents keeps reusing them cleanly.
+    let mut sk = Sketch::new();
+    let axis_i = sk.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let axis_id = sk.curves[axis_i].id.clone();
+    let (ao, _) = sk.curves[axis_i].kind.ends().unwrap();
+    let tip = sk.add_point(v(0.0, 8.0), None).unwrap();
+    let leg_i = sk.add_curve(CurveKind::Line { a: ao, b: tip }, None).unwrap();
+    let leg_id = sk.curves[leg_i].id.clone();
+    let made = sk.make_group_on(std::slice::from_ref(&leg_id), &axis_id, GroupScale::Fixed, None).unwrap();
+    let pat_id = sk.fresh("pat").unwrap();
+    let kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: pat_id,
+        entities: vec![leg_id.clone()],
+        kind: kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    let idx = sk.patterns.len() - 1;
+    sk.update_pattern(idx, kind).unwrap();
+    let copy_gid = sk.patterns[idx].instances[0].groups[0].1.clone();
+    let copy_group = sk.groups.iter().find(|b| b.id == copy_gid).unwrap();
+    let (copy_ao, _) = sk.curves[sk.curve_index(&copy_group.axis).unwrap()].kind.ends().unwrap();
+    let copy_leg = &sk.curves[sk.curve_index(&copy_group.curves[0]).unwrap()];
+    assert!(copy_leg.kind.point_ids().contains(&copy_ao), "copy member reuses copied axis endpoint");
+    let (_, rep) = same_as_kept_in(&sk);
+    assert!(rep.ok() && rep.dof == 3 && rep.redundant.is_empty(), "{rep:?}");
+
+    // Count-1 mixed pattern `[group, plain]` preserves the plain sibling curve across group edits.
+    let plain_i = sk.add_circle(v(0.0, 20.0), 3.0, None, None).unwrap();
+    let plain_id = sk.curves[plain_i].id.clone();
+    let single_pat_id = sk.fresh("pat").unwrap();
+    sk.patterns.push(SketchPattern {
+        id: single_pat_id.clone(),
+        entities: vec![leg_id.clone(), plain_id.clone()],
+        kind: SketchPatternKind::Rectangular {
+            dir: v(0.0, 1.0),
+            dir2: None,
+            direction: None,
+            direction2: None,
+            count: 1,
+            spacing: 20.0,
+            count2: 1,
+            spacing2: 20.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Default::default(),
+            row2: Default::default(),
+        },
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.edit_group(&made.group, None, Some(Some("Renamed".into())), &[], &[]).unwrap();
+    let single = sk.patterns.iter().find(|p| p.id == single_pat_id).unwrap();
+    assert!(single.entities.contains(&plain_id), "count-1 plain sibling must survive group edit: {:?}", single.entities);
+
+    // Two-level chained group pattern A -> B -> C: removing one member curve from A updates both
+    // B and C cleanly without retiring the B -> C pattern before B is processed.
+    let mut chain = Sketch::new();
+    let la = chain.add_line(v(0.0, 0.0), v(10.0, 0.0), None, None, None).unwrap();
+    let lb = chain.add_line(v(0.0, 4.0), v(10.0, 4.0), None, None, None).unwrap();
+    let la_id = chain.curves[la].id.clone();
+    let lb_id = chain.curves[lb].id.clone();
+    let ga = chain.make_group(&[la_id.clone(), lb_id.clone()], GroupScale::Fixed, None, None).unwrap().group;
+    let rect_kind = |dx: f64, dy: f64| SketchPatternKind::Rectangular {
+        dir: v(dx, dy).normalized().unwrap(),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: v(dx, dy).len(),
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    let p_ab = chain.fresh("pat").unwrap();
+    let k_ab = rect_kind(20.0, 0.0);
+    chain.patterns.push(SketchPattern {
+        id: p_ab,
+        entities: vec![la_id.clone(), lb_id.clone()],
+        kind: k_ab.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![ga.clone()],
+    });
+    let idx_ab = chain.patterns.len() - 1;
+    chain.update_pattern(idx_ab, k_ab).unwrap();
+    let gb = chain.patterns[idx_ab].instances[0].groups[0].1.clone();
+    let gb_curves = chain.groups.iter().find(|b| b.id == gb).unwrap().curves.clone();
+    let p_bc = chain.fresh("pat").unwrap();
+    let k_bc = rect_kind(0.0, 20.0);
+    chain.patterns.push(SketchPattern {
+        id: p_bc,
+        entities: gb_curves,
+        kind: k_bc.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![gb.clone()],
+    });
+    let idx_bc = chain.patterns.len() - 1;
+    chain.update_pattern(idx_bc, k_bc).unwrap();
+    let gc = chain.patterns[idx_bc].instances[0].groups[0].1.clone();
+    chain.open_group(&ga).unwrap();
+    let drop_i = chain.curve_index(&lb_id).unwrap();
+    chain.remove_curves(&[drop_i]);
+    chain.close_group(&ga).unwrap();
+    assert_eq!(chain.patterns.len(), 2, "both A->B and B->C patterns survive deleting a curve from A");
+    assert_eq!(chain.groups.iter().find(|b| b.id == gb).unwrap().curves.len(), 1);
+    assert_eq!(chain.groups.iter().find(|b| b.id == gc).unwrap().curves.len(), 1);
+    assert!(chain.validate_groups().is_ok());
+    assert!(chain.validate_patterns().is_ok());
+
+    // `sync_group_sources` is atomic: a collapsed pattern group leaves an earlier text group's
+    // link source unchanged when sync returns `false`.
+    let mut atomic = text_sketch("AB", v(0.0, 0.0), 8.0);
+    let tcurve = atomic.curves[0].id.clone();
+    let tmade = atomic.make_group(&[tcurve], GroupScale::Fixed, None, None).unwrap();
+    let p_seed = atomic.add_circle(v(40.0, 0.0), 2.0, None, None).unwrap();
+    let p_seed_id = atomic.curves[p_seed].id.clone();
+    let pid = atomic.fresh("pat").unwrap();
+    let pkind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    atomic.patterns.push(SketchPattern {
+        id: pid,
+        entities: vec![p_seed_id.clone()],
+        kind: pkind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    let pi = atomic.patterns.len() - 1;
+    atomic.update_pattern(pi, pkind).unwrap();
+    let pmade = atomic.make_group(&[p_seed_id], GroupScale::Free, None, None).unwrap();
+    // Move the text group's axis so `sync_group_texts` would mutate `links`, while collapsing the
+    // second group's axis to zero length so `sync_group_patterns` rejects.
+    let (to, tx) = atomic.curves[atomic.curve_index(&tmade.axis).unwrap()].kind.ends().unwrap();
+    atomic.points[to].pos += v(5.0, 0.0);
+    atomic.points[tx].pos += v(5.0, 0.0);
+    let (po, px) = atomic.curves[atomic.curve_index(&pmade.axis).unwrap()].kind.ends().unwrap();
+    atomic.points[px].pos = atomic.points[po].pos;
+    let links_before = atomic.links.clone();
+    assert!(!atomic.sync_group_sources(), "collapsed axis must fail sync_group_sources");
+    assert_eq!(atomic.links, links_before, "failed sync_group_sources must roll back earlier text link changes");
+}
+
+/// Saved `GroupPattern` entries and patterned groups (`SketchPattern::groups` /
+/// `PatternInstance::groups`) round-trip through JSON and refuse hostile or malformed saved data.
+#[test]
+fn group_patterns_and_patterned_groups_round_trip_and_reject_hostile_data() {
+    let mut sk = Sketch::new();
+    let seed_c = sk.add_circle(v(5.0, 5.0), 2.0, None, None).unwrap();
+    let seed_c_id = sk.curves[seed_c].id.clone();
+    let inner_id = sk.fresh("pat").unwrap();
+    let inner_kind = SketchPatternKind::Rectangular {
+        dir: v(1.0, 0.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 15.0,
+        count2: 1,
+        spacing2: 15.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: inner_id,
+        entities: vec![seed_c_id.clone()],
+        kind: inner_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![],
+    });
+    sk.update_pattern(0, inner_kind).unwrap();
+    let made = sk.make_group(std::slice::from_ref(&seed_c_id), GroupScale::Fixed, None, Some("Pair".into())).unwrap();
+
+    let outer_id = sk.fresh("pat").unwrap();
+    let outer_kind = SketchPatternKind::Rectangular {
+        dir: v(0.0, 1.0),
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 25.0,
+        count2: 1,
+        spacing2: 25.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Default::default(),
+        row2: Default::default(),
+    };
+    sk.patterns.push(SketchPattern {
+        id: outer_id,
+        entities: sk.groups[0].curves.clone(),
+        kind: outer_kind.clone(),
+        count_expression: None,
+        instances: vec![],
+        expressions: Default::default(),
+        groups: vec![made.group.clone()],
+    });
+    sk.update_pattern(1, outer_kind).unwrap();
+
+    let g0 = sk.groups[0].id.clone();
+    let g1 = sk.groups[1].id.clone();
+    let g2 = sk.groups[2].id.clone();
+
+    let saved = serde_json::to_string(&sk).unwrap();
+    let back: Sketch = serde_json::from_str(&saved).unwrap();
+    assert_eq!(back, sk);
+    assert_eq!(back.groups[0].patterns.len(), 1);
+    assert_eq!(back.patterns[1].groups, vec![g0.clone()]);
+    assert_eq!(back.patterns[1].instances[0].groups, vec![(g0.clone(), g1.clone())]);
+    assert_eq!(back.patterns[1].instances[1].groups, vec![(g0, g2)]);
+    assert!(back.validate_groups().is_ok());
+    assert!(back.validate_patterns().is_ok());
+
+    let group_cases: &[(&str, fn(&mut Sketch))] = &[
+        ("NaN dir", |s| s.groups[0].patterns[0].dir = Some(v(f64::NAN, 0.0))),
+        ("infinite dir", |s| s.groups[0].patterns[0].dir = Some(v(f64::INFINITY, 0.0))),
+        ("zero dir", |s| s.groups[0].patterns[0].dir = Some(Vec2::ZERO)),
+        ("non-unit dir", |s| s.groups[0].patterns[0].dir = Some(v(2.0, 0.0))),
+        ("NaN spacing", |s| s.groups[0].patterns[0].spacing = f64::NAN),
+        ("infinite spacing", |s| s.groups[0].patterns[0].spacing = f64::INFINITY),
+        ("NaN spacing2", |s| s.groups[0].patterns[0].spacing2 = f64::NAN),
+        ("missing pattern id", |s| s.groups[0].patterns[0].pattern = "missing_pat".into()),
+        ("empty pattern id", |s| s.groups[0].patterns[0].pattern.clear()),
+        ("open group with non-empty patterns", |s| s.groups[0].open = Some(GroupOpen::default())),
+        ("two groups claiming the same pattern", |s| {
+            let dup = s.groups[0].patterns[0].clone();
+            s.groups[1].patterns.push(dup);
+        }),
+        ("group carrying a group-pattern", |s| {
+            let outer = s.patterns[1].id.clone();
+            s.groups[0].patterns[0].pattern = outer;
+        }),
+    ];
+    for &(label, corrupt) in group_cases {
+        let mut broken = back.clone();
+        corrupt(&mut broken);
+        assert!(broken.validate_groups().is_err(), "validate_groups must refuse: {label}");
+    }
+
+    let pattern_cases: &[(&str, fn(&mut Sketch))] = &[
+        ("unknown seed group in pat.groups", |s| s.patterns[1].groups[0] = "missing_seed".into()),
+        ("duplicate seed group in pat.groups", |s| {
+            let g = s.patterns[1].groups[0].clone();
+            s.patterns[1].groups.push(g);
+        }),
+        ("unknown copy group in inst.groups", |s| s.patterns[1].instances[0].groups[0].1 = "missing_copy".into()),
+        ("unknown seed group in inst.groups", |s| s.patterns[1].instances[0].groups[0].0 = "missing_seed".into()),
+        ("open copy group in inst.groups", |s| s.groups[1].open = Some(GroupOpen::default())),
+        ("self-pair (g, g)", |s| {
+            let g = s.groups[0].id.clone();
+            s.patterns[1].instances[0].groups[0] = (g.clone(), g);
+        }),
+        ("cycle g0 -> g1 -> g0", |s| {
+            let (g0, g1) = (s.groups[0].id.clone(), s.groups[1].id.clone());
+            s.patterns[1].groups.push(g1.clone());
+            if let SketchPatternKind::Rectangular { count, .. } = &mut s.patterns[1].kind {
+                *count = 2;
+            }
+            s.patterns[1].instances.truncate(1);
+            s.patterns[1].instances[0].groups.push((g1, g0));
+        }),
+        ("same copy group in two instances", |s| {
+            let g1 = s.groups[1].id.clone();
+            s.patterns[1].instances[1].groups[0].1 = g1;
+        }),
+        ("same copy group in two patterns", |s| {
+            let mut dup = s.patterns[1].clone();
+            dup.id = "pat_dup".into();
+            s.patterns.push(dup);
+        }),
+        ("cleared instance.groups with declared pat.groups", |s| {
+            s.patterns[1].instances[0].groups.clear();
+        }),
+        ("undeclared seed group in instance.groups", |s| {
+            let g2 = s.groups[2].id.clone();
+            s.patterns[1].instances[0].groups[0].0 = g2;
+        }),
+    ];
+    for &(label, corrupt) in pattern_cases {
+        let mut broken = back.clone();
+        corrupt(&mut broken);
+        let Err(err) = broken.validate_patterns() else {
+            panic!("validate_patterns must refuse: {label}");
+        };
+        if label.starts_with("cycle") {
+            assert!(err.to_string().contains("cyclic"), "expected cyclic error, got: {err}");
+        }
+    }
+
+    // `follow_pattern_seeds` places each pattern's copied group members before downstream
+    // patterns read them (e.g. a later circular pattern centered on a copied group member point).
+    let mut seq = Sketch::new();
+    let p0 = seq.add_point(v(0.0, 0.0), None).unwrap();
+    let p1 = seq.add_point(v(10.0, 0.0), None).unwrap();
+    let l1 = seq.add_line_pts(p0, p1, Some("s1")).unwrap();
+    let l1_id = seq.curves[l1].id.clone();
+    let g_made = seq.make_group(std::slice::from_ref(&l1_id), GroupScale::Fixed, None, None).unwrap();
+    let g_id = g_made.group.clone();
+    let rect_kind = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 2,
+        spacing: 20.0,
+        count2: 1,
+        spacing2: 20.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    seq.patterns.push(SketchPattern {
+        id: "pat_g".into(),
+        entities: vec![l1_id],
+        kind: rect_kind.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: vec![g_id.clone()],
+    });
+    seq.update_pattern(0, rect_kind).unwrap();
+    let copy_group_id = seq.patterns[0].instances[0].groups[0].1.clone();
+    let copy_curve_id = seq.groups.iter().find(|b| b.id == copy_group_id).unwrap().curves[0].clone();
+    let copy_end_idx = seq.curves[seq.curve_index(&copy_curve_id).unwrap()].kind.ends().unwrap().1;
+    let copy_end_id = seq.points[copy_end_idx].id.clone();
+    assert!((seq.points[copy_end_idx].pos.x - 30.0).abs() < 1e-6);
+    let sat_pt = seq.add_point(v(50.0, 0.0), Some("sat")).unwrap();
+    let sat_id = seq.points[sat_pt].id.clone();
+    let circ_kind = SketchPatternKind::Circular { center: copy_end_id, count: 2, angle: 180.0, alignment: PatternAlignment::Right, reversed: false };
+    seq.patterns.push(SketchPattern {
+        id: "pat_c".into(),
+        entities: vec![sat_id],
+        kind: circ_kind.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    seq.update_pattern(1, circ_kind).unwrap();
+    let sat_copy_id = seq.patterns[1].instances[0].points[0].1.clone();
+    // Move seed group's axis by (+10, 0): copy member moves from (30, 0) to (40, 0), so rotating
+    // (50, 0) by 180° around (40, 0) must land `sat_copy` at (30, 0) in a single follow pass.
+    let axis_id = seq.groups.iter().find(|b| b.id == g_id).unwrap().axis.clone();
+    let (ao, ax) = seq.curves[seq.curve_index(&axis_id).unwrap()].kind.ends().unwrap();
+    seq.points[ao].pos += v(10.0, 0.0);
+    seq.points[ax].pos += v(10.0, 0.0);
+    seq.follow_pattern_seeds();
+    let copy_end_pos = seq.points[copy_end_idx].pos;
+    let sat_copy_pos = seq.points[seq.point_index(&sat_copy_id).unwrap()].pos;
+    assert!((copy_end_pos.x - 40.0).abs() < 1e-6 && copy_end_pos.y.abs() < 1e-6, "copy member moved: {copy_end_pos:?}");
+    assert!(
+        (sat_copy_pos.x - 30.0).abs() < 1e-6 && sat_copy_pos.y.abs() < 1e-6,
+        "downstream circular copy must read updated copy-group member center: {sat_copy_pos:?}"
+    );
+    // Reverse storage order (consumer `pat_c` before producer `pat_g` in `seq.patterns`):
+    // moving the seed group by (+10, 0) again puts the copy member at (50, 0) and rotating
+    // (50, 0) by 180° around (50, 0) must land `sat_copy` at (50, 0) in a single follow pass.
+    seq.patterns.swap(0, 1);
+    seq.points[ao].pos += v(10.0, 0.0);
+    seq.points[ax].pos += v(10.0, 0.0);
+    seq.follow_pattern_seeds();
+    let copy_end_pos = seq.points[copy_end_idx].pos;
+    let sat_copy_pos = seq.points[seq.point_index(&sat_copy_id).unwrap()].pos;
+    assert!((copy_end_pos.x - 50.0).abs() < 1e-6 && copy_end_pos.y.abs() < 1e-6, "copy member moved: {copy_end_pos:?}");
+    assert!(
+        (sat_copy_pos.x - 50.0).abs() < 1e-6 && sat_copy_pos.y.abs() < 1e-6,
+        "reverse-order consumer must still read updated copy-group member center: {sat_copy_pos:?}"
+    );
+
+    // Removing a carried pattern from a 2x-resized Free group via `edit_group` must capture
+    // `was_rescaled` before `rescale_held` so it keeps the scaled spacing (20) and drops the
+    // stale parameterized spacing constraint (10) instead of reverting the pattern to 10.
+    let mut rs = Sketch::new();
+    let a = rs.add_point(v(0.0, 0.0), None).unwrap();
+    let b = rs.add_point(v(5.0, 0.0), None).unwrap();
+    let l1 = rs.add_line_pts(a, b, Some("rl1")).unwrap();
+    let l1_id = rs.curves[l1].id.clone();
+    let pa = rs.add_point(v(0.0, 20.0), None).unwrap();
+    let pb = rs.add_point(v(5.0, 20.0), None).unwrap();
+    let plain = rs.add_line_pts(pa, pb, Some("rplain")).unwrap();
+    let plain_id = rs.curves[plain].id.clone();
+    let rk = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    rs.patterns.push(SketchPattern {
+        id: "rpat".into(),
+        entities: vec![l1_id.clone()],
+        kind: rk.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    rs.update_pattern(0, rk).unwrap();
+    let sp_id = rs.add_constraint(ConstraintKind::PatternSpacing { pattern: "rpat".into(), second: false, value: 10.0 }, Some("sp".into())).unwrap();
+    let gmade = rs.make_group(&[l1_id.clone(), plain_id], GroupScale::Free, None, None).unwrap();
+    let rgid = gmade.group.clone();
+    // Double the Free group's size and solve so `sync_group_sources` scales spacing 10 -> 20.
+    let raxis = rs.groups[0].axis.clone();
+    let (ro, rx) = rs.curves[rs.curve_index(&raxis).unwrap()].kind.ends().unwrap();
+    let o_pos = rs.points[ro].pos;
+    let x_pos = rs.points[rx].pos;
+    rs.points[rx].pos = o_pos + (x_pos - o_pos) * 2.0;
+    let rep = solve(&mut rs);
+    assert_eq!(rep.status, SolveStatus::Solved, "{rep:?}");
+    let (_, released) = rs.edit_group(&rgid, None, None, &[], std::slice::from_ref(&l1_id)).unwrap();
+    assert!(released.dropped.contains(&sp_id), "scaled Free group drops incompatible parameterized spacing: {released:?}");
+    assert!(rs.constraints.iter().all(|c| c.id != sp_id));
+    let SketchPatternKind::Rectangular { spacing, .. } = rs.patterns[0].kind else {
+        panic!("expected rectangular pattern");
+    };
+    assert!((spacing - 20.0).abs() < 1e-4, "released pattern must keep scaled spacing 20, not revert to 10: {spacing}");
+
+    // On an unscaled group, if a deferred parameterized PatternSpacing update would exceed
+    // `MAX_COORD` (3 slots * 6e8 -> slot 2 at 1.2e9 > 1e9), releasing must roll back atomically
+    // so the pattern and its copies stay intact at spacing 10 while dropping the invalid spacing.
+    let mut of = Sketch::new();
+    let oa = of.add_point(v(0.0, 0.0), None).unwrap();
+    let ob = of.add_point(v(5.0, 0.0), None).unwrap();
+    let ol1 = of.add_line_pts(oa, ob, Some("ol1")).unwrap();
+    let ol1_id = of.curves[ol1].id.clone();
+    let ok = SketchPatternKind::Rectangular {
+        dir: Vec2::X,
+        dir2: None,
+        direction: None,
+        direction2: None,
+        count: 3,
+        spacing: 10.0,
+        count2: 1,
+        spacing2: 10.0,
+        alignment: PatternAlignment::Right,
+        alignment2: PatternAlignment::Right,
+        reversed: false,
+        reversed2: false,
+        row: Box::default(),
+        row2: Box::default(),
+    };
+    of.patterns.push(SketchPattern {
+        id: "opat".into(),
+        entities: vec![ol1_id.clone()],
+        kind: ok.clone(),
+        instances: Vec::new(),
+        expressions: std::collections::BTreeMap::new(),
+        count_expression: None,
+        groups: Vec::new(),
+    });
+    of.update_pattern(0, ok).unwrap();
+    let osp_id =
+        of.add_constraint(ConstraintKind::PatternSpacing { pattern: "opat".into(), second: false, value: 10.0 }, Some("osp".into())).unwrap();
+    let ogid = of.make_group(std::slice::from_ref(&ol1_id), GroupScale::Fixed, None, None).unwrap().group;
+    let copy1_pt = of.patterns[0].instances[0].points[0].1.clone();
+    let copy1_before = of.points[of.point_index(&copy1_pt).unwrap()].pos;
+    if let Some(c) = of.constraints.iter_mut().find(|c| c.id == osp_id)
+        && let ConstraintKind::PatternSpacing { value, .. } = &mut c.kind
+    {
+        *value = 600_000_000.0;
+    }
+    let (_, of_rel) = of.ungroup(&ogid).unwrap();
+    assert!(of_rel.dropped.contains(&osp_id), "out-of-range deferred spacing must be dropped: {of_rel:?}");
+    assert_eq!(of.patterns.len(), 1, "pattern must survive failed deferred spacing update");
+    assert_eq!(of.points[of.point_index(&copy1_pt).unwrap()].pos, copy1_before, "copy must not be partially moved on failed update");
+    of.validate_patterns().unwrap();
+}
+
 /// An outline that folds back on itself for a few micrometres (an imported SVG's coast, #22630):
 /// two cubics cross a hair from the end they share, leaving a lobe 3.6 µm round and 6e-6 mm wide
 /// on average. Neither the outline's region nor any region of its own keeps it: a face bounded
@@ -6272,6 +7963,24 @@ fn curvature_continuity_without_a_tangent_at_the_joint_still_compares_the_curvat
     assert!(r > CONSISTENT, "opposite curvatures at a joint without a tangent read as continuous: {r}");
 }
 
+/// #43035: Curvature between a line and a cubic control point spline leaves the spline without
+/// curvature at the joint: its third control point on the line.
+#[test]
+fn curvature_with_a_line_leaves_the_splines_third_control_point_on_the_line() {
+    let mut sk = Sketch::new();
+    let pts: Vec<usize> = [[0.0, 0.0], [10.0, 6.0], [22.0, 5.0], [30.0, -4.0]].iter().map(|p| sk.add_point(v(p[0], p[1]), None).unwrap()).collect();
+    let spline = CurveKind::Spline { pts: pts.clone(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    let b = sk.add_curve(spline, None).unwrap();
+    let end = sk.add_point(v(-14.0, -9.0), None).unwrap();
+    let a = sk.add_line_pts(pts[0], end, None).unwrap();
+    sk.add_constraint(ConstraintKind::Smooth { a, b }, None).unwrap();
+    solve(&mut sk);
+    let at = |i: usize| sk.points[i].pos;
+    let u = (at(end) - at(pts[0])).normalized().unwrap();
+    let off = u.cross(at(pts[2]) - at(pts[0])).abs();
+    assert!(off < 1e-8, "{off:e}");
+}
+
 #[test]
 fn unchanged_sketch_clones_share_point_and_curve_storage() {
     let mut sketch = Sketch::new();
@@ -6355,6 +8064,30 @@ fn a_tolerance_follows_the_dimension_rules_whatever_holds_it() {
     let limits = |upper, lower| DimensionTolerance::Limits { upper, lower }.suffix(mm);
     assert_eq!(limits(20.1, 19.9), " (20.1/19.9)");
     assert_eq!(limits(0.1, -0.1), " (0.1/−0.1)", "a limit below zero has the same minus sign");
+}
+
+/// A value shown without its sign, or an angle less a half turn, keeps the range its tolerance
+/// allows (#39134): -30° +1°/-2° allows 29° to 32° either way, 210° within 211° and 209° allows 29° to
+/// 31° between the lines. What reads as it is saved keeps its tolerance to the bit.
+#[test]
+fn a_tolerance_allows_the_same_range_beside_a_value_shown_without_its_sign_or_half_turn() {
+    let pm = |plus, minus| DimensionTolerance::PlusMinus { plus, minus };
+    let limits = |upper, lower| DimensionTolerance::Limits { upper, lower };
+    let fit = DimensionTolerance::Fit { fit: "H7".into() };
+    for (saved, value, shown, reads) in [
+        (pm(1.0, 2.0), 30.0, 30.0, pm(1.0, 2.0)),
+        (limits(30.1, 29.7), 30.0, 30.0, limits(30.1, 29.7)),
+        (pm(1.0, 2.0), -30.0, 30.0, pm(2.0, 1.0)),
+        (limits(-29.0, -32.0), -30.0, 30.0, limits(32.0, 29.0)),
+        (pm(1.0, 2.0), 210.0, 30.0, pm(1.0, 2.0)),
+        (limits(211.0, 209.0), 210.0, 30.0, limits(31.0, 29.0)),
+        (pm(1.0, 2.0), -210.0, 30.0, pm(2.0, 1.0)),
+        (limits(-209.0, -212.0), -210.0, 30.0, limits(32.0, 29.0)),
+        (fit.clone(), -20.0, 20.0, fit),
+    ] {
+        assert_eq!(saved.beside(value, shown), reads, "{saved:?} of {value} beside {shown}");
+        assert!(reads.validate(false).is_ok());
+    }
 }
 
 /// `Sketch::chain` follows each curve to the curves at its ends' roots (#28657).
@@ -6609,6 +8342,78 @@ fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_i
             }
         }
     }
+}
+
+/// #28954: the freedoms without those of construction geometry. A 20 x 10 rectangle on the origin
+/// is placed; a construction line from its corner with a loose end has two freedoms, a loose
+/// construction circle three, and neither moves the drawing. A rectangle that slides, or that a
+/// loose construction line carries, still shows that freedom.
+#[test]
+fn freedoms_that_move_construction_geometry_only_can_be_left_out() {
+    use crate::drawing_dof;
+    let rectangle = |tied: bool| {
+        let mut sk = Sketch::new();
+        let at = [v(0.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(0.0, 10.0)];
+        let p: Vec<usize> = at.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let l: Vec<usize> = (0..4).map(|i| sk.add_line_pts(p[i], p[(i + 1) % 4], None).unwrap()).collect();
+        for (i, l) in l.iter().enumerate() {
+            let k = if i % 2 == 0 { ConstraintKind::Horizontal { l: *l } } else { ConstraintKind::Vertical { l: *l } };
+            sk.add_constraint(k, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Distance { p: p[0], q: p[1], value: 20.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: p[1], q: p[2], value: 10.0 }, None).unwrap();
+        if tied {
+            sk.add_constraint(ConstraintKind::Coincident { p: p[0], q: 0 }, None).unwrap();
+        }
+        (sk, p, l)
+    };
+    let counts = |sk: &mut Sketch| {
+        let rep = crate::solve(sk);
+        assert!(rep.ok(), "{rep:?}");
+        (rep.shown_dof(), drawing_dof(sk, &rep))
+    };
+    let (mut sk, p, _) = rectangle(true);
+    assert_eq!(counts(&mut sk), (0, 0));
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2), "a line of the drawing counts");
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (2, 0));
+    let circle = sk.add_circle(v(40.0, 5.0), 3.0, None, None).unwrap();
+    assert_eq!(counts(&mut sk), (5, 3));
+    sk.curves[circle].construction = true;
+    assert_eq!(counts(&mut sk), (5, 0));
+    let parts = sk.construction_parts();
+    assert!(parts.point(end) && !parts.point(p[2]) && !parts.point(0) && parts.curve(aid) && !parts.curve(0), "{parts:?}");
+
+    // The rectangle itself slides: its two freedoms stay, the loose end's go.
+    let (mut sk, p, _) = rectangle(false);
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (4, 2));
+
+    // Carried by a construction line from the origin that may turn: that one freedom moves the
+    // drawing, so it counts.
+    let (mut sk, p, _) = rectangle(false);
+    let aid = sk.add_line_pts(0, p[2], None).unwrap();
+    sk.curves[aid].construction = true;
+    let long = 500f64.sqrt();
+    sk.add_constraint(ConstraintKind::Distance { p: 0, q: p[2], value: long }, None).unwrap();
+    assert_eq!(counts(&mut sk), (1, 1));
+
+    // A point on its own can place a hole: it counts.
+    let mut sk = Sketch::new();
+    sk.add_point(v(3.0, 4.0), None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2));
+
+    // An infinite line's slides were never shown, and its angle and offset are its own.
+    let (mut sk, _, _) = rectangle(true);
+    let a = sk.add_point(v(-3.0, 1.0), None).unwrap();
+    let b = sk.add_point(v(-5.0, 9.0), None).unwrap();
+    let l = sk.add_line_pts(a, b, None).unwrap();
+    (sk.curves[l].infinite, sk.curves[l].construction) = (true, true);
+    assert_eq!(counts(&mut sk), (2, 0));
 }
 
 /// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
@@ -7019,6 +8824,14 @@ fn an_outline_drawn_twice_a_hair_apart_is_one_area() {
     assert_eq!(pick_drawn_twice(&ps, &[4, 5, 2, 3].map(name)), Some(DrawnTwicePick::Profile(0)));
     assert_eq!(pick_drawn_twice(&ps, &[1, 5].map(name)), Some(DrawnTwicePick::Crumb));
     assert_eq!(pick_drawn_twice(&ps, &[1].map(name)), None, "the first drawing's own curves");
+    // A round hole that is in the sketch twice as well changes nothing about that (#42633).
+    for _ in 0..2 {
+        sk.add_circle(v(1.0, 0.0), 2.5, None, None).unwrap();
+    }
+    let hole = PI * 2.5 * 2.5;
+    let areas = sorted_areas(&find_profiles(&sk));
+    let near = |want: &[f64]| areas.len() == want.len() && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(near(&[hole, hole, cubic_area(&first) - hole]), "{areas:?}");
 }
 
 /// Letters drawn twice a tenth of a micron apart: the `d` and the `h` have a side too short to run
@@ -7156,6 +8969,211 @@ fn outlines_drawn_twice_up_to_five_thousandths_apart_keep_their_area() {
     assert!(lost.is_empty(), "{} lost:\n{}", lost.len(), lost.join("\n"));
 }
 
+/// #42633: a plate with a small block on its top edge and a curved side beside it, the block's top
+/// and the curved side drawn again `gap` lower. The line down the block's side ends at the second
+/// drawing, so without that one it stops short of the first. The block, the plate and the area
+/// under the second curve are areas of their own.
+#[test]
+fn areas_divided_by_a_line_that_ends_at_a_second_drawing_stay_apart() {
+    // The block's top once more from each side: with one of the two the plate itself was lost at first.
+    let cases = [0.000_06, 0.0005, 0.0011, 0.003]
+        .into_iter()
+        .flat_map(|gap| [(false, false), (true, false), (false, true), (true, true)].map(|again| (gap, again)));
+    for (gap, (there, back)) in cases {
+        let mut sk = Sketch::new();
+        let line = |sk: &mut Sketch, a: (f64, f64), b: (f64, f64)| {
+            sk.add_line(v(a.0, a.1), v(b.0, b.1), None, None, None).unwrap();
+        };
+        let curve = |sk: &mut Sketch, right: f64, down: f64| {
+            let through = [
+                (73.0, 15.0),
+                (73.0, 20.0),
+                (70.0, 28.0),
+                (66.0, 29.0),
+                (63.0, 29.6),
+                (61.0, 28.0),
+                (60.0, 26.0),
+                (59.0, 24.0),
+                (56.0, 22.99),
+                (51.9994, 23.0),
+            ];
+            let pts = through.map(|(x, y)| sk.add_point(v(x - right, y - down), None).unwrap()).to_vec();
+            let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0].to_vec();
+            let nurbs = Some(crate::Nurbs { knots, weights: Vec::new() });
+            sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs, handles: Vec::new() }, None).unwrap();
+        };
+        let (side, top) = (51.999385, 23.0 - gap);
+        for (a, b) in [((40.0, 19.0), (5.0, 19.0)), ((5.0, 19.0), (5.0, 0.0)), ((5.0, 0.0), (73.0, 0.0)), ((40.0, 23.0), (40.0, 19.0))] {
+            line(&mut sk, a, b);
+        }
+        // Ends of splines join only when much closer than ends of lines (0.00001 for 0.0001).
+        let spline_top = gap < 1e-4;
+        if spline_top {
+            cubic_outline(&mut sk, &[[v(51.9994, 23.0), v(48.0, 23.0), v(44.0, 23.0), v(40.0, 23.0)]]);
+        } else {
+            line(&mut sk, (51.9994, 23.0), (40.0, 23.0));
+        }
+        curve(&mut sk, 0.0, 0.0);
+        line(&mut sk, (73.0, 0.0), (73.0, 15.0));
+        line(&mut sk, (side, top), (side, 20.003));
+        line(&mut sk, (72.0, 15.0 - gap), (66.0, 20.003));
+        line(&mut sk, (side, 20.003003), (66.0, 20.003003));
+        line(&mut sk, (72.999985, 15.0 - gap), (72.0, 15.0 - gap));
+        curve(&mut sk, 0.000015, gap);
+        line(&mut sk, (side, top), (40.0, 23.0));
+        line(&mut sk, (side, 20.003), (39.999385, 20.003));
+        if there {
+            line(&mut sk, (40.0, 23.0), (52.0, 23.0));
+        }
+        if back {
+            line(&mut sk, (52.0, 23.0), (40.0, 23.0));
+        }
+        let areas: Vec<f64> = sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 1.0).collect();
+        // The block is 11.999385 wide, and its top falls by `gap` from one side to the other.
+        let block = 11.999385 * (2.997 - gap / 2.0);
+        let case = format!("{gap} {there} {back}: {areas:?}");
+        assert!((areas[0] - block).abs() < 1e-3, "{case} for {block}");
+        if spline_top {
+            // The area under the curve is not always found here, but it is never part of another.
+            assert!((areas[areas.len() - 1] - 1_305.087).abs() < 0.02, "{case}");
+            continue;
+        }
+        assert_eq!(areas.len(), 3, "{case}");
+        // Together they fill the outline with the first curve, worked out from its control points.
+        assert!((areas.iter().sum::<f64>() - 1_477.367_68).abs() < 1e-3, "{case}");
+    }
+}
+
+/// #42633: a divider drawn twice, or a side drawn twice that a line ends at, where the search without
+/// the second drawing has a gap no corner of the curve left out shows: the line ends at the middle of
+/// it, the divider that stays stops short of the side, or it is two halves with a step between them.
+#[test]
+fn areas_divided_beside_a_gap_in_one_drawing_stay_apart() {
+    let square = |sk: &mut Sketch, open_top: bool| {
+        let corners = [(0.0, 20.0), (0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (0.0, 20.0)];
+        for w in corners.windows(2).take(if open_top { 3 } else { 4 }) {
+            sk.add_line(v(w[0].0, w[0].1), v(w[1].0, w[1].1), None, None, None).unwrap();
+        }
+    };
+    let areas = |sk: &Sketch| -> Vec<f64> { sorted_areas(&find_profiles(sk)).into_iter().filter(|a| *a > 1.0).collect() };
+    let apart = |sk: &Sketch, want: [f64; 2], case: &str| {
+        let found = areas(sk);
+        assert!(found.len() == 2 && found.iter().zip(want).all(|(a, w)| (a - w).abs() < 0.1), "{case}: {found:?} for {want:?}");
+    };
+
+    let mut sk = Sketch::new();
+    square(&mut sk, true);
+    let top = |up: f64| [v(0.0, 20.0), v(13.0, 24.0 + up), v(27.0, 16.0 - 3.0 * up), v(40.0, 20.0)];
+    cubic_outline(&mut sk, &[top(0.0), top(0.002)]);
+    sk.add_line(v(20.0, 0.0), v(20.0, 19.9985), None, None, None).unwrap();
+    // Half of the top's wave, 15 mm², is above 20 on the left and below it on the right.
+    apart(&sk, [385.0, 415.0], "a line up to the middle of the second top");
+
+    let mut sk = Sketch::new();
+    square(&mut sk, false);
+    let short = [v(0.0, 10.0), v(13.0, 14.006), v(27.0, 5.994), v(39.998, 10.0)];
+    let divider = [v(0.0, 10.0), v(13.0, 14.0), v(27.0, 6.0), v(40.0, 10.0)];
+    cubic_outline(&mut sk, &[short, divider]);
+    apart(&sk, [400.0, 400.0], "the first divider stops short of the side");
+
+    let mut sk = Sketch::new();
+    square(&mut sk, false);
+    let [mut left, mut right] = cubic_split(divider, 0.5);
+    left.iter_mut().for_each(|p| p.y -= 0.00025);
+    right.iter_mut().for_each(|p| p.y += 0.00025);
+    cubic_outline(&mut sk, &[left, right, divider]);
+    apart(&sk, [400.0, 400.0], "the first divider is two halves with a step");
+}
+
+/// #42633: what stands on the second drawing alone. A tab at the middle of a side is open without
+/// that side, and the areas are found with it; the two triangles that touch a corner each stay, and
+/// the outline is one area.
+#[test]
+fn a_shape_on_the_second_drawing_stays_beside_the_outline() {
+    let point = |(x, y): (f64, f64)| v(x, y);
+    let found = |curves: &[[(f64, f64); 4]], lines: &[[(f64, f64); 2]]| -> Vec<f64> {
+        let mut sk = Sketch::new();
+        cubic_outline(&mut sk, &curves.iter().map(|c| c.map(point)).collect::<Vec<_>>());
+        for [a, b] in lines {
+            sk.add_line(point(*a), point(*b), None, None, None).unwrap();
+        }
+        sorted_areas(&find_profiles(&sk)).into_iter().filter(|a| *a > 0.3).collect()
+    };
+    let near = |found: &[f64], want: &[f64], within: f64| found.len() == want.len() && found.iter().zip(want).all(|(a, b)| (a - b).abs() < within);
+    let tab = found(
+        &[
+            [(44.8514, 10.2702), (40.7838, 28.0339), (50.2618, 50.716), (34.4728, 59.8155)],
+            [(34.4728, 59.8155), (4.889, 76.8652), (-39.325, 61.0992), (-55.9852, 31.2943)],
+            [(-55.9852, 31.2943), (-67.0353, 11.5258), (-65.1383, -12.0528), (-53.6527, -31.5715)],
+            [(-53.6527, -31.5715), (-39.036, -56.4111), (-4.7699, -67.7698), (22.1232, -57.4056)],
+            [(22.1232, -57.4056), (46.1046, -48.1636), (50.5879, -14.7819), (44.8514, 10.2702)],
+            [(44.8506, 10.2705), (43.3731, 16.7227), (43.6848, 23.8282), (43.9201, 30.6944)],
+            [(43.9201, 30.6944), (44.3357, 42.7239), (44.5242, 54.0224), (34.4715, 59.8167)],
+            [(34.4715, 59.8167), (4.8879, 76.865), (-39.325, 61.0993), (-55.9854, 31.2945)],
+            [(-55.9854, 31.2945), (-67.0373, 11.5257), (-65.1384, -12.0531), (-53.6514, -31.5725)],
+            [(-53.6514, -31.5725), (-39.0361, -56.4129), (-4.7698, -67.7714), (22.1221, -57.4041)],
+            [(22.1221, -57.4041), (46.1049, -48.1637), (50.5879, -14.7834), (44.8506, 10.2705)],
+        ],
+        &[[(44.6314, -29.4968), (45.5986, -29.7508)], [(45.5986, -29.7508), (45.7982, -28.9906)], [(45.7982, -28.9906), (44.831, -28.7366)]],
+    );
+    // The areas inside the first and the second drawing are 11507.90 and 11507.94.
+    assert!(near(&tab, &[0.7855, 11_507.92], 0.1), "{tab:?}");
+    let triangles = found(
+        &[
+            [(10.6764, 1.9319), (9.8083, 6.7292), (4.8016, 10.2031), (-0.0734, 10.1679)],
+            [(-0.0734, 10.1679), (-5.8151, 10.1264), (-10.9078, 2.5134), (-9.1444, -2.951)],
+            [(-9.1444, -2.951), (-8.0991, -6.1902), (-5.3939, -8.4808), (-2.073, -9.2269)],
+            [(-2.073, -9.2269), (3.8781, -10.5639), (11.7625, -4.0701), (10.6764, 1.9319)],
+            [(10.6759, 1.9329), (11.7621, -4.0698), (3.8777, -10.5671), (-2.0728, -9.2247)],
+            [(-2.0728, -9.2247), (-5.3929, -8.4844), (-8.0962, -6.1919), (-9.1451, -2.952)],
+            [(-9.1451, -2.952), (-10.9078, 2.5118), (-5.8127, 10.1281), (-0.0729, 10.1663)],
+            [(-0.0729, 10.1663), (2.829, 10.1908), (5.7833, 8.9662), (7.8776, 6.9561)],
+            [(7.8776, 6.9561), (9.2978, 5.5957), (10.3266, 3.8717), (10.6759, 1.9329)],
+        ],
+        &[
+            [(-9.1444, -2.951), (-12.3369, -6.0828)],
+            [(-12.3369, -6.0828), (-13.5653, -2.2761)],
+            [(-13.5653, -2.2761), (-9.1444, -2.951)],
+            [(-0.0729, 10.1663), (-2.1015, 14.1519)],
+            [(-2.1015, 14.1519), (1.8984, 14.1806)],
+            [(1.8984, 14.1806), (-0.0729, 10.1663)],
+        ],
+    );
+    assert!(near(&triangles, &[8.0, 8.0, 303.4434], 1e-2), "{triangles:?}");
+}
+
+/// #42633: a triangle inside the outline that touches it at a corner is a loop in it for one search
+/// and a part of the outline for the other. That is no reason to keep the crumbs.
+#[test]
+fn a_triangle_at_a_corner_inside_an_outline_drawn_twice_leaves_no_crumbs() {
+    let point = |(x, y): (f64, f64)| v(x, y);
+    let mut sk = Sketch::new();
+    let curves: [[(f64, f64); 4]; 7] = [
+        [(7.1624, 0.2655), (6.9829, 5.1073), (-0.7025, 9.4533), (-4.6719, 6.6751)],
+        [(-4.6719, 6.6751), (-7.7209, 4.5411), (-6.8474, -0.775), (-4.498, -3.6613)],
+        [(-4.498, -3.6613), (-1.7018, -7.0965), (7.3265, -4.1608), (7.1624, 0.2655)],
+        [(7.1623, 0.2664), (7.3256, -4.1644), (-1.7025, -7.1), (-4.4967, -3.6628)],
+        [(-4.4967, -3.6628), (-6.8475, -0.7749), (-7.7208, 4.5387), (-4.672, 6.6749)],
+        [(-4.672, 6.6749), (-3.2259, 7.6888), (-1.2813, 7.7515), (0.6139, 7.1917)],
+        [(0.6139, 7.1917), (3.909, 6.2129), (7.0503, 3.3399), (7.1623, 0.2664)],
+    ];
+    cubic_outline(&mut sk, &curves.map(|c| c.map(point)));
+    let lines: [[(f64, f64); 2]; 6] = [
+        [(-4.498, -3.6613), (-6.3376, -7.7376)],
+        [(-6.3376, -7.7376), (-8.8628, -4.6354)],
+        [(-8.8628, -4.6354), (-4.498, -3.6613)],
+        [(-4.672, 6.6749), (-0.7398, 4.5447)],
+        [(-0.7398, 4.5447), (-4.0168, 2.251)],
+        [(-4.0168, 2.251), (-4.672, 6.6749)],
+    ];
+    for [a, b] in lines {
+        sk.add_line(point(a), point(b), None, None, None).unwrap();
+    }
+    let areas = sorted_areas(&find_profiles(&sk));
+    let near = |want: &[f64]| areas.len() == want.len() && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2);
+    assert!(near(&[8.0, 8.0, 127.8323]), "{areas:?}");
+}
+
 /// #38512: a layer 0.004 mm thick under a free-form top, drawn as a second curve that never
 /// crosses the first, is a region of its own: it was drawn, unlike the crumbs of a second outline.
 #[test]
@@ -7197,4 +9215,112 @@ fn a_curve_a_side_ends_at_is_not_left_out_for_one_that_passes_beside_the_corner(
     }
     let area: f64 = find_profiles(&sk).iter().map(|p| p.area).sum();
     assert!((area - (2.0 * 0.6 + 2.0 * 0.61)).abs() < 2e-4, "{area}");
+}
+
+/// Areas a rounding apart are of one size, and so are those between which a row of such steps leads; an area
+/// larger by more is not, though it is the next in the list.
+#[test]
+fn areas_a_rounding_apart_are_of_one_size() {
+    // Five rooms 10 deep over one bottom line, `wide` wide.
+    let rooms = |wide: [f64; 5]| {
+        let mut sk = Sketch::new();
+        let mut line = |a: (f64, f64), b: (f64, f64)| sk.add_line(v(a.0, a.1), v(b.0, b.1), None, None, None).unwrap();
+        let end: f64 = wide.iter().sum();
+        line((0.0, 0.0), (end, 0.0));
+        line((0.0, 10.0), (end, 10.0));
+        line((0.0, 0.0), (0.0, 10.0));
+        let mut x = 0.0;
+        for w in wide {
+            x += w;
+            line((x, 0.0), (x, 10.0));
+        }
+        let profiles = find_profiles(&sk);
+        assert_eq!(profiles.len(), 5);
+        crate::runs_of_one_size(&sk, &profiles)
+    };
+    // 0.8e-9 of the area between neighbours: the first and the third are 1.6e-9 apart.
+    let step = 8.0 * 0.8e-9;
+    let (middle_three, two) = (1..4, 2..4);
+    assert_eq!(rooms([9.0, 8.0 + 2.0 * step, 8.0 + step, 8.0, 7.0]), [middle_three]);
+    assert_eq!(rooms([9.0, 8.0 + 1e-6, 8.0, 8.0, 7.0]), [two], "a millionth wider is another size");
+}
+
+/// Closing an offset's ends with half circles leaves its source where it is when the distance
+/// changes (#14925): the half circles go along with the ends, and the solve has nothing to do.
+#[test]
+fn half_circles_on_an_offsets_ends_leave_its_source_where_it_is() {
+    let line = |sk: &mut Sketch, p: usize, q: usize| sk.add_line_pts(p, q, None).unwrap();
+    // Each case: the source's corners, or the centre and ends of an arc.
+    for (what, at) in [
+        ("line", vec![v(5., 5.), v(35., 12.)]),
+        ("corner", vec![v(5., 5.), v(35., 12.), v(30., 40.)]),
+        ("arc", vec![v(3., -20.), v(23., -5.), v(-12., 0.)]),
+    ] {
+        let mut sk = Sketch::new();
+        let (mut sources, mut outputs, mut centre) = (Vec::new(), Vec::new(), None);
+        // The offset is drawn anywhere: its refresh places it.
+        for (own, by) in [(true, v(0., 0.)), (false, v(1., 3.))] {
+            let p: Vec<usize> = at.iter().map(|p| sk.add_point(*p + by, None).unwrap()).collect();
+            let list = if own { &mut sources } else { &mut outputs };
+            if what == "arc" {
+                // Round the source's own centre.
+                let c = *centre.get_or_insert(p[0]);
+                list.push(sk.add_arc(at[0], at[1], at[2], [Some(c), Some(p[1]), Some(p[2])], None).unwrap());
+            } else {
+                list.extend(p.windows(2).map(|w| line(&mut sk, w[0], w[1])));
+            }
+        }
+        let id = |sk: &Sketch, c: &usize| sk.curves[*c].id.clone();
+        let distance = if what == "arc" { -2. } else { 2. };
+        sk.offsets.push(crate::OffsetChain {
+            sources: sources.iter().map(|c| (id(&sk, c), true)).collect(),
+            outputs: outputs.iter().map(|c| id(&sk, c)).collect(),
+            distance,
+            closed: false,
+            free_ends: false,
+            topology: None,
+            left_out: Default::default(),
+        });
+        let output = id(&sk, &outputs[0]);
+        sk.add_constraint(ConstraintKind::OffsetDistance { output, value: 2., reverse: distance < 0. }, None).unwrap();
+        sk.refresh_offsets().unwrap();
+        let ends = |sk: &Sketch, list: &[usize]| {
+            let (first, last) = (sk.curves[list[0]].kind.ends().unwrap(), sk.curves[*list.last().unwrap()].kind.ends().unwrap());
+            [first.0, last.1]
+        };
+        let (from, to) = (ends(&sk, &sources), ends(&sk, &outputs));
+        let mut caps = Vec::new();
+        for (k, curve) in [outputs[0], *outputs.last().unwrap()].into_iter().enumerate() {
+            let (p, q) = (sk.points[from[k]].pos, sk.points[to[k]].pos);
+            // Counter-clockwise round the end, away from the source.
+            let (p, q, own, other) = if (k == 0) == (distance > 0.) { (q, p, to[k], from[k]) } else { (p, q, from[k], to[k]) };
+            let arc = sk.add_arc(p.lerp(q, 0.5), p, q, [None, Some(own), Some(other)], None).unwrap();
+            sk.add_constraint(ConstraintKind::Tangent { a: curve, b: arc }, None).unwrap();
+            caps.push(arc);
+        }
+        let source_points: Vec<usize> = sources.iter().flat_map(|c| sk.curves[*c].kind.point_ids()).collect();
+        let before: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+        for wanted in [3., 0.5, 8.] {
+            let old = sk.driving_values();
+            let stored: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
+            for c in &mut sk.constraints {
+                if matches!(c.kind, ConstraintKind::OffsetDistance { .. }) {
+                    c.kind.set_value(wanted);
+                }
+            }
+            sk.refresh_offsets().unwrap();
+            let report = solve_after_edit(&mut sk, &old, Some(&stored));
+            assert!(report.keeps_orientation(), "{what} {wanted}: {report:?}");
+            let now: Vec<Vec2> = source_points.iter().map(|p| sk.points[*p].pos).collect();
+            assert!(before.iter().zip(&now).all(|(a, b)| a.dist(*b) < 1e-9), "{what} {wanted}: {before:?} became {now:?}");
+            for (arc, own) in caps.iter().zip([sources[0], *sources.last().unwrap()]) {
+                assert!((sk.radius(*arc).unwrap() - wanted / 2.).abs() < 1e-9, "{what} {wanted}: {:?}", sk.radius(*arc));
+                // It goes round outside the end.
+                let [c, a, _] = sk.curves[*arc].kind.point_ids()[..] else { panic!("an arc") };
+                let (c, a, (p, q)) = (sk.points[c].pos, sk.points[a].pos, sk.curves[own].kind.ends().unwrap());
+                let middle = sk.points[p].pos.lerp(sk.points[q].pos, 0.5);
+                assert!((c + (a - c).perp()).dist(middle) > c.dist(middle), "{what} {wanted}");
+            }
+        }
+    }
 }

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "cmd.annotation.zone.check": "فحص النقاط في منطقة التفاوت"
+  },
+  "de": {
+    "cmd.annotation.zone.check": "Punkte in Toleranzzone prüfen"
+  },
+  "en": {
+    "cmd.annotation.zone.check": "Check Points in Tolerance Zone"
+  },
+  "he": {
+    "cmd.annotation.zone.check": "בדיקת נקודות באזור הסבולת"
+  },
+  "ja": {
+    "cmd.annotation.zone.check": "公差域内の点を確認"
+  },
+  "ko": {
+    "cmd.annotation.zone.check": "공차역 내 점 확인"
+  },
+  "vi": {
+    "cmd.annotation.zone.check": "Kiểm tra điểm trong vùng dung sai"
+  },
+  "zh": {
+    "cmd.annotation.zone.check": "检查公差带内的点"
+  }
+}

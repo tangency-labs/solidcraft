@@ -329,6 +329,19 @@ impl Default for DxfExportOptions {
         Self { units: 0, bend_lines: true, markings: true, hardware_notes: false }
     }
 }
+
+impl DxfExportOptions {
+    /// The choices as `sheet.export_dxf` takes them.
+    fn write(self, params: &mut Value) {
+        params["units"] = json!(if self.units == 1 { "inches" } else { "mm" });
+        params["bend_lines"] = json!(self.bend_lines);
+        params["markings"] = json!(self.markings);
+        if self.hardware_notes {
+            params["hardware_notes"] = json!(true);
+        }
+    }
+}
+
 /// The junction reliefs a segment offers (`sheet.flange`'s `segments[].relief.shape`) and their
 /// labels. Index 0 is no relief, which the dialog writes as no `relief` key at all.
 const SEGMENT_RELIEFS: [&str; 6] = ["", "notch", "straight", "rectangular", "obround", "tear"];
@@ -394,7 +407,7 @@ pub(crate) fn flange_corner_sources(before: &ModelState, after: &ModelState, edi
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Sm {
-        Perforate("sheet.perforate", "ui.perforate_title", [("Body (last if none)", BODIES | FACES, false)],
+        Perforate("sheet.perforate", "ui.perforate_title", [("Body", BODIES | FACES, false)],
             FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, cut, .. }) {
             diameter: String = "3 mm".into() => diameter.to_string(),
             pitch: String = "6 mm".into() => pitch.to_string(),
@@ -585,6 +598,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             },
             ExportDxf {
                 body: String,
+                /// Every sheet metal body, a file each in one folder, rather than `body` (#43406).
+                every: bool,
                 options: DxfExportOptions,
             },
         }
@@ -701,8 +716,8 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (sm, inputs) = match id {
         "sheet.flange" => (new_flange(app, 0), vec![SelInput::new("Profile / Edges", PROFILES | EDGES | CURVES, true)]),
         "sheet.corner_join" => (Sm::CornerJoin { kind: 0, overlap: String::new(), gap: String::new(), saved: None, flipped: false }, corner_inputs()),
-        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
-        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body (last if none)", BODIES, false)]),
+        "sheet.unfold" => (Sm::Unfold { refold: false }, vec![SelInput::new("Body", BODIES, false)]),
+        "sheet.refold" => (Sm::Unfold { refold: true }, vec![SelInput::new("Body", BODIES, false)]),
         "sheet.convert" => (Sm::Convert { rule: 0, side: 0, thin: None, keep_body: false }, convert_inputs()),
         "sheet.recognize" => (Sm::Recognize { rule: 0, new_rule: String::new(), keep_radii: false, measured: None }, recognize_inputs()),
         "sheet.manage_rules" => {
@@ -1771,7 +1786,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
                 }
             }
         }
-        Sm::ExportDxf { options, .. } => dxf_options_rows(host, options),
+        Sm::ExportDxf { body, every, options } => {
+            dxf_body_row(app, host, body, every);
+            dxf_options_rows(host, options);
+        }
         Sm::FlatPattern { data, key, status, export, hardware_notes, profile } => {
             let body = inputs.first().and_then(|i| i.items.first()).and_then(|x| if let Sel::Body { name } = x { Some(name.clone()) } else { None });
             let want = (app.session.revision, body.clone());
@@ -1922,6 +1940,30 @@ fn export_button(host: &mut impl ToolBody, handle: &str) -> bool {
     clicked
 }
 
+/// Which sheet metal body Export DXF writes, in a design with several: one of them, or every one.
+/// Every one goes to a folder, so it is offered only where a folder can be picked.
+fn dxf_body_row(app: &SolveApp, host: &mut impl ToolBody, body: &mut String, every: &mut bool) {
+    let sheets = sheet_bodies(app);
+    if sheets.len() < 2 {
+        *every = false;
+        return;
+    }
+    let all = tr!("sheet.dxf.every_body");
+    let folder = !cfg!(target_arch = "wasm32") && app.services.pick_folder.is_some();
+    let names: Vec<&str> = sheets.iter().map(String::as_str).chain(folder.then_some(all)).collect();
+    let mut at = if *every && folder { sheets.len() } else { sheets.iter().position(|name| name == body).unwrap_or(sheets.len() - 1) };
+    render(host, [Field::choice("sheet_dxf_body", "Body", &mut at, &names).target("dialog:sheet_dxf:body")]);
+    *every = at >= sheets.len();
+    if let Some(name) = sheets.get(at).filter(|name| *name != body) {
+        name.clone_into(body);
+    }
+}
+
+/// The design's sheet metal bodies, in the order the commands list them.
+fn sheet_bodies(app: &SolveApp) -> Vec<String> {
+    app.session.model.state().surface_sheets.iter().map(|sheet| sheet.body.clone()).collect()
+}
+
 fn dxf_options_rows(host: &mut impl ToolBody, options: &mut DxfExportOptions) {
     let units = [tr!("unit.mm.short"), tr!("unit.inch.short")];
     render(
@@ -1951,7 +1993,7 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
                 crate::dialogs::cancel(app);
             }
             app.view_windows.start_tool_panel(app.docs.current_tab());
-            app.dialog = Some(Dialog::new(Kind::Sheet(Sm::ExportDxf { body, options: DxfExportOptions::default() }), vec![]));
+            app.dialog = Some(Dialog::new(Kind::Sheet(Sm::ExportDxf { body, every: false, options: DxfExportOptions::default() }), vec![]));
         } else {
             export_flat(app, &body, None);
         }
@@ -1963,6 +2005,12 @@ pub fn start_export(app: &mut SolveApp, id: &str) -> bool {
         }
     }
     true
+}
+
+/// The status line once a flat pattern's DXF or bend table is written.
+pub(crate) fn report_flat(app: &mut SolveApp, path: &str, _result: &Value) {
+    let shown = crate::display_user_path(path);
+    app.set_localized_status(format!("Exported {shown}"), false);
 }
 
 /// `dxf`: the DXF's choices (with `hardware_notes`, a note beside each press-in hardware hole);
@@ -1982,12 +2030,7 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
         let message = if let Some(path) = path {
             let mut params = json!({"body": body, "path": path});
             if let Some(options) = dxf {
-                params["units"] = json!(if options.units == 1 { "inches" } else { "mm" });
-                params["bend_lines"] = json!(options.bend_lines);
-                params["markings"] = json!(options.markings);
-                if options.hardware_notes {
-                    params["hardware_notes"] = json!(true);
-                }
+                options.write(&mut params);
             }
             if let Some(profile) = &profile {
                 params["profile"] = json!(profile);
@@ -1996,9 +2039,14 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
                 params["profile"] = json!(profile);
             }
             match app.run(command, params) {
-                Ok(_) => {
+                // Waiting for the rebuild: the status line says so, and it is said when written.
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => {
+                    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                    tr!(language, "file_load.export_waiting", path = &crate::display_user_path(&path))
+                }
+                Ok(r) => {
                     let shown = crate::display_user_path(&path);
-                    app.set_localized_status(format!("Exported {shown}"), false);
+                    report_flat(app, &path, &r);
                     format!("Saved {shown}")
                 }
                 Err(e) => e,
@@ -2013,6 +2061,36 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
         }
     });
     "Choose an export file…".into()
+}
+
+/// Asks for a folder, then writes every sheet metal body's flat pattern there, a file each named
+/// after the design and the body. A file that is already there is never replaced: then nothing is
+/// written, as with the selected sheets of a drawing.
+pub(crate) fn export_every_flat(app: &mut SolveApp, options: DxfExportOptions) {
+    let design = app.session.uid;
+    app.pick_folder("", move |app, folder| {
+        let Some(folder) = folder else { return };
+        if app.session.uid != design {
+            app.set_status(tr!("sheet.dxf.design_changed"), true);
+            return;
+        }
+        let name = crate::file_picker::offered_file_name(&format!("{}.dxf", app.session.doc.name), cfg!(windows));
+        let path = std::path::Path::new(&folder).join(name).to_string_lossy().into_owned();
+        let files = solidcraft_engine::cmd::flat_pattern_files(&path, &sheet_bodies(app)).unwrap_or_default();
+        if let Some(taken) = files.iter().find(|file| std::fs::symlink_metadata(file).is_ok()) {
+            app.set_status(tr!("sheet.dxf.file_exists", path = &crate::display_user_path(taken)), true);
+            return;
+        }
+        let mut params = json!({"per_body": true, "path": path});
+        options.write(&mut params);
+        match app.run("sheet.export_dxf", params) {
+            Ok(reply) => {
+                let count = reply["files"].as_array().map_or(0, Vec::len).to_string();
+                app.set_localized_status(tr!("sheet.dxf.saved_files", count = &count, folder = &crate::display_user_path(&folder)), false);
+            }
+            Err(error) => app.set_status(error, true),
+        }
+    });
 }
 
 // ---- commands ----
@@ -2630,8 +2708,12 @@ pub fn commands(app: &SolveApp, k: &Sm, inputs: &[SelInput], extra: &Map<String,
                 _ => return Err("select the bend line (a sketch line) first".into()),
             }
             put(&mut p, &[("radius", radius)]);
-            if let Some(Sel::Face { point, .. }) = items(inputs, 1).first() {
+            if let Some(Sel::Face { point, body, .. }) = items(inputs, 1).first() {
                 p["fixed"] = pt(*point);
+                // The face says which sheet as well, where there are several.
+                if !body.is_empty() && (s.model.state().surface_sheets.len() > 1 || extra.contains_key("body")) {
+                    p["body"] = json!(body);
+                }
             } else {
                 // No face picked: the fold's or jog's own side, where it has one.
                 match *stays {
@@ -2866,6 +2948,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             end_extension,
             k_factor,
             bend_allowance,
+            open_picks: _,
         } => {
             if let Some(b) = body {
                 extra.insert("body".into(), json!(b));
@@ -3121,7 +3204,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
         FeatureKind::SheetUnfold { body, refold, .. } => {
             (Sm::Unfold { refold: *refold }, body.iter().map(|n| Sel::Body { name: n.to_string() }).collect())
         }
-        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body } => {
+        FeatureKind::SheetConvert { body, face, faces, rule, bends, engrave, direction, keep_body, panel_clearance: _ } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3156,7 +3239,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
             let k = Sm::Recognize { rule: rule_index(rule), new_rule: String::new(), keep_radii: *keep_radii, measured: None };
             return Some((Kind::Sheet(k), ins, extra));
         }
-        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body } => {
+        FeatureKind::SheetSurfaceConvert { body, rule, bends, skip, engrave, direction, keep_body, panel_clearance: _ } => {
             let mut ins = convert_inputs();
             if let Some(i) = ins.first_mut() {
                 i.items = vec![Sel::Body { name: body.to_string() }];
@@ -3422,9 +3505,10 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
     for (label, col) in [("Bend up", up_col), ("Bend down", down_col)] {
         y += 20.0;
         painter.line_segment([pos2(rect.left() + 14.0, y + 7.0), pos2(rect.left() + 38.0, y + 7.0)], Stroke::new(2.0, col));
+        // Each label is centred on its sample line, whatever the font's line gap.
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             label,
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3439,8 +3523,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Roll start and end (middle dashed)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,
@@ -3455,8 +3539,8 @@ pub fn overlay(app: &mut SolveApp, painter: &egui::Painter, rect: Rect, d: &Dial
             3.0,
         ));
         painter.text(
-            pos2(rect.left() + 44.0, y),
-            Align2::LEFT_TOP,
+            pos2(rect.left() + 44.0, y + 7.0),
+            Align2::LEFT_CENTER,
             "Pocket boundary (material remains)",
             FontId::proportional(solidcraft_theme::Tokens::get().font_body),
             t.text_dim,

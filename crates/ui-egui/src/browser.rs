@@ -23,9 +23,18 @@ mod occurrence_gizmo_tests;
 mod model;
 
 mod features;
+mod placement_order;
 mod point_clouds;
 pub use point_clouds::CloudPanel;
 pub(crate) use point_clouds::point_cloud_tracks;
+
+/// Offer the order if any one list in this assembly can change.
+pub(crate) fn placement_order(app: &SolveApp, path: &[u64]) -> Option<solidcraft_engine::doc::placement_order::Order> {
+    let cache = app.tree.cache.as_ref()?;
+    let node = if path.is_empty() { &cache.root } else { cache.occurrences.get(path)? };
+    let order = app.session.visibility.placement_orders.get(path);
+    (order != solidcraft_engine::doc::placement_order::Order::Manual || placement_order::sortable(&node.component_rows)).then_some(order)
+}
 
 /// Find for a feature shows the whole tree, so it ends a search (#1413).
 pub(crate) fn reveal_feature(app: &mut SolveApp, id: u64, body: &str) {
@@ -44,7 +53,8 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
 /// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
 /// down to its row (#3005), and the rows above what is selected or under the pointer are marked
 /// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
-/// and no longer stops picks from revealing their row (#25420).
+/// and no longer stops picks from revealing their row (#25420). `browser_open_to_pick` off keeps
+/// the marks and leaves the rows ([`reveal_pick`]).
 fn follows_view(_app: &SolveApp) -> bool {
     true
 }
@@ -95,7 +105,9 @@ pub(crate) fn close_shared_panel(app: &mut SolveApp, name: &str) {
         return;
     }
     let mutation = Mutation::Close { instance: panel.id.clone() };
-    let _ = app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] });
+    if app.dispatch_panel_layout(LayoutAction::Apply { expected_revision: None, mutations: vec![mutation] }).is_ok() {
+        app.tree.content.panel_closed(name);
+    }
 }
 
 /// Find in Browser for a body: show the Browser and find the body there ([`find_in_tree`]). It
@@ -147,26 +159,28 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it. While a
-/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
-/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
+/// one of the subassembly that holds both its parts, with the placements above it.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
     let doc = app.session.doc.clone();
-    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
+    let path = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
-        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
-            && let Some(at) = at_a.or(at_b)
-        {
-            set_open(app, &occurrence_key(&[at]), true, true);
-            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
-        }
         return;
+    }
+    open_placements(app, &path);
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
+/// Open the rows of the placements down to the one at `path`, itself included, and the groups they are in.
+pub(crate) fn open_placements(app: &mut SolveApp, path: &[u64]) {
+    let mut groups = Vec::new();
+    open_component_group_ancestors(app, path, rows_start_open(app), &mut groups);
+    for (key, start_open) in groups {
+        set_open(app, &key, start_open, true);
     }
     for depth in 1..=path.len() {
         set_open(app, &occurrence_key(&path[..depth]), true, true);
     }
-    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
 }
 
 /// Show the Browser and open the root Joints folder.
@@ -428,12 +442,18 @@ pub struct TreeState {
     /// The welds picked with it by Ctrl and Shift clicks (W87), `selected_weld` among them; they
     /// count only while it does ([`selected_welds`]).
     picked_welds: Vec<u64>,
+    /// The welds were picked by a symbol (in the view or its row), not by a bead: V takes the symbols.
+    pub(crate) weld_symbol_picked: bool,
     /// The weld whose symbol's row is under the pointer this frame: its beads are lit, as a weld
     /// row's are ([`hover_weld`]).
     hovered_weld: Option<u64>,
+    /// What the weld folders of `weld_kind_folders` are grouped by, where that is not type and size (W64): a view, not saved.
+    pub(crate) weld_groups_by: std::collections::BTreeMap<String, WeldGroupsBy>,
     /// The weld folders (`welds`, `weld_symbols`) listed grouped by weld type and size instead of
     /// by the user's groups (W41): a view, not saved.
     pub(crate) weld_kind_folders: BTreeSet<String>,
+    /// The Welds folder lists the welds by status instead ([`welds_by_status`]): a view, not saved.
+    pub(crate) welds_by_status: bool,
     /// Scroll to this body's row (by the name it has in the world, which tells the placements
     /// of a part apart): Find in Browser, and a body picked in the viewport while the Browser
     /// follows the 3D view (#3005). [`find_in_tree`] opens the rows above it.
@@ -472,10 +492,16 @@ pub struct TreeState {
     picked_named: Option<crate::context_menu::RenameWhat>,
     /// Canvases picked in the tree.
     pub picked_canvases: Vec<ObjectId>,
+    /// The placement path of the subassembly being edited in place when the Joints row was last
+    /// drawn: its own Joints row starts open while it is ([`crate::dialogs_assembly::assembly_joints`]).
+    pub edited_assembly: Option<Vec<u64>>,
     /// Joints picked in the tree (a hidden one shows highlighted while it is picked).
     pub picked_joints: Vec<u64>,
     /// Motion links picked in the tree, as `joint.list` numbers them (#6825).
     pub picked_links: Vec<usize>,
+    /// The section whose Analysis row was clicked last, in the session of that uid
+    /// (`section_look_at`).
+    pub(crate) picked_section: Option<(u64, crate::section_look_at::Section)>,
     /// Folders picked in the feature history (features use the engine selection).
     pub picked_timeline_groups: Vec<solidcraft_engine::doc::ids::ObjectId>,
     /// Last feature-history item clicked, for Shift ranges (`f:<id>` or `g:<id>`).
@@ -540,11 +566,11 @@ struct BodyRevealSource {
     creator: u64,
 }
 
-/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
-/// timeline's Shift-click range start, parked with their design in its tab slot while another
-/// design is shown (#6990). They name things by numbers every design reuses, so another design
-/// must never see them; and a design shown only to draw its view window gives them back as they
-/// were.
+/// What is picked in the browser (parts, canvases, joints, motion links, a section, timeline
+/// folders), the timeline's Shift-click range start and the open Edit Point Cloud card, parked with
+/// their design in its tab slot while another design is shown (#6990). They name things by numbers
+/// every design reuses, so another design must never see them; and a design shown only to draw its
+/// view window gives them back as they were.
 #[derive(Default)]
 pub(crate) struct BrowserPicks {
     session: Option<u64>,
@@ -552,8 +578,10 @@ pub(crate) struct BrowserPicks {
     canvases: Vec<ObjectId>,
     joints: Vec<u64>,
     links: Vec<usize>,
+    section: Option<(u64, crate::section_look_at::Section)>,
     timeline_groups: Vec<ObjectId>,
     timeline_anchor: Option<String>,
+    cloud_panel: Option<CloudPanel>,
 }
 
 /// The picks of the design shown until now, leaving none.
@@ -565,19 +593,23 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
         canvases: std::mem::take(&mut t.picked_canvases),
         joints: std::mem::take(&mut t.picked_joints),
         links: std::mem::take(&mut t.picked_links),
+        section: t.picked_section.take(),
         timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
         timeline_anchor: t.timeline_anchor.take(),
+        cloud_panel: t.cloud_panel.take(),
     }
 }
 
-/// Lets go of the canvases, joints and motion links picked in the Browser. They are no part of the
-/// selection, so a click that replaces the selection calls this too: Delete then takes what was
-/// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+/// Lets go of the canvases, joints, motion links, section and History folders picked. They are no
+/// part of the selection, so a click that replaces the selection calls this too: Delete then takes
+/// what was clicked last, and only that. A picked component is left to the caller: the History bar follows it.
 pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
     let t = &mut app.tree;
     t.picked_canvases.clear();
     t.picked_joints.clear();
     t.picked_links.clear();
+    t.picked_section = None;
+    t.picked_timeline_groups.clear();
 }
 
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
@@ -591,8 +623,10 @@ pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
     t.picked_canvases = picks.canvases;
     t.picked_joints = picks.joints;
     t.picked_links = picks.links;
+    t.picked_section = picks.section;
     t.picked_timeline_groups = picks.timeline_groups;
     t.timeline_anchor = picks.timeline_anchor;
+    t.cloud_panel = picks.cloud_panel;
 }
 
 /// Pending presentation requests parked alongside their session in a bounded document slot.
@@ -1268,6 +1302,7 @@ pub(crate) fn update_folder_pick(app: &mut SolveApp, ctx: &egui::Context) {
     {
         app.tree.clear_folder_pick();
     }
+    crate::section_look_at::drop_stale(app);
 }
 
 fn pick_folder(app: &mut SolveApp, key: &str) {
@@ -1464,6 +1499,7 @@ pub(crate) mod class {
     pub(crate) const VIEW: u32 = 10;
     pub(crate) const RENDER: u32 = 11;
     pub(crate) const WELD: u32 = 12;
+    pub(crate) const SECTION: u32 = 13;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -1608,6 +1644,46 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
     hit
 }
 
+/// Whether the rows take the keyboard at all: Preferences › Navigation says so, and the app's own
+/// name editor, which needs Enter, F2 and the arrows itself, is not open.
+fn takes_keyboard(app: &SolveApp) -> bool {
+    app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none()
+}
+
+/// Whether Enter opens the row under the keyboard. With a form open (Redefine Sketch Plane's too),
+/// Enter is its OK, as after a pick in the view: a row clicked into it is not opened, which would
+/// drop the form. A Form tool under way takes Enter the same way.
+fn enter_opens(app: &SolveApp) -> bool {
+    app.dialog.is_none() && app.tree.redefine.is_none() && !crate::forms_prototype::owns_key(app, egui::Key::Enter)
+}
+
+/// The rows (the Browser's, or the History's Bodies and Origin) holding the keyboard in the window
+/// `ctx` is drawing: the main window's, or a view window's own panels.
+fn keyboard_holder<'a>(app: &'a SolveApp, ctx: &egui::Context) -> Option<&'a panel::BrowserState> {
+    if !takes_keyboard(app) || panel::keyboard_elsewhere(ctx) {
+        return None;
+    }
+    let window = ctx.viewport_id();
+    app.tree.content.keyboard_in(window).or_else(|| app.panel_runtime.as_ref()?.pop_out_keyboard(window))
+}
+
+/// Whether the Browser holds the keyboard in this window, so the arrows are not the view's.
+pub(crate) fn has_keyboard(app: &SolveApp, ctx: &egui::Context) -> bool {
+    keyboard_holder(app, ctx).is_some()
+}
+
+/// Whether `key` is for the Browser alone, whatever modifiers are held: it takes the arrows (Shift
+/// extends the selection) and the Enter that opens a row later in the frame, so no view key and no
+/// shortcut may act on them too.
+pub(crate) fn takes_key(app: &SolveApp, ctx: &egui::Context, key: egui::Key) -> bool {
+    use egui::Key;
+    match key {
+        Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => has_keyboard(app, ctx),
+        Key::Enter => enter_opens(app) && keyboard_holder(app, ctx).is_some_and(|rows| rows.enter_opens_row(ctx)),
+        _ => false,
+    }
+}
+
 /// The Browser's rows for the presentation being drawn, through the panel: in a scroll area
 /// (`scroll`) or in `ui`'s own layout, each row's events handled as it is drawn. The rows drawn are
 /// recorded for the presentation.
@@ -1632,12 +1708,8 @@ pub(crate) fn present(
         .scroll(scroll)
         .shrink(shrink)
         .events_per_row(true)
-        // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
-        .keyboard(app.preferences.navigation.browser_arrow_keys && app.menu.rename.is_none())
-        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
-        // view: a row clicked into it is not opened, which would drop the form. The arrows still
-        // move through the rows.
-        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
+        .keyboard(takes_keyboard(app))
+        .enter_opens(enter_opens(app))
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -1769,10 +1841,11 @@ pub(crate) fn picked_body(sel: &Sel) -> Option<&str> {
 /// A pick in the viewport, while the Browser is shown and follows the 3D view ([`follows_view`]):
 /// the Browser finds the body or component placement of the last item picked, as Find in Browser
 /// does (#3005). A search stays (#1413): an item it found opens in it, and one it didn't leaves
-/// the tree as it is.
+/// the tree as it is. With "Open rows to what is picked in the view" off, the rows stay as they are
+/// (#42105): the closed row that holds the pick is marked, and Find in Browser opens it.
 pub(crate) fn reveal_pick(app: &mut SolveApp) {
     sync_reveals(app);
-    if !follows_view(app) || !panel_open(app) {
+    if !app.preferences.browser_open_to_pick || !follows_view(app) || !panel_open(app) {
         return;
     }
     match app.session.selection.last() {
@@ -2065,7 +2138,12 @@ impl Lit {
                 // A picked face, edge or vertex lights the feature it belongs to (see
                 // `browser::features`), not the whole body as if the body were selected; its body
                 // keeps a faint bar. The origin's vertex belongs to no body.
-                Sel::Face { body, .. } | Sel::CutFace { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => {
+                Sel::Face { body, .. }
+                | Sel::CutFace { body, .. }
+                | Sel::CutEdge { body, .. }
+                | Sel::CutVertex { body, .. }
+                | Sel::Edge { body, .. }
+                | Sel::Vertex { body, .. } => {
                     if !body.is_empty() {
                         holding.insert(Thing::Body(body.clone()));
                     }
@@ -2082,12 +2160,14 @@ impl Lit {
                 | Sel::ExternalSketchCurve { sketch, .. }
                 | Sel::ExternalSketchPoint { sketch, .. }
                 | Sel::PlacedSketchPoint { sketch, .. } => Thing::Sketch(*sketch),
-                Sel::SketchCurve { .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => {
-                    match app.session.active_sketch {
-                        Some(id) => Thing::Sketch(id),
-                        None => continue,
-                    }
-                }
+                Sel::SketchCurve { .. }
+                | Sel::SketchPoint { .. }
+                | Sel::SketchMidpoint { .. }
+                | Sel::SketchConstraint { .. }
+                | Sel::SketchPattern { .. } => match app.session.active_sketch {
+                    Some(id) => Thing::Sketch(id),
+                    None => continue,
+                },
                 Sel::Plane { name, .. } => Thing::Plane(name.clone()),
                 Sel::Axis { name, .. } => Thing::Axis(name.clone()),
                 Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
@@ -2102,9 +2182,14 @@ impl Lit {
             selected.insert(thing);
         }
         let hovered = match &app.viewport.hover {
-            Some(Hit::Face { body, .. } | Hit::CutFace { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => {
-                Some(Thing::Body(body.clone()))
-            }
+            Some(
+                Hit::Face { body, .. }
+                | Hit::CutFace { body, .. }
+                | Hit::CutEdge { body, .. }
+                | Hit::CutVertex { body, .. }
+                | Hit::Edge { body, .. }
+                | Hit::Vertex { body, .. },
+            ) => Some(Thing::Body(body.clone())),
             Some(
                 Hit::SketchPoint { sketch, .. }
                 | Hit::PlacedSketchPoint { sketch, .. }
@@ -2323,7 +2408,7 @@ pub(crate) fn magnifier(app: &mut SolveApp) {
 }
 
 /// The Browser's view options, as on/off rows of its panel's ⋯ menu: (action id, label id, on).
-/// Each is a saved setting, off by default.
+/// Each is a saved setting; all but the last are off by default.
 pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, bool)> {
     vec![
         ("hide-sketches-folder", "prefs.browser_hide_sketches_folder", app.preferences.browser_hide_sketches_folder),
@@ -2331,6 +2416,7 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
         ("hide-features-folder", "prefs.browser_hide_features_folder", app.preferences.browser_hide_features_folder),
         ("history-without-folder", "prefs.browser_history_without_folder", app.preferences.browser_history_without_folder),
         ("fold-other-components", "prefs.browser_fold_other_components", app.preferences.browser_fold_other_components),
+        ("open-to-pick", "prefs.browser_open_to_pick", app.preferences.browser_open_to_pick),
     ]
 }
 
@@ -2353,6 +2439,7 @@ pub(crate) fn menu_action(app: &mut SolveApp, action: &str) -> Result<(), String
         "hide-features-folder" => "browser_hide_features_folder",
         "history-without-folder" => "browser_history_without_folder",
         "fold-other-components" => "browser_fold_other_components",
+        "open-to-pick" => "browser_open_to_pick",
         _ => {
             magnifier(app);
             return Ok(());
@@ -2488,6 +2575,8 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| crate::browser_search::results(app, ui));
         if app.tree.search.hits().is_some_and(|h| h.total() == 0) {
+            // No rows are drawn, so no click outside them would hand the keyboard back.
+            app.tree.content.current_mut().browser.release_keyboard();
             return;
         }
     }
@@ -2722,6 +2811,7 @@ fn set_tab_color(rows: &mut Rows<'_>, colour: Option<Color32>) -> Option<Color32
 
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    cache.prepare_order(app, &[], &mut root);
     let prev = set_tab_color(rows, component_tab_color(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
     set_tab_color(rows, prev);
@@ -2741,7 +2831,7 @@ fn component_rows_inner(
         let Some(slot) = root.folders.first_mut() else { return };
         let data = slot.get_or_insert_with(|| cache.folder(app, id, None, "bodies"));
         folder_rows_at(app, rows, id, None, "bodies", depth.saturating_sub(1), acts, data);
-        component_level(app, rows, id, None, &root.key, &root.component_rows, None, depth, &root.component_top_order, false, acts, cache);
+        component_level(app, rows, id, None, root, None, depth, false, acts, cache);
         return;
     }
     let key = &root.key;
@@ -2757,6 +2847,7 @@ fn component_rows_inner(
     // A search never matches the design itself: it is the matches' parent, dimmed.
     let searching = app.tree.search.on();
     let colour_bar = component_colour_bar(app, id);
+    let design = (id == 0).then(|| crate::i18n::tr_design_name(name));
     let row = Row {
         depth,
         fold: Some(open),
@@ -2764,6 +2855,7 @@ fn component_rows_inner(
         icon: "component",
         label: name,
         name: true,
+        shown: design.as_deref(),
         rename: true,
         selected: app.tree.picked_components.contains(&id),
         dim: faded || searching,
@@ -2905,9 +2997,9 @@ fn component_rows_inner(
         if !searching {
             point_clouds::rows(app, rows, d, acts);
             analysis_rows(app, rows, d, acts);
-            weld_rows(app, rows, d, acts);
-            light_hovered_weld(app, acts);
         }
+        weld_rows(app, rows, d, acts);
+        light_hovered_weld(app, acts);
     }
     for (slot, folder) in root.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
         if render && folder != "bodies" {
@@ -2923,7 +3015,65 @@ fn component_rows_inner(
         }
         light_hovered_weld(app, acts);
     }
-    component_level(app, rows, id, None, key, &root.component_rows, None, d, &root.component_top_order, false, acts, cache);
+    component_level(app, rows, id, None, root, None, d, false, acts, cache);
+}
+
+/// Placements in one folder, or the loose placements at this level of the assembly.
+#[derive(Clone, Copy)]
+struct PlacementList {
+    comp: u64,
+    group: Option<ObjectId>,
+    by_name: bool,
+}
+
+impl PlacementList {
+    fn contains(self, doc: &solidcraft_engine::doc::Document, key: &str) -> bool {
+        doc.group_of_item(self.comp, "components", key).map(|g| g.id) == self.group
+    }
+
+    /// Called after checking the drag is from this component. The panel tries Into
+    /// if Before is refused. A refused reorder must not reparent the part instead.
+    /// This guard lives for one row hit test, so a direct drop in the middle still works.
+    fn drop_guard(self) -> impl Fn(&solidcraft_engine::doc::Document, &Dragged, Zone) -> bool {
+        let blocked = std::cell::Cell::new(false);
+        move |doc, d, zone| {
+            if self.by_name
+                && zone == Zone::Before
+                && let Some(d) = placement_drag(d)
+                && d.paths.iter().all(|p| p.last().is_some_and(|id| self.contains(doc, &id.to_string())))
+            {
+                blocked.set(true);
+            }
+            !blocked.get()
+        }
+    }
+
+    fn drop_parts(
+        self,
+        doc: &solidcraft_engine::doc::Document,
+        ids: &[u64],
+        top: &[BrowserEntry],
+        before: Option<BrowserEntry>,
+    ) -> Option<DropAction> {
+        let mut keys = displayed_placement_keys(doc, self.comp, ids, top);
+        let before = if self.by_name {
+            // In a mixed selection only move parts that actually change lists.
+            keys.retain(|key| !self.contains(doc, key));
+            if keys.is_empty() {
+                return None;
+            }
+            None
+        } else {
+            before
+        };
+        if self.group.is_none() && before.is_some() {
+            let dragged: Vec<_> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
+            let order = order_before(top, &dragged, before.as_ref());
+            Some(DropAction::Order { comp: self.comp, folder: "components", keys, groups: Vec::new(), order })
+        } else {
+            Some(DropAction::Move { comp: self.comp, folder: "components", keys, groups: Vec::new(), group: self.group, before })
+        }
+    }
 }
 
 /// Draw a component's placed children and `"components"` browser groups at `depth`, recursing
@@ -2934,11 +3084,9 @@ fn component_level(
     rows: &mut Rows<'_>,
     parent_comp: u64,
     parent_path: Option<&[u64]>,
-    prefix: &str,
-    level: &[cache::ComponentRow],
-    holder: Option<ObjectId>,
+    node: &cache::Node,
+    folder: Option<&cache::ComponentGroup>,
     depth: usize,
-    top: &[BrowserEntry],
     faded: bool,
     acts: &mut Actions,
     cache: &mut cache::Cache,
@@ -2946,10 +3094,15 @@ fn component_level(
     let start_open = rows_start_open(app);
     let searching = app.tree.search.on();
     let at = parent_path.unwrap_or(&[]);
-    for row in level {
+    let prefix = node.key.as_str();
+    let top = node.component_top_order.as_slice();
+    let holder = folder.map(|g| g.id);
+    let list = PlacementList { comp: parent_comp, group: holder, by_name: node.view.by_name() };
+    let manual = folder.map_or(&node.component_rows, |g| &g.rows);
+    for (row, slot) in node.display_rows(folder).zip(manual) {
         let group = match row {
             cache::ComponentRow::Placement(child_path) => {
-                occurrence_rows(app, rows, parent_comp, child_path, depth, holder, top, acts, cache);
+                occurrence_rows(app, rows, list, child_path, depth, top, slot, acts, cache);
                 continue;
             }
             cache::ComponentRow::Group(g) => g,
@@ -2972,11 +3125,13 @@ fn component_level(
             let doc = &app.session.doc;
             d.groups.iter().all(|g| !doc.group_within(id, *g) && parent_level + doc.group_height(*g) <= solidcraft_engine::doc::MAX_GROUP_NESTING)
         };
+        let guard = list.drop_guard();
         let accept = |d: &Dragged, zone: Zone| {
             same_document(app, d)
                 && (item_drag(d).is_some_and(|d| {
                     d.comp == parent_comp && d.folder == "components" && fits(d, if zone == Zone::Before { level_of - 1 } else { level_of })
                 }) || placement_drag(d).is_some_and(|d| placements_of_parent(app, d, parent_comp).is_some()))
+                && guard(&app.session.doc, d, zone)
         };
         let branch_lit =
             (acts.lit.any() || !acts.lit.paths.is_empty()) && group.any_placement(&|p| acts.lit.paths.iter().any(|lp| lp.starts_with(p)));
@@ -3081,29 +3236,16 @@ fn component_level(
         } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>()
             && let Some(ids) = placements_of_parent(app, d, parent_comp)
         {
-            let keys = displayed_placement_keys(&app.session.doc, parent_comp, &ids, top);
-            let dragged: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-            acts.drop_from(
-                source,
-                match (zone, holder) {
-                    (Zone::Into, _) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(id), before: None }
-                    }
-                    (Zone::Before, Some(h)) => {
-                        DropAction::Move { comp: parent_comp, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) }
-                    }
-                    (Zone::Before, None) => DropAction::Order {
-                        comp: parent_comp,
-                        folder: "components",
-                        order: order_before(top, &dragged, Some(&before)),
-                        keys,
-                        groups: Vec::new(),
-                    },
-                },
-            );
+            let (destination, anchor) = match zone {
+                Zone::Into => (PlacementList { group: Some(id), ..list }, None),
+                Zone::Before => (list, Some(before)),
+            };
+            if let Some(action) = destination.drop_parts(&app.session.doc, &ids, top, anchor) {
+                acts.drop_from(source, action);
+            }
         }
         if gopen && (!searching || has_match_inside) {
-            component_level(app, rows, parent_comp, parent_path, prefix, &group.rows, Some(id), depth + 1, top, group_faded, acts, cache);
+            component_level(app, rows, parent_comp, parent_path, node, Some(group), depth + 1, group_faded, acts, cache);
         }
     }
 }
@@ -3132,11 +3274,11 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
 ) {
@@ -3146,7 +3288,7 @@ fn occurrence_rows(
         && app.tree.search.hits().is_none_or(|h| h.lists(&path))
         && (rows.next_visible() || is_open(app, &placement.key, true)))
     .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
-    occurrence_rows_inner(app, rows, parent_comp, &path, depth, holder, top, acts, cache, &mut placement);
+    occurrence_rows_inner(app, rows, list, &path, depth, top, slot, acts, cache, &mut placement);
     if let Some(prev) = prev {
         set_tab_color(rows, prev);
     }
@@ -3231,11 +3373,11 @@ fn count_placement_row(add: impl FnOnce(&mut PlacementRowWork)) {
 fn occurrence_rows_inner(
     app: &mut SolveApp,
     rows: &mut Rows<'_>,
-    parent_comp: u64,
+    list: PlacementList,
     path: &[u64],
     depth: usize,
-    holder: Option<ObjectId>,
     top: &[BrowserEntry],
+    slot: &cache::ComponentRow,
     acts: &mut Actions,
     cache: &mut cache::Cache,
     placement: &mut cache::Node,
@@ -3317,6 +3459,8 @@ fn occurrence_rows_inner(
     // any other row, moves the placement into this row's component. Bodies and sketches dropped on
     // it move into its component.
     let (component, occurrence) = (placement.component, placement.occurrence);
+    let (parent_comp, holder) = (list.comp, list.group);
+    let guard = list.drop_guard();
     let holder_level = holder.map_or(0, |h| app.session.doc.group_level(h));
     let accept = |d: &Dragged, zone: Zone| {
         same_document(app, d)
@@ -3341,6 +3485,7 @@ fn occurrence_rows_inner(
                         .is_some_and(|d| occurrence_can_land(app, d, component) || grouped_children_of(app, d, component).is_some())
                 }
             }
+            && guard(&app.session.doc, d, zone)
     };
     let r = node_row(
         rows,
@@ -3409,9 +3554,7 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| {
-        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
-    });
+    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components() || crate::pick_frame::takes(d, crate::selection::OCCURRENCES));
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     let takes_components = takes_components || app.dialog.as_ref().is_some_and(crate::dialogs_align::cumulative::picking_frame);
     if r.radio {
@@ -3438,7 +3581,8 @@ fn occurrence_rows_inner(
         }
     }
     if rename_here {
-        start_inline_rename(app, crate::context_menu::RenameWhat::Component(placement.component), r.name_at());
+        let what = crate::context_menu::placement_rename(app, placement.component, placement.occurrence);
+        start_inline_rename(app, what, r.name_at());
     }
     inline_rename(app, rows.ui(), r.name_at(), &placement.label);
     if r.hovered {
@@ -3448,13 +3592,16 @@ fn occurrence_rows_inner(
     if let Some(p) = r.secondary {
         if !selected {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({"items": [Sel::Occurrence { path: path.to_vec() }]}));
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
     }
     if let Some((d, zone, source)) = r.dropped_as::<ItemDrag>() {
         if d.folder == "components" {
-            let before = BrowserEntry::item(&occurrence.to_string());
+            // A folder dropped above this row belongs before its visible slot.
+            // Keep the underlying manual order for the other placements and copies.
+            let before = BrowserEntry::item(&placement_order::drop_target(slot, occurrence).to_string());
             acts.drop_from(
                 source,
                 match (zone, holder) {
@@ -3490,26 +3637,10 @@ fn occurrence_rows_inner(
         }
     } else if let Some((d, zone, source)) = r.dropped_as::<PlacementDrag>() {
         match (zone, occurrence_sibling(app, d, placement.occurrence)) {
-            (Zone::Before, Some((parent, dragged))) => {
-                let keys = displayed_placement_keys(&app.session.doc, parent, &dragged, top);
+            (Zone::Before, Some((_, dragged))) => {
                 let before = BrowserEntry::item(&placement.occurrence.to_string());
-                if let Some(h) = holder {
-                    acts.drop_from(
-                        source,
-                        DropAction::Move { comp: parent, folder: "components", keys, groups: Vec::new(), group: Some(h), before: Some(before) },
-                    );
-                } else {
-                    let entries: Vec<BrowserEntry> = keys.iter().map(|k| BrowserEntry::item(k)).collect();
-                    acts.drop_from(
-                        source,
-                        DropAction::Order {
-                            comp: parent,
-                            folder: "components",
-                            keys,
-                            groups: Vec::new(),
-                            order: order_before(top, &entries, Some(&before)),
-                        },
-                    );
+                if let Some(action) = list.drop_parts(&app.session.doc, &dragged, top, Some(before)) {
+                    acts.drop_from(source, action);
                 }
             }
             (Zone::Into, _) => {
@@ -3552,21 +3683,9 @@ fn occurrence_rows_inner(
         features::rows(app, rows, placement.component, path, depth + 1, acts);
     }
     if path.len() < 64 {
+        cache.prepare_order(app, path, placement);
         let child_faded = !visible;
-        component_level(
-            app,
-            rows,
-            placement.component,
-            Some(path),
-            key,
-            &placement.component_rows,
-            None,
-            depth + 1,
-            &placement.component_top_order,
-            child_faded,
-            acts,
-            cache,
-        );
+        component_level(app, rows, placement.component, Some(path), placement, None, depth + 1, child_faded, acts, cache);
     }
 }
 
@@ -3595,6 +3714,22 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
         && let Some(rect) = r.rect
     {
         crate::context_menu::toggle_for(app, rect, rect.left_bottom(), Target::Units);
+    }
+    // one standard for every weld of the design (W42)
+    if solidcraft_engine::find_command("weld.standard").is_some() {
+        let label = tr!("ui.weld.standard");
+        let r = node_row(
+            rows,
+            Spec { key: "weld_standard", ..Default::default() },
+            Row { depth: depth + 1, icon: "settings", label, ..Default::default() },
+        );
+        if let Some(p) = r.secondary {
+            crate::context_menu::open_for(app, p, Target::WeldStandard);
+        } else if r.clicked
+            && let Some(rect) = r.rect
+        {
+            crate::context_menu::toggle_for(app, rect, rect.left_bottom(), Target::WeldStandard);
+        }
     }
     let prec = format!(
         "Precision: {} {}, {}°",
@@ -3642,7 +3777,7 @@ fn doc_settings(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize) {
     )
     .clicked
     {
-        if app.design_properties.is_some() {
+        if app.design_properties.as_ref().is_some_and(|d| !d.edits_component()) {
             app.design_properties = None;
         } else {
             app.start("document.metadata");
@@ -3802,14 +3937,14 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
             acts.hover_plane = Some(name.clone());
         }
         if r.hovered && app.preferences.browser_hover_shows_origin {
-            acts.hover_origin = Some(name);
+            acts.hover_origin = Some(name.clone());
         }
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
                     pick_from_browser(app, x, r.how.as_ref());
                 }
-            } else {
+            } else if !(r.double && icon == "plane" && crate::dialogs::sketch_on_double_click(app, &name)) {
                 let _ = click_select(app, r.how.as_ref(), sel);
             }
         }
@@ -3817,11 +3952,13 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
 }
 
 /// A named joint origin is selected by name, independently of any body or joint of the same name.
-pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>) {
     for name in names {
         let key = format!("joint-origin:{name}");
         app.tree.remember(&key);
         let visible = app.session.joint_origin_visible(&name);
+        // The Joints folder of the subassembly it sits on hides it too, not only the design's.
+        let hidden = crate::dialogs_assembly::joint_eye_note(app.session.joint_origin_folders_shown(&name));
         let sel = Sel::JointOrigin { name: name.clone() };
         let selected = app.session.selection.contains(&sel);
         let r = node_row(
@@ -3835,15 +3972,22 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
                 name: true,
                 selected,
                 dim: !visible || hidden.is_some(),
-                eye_note: hidden.filter(|_| visible),
+                eye_note: hidden.as_deref().filter(|_| visible),
                 emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
                 ..Default::default()
             },
         );
+        if r.clicked
+            && !r.eye
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_move::coordinates::pick_active(d))
+        {
+            d.pick(&app.session, sel);
+            continue;
+        }
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
         } else if r.clicked
-            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::pick_frame::takes(d, crate::selection::JOINT_ORIGINS))
         {
             d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
@@ -4193,14 +4337,18 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// to delete it; then a row per plane of the section that is no saved section (a temporary one,
 /// or made from a face's Section View), with its eye, double-click and menu (#822).
 /// The Welds folder: every weld of the design ("W1 Fillet"), its eye showing or hiding its beads
-/// (display only, not saved), a double click opening it in the Weld panel, a right click its
+/// (saved, an undo step), a double click opening it in the Weld panel, a right click its
 /// menu. A weld whose bead cannot be built shows why. The user's groups hold welds as any
 /// folder's groups hold items, or the folder lists them by type and size ([`weld_tree`], W41).
+/// A search keeps the welds it found.
 fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     keep_weld_alone(app);
-    if app.session.doc.welds.is_empty() {
+    let hits = app.tree.search.hits();
+    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).filter(|id| hits.is_none_or(|h| h.weld(*id))).collect();
+    if ids.is_empty() {
         return;
     }
+    let dim = app.session.welds_folder_hidden() || app.tree.search.on();
     let folder_hidden = app.session.welds_folder_hidden();
     let key = "welds";
     let start_open = rows_start_open(app);
@@ -4211,13 +4359,13 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
     let r = node_row(
         rows,
         Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() },
-        Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim: folder_hidden, ..Default::default() },
+        Row { depth, fold: Some(open), eye: Some(!folder_hidden), icon: "folder", label: "Welds", dim, ..Default::default() },
     );
     if r.fold || r.clicked {
         toggle(app, key, start_open);
     }
     if r.eye {
-        app.session.set_welds_folder_hidden(!folder_hidden);
+        let _ = app.run("browser.visibility", json!({ "tree_folders": [solidcraft_engine::Session::WELDS_FOLDER], "visible": folder_hidden }));
     }
     if let Some(p) = r.secondary {
         acts.menu = Some((p, Target::Folder { component: 0, folder: "welds".into(), scope: "c0".into() }));
@@ -4230,15 +4378,29 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
         return;
     }
     let picked = selected_welds(app);
-    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
     let converted = app.session.converted_welds();
     weld_tree(app, rows, "welds", &ids, depth + 1, folder_hidden, acts, &mut |app, rows, acts, id, place| {
         let Some(w) = app.session.doc.welds.iter().find(|w| w.id == id) else { return };
-        let label = format!("{} {}", w.name(), crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type)));
+        let mut label = format!("{} {}", w.name(), w.settings.kind_name(&crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.kind_id()))));
+        let emphasis = app.tree.search.hits().and_then(|h| h.span(&label));
+        // (its review mark behind its name, T283)
+        if w.review.is_some() {
+            label = format!("{label} ({})", review_label(w.review));
+        }
+        // (and the last result of its tests, W71)
+        if let Some(test) = w.tests.last() {
+            label = format!("{label} ({} {})", test.method, test_label(test.result));
+        }
         let suppressed = w.suppressed;
         let shown = !app.session.weld_hidden(id);
         // a suppressed weld builds nothing: no problem to tell
-        let problem = if suppressed { None } else { app.session.weld_problem(id) };
+        // nor does one put aside with its suppressed part: grey too, its tip says which feature it is (some of its
+        // spots put aside alone leave the row as it is, and its tip says so)
+        let (aside, problem) = if suppressed { (None, None) } else { (app.session.weld_put_aside(id), app.session.weld_problem(id)) };
+        // (one that found another part nearby while its own is suppressed is drawn there: marked, its tip says so)
+        let elsewhere = app.session.weld_elsewhere(id).filter(|_| !suppressed && aside.is_none());
+        let lost = problem.is_some() || elsewhere.is_some();
+        let problem = problem.or_else(|| aside.clone()).or_else(|| app.session.weld_spots_aside(id).filter(|_| !suppressed)).or(elsewhere);
         let row_key = weld_row_key(id);
         let r = weld_item_row(
             app,
@@ -4255,10 +4417,12 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
                 label: &label,
                 name: true,
                 // suppressed reads faded, as a suppressed joint does
-                dim: !shown || folder_hidden || place.faded || suppressed,
+                dim: !shown || folder_hidden || place.faded || suppressed || aside.is_some(),
                 selected: picked.contains(&id),
+                emphasis,
                 tip: problem.as_deref(),
-                status: problem.as_ref().map(|_| Status::Warning),
+                rename: true,
+                status: lost.then_some(Status::Warning),
                 ..Default::default()
             },
         );
@@ -4266,19 +4430,19 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
             hover_weld(app, id);
         }
         if r.eye {
-            app.session.set_weld_hidden(id, shown);
+            set_welds_shown(app, "welds", &[id], !shown);
         }
         if r.clicked {
             pick_weld_row(app, id, r.how.as_ref(), weld_row_key);
         }
         if r.double {
             crate::dialogs_weld::edit(app, id);
+        } else if r.slow_rename && app.dialog.is_none() {
+            start_inline_rename(app, crate::context_menu::RenameWhat::Weld(id), r.name_at());
         }
+        inline_rename(app, rows.ui(), r.name_at(), &label);
         if let Some(p) = r.secondary {
-            // a right-click outside the picked welds picks its weld alone, as on a joint
-            if !picked.contains(&id) {
-                select_weld(app, id);
-            }
+            right_click_weld(app, id, false);
             acts.menu = Some((p, Target::Weld { id }));
         }
     });
@@ -4317,16 +4481,96 @@ pub(crate) fn weld_top(app: &SolveApp, folder: &str) -> Vec<BrowserEntry> {
     top
 }
 
-/// The group a weld is listed in by type and size (W41): "Fillet a4", the size its type is
-/// given by first; the type alone for a weld with no size.
-pub(crate) fn weld_kind_label(w: &solidcraft_engine::doc::weld::WeldRecord) -> String {
-    let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", w.settings.weld_type));
-    let size = solidcraft_engine::doc::weld::size_keys(&w.settings.weld_type).iter().find_map(|k| w.settings.size.get(*k).map(|v| (*k, *v)));
-    match size {
-        // `{}` writes 4 for 4.0; to the thousandth, as sizes are typed
-        Some((k, v)) => format!("{kind} {k}{}", (v * 1000.0).round() / 1000.0),
-        None => kind,
+/// What a weld folder's own groups are made by (W64).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WeldGroupsBy {
+    #[default]
+    Kind,
+    Process,
+    Review,
+}
+
+/// What weld folder `folder` is grouped by; `None` while it lists the user's groups.
+pub(crate) fn welds_grouped_by(app: &SolveApp, folder: &str) -> Option<WeldGroupsBy> {
+    app.tree.weld_kind_folders.contains(folder).then(|| app.tree.weld_groups_by.get(folder).copied().unwrap_or_default())
+}
+
+/// Takes the grouping of weld folder `folder` off, and notes `by` ("process", "review", else type and size) as its next
+/// one. Whether it was grouped by that already: then the user's groups are listed again.
+pub(crate) fn regroup_welds(app: &mut SolveApp, folder: &str, by: Option<&str>) -> bool {
+    let by = match by {
+        Some("process") => WeldGroupsBy::Process,
+        Some("review") => WeldGroupsBy::Review,
+        _ => WeldGroupsBy::Kind,
+    };
+    let same = welds_grouped_by(app, folder) == Some(by);
+    app.tree.weld_kind_folders.remove(folder);
+    app.tree.weld_groups_by.insert(folder.to_owned(), by);
+    same
+}
+
+/// The group weld `w` is listed in, in weld folder `folder` grouped by type and size, by process or by review mark.
+pub(crate) fn weld_group_label(app: &SolveApp, folder: &str, w: &solidcraft_engine::doc::weld::WeldRecord) -> String {
+    match welds_grouped_by(app, folder).unwrap_or_default() {
+        WeldGroupsBy::Kind => weld_kind_label(w),
+        WeldGroupsBy::Process => {
+            let Some(process) = w.settings.process.as_deref().filter(|p| !p.is_empty()) else { return tr!("ui.weld.process_group.none").to_owned() };
+            let known = crate::weld_panel::processes_of(&w.settings.weld_type).into_iter().find(|(number, _)| *number == process);
+            known.map_or(process, |(_, name)| name).to_owned()
+        }
+        WeldGroupsBy::Review if w.review.is_none() => tr!("ui.weld.review_group.none").to_owned(),
+        WeldGroupsBy::Review => review_label(w.review).to_owned(),
     }
+}
+
+/// The group a weld is listed in by type and size (W41): "Fillet a4", the size its type is
+/// given by first; the type alone for a weld with no size; "Weld nut M8" for
+/// one that holds a weld-on part. A weld with its own other side names
+/// both, "Fillet a5 + Fillet a3" (ISO 2553:2019 5.4.2, 5.5.1: each side dimensioned on its own).
+pub(crate) fn weld_kind_label(w: &solidcraft_engine::doc::weld::WeldRecord) -> String {
+    let label = |s: &solidcraft_engine::doc::weld::WeldSettings| {
+        let kind = crate::i18n::tr_dyn(&format!("ui.weld.type.{}", s.kind_id()));
+        if s.on_part.is_some() {
+            return s.kind_name(&kind);
+        }
+        let size = solidcraft_engine::doc::weld::size_keys(&s.weld_type).iter().find_map(|k| s.size.get(*k).map(|v| (*k, *v)));
+        match size {
+            // `{}` writes 4 for 4.0; to the thousandth, as sizes are typed
+            Some((k, v)) => format!("{kind} {k}{}", (v * 1000.0).round() / 1000.0),
+            None => kind,
+        }
+    };
+    let Some((arrow, other)) = w.settings.sides_apart() else { return label(&w.settings) };
+    let (arrow, other) = (label(&arrow), label(&other));
+    if arrow == other { arrow } else { format!("{arrow} + {other}") }
+}
+
+/// Welds `ids` by status, for the Welds folder listed so (W64), each as its row reads: the ones that do not build
+/// first, then the built (one hidden with its sheet unfolded flat among them), the suppressed with those put aside
+/// with their suppressed part, and those of `converted`, which are bodies now.
+pub(crate) fn welds_by_status(app: &SolveApp, ids: &[u64], converted: &BTreeSet<u64>) -> Vec<(String, Vec<u64>)> {
+    let aside = app.session.welds_put_aside();
+    let status = |w: &solidcraft_engine::doc::weld::WeldRecord| {
+        if converted.contains(&w.id) {
+            3
+        } else if w.suppressed || aside.contains(&w.id) {
+            2
+        } else {
+            usize::from(app.session.weld_problem(w.id).is_none())
+        }
+    };
+    let listed: Vec<(usize, u64)> = app.session.doc.welds.iter().filter(|w| ids.contains(&w.id)).map(|w| (status(w), w.id)).collect();
+    let names = [
+        tr!("ui.weld.status_group.failed"),
+        tr!("ui.weld.status_group.built"),
+        tr!("ui.weld.status_group.suppressed"),
+        tr!("ui.weld.status_group.bodies"),
+    ];
+    let groups = names.iter().enumerate().map(|(at, name)| {
+        let members: Vec<u64> = listed.iter().filter(|(status, _)| *status == at).map(|(_, id)| *id).collect();
+        ((*name).to_owned(), members)
+    });
+    groups.filter(|(_, members)| !members.is_empty()).collect()
 }
 
 /// The rows of a weld folder below its folder row (W41): `ids`, the welds it lists, in the
@@ -4344,24 +4588,54 @@ pub(crate) fn weld_tree(
     acts: &mut Actions,
     item: &mut WeldRowFn<'_>,
 ) {
-    if app.tree.weld_kind_folders.contains(folder) {
-        let mut kinds: Vec<(String, Vec<u64>)> = Vec::new();
-        for w in app.session.doc.welds.iter().filter(|w| ids.contains(&w.id)) {
-            let label = weld_kind_label(w);
+    // A search dims what only holds its matches.
+    let dim = faded || app.tree.search.on();
+    let by_status = folder == "welds" && app.tree.welds_by_status;
+    if by_status || app.tree.weld_kind_folders.contains(folder) {
+        // (beads that are bodies now show and hide by their own rows)
+        let converted = if folder == "welds" { app.session.converted_welds() } else { BTreeSet::new() };
+        let mut kinds = if by_status { welds_by_status(app, ids, &converted) } else { Vec::new() };
+        for w in app.session.doc.welds.iter().filter(|w| !by_status && ids.contains(&w.id)) {
+            let label = weld_group_label(app, folder, w);
             match kinds.iter_mut().find(|(l, _)| *l == label) {
                 Some((_, members)) => members.push(w.id),
                 None => kinds.push((label, vec![w.id])),
             }
         }
+        if welds_grouped_by(app, folder) == Some(WeldGroupsBy::Review) {
+            // (not marked first, then as far as the review goes)
+            use solidcraft_engine::doc::weld::WeldReview;
+            let mark = |id: &u64| app.session.doc.welds.iter().find(|w| w.id == *id).and_then(|w| w.review);
+            kinds.sort_by_key(|(_, members)| {
+                let mark = members.first().and_then(mark);
+                WeldReview::ALL.iter().position(|one| Some(*one) == mark).map_or(0, |k| k + 1)
+            });
+        }
         for (label, members) in kinds {
             let key = format!("{folder}/kind/{label}");
             let open = is_open(app, &key, true);
             let count = members.len().to_string();
+            // the group's eye is its welds' own, as a user's group's is (W64)
+            let eyes: Vec<u64> = members.iter().copied().filter(|id| !converted.contains(id)).collect();
+            let shown = eyes.is_empty() || eyes.iter().any(|id| weld_shown(app, folder, *id));
             let r = node_row(
                 rows,
                 Spec { key: &key, ..Default::default() },
-                Row { depth, fold: Some(open), icon: "folder", label: &label, count: &count, dim: faded, ..Default::default() },
+                Row {
+                    depth,
+                    fold: Some(open),
+                    eye: (!eyes.is_empty()).then_some(shown),
+                    icon: "folder",
+                    label: &label,
+                    count: &count,
+                    dim: dim || !shown,
+                    ..Default::default()
+                },
             );
+            let faded = faded || !shown;
+            if r.eye {
+                set_welds_shown(app, folder, &eyes, !shown);
+            }
             if r.fold || r.clicked {
                 toggle(app, &key, true);
             }
@@ -4410,6 +4684,10 @@ fn weld_level(
         let doc = &app.session.doc;
         let held = doc.browser_groups.iter().filter(|g| doc.group_within(g.id, id)).flat_map(|g| g.item_keys());
         let inside: Vec<u64> = held.filter_map(|k| k.parse().ok()).filter(|w| ids.contains(w)).collect();
+        let searching = app.tree.search.on();
+        if searching && inside.is_empty() {
+            continue;
+        }
         let gshown = inside.is_empty() || inside.iter().any(|w| weld_shown(app, folder, *w));
         let gopen = is_open(app, &gkey, true);
         let count = inside.len().to_string();
@@ -4440,7 +4718,7 @@ fn weld_level(
                 label: &name,
                 name: true,
                 rename: true,
-                dim: faded || !gshown,
+                dim: faded || !gshown || searching,
                 count: &count,
                 ..Default::default()
             },
@@ -4484,19 +4762,92 @@ fn weld_level(
 
 /// Whether weld `id` shows in a weld folder: its beads (`welds`) or its symbol (`weld_symbols`).
 fn weld_shown(app: &SolveApp, folder: &str, id: u64) -> bool {
-    if folder == "welds" { !app.session.weld_hidden(id) } else { !app.session.folder_hidden(&crate::model_weld_symbols::hide_key(id)) }
+    if folder == "welds" { !app.session.weld_hidden(id) } else { !app.session.visibility.hidden_weld_symbols.contains(&id) }
+}
+
+/// The command, with its parameters, that shows or hides the beads (`welds`) or the symbols
+/// (`weld_symbols`) of welds `ids`: one undo step.
+fn weld_eye_command(folder: &str, ids: &[u64], show: bool) -> (&'static str, Value) {
+    if folder == "welds" {
+        let keys: Vec<String> = ids.iter().map(|id| solidcraft_engine::Session::weld_bead_key(*id)).collect();
+        ("browser.visibility", json!({ "tree_folders": keys, "visible": show }))
+    } else {
+        ("weld.symbol.visibility", json!({ "ids": ids, "visible": show }))
+    }
 }
 
 /// Show or hide welds `ids` in a weld folder, as their own eyes do.
-fn set_welds_shown(app: &mut SolveApp, folder: &str, ids: &[u64], show: bool) {
-    if folder == "welds" {
-        for id in ids {
-            app.session.set_weld_hidden(*id, !show);
-        }
-    } else if !ids.is_empty() {
-        let keys: Vec<String> = ids.iter().map(|id| crate::model_weld_symbols::hide_key(*id)).collect();
-        let _ = app.run("browser.visibility", json!({ "tree_folders": keys, "visible": show }));
+pub(crate) fn set_welds_shown(app: &mut SolveApp, folder: &str, ids: &[u64], show: bool) {
+    if !ids.is_empty() {
+        let (command, params) = weld_eye_command(folder, ids, show);
+        let _ = app.run(command, params);
     }
+}
+
+/// Show/Hide for the beads (`welds`) or the symbols (`weld_symbols`) of welds `ids`, in their menu
+/// and for V: all hidden when any shows, else all shown, as for everything else. Greyed out where
+/// there is nothing of the weld to hide: its beads are bodies now, its symbol was deleted.
+pub(crate) fn weld_eye_item(app: &SolveApp, folder: &str, ids: &[u64]) -> Item {
+    let converted = app.session.converted_welds();
+    let welds = app.session.doc.welds.iter().filter(|w| ids.contains(&w.id));
+    let ids: Vec<u64> = welds.filter(|w| if folder == "welds" { !converted.contains(&w.id) } else { !w.symbol_deleted }).map(|w| w.id).collect();
+    let show = !ids.iter().any(|id| weld_shown(app, folder, *id));
+    let (command, params) = weld_eye_command(folder, &ids, show);
+    Item::action(command, "Show/Hide", "eye").key("V").with(params).on_if(!ids.is_empty())
+}
+
+/// Isolate in a weld's menu (W64): of welds `ids`, those with a bead to show stay (not a suppressed one, one put
+/// aside with its suppressed part, nor one that is bodies now). Greyed out where no other weld is there to hide.
+fn isolate_welds_item(app: &SolveApp, ids: &[u64]) -> Item {
+    let (converted, aside) = (app.session.converted_welds(), app.session.welds_put_aside());
+    let all: Vec<_> = app.session.doc.welds.iter().filter(|w| !converted.contains(&w.id)).collect();
+    let welds: Vec<u64> = all.iter().filter(|w| ids.contains(&w.id) && !w.suppressed && !aside.contains(&w.id)).map(|w| w.id).collect();
+    let key = crate::context_menu::isolate_key(app);
+    Item::action("ui.isolate", "Isolate", "body").key(&key).with(json!({ "welds": welds })).on_if(!welds.is_empty() && welds.len() < all.len())
+}
+
+/// Whether welds are picked that Isolate keeps: its button on the navigation bar is live.
+pub(crate) fn can_isolate_picked_welds(app: &SolveApp) -> bool {
+    let picked = selected_welds(app);
+    !picked.is_empty() && isolate_welds_item(app, &picked).enabled
+}
+
+/// The beads of welds `ids` alone stay in the view, with every part, until Exit Isolation.
+pub(crate) fn isolate_welds(app: &mut SolveApp, ids: &[u64]) {
+    let keys: Vec<String> = ids.iter().map(|id| solidcraft_engine::Session::weld_bead_key(*id)).collect();
+    if let Err(why) = app.run("browser.visibility", json!({ "tree_folders": keys, "visible": true, "isolate": true })) {
+        app.set_status(why, true);
+    }
+}
+
+/// Isolate's key and button with welds picked, which the engine's selection does not hold: as Isolate in their
+/// menu. False where that has nothing to isolate.
+pub(crate) fn isolate_picked_welds(app: &mut SolveApp) -> bool {
+    let picked = selected_welds(app);
+    let item = isolate_welds_item(app, &picked);
+    crate::context_menu::run_item(app, &item, Pos2::ZERO);
+    item.enabled
+}
+
+/// Whether welds `ids` are exactly the ones whose beads show; one that is bodies now has none.
+pub(crate) fn welds_alone(app: &SolveApp, ids: &[u64]) -> bool {
+    let converted = app.session.converted_welds();
+    let mut beads = app.session.doc.welds.iter().filter(|w| !converted.contains(&w.id));
+    !app.session.welds_folder_hidden() && beads.all(|w| app.session.weld_hidden(w.id) != ids.contains(&w.id))
+}
+
+/// [`weld_eye_item`] for the part of the welds the menu was not opened on, so by name: Hide Symbol
+/// in a bead's menu, Hide Bead in a symbol's. V stays the clicked part's.
+fn other_weld_eye_item(app: &SolveApp, folder: &str, ids: &[u64]) -> Item {
+    let item = weld_eye_item(app, folder, ids);
+    let show = item.params.as_ref().is_some_and(|p| p["visible"] == true);
+    let label = match (folder, show) {
+        ("welds", true) => tr!("ui.weld.show_bead"),
+        ("welds", false) => tr!("ui.weld.hide_bead"),
+        (_, true) => tr!("ui.weld.show_symbol"),
+        (_, false) => tr!("ui.weld.hide_symbol"),
+    };
+    Item { label: label.into(), shortcut: String::new(), ..item }
 }
 
 /// Weld `id`'s row in a weld folder (W41): an item of the selection that drags with the other
@@ -4568,6 +4919,67 @@ pub(crate) fn select_weld(app: &mut SolveApp, id: u64) {
     app.tree.selected_weld = Some(id);
     app.tree.selected_weld_in = app.session.uid;
     app.tree.picked_welds = vec![id];
+    app.tree.weld_symbol_picked = false;
+}
+
+/// A right-click on weld `id`'s bead, or on its `symbol`, in the view or on its row: outside the
+/// picked welds it picks its weld alone, as on a joint.
+pub(crate) fn right_click_weld(app: &mut SolveApp, id: u64, symbol: bool) {
+    if !selected_welds(app).contains(&id) {
+        select_weld(app, id);
+    }
+    app.tree.weld_symbol_picked = symbol;
+}
+
+/// Next Weld and Previous Weld (`command`, W66): the weld after or before the selected one is
+/// selected, as by a click on its row, and its beads framed, or the faces picked for a failed one
+/// without a bead. One with neither on show (hidden, suppressed) is selected with the view left
+/// where it is.
+pub(crate) fn step_weld(app: &mut SolveApp, command: &str) {
+    // selecting a weld clears the selection, which an open tool or dialog has its picks in
+    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+        app.set_localized_status(tr!("ui.edit_in_place_busy").to_string(), true);
+        return;
+    }
+    let from = selected_weld(app);
+    let found = match app.run(command, json!({ "id": from })) {
+        Ok(found) => found,
+        Err(why) => return app.set_status(why, true),
+    };
+    let number = |key: &str| found.get(key).and_then(Value::as_u64).unwrap_or_default();
+    let id = number("id");
+    let Some(name) = app.session.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()) else { return };
+    select_weld(app, id);
+    if let Some(bounds) = crate::viewport::weld_bounds(app, id) {
+        app.frame_bounds(bounds);
+    }
+    app.set_localized_status(tr!("ui.weld.step", weld = &name, place = &number("place").to_string(), count = &number("count").to_string()), false);
+}
+
+/// Convert Welds to Bodies and Weld Symbol Look (`command`) picked in the command search or by a
+/// key: on the selected welds, as from their menu; the look is set in the Weld panel. With none
+/// selected it says so: run with no values the first converts every weld and the second clears the
+/// design's look.
+pub(crate) fn start_on_welds(app: &mut SolveApp, command: &str) {
+    if app.dialog.is_some() || app.tool.is_some() || app.session.active_sketch.is_some() {
+        app.set_localized_status(tr!("ui.edit_in_place_busy").to_string(), true);
+        return;
+    }
+    let ids = selected_welds(app);
+    let Some(id) = selected_weld(app) else {
+        app.set_localized_status(tr!("ui.weld.select_first").to_string(), true);
+        return;
+    };
+    if command == "weld.symbol.look" {
+        crate::dialogs_weld::edit(app, id);
+        return;
+    }
+    let item = weld_to_bodies_item(app, "", &ids);
+    if item.enabled {
+        crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+    } else {
+        app.set_localized_status(tr!("ui.weld.none_to_convert").to_string(), true);
+    }
 }
 
 /// The Welds folder's row key of weld `id`.
@@ -4619,7 +5031,7 @@ pub(crate) fn let_go_of_welds(app: &mut SolveApp) {
 }
 
 /// Pick `picked` (the welds the clicks chose), `last` the selected one when among them.
-fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
+pub(crate) fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
     let Some(&end) = picked.last() else {
         app.tree.selected_weld = None;
         app.tree.picked_welds.clear();
@@ -4627,6 +5039,47 @@ fn set_picked_welds(app: &mut SolveApp, picked: Vec<u64>, last: u64) {
     };
     select_weld(app, if picked.contains(&last) { last } else { end });
     app.tree.picked_welds = picked;
+}
+
+/// What is picked in the Browser beside the view's selection, kept while the menu of a right-click
+/// that replaced it is open ([`browser_picks`], [`put_back_picks`]).
+pub(crate) struct PicksUnderMenu {
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+    weld: Option<u64>,
+    welds: Vec<u64>,
+    weld_symbol: bool,
+}
+
+pub(crate) fn browser_picks(app: &SolveApp) -> PicksUnderMenu {
+    PicksUnderMenu {
+        components: app.tree.picked_components.clone(),
+        canvases: app.tree.picked_canvases.clone(),
+        joints: app.tree.picked_joints.clone(),
+        links: app.tree.picked_links.clone(),
+        timeline_groups: app.tree.picked_timeline_groups.clone(),
+        timeline_anchor: app.tree.timeline_anchor.clone(),
+        weld: selected_weld(app),
+        welds: selected_welds(app),
+        weld_symbol: app.tree.weld_symbol_picked,
+    }
+}
+
+pub(crate) fn put_back_picks(app: &mut SolveApp, picks: PicksUnderMenu) {
+    app.tree.picked_components = picks.components;
+    app.tree.picked_canvases = picks.canvases;
+    app.tree.picked_joints = picks.joints;
+    app.tree.picked_links = picks.links;
+    app.tree.picked_timeline_groups = picks.timeline_groups;
+    app.tree.timeline_anchor = picks.timeline_anchor;
+    app.tree.selected_weld = picks.weld;
+    app.tree.selected_weld_in = app.session.uid;
+    app.tree.picked_welds = picks.welds;
+    app.tree.weld_symbol_picked = picks.weld_symbol;
 }
 
 /// Every picked weld while the selected one is the selected thing ([`selected_weld`]), in the
@@ -4661,16 +5114,20 @@ fn light_hovered_weld(app: &mut SolveApp, acts: &mut Actions) {
     }
 }
 
+/// The weld whose bead is under the pointer in the view.
+pub(crate) fn weld_under_pointer(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
+    match &app.viewport.hover {
+        Some(Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => app.session.weld_of_body(body),
+        _ => None,
+    }
+}
+
 /// The welds whose beads are lit ghostly yellow besides those a row under the pointer lights
 /// (W87): the picked ones and the one whose bead is under the pointer.
 pub(crate) fn lit_welds(app: &SolveApp) -> Vec<u64> {
     let mut lit = selected_welds(app);
-    if let Some(crate::viewport::Hit::Face { body, .. } | crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) =
-        &app.viewport.hover
-        && let Some(id) = app.session.weld_of_body(body)
-    {
-        lit.push(id);
-    }
+    lit.extend(weld_under_pointer(app));
     lit
 }
 
@@ -4722,20 +5179,39 @@ pub(crate) fn delete_selected_weld(app: &mut SolveApp) -> bool {
     true
 }
 
-/// A weld's menu in the Welds folder: Edit for the weld clicked, the rest for every picked weld
+/// A weld's menu in the Welds folder: Weld Like This for the weld clicked, the rest for
+/// every picked weld
 /// when it is one of them ([`welds_acted_on`]).
 pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let ids = welds_acted_on(app, id);
     let welds: Vec<&solidcraft_engine::doc::weld::WeldRecord> = app.session.doc.welds.iter().filter(|w| ids.contains(&w.id)).collect();
     let suppressed = !welds.is_empty() && welds.iter().all(|w| w.suppressed);
     let deleted: Vec<u64> = welds.iter().filter(|w| w.symbol_deleted).map(|w| w.id).collect();
+    let step = |command: &str, label: &str| {
+        let key = crate::keymap::display_for(app, command).unwrap_or_default();
+        Item::action(command, label, "weld").key(&key).with(json!({ "weld": id })).on_if(app.session.doc.welds.len() > 1)
+    };
     let mut items = vec![
         Item::action("ui.weldEdit", "Edit Weld", "weld").with(json!({ "weld": id })),
+        Item::action("ui.weldLike", tr!("cmd.weld.like"), "weld").with(json!({ "weld": id })),
+        Item::sep(),
+        step("weld.next", tr!("cmd.weld.next")),
+        step("weld.previous", tr!("cmd.weld.previous")),
         Item::sep(),
         Item::action("weld.suppress", if suppressed { "Unsuppress" } else { "Suppress" }, "suppress")
             .with(json!({ "ids": ids, "suppressed": !suppressed })),
-        Item::action("ui.weldVisible", "Show/Hide", "eye").key("V").with(json!({ "welds": ids })),
+        weld_eye_item(app, "welds", &ids),
+        other_weld_eye_item(app, "weld_symbols", &ids),
+        isolate_welds_item(app, &ids),
+        review_item(&welds),
+        tests_item(&welds),
     ];
+    // (several picked: their data in one form, W65)
+    if ids.len() > 1
+        && let Some(edit) = items.first_mut()
+    {
+        *edit = Item::action("ui.weldEdit", tr!("cmd.weld.edit"), "weld").with(json!({ "welds": ids }));
+    }
     // a symbol deleted from the model comes back from its weld's menu
     if !deleted.is_empty() {
         items.push(Item::action("weld.symbol.delete", tr!("ui.weld.add_symbol"), "weld").with(json!({ "ids": deleted, "restore": true })));
@@ -4743,9 +5219,72 @@ pub fn weld_items(app: &SolveApp, id: u64) -> Vec<Item> {
     items.push(new_weld_group_item("welds", &ids));
     let label = if ids.len() > 1 { tr!("ui.weld.to_bodies") } else { tr!("ui.weld.to_body") };
     items.push(weld_to_bodies_item(app, label, &ids));
+    items.push(crate::weld_export::item(app, Some(&ids)));
     items.push(Item::sep());
+    // (a name is one weld's own)
+    items.push(Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "weld": id })).on_if(ids.len() == 1));
     items.push(Item::action("ui.weldDelete", "Delete", "delete").key("Del").with(json!({ "welds": ids })));
     items
+}
+
+/// A review mark in words (T283).
+fn review_label(mark: Option<solidcraft_engine::doc::weld::WeldReview>) -> &'static str {
+    use solidcraft_engine::doc::weld::WeldReview;
+    match mark {
+        None => solidcraft_ui_text::tr_label("None"),
+        Some(WeldReview::Draft) => tr!("ui.weld.review.draft"),
+        Some(WeldReview::Checked) => tr!("ui.weld.review.checked"),
+        Some(WeldReview::Approved) => tr!("ui.weld.review.approved"),
+    }
+}
+
+pub(crate) fn test_label(result: solidcraft_engine::doc::weld::TestResult) -> &'static str {
+    use solidcraft_engine::doc::weld::TestResult;
+    match result {
+        TestResult::Accepted => tr!("ui.weld.test.accepted"),
+        TestResult::Rejected => tr!("ui.weld.test.rejected"),
+        TestResult::Repaired => tr!("ui.weld.test.repaired"),
+    }
+}
+
+/// Test Results ▸ VT, PT, MT, UT, RT ▸ Accepted, Rejected, Repaired: entered on `welds` with today's date (W71). The last
+/// one of a single weld can be taken away; a report's number, a remark or another day are `weld.inspection`'s.
+fn tests_item(welds: &[&solidcraft_engine::doc::weld::WeldRecord]) -> Item {
+    use solidcraft_engine::doc::weld::{MAX_TESTS, NDT_METHODS, TestResult};
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let day = crate::revision_dialog::today();
+    let date = format!("{:04}-{:02}-{:02}", day.year, day.month, day.day);
+    let room = !welds.is_empty() && welds.iter().all(|w| w.tests.len() < MAX_TESTS);
+    let of_method = |method: &&str| {
+        let mut menu = Item::action("ui.group.weld_test_method", method, "weld");
+        let result = |result: TestResult| {
+            let test = json!({ "method": method, "result": result.name(), "date": date });
+            Item::action("weld.inspection", test_label(result), "weld").with(json!({ "ids": ids, "test": test })).on_if(room)
+        };
+        menu.children = TestResult::ALL.map(result).into();
+        menu
+    };
+    let mut menu = Item::action("ui.group.weld_tests", tr!("cmd.weld.inspection"), "weld");
+    menu.children = NDT_METHODS.iter().map(of_method).collect();
+    let last = if let [weld] = welds { weld.tests.len().checked_sub(1) } else { None };
+    let take = Item::action("weld.inspection", tr!("ui.weld.test.take_last"), "weld");
+    menu.children.push(take.with(json!({ "ids": ids, "at": last.unwrap_or_default() })).on_if(last.is_some()));
+    menu
+}
+
+/// Review Mark ▸ None, Draft, Checked, Approved for `welds` (T283), the one they all have ticked.
+fn review_item(welds: &[&solidcraft_engine::doc::weld::WeldRecord]) -> Item {
+    use solidcraft_engine::doc::weld::WeldReview;
+    let ids: Vec<u64> = welds.iter().map(|w| w.id).collect();
+    let choice = |mark: Option<WeldReview>| {
+        let params = json!({ "ids": ids, "review": mark.map_or("none", WeldReview::name) });
+        let mut item = Item::action("weld.review", review_label(mark), "weld").with(params);
+        item.checked = Some(!welds.is_empty() && welds.iter().all(|w| w.review == mark));
+        item
+    };
+    let mut menu = Item::action("ui.group.weld_review", tr!("cmd.weld.review"), "weld");
+    menu.children = std::iter::once(None).chain(WeldReview::ALL.map(Some)).map(choice).collect();
+    menu
 }
 
 /// Convert to Body, or to Bodies, for those of welds `ids` that are not bodies yet (W78); greyed
@@ -4772,43 +5311,118 @@ fn weld_folder_items(app: &SolveApp, folder: &str) -> Vec<Item> {
     let by_kind = app.tree.weld_kind_folders.contains(folder);
     let mut by = Item::action("ui.weldsByKind", "Group by Type and Size", "folder").with(json!({ "folder": folder }));
     by.checked = Some(by_kind);
+    let by_status = folder == "welds" && app.tree.welds_by_status;
     let mut new = Item::action("ui.newGroup", "New Group", "folder").with(json!({ "component": 0, "folder": folder }));
     // the user's groups are not listed meanwhile
-    new.enabled = !by_kind;
+    new.enabled = !by_kind && !by_status;
+    let grouped = welds_grouped_by(app, folder);
+    by.checked = Some(grouped == Some(WeldGroupsBy::Kind));
     let mut items = vec![new, by];
+    for (way, name, label) in
+        [(WeldGroupsBy::Process, "process", tr!("ui.weld.group_by_process")), (WeldGroupsBy::Review, "review", tr!("ui.weld.group_by_review"))]
+    {
+        let mut item = Item::action("ui.weldsByKind", label, "folder").with(json!({ "folder": folder, "by": name }));
+        item.checked = Some(grouped == Some(way));
+        items.push(item);
+    }
     if folder == "welds" {
+        let mut status = Item::action("ui.weldsByStatus", tr!("ui.weld.group_by_status"), "folder");
+        status.checked = Some(by_status);
+        items.push(status);
         let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).collect();
+        items.push(Item::action(crate::weld_import::COMMAND, "Import Weld Points", "import"));
         items.push(weld_to_bodies_item(app, tr!("ui.weld.to_bodies"), &ids));
+        items.push(crate::weld_export::item(app, None));
+        items.extend(crate::dialogs_weld_library::menu_items(app));
+        items.push(execution_class_item(app));
+        // greyed out where the welds are W1 to Wn already, in the order they were made
+        let mut order: Vec<(u64, u32)> = app.session.doc.welds.iter().map(|w| (w.id, w.number)).collect();
+        order.sort_unstable();
+        let in_order = order.iter().zip(1..).all(|((_, number), n)| *number == n);
+        items.push(Item::action("weld.renumber", tr!("cmd.weld.renumber"), "weld").on_if(!in_order));
     }
     items
 }
 
-/// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol,
-/// Delete the symbol (the bead stays), for every picked weld when its weld is one of them.
+/// Rename Weld from the command search: the name box for the one weld picked, else what to do first is said.
+pub(crate) fn rename_picked_weld(app: &mut SolveApp) {
+    if let [weld] = selected_welds(app)[..] {
+        let at = app.viewport.rect.map(|view| view.center()).unwrap_or_default();
+        crate::context_menu::start_rename(app, crate::context_menu::RenameWhat::Weld(weld), at);
+    } else {
+        app.set_localized_status(tr!("ui.weld.rename_pick").to_string(), true);
+    }
+}
+
+/// Execution Class ▸ None, EXC1 to EXC4: the design's class to EN 1090-2 (W43), one for all its welds, ticked.
+fn execution_class_item(app: &SolveApp) -> Item {
+    use solidcraft_engine::doc::weld::ExecutionClass;
+    let choice = |label: &str, class: Option<ExecutionClass>| {
+        let params = class.map_or_else(|| json!({ "clear": true }), |c| json!({ "class": c.name() }));
+        let mut item = Item::action("weld.execution_class", label, "weld").with(params);
+        item.checked = Some(app.session.doc.weld_execution_class == class);
+        item
+    };
+    let mut menu = Item::action("ui.group.execution_class", tr!("cmd.weld.execution_class"), "weld");
+    menu.children = vec![choice(solidcraft_ui_text::tr_label("None"), None)];
+    menu.children.extend(ExecutionClass::ALL.map(|class| choice(class.name(), Some(class))));
+    menu
+}
+
+/// One Symbol with Several Arrows for welds `ids` (W51), at the symbol of `id`, or Separate Symbols where they have one
+/// already. None where their symbols are not the same (one symbol is for identical welds: ISO 2553:2019 4.6.2), or for
+/// one weld without several spots.
+fn one_symbol_item(app: &SolveApp, id: u64, ids: &[u64]) -> Option<Item> {
+    let welds = &app.session.doc.welds;
+    let with = |w: &solidcraft_engine::doc::weld::WeldRecord| w.symbol_place.and_then(|place| place.with);
+    let own = welds.iter().find(|w| w.id == id)?;
+    let host = with(own).filter(|host| welds.iter().any(|w| w.id == *host)).unwrap_or(id);
+    let picked = || welds.iter().filter(|w| ids.contains(&w.id));
+    let (label, joined) = if welds.iter().any(|w| with(w) == Some(host)) && picked().all(|w| w.id == host || with(w) == Some(host)) {
+        (tr!("ui.weld.symbols_apart"), Vec::new())
+    } else {
+        let s = &own.settings;
+        let spots = s.weld_type == "spot" && !s.spots_grouped && solidcraft_engine::doc::weld_symbol_place::spot_points(s).len() > 1;
+        let others: Vec<u64> = picked().map(|w| w.id).filter(|other| *other != host).collect();
+        if (others.is_empty() && !spots) || !picked().all(|w| w.same_symbol(own)) {
+            return None;
+        }
+        (tr!("ui.weld.symbols_as_one"), if others.is_empty() { vec![id] } else { others })
+    };
+    Some(Item::action("weld.symbol.place", label, "weld").with(json!({ "id": host, "with": joined })))
+}
+
+/// A weld symbol's menu in the Annotations folder (W87): Suppress its weld, Show/Hide the symbol, Rename its weld (one
+/// alone), Delete the symbol (the bead stays), for every picked weld when its weld is one of them.
 pub fn weld_symbol_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let ids = welds_acted_on(app, id);
     let suppressed = ids.iter().all(|i| app.session.doc.welds.iter().any(|w| w.id == *i && w.suppressed));
-    let keys: Vec<String> = ids.iter().map(|i| crate::model_weld_symbols::hide_key(*i)).collect();
-    let hidden = keys.iter().all(|k| app.session.folder_hidden(k));
-    vec![
+    let mut items = vec![
         Item::action("weld.suppress", if suppressed { "Unsuppress" } else { "Suppress" }, "suppress")
             .with(json!({ "ids": ids, "suppressed": !suppressed })),
-        Item::action("browser.visibility", "Show/Hide", "eye").with(json!({ "tree_folders": keys, "visible": hidden })),
+        weld_eye_item(app, "weld_symbols", &ids),
+        other_weld_eye_item(app, "welds", &ids),
         new_weld_group_item("weld_symbols", &ids),
         Item::sep(),
+        Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "weld": id })).on_if(ids.len() == 1),
         Item::action("weld.symbol.delete", "Delete", "delete").with(json!({ "ids": ids })),
-    ]
+    ];
+    // (after New Group)
+    if let Some(item) = one_symbol_item(app, id, &ids) {
+        items.insert(4, item);
+    }
+    items
 }
 
 fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
-    let mut planes: Vec<(solidcraft_engine::SectionPlane, bool)> =
-        app.session.section.iter().map(|c| (*c, true)).chain(app.session.section_hidden.iter().map(|c| (*c, false))).collect();
-    planes.sort_unstable_by_key(|(c, _)| c.id);
+    let mut planes: Vec<solidcraft_engine::SectionPlane> = app.session.section.iter().chain(&app.session.section_hidden).copied().collect();
+    planes.sort_unstable_by_key(|c| c.id);
     let saved: Vec<String> = app.session.doc.saved_sections.iter().map(|s| s.name.clone()).collect();
     if planes.is_empty() && saved.is_empty() {
         return;
     }
     let folder_shown = app.session.section_folder.is_none();
+    let picked = crate::section_look_at::picked(app).cloned();
     let key = "analysis";
     let start_open = rows_start_open(app);
     let open = is_open(app, key, start_open);
@@ -4854,7 +5468,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             });
         let r = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: class::SECTION, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(shown),
@@ -4863,6 +5477,7 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
                 name: true,
                 rename: true,
                 dim: !shown || !folder_shown,
+                selected: matches!(&picked, Some(crate::section_look_at::Section::Saved(on)) if *on == name),
                 status: stale.as_ref().map(|_| Status::Warning),
                 status_tip: stale.as_ref(),
                 ..Default::default()
@@ -4874,6 +5489,8 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             start_inline_rename(app, crate::context_menu::RenameWhat::SavedSection(name.clone()), r.name_at());
         } else if r.double {
             crate::dialogs::edit_saved_section(app, &name);
+        } else if r.clicked {
+            crate::section_look_at::pick(app, crate::section_look_at::Section::Saved(name.clone()));
         }
         if r.clicked {
             app.tree.picked_named = Some(crate::context_menu::RenameWhat::SavedSection(name.clone()));
@@ -4883,22 +5500,32 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
             acts.menu = Some((p, Target::SavedSection { name }));
         }
     }
-    let unsaved: Vec<_> = planes.into_iter().filter(|(c, _)| crate::dialogs::saved_section_of(app, c).is_none()).collect();
-    for (c, cutting) in unsaved {
+    let unsaved: Vec<_> = planes.into_iter().filter(|c| crate::dialogs::saved_section_of(app, c).is_none()).collect();
+    for c in unsaved {
         let id = c.id;
-        let shown = section_plane_shown(app, id, cutting);
+        let shown = section_plane_shown(app, id);
         let label = section_row_label(id);
         let plane_key = format!("section_plane:{id}");
         let r = node_row(
             rows,
-            Spec { key: &plane_key, ..Default::default() },
-            Row { depth: depth + 1, eye: Some(shown), icon: "section", label: &label, dim: !shown || !folder_shown, ..Default::default() },
+            Spec { key: &plane_key, item: true, class: class::SECTION, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                eye: Some(shown),
+                icon: "section",
+                label: &label,
+                dim: !shown || !folder_shown,
+                selected: picked == Some(crate::section_look_at::Section::Plane(id)),
+                ..Default::default()
+            },
         );
         if r.eye {
             set_section_shown(app, id, !shown);
         }
         if r.double {
             crate::dialogs::edit_section_plane(app, Some(id));
+        } else if r.clicked {
+            crate::section_look_at::pick(app, crate::section_look_at::Section::Plane(id));
         }
         if let Some(p) = r.secondary {
             acts.menu = Some((p, Target::Section { plane: id }));
@@ -4906,11 +5533,24 @@ fn analysis_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &m
     }
 }
 
-/// Whether a saved section is on show: the section has its planes, and they cut (or come back
-/// with the hidden Analysis folder).
+/// The eye is on only if every plane saved as visible cuts now or returns with
+/// the Analysis folder. A removed plane is absent from both live lists.
 pub fn saved_section_shown(app: &SolveApp, name: &str) -> bool {
-    let planes = crate::dialogs::saved_section_planes(app, name);
-    !planes.is_empty() && planes.iter().all(|c| section_plane_shown(app, c.id, app.session.section.iter().any(|o| o.id == c.id)))
+    let s = &app.session;
+    let Some(saved) = s.doc.saved_sections.iter().find(|x| x.name == name) else { return false };
+    let mut visible = saved.planes.iter().filter(|p| !p.hidden).peekable();
+    visible.peek().is_some()
+        && visible.all(|p| {
+            s.section.iter().chain(&s.section_hidden).any(|c| {
+                // A slot can be reused. Attached planes follow their source even when
+                // the view moves a part away from its position in the design.
+                let matches = match s.section_sources.get(&c.id) {
+                    Some(&source) => p.attachment.is_some() && source == (saved.id, p.id) && s.section_slices.get(&c.id).copied() == p.slice,
+                    None => p.attachment.is_none() && crate::dialogs::same_plane(app, c, p),
+                };
+                matches && section_plane_shown(app, c.id)
+            })
+        })
 }
 
 /// Show a saved section beside the planes on show, or take its planes out of the section.
@@ -4951,6 +5591,7 @@ pub fn saved_section_items(app: &SolveApp, name: &str) -> Vec<Item> {
     let shown = saved_section_shown(app, name);
     vec![
         Item::action("ui.editSavedSection", "Edit Section Analysis", "section").with(json!({ "section": name })),
+        Item::action("ui.lookAt", "Look At", "lookat").with(json!({ "section": name })),
         Item::sep(),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "section": name })),
         Item::action("ui.deleteSavedSection", "Delete", "delete").with(json!({ "section": name })),
@@ -4966,8 +5607,8 @@ pub fn section_row_label(id: u64) -> String {
 
 /// Whether a section plane's own eye is open: it cuts, or it comes back with the hidden Analysis
 /// folder.
-fn section_plane_shown(app: &SolveApp, id: u64, cutting: bool) -> bool {
-    cutting || app.session.section_folder.as_ref().is_some_and(|back| back.contains(&id))
+pub(crate) fn section_plane_shown(app: &SolveApp, id: u64) -> bool {
+    app.session.section.iter().any(|c| c.id == id) || app.session.section_folder.as_ref().is_some_and(|back| back.contains(&id))
 }
 
 /// Show or hide one section plane (its eye); while the Analysis folder is hidden, whether it
@@ -4993,10 +5634,10 @@ pub fn analysis_items(app: &SolveApp) -> Vec<Item> {
 
 /// The menu of a section plane's row.
 pub fn section_items(app: &SolveApp, plane: u64) -> Vec<Item> {
-    let cutting = app.session.section.iter().any(|c| c.id == plane);
-    let visible = section_plane_shown(app, plane, cutting);
+    let visible = section_plane_shown(app, plane);
     vec![
         Item::action("ui.editSection", "Edit Section Analysis", "section").with(json!({ "plane": plane })),
+        Item::action("ui.lookAt", "Look At", "lookat").with(json!({ "section": plane })),
         Item::action("ui.saveSection", "Save", "section").with(json!({ "plane": plane })),
         Item::sep(),
         Item::action("ui.removeSectionPlane", "Delete", "delete").with(json!({ "plane": plane })),
@@ -5312,6 +5953,18 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Offer a plain click on a sketch pattern's row to the open dialog, whose Profiles take the
+/// profiles of its sources and copies. Otherwise the click selects as usual.
+pub(crate) fn pick_pattern_into_dialog(app: &mut SolveApp, sketch: u64, pattern: &str) -> bool {
+    if app.applying.is_some() {
+        return false;
+    }
+    let Some(mut d) = app.dialog.take() else { return false };
+    let taken = d.pick_sketch_pattern(&app.session, sketch, pattern);
+    app.dialog = Some(d);
+    taken
+}
+
 /// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
 /// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
 /// typing into that field (#35034).
@@ -5347,9 +6000,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
         app.dialog = Some(d);
         return;
     }
-    if let Sel::Axis { name, .. } = &x
+    if let Sel::Axis { name, feature } = &x
         && app.dialog.is_none()
-        && crate::tools::pick_axis_from_browser(app, name)
+        && crate::tools::pick_axis_from_browser(app, name, *feature)
     {
         return;
     }
@@ -6182,11 +6835,16 @@ fn entry_row(
         app.tree.reveal_construction = None;
     }
     if r.eye {
-        // Ctrl-click (Command on macOS) isolates this body. The engine's isolate
-        // command keeps this body and hides other bodies in one undo step (#17864).
-        let isolate = folder == "bodies" && rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
-        if isolate && !e.bodies.is_empty() {
-            let _ = app.run("browser.visibility", json!({"items": e.bodies, "visible": true, "isolate": true}));
+        // Ctrl-click (Command on macOS) isolates this body, sketch or construction item. The
+        // engine's isolate command keeps it and hides the others of its kind in one undo step
+        // (#17864). A sketch and a construction item go by their feature id, as in `set_visible`.
+        let isolate = rows.ui().input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let kept = match folder {
+            "bodies" => json!(e.bodies),
+            _ => e.key.parse::<u64>().map_or_else(|_| json!([]), |id| json!([id])),
+        };
+        if isolate && kept.as_array().is_some_and(|kept| !kept.is_empty()) {
+            let _ = app.run("browser.visibility", json!({"items": kept, "visible": true, "isolate": true}));
         } else {
             set_visible(app, folder, &[e], !visible);
         }
@@ -6277,6 +6935,7 @@ fn entry_row(
     {
         if !selected && let Some(s) = &e.sel {
             let_go_of_picks(app);
+            app.tree.picked_components.clear();
             let _ = app.run("select.set", json!({ "items": [s] }));
         }
         acts.menu = Some((p, t));
@@ -6491,7 +7150,8 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
 /// panels and the ribbon over the viewport cover them (#16846). A double-click on a value edits
 /// it in place without editing the sketch (`crate::dim_view::model_double_click`).
 pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
-    crate::dim_view::set_model_drawn(Vec::new());
+    let window = painter.ctx().viewport_id();
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
     let edit = app.viewport.edit_dimensions;
@@ -6524,7 +7184,7 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if annotations {
         crate::model_annotations::draw_dims(app, painter, proj, &mut drawn);
     }
-    crate::dim_view::set_model_drawn(drawn);
+    crate::dim_view::set_model_drawn_in(window, app.viewport.tile, drawn);
 }
 
 /// A hidden sketch's lines (`sk`, on `plane`) under the dimensions Edit Dimensions shows for it
@@ -6587,19 +7247,25 @@ pub(crate) fn sketch_dims(
     let doc = &app.session.doc;
     let asme = doc.annotations.standard_in_use(doc.sketch_component(id), units) == solidcraft_engine::geom::gdt::Standard::AsmeY14_5_2018;
     for c in sk.constraints.iter().filter(|c| !hidden.contains(c.id.as_str())) {
-        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, &c.kind, c.text) else { continue };
+        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
+        let ratio = crate::dim_view::taper_ratio(doc, sk, &c.id, expr);
+        let reversed = crate::dim_view::reversed_taper(&c.kind, ratio.as_deref());
+        let expr = ratio.as_deref().or(expr);
+        let shown = reversed.as_ref().unwrap_or(&c.kind);
+        let Some(frame) = crate::dim_view::shown_frame(app.preferences.ellipse_axes, sk, shown, c.text) else { continue };
         let anchor = match frame {
             DimFrame::Linear { p0, p1, .. } => (p0 + p1) * 0.5,
             DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center,
             DimFrame::Angular { vertex, .. } => vertex,
         };
         let Some(px) = crate::dim_view::mm_per_pixel(to, anchor) else { continue };
-        let expr = c.param.as_ref().and_then(|p| app.session.doc.param(p)).map(|p| p.expr.as_str());
         // An auxiliary dimension reads in parentheses as a reference one does; an exact (basic) one
         // is boxed below.
         let reference = (c.driven && !annotation) || c.role == solidcraft_engine::sketch::DimensionRole::Auxiliary;
         let basic = c.role == solidcraft_engine::sketch::DimensionRole::Exact;
-        let col = if failing.contains(&c.id) {
+        let col = if annotation && crate::model_gdt::dimension_picked(app, id, &c.id) {
+            tk.accent
+        } else if failing.contains(&c.id) {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else {
             crate::prefs::dimension_colour(&app.preferences, reference)
@@ -6618,9 +7284,13 @@ pub(crate) fn sketch_dims(
         );
         let size = crate::dim_view::model_value_size(&galley);
         let half = Vec2::new(f64::from(size.x) * 0.5 * px, f64::from(size.y) * 0.5 * px);
-        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, &c.kind));
+        let lay = dim_layout_reaching(&frame, c.text.or_else(|| default_text(&frame, middle, px, half)), px, half, dim_reach(sk, shown));
         for line in &lay.lines {
             painter.add(egui::Shape::line(line.iter().filter_map(|q| to(*q)).collect(), Stroke::new(crate::dim_view::MODEL_LINE_PX, col)));
+        }
+        if annotation {
+            // A datum feature on this dimension puts its triangle on these.
+            crate::model_annotations::keep_dimension_lines(rect, id, &c.id, lay.lines.get(lay.extensions..).unwrap_or_default(), to);
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
@@ -6716,7 +7386,7 @@ pub(crate) fn asks_capture(app: &mut SolveApp, what: &str) -> bool {
 }
 
 fn changes_or_writes(what: &str) -> bool {
-    let reads = solidcraft_engine_app::find_command(what).is_some_and(|spec| {
+    let reads = solidcraft_engine::find_command(what).is_some_and(|spec| {
         spec.effect == solidcraft_engine::plugin::Effect::Read
             || (!spec.undoable && (spec.id.starts_with("inspect.") || matches!(spec.id, "component.properties" | "contact.check")))
     });
@@ -6751,7 +7421,16 @@ fn changes_or_writes(what: &str) -> bool {
 pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
     let Some(what) = app.tree.capture_prompt.clone() else { return Err("no Capture Position question is open".into()) };
     match action {
-        "capture" => drop(app.run("component.capture_position", json!({}))),
+        "capture" => {
+            // With a timeline entry or without one, as last chosen in Move/Copy (#42112).
+            let (command, params) = crate::dialogs_move::capture_command(app.preferences.capture_in_timeline);
+            let left = app.run(&command, params).ok().and_then(|out| out.get("pending").and_then(Value::as_u64));
+            // A move that follows a parameter needs an entry to hold it, or the question would come back for ever.
+            if left.is_some_and(|left| left > 0) {
+                let (command, params) = crate::dialogs_move::capture_command(true);
+                drop(app.run(&command, params));
+            }
+        }
         "revert" => drop(app.run("component.revert_position", json!({}))),
         "cancel" => {
             app.tree.capture_prompt = None;
@@ -6768,7 +7447,8 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
         crate::toolbar::save_as_named(app, name, extension);
     } else if what == DOWNLOAD {
         crate::toolbar::download_design(app);
-    } else {
+    } else if !crate::weld_wait::refuses(app) {
+        // (where the capture waits for a weld's bead the command would only ask again)
         app.start(&what);
     }
     // A save that finished here (no thread, or nothing to write) answers a tab waiting to close,

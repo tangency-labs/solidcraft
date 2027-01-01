@@ -329,6 +329,24 @@ fn snapshot_under(dir: &Scratch, script: &Path, out: &str, policy: &str) -> Outp
         .unwrap()
 }
 
+#[test]
+fn cpu_snapshot_allows_empty_and_hidden_scenes() {
+    let dir = Scratch::new();
+    let script = dir.0.join("scene.json");
+    let take = |commands: Value| {
+        std::fs::write(&script, json!({"commands":commands}).to_string()).unwrap();
+        let output = snapshot_under(&dir, &script, "scene.png", "cpu");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        std::fs::read(dir.0.join("scene.png")).unwrap()
+    };
+    let empty = take(json!([]));
+    let part = json!({"command":"solid.box","params":{"body_name":"Plate","length":10,"width":10,"height":10}});
+    let visible = take(json!([part]));
+    let hidden = take(json!([part, {"command":"browser.visibility","params":{"items":["Plate"],"visible":false}}]));
+    assert_ne!(visible, empty);
+    assert_eq!(hidden, empty);
+}
+
 /// The last tier: `SOLIDCRAFT_GPU=cpu` draws with the CPU rasterizer whatever adapters there are,
 /// says so (`renderer: cpu` and a warning that overlays are not drawn), and the picture is the
 /// rasterizer's own.
@@ -563,6 +581,23 @@ fn a_strict_policy_never_falls_to_the_cpu() {
     assert_eq!((cpu["lands_on"].clone(), cpu["renderer"].clone()), (json!("cpu"), json!("cpu")), "{cpu}");
 }
 
+/// Whether this Linux machine has an EGL library, which OpenGL without a window goes through: one
+/// the loader's cache lists or a directory of `LD_LIBRARY_PATH` holds. Yes where the cache cannot
+/// be read, so that a fault is not taken for a missing library.
+fn egl_installed() -> bool {
+    let library = |name: &str| name.starts_with("libEGL.so");
+    let on_path = std::env::var_os("LD_LIBRARY_PATH").is_some_and(|paths| {
+        let mut files = std::env::split_paths(&paths).filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten();
+        files.any(|file| file.file_name().to_str().is_some_and(library))
+    });
+    // A user's PATH need not hold ldconfig's directory.
+    let cache = ["ldconfig", "/sbin/ldconfig"].into_iter().find_map(|program| {
+        let output = std::process::Command::new(program).arg("-p").output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    });
+    on_path || cache.is_none_or(|listed| listed.lines().any(|line| library(line.trim_start())))
+}
+
 /// Linux machines without a Vulkan ICD still find llvmpipe over OpenGL under the software policy (#22109).
 #[test]
 fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
@@ -582,7 +617,7 @@ fn linux_software_policy_finds_opengl_llvmpipe_without_vulkan_icd() {
     let o = command.output().unwrap();
     if !o.status.success() {
         let stderr = String::from_utf8_lossy(&o.stderr);
-        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") {
+        if stderr.contains("No OpenGL context") || stderr.contains("libGL.so") || stderr.contains("libEGL.so") || !egl_installed() {
             // Environment lacks OpenGL runtime libraries entirely (e.g. minimal container).
             return;
         }

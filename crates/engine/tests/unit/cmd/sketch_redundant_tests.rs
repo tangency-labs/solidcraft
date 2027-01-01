@@ -506,6 +506,72 @@ fn a_driving_dimension_on_an_offset_side_moves_its_source() {
     assert_eq!((rep.ok(), rep.dof, rep.redundant.len()), (true, 0, 0), "{rep:?}");
 }
 
+/// #6335: a circle of radius 20 with a ring 5 outside or inside it. The ring takes the size, 30 mm
+/// radius given as a radius or a diameter, and the circle follows at 25 or 35: nothing is left to
+/// drag. Another size moves both again, and a size on the circle as well is one too many.
+#[test]
+fn a_size_on_an_offset_ring_sizes_its_circle_too() {
+    let radius = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        let solidcraft_sketch::CurveKind::Circle { r, .. } = sk.curves[sk.curve_index(id).unwrap()].kind else { panic!("{id} is a circle") };
+        r
+    };
+    for (side, gap) in [([40, 0], 5.0), ([1, 0], -5.0)] {
+        for (kind, value) in [("radius", 30), ("diameter", 60)] {
+            let mut s = new_sketch();
+            let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}))["curves"][0].as_str().unwrap().to_string();
+            let off = run(&mut s, "sketch.offset", json!({"curves": [circle], "distance": 5, "side": side}));
+            let ring = off["curves"][0].as_str().unwrap().to_string();
+            assert!((radius(&s, &ring) - 20.0 - gap).abs() < 1e-9 && off["sketch"]["dof"] == 1, "{off}");
+            let dim = run(&mut s, "sketch.dimension", json!({"entities": [ring], "type": kind, "value": value}));
+            assert_eq!(dim["sketch"]["dof"], 0, "{dim}");
+            let sizes = |s: &Session, outer: f64| {
+                assert!((radius(s, &ring) - outer).abs() < 1e-6, "{kind} {gap}: the ring is {}", radius(s, &ring));
+                assert!((radius(s, &circle) - outer + gap).abs() < 1e-6, "{kind} {gap}: the circle is {}", radius(s, &circle));
+                let rep = report(s);
+                assert_eq!((rep.ok(), rep.dof, rep.redundant.len()), (true, 0, 0), "{rep:?}");
+            };
+            sizes(&s, 30.0);
+            run(&mut s, "parameters.change", json!({"name": dim["param"], "expression": format!("{} mm", value * 2)}));
+            sizes(&s, 60.0);
+            // The offset's own distance still works: the ring keeps its size, the circle moves.
+            run(&mut s, "parameters.change", json!({"name": off["param"], "expression": "8 mm"}));
+            assert!((radius(&s, &ring) - 60.0).abs() < 1e-6, "{}", radius(&s, &ring));
+            assert!((radius(&s, &circle) - 60.0 + gap.signum() * 8.0).abs() < 1e-6, "{}", radius(&s, &circle));
+            let e = s.execute("sketch.dimension", &json!({"entities": [circle], "type": "radius", "value": 10})).unwrap_err().to_string();
+            assert!(e.contains("over-constrain"), "{e}");
+            // Without its size the pair is free again, and stays as it is.
+            let gone = run(&mut s, "sketch.delete", json!({"entities": [dim["created"]["dimensions"][0]]}));
+            assert_eq!(gone["sketch"]["dof"], 1, "{gone}");
+            assert!((radius(&s, &ring) - radius(&s, &circle) - gap.signum() * 8.0).abs() < 1e-6);
+        }
+    }
+}
+
+/// #6335: a ring 5 outside its circle can't be 4 or 5 mm in radius: that leaves the circle no
+/// radius. The size is refused and both keep theirs. At 6 the circle is 1.
+#[test]
+fn a_ring_too_small_for_its_offset_is_refused() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    let off = run(&mut s, "sketch.offset", json!({"curves": ["c1"], "distance": 5, "side": [40, 0]}));
+    let before = sketch(&s);
+    for value in [4, 5] {
+        let refused = s.execute("sketch.dimension", &json!({"entities": [off["curves"][0]], "type": "radius", "value": value}));
+        assert!(refused.is_err(), "{value}: {refused:?}");
+        assert_eq!(sketch(&s).curves, before.curves);
+    }
+    let dim = run(&mut s, "sketch.dimension", json!({"entities": [off["curves"][0]], "type": "radius", "value": 6}));
+    let circle = |s: &Session| match sketch(s).curves[0].kind {
+        solidcraft_sketch::CurveKind::Circle { r, .. } => r,
+        ref other => panic!("{other:?}"),
+    };
+    assert!((circle(&s) - 1.0).abs() < 1e-6, "{}", circle(&s));
+    // Edited down later, it is refused just the same.
+    assert!(s.execute("parameters.change", &json!({"name": dim["param"], "expression": "4 mm"})).is_err());
+    assert!((circle(&s) - 1.0).abs() < 1e-6, "{}", circle(&s));
+}
+
 /// #32863: a driven dimension on the offset side toggles driving once a source dimension is
 /// gone, and the source keeps the side at the length the driven one measured.
 #[test]

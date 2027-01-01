@@ -11,7 +11,11 @@
 //! The snapshot is scaled so its longest side is 2 and packed as 16-bit whole numbers of
 //! 1/10000 ([`snapshot`]): every body is the same size in the gizmo, and the stored form stays
 //! small. Faces and edges keep their identities, so the gizmo can light one face and outline it.
+//! A body with more triangles than the snapshot may hold is thinned first, when it can be
+//! (`thinned`): outlines lose their collinear points and flat faces are triangulated again, to
+//! within a thousandth of the body's longest side at most, with each face kept (and so its colour).
 use solidcraft_engine::geom::MeshGeom;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -22,15 +26,21 @@ use solidcraft_engine::geom::{Mesh, Vec3Geom};
 use crate::SolveApp;
 use crate::context_menu::act;
 use crate::dialogs::Kind;
-use crate::prefs::{NavigatorPosition, NavigatorStyle, NavigatorTexture};
+use crate::prefs::{NavigatorPosition, NavigatorSize, NavigatorStyle, NavigatorTexture};
 use crate::selection::{BODIES, SelInput};
 use crate::ui_kit::Item;
 use solidcraft_engine::Sel;
 
-/// Bodies with more triangles cannot be the gizmo: the snapshot of one at the limit stays well
-/// inside a settings profile (about 300 KiB of its 1 MiB), and the gizmo redraws every triangle
-/// while the view turns.
+/// Bodies with more triangles cannot be the gizmo as they are: the snapshot of one at the limit
+/// stays well inside a settings profile (about 300 KiB of its 1 MiB), and the gizmo redraws every
+/// triangle while the view turns. A body over it is thinned to fit when it can be
+/// ([`THINNING`]); only one that cannot be is refused.
 pub const MAX_TRIANGLES: usize = 10_000;
+/// How far a body over [`MAX_TRIANGLES`] may be thinned, tried in this order until it fits, as
+/// parts of its longest side: first only what changes nothing (collinear points, flat faces
+/// triangulated again), then outlines moved by up to a quarter, a half and one thousandth of the
+/// side. The navigator is a few hundred pixels across, so the last is far under a pixel.
+const THINNING: [f64; 4] = [0.0, 2.5e-4, 5e-4, 1e-3];
 /// Caps on what a stored snapshot may hold (the preferences file is input like any other).
 const MAX_EDGES: usize = 10_000;
 const MAX_EDGE_POINTS: usize = 50_000;
@@ -90,23 +100,42 @@ pub struct Shape {
 
 impl Shape {
     /// The snapshot of `mesh` with its colours (`None` when it is empty, flat to a point, or
-    /// too large).
+    /// too large and not to be thinned to fit).
     pub fn of(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, face_colours: &BTreeMap<u32, [u8; 3]>) -> Option<Shape> {
-        if !fits(mesh) {
-            return None;
-        }
-        Shape::from_json(&snapshot(name, mesh, colour, face_colours)?)
+        Shape::of_with(name, mesh, colour, face_colours, &|_| None).ok()
+    }
+
+    /// [`Shape::of`] with what is known of each face's exact surface (`Some(true)`: a plane), and
+    /// the message id of why a body can't be the gizmo.
+    fn of_with(
+        name: &str,
+        mesh: &Mesh,
+        colour: Option<[u8; 3]>,
+        face_colours: &BTreeMap<u32, [u8; 3]>,
+        planar: &dyn Fn(u32) -> Option<bool>,
+    ) -> Result<Shape, &'static str> {
+        const TOO_DETAILED: &str = "view_gizmo.too_detailed";
+        let mesh = fitted(mesh, planar)?;
+        let stored = snapshot(name, &mesh, colour, face_colours).ok_or(TOO_DETAILED)?;
+        Shape::from_json(&stored).ok_or(TOO_DETAILED)
     }
 
     /// The snapshot of a body of the session's design, in the colours the viewport draws it.
     pub fn of_body(session: &solidcraft_engine::Session, name: &str) -> Option<Shape> {
-        let st = session.world_state().ok()?;
-        let b = st.body(name)?;
+        Shape::of_named_body(session, name).ok()
+    }
+
+    /// [`Shape::of_body`], or why the body can't be the gizmo (a message id).
+    fn of_named_body(session: &solidcraft_engine::Session, name: &str) -> Result<Shape, &'static str> {
+        let st = session.world_state().map_err(|_| "view_gizmo.no_such_body")?;
+        let b = st.body(name).ok_or("view_gizmo.no_such_body")?;
         let to8 = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
         let colour = session.doc.body_color(b).map(|c| c.map(to8));
         let faces =
             session.doc.face_colors(b).into_iter().filter_map(|(f, look)| Some((u32::try_from(f).ok()?, look.color))).take(MAX_TRIANGLES).collect();
-        Shape::of(name, &b.mesh(), colour, &faces)
+        // The kernel knows which faces are planes; a mesh body's faces are judged by their mesh.
+        let planar = |face: u32| (!b.body.is_mesh()).then(|| b.body.planar_face(face as usize).is_some());
+        Shape::of_with(name, &b.mesh(), colour, &faces, &planar)
     }
 
     /// The stored form, as [`Shape::from_json`] reads it.
@@ -221,7 +250,8 @@ impl Shape {
     }
 }
 
-/// A mesh the gizmo can draw: some triangles, not too many, and not too long and thin.
+/// A mesh the gizmo can draw as it is: some triangles, not too many, and not too long and thin.
+#[cfg(test)]
 fn fits(mesh: &Mesh) -> bool {
     refusal(mesh).is_none()
 }
@@ -231,8 +261,32 @@ fn refusal(mesh: &Mesh) -> Option<&'static str> {
     if !(1..=MAX_TRIANGLES).contains(&mesh.triangles.len()) {
         return Some("view_gizmo.too_detailed");
     }
-    let (thinnest, widest) = widths(&mesh.positions);
-    (!(widest > 0.0 && thinnest * MAX_ASPECT * (1.0 + ASPECT_SLACK) >= widest)).then_some("view_gizmo.too_thin")
+    is_thin(&mesh.positions).then_some("view_gizmo.too_thin")
+}
+
+/// Whether the points are too long and thin, or flat, to be the gizmo.
+fn is_thin(points: &[Vec3]) -> bool {
+    let (thinnest, widest) = widths(points);
+    !(widest > 0.0 && thinnest * MAX_ASPECT * (1.0 + ASPECT_SLACK) >= widest)
+}
+
+/// The mesh the gizmo is made from: `mesh` itself when it is within the limits, else (when it is
+/// only too detailed) the same body thinned to fit, else why it can't be (a message id). The
+/// thinning is for drawing the navigator only: no model decision reads it.
+fn fitted<'a>(mesh: &'a Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Result<Cow<'a, Mesh>, &'static str> {
+    let Some(reason) = refusal(mesh) else { return Ok(Cow::Borrowed(mesh)) };
+    // Only a body with too many triangles is thinned; a thin one stays refused, as it was.
+    if mesh.triangle_count() <= MAX_TRIANGLES || is_thin(&mesh.positions) {
+        return Err(reason);
+    }
+    thinned(mesh, planar).map(Cow::Owned).ok_or(reason)
+}
+
+/// `mesh` with its faces' outlines and flat faces thinned until it has no more than
+/// [`MAX_TRIANGLES`] triangles, by the least of [`THINNING`] that gets there (`None`: none does).
+/// The faces, their colours' keys and the edges' faces are the ones the body has.
+fn thinned(mesh: &Mesh, planar: &dyn Fn(u32) -> Option<bool>) -> Option<Mesh> {
+    solidcraft_kernel::tessellate::thin_mesh_to_fit(mesh, MAX_TRIANGLES, &THINNING, planar, &|candidate: &Mesh| refusal(candidate).is_none())
 }
 
 /// The thinnest and the widest the points are across, measured along the three axes, the six
@@ -354,7 +408,7 @@ fn snapshot(name: &str, mesh: &Mesh, colour: Option<[u8; 3]>, faces: &BTreeMap<u
 }
 
 /// The menu a right-click on the view navigator opens: Axes and Custom, the current one
-/// marked, the corner Position submenu, then Home. Custom opens the Custom View Navigator panel,
+/// marked, the Position and Size submenus, then Home. Custom opens the Custom View Navigator panel,
 /// which sets it on OK.
 pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
     let mut items: Vec<Item> = NavigatorStyle::ALL
@@ -382,8 +436,19 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
                 .key(if app.preferences.navigator_position == corner { "current" } else { "" })
         })
         .collect();
+    // How large it is drawn (#38988): Small, Normal (default), Large, Extra large.
+    let mut size = act("ui.navigatorSizeMenu", tr!(app, "navbar.custom.size"), "scale");
+    size.children = NavigatorSize::ALL
+        .into_iter()
+        .map(|step| {
+            act("ui.navigatorSize", app.tr_by_id(step.label_id()), "scale")
+                .with(json!({ "size": step }))
+                .key(if app.preferences.navigator_size == step { "current" } else { "" })
+        })
+        .collect();
     items.push(Item::sep());
     items.push(position);
+    items.push(size);
     // The design's own Home view (#19972): the camera as it is now, and back to the iso view.
     items.push(Item::sep());
     items.push(act("ui.setHome", "Set Current View as Home", "home"));
@@ -421,12 +486,7 @@ fn set_body(app: &mut SolveApp, name: Option<&str>) -> Result<(), String> {
 
 /// The snapshot of body `name`, or why it can't be the navigator (a message id).
 fn snapshot_of(session: &solidcraft_engine::Session, name: &str) -> Result<Shape, &'static str> {
-    let st = session.world_state().map_err(|_| "view_gizmo.no_such_body")?;
-    let body = st.body(name).ok_or("view_gizmo.no_such_body")?;
-    if let Some(reason) = refusal(&body.mesh()) {
-        return Err(reason);
-    }
-    Shape::of_body(session, name).ok_or("view_gizmo.too_detailed")
+    Shape::of_named_body(session, name)
 }
 
 /// `view.navigator`, after the engine checked its parameters: set what it names, then reply with
@@ -819,6 +879,155 @@ mod tests {
         assert!(bytes < 400 * 1024, "{bytes} bytes for {} triangles", big.triangles.len());
     }
 
+    /// Copies of a smooth sphere's mesh, each moved a little along z, until there are at least
+    /// `at_least` triangles (cut to exactly `at_least` when `exactly`).
+    fn replicated_sphere(at_least: usize, exactly: bool) -> Mesh {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.sphere", &json!({"radius": 10})).unwrap();
+        let mesh = s.world_state().unwrap().bodies[0].mesh();
+        let mut big = (*mesh).clone();
+        while big.triangles.len() < at_least {
+            let offset = u32::try_from(big.positions.len()).unwrap();
+            let shift = Vec3::new(0.0, 0.0, 0.001 * big.triangles.len() as f64);
+            big.positions.extend(mesh.positions.iter().map(|p| *p + shift));
+            big.normals.extend(mesh.normals.iter().copied());
+            big.triangles.extend(mesh.triangles.iter().map(|t| t.map(|i| i + offset)));
+            big.tri_face.extend(mesh.tri_face.iter().copied());
+        }
+        if exactly {
+            big.triangles.truncate(at_least);
+            big.tri_face.truncate(at_least);
+        }
+        big
+    }
+
+    /// A 60 x 60 x 30 block drilled with 1.5 mm radius blind holes, 8 mm deep, in rows 4.5 mm
+    /// apart in its top and then its bottom, until its display mesh has more than `want`
+    /// triangles: the plain faces and the holes' rims have far more points than their shapes need,
+    /// as in a body with engraved lettering.
+    fn drilled_block(h: &mut crate::scenario::Harness, want: usize) -> (String, Arc<Mesh>) {
+        h.app.run("solid.box", json!({"length": 60, "width": 60, "height": 30})).unwrap();
+        let mesh = |h: &crate::scenario::Harness| h.app.session.world_state().unwrap().bodies[0].mesh();
+        let b = mesh(h).bounds();
+        let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        let mut cuts = 0_u32;
+        'drilling: for z in [b.max.z - 8.0, b.min.z - 12.0] {
+            for i in 0..12 {
+                for j in 0..12 {
+                    let (x, y) = (b.min.x + 4.0 + 4.5 * f64::from(i), b.min.y + 4.0 + 4.5 * f64::from(j));
+                    h.app
+                        .run("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 0, 1], "radius": 1.5, "height": 20, "operation": "cut"}))
+                        .unwrap();
+                    cuts += 1;
+                    if cuts.is_multiple_of(12) && mesh(h).triangles.len() > want {
+                        break 'drilling;
+                    }
+                }
+            }
+        }
+        (name, mesh(h))
+    }
+
+    /// A body over 10,000 triangles whose faces were meshed far finer than they need (a drilled
+    /// block here; a view cube with engraved lettering for the user who found it) is no longer
+    /// refused: its outlines lose their collinear points and its flat faces are triangulated
+    /// again, so it fits. Every face stays with its colour, the outline stays within a thousandth
+    /// of the body's size, and `view.navigator` takes it.
+    #[test]
+    fn a_body_over_the_triangle_limit_is_thinned_to_fit_and_keeps_its_faces_colours_and_outline() {
+        let mut h = crate::scenario::Harness::new();
+        let (name, mesh) = drilled_block(&mut h, 12_000);
+        let before = mesh.triangles.len();
+        assert!(before > 12_000, "{before} triangles in the drilled block");
+        assert!(!fits(&mesh), "over the limit as it is");
+        let faces: std::collections::BTreeSet<u32> = mesh.tri_face.iter().copied().collect();
+        let colours: BTreeMap<u32, [u8; 3]> = faces.iter().take(5).enumerate().map(|(k, f)| (*f, [10 + 40 * k as u8, 20, 200])).collect();
+
+        let started = std::time::Instant::now();
+        let shape = Shape::of("Drilled", &mesh, Some([9, 9, 9]), &colours).expect("a body this redundant is thinned to fit");
+        let took = started.elapsed();
+        eprintln!(
+            "navigator thinning: {before} triangles, {} faces -> {} triangles, {} edges, in {took:?} ({} edge points)",
+            faces.len(),
+            shape.mesh.triangles.len(),
+            shape.mesh.edges.len(),
+            shape.mesh.edges.iter().map(Vec::len).sum::<usize>(),
+        );
+        assert!(shape.mesh.triangles.len() <= MAX_TRIANGLES, "{} triangles", shape.mesh.triangles.len());
+        assert!(shape.mesh.triangles.len() < before);
+
+        // Every face is still there, with its colour; the rest are the body's.
+        let kept: std::collections::BTreeSet<u32> = shape.mesh.tri_face.iter().copied().collect();
+        assert_eq!(kept, faces, "no face is lost");
+        for (face, colour) in &colours {
+            assert_eq!(shape.colour_of(Some(*face)), Some(*colour), "face {face}");
+        }
+        assert_eq!(shape.colour_of(None), Some([9, 9, 9]));
+
+        // The outline is within the largest tolerance (a thousandth of the longest side, which is
+        // 2 once packed) and the packing's rounding of every edge the body has.
+        let b = mesh.bounds();
+        let size = b.max - b.min;
+        let half = size.x.max(size.y).max(size.z) * 0.5;
+        let segments: Vec<(Vec3, Vec3)> = shape.mesh.edges.iter().flat_map(|line| line.windows(2).map(|w| (w[0], w[1]))).collect();
+        assert!(!segments.is_empty());
+        let distance = |p: Vec3| {
+            segments
+                .iter()
+                .map(|(a, b)| {
+                    let d = *b - *a;
+                    let along = d.dot(d);
+                    let t = if along > 0.0 { ((p - *a).dot(d) / along).clamp(0.0, 1.0) } else { 0.0 };
+                    (p - (*a + d * t)).len()
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let mut worst = 0.0_f64;
+        for (i, line) in mesh.edges.iter().enumerate() {
+            if mesh.seams.get(i) == Some(&true) || mesh.smooth_edges.get(i) == Some(&true) {
+                continue;
+            }
+            for p in line {
+                worst = worst.max(distance((*p - b.center()) / half));
+            }
+        }
+        eprintln!("navigator thinning: the outline is at most {worst} from the body's, in a body 2 across");
+        assert!(worst <= 2.0 * 1e-3 + 3e-4, "{worst}");
+
+        // From the design (which knows its planes) and through the command.
+        let exact = Shape::of_body(&h.app.session, &name).expect("the same body from its design");
+        assert!(exact.mesh.triangles.len() <= MAX_TRIANGLES, "{}", exact.mesh.triangles.len());
+        let reply = h.app.run("view.navigator", json!({"body": name})).expect("view.navigator takes a body that thins to fit");
+        assert_eq!(reply["body"], json!(name));
+        let set = h.app.view_gizmo.shape.as_ref().expect("the navigator has its body");
+        assert!(set.mesh.triangles.len() <= MAX_TRIANGLES);
+        assert!(Shape::from_json(&h.app.view_gizmo.stored()).is_some(), "and it is kept and read back");
+    }
+
+    /// A body within the limit is snapshotted exactly as it always was: nothing is thinned.
+    #[test]
+    fn a_body_within_the_limit_is_snapshotted_exactly_as_before() {
+        let colours = BTreeMap::from([(2, [4, 5, 6])]);
+        for mesh in [(*box_mesh()).clone(), replicated_sphere(MAX_TRIANGLES, true)] {
+            let shape = Shape::of("Body", &mesh, Some([1, 2, 3]), &colours).expect("fits");
+            let before = Shape::from_json(&snapshot("Body", &mesh, Some([1, 2, 3]), &colours).unwrap()).unwrap();
+            assert_eq!(shape.to_json(), before.to_json());
+            assert_eq!(shape.mesh.positions, before.mesh.positions);
+            assert_eq!(shape.mesh.triangles.len(), mesh.triangles.len(), "every triangle, none merged");
+            assert_eq!(shape.mesh.tri_face, mesh.tri_face);
+        }
+    }
+
+    /// A body that cannot be brought to the limit (smooth surfaces have no points to take out) is
+    /// refused as before.
+    #[test]
+    fn a_body_that_cannot_be_thinned_to_fit_is_refused_as_before() {
+        let big = replicated_sphere(MAX_TRIANGLES + 1, false);
+        assert!(big.triangles.len() > MAX_TRIANGLES);
+        assert_eq!(refusal(&big), Some("view_gizmo.too_detailed"));
+        assert!(Shape::of("Spheres", &big, None, &BTreeMap::new()).is_none());
+    }
+
     #[test]
     fn a_right_click_anywhere_on_the_navigator_offers_axes_and_custom() {
         use crate::context_menu::{Target, items};
@@ -841,11 +1050,12 @@ mod tests {
             }
             let rows = items(&h.app, &Target::ViewGizmo);
             let labels: Vec<_> = rows.iter().map(|r| r.label.as_str()).collect();
-            // Test change: Set as (#6455) opens the navigator's menu and Position (#28233) sits between the types and Home.
+            // Test change: Set as (#6455) opens the navigator's menu, and Position (#28233) and Size (#38988) sit
+            // between the types and Home.
             assert_eq!(
                 labels,
-                ["Set as", "", "Axes", "Custom", "", "Position", "", "Set Current View as Home", "Reset Home View"],
-                "Set as, the two types, Position, then Home"
+                ["Set as", "", "Axes", "Custom", "", "Position", "Size", "", "Set Current View as Home", "Reset Home View"],
+                "Set as, the two types, Position and Size, then Home"
             );
             let current: Vec<_> = rows.iter().filter(|i| i.shortcut == "current").collect();
             assert_eq!(current.len(), 1);
@@ -908,6 +1118,47 @@ mod tests {
         assert!(centers[2].x < centers[3].x, "Bottom left is left of Bottom right");
         assert!(centers[0].y < centers[2].y, "Top left is above Bottom left");
         assert!(centers[1].y < centers[3].y, "Top right is above Bottom right");
+    }
+
+    /// #38988: the navigator's menu draws it Small, Normal, Large or Extra large at once, and the
+    /// pick is kept across restarts.
+    #[test]
+    fn the_navigator_menu_sizes_the_navigator() {
+        use crate::context_menu::{Target, items};
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10})).unwrap();
+        h.settle();
+        let current = |h: &crate::scenario::Harness| {
+            let rows = items(&h.app, &Target::ViewGizmo);
+            let size = rows.into_iter().find(|r| r.label == "Size").expect("Size submenu");
+            let labels: Vec<_> = size.children.iter().map(|c| c.label.clone()).collect();
+            assert_eq!(labels, ["Small", "Normal", "Large", "Extra large"]);
+            let current: Vec<_> = size.children.into_iter().filter(|c| c.shortcut == "current").map(|c| c.label).collect();
+            assert_eq!(current.len(), 1, "one size is marked: {current:?}");
+            current[0].clone()
+        };
+        assert_eq!(current(&h), "Normal");
+        for (label, expected, side) in [
+            ("Small", NavigatorSize::Small, 92.8),
+            ("Large", NavigatorSize::Large, 174.0),
+            ("Extra large", NavigatorSize::ExtraLarge, 232.0),
+            ("Normal", NavigatorSize::Normal, 116.0),
+        ] {
+            crate::context_menu::close(&mut h.app);
+            let c = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").center();
+            h.call("ui.click", json!({"x": c.x, "y": c.y, "button": "right"}));
+            assert_eq!(h.app.menu.target, Target::ViewGizmo);
+            assert_eq!(h.call("ui.menuPick", json!({"item": label}))["ok"], true, "pick {label}");
+            h.settle();
+            assert_eq!(h.app.preferences.navigator_size, expected);
+            assert_eq!(current(&h), label);
+            let drawn = crate::scenario::rect_of("axis_view:outer").expect("the navigator is shown").size();
+            assert!((drawn - egui::Vec2::splat(side)).length() < 0.01, "{label}: {drawn:?}");
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&h.app.prefs());
+            assert_eq!(restored.preferences.navigator_size, expected, "{label} persists across restart");
+        }
     }
 
     /// The navigator's menu sets the camera as it is now as the design's Home view, and Home goes

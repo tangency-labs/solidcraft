@@ -77,7 +77,7 @@ fn align_on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, mar
                     Ok(_) => {
                         close_panel(app);
                     }
-                    Err(error) => app.set_status(error, true),
+                    Err(error) => super::say_refused(app, "drawing.center_mark.align", &error),
                 }
                 return;
             }
@@ -150,6 +150,6 @@ fn rim_of_outline(app: &SolveApp, view: u64, outline: &Picked, point: Vec2) -> O
 fn mark(app: &mut SolveApp, view: u64, edge: &Picked) {
     let params = json!({"view": ids::encode(view), "edge": edge.edge(), "overshoot_mm": centre_style(app).extension_mm});
     if let Err(error) = app.run("drawing.center_mark.add", params) {
-        app.set_status(error, true);
+        super::say_refused(app, "drawing.center_mark.add", &error);
     }
 }

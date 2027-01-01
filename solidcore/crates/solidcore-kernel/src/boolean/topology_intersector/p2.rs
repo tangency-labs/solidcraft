@@ -145,7 +145,7 @@ use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::solution_array::{SolutionObject, SolutionType};
-use crate::geom::tol::{xsect_tol3d, xsect_tol_3d_from_zones};
+use crate::geom::tol::{coincidence_reach_3d, xsect_tol3d, xsect_tol_3d_from_zones};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p2::ResetOptions;
 use crate::intersect::point_class::{
@@ -170,7 +170,8 @@ use crate::EntityRef;
 
 use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
-    crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
+    crossing_inside_coincident_pair, missing_strip_edges, seam_strip_contacts, strip_contacts,
+    Matched,
 };
 use super::curved_strip::drop_strip_crossings;
 use super::duplicate_edge_run::{
@@ -186,6 +187,7 @@ use super::p1::{
     IntersectorBrep, TopologyIntersector,
 };
 use super::p3::IntersectorBrepP3;
+use super::seam_run::read_runs_on_seams;
 
 const OP_REGISTER: &str = "boolean::topology_intersector::p2::register_existing_ssi";
 const OP_SQUEEZE: &str = "boolean::topology_intersector::p2::check_for_squeeze_vertices";
@@ -1691,6 +1693,46 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 (&faces1, paired1, &mut boxes1),
                 (&faces2, paired2, &mut boxes2),
             ] {
+                // A missing trim needs one mutable scratch copy. Keep that case on
+                // the serial path and share only fully prepared faces across workers.
+                if !crate::beside::declines(k) {
+                    let jobs: Vec<_> = faces
+                        .iter()
+                        .zip(&paired)
+                        .enumerate()
+                        .filter_map(|(i, (&f, &paired))| {
+                            if !paired {
+                                return None;
+                            }
+                            let (body, EntityRef::Face(face)) = brep.topology_entity(f)? else {
+                                return None;
+                            };
+                            Some((i, body, face))
+                        })
+                        .collect();
+                    if jobs.len() >= 2
+                        && jobs.iter().all(|&(_, body, face)| {
+                            crate::topology::trimming_tools::face_uv_curves_present(body, face)
+                                .unwrap_or(false)
+                        })
+                    {
+                        if let Some(results) = crate::beside::work_beside(k, jobs.len(), |wk, i| {
+                            let &(_, body, face) = jobs
+                                .get(i)
+                                .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "missing face box job"))?;
+                            crate::query::face::p1::proved_bounding_box(wk, body, face, &mut None)
+                        }) {
+                            for ((i, _, _), (proved, counted)) in jobs.into_iter().zip(results) {
+                                k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
+                                k.work_counters.add_counted(&counted);
+                                if let (Some(b), Some(proved)) = (boxes.get_mut(i), proved?) {
+                                    *b = b.intersect(&proved).unwrap_or(proved);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let mut scratch = None;
                 for ((&f, paired), b) in faces.iter().zip(paired).zip(boxes.iter_mut()) {
                     k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
@@ -1771,6 +1813,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // proto topology of theirs yet), so that the contacts a rule declares from them are
         // known before the first of their proto vertices is made.
         let mut intersections = Vec::new();
+        // the pairs whose crossing lies inside a coincident pair of their faces
+        let mut dropped_crossings: Vec<(O, O)> = Vec::new();
         // Not upstream: each face's edge piece boxes and control net span boxes, made the
         // first time a pair asks (`chords_apart`, `spans_apart`).
         let mut edge_pieces: std::collections::BTreeMap<O, Option<EdgePieces>> =
@@ -1894,32 +1938,69 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         }
                     }
                 }
-                // Not upstream: two parallel planar faces that already share a pre-mated
+                // Not upstream: two parallel planar faces are one place within the coincidence
+                // rule (`coincidence_reach_3d`, the larger of their zone tolerances), whatever
+                // the shape of their edges. At `tol` alone, two discs farther apart than `tol`
+                // but within the rule were two faces here while their rims were one, and a union
+                // left two solids (tangency-labs/solidcraft#39797). Faces that share a pre-mated
                 // coincident line edge pair (`coincident_line_edges`) check plane coincidence at
-                // the same threshold that mated their edges, so parallel faces within
-                // `[tol, edge_tol]` imprint their remaining edges rather than disagreeing with
-                // their mated edges. Guarding on parallel normals keeps `Plane::coincidence_check`
-                // from widening its angular tolerance on tilted planar faces.
+                // the threshold that mated their edges, where that is larger, so they imprint
+                // their remaining edges rather than disagreeing with their mated edges. Guarding
+                // on parallel normals keeps `Plane::coincidence_check` from widening its angular
+                // tolerance on tilted planar faces.
                 let coinc_tol = match (
-                    coincident_face_pairs.get(&(f1, f2)).copied(),
                     brep.surface(surf1).and_then(plane_of),
                     brep.surface(surf2).and_then(plane_of),
                 ) {
-                    (Some(edge_tol), Some(p1), Some(p2))
-                        if edge_tol.is_finite()
-                            && p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO =>
-                    {
-                        max2(tol, edge_tol)
+                    (Some(p1), Some(p2)) if p1.1.cross(p2.1).length() <= crate::math::EFF_ZERO => {
+                        let size = [boxes1.get(ii), boxes2.get(jj)]
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|b| [b.min(), b.max()])
+                            .flat_map(|p| [p.x.abs(), p.y.abs(), p.z.abs()])
+                            .fold(0.0, max2);
+                        let one_place = coincidence_reach_3d(
+                            k,
+                            object_zone_tol_3d(k, brep, Some(f1))?,
+                            object_zone_tol_3d(k, brep, Some(f2))?,
+                            size,
+                        );
+                        let mated = coincident_face_pairs.get(&(f1, f2)).copied();
+                        [Some(one_place), mated]
+                            .into_iter()
+                            .flatten()
+                            .filter(|t| t.is_finite())
+                            .fold(tol, max2)
                     }
                     _ => tol,
                 };
-                let (are_coincident, _coincident_distance) =
+                let (mut are_coincident, _coincident_distance) =
                     surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
+                // Not upstream (#36787): the check above compares whole surfaces, and two round
+                // walls whose axes lean apart by a hair part beyond the tolerance far from
+                // where the faces meet. The faces meet only where both their boxes reach: walls
+                // that are one within the tolerance there are a coincident pair, and the
+                // crossing the surfaces have in that band is no event (docs/booleans.md §5).
+                if !are_coincident && !k.caches.leaning_walls_apart.get() {
+                    if let (Some(box1), Some(box2), Some(t1), Some(t2), Some(s1), Some(s2)) = (
+                        boxes1.get(ii),
+                        boxes2.get(jj),
+                        ProtoBrep::topology_tolerance(&*brep, f1),
+                        ProtoBrep::topology_tolerance(&*brep, f2),
+                        brep.surface(surf1),
+                        brep.surface(surf2),
+                    ) {
+                        let reach = xsect_tol_3d_from_zones(k, t1, t2);
+                        are_coincident =
+                            crate::query::face::p1::walls_are_one(s1, s2, reach, box1, box2);
+                    }
+                }
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,
                 // no edge definition and no vertex definitions for it
                 if !are_coincident && crossing_inside_coincident_pair(k, brep, f1, f2)? {
+                    dropped_crossings.push((f1, f2));
                     continue;
                 }
 
@@ -2017,11 +2098,30 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // unsupported by E's other faces Z or any other event at its free end, is no edge.
         drop_grazing_edge_spurs(k, brep, &mut intersections)?;
 
+        // Not upstream (tangency-labs/solidcraft#43110): the edges of a strip whose crossing was
+        // dropped above, where the curves of the faces beside it stop short of them (module docs
+        // of `coincident_strip`).
+        deleted.extend(missing_strip_edges(
+            k,
+            brep,
+            &dropped_crossings,
+            Matched {
+                corners: &self.vertices_on_edges,
+                edges: &self.coincident_line_edges,
+            },
+            &mut intersections,
+            approx_tol,
+        )?);
+
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
         let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
         // (#19680) and those of the strips between a curve and a seam beside it
-        contacts.extend(seam_strip_contacts(k, &*brep, &intersections)?);
+        let (seam_contacts, seam_runs) = seam_strip_contacts(k, &*brep, &intersections)?;
+        contacts.extend(seam_contacts);
+        // (tangency-labs/solidcraft#41283) and a curve as near a seam as an edge may be is on it
+        // (module docs of `seam_run`)
+        read_runs_on_seams(k, &*brep, &mut intersections, &seam_runs)?;
         self.proto_topo_mgr
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?
@@ -2465,10 +2565,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             return Ok(false);
         }
         let within = |p: (f64, f64)| p.0 <= p.1;
-        if (within(ac) && within(bd)) || (within(ad) && within(bc)) {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!((within(ac) && within(bd)) || (within(ad) && within(bc))))
     }
 
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the

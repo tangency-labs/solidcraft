@@ -1,41 +1,15 @@
 //! Align's optional oriented pair. The two extra picks only set U, so a complete
 //! frame from a component or datum needs no more clicks than ordinary Align.
-use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, construct_ref, json, pt, sels};
+use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, json, sels};
 use crate::dialogs_assembly as assembly;
-use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, OCCURRENCES, SKETCH_LINES, SelInput};
+use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, JOINT_ORIGINS, OCCURRENCES, SKETCH_LINES, SelInput};
 use crate::viewport::Proj;
 use cad_geom::vec_geom::Vec2Geom as _;
+use solidcraft_engine::doc::{IDENTITY, mat_mul};
 use solidcraft_theme::Tokens;
 
 pub(crate) fn enabled(d: &Dialog) -> bool {
     d.extra.contains_key("match_axes")
-}
-
-/// The Browser can supply a complete frame in either primary pick slot.
-pub(crate) fn picking(d: &Dialog) -> bool {
-    matches!(&d.kind, Kind::Align { .. }) && matches!(d.active, 1 | 2) && enabled(d)
-}
-
-/// Keep the ownership of a Browser pick until after the moving paths
-/// have been determined. Converting a frame to world coordinates loses it.
-pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
-    let s = &app.session;
-    match pick {
-        Sel::Occurrence { path } => Some(path.clone()),
-        Sel::JointOrigin { name } => {
-            let origin = s.joint_origin_for_alignment(&json!(name)).ok()?;
-            let mut path = s.doc.occurrence_path(origin.occurrence)?;
-            path.extend(origin.inside);
-            Some(path)
-        }
-        Sel::ConstructionPoint { name, feature: None } | Sel::Axis { name, feature: None } | Sel::Plane { name, feature: None } => {
-            solidcraft_engine::origins::datum(name).map(|d| d.path)
-        }
-        Sel::ConstructionPoint { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::Plane { feature: Some(id), .. } => {
-            Some(s.feature_path(s.doc.feature(*id)?.component))
-        }
-        _ => None,
-    }
 }
 
 pub(crate) fn axes(d: &Dialog) -> [bool; 6] {
@@ -53,48 +27,26 @@ pub(crate) fn configure(d: &mut Dialog, on: bool) {
         d.active = d.active.min(2);
         d.extra.remove("match_axes");
     }
+    // The kinds only an oriented side takes. Bodies follow a frame on their own component, so
+    // they take no component.
+    let components = matches!(d.kind, Kind::Align { components: true, .. });
+    let oriented = AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | if components { OCCURRENCES } else { 0 };
     for i in d.inputs.iter_mut().skip(1).take(2) {
-        i.accept &= !(OCCURRENCES | AXES | CONSTRUCTION_POINTS);
-        if on {
-            i.accept |= AXES | CONSTRUCTION_POINTS;
-            if matches!(d.kind, Kind::Align { components: true, .. }) {
-                i.accept |= OCCURRENCES;
-            }
+        let plain = i.accept & !(AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | OCCURRENCES);
+        if on != i.is_frame() {
+            let side = if on { SelInput::frame(i.label) } else { SelInput::new(i.label, plain, false) };
+            *i = SelInput { items: std::mem::take(&mut i.items), from_face: std::mem::take(&mut i.from_face), ..side };
         }
+        i.accept = if on { plain | oriented } else { plain };
     }
 }
 
-fn placement(m: Mat) -> Value {
-    let v = |[x, y, z, _]: [f64; 4]| [x, y, z];
-    json!({"occurrence":0,"frame":{"origin":v(m[3]),"x":v(m[0]),"z":v(m[2])}})
-}
-
+/// One side's frame, with the direction its own U pick gives it.
 fn reference(app: &SolveApp, d: &Dialog, i: usize) -> Result<Value, String> {
     let s = &app.session;
-    let pick = sels(d, i).first().ok_or(tr!("align.frame_pick"))?;
-    let placed = |path: &[u64]| s.occurrence_placement(path).map(|p| placement(p.world)).map_err(|e| e.to_string());
-    let mut origin = match pick {
-        Sel::Occurrence { path } => placed(path)?,
-        Sel::JointOrigin { name } => json!(name),
-        Sel::ConstructionPoint { name, .. } if s.origin_point(name).is_some() => {
-            let (path, _) = solidcraft_engine::origins::item(name).ok_or(tr!("align.frame_pick"))?;
-            placed(&path)?
-        }
-        Sel::Vertex { body, point } if body.is_empty() => json!({"occurrence":0,"frame":{"origin":pt(*point),"x":[1,0,0],"z":[0,0,1]}}),
-        Sel::SketchPoint { .. } | Sel::SketchCurve { .. } => construct_ref(app, pick)?,
-        // Let the exact joint resolver decide the edge's middle or circle center.
-        Sel::Edge { body, index, point } => {
-            let path = assembly::placement_of_body(s, body).ok_or(tr!("align.frame_pick"))?;
-            let key = if super::is_circle(s, body, *index) { "circle" } else { "edge" };
-            let mut value = json!({"occurrence":path.last().copied().unwrap_or(0)});
-            value[key] = pt(*point);
-            if !path.is_empty() {
-                value["path"] = json!(path);
-            }
-            value
-        }
-        _ => assembly::snap_in(app, d.inputs.get(i).ok_or(tr!("align.frame_pick"))?, pick).ok_or(tr!("align.frame_pick"))?.param,
-    };
+    let input = d.inputs.get(i).ok_or(tr!("align.frame_pick"))?;
+    let pick = input.items.first().ok_or(tr!("align.frame_pick"))?;
+    let mut origin = crate::pick_frame::reference(app, input, pick)?;
     if let Some(extra) = sels(d, i + 2).first() {
         if !["face", "circle", "plane", "axis"].iter().any(|k| origin.get(k).is_some()) {
             return Err(tr!("align.u_tip").into());
@@ -138,6 +90,14 @@ pub(crate) struct Picks {
     components: bool,
 }
 
+impl Picks {
+    /// Whether both have the same From on the same moved parts. The U edges may differ: they turn
+    /// the frame on the part, not the part under it.
+    fn same_part(&self, other: &Picks) -> bool {
+        self.revision == other.revision && self.refs[0] == other.refs[0] && self.moved == other.moved && self.components == other.components
+    }
+}
+
 fn picks(app: &SolveApp, d: &Dialog) -> Picks {
     let s = &app.session;
     Picks {
@@ -173,22 +133,70 @@ fn triads(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> [Option<Mat>; 2] {
     frames
 }
 
+/// The move the preview shows the From frame's part at, which its arrows go along with. `None`
+/// where the part is shown moved but its move is not known: the arrows are left out then, rather
+/// than drawn on nothing.
+fn from_move(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    let replaced = app.preview.effective_replaced();
+    match sels(d, 1).first() {
+        _ if replaced.is_empty() => Some(IDENTITY),
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if replaced.contains(body) => {
+            app.preview.align_body_at(body)
+        }
+        // A frame on no moved body (an origin, a joint origin) is what the parts move by.
+        _ if app.preview.shown_align_picks().is_some_and(|shown| shown.same_part(&picks(app, d))) => app.preview.align_all_at(),
+        _ => Some(IDENTITY),
+    }
+}
+
+/// The From and To frames where they are drawn, and which of the two carries the marks of the
+/// fixed directions: From, or To where From is left out.
+pub(crate) fn shown_frames(app: &SolveApp, d: &Dialog, ctx: &egui::Context) -> ([Option<Mat>; 2], usize) {
+    let [from, to] = triads(app, d, ctx);
+    let moved = from.and_then(|from| Some(mat_mul(&from_move(app, d)?, &from)));
+    let marked = usize::from(from.is_some() && moved.is_none());
+    ([moved, to], marked)
+}
+
+/// Where the letter of an arrow that ends at `end` along `dir` goes: past the letters in `taken`
+/// that are in its way, as after a turn, where arrows of different directions end together.
+fn letter_place(end: egui::Pos2, dir: egui::Vec2, taken: &[egui::Rect]) -> egui::Rect {
+    // The places are far enough apart that a letter covers no more than two of them, so of
+    // two for each letter and one more, one is free.
+    let place = |step: usize| egui::Rect::from_center_size(end + dir * (12. + 26. * step as f32), egui::Vec2::splat(18.));
+    let last = 2 * taken.len();
+    (0..last).map(place).find(|p| !taken.iter().any(|t| t.intersects(*p))).unwrap_or_else(|| place(last))
+}
+
 pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &Dialog) {
     let t = Tokens::get();
     let allowed = axes(d);
     let len = app.cam.half_height() * 0.16;
     let vec = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
-    for (side, m) in triads(app, d, painter.ctx()).into_iter().enumerate() {
+    let (frames, marked) = shown_frames(app, d, painter.ctx());
+    // Whether frames `a` and `b` agree in their origins and the directions `ways`.
+    let agree = |a: &Mat, b: &Mat, ways: &[usize]| {
+        let mut m = *b;
+        ways.iter().chain(&[3]).for_each(|&i| m[i] = a[i]);
+        super::near_pose(&m, b)
+    };
+    let mut labels: Vec<egui::Rect> = Vec::new();
+    for (side, m) in frames.into_iter().enumerate() {
         let Some(m) = m else { continue };
+        // A To arrow on the From arrow of the same direction is drawn once, with From's marks.
+        let from = frames[0].filter(|from| side == 1 && agree(from, &m, &[]));
         let at = vec(m[3]);
         let Some(start) = proj.to_screen(at) else { continue };
         for (i, (label, color)) in [("U", t.axis_x), ("V", t.axis_y), ("W", t.axis_z)].into_iter().enumerate() {
+            if from.is_some_and(|from| agree(&from, &m, &[i])) {
+                continue;
+            }
             let Some(end) = proj.to_screen(at + vec(m[i]) * len) else { continue };
             let delta = end - start;
             if delta.length() < 3.0 {
                 continue;
             }
-            if side == 0 && !allowed[i] {
+            if side == marked && !allowed[i] {
                 painter.line_segment([start, end], egui::Stroke::new(1.5, color));
                 painter.rect_filled(egui::Rect::from_center_size(end, egui::Vec2::splat(6.0)), 1.0, color);
             } else {
@@ -196,14 +204,20 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &
                 painter.arrow(start, delta, egui::Stroke::new(2.0, color));
             }
             if let Some(dir) = cad_values::Vec2::new(delta.x.into(), delta.y.into()).unit_above(14.) {
-                let center = end + egui::vec2(dir.x as f32, dir.y as f32) * 12.;
+                let dir = egui::vec2(dir.x as f32, dir.y as f32);
+                let place = letter_place(end, dir, &labels);
+                let center = place.center();
+                labels.push(place);
                 painter.circle_filled(center, 9., t.panel);
                 painter.circle_stroke(center, 9., egui::Stroke::new(1.5, color));
                 painter.text(center, egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(t.font_small), t.text);
             }
-            if side == 0 && !allowed[i + 3] {
+            if side == marked && !allowed[i + 3] {
                 painter.circle_stroke(start + delta * 0.55, 3.5, egui::Stroke::new(1.75, color));
             }
+        }
+        if from.is_some() {
+            continue;
         }
         painter.circle_filled(start, 4., t.icons.marker_halo);
         painter.circle_stroke(start, 4., egui::Stroke::new(2., if side == 0 { t.accent } else { t.text }));

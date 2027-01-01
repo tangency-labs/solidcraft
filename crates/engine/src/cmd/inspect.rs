@@ -14,8 +14,9 @@ use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::appearance::{IdentificationColorParams, IdentificationColorResult};
 use crate::schema::inspect::{
-    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
-    DocumentBodies, GeometryDefect, HistoryStep, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsReply, ClassifyPointsResult, DistanceToBodyParams,
+    DistanceToBodyResult, DocumentBodies, GeometryDefect, HistoryStep, MEASURE_BODY_AND_BODIES, MEASURE_ITEMS_NO_PAGING, TimelineDetail,
+    TimelineFolder, TimelineRow, measure_body_not_a_name, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -23,10 +24,11 @@ use crate::schema::inspect::{
     DocumentBody, DocumentBodyDetail, DocumentInspectParams, DocumentInspectResult, DocumentParam, DocumentRevisionParams, DocumentSketch, FaceCone,
     FaceCylinder, FaceKernelInfo, FaceKernelInfoParams, FaceSphere, FaceTorus, KernelBlendKind, KernelCounts, KernelCurveKind, KernelEdgeCurves,
     KernelFaceKind, KernelFeatureTime, KernelSplineNet, ListedMaterial, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
-    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, ModelBodyFeatures, ModelEdge, ModelEdges,
-    ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointFixedBy, RevisionResult, SketchConstraint, SketchCurve,
-    SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire, SplineTangentHandle, SurfaceType, SurfaceTypesParams,
-    SurfaceTypesResult, TimelineEntry, TimelineSummary, WireArcInfo, WireControlInfo,
+    MaterialListResult, MeasureParams, MeasureResult, MeasureTotal, Measured, MeasuredBodies, MeasuredBody, MeasuredSummary, ModelBodyFeatures,
+    ModelEdge, ModelEdges, ModelFace, ModelFaces, ModelThread, ModelThreads, ModelThreadsParams, PointClassRow, PointClassesResult, PointFixedBy,
+    ProfilePiece, RevisionResult, SketchConstraint, SketchCurve, SketchInspectParams, SketchInspected, SketchPoint, SketchProfile, SketchWire,
+    SplineTangentHandle, SummaryBody, SummaryBodyFailure, SummaryBodyFigures, SummaryBodyOutcome, SummaryTotal, SurfaceCurvature, SurfaceType,
+    SurfaceTypesParams, SurfaceTypesResult, SurfaceValue, TimelineEntry, TimelineSummary, ValueAtParams, ValueAtResult, WireArcInfo, WireControlInfo,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -34,6 +36,7 @@ use crate::{EngineError, Result, Session};
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
 const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const IDENTIFICATION_COLOR_CONTRACT: TypedContract<IdentificationColorParams> = TypedContract::new();
+const VALUE_AT_CONTRACT: TypedContract<ValueAtParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -63,13 +66,16 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("inspect")
         .noundo().read_only()
         .contract(&CLASSIFY_POINTS_CONTRACT)
-        .output(output_schema_for::<ClassifyPointsResult>)
+        .output(output_schema_for::<ClassifyPointsReply>)
         .params(
-            "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
+            "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face; classes_only?: true gives the class of each point \
+             alone (not with face) → results in input order: \
              {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
              In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
              At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
-             otherwise the first containing face in model.faces order. Mesh bodies refused",
+             otherwise the first containing face in model.faces order. With classes_only there is no face and no normal, so the tip of a cone, \
+             which has no single normal and is refused otherwise, is on; class can then be undecided, where the kernel cannot tell a region's \
+             material. Mesh bodies refused",
         ),
     CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
         .icon("inspect")
@@ -80,6 +86,22 @@ pub static COMMANDS: &[CommandSpec] = &[
             "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
              {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
              closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
+        ),
+    CommandSpec::new("inspect.value_at", "Value at Point", crate::checked!("inspect.value_at", value_at))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&VALUE_AT_CONTRACT)
+        .output(output_schema_for::<ValueAtResult>)
+        .params(
+            "body: name; at: [x,y,z] a world-space point on the body in mm (it may lie on the display mesh: it is moved to the nearest \
+             point of the exact faces; one farther off than 1 mm, or than 0.3 % of a large body's size, is refused); values: [draft, curvature, thickness, overhang] \
+             (at least one); pull?: X, Y, Z or [x,y,z] direction for draft (default +Z); thickness: method? (ray or ball), edge_margin? (length); \
+             overhang: direction? (build axis), angle?, angle_tolerance_deg? (0…90). Defaults from the active analysis or ray, 0, +Z, 45, 0 \
+             → face (model.faces index), at (the point on the exact \
+             face), normal (outward), draft_deg? (90° less the angle between normal and pull: positive where the face looks along the pull), \
+             curvature? {max_per_mm, min_per_mm (positive round the material), min_radius_mm (null: flat)}, thickness_mm?, overhang_deg? (positive downward), \
+             overhang? (past the limit and off the plate), on_build_plate?, exact, note? (why a value asked for \
+             is left out: the tip of a cone has no normal). Mesh bodies refused",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -110,13 +132,14 @@ pub static COMMANDS: &[CommandSpec] = &[
              B-spline, NURBS), in the component colours' palette, without changing appearances",
         ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
+        .for_viewing()
         .at("SOLID", "INSPECT")
         .icon("measure")
         .key("I")
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all), or body?: name for one; within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); summary?: bool (per body only name, volume_mm3, bbox, faces and closed, plus total.volume_mm3 and total.bbox); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.bbox is the union of measured body boxes in the page (omitted when none); total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; area_moments of a flat face {centroid, x_axis, y_axis, ixx_mm4, iyy_mm4, ixy_mm4} about its centroid, with a straight edge along the face as the second item the X axis runs along that edge; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders, diameter and radius of a flat face bounded by one circle; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; part_offsets for two faces on one placed part (path, name and signed delta, max_delta or center_delta in its axes, mm); three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -169,14 +192,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&BODY_LIST_CONTRACT)
         .output(output_schema_for::<ModelEdges>)
-        .params("body: name"),
+        .params("body: name, at?: feature id|name (the body as it was right after that feature, without moving the history marker; not past the marker)"),
     CommandSpec::new("model.faces", "List Faces", crate::checked!("model.faces", model_faces))
         .icon("inspect")
         .noundo().read_only()
         .contract(&BODY_LIST_CONTRACT)
         .output(output_schema_for::<ModelFaces>)
         .params(
-        "body: name → per face: index, name (what face.delete, sheet.convert `face`, solid.shell … take in place of a point), exact, area, centroid (not always on the face), \
+        "body: name, at?: feature id|name (as model.edges' at) → per face: index, name (what face.delete, sheet.convert `face`, solid.shell … take in place of a point), exact, area, centroid (not always on the face), \
          plane_normal, point (a point on the face that picks it), cylinder? ({origin, axis, radius} of a cylindrical face), \
          surface_type (plane|cylinder|cone|sphere|torus|spline|other), cone? ({apex, axis, half_angle_deg}), sphere? ({center, radius}), \
          torus? ({center, axis, major, minor})",
@@ -221,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
              entry?: a library appearance entry's id (library.entry.list), in place of the look keys: its look, copied with its receipt (library.entry.status); \
-             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
+             name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (all three required; requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. emissive?: {color, strength: 0 (off) to 10000} (requires color/appearance): the glow of a lit surface such as an LED, saved with the look and written to GLB; the views do not draw it yet; left out, the look has no glow. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
         .contract(&COPY_CONTRACT).output(crate::schema::output_schema_for::<AppearanceCopyResult>)
@@ -409,11 +432,22 @@ pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &
     let definitions = s.model.state();
     let placements = s.doc.placements();
     let names = |f: &solidcraft_doc::Feature| {
-        f.body_names.iter().any(|own| {
+        f.body_names.iter().chain(&f.kept_names).chain(&f.split_names).any(|own| {
             own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
         })
     };
     s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
+}
+
+/// The bodies `inspect.measure` is asked for: `bodies`, or `body` for one, as the MCP `measure`
+/// tool names it. None named means every body.
+fn measured_names(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    match p.get("body") {
+        None | Some(Value::Null) => string_list(cmd, p, "bodies"),
+        Some(_) if p.get("bodies").is_some_and(|v| !v.is_null()) => Err(bad(cmd, MEASURE_BODY_AND_BODIES)),
+        Some(Value::String(name)) => Ok(vec![name.clone()]),
+        Some(v) => Err(bad(cmd, measure_body_not_a_name(v))),
+    }
 }
 
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
@@ -425,12 +459,12 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         if ["count_only", "limit", "offset"].iter().any(|k| p.get(k).is_some()) {
             return Err(bad(cmd, MEASURE_ITEMS_NO_PAGING));
         }
-        return super::measure_sel::measure_items(s, items);
+        return super::measure_sel::measure_selections(s, items);
     }
     let region = measure_region(p, cmd)?;
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
     let offset = read_offset(p.get("offset")).map_err(|e| bad(cmd, e))?;
-    let want = string_list(cmd, p, "bodies")?;
+    let want = measured_names(p, cmd)?;
     // The world has the bodies of the placements the walk reaches: in a design placing more than
     // it walks (#34440), all of them, or all within a box, are not every body the design has.
     // Said, so that the count and totals are not taken for the whole design's. Bodies named one
@@ -510,7 +544,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
             // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
-            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
+            // A body given a mass weighs that.
+            b.mass_g = Some(if s.doc.adds_mass(source) { s.doc.body_mass(source).map_or(v * rho / 1000.0, |kg| kg * 1000.0) } else { 0.0 });
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);
@@ -531,19 +566,67 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         BodyOutcome::Measured(f) => (counted(Some(f.faces)), counted(Some(f.edges)), counted(Some(f.vertices))),
         BodyOutcome::Failed(x) => (counted(x.faces), counted(x.edges), counted(x.vertices)),
     };
+    let mut total_bbox: Option<BoundingBox> = None;
+    for b in &bodies {
+        if let Some(f) = figures(b)
+            && f.bbox.min.iter().all(|v| v.is_finite())
+            && f.bbox.max.iter().all(|v| v.is_finite())
+        {
+            match &mut total_bbox {
+                Some(acc) => {
+                    for i in 0..3 {
+                        acc.min[i] = acc.min[i].min(f.bbox.min[i]);
+                        acc.max[i] = acc.max[i].max(f.bbox.max[i]);
+                    }
+                }
+                None => total_bbox = Some(f.bbox.clone()),
+            }
+        }
+    }
+    let total_volume = bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0;
+    let is_summary = bool_(p, "summary").unwrap_or(false);
+    // A body with no figures is in none of the totals above, and is not an open body either:
+    // say which it is and why, rather than leave it out unseen.
+    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies, is_summary);
+    let warnings: Vec<String> = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
+    if is_summary {
+        let summary_bodies = bodies
+            .into_iter()
+            .map(|b| {
+                let outcome = match b.measurement.outcome {
+                    BodyOutcome::Measured(f) => {
+                        SummaryBodyOutcome::Measured(SummaryBodyFigures { closed: f.closed, volume_mm3: f.volume_mm3, bbox: f.bbox, faces: f.faces })
+                    }
+                    BodyOutcome::Failed(x) => SummaryBodyOutcome::Failed(SummaryBodyFailure { error: x.error }),
+                };
+                SummaryBody { name: b.measurement.name, outcome }
+            })
+            .collect();
+        return typed_reply(
+            cmd,
+            MeasureResult {
+                measured: Measured::Summary(MeasuredSummary {
+                    body_count: total_bodies,
+                    bodies: summary_bodies,
+                    offset: page_offset,
+                    truncated,
+                    total: SummaryTotal { volume_mm3: total_volume, bbox: total_bbox },
+                    warnings,
+                }),
+                param_warnings: Vec::new(),
+            },
+        );
+    }
     let total = MeasureTotal {
         open_bodies_skipped: bodies.iter().filter(|b| figures(b).is_some_and(|f| !f.closed)).count(),
-        volume_mm3: bodies.iter().filter_map(|b| b.measurement.volume()).sum::<f64>() + 0.0,
+        volume_mm3: total_volume,
         area_mm2: bodies.iter().filter_map(|b| figures(b)).map(|f| f.area_mm2).filter(|a| a.is_finite()).sum::<f64>() + 0.0,
         mass_g: bodies.iter().filter_map(|b| b.mass_g).filter(|m| m.is_finite()).sum::<f64>() + 0.0,
         faces: bodies.iter().filter_map(|b| faces(b).0).sum(),
         edges: bodies.iter().filter_map(|b| faces(b).1).sum(),
         vertices: bodies.iter().filter_map(|b| faces(b).2).sum(),
+        bbox: total_bbox,
     };
-    // A body with no figures is in none of the totals above, and is not an open body either:
-    // say which it is and why, rather than leave it out unseen.
-    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
-    let warnings = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
     typed_reply(
         cmd,
         MeasureResult {
@@ -574,7 +657,7 @@ fn placements_left_out() -> String {
 /// The bodies of a measure reply that have no figures at all, each with why, and the warning that
 /// says they are left out of the totals. Both empty when every body measured, so such a reply is
 /// unchanged.
-fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::UnmeasuredBody>, Vec<String>) {
+fn unmeasured_report(bodies: &[MeasuredBody], is_summary: bool) -> (Vec<crate::schema::inspect::UnmeasuredBody>, Vec<String>) {
     let unmeasured: Vec<crate::schema::inspect::UnmeasuredBody> = bodies
         .iter()
         .filter_map(|b| match &b.measurement.outcome {
@@ -589,12 +672,9 @@ fn unmeasured_report(bodies: &[MeasuredBody]) -> (Vec<crate::schema::inspect::Un
         return (unmeasured, Vec::new());
     }
     let names: Vec<&str> = unmeasured.iter().map(|u| u.body.as_str()).collect();
-    let warning = format!(
-        "{} of {} bodies could not be measured and are left out of the totals: {} (see unmeasured_bodies for why)",
-        unmeasured.len(),
-        bodies.len(),
-        names.join(", ")
-    );
+    let suffix = if is_summary { "" } else { " (see unmeasured_bodies for why)" };
+    let warning =
+        format!("{} of {} bodies could not be measured and are left out of the totals: {}{suffix}", unmeasured.len(), bodies.len(), names.join(", "));
     (unmeasured, vec![warning])
 }
 
@@ -708,6 +788,12 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             }
         })
         .collect();
+    let piece_reply = |piece: solidcraft_sketch::ProfilePiece| ProfilePiece {
+        curve: piece.curve,
+        start: at2(piece.start),
+        end: at2(piece.end),
+        params: piece.params,
+    };
     let profiles: Vec<SketchProfile> = ss
         .profiles
         .iter()
@@ -720,23 +806,28 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
             centroid_sketch: at2(p.centroid),
             curves: solidcraft_sketch::distinct_curves(&p.outer_curves),
             holes: p.hole_curves.iter().map(|h| solidcraft_sketch::distinct_curves(h)).collect(),
+            outer_pieces: p.outer_pieces(sk).unwrap_or_default().into_iter().map(piece_reply).collect(),
+            hole_pieces: p.hole_pieces(sk).unwrap_or_default().into_iter().map(|h| h.into_iter().map(piece_reply).collect()).collect(),
         })
         .collect();
     // Planar loops the 3D sketch curves close in planes of their own (#741): the plane is given
     // as an origin and a unit normal, and the centroid is in the same frame as the sketch plane.
+    // Then the closed loops that lie in no plane (#34059), which only a Patch fills: no plane,
+    // area or centroid, `planar: false`.
     let profiles_3d: Vec<Value> = ss
-        .profiles_3d
+        .closed_3d_loops()
         .iter()
         .enumerate()
-        .map(|(i, p)| {
-            json!({
+        .map(|(i, l)| match l {
+            solidcraft_sketch::ClosedLoop3D::Planar(p) => json!({
                 "index": i,
                 "area_mm2": p.area,
                 "plane": { "origin": p.plane.origin, "normal": p.plane.normal() },
                 "centroid": p.centroid,
                 "curves": p.outer_curves,
                 "holes": p.hole_curves,
-            })
+            }),
+            solidcraft_sketch::ClosedLoop3D::Spatial(l) => json!({ "index": i, "planar": false, "curves": l.curves, "holes": [] }),
         })
         .collect();
     let wires = sk
@@ -911,7 +1002,11 @@ impl Session {
 /// `doc.info`: in a plugin run, the design the run started on as it was before the run
 /// (`AppState::caller_design`); a design the run opened itself, or any other session, answers for itself.
 fn design_file_info(s: &mut Session, _p: &Value) -> Result<Value> {
-    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| s.doc_info());
+    let info = s.plugin_state.caller_design.clone().filter(|c| c.document_id == s.document_id).unwrap_or_else(|| {
+        // Read-only only because of its file: say what the file says now (#42728).
+        s.recheck_read_only();
+        s.doc_info()
+    });
     reply("doc.info", info)
 }
 
@@ -971,7 +1066,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(|r| r.info_note(&s.doc));
-                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
+                let notice = super::features::kept_separate_notice(s, f.id);
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -1132,9 +1227,36 @@ fn body_of<'a>(st: &'a solidcraft_doc::ModelState, p: &Value, cmd: &str) -> Resu
     st.body(n).ok_or_else(|| bad(cmd, format!("no body `{n}`")))
 }
 
+/// The model `model.edges` and `model.faces` list a body of: the one at the history marker, or
+/// with `at` the one the history holds right after that feature. A body missing there is refused
+/// with the feature's name.
+fn listed_body<'a>(s: &Session, st: &'a mut Option<Arc<solidcraft_doc::ModelState>>, p: &Value, cmd: &str) -> Result<&'a solidcraft_doc::ModelBody> {
+    let at = match p.get("at") {
+        None | Some(Value::Null) => None,
+        Some(v @ (Value::Number(_) | Value::String(_))) => Some(v),
+        Some(_) => return Err(bad(cmd, "`at` must be a feature id or name")),
+    };
+    let Some(at) = at else {
+        return body_of(st.insert(s.world_state()?), p, cmd);
+    };
+    let id = super::edit::feature_id(s, Some(at), cmd)?;
+    let index = s.doc.feature_index(id).ok_or_else(|| bad(cmd, format!("no feature `{at}`")))?;
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    if s.doc.marker.is_some_and(|m| index >= m) {
+        return Err(bad(cmd, format!("{name} is past the history marker, so the history holds no model after it; roll the history forward past it")));
+    }
+    // A feature that was not built (suppressed) leaves the model of the last one before it.
+    let held = s.doc.features.get(..=index).unwrap_or_default().iter().rev().find_map(|f| s.model.result(f.id).filter(|r| !r.skipped));
+    let held = held.map(|r| r.state.clone()).unwrap_or_default();
+    let placed =
+        if s.doc.occurrences.is_empty() { held } else { Arc::new(solidcraft_doc::world_state(&s.doc, &held).map_err(|e| bad(cmd, e.to_string()))?) };
+    let n = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?;
+    st.insert(placed).body(n).ok_or_else(|| bad(cmd, format!("no body `{n}` after {name}")))
+}
+
 fn model_edges(s: &mut Session, p: &Value) -> Result<Value> {
-    let st = s.world_state()?;
-    let b = body_of(&st, p, "model.edges")?;
+    let mut st = None;
+    let b = listed_body(s, &mut st, p, "model.edges")?;
     let edges = edge_rows(b)?;
     reply("model.edges", ModelEdges { body: b.name.clone(), edges, param_warnings: Vec::new() })
 }
@@ -1176,6 +1298,19 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     if b.body.is_mesh() {
         return Err(bad(cmd, "point classification requires an exact body; mesh bodies are not supported"));
     }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let refusal = |e| match e {
+        solidcraft_kernel::KernelError::Invalid(message) => bad(cmd, message),
+        e => e.into(),
+    };
+    if args.classes_only {
+        if args.face.is_some() {
+            return Err(bad(cmd, "`face` picks the face of the normal, and `classes_only` gives none: leave one of them out"));
+        }
+        let found = b.body.locate_points(&points).map_err(refusal)?;
+        let results = found.into_iter().map(|location| PointClassRow { class: location.into() }).collect();
+        return reply(cmd, PointClassesResult { body: b.name.clone(), classes_only: true, results, param_warnings: Vec::new() });
+    }
     let names = solidcraft_doc::naming::face_names(b);
     let selected = match args.face {
         Some(FaceRef::Name(name)) => {
@@ -1185,11 +1320,7 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
         Some(FaceRef::Point(point)) => Some(PointNormalFace::Point(point.into())),
         None => None,
     };
-    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
-    let classes = b.body.classify_points_with_normals(&points, selected).map_err(|e| match e {
-        solidcraft_kernel::KernelError::Invalid(message) => bad(cmd, message),
-        e => e.into(),
-    })?;
+    let classes = b.body.classify_points_with_normals(&points, selected).map_err(refusal)?;
     let results = classes
         .into_iter()
         .map(|class| match class {
@@ -1248,9 +1379,131 @@ fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
-fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
+/// How far from a body's faces a point is still read as one on them, at least (mm).
+const VALUE_REACH: f64 = 1.0;
+
+/// `inspect.value_at`: requested measurements at one point, from the
+/// exact face nearest it.
+fn value_at(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::surface_analysis::{edge_margin_mm, overhang_settings, thickness_at};
+    use solidcraft_doc::display_quality::DisplayQuality;
+    use solidcraft_feature_fabrication::overhang::read_point;
+    use solidcraft_kernel::{KernelError, Members, angle_between_deg, point_closest};
+
+    let cmd = "inspect.value_at";
+    let args: ValueAtParams = crate::schema::read(cmd, p)?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    if args.values.is_empty() {
+        return Err(bad(cmd, "`values` must name at least one of draft, curvature, thickness or overhang"));
+    }
+    let (method, margin) = s.thickness_settings();
+    let edge_margin = edge_margin_mm(s, p, cmd, margin)?;
+    let (direction, angle, tolerance) = match s.analysis {
+        Some(crate::SurfaceAnalysis::Overhang { direction, angle, angle_tolerance_deg }) => {
+            (Some(crate::schema::AxisDir(direction)), Some(angle), Some(angle_tolerance_deg))
+        }
+        _ => (None, None, None),
+    };
+    let settings = overhang_settings(cmd, args.direction.or(direction), args.angle.or(angle), args.angle_tolerance_deg.or(tolerance))?;
     let st = s.world_state()?;
-    let b = body_of(&st, p, "model.faces")?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() {
+        return Err(bad(cmd, format!("`{}` is a mesh body: it has no exact faces to read a value from", b.name)));
+    }
+    let unread = || bad(cmd, format!("could not find the exact face of `{}` nearest the point", b.name));
+    // A point of the display mesh lies within the mesh's chord of its face, at any display quality.
+    let reach = DisplayQuality::Coarse.chord(body.size()).max(VALUE_REACH);
+    let far = |distance: String| bad(cmd, format!("the point is {distance} mm from `{}`; give a point on it, at most {reach:.3} mm off", b.name));
+    let Some((_, face)) = body.nearest_face(args.at.0) else {
+        // The nearest face is looked for within 100 times the body's size: past it, its box tells.
+        let gap = body.exact_bounds()?.distance_to(args.at.0);
+        return Err(if gap > reach { far(format!("at least {gap:.0}")) } else { unread() });
+    };
+    let hit = point_closest(args.at.0, body, Members::Faces(&[face]))?;
+    let hit = hit.filter(|hit| hit.to.is_finite() && hit.distance.is_finite()).ok_or_else(unread)?;
+    if hit.distance > reach {
+        return Err(far(format!("{:.3}", hit.distance)));
+    }
+    // Where the face has no direction (the tip of a cone) the kernel says so, and no value is made up.
+    let (normal, mut note) = match body.face_normal_at(face, hit.to) {
+        Ok(normal) => (Some(normal.ok_or_else(unread)?), None),
+        Err(KernelError::Invalid(why)) => (None, Some(why)),
+        Err(e) => return Err(e.into()),
+    };
+    let wants = |value| args.values.contains(&value);
+    let pull = args.pull.map_or(Vec3::Z, |direction| direction.0);
+    let draft_deg = normal.filter(|_| wants(SurfaceValue::Draft)).map(|n| 90.0 - angle_between_deg(n.into(), pull.into()));
+    let curvature = if normal.is_some() && wants(SurfaceValue::Curvature) {
+        let read = body.face_principal_curvatures_at(face, hit.to)?;
+        if read.is_none() {
+            note = Some("the face has no curvature at that point".into());
+        }
+        read
+    } else {
+        None
+    };
+    let curvature = curvature.map(|[max, min]| {
+        let tightest = max.abs().max(min.abs());
+        // `+ 0.0` turns a negative zero into a plain zero, here and in the normal.
+        SurfaceCurvature { max_per_mm: max + 0.0, min_per_mm: min + 0.0, min_radius_mm: (tightest > 1e-12).then(|| 1.0 / tightest) }
+    });
+    let normal = normal.map(|n| <[f64; 3]>::from(n).map(|c| c + 0.0));
+    let at = hit.to.into();
+    let mut missing = |message: String| {
+        if let Some(why) = &mut note {
+            why.push_str(". ");
+            why.push_str(&message);
+        } else {
+            note = Some(message);
+        }
+    };
+    let thickness_mm = if normal.is_some() && wants(SurfaceValue::Thickness) {
+        match thickness_at(b, face, hit.to, args.method.unwrap_or(method), edge_margin) {
+            Ok(mm) => Some(mm),
+            Err(reason) => {
+                missing(format!("thickness not measured here: {reason}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let reading = if let Some(n) = normal.filter(|_| wants(SurfaceValue::Overhang)) {
+        if let Some(level) = s.overhang_plate_level(settings.direction) {
+            Some(read_point(body, face, at, n, settings, level)?)
+        } else {
+            missing("overhang not measured here: no build plate level for the visible bodies".into());
+            None
+        }
+    } else {
+        None
+    };
+    reply(
+        cmd,
+        ValueAtResult {
+            body: b.name.clone(),
+            face,
+            at,
+            normal,
+            draft_deg,
+            curvature,
+            thickness_mm,
+            overhang_deg: reading.as_ref().map(|r| r.angle_deg),
+            overhang: reading.as_ref().map(|r| r.overhang),
+            on_build_plate: reading.map(|r| r.on_build_plate),
+            exact: true,
+            note,
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
+    let mut st = None;
+    let b = listed_body(s, &mut st, p, "model.faces")?;
     let faces = face_rows(b)?;
     reply("model.faces", ModelFaces { body: b.name.clone(), faces, param_warnings: Vec::new() })
 }
@@ -1265,8 +1518,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
         .iter()
         .map(|f| {
             let spot = spots.get(f.index).copied().flatten();
-            // The spot already asked the kernel for the face's analytic surface; a face with no
-            // spot (no triangles) asks it here.
+            // The spot already asked the kernel for the face's analytic surface; when there
+            // is no spot, ask here.
             let found = match spot {
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
@@ -1573,16 +1826,13 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && faces.is_empty() && comps.is_empty() {
         return Err(bad(cmd, "give `bodies`, `faces` or `components`"));
     }
-    // Persistent names of the picked faces.
-    let st_names: Vec<(String, cad_values::Vec3, Option<String>)> = faces
-        .iter()
-        .map(|(b, pt)| {
-            let n = st.body(b).and_then(|mb| {
-                solidcraft_doc::appearance::face_index_at(mb, *pt).and_then(|i| solidcraft_doc::naming::face_names(mb).get(i).cloned())
-            });
-            (b.clone(), *pt, n)
-        })
-        .collect();
+    // Persistent names of the picked faces: of a side made from several sketch lines, the line's
+    // under the pick (#35622).
+    let mut st_names: Vec<(String, cad_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
+    for (b, pt) in &faces {
+        let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
+        st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
+    }
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an
     // earlier one on the same face.
@@ -1786,8 +2036,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
             l.name = name.clone();
         }
         attach_pbr(cmd, p, l)?;
-    } else if p.get("pbr").is_some_and(|v| !v.is_null()) {
-        return Err(bad(cmd, "`pbr` requires a color or appearance"));
+        if let Some(value) = p.get("emissive") {
+            l.emissive = if value.is_null() { None } else { emissive_param(value).map_err(|e| bad(cmd, e))? };
+        }
+    } else {
+        for key in ["pbr", "emissive"] {
+            if p.get(key).is_some_and(|v| !v.is_null()) {
+                return Err(bad(cmd, format!("`{key}` requires a color or appearance")));
+            }
+        }
     }
     Ok(look)
 }
@@ -1860,7 +2117,21 @@ pub(super) fn look_json(l: &solidcraft_doc::appearance::Look) -> Value {
     if let Some(pbr) = l.pbr {
         value["pbr"] = json!(pbr);
     }
+    if let Some(glow) = l.emissive {
+        value["emissive"] = json!({"color": solidcraft_color::hex::format(glow.color()), "strength": glow.strength()});
+    }
     value
+}
+
+/// A glow as the appearance commands take it, exactly `color` and `strength`: `None` for strength 0.
+pub(crate) fn emissive_param(value: &Value) -> std::result::Result<Option<solidcraft_doc::emissive::Emissive>, String> {
+    let object = value
+        .as_object()
+        .filter(|o| o.len() == 2 && o.keys().all(|k| matches!(k.as_str(), "color" | "strength")))
+        .ok_or("`emissive` requires exactly color and strength")?;
+    let color = object.get("color").and_then(color_param).ok_or("`emissive.color` must be \"#rrggbb\" or [r, g, b] with values 0–255")?;
+    let strength = object.get("strength").and_then(Value::as_f64).ok_or("`emissive.strength` must be a finite number")?;
+    solidcraft_doc::emissive::Emissive::new(color, strength)
 }
 
 pub(super) fn attach_pbr(cmd: &str, params: &Value, look: &mut solidcraft_doc::appearance::Look) -> Result<()> {
@@ -1899,7 +2170,8 @@ fn appearance_library(_s: &mut Session, _p: &Value) -> Result<Value> {
     let mut list: Vec<LibraryAppearance> = solidcraft_doc::appearance::LIBRARY
         .iter()
         .map(|(n, c, o)| {
-            let look = LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None };
+            let look =
+                LookReply { name: n.to_string(), color: format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]), opacity: *o, pbr: None, emissive: None };
             LibraryAppearance::Plain(PlainAppearance { look, category: category(n) })
         })
         .collect();
@@ -1949,7 +2221,7 @@ fn appearance_list(s: &mut Session, p: &Value) -> Result<Value> {
     let include_body = |name: &str| !active_only || live_bodies.contains(name);
     let include_component = |id: u64| !active_only || live_components.contains(&id);
     // "In this design": each look the design shows, with where and from what (#14856). One entry
-    // per whole look (name, colour, opacity, PBR), found through its colour: the dialog asks
+    // per whole look (name, colour, opacity, PBR, glow), found through its colour: the dialog asks
     // for this list as it draws.
     #[derive(Default)]
     struct Used {
@@ -2257,18 +2529,22 @@ mod unmeasured_tests {
     #[test]
     fn a_body_with_no_figures_is_reported_with_its_reason() {
         let bodies = vec![failed_body("Housing", "SMLib: the record is refused"), failed_body("Cover", "  ")];
-        let (unmeasured, warnings) = unmeasured_report(&bodies);
+        let (unmeasured, warnings) = unmeasured_report(&bodies, false);
         assert_eq!(unmeasured.len(), 2);
         assert_eq!((unmeasured[0].body.as_str(), unmeasured[0].reason.as_str()), ("Housing", "SMLib: the record is refused"));
         assert_eq!((unmeasured[1].body.as_str(), unmeasured[1].reason.as_str()), ("Cover", "no reason given"));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("Housing, Cover") && warnings[0].contains("2 of 2"), "{warnings:?}");
+        assert!(warnings[0].contains("unmeasured_bodies"), "{warnings:?}");
+        let (_, summary_warnings) = unmeasured_report(&bodies, true);
+        assert_eq!(summary_warnings.len(), 1);
+        assert!(summary_warnings[0].contains("Housing, Cover") && !summary_warnings[0].contains("unmeasured_bodies"), "{summary_warnings:?}");
     }
 
     /// Nothing to report when every body measured: the reply keeps its old shape.
     #[test]
     fn nothing_is_reported_when_every_body_measured() {
-        let (unmeasured, warnings) = unmeasured_report(&[]);
+        let (unmeasured, warnings) = unmeasured_report(&[], false);
         assert!(unmeasured.is_empty() && warnings.is_empty());
     }
 }

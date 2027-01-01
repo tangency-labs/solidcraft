@@ -594,10 +594,7 @@ fn segments(
         }
         return Some(true);
     }
-    if shared[0] != shared[1] {
-        return Some(false);
-    }
-    Some(true)
+    Some(shared[0] == shared[1])
 }
 
 fn coplanar_segment(

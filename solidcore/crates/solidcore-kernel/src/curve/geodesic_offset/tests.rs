@@ -7,7 +7,7 @@
 use super::*;
 use crate::math::det;
 use crate::math::Vec3;
-use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::primitive::api_primitives::{create_cylinder, create_plane, create_sphere};
 use crate::topology::Brep;
 
@@ -130,6 +130,58 @@ fn a_circle_round_a_cylinder_offsets_to_the_circles_above_and_below() {
         (zs[0] - 3.0).abs() <= 1e-5 && (zs[1] - 7.0).abs() <= 1e-5,
         "{zs:?}"
     );
+}
+
+/// A line running on into an arc in one spline, on a plane: the line's offset is as long as the
+/// line and the arc's shorter than the arc, so the offset's own speed jumps where they meet. It
+/// is fitted apart either side of there, to one direction (#41333).
+#[test]
+fn a_line_running_on_into_an_arc_offsets_to_the_parallel_line_and_arc() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 40.0, 40.0).unwrap();
+    let (s, dom) = face_of(&b, |_, _| true);
+    // along y = 10 to (15, 10), then the quarter about (15, 20) to (25, 20)
+    let source = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &[
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(15.0, 10.0, 0.0),
+                Vec3::new(25.0, 10.0, 0.0),
+                Vec3::new(25.0, 20.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[3, 2, 3],
+            knots: &[0.0, 0.7, 2.0],
+            knot_type: KnotType::Unspecified,
+            weights: Some(&[1.0, 1.0, 1.0, std::f64::consts::FRAC_1_SQRT_2, 1.0]),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    let ivl = source.natural_interval();
+    let tol = 1e-6;
+    for (side, radius) in [(Side::Left, 7.0), (Side::Right, 13.0)] {
+        let o = geodesic_offset(&k, &s, &dom, &source, &ivl, 3.0, side, tol).unwrap();
+        assert!(o.worst <= tol, "{side:?}: {}", o.worst);
+        assert!(geodesic_offset_between(&k, &s, &dom, &source, &o, 3.0, side, tol).unwrap() <= tol);
+        for p in along(&k, &o.curve) {
+            let off = if p.x < 15.0 {
+                p.y - (20.0 - radius)
+            } else {
+                det::hypot(p.x - 15.0, p.y - 20.0) - radius
+            };
+            assert!(off.abs() <= tol, "{side:?}: {off} at {p:?}");
+        }
+        // one direction where they meet
+        let at = |from_left| {
+            let d = o.curve.evaluate(&k, 0.7, 1, from_left, false).unwrap();
+            d[1].unitize().unwrap()
+        };
+        assert!(at(true).distance(at(false)) <= 1e-9);
+    }
 }
 
 /// On a sphere of radius 10 the equator offset 3 along the surface is the latitude 0.3 rad
@@ -878,6 +930,80 @@ fn an_arc_about_a_point_on_a_cylinder_is_the_unrolled_circle() {
             5.0 - 2.0 * det::cos(t),
         );
         assert!(p.distance(want) <= 1e-6, "{t}: {p:?} vs {want:?}");
+    }
+}
+
+/// The wall is radius 50, 90 degrees round and 38 high. Its notch's front coordinates are
+/// (-30, 0), (-26, 2), (-27, 0). At the apex, dx travels dx/cos(a) round the cylinder,
+/// a = asin(26/50). The radius-13 corner arc's last end is below z = 0, although much of the
+/// arc is on the face. In developed coordinates every point is exactly 13 from the apex.
+/// The mirrored notch and a radius-4 arc halfway up the wall exercise both directions and
+/// a neighbouring arc whose entire support already fitted on the original wall.
+#[test]
+fn a_cylinders_corner_arc_is_fitted_on_its_support_before_the_face_cuts_it() {
+    use crate::surface::cone::Cone;
+
+    let k = Kernel::default();
+    let mut cylinder = Cone::new_cylinder_bounded(
+        Point3::ZERO,
+        Vec3::X,
+        Vec3::Y,
+        50.0,
+        45.0,
+        135.0,
+        38.0,
+        false,
+        false,
+        false,
+    );
+    cylinder.make_nurb(&k).unwrap();
+    let surface = Surface::from(cylinder);
+    let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+    let a = det::asin(26.0 / 50.0);
+    let (ca, sa) = (det::cos(a), det::sin(a));
+    for mirror in [-1.0, 1.0] {
+        let around = Vec3::new(mirror * ca, sa, 0.0);
+        let radial = Vec3::new(-mirror * sa, ca, 0.0);
+        let from = (-around * 2.0 + Vec3::Z * (4.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, incoming normal: {e}"));
+        let to = (around * 2.0 - Vec3::Z * (1.0 / ca))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, outgoing normal: {e}"));
+        let turn = det::acos(from.dot(to));
+        let toward = (to - from * from.dot(to))
+            .unitize()
+            .unwrap_or_else(|e| panic!("mirror {mirror}, turn direction: {e}"));
+        for (height, radius, leaves) in [(2.0, 13.0, true), (19.0, 4.0, false)] {
+            let case = format!("mirror {mirror}, height {height}, radius {radius}");
+            let center = radial * 50.0 + Vec3::Z * height;
+            let arc = geodesic_arc(&k, &surface, &domain, center, from, to, radius, 1e-7)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(arc.worst <= 1e-7, "{case}: {}", arc.worst);
+            for station in 0..=64 {
+                let t = turn * f64::from(station) / 64.0;
+                let direction = from * det::cos(t) + toward * det::sin(t);
+                let angle = radius * direction.dot(around) / 50.0;
+                let want = radial * (50.0 * det::cos(angle))
+                    + around * (50.0 * det::sin(angle))
+                    + Vec3::Z * (height + radius * direction.z);
+                let got = arc
+                    .curve
+                    .evaluate_point(&k, t)
+                    .unwrap_or_else(|e| panic!("{case}, station {station}: {e}"));
+                assert!(
+                    got.distance(want) <= 1e-6,
+                    "{case}, station {station}: {got:?} vs {want:?}"
+                );
+            }
+            if leaves {
+                let end = arc
+                    .curve
+                    .evaluate_point(&k, turn)
+                    .unwrap_or_else(|e| panic!("{case}, last station: {e}"));
+                assert!(end.z < 0.0, "mirror {mirror}: {end:?}");
+            }
+        }
     }
 }
 
