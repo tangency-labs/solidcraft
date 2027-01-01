@@ -1,0 +1,1 @@
+sketch: a circle or line that touches an ellipse or a spline beside one of its sample points keeps the regions on both sides, which were left out or run together (#45478)
