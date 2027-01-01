@@ -5255,6 +5255,34 @@ fn a_chamfer_of_which_0_73_0_saved_only_the_chip_gets_its_body_back() {
     assert!((rebuilt - 21_009.535_470).abs() < 1e-3, "rebuilt: {rebuilt}");
 }
 
+/// #43151. `chamfer-round-a-sliced-shafts-end-0.78.0.sc` was saved by SolidCraft 0.78.0
+/// (`solidcraft-cli run --save`): a shaft of radius 15, its end cut 60 up the axis by a plane that leans by
+/// 70 degrees, less all of it past 13.8 from the axis on one side, the slanted end chamfered 2.6. The
+/// largest that fits is 15 / tan(80 deg) = 2.645. The release took 135.9059 off. Before the chamfer the part is
+/// 60 (pi/2 15² + 13.8 sqrt(15² - 13.8²) + 15² asin(13.8 / 15)) = 41842.462979; the chamfer takes 424.291175,
+/// integrated round the edge over the lines between the contacts of the ball that touches both faces from
+/// inside. Opened now, the part is shown as saved, the rebuild says it came out differently and keeps it,
+/// and Undo shows the whole chamfer.
+#[test]
+fn a_chamfer_round_a_sliced_shaft_s_end_saved_by_0_78_0_is_said_and_made_again() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-round-a-sliced-shafts-end-0.78.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    assert!((saved - 41_706.557_077).abs() < 1e-3, "shown as 0.78.0 saved it: {saved}");
+    assert!(opened.rechecking(), "the saved chamfer must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9, "kept as 0.78.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 41_418.171_804).abs() < 5e-3, "{rebuilt}");
+    let state = opened.model.state();
+    let body = &state.body("Shaft").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+}
+
 /// Reducing two large rounds on a block's top face keeps the same largest radius as before
 /// (50 mm on 100 x 60 x 25 across both 60 mm edges, 59.9 mm on meeting 60 mm and 100 mm edges,
 /// 39.9 mm on meeting 60 mm and 40 mm edges of 40 x 60 x 30).
@@ -5542,4 +5570,31 @@ fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
     let off = before - volume(&mut s);
     assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
     assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
+}
+
+/// A shaft with the two perpendicular cuts of the #45556 reconstruction, saved by 0.78.0
+/// with a 1.5 mm chamfer. The release refuses an increase to 8.9016 mm. Integrating between
+/// the contacts of the ball inside the slanted plane and shaft wall gives the removed volume
+/// of 7757.04 mm³ for the band connected to the picked arc. The short arc stays sharp.
+#[test]
+fn a_two_slice_shaft_saved_with_a_small_chamfer_can_take_a_larger_one() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-two-slices-0.78.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let small = volume(&mut opened);
+    assert!((small - 574_180.298_716).abs() < 0.1, "saved volume: {small}");
+
+    run(&mut opened, "parameters.change", json!({"name": "chamfer_width", "expression": "8.9016 mm"}));
+    assert!(opened.model.results.iter().all(|result| result.error.is_none()), "{:?}", opened.model.results);
+    let large = volume(&mut opened);
+    assert!((large - (574_387.518_462 - 7_757.04)).abs() < 0.1, "larger chamfer: {large}");
+    let state = opened.model.state();
+    let body = &state.body("Shaft").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - small).abs() < 1e-3);
+    run(&mut opened, "edit.redo", json!({}));
+    assert!((volume(&mut opened) - large).abs() < 1e-3);
 }

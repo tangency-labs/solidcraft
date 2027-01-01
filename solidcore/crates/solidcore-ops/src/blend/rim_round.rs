@@ -3,22 +3,46 @@
 //! the wall's end, which the blend executives refuse as larger than its faces allow. The kernel
 //! decides where the rim is one, and lays out the ring the whole rim is chamfered on
 //! ([`solidcore::blend::rim_round`]); this builds the ring, chamfers it, and takes off the part
-//! what the chamfer took off the ring.
+//! what the chamfer took off the ring. Where two axial slices split a boss's rim, the tool is
+//! trimmed to leave the unpicked arc sharp.
 
-use solidcore::blend::rim_round::{plan, On, RimRound};
+use solidcore::blend::rim_round::{plan, On, RimRound, Room};
 use solidcore::geom::attribute::{Attribute, Behavior};
 use solidcore::EntityRef;
 
 use super::apex_cone::Sizes;
 use super::{
-    blend_expect, chamfer_sides_once, done, first_faces, run_out_mark, solids_and_shells,
-    without_run_out_marks, Along, InTurn, RunOutMade, RUN_OUT_MADE_ID,
+    blend_expect, chamfer_sides_once, done, edge_point, first_faces, run_out_mark,
+    solids_and_shells, stops_the_work, without_run_out_marks, Along, InTurn, RimChamfers,
+    RunOutMade, RUN_OUT_MADE_ID,
 };
-use crate::body::{make_box, Body, Contract, FinishJudge};
+use crate::body::{make_box, Body, Contract, Expect, FinishJudge};
 use crate::boolean::boolean;
 use crate::session::with_body;
 use crate::sweep::{revolve, Curve};
-use crate::{BooleanOp, ChamferSecond, Error, Result};
+use crate::{BooleanOp, ChamferSecond, Error, FitKind, PointClass, Result, RoomReason};
+
+/// What became of a chamfer taken round a whole rim ([`chamfer_round_the_rim`]).
+pub(super) enum RimChamfer<T> {
+    /// It is made.
+    Made(T),
+    /// It would not be the chamfer asked for, or was not asked to be tried: another may be.
+    Left,
+    /// It folds over itself, or is so near to it that it cannot be made: the refusal. One offset
+    /// for the whole of such a rim is a chamfer of another size, so none stands in for it.
+    Refused(Error),
+}
+
+impl<T> RimChamfer<T> {
+    /// What was made as `f` has it.
+    pub(super) fn map<U>(self, f: impl FnOnce(T) -> U) -> RimChamfer<U> {
+        match self {
+            RimChamfer::Made(made) => RimChamfer::Made(f(made)),
+            RimChamfer::Left => RimChamfer::Left,
+            RimChamfer::Refused(e) => RimChamfer::Refused(e),
+        }
+    }
+}
 
 /// The ring the whole of `rim` is chamfered on for the distances `on` along the plane and along
 /// the wall.
@@ -49,7 +73,7 @@ fn ring(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
 }
 
 /// What the chamfer of the whole of `rim` takes off its ring, `on` its distances along the plane
-/// and along the wall, its own face marked ([`RunOutMade`]).
+/// and along the wall, clipped away from a reserved arc where there is one.
 ///
 /// # Errors
 /// The kernel's errors from the ring and the booleans; the refusals of the ring's chamfer.
@@ -77,13 +101,46 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
         InTurn::Yes,
         None,
     )?;
-    let Some(taken) = boolean(ring, left, BooleanOp::Subtract)? else {
+    let Some(mut taken) = boolean(ring, left, BooleanOp::Subtract)? else {
         return Ok(None);
     };
-    let marked = with_body("rim_round", &taken, |k, b| {
+    if let Some(([start, end], reflex)) = rim.unpicked_cuts(on_plane) {
+        let a = make_box([0.0; 3], start.size)?;
+        a.transform(&start.frame)?;
+        let z = make_box([0.0; 3], end.size)?;
+        z.transform(&end.frame)?;
+        let op = if reflex {
+            BooleanOp::Union
+        } else {
+            BooleanOp::Intersect
+        };
+        let Some(reserved) = boolean(a, z, op)? else {
+            return Ok(None);
+        };
+        let Some(selected) = boolean(taken, reserved, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        taken = selected;
+    } else if rim.has_unpicked() {
+        return Ok(None);
+    }
+    Ok(Some(taken))
+}
+
+/// Mark the tool's faces made by the chamfer. The clips of a reserved arc are planar end faces.
+fn mark_tool(taken: &Body, rim: &RimRound) -> Result<bool> {
+    with_body("rim_round", taken, |k, b| {
         let mut marked = false;
         for f in b.face_list().to_vec() {
-            if rim.on(k, b, f)?.is_none() {
+            let made = if rim.has_unpicked() {
+                b.face(f)?
+                    .surface
+                    .as_ref()
+                    .is_some_and(|surface| surface.procedural_blend().is_some())
+            } else {
+                rim.on(k, b, f)?.is_none()
+            };
+            if made {
                 b.add_attribute(
                     EntityRef::Face(f),
                     Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade(None)),
@@ -92,18 +149,21 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
             }
         }
         Ok(Ok::<_, Error>(marked))
-    })??;
-    Ok(marked.then_some(taken))
+    })?
 }
 
 /// The chamfer of `body`'s edges `edges` (through `order`, or the body's own edge order) of
 /// `sizes`, as what the chamfer of the whole rim they lie on takes off ([`plan`]). The faces made
-/// are returned by index in `body`'s native face list. `None`, `body` untouched, where that is
-/// not the chamfer asked for: there is no plan; the rim is too sharp somewhere to hold both
-/// distances ([`RimRound::held_all_round`]), or the boss too thin for them
-/// ([`RimRound::has_room`]); the ring's chamfer takes two separate pieces off
-/// the part, or none; the part has material standing past an end of the rim, which the chamfer
-/// would run in under ([`RimRound::turned_over`]); the part comes apart, or a hollow in it opens.
+/// are returned by index in `body`'s native face list. [`RimChamfer::Refused`], `body` untouched,
+/// where the edges reach the rim's bluntest place ([`RimRound::blunt`]) and the boss is too thin
+/// for the distances, or so nearly that the ring's chamfer is refused ([`RimRound::room`]); and
+/// under [`RimChamfers::Never`] in the last of the room, where nothing is built.
+/// [`RimChamfer::Left`], `body` untouched too, where that is not the chamfer asked for: there is
+/// no plan; the rim is too sharp somewhere to hold both distances ([`RimRound::held_all_round`]);
+/// the boss is too thin for the whole rim's, not for these edges'; the ring's chamfer takes nothing
+/// off the part, or takes separate pieces without a reserved arc; the chamfer runs in under
+/// material that stands past the rim's end ([`RimRound::turned_over`]); the part comes apart or a
+/// hollow in it opens.
 ///
 /// # Errors
 /// The kernel's errors from the reads, the ring and the booleans; the refusals of the ring's
@@ -116,7 +176,8 @@ pub(super) fn chamfer_round_the_rim(
     sizes: Sizes<'_>,
     contract: Contract,
     judge: Option<FinishJudge>,
-) -> Result<Option<Vec<usize>>> {
+) -> Result<RimChamfer<Vec<usize>>> {
+    let asked = super::rim_chamfers();
     let (snapshot, copied_order, seen) = if let Some(o) = order {
         let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
         (copy, Some(mapped), seen)
@@ -163,39 +224,168 @@ pub(super) fn chamfer_round_the_rim(
             }
             Sizes::Sides { .. } => return Ok(Ok(None)),
         };
-        if !rim.held_all_round(on) {
+        let [on_plane, on_wall] = on;
+        if !rim.held_all_round(on) || (rim.has_unpicked() && on_plane != on_wall) {
             return Ok(Ok(None));
         }
-        if super::rim_chamfers() == super::RimChamfers::Asked {
+        let room = rim.room(on);
+        // The clipped construction uses the full rim's chamfer as a tool. Its ends are
+        // meaningful while that tool can be made, and are not a size limit on a part of the rim.
+        if rim.has_unpicked() && (room == Room::Folds || asked == RimChamfers::Asked) {
+            return Ok(Ok(None));
+        }
+        if asked == RimChamfers::Asked {
             super::RIM_SCALES.with(|c| c.set(rim.widest_scales(on)));
             return Ok(Ok(None));
         }
-        if !rim.has_room(on) {
-            return Ok(Ok(None));
-        }
+        // In the last of the room it fits, and is refused only where it cannot be made: that names
+        // no reason.
+        let why = (room == Room::Folds).then_some(RoomReason::OffsetFolds);
+        // An equal chamfer's size is the scale of a distance of 1, built before it is named
+        // ([`super::blend_impl_tried`]). Of two distances none is named: it would not be built.
+        let (kind, size) = match sizes {
+            Sizes::Equal(_) => (FitKind::Distance, rim.widest_scales([1.0, 1.0])),
+            Sizes::Sides { .. } => (FitKind::Scale, None),
+        };
+        let folds = match rim.blunt {
+            Some(e) if room != Room::Clear && !rim.has_unpicked() => Some(Error::TooLarge {
+                size: size.map_or(0.0, |[_, round]| round),
+                kind,
+                at: edge_point(k, b, e)?,
+                face: None,
+                why,
+                builds: false,
+                below: None,
+            }),
+            _ => None,
+        };
         let expect = blend_expect(k, b, contract)?.judged_by(judge);
         let turned_over = rim.turned_over(k, b)?;
-        Ok(Ok::<_, Error>(Some((rim, on, expect, turned_over))))
+        let mut points = Vec::new();
+        if rim.has_unpicked() {
+            for &edge in &picked {
+                let Some(point) = edge_point(k, b, edge)? else {
+                    return Ok(Ok(None));
+                };
+                points.push(point);
+            }
+        }
+        Ok(Ok::<_, Error>(Some((
+            rim,
+            on,
+            expect,
+            turned_over,
+            room,
+            folds,
+            points,
+        ))))
     })??;
-    let Some((rim, on, expect, turned_over)) = planned else {
-        return Ok(None);
+    let Some((rim, on, expect, turned_over, room, folds, points)) = planned else {
+        return Ok(RimChamfer::Left);
     };
-    let Some(taken) = taken(&rim, on)? else {
-        return Ok(None);
-    };
-    match boolean(snapshot.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
-        _ => return Ok(None),
+    if room == Room::Folds || asked == RimChamfers::Never {
+        return Ok(folds.map_or(RimChamfer::Left, RimChamfer::Refused));
     }
-    let whole = solids_and_shells(&snapshot)?;
-    let Some(out) = boolean(snapshot, taken, BooleanOp::Subtract)? else {
+    let taken = match or_refused(taken(&rim, on), folds.as_ref())? {
+        RimChamfer::Made(Some(taken)) => taken,
+        RimChamfer::Made(None) => return Ok(folds.map_or(RimChamfer::Left, RimChamfer::Refused)),
+        RimChamfer::Left => return Ok(RimChamfer::Left),
+        RimChamfer::Refused(e) => return Ok(RimChamfer::Refused(e)),
+    };
+    let cut = less(
+        snapshot,
+        &rim,
+        taken,
+        &points,
+        (expect, contract, turned_over),
+    );
+    let (out, made) = match or_refused(cut, folds.as_ref())? {
+        RimChamfer::Made(Some(made)) => made,
+        RimChamfer::Made(None) | RimChamfer::Left => return Ok(RimChamfer::Left),
+        RimChamfer::Refused(e) => return Ok(RimChamfer::Refused(e)),
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(RimChamfer::Made(made))
+}
+
+/// `step` of a chamfer round a rim, refused with `folds` where it fails and the chamfer is so near
+/// to folding that this is its refusal: left an error, another size would stand in for it. A stop is
+/// an error all the same.
+fn or_refused<T>(step: Result<T>, folds: Option<&Error>) -> Result<RimChamfer<T>> {
+    match (step, folds) {
+        (Ok(made), _) => Ok(RimChamfer::Made(made)),
+        (Err(e), Some(folds)) if !stops_the_work(&e) => Ok(RimChamfer::Refused(folds.clone())),
+        (Err(e), _) => Err(e),
+    }
+}
+
+/// The unique connected chip that meets the interior points of all picked edges. Another chip
+/// may lie under the far side of a slice where the band enters it again.
+fn picked_chip(within: Body, points: &[[f64; 3]]) -> Result<Option<Body>> {
+    let meets_picks = |chip: &Body| -> Result<bool> {
+        for &point in points {
+            if chip.classify_point(point)? != PointClass::OnBoundary {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    if within.solid_count()? == 1 {
+        return Ok(meets_picks(&within)?.then_some(within));
+    }
+    let (record, _) = within.to_record()?;
+    let mut picked = None;
+    for region in record.material_regions() {
+        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
+        let (chip, _) = Body::from_record(&part.brep, false)?;
+        if meets_picks(&chip)? && picked.replace(chip).is_some() {
+            return Ok(None);
+        }
+    }
+    Ok(picked)
+}
+
+/// `part` less `taken`, what the chamfer of the whole of `rim` takes off its ring, and the faces
+/// made by index in its native face list. `None` where that is not the chamfer asked for
+/// ([`chamfer_round_the_rim`]). `turned_over` is [`RimRound::turned_over`] of `part`.
+///
+/// # Errors
+/// The kernel's errors from the booleans and the reads; the contract's refusals.
+fn less(
+    part: Body,
+    rim: &RimRound,
+    taken: Body,
+    points: &[[f64; 3]],
+    (expect, contract, turned_over): (Expect, Contract, usize),
+) -> Result<Option<(Body, Vec<usize>)>> {
+    let Some(within) = boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? else {
+        return Ok(None);
+    };
+    let tool = if rim.has_unpicked() {
+        let Some(chip) = picked_chip(within, points)? else {
+            return Ok(None);
+        };
+        chip
+    } else {
+        if solids_and_shells(&within)?.0 != 1 {
+            return Ok(None);
+        }
+        taken
+    };
+    if !mark_tool(&tool, rim)? {
+        return Ok(None);
+    }
+    let whole = solids_and_shells(&part)?;
+    let Some(out) = boolean(part, tool, BooleanOp::Subtract)? else {
         return Ok(None);
     };
     if solids_and_shells(&out)? != whole {
         return Ok(None);
     }
     let made = with_body("rim_round", &out, |k, b| {
-        if rim.turned_over(k, b)? != turned_over {
+        if rim.turned_over(k, b)? != turned_over || !rim.kept_unpicked(k, b)? {
             return Ok(Ok(None));
         }
         if let Err(e) = done(k, b, expect, contract)? {
@@ -209,13 +399,7 @@ pub(super) fn chamfer_round_the_rim(
         without_run_out_marks(b)?;
         Ok(Ok::<_, Error>(Some(made)))
     })??;
-    let Some(made) = made.filter(|made| !made.is_empty()) else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+    Ok(made.filter(|made| !made.is_empty()).map(|made| (out, made)))
 }
 
 #[cfg(test)]
@@ -338,12 +522,66 @@ mod tests {
         left("boss", &boss, sizes);
     }
 
+    /// The boss's rim has room for `2 / tan(67.5 deg)` = 0.828 where it is bluntest, at its lowest
+    /// point. A chamfer of more is refused there, naming 0.95 of it, but not of a rim whose lowest
+    /// part is cut away: what is left of that one has room for more.
+    #[test]
+    fn a_rim_is_refused_only_for_the_room_at_its_own_bluntest_place() {
+        let round_it = |body: &Body, picked: &[usize], d: f64| {
+            let sizes = Sizes::Equal(d);
+            chamfer_round_the_rim(body, None, picked, sizes, Contract::Closed, None).unwrap()
+        };
+        let boss = topped(round(slanted(), false));
+        let before = volume(&boss);
+        let RimChamfer::Refused(Error::TooLarge {
+            size, kind, why, ..
+        }) = round_it(&boss, &rim(&boss), 0.83)
+        else {
+            panic!("a chamfer wider than the boss's room is not refused");
+        };
+        let named = 0.95 * RADIUS * (std::f64::consts::SQRT_2 - 1.0);
+        assert!((size - named).abs() < 1e-9, "{size} against {named}");
+        assert_eq!(
+            (kind, why),
+            (FitKind::Distance, Some(RoomReason::OffsetFolds))
+        );
+        assert_eq!(volume(&boss).to_bits(), before.to_bits());
+        let low = make_box([-40.0, -40.0, -40.0], [39.0, 80.0, 80.0]).unwrap();
+        let high = cut(round(slanted(), false), low, BooleanOp::Subtract);
+        let picked = crate::pick::edges(&high, &[[1.2, 1.6, 1.2]], 1e-3)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(round_it(&high, &picked, 0.83), RimChamfer::Left));
+    }
+
+    /// Whatever step of a chamfer nearly folding fails, it is refused as that, so that no other
+    /// size stands in for it; a stop, or a chamfer with room, keeps its error.
+    #[test]
+    fn a_failed_step_of_a_chamfer_nearly_folding_is_its_refusal() {
+        let folds = Error::NoRoom;
+        let step = |e: Error| -> Result<()> { Err(e) };
+        let near = or_refused(step(Error::NotSolid), Some(&folds));
+        assert!(matches!(near, Ok(RimChamfer::Refused(Error::NoRoom))));
+        assert!(matches!(
+            or_refused(step(Error::NotSolid), None),
+            Err(Error::NotSolid)
+        ));
+        for stop in [Error::Cancelled, Error::ChangedMeanwhile] {
+            let made = or_refused(step(stop.clone()), Some(&folds));
+            assert!(matches!(made, Err(e) if e == stop));
+        }
+        assert!(matches!(
+            or_refused(Ok(()), Some(&folds)),
+            Ok(RimChamfer::Made(()))
+        ));
+    }
+
     /// `body`'s rim is not chamfered as a whole one.
     fn left(what: &str, body: &Body, sizes: Sizes<'_>) {
         let before = volume(body);
         let picked = rim(body);
         let made = chamfer_round_the_rim(body, None, &picked, sizes, Contract::Closed, None);
-        assert!(matches!(made, Ok(None)), "{what}: {made:?}");
+        assert!(matches!(made, Ok(RimChamfer::Left)), "{what}");
         assert_eq!(volume(body).to_bits(), before.to_bits(), "{what}");
     }
 }

@@ -1,0 +1,1 @@
+blend: a chamfer round the slanted end of a shaft with a slice cut off its side, close to the largest that fits, takes off all it should; it took off a third to a half, and one too large is refused (#43151)

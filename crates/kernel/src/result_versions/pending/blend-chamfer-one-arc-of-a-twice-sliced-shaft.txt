@@ -1,0 +1,1 @@
+blend: an equal chamfer on the long arc of a slanted shaft rim split by two axial slices takes off its full band and leaves the short arc sharp, where the 8.9016 mm chamfer of the reconstruction was refused (#45556)

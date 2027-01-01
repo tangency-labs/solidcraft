@@ -21,9 +21,13 @@ mod common;
 
 use common::*;
 
+use solidcore::surface::surface::SurfaceKind;
 use solidcore_ops::affine::{rotation, then, translation};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{blend, make_box, make_cylinder, Blend, Body, BooleanOp, CheckLevel, Corners};
+use solidcore_ops::{
+    blend, chamfer_sides_facing, make_box, make_cylinder, tangent_chain, Blend, Body, BooleanOp,
+    ChamferSecond, CheckLevel, Corners, Error, FitKind, RoomReason,
+};
 
 /// A cylinder about +Z from the origin, cut by a flat that keeps `y >= lean z - off`.
 struct Shaft {
@@ -299,6 +303,224 @@ fn a_chamfer_between_a_plane_and_a_leaning_plane_takes_off_its_prism() {
     }
 }
 
+/// A shaft about +Z whose end is cut by a plane that leans by `tilt` degrees (its highest point is
+/// at -X), and of whose side a slice is cut off: all of `y < -off`.
+struct SlicedShaft {
+    radius: f64,
+    tilt: f64,
+    off: f64,
+    /// The angle of the cylinder's seam about +Z from +X, in degrees.
+    seam: f64,
+}
+
+impl SlicedShaft {
+    /// The largest equal chamfer that fits round the whole slanted end. The ball that holds a setback
+    /// `d` between faces at the angle `w` has the radius `d tan(w / 2)`. Where the end is bluntest,
+    /// `w = 90 deg + tilt`, that ball is as wide as the shaft at `radius / tan(w / 2)`, and past it the
+    /// chamfer folds over itself.
+    fn largest(&self) -> f64 {
+        self.radius / (0.5 * (90.0 + self.tilt).to_radians()).tan()
+    }
+
+    /// The part, and its slanted end's edge, in as many pieces as the cylinder's seam leaves it in.
+    fn part_and_edges(&self) -> (Body, Vec<usize>) {
+        all_fixes();
+        let r = self.radius;
+        let part = make_cylinder([0.0; 3], r, 8.0 * r).unwrap();
+        part.transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], self.seam.to_radians()).unwrap())
+            .unwrap();
+        let above = make_cylinder([0.0; 3], 20.0 * r, 20.0 * r).unwrap();
+        let tilt = rotation([0.0; 3], [0.0, 1.0, 0.0], self.tilt.to_radians()).unwrap();
+        let at = [0.0, 0.0, 4.0 * r];
+        above
+            .transform(&then(&tilt, &translation(at).unwrap()).unwrap())
+            .unwrap();
+        let part = boolean(part, above, BooleanOp::Subtract).unwrap().unwrap();
+        let slice = make_box(
+            [-2.0 * r, -3.0 * r, -r],
+            [4.0 * r, 3.0 * r - self.off, 10.0 * r],
+        );
+        let part = boolean(part, slice.unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let (sin, cos) = 1.5_f64.sin_cos();
+        let z = 4.0 * r - r * cos * self.tilt.to_radians().tan();
+        let edge = edge_at(&part, [r * cos, r * sin, z]);
+        let whole = tangent_chain(&part, None, &[edge], &[], 2.0_f64.to_radians()).unwrap();
+        (part, whole.members)
+    }
+
+    /// What a chamfer of `d` on the slanted end's edge takes off.
+    fn taken(&self, d: f64) -> f64 {
+        let (part, edges) = self.part_and_edges();
+        let before = volume(&part);
+        blend(&part, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        // the base, the slice's cut, the slanted end, the shaft's wall and the chamfer in two. The
+        // cylinder's seam, where the slice leaves it, splits the wall in two and the wall's edges
+        // on the base and on the chamfer too: a face, three edges and two vertices more
+        let (_, brep) = kernel_copy(&part);
+        let bands = brep.face_list().iter().filter(|&&f| {
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            matches!(surface.kind(), SurfaceKind::ProceduralBlend(_))
+        });
+        assert_eq!(bands.count(), 2);
+        let counts = [
+            brep.face_list().len(),
+            brep.edge_list().len(),
+            brep.vertex_list().len(),
+            part.to_record().unwrap().0.shells.len(),
+        ];
+        let seam_left = self.radius * self.seam.to_radians().sin() > -self.off;
+        let want = if seam_left {
+            [7, 15, 10, 1]
+        } else {
+            [6, 12, 8, 1]
+        };
+        assert_eq!(counts, want);
+        before - volume(&part)
+    }
+}
+
+/// SolidCraft #43151. The slice is thinner than the chamfer is wide on the slanted end, so the
+/// chamfer's border there runs on under the slice and the chamfer goes all round. At more than 0.95 of
+/// the largest size it was not made so, and one of another size stood in for it, with no message: 86.7
+/// were taken off by the first. The last three were right.
+///
+/// What is right is integrated along the edge, apart from the kernel: above the lines between the
+/// contacts of the ball that touches the shaft and the slanted end from inside, of radius
+/// `d tan(w / 2)`, `w` the angle between the two faces there, as far as the slice.
+#[test]
+fn chamfers_round_a_sliced_shafts_slanted_end_up_to_the_largest() {
+    for (radius, tilt, off, d, want) in [
+        (13.205_218, 70.0, 12.119_209, 2.222_694_338, 271.559_649),
+        (102.392, 73.3, 92.153, 14.477, 97_813.010_622),
+        (10.0, 70.0, 9.0, 1.728, 119.780_741),
+        (10.0, 10.0, 9.5, 8.14, 1_495.810_604),
+        (13.205_218, 70.0, 12.119_209, 2.0, 219.267_169),
+        (13.205_218, 70.0, 7.92, 2.222_694_338, 185.547_417),
+        (15.0, 70.0, 13.8, 2.5, 392.032_701),
+    ] {
+        let shaft = SlicedShaft {
+            radius,
+            tilt,
+            off,
+            seam: 0.0,
+        };
+        assert!(d < shaft.largest());
+        let got = shaft.taken(d);
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "radius {radius}, tilt {tilt}, chamfer {d}: {got} against {want}"
+        );
+    }
+}
+
+/// The first of those with the cylinder's seam elsewhere: where the application puts it, at 0.6131
+/// rad, and under the slice, so that the edge is one piece through its bluntest place, at +X.
+#[test]
+fn a_sliced_shafts_chamfer_is_the_same_wherever_the_seam_is() {
+    for seam in [0.6131_f64.to_degrees(), -90.0] {
+        let shaft = SlicedShaft {
+            radius: 13.205_218,
+            tilt: 70.0,
+            off: 12.119_209,
+            seam,
+        };
+        let got = shaft.taken(2.222_694_338);
+        assert!(
+            (got - 271.559_649).abs() < 1e-5 * 271.559_649,
+            "seam {seam}: {got}"
+        );
+    }
+}
+
+/// With more than half of the shaft cut away, the slanted end's bluntest place among it, what is left
+/// has room for more than the whole end: 4.142 at most. These were right before #43151 too.
+#[test]
+fn a_chamfer_larger_than_the_whole_ends_largest_builds_where_its_bluntest_place_is_cut_away() {
+    let shaft = SlicedShaft {
+        radius: 10.0,
+        tilt: 45.0,
+        off: -5.0,
+        seam: 0.0,
+    };
+    for (d, want) in [(4.22, 175.054_104), (4.76, 214.848_903)] {
+        assert!(d > shaft.largest());
+        let (part, edges) = shaft.part_and_edges();
+        let before = volume(&part);
+        blend(&part, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap();
+        assert!(part.check(CheckLevel::All).unwrap().is_valid());
+        let got = before - volume(&part);
+        assert!(
+            (got - want).abs() < 1e-5 * want,
+            "{d}: {got} against {want}"
+        );
+    }
+}
+
+/// Two distances, 4.4 along the slanted end and 4.2 down the shaft: what they take of the room,
+/// `4.4 + 4.2 sin 45`, is more than there is, `10 cos 45`. Refused, naming no size, as none is built
+/// for two distances; one offset for the whole edge was built instead.
+#[test]
+fn two_distances_too_large_for_a_sliced_shafts_slanted_end_are_refused() {
+    let shaft = SlicedShaft {
+        radius: 10.0,
+        tilt: 45.0,
+        off: 9.0,
+        seam: 0.0,
+    };
+    let (part, edges) = shaft.part_and_edges();
+    let before = volume(&part);
+    let second = ChamferSecond::Distance(4.2);
+    let refused = chamfer_sides_facing(&part, &edges, 4.4, second, [0.0, 0.0, 1.0]);
+    assert!(
+        matches!(
+            refused,
+            Err(Error::TooLarge {
+                size,
+                kind: FitKind::Scale,
+                why: Some(RoomReason::OffsetFolds),
+                ..
+            }) if size == 0.0
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(volume(&part).to_bits(), before.to_bits());
+}
+
+/// Larger than the largest, by 2 in 10,000 and by a twentieth, the chamfer is refused and the part
+/// left as it was, where a third of it was taken off. The size the refusal names builds, at its volume.
+#[test]
+fn a_chamfer_too_large_for_a_sliced_shafts_slanted_end_names_one_that_builds() {
+    let shaft = SlicedShaft {
+        radius: 38.794,
+        tilt: 70.0,
+        off: 34.526_66,
+        seam: 0.0,
+    };
+    for share in [1.000_2, 1.05] {
+        let (part, edges) = shaft.part_and_edges();
+        let before = volume(&part);
+        let d = share * shaft.largest();
+        let refused = blend(&part, Blend::Chamfer, &edges, &[d], &[], Corners::Filled);
+        let Err(Error::TooLarge {
+            size,
+            kind: FitKind::Distance,
+            why: Some(RoomReason::OffsetFolds),
+            builds: true,
+            ..
+        }) = refused
+        else {
+            panic!("{share} of the largest: {refused:?}");
+        };
+        assert_eq!(volume(&part).to_bits(), before.to_bits());
+        assert!((size - 0.95 * shaft.largest()).abs() < 1e-9, "{size}");
+        let (got, want) = (shaft.taken(size), 6_427.577_833);
+        assert!((got - want).abs() < 1e-5 * want, "{got} against {want}");
+    }
+}
+
 /// #44030: an equal chamfer on one long edge of a leaning flat cut along a shaft where the narrow
 /// end's edge-wedge radius `d tan(w / 2)` exceeds the shaft's cylinder radius `R`. Before bounding
 /// the station-wise Newton radius strictly inside `R`, the solver jumped across `r = R` onto an
@@ -483,4 +705,77 @@ fn a_chamfer_too_large_for_a_slanted_end_leaves_one_piece() {
     let z = 0.5 * height - (normal[0] * x + normal[1] * y) / normal[2];
     let off = before - chamfer([x, y, z], 50.578_79);
     assert!((off - 161_344.649_76).abs() < 0.05, "{off} off");
+}
+
+/// A reconstruction of #45556 with perpendicular slice normals at -30 and 60 degrees about Z.
+/// The chosen edge is the long arc through -X. The short arc between the cuts stays sharp.
+#[test]
+fn the_long_edge_of_a_shaft_with_two_slices_keeps_its_chamfer_size() {
+    all_fixes();
+    let r = 36.183;
+    let tilt = 60.0_f64.to_radians();
+    let z = 4.0 * r;
+    let shaft = make_cylinder([0.0; 3], r, 8.0 * r).unwrap();
+    shaft
+        .transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], 0.6131).unwrap())
+        .unwrap();
+    let top = make_box([-10.0 * r, -10.0 * r, 0.0], [20.0 * r; 3]).unwrap();
+    let lean = rotation([0.0; 3], [0.0, 1.0, 0.0], tilt).unwrap();
+    top.transform(&then(&lean, &translation([0.0, 0.0, z]).unwrap()).unwrap())
+        .unwrap();
+    let mut shaft = boolean(shaft, top, BooleanOp::Subtract).unwrap().unwrap();
+    for (angle, distance) in [(-30.0_f64, 30.167), (60.0, 33.627)] {
+        let slice = make_box([distance, -2.0 * r, -r], [3.0 * r, 4.0 * r, 10.0 * r]).unwrap();
+        slice
+            .transform(&rotation([0.0; 3], [0.0, 0.0, 1.0], angle.to_radians()).unwrap())
+            .unwrap();
+        shaft = boolean(shaft, slice, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let long = edge_at(&shaft, [-r, 0.0, z + r * tilt.tan()]);
+    let picked = tangent_chain(&shaft, None, &[long], &[], 2.0_f64.to_radians()).unwrap();
+    let before = volume(&shaft);
+    let result = blend(
+        &shaft,
+        Blend::Chamfer,
+        &picked.members,
+        &[8.9016],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(shaft.check(CheckLevel::All).unwrap().is_valid());
+    let (_, brep) = kernel_copy(&shaft);
+    assert!(!result.made.is_empty());
+    for face in result.made {
+        let surface = brep
+            .face(brep.face_list()[face])
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap();
+        assert!(
+            surface.procedural_blend().is_some(),
+            "face {face} has no blend definition"
+        );
+    }
+
+    // Integrate the height below the slanted plane and above the chords between the feet of
+    // the ball d*tan(w/2), clipping every chord to both flats. Reserve the unpicked arc between
+    // the two sections through its end chords. The whole band is 8271.832 mm³. Its short arc
+    // takes 478.75 mm³ and the strip that enters again from the far side of the first slice
+    // takes 36.048 mm³. Neither reaches the picked rim.
+    let removed = before - volume(&shaft);
+    assert!((removed - 7_757.04).abs() < 0.1, "removed {removed} mm³");
+    // Mid-height under the slanted plane at 80% of the chord from the wall at -12 degrees:
+    // a point in the disconnected strip. It remains material.
+    assert_eq!(
+        shaft.classify_point([32.617, -2.377, 87.29]).unwrap(),
+        solidcore_ops::PointClass::Inside
+    );
+    let (sin, cos) = 20.0_f64.to_radians().sin_cos();
+    let x = r * cos;
+    let sharp = [x, r * sin, z - x * tilt.tan()];
+    assert!(solidcore_ops::pick::edges(&shaft, &[sharp], 1e-4)
+        .unwrap()
+        .is_ok_and(|edges| !edges.is_empty()));
 }
