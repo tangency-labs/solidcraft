@@ -510,11 +510,13 @@ fn a_boss_that_is_closed_on_top_is_covered_whole() {
 }
 
 /// #40740: the same where the hole from below runs at an angle, which left a pit over the whole boss, and
-/// where it leaves only 1e-5 of the boss's top, which was refused and may be. Both add to the part what the
-/// blend adds over a solid boss.
+/// where it ends 1e-5 under the boss's top. The slanted one adds to the part what the blend adds over a solid
+/// boss. The other ends within the kernel's tolerance of the top, so the cut comes out of it: the hole's rim
+/// is an edge of the boss's top. A blend there is refused, as it was, or covers the boss, or keeps that hole
+/// open as it keeps any bore that comes out of its boss; it never takes anything else.
 #[test]
 fn a_boss_over_a_slanted_or_nearly_open_hole_from_below_is_covered_whole() {
-    use under_a_blend_of_8::{blend, covered, step};
+    use under_a_blend_of_8::{blend, bore, covered, step};
     let boss = (true, 10.0, 9.0, 2.0, 1.0);
     let solid = 40.0 * 420.0 - 48.0 + PI;
     // every case is run, so that one run shows all that fail
@@ -536,8 +538,10 @@ fn a_boss_over_a_slanted_or_nearly_open_hole_from_below_is_covered_whole() {
         let before = volume(&mut s);
         let blended = blend(&mut s, round).is_ok();
         let (made, want) = (volume(&mut s), if blended { before + covered(round) - solid } else { before });
-        if (made - want).abs() >= 1e-4 || made.is_nan() {
-            wrong.push(format!("nearly open, round {round}, blended {blended}: {made} against {want}"));
+        // the hole kept open: what its bore takes out of the blend over the boss's top, a millimetre up
+        let open = want - (bore(round, 0.5) - PI * 0.25);
+        if ((made - want).abs() >= 1e-4 && !(blended && (made - open).abs() < 1e-4)) || made.is_nan() {
+            wrong.push(format!("nearly open, round {round}, blended {blended}: {made} against {want} or {open}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
