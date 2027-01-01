@@ -1236,6 +1236,9 @@ pub struct Dialog {
     /// Sketch used by the last Invert Profiles action, even when it left no profiles selected.
     /// Dialog-only state: never passed as a feature/command parameter.
     profile_invert_sketch: Option<u64>,
+    /// The profiles of that sketch before and after the last Invert Profiles: inverting again
+    /// while they are still picked gives the first ones back.
+    profile_inverted: Option<[Vec<usize>; 2]>,
     /// New Sketch was pressed: the dialog waits while the sketch is drawn ([`crate::command_sketch`]).
     pub(crate) new_sketch: bool,
     /// Editing a surface feature saved before `stays_surface` whose result closed into a solid
@@ -1767,6 +1770,7 @@ impl Dialog {
             started_from_sketch: None,
             picked_from_sketch: None,
             profile_invert_sketch: None,
+            profile_inverted: None,
             auto: None,
             reverse: false,
             auto_targets: AutoTargets::default(),
@@ -4989,8 +4993,8 @@ fn invert_profile_sketch(d: &Dialog, s: &Session) -> Option<u64> {
 }
 
 /// Swap picked and unpicked areas of one sketch. An area inside another counts by itself (a hole's
-/// circle in a plate), so a second swap gives the first selection back (#45188). With none
-/// picked, it takes what was drawn, its holes left open. Other input items (for example picked faces) are preserved. The sketch's existing hole and
+/// circle in a plate). With none picked, it takes what was drawn, its holes left open. A second
+/// swap gives the first selection back, whatever it was (#45188). Other input items (for example picked faces) are preserved. The sketch's existing hole and
 /// projection rules are shared with the Browser's "pick sketch" action (#18704).
 fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
     let Some(sketch) = invert_profile_sketch(d, s) else { return false };
@@ -5005,12 +5009,26 @@ fn invert_extrude_profiles(d: &mut Dialog, s: &Session) -> bool {
             _ => None,
         })
         .collect();
-    let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
-    if candidates.is_empty() {
-        return false;
-    }
+    let sorted = |mut picked: Vec<usize>| {
+        picked.sort_unstable();
+        picked.dedup();
+        picked
+    };
+    let selected = sorted(selected);
+    let again = d.profile_inverted.take().filter(|[_, after]| d.profile_invert_sketch == Some(sketch) && *after == selected);
+    let swapped = match again {
+        Some([before, _]) => before.into_iter().filter(|index| *index < solved.profiles.len()).collect(),
+        None => {
+            let candidates = if selected.is_empty() { drawn_profiles(solved) } else { drawn_areas(solved) };
+            if candidates.is_empty() {
+                return false;
+            }
+            sorted(candidates.into_iter().filter(|index| !selected.contains(index)).collect())
+        }
+    };
     input.items.retain(|item| !matches!(item, Sel::Profile { sketch: id, .. } if *id == sketch));
-    input.items.extend(candidates.into_iter().filter(|index| !selected.contains(index)).map(|index| Sel::Profile { sketch, index }));
+    input.items.extend(swapped.iter().map(|&index| Sel::Profile { sketch, index }));
+    d.profile_inverted = Some([selected, swapped]);
     d.profile_invert_sketch = Some(sketch);
     d.profile_selection_changed = true;
     d.active = 0;

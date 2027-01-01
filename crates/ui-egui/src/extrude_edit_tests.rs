@@ -482,18 +482,22 @@ fn inverting_profiles_twice_gives_an_area_inside_another_back() {
         v.sort_unstable();
         v
     };
-    for (first, inverted) in [(vec![hole], vec![ring, beside]), (vec![ring], vec![hole, beside]), (vec![hole, beside], vec![ring])] {
+    for (first, inverted) in [
+        // Nothing picked: what was drawn.
+        (vec![], vec![ring, beside]),
+        (vec![hole], vec![ring, beside]),
+        (vec![ring], vec![hole, beside]),
+        (vec![hole, beside], vec![ring]),
+        (vec![ring, hole, beside], vec![]),
+    ] {
         h.app.dialog.as_mut().unwrap().inputs[0].items = first.iter().map(|&index| Sel::Profile { sketch, index }).collect();
         h.frames(2);
         for want in [&inverted, &first, &inverted] {
             h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
             assert_eq!(picked(&h), sorted(want.clone()), "from {first:?}");
+            h.frames(2);
         }
     }
-    h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
-    h.frames(2);
-    h.step(&json!({"click":{"handle":"dialog:invert_profiles"}})).unwrap();
-    assert_eq!(picked(&h), sorted(vec![ring, beside]), "nothing picked: what was drawn");
 }
 
 /// Clearing a complete profile selection must not jump to the newest sketch on the next
