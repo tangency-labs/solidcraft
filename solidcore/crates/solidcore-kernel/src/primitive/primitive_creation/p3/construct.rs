@@ -1538,7 +1538,8 @@ impl PrimitiveCreation {
         // the way there keeps the skins as they are.
         // The caller may ask for the skins as they are, or for the refusal at once.
         let walls = a.kernel(brep)?.caches.loft_walls.get();
-        if free_ends && degree >= 3 && walls != LoftWalls::AsTheyAre {
+        // (a ruled skin has its own look at its walls; the app asks for degree 2 through three sections)
+        if free_ends && degree >= 2 && walls != LoftWalls::AsTheyAre {
             match through_stack(
                 &*a,
                 a.kernel(brep)?,
