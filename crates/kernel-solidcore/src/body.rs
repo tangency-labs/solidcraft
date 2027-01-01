@@ -4848,8 +4848,10 @@ impl Body {
         if self.is_mesh() {
             return Err(KernelError::Invalid("a mesh body has no native charts for display guides".into()));
         }
+        let record = self.record();
+        self.record_failed("mesh")?;
         let mut result =
-            guard("guided display mesh", || solidcore_tess::mesh_with_guides(&self.record, t, self.size(), guides).map_err(crate::tess_error))?;
+            guard("guided display mesh", || solidcore_tess::mesh_with_guides(record, t, self.size(), guides).map_err(crate::tess_error))?;
         result.mesh = self.flagged(result.mesh)?;
         Ok(result)
     }
@@ -4963,9 +4965,11 @@ impl Body {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
+            let record = self.record();
+            self.record_failed("mesh")?;
             let (plan, stats) = guard("export mesh", || {
                 solidcore_tess::mesh_with_planar(
-                    &self.record,
+                    record,
                     &crate::mesh_export::tess_spec(spec),
                     crate::mesh_export::tess_faces(faces),
                     self.size(),

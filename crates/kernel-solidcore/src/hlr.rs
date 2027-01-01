@@ -184,7 +184,12 @@ pub fn prepare_unless_freeform(b: &Brep, opts: &Options, cancel: &dyn Fn() -> bo
 /// As [`prepare_unless_freeform`].
 #[track_caller]
 pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: &dyn Fn() -> bool) -> Result<Option<Prepared>, HlrError> {
-    prepare_unless_freeform(body.record(), opts, cancel)
+    let record = body.record();
+    body.record_failed("hidden lines").map_err(|e| {
+        log::warn!("{e}");
+        HlrError::Invalid("body: the kernel that holds it gives no record")
+    })?;
+    prepare_unless_freeform(record, opts, cancel)
 }
 
 /// Apply the clips before tracing and resolving coincident hidden lines

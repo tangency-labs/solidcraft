@@ -866,23 +866,25 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
     }
 
+    /// A body whose kernel gives neither its triangles nor a record.
+    #[derive(Debug)]
+    struct Neither;
+    impl HeldBody for Neither {
+        fn backend(&self) -> BackendId {
+            BackendId("neither")
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            Err(BackendError::Exchange("no record".into()))
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
     /// A kernel need not give its triangles ([`HeldBody::tessellate`]): the body's record is meshed
     /// then, and a body that has neither is refused with why it has no record.
     #[test]
     fn a_held_body_whose_kernel_gives_no_triangles_is_meshed_from_its_record() {
-        #[derive(Debug)]
-        struct Neither;
-        impl HeldBody for Neither {
-            fn backend(&self) -> BackendId {
-                BackendId("neither")
-            }
-            fn export(&self) -> Result<Exported, BackendError> {
-                Err(BackendError::Exchange("no record".into()))
-            }
-            fn as_any(&self) -> &dyn std::any::Any {
-                self
-            }
-        }
         let t = crate::MeshTolerance::chord(0.1);
         let (_, held) = held_box();
         let mesh = held.mesh(&t).unwrap();
@@ -892,6 +894,22 @@ mod tests {
         assert_eq!(held.unmeshed_faces(), 0);
         let refused = Body::held(Arc::new(Neither)).mesh(&t);
         assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("gives no record")), "{refused:?}");
+    }
+
+    /// A body whose record can't be made is refused with why by what reads the whole record. It is not
+    /// taken for a body with no faces, which an export would write and a drawing would show as nothing.
+    #[test]
+    fn a_held_body_with_no_record_is_not_taken_for_an_empty_one() {
+        let held = Body::held(Arc::new(Neither));
+        let t = crate::MeshTolerance::chord(0.1);
+        for (what, refused) in [
+            ("mesh for a file", held.export_mesh(&crate::MeshSpec::chord(0.1)).err().map(|e| e.to_string())),
+            ("mesh with guides", held.mesh_with_guides(&t, &[]).err().map(|e| e.to_string())),
+            ("exact body", crate::exact::exact_body(&held).err().map(|e| e.to_string())),
+            ("hidden lines", crate::hlr::prepare_body_unless_freeform(&held, &Default::default(), &|| false).err().map(|e| e.to_string())),
+        ] {
+            assert!(refused.as_ref().is_some_and(|e| e.contains("gives no record")), "{what}: {refused:?}");
+        }
     }
 
     /// What a held body's validity reads comes from its kernel, with no record made: the shells
