@@ -35,7 +35,7 @@ thread_local! {
 
 /// Whether this window draws the Custom Opacity card.
 fn opacity_card(ctx: &egui::Context) -> bool {
-    let card = egui::Id::unique("sc_custom_opacity");
+    let card = egui::Id::unique(("sc_custom_opacity", ctx.viewport_id()));
     ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|layer| layer.id == card))
 }
 
