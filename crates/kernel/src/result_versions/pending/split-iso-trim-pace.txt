@@ -1,0 +1,1 @@
+split: a trim along a line of a spline face that runs at another pace than its edge between two checked points is traced now
