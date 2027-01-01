@@ -684,6 +684,29 @@ fn a_hole_through_the_hollow_keeps_its_wall_beside_one_through_a_solid_floor() {
     shells_open_at(&body, &[[-24.0, 3.0, 0.0]], t, solid - hollow);
 }
 
+/// Beside a hole through a solid floor, a hole that the hollow must keep clear of: a block of
+/// 60 x 40 x 8 shelled 3 all round, with a pocket of radius 3 down to z = 2, its hole of radius 1.5,
+/// and a hole of radius 2 and 1 deep in the bottom. The hollow, from z = 3 to 5, keeps 3 over that
+/// hole's floor: it stays above z = 4 within the radius `2 + 3`. A shell refused is no wrong one, but
+/// a shell made has that hollow, not one that leaves 2 over the floor.
+#[test]
+fn a_shallow_hole_under_the_hollow_keeps_its_wall_or_is_refused() {
+    all_fixes();
+    let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 8.0]).unwrap();
+    let pocket = make_cylinder([12.0, 0.0, 2.0], 3.0, 6.0).unwrap();
+    let hole = make_cylinder([12.0, 0.0, 0.0], 1.5, 2.0).unwrap();
+    let shallow = make_cylinder([-15.0, 0.0, 0.0], 2.0, 1.0).unwrap();
+    let body = less(less(less(block, pocket), hole), shallow);
+    let order = body.to_record().unwrap().1;
+    if shell(&body, &order, &[], -3.0).is_ok() {
+        let solid = 60.0 * 40.0 * 8.0 - PI * (9.0 * 6.0 + 1.5 * 1.5 * 2.0 + 4.0);
+        let hollow = (54.0 * 34.0 - PI * 36.0) * 2.0 - PI * 25.0;
+        let got = body.volume(1e-10).unwrap();
+        let want = solid - hollow;
+        assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+    }
+}
+
 /// solidcraft#43985: a plate of 30 x 30 x 10 with a boss of radius 2.5 under it, no wider than two
 /// walls of 3, so it stays solid: the hollow is the plate's alone, `24 x 24 x 7`. A hole up into the
 /// boss, as far as the plate or not, or a stepped one, is all that changes.

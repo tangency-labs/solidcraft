@@ -44,12 +44,17 @@ use crate::offset::thin_features::{
 };
 use crate::offset::wall_room::{edge_points, wall_kept};
 use crate::primitive::api_primitives::create_cylinder_on;
+use crate::query::api_queries::face_closest_point;
+use crate::query::brep::{BrepQuery, LiveBrepObjects};
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::edgeuse::{p1 as eu1, p2 as eu2};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, BrepId, EdgeId, FaceId};
+
+/// The body of a closest-point query on one body.
+const ONE: BrepId = BrepId::from_index(0);
 
 /// The faces reached from `seed` across edges that are not convex: a hole's sides and its floor.
 /// `None` where they are every face of `b`.
@@ -431,6 +436,18 @@ impl Plug {
         }
     }
 
+    /// The heights looked at: [`HEIGHTS`] over the hole's depth, and the floor of its copy grown by
+    /// `wall`.
+    fn heights(&self, wall: f64) -> Vec<f64> {
+        let mut heights: Vec<f64> = (0..HEIGHTS)
+            .map(|i| self.depth * f64::from(i) / f64::from(HEIGHTS - 1))
+            .collect();
+        if self.floor.is_some() {
+            heights.push(self.depth + self.deeper(wall));
+        }
+        heights
+    }
+
     /// The hole as a solid, its faces and rims carrying what the hole's carry in `b`.
     fn solid(&self, k: &mut Kernel, b: &Brep) -> Result<Brep> {
         let mut made = create_cylinder_on(k, &self.frame, self.radius, self.depth)?;
@@ -473,7 +490,8 @@ impl Plug {
 /// angle between two walls the inset's sharp corner is 1.42 walls from both.
 const PAST_CORNERS: f64 = 1.5;
 
-/// How many heights, and how many places round the hole, [`beside_a_hollow`] looks at.
+/// How many heights of a hole are looked at ([`Plug::heights`]), and how many places round it
+/// ([`beside_a_hollow`]).
 const HEIGHTS: u32 = 5;
 const PLACES: u32 = 8;
 
@@ -497,13 +515,7 @@ fn beside_a_hollow(
         .collect();
     let want = PAST_CORNERS * wall;
     let (origin, into) = (of.frame.origin(), of.frame.z_axis());
-    let mut heights: Vec<f64> = (0..HEIGHTS)
-        .map(|i| of.depth * f64::from(i) / f64::from(HEIGHTS - 1))
-        .collect();
-    if of.floor.is_some() {
-        heights.push(of.depth + of.deeper(wall));
-    }
-    for height in heights {
+    for height in of.heights(wall) {
         for i in 0..PLACES {
             k.check_cancelled("offset::filled_holes::beside_a_hollow")?;
             let (sin, cos) =
@@ -529,14 +541,32 @@ fn beside_a_hollow(
     Ok(false)
 }
 
-/// Whether the hollow of `made`, a shell of `b`, reaches into the hole `of` grown by `wall`: an end,
-/// a middle or a quarter of an edge of `made` lies in it and is not on `b`.
-fn reaches_into(k: &Kernel, b: &Brep, made: &Brep, of: &Plug, wall: f64) -> Result<bool> {
+/// Whether the hollow of `made`, a shell of `b`, reaches into the hole `of` grown by `wall`: a point
+/// tested of a face of `made` lies in it and is not on `b`. Tested are the ends, the middle and the
+/// quarters of the face's edges, and its nearest point to places on the hole's axis: of a plane or
+/// a cylinder along the axis, or a plane square to it, none is nearer.
+fn reaches_into(k: &mut Kernel, b: &Brep, made: &Brep, of: &Plug, wall: f64) -> Result<bool> {
     let on = 10.0 * made.tolerance().max(b.tolerance());
     let (origin, into) = (of.frame.origin(), of.frame.z_axis());
+    let mut read = made.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
+    let identity = query.effective_identity();
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
     for f in made.faces().ids() {
         k.check_cancelled("offset::filled_holes::reaches_into")?;
-        for p in edge_points(k, made, f)? {
+        let mut points = edge_points(k, made, f)?;
+        for height in of.heights(wall) {
+            let at = origin + into * height;
+            let far = match face_distance_lower_bound(k, made, f, at, of.radius + wall) {
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => false,
+                Ok(bound) => bound >= of.radius + wall,
+            };
+            if !far {
+                points.push(face_closest_point(k, &(ONE, made), &objects, (ONE, f), at)?.point);
+            }
+        }
+        for p in points {
             let height = into.dot(p - origin);
             let away = (p - origin).cross(into).length();
             if away >= of.radius + wall - on
