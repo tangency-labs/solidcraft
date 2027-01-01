@@ -10033,6 +10033,32 @@ mod tests {
         .unwrap()
     }
 
+    /// [`reach_of`] for a move that turns a face over, so that how the faces crossed before it
+    /// tells nothing about the meeting to reach (`turned_over`).
+    fn reach_of_turned_over(
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        moved: &[(FaceId, &Surface)],
+    ) -> LocalReach {
+        local_extension_reach_across(
+            k,
+            b,
+            faceuse_of(b, f),
+            moved,
+            &[],
+            &[],
+            1e-3,
+            &mut EdgeBounds::default(),
+            &Rounds::ALL,
+            false,
+            true,
+            &BTreeSet::new(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
     /// `x` is a certified upper bound of `want` within the B-rep's tolerance.
     fn bounds(b: &Brep, x: f64, want: f64) -> bool {
         x >= want - 1e-9 && x <= want + b.tolerance() + 1e-6
@@ -14016,9 +14042,15 @@ mod tests {
             let found = corner_at(&k, &b, own, vertex, &moved).unwrap();
             assert!(bounds(&b, found.reach, want), "{own:?}: {found:?}");
         }
-        let found = reach_of(&k, &b, round, &moved);
+        // (solidcraft#39008) The reach takes the meeting that crosses as the faces did before
+        // the move. The box's bottom looks down and the top of the ball looks up: as the bottom's
+        // new surface the dome is the bottom turned over, and the meeting that crosses as before
+        // is the ball's far side, √2375 + 48 along the ruling. The motion of a face that turns it
+        // by a right angle or more says so (`MovedSupport::turned_over`), and the reach is then
+        // told nothing of before, as here.
+        let found = reach_of_turned_over(&k, &b, round, &moved);
         assert!(bounds(&b, found.reach, want), "{found:?}");
-        let found = reach_of(&k, &b, side, &moved);
+        let found = reach_of_turned_over(&k, &b, side, &moved);
         assert!(bounds(&b, found.reach, sqrt(2400.0) - 48.0), "{found:?}");
         // drafted: every face at the vertex moves
         let leaning = Surface::from(crate::surface::plane::Plane::from_normal(
