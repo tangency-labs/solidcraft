@@ -222,9 +222,10 @@ fn on_panel(b: &Body, q: &Query, frame: &Rigid3, t: f64, own: &[Region2], tol: f
                 let depth = (plane.origin - frame.shift).dot(frame.z);
                 // Allow rounding only on the side the normal points out of. A pocket floor
                 // must stop short of the opposite face, even when the next layer of a hem
-                // lies within `level` across the gap (#41841).
+                // lies within `level` across the gap (#41841), or when a wall that stands on
+                // the opposite face is a rounding inside the thickness (#45236).
                 let toward = face_out.dot(frame.z) > 0.0;
-                let in_panel = if toward { depth > 0.0 && depth < t + level } else { depth > -level && depth < t };
+                let in_panel = if toward { depth > level && depth < t + level } else { depth > -level && depth < t - level };
                 if !in_panel {
                     continue;
                 }

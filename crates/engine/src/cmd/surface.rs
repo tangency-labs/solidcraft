@@ -704,6 +704,8 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
+    let given = super::edge_rail::included(s, p, cmd)?;
+    let p = &*given;
     // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
     let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
         Some((edges, body)) => {
@@ -778,6 +780,8 @@ fn surface_loft(s: &mut Session, p: &Value) -> Result<Value> {
 /// The Surface Loft feature `surface.loft` makes with `p`.
 pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     let cmd = "surface.loft";
+    let with_edges = super::edge_rail::included(s, p, cmd)?;
+    let p = &*with_edges;
     let given = p.get("sections").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`sections` must list the sections in order"))?;
     if !(2..=50).contains(&given.len()) {
         return Err(bad(cmd, "a loft needs 2…50 sections"));
@@ -9586,6 +9590,290 @@ mod tests {
         }
     }
 
+    /// #42831: Unstitch orders its pieces by each piece itself (non-fallback face name, or exact
+    /// bounding-box geometry when faces have only fallback index names), so neither a small edit
+    /// nor reversed input face storage order swaps `Body1` and `Body2`.
+    #[test]
+    fn unstitch_pieces_keep_their_order_across_edits_and_input_face_order() {
+        let build_wall = |height: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(
+                &mut s,
+                "sketch.spline.control_point",
+                json!({"points": [[0.0, 0.0], [51.9148, -43.4005], [143.7941, 86.2854], [219.4809, -17.9564]]}),
+            );
+            run(&mut s, "sketch.line", json!({"points": [[219.4809, -17.9564], [454.7778, -90.34]], "ids": ["c1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "c1"], "distance": height, "body_name": "P"}));
+            run(
+                &mut s,
+                "surface.trim",
+                json!({
+                    "body": "P",
+                    "plane": {"origin": [0, 0, 109.566], "normal": [0.0235, 0, 1]},
+                    "keep": [[89.24610712500001, 9.470153137500002, 53.73435824128125], [325.364505, -50.52902, 50.95996706625]]
+                }),
+            );
+            run(&mut s, "surface.extend", json!({"body": "P", "edges": [[325.364505, -50.52902, 101.9199341325]], "up_to": "bounds"}));
+            run(
+                &mut s,
+                "surface.extend",
+                json!({"body": "P", "edges": [[89.24610712500001, 9.470153137500002, 107.4687164825625]], "up_to": "bounds"}),
+            );
+            run(&mut s, "surface.stitch", json!({"bodies": ["P"]}));
+            run(&mut s, "surface.unstitch", json!({"body": "P"}));
+            run(&mut s, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 0.2, "body_name": "T"}));
+            s
+        };
+        let areas_and_vol = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+            let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+            let vt = solidcraft_kernel::measure(&st.body("T").unwrap().body).unwrap().volume;
+            (a1, a2, vt)
+        };
+        // Across all four heights from #42831, `Body1` stays on the `c1` face (`F2:side:c1`, ~25,703 mm²)
+        // and `Body2` stays on the `s1` face (`F2:side:s1`, ~45,380 mm²), so `T` stays on `s1`.
+        for h in [187.906, 188.0, 188.906, 190.0] {
+            let s = build_wall(h);
+            let (a1, a2, vt) = areas_and_vol(&s);
+            assert!(a1 < 30_000.0 && a2 > 40_000.0, "h={h}: Body1={a1}, Body2={a2}");
+            assert!((vt - a2 * 0.2).abs() < 2.0, "h={h}: T={vt} vs Body2*0.2={}", a2 * 0.2);
+        }
+
+        // Reversed input face storage order into Stitch -> Unstitch, both with history names and
+        // with legacy geometry_face_names = true (fallback index names only): Body1 and Body2 must
+        // keep the exact same geometric piece regardless of Stitch's operand order.
+        for geom_only in [false, true] {
+            let mut order_results = Vec::new();
+            for stitch_order in [["A", "B"], ["B", "A"]] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+                run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+                run(&mut s, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+                run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+                run(&mut s, "surface.stitch", json!({"bodies": stitch_order}));
+                if geom_only {
+                    let mut doc = (*s.doc).clone();
+                    doc.features.last_mut().unwrap().geometry_face_names = true;
+                    s.set_doc(doc);
+                    s.refresh();
+                }
+                let stitched_name = s.world_state().unwrap().bodies[0].name.clone();
+                run(&mut s, "surface.unstitch", json!({"body": stitched_name}));
+                let st = s.world_state().unwrap();
+                let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+                let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+                order_results.push((a1, a2));
+            }
+            assert!((order_results[0].0 - order_results[1].0).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
+            assert!((order_results[0].1 - order_results[1].1).abs() < 1e-6, "geom_only={geom_only}: {order_results:?}");
+        }
+    }
+
+    /// #42831: opening a design saved before deterministic Unstitch ordering whose saved `Body1`
+    /// and `Body2` are in the opposite order keeps later steps (`Thicken` on `Body2`) on the exact
+    /// piece they were made on, with no stale-body warning, and keeps following subsequent edits.
+    #[test]
+    fn unstitch_saved_design_keeps_later_steps_on_their_piece_when_order_differs() {
+        // Build a two-face stitched wall (`A` area 100 at x in [0, 10], `B` area 250 at x in [10, 35]),
+        // unstitched with reversed body_names `["Body2", "Body1"]` so that in the saved 0.75.0-style
+        // model `Body1` is the 250 mm² piece (`B`) and `Body2` is the 100 mm² piece (`A`), and `T`
+        // thickens `Body2` (`A`, volume 200 mm³).
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        run(&mut s, "surface.unstitch", json!({"body": "A"}));
+        // Force the saved model to have Body1 = B (250 mm²) and Body2 = A (100 mm²), opposite to
+        // our new deterministic order (A first, B second).
+        let unstitch_id = s.doc.features.last().unwrap().id;
+        {
+            let mut doc = (*s.doc).clone();
+            doc.feature_mut(unstitch_id).unwrap().body_names = vec!["Body2".into(), "Body1".into()];
+            s.set_doc(doc);
+            s.refresh();
+        }
+        run(&mut s, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 2, "body_name": "T"}));
+        let t_saved = solidcraft_kernel::measure(&s.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
+        assert!((t_saved - 200.0).abs() < 1e-6, "saved T should thicken 100 mm² face A by 2 mm: {t_saved}");
+
+        // Now save the model, then simulate an older (format 105 / 0.75.0) file where the Unstitch
+        // feature stored `body_names: ["Body1", "Body2"]` (the old build's reversed face order).
+        let saved_model = s.model.saved(&s.doc).unwrap();
+        let mut legacy_json: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        legacy_json["format"] = json!("solidcraft/105");
+        legacy_json.as_object_mut().unwrap().remove("format_pending");
+        let unstitch_entry = legacy_json["features"].as_array_mut().unwrap().iter_mut().find(|f| f["type"] == "unstitch").unwrap();
+        unstitch_entry["body_names"] = json!(["Body1", "Body2"]);
+
+        let legacy_doc = solidcraft_doc::format::read(&legacy_json.to_string()).unwrap();
+        assert_eq!(legacy_doc.unstitch_names_unsettled, vec![unstitch_id], "format 105 Unstitch must record its ID");
+        let mut opened = Session::opened(legacy_doc, None);
+        let said = crate::cmd::piece_names::settle(&mut opened, Some(&saved_model));
+        assert!(said.is_empty(), "expected clean settlement without warnings: {said:?}");
+        assert!(opened.doc.unstitch_names_unsettled.is_empty());
+        assert!(!opened.is_dirty() && opened.undo.is_empty());
+
+        // `Body1`, `Body2`, and `T` must match the saved model cleanly (T stays on face A: 200 mm³).
+        let st = opened.world_state().unwrap();
+        let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+        let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+        let vt = solidcraft_kernel::measure(&st.body("T").unwrap().body).unwrap().volume;
+        assert!((a1 - 250.0).abs() < 1e-6, "Body1 must stay on B (250 mm²): {a1}");
+        assert!((a2 - 100.0).abs() < 1e-6, "Body2 must stay on A (100 mm²): {a2}");
+        assert!((vt - 200.0).abs() < 1e-6, "T must stay on A (200 mm³): {vt}");
+
+        // Editing Extrude1's distance from 10 to 15 must update T live on face A (300 mm³), not B!
+        let extrude_a = opened.doc.features.iter().find(|f| f.name == "SurfaceExtrude1").unwrap().name.clone();
+        run(&mut opened, "timeline.edit", json!({"feature": extrude_a, "set": {"extent.distance": 15}}));
+        let vt_after = solidcraft_kernel::measure(&opened.world_state().unwrap().body("T").unwrap().body).unwrap().volume;
+        assert!((vt_after - 300.0).abs() < 1e-6, "T must follow edits on face A (300 mm³): {vt_after}");
+
+        // Translation invariance for fallback-named Unstitch pieces whose X centres straddle a
+        // 1e-4 mm grid line: shifting the whole model by -1e-5 mm keeps Body1 and Body2 in the
+        // exact same order.
+        let mut trans_areas = Vec::new();
+        for dx in [0.0_f64, -0.00001_f64] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            // Two stitched strips whose X centres sit at 10.000049 and 10.000051 (straddling
+            // 10.00005), with Y centres at +5 (length 4) and -5 (length 10) respectively.
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000049 + dx, 7.0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000051 + dx, -10.0], [10.000051 + dx, 0.0]], "ids": ["l2"]}));
+            run(&mut s, "sketch.line", json!({"points": [[10.000049 + dx, 3.0], [10.000051 + dx, 0.0]], "ids": ["l3"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "C"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "C"]}));
+            {
+                let mut doc = (*s.doc).clone();
+                doc.features.last_mut().unwrap().geometry_face_names = true;
+                s.set_doc(doc);
+                s.refresh();
+            }
+            run(&mut s, "surface.unstitch", json!({"body": "A"}));
+            let st = s.world_state().unwrap();
+            let a1 = solidcraft_kernel::measure(&st.body("Body1").unwrap().body).unwrap().area;
+            let a2 = solidcraft_kernel::measure(&st.body("Body2").unwrap().body).unwrap().area;
+            let a3 = solidcraft_kernel::measure(&st.body("Body3").unwrap().body).unwrap().area;
+            trans_areas.push((a1, a2, a3));
+        }
+        assert!((trans_areas[0].0 - trans_areas[1].0).abs() < 1e-6, "translation swapped Body1: {trans_areas:?}");
+        assert!((trans_areas[0].1 - trans_areas[1].1).abs() < 1e-6, "translation swapped Body2: {trans_areas:?}");
+        assert!((trans_areas[0].2 - trans_areas[1].2).abs() < 1e-6, "translation swapped Body3: {trans_areas:?}");
+
+        // Older design whose Unstitch is suppressed or behind the history marker on open: settling
+        // keeps that ID in `unstitch_names_unsettled`, and bringing the Unstitch back
+        // (unsuppressing or rolling the marker forward) emits a check warning for the dependent
+        // Thicken and clears its ID.
+        for rolled_back in [false, true] {
+            let mut deferred_json = legacy_json.clone();
+            let unstitch_at = deferred_json["features"].as_array().unwrap().iter().position(|f| f["type"] == "unstitch").unwrap();
+            if rolled_back {
+                deferred_json["marker"] = json!(unstitch_at);
+            } else {
+                deferred_json["features"][unstitch_at]["suppressed"] = json!(true);
+            }
+            let deferred_doc = solidcraft_doc::format::read(&deferred_json.to_string()).unwrap();
+            let mut deferred_s = Session::opened(deferred_doc, None);
+            let said = crate::cmd::piece_names::settle(&mut deferred_s, None);
+            assert!(said.is_empty(), "rolled_back={rolled_back}: deferred Unstitch should not warn on open: {said:?}");
+            assert_eq!(
+                deferred_s.doc.unstitch_names_unsettled,
+                vec![unstitch_id],
+                "rolled_back={rolled_back}: deferred Unstitch must keep its pending ID"
+            );
+            let reply = if rolled_back {
+                deferred_s.execute("timeline.rollback", &json!({"position": "end"})).unwrap()
+            } else {
+                let unstitch_name =
+                    deferred_s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Unstitch { .. })).unwrap().name.clone();
+                deferred_s.execute("timeline.suppress", &json!({"feature": unstitch_name, "suppressed": false})).unwrap()
+            };
+            let warnings = reply["warnings"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            assert!(
+                warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains(crate::cmd::piece_names::STEPS_TO_CHECK))),
+                "rolled_back={rolled_back}: bringing back deferred Unstitch must warn about dependent Thicken: {reply}"
+            );
+            assert!(deferred_s.doc.unstitch_names_unsettled.is_empty(), "rolled_back={rolled_back}: ID clears once brought back");
+        }
+
+        // Older design with TWO Unstitches — one active (with Thicken `T1`) and one suppressed
+        // (with Thicken `T2`): opening settles the active one once and keeps only the suppressed ID;
+        // saving and reopening emits no warning and adopts the saved model with no second rebuild;
+        // toggling the already-settled first Unstitch emits no warning; unsuppressing the second
+        // warns only for it and clears its ID.
+        let mut two = Session::default();
+        run(&mut two, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["l1"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 0], [35, 0]], "ids": ["l2"]}));
+        run(&mut two, "sketch.line", json!({"points": [[0, 20], [10, 20]], "ids": ["l3"]}));
+        run(&mut two, "sketch.line", json!({"points": [[10, 20], [35, 20]], "ids": ["l4"]}));
+        run(&mut two, "sketch.finish", json!({}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l1"], "distance": 10, "body_name": "A1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l2"], "distance": 10, "body_name": "B1"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A1", "B1"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A1"}));
+        let u1_id = two.doc.features.last().unwrap().id;
+        let u1_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body2"], "thickness": 2, "body_name": "T1"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l3"], "distance": 10, "body_name": "A2"}));
+        run(&mut two, "surface.extrude", json!({"sketch": "S", "curves": ["l4"], "distance": 10, "body_name": "B2"}));
+        run(&mut two, "surface.stitch", json!({"bodies": ["A2", "B2"]}));
+        run(&mut two, "surface.unstitch", json!({"body": "A2"}));
+        let u2_id = two.doc.features.last().unwrap().id;
+        let u2_name = two.doc.features.last().unwrap().name.clone();
+        run(&mut two, "surface.thicken", json!({"bodies": ["Body4"], "thickness": 2, "body_name": "T2"}));
+        run(&mut two, "timeline.suppress", json!({"feature": u2_name, "suppressed": true}));
+
+        let saved_two = two.model.saved(&two.doc).unwrap();
+        let mut old_two_json: serde_json::Value = serde_json::from_str(&two.doc.to_json()).unwrap();
+        old_two_json["format"] = json!("solidcraft/105");
+        old_two_json.as_object_mut().unwrap().remove("format_pending");
+        let old_two_doc = solidcraft_doc::format::read(&old_two_json.to_string()).unwrap();
+        assert_eq!(old_two_doc.unstitch_names_unsettled, vec![u1_id, u2_id]);
+
+        let mut s_two = Session::opened(old_two_doc, None);
+        let said1 = crate::cmd::piece_names::settle(&mut s_two, Some(&saved_two));
+        assert!(said1.is_empty(), "first open must settle U1 cleanly: {said1:?}");
+        assert_eq!(s_two.doc.unstitch_names_unsettled, vec![u2_id], "only suppressed U2 remains unsettled");
+        assert!(!crate::cmd::piece_names::unsettled(&s_two.doc), "no active Unstitch remains unsettled");
+
+        let dir = tempfile::tempdir().unwrap();
+        let resaved_path = dir.path().join("two-unstitches-saved.sc");
+        let save_reply = run(&mut s_two, "file.save_as", json!({"path": resaved_path}));
+        assert!(!save_reply.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "save must not warn: {save_reply}");
+
+        let mut s_reopen = Session::default();
+        let open2 = run(&mut s_reopen, "doc.open", json!({"path": resaved_path}));
+        assert!(!open2.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "second open must not warn: {open2}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+        assert!(!s_reopen.doc.has_names_to_settle(), "reopened design has no active names to settle");
+        assert!(!s_reopen.model.state().has_face_history(), "reopened design adopts saved model without a second rebuild");
+
+        // Toggling already-settled U1 emits no warning.
+        let _ = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": true}));
+        let toggle_u1 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u1_name, "suppressed": false}));
+        assert!(!toggle_u1.to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "already-settled U1 must not warn: {toggle_u1}");
+        assert_eq!(s_reopen.doc.unstitch_names_unsettled, vec![u2_id]);
+
+        // Unsuppressing deferred U2 warns only for U2's dependent Thicken and clears U2's ID.
+        let unsup_u2 = run(&mut s_reopen, "timeline.suppress", json!({"feature": u2_name, "suppressed": false}));
+        assert!(unsup_u2["warnings"].to_string().contains(crate::cmd::piece_names::STEPS_TO_CHECK), "unsuppressing U2 must warn: {unsup_u2}");
+        assert!(unsup_u2["warnings"].to_string().contains(&u2_name), "warning should name U2: {unsup_u2}");
+        assert!(!unsup_u2["warnings"].to_string().contains(&u1_name), "warning must not name settled U1: {unsup_u2}");
+        assert!(s_reopen.doc.unstitch_names_unsettled.is_empty());
+    }
+
     #[cfg(feature = "solidcore")]
     #[test]
     fn thicken_a_saved_sculpted_refined_form_keeps_source_and_requires_a_valid_solid() {
@@ -14187,6 +14475,210 @@ mod tests {
         run(&mut s, "surface.extend", json!({"body": "Half", "edges": [[0, 10, 10]], "up_to": "bounds"}));
         let want = 150.0 * std::f64::consts::PI;
         assert!((area(&s, "Half") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Half")); // (measured on meshes)
+    }
+
+    /// #34039's sheet as its issue builds it: two cubic control-point spans, each the parabola
+    /// y = x (24 − x) / 48 over 0…24 (the second turned a quarter about (24, 0), up to (24, 24)),
+    /// extruded 20 along Z as `P` and trimmed at z = 10. Each arc is
+    /// L = ∫₀²⁴ √(1 + (1/2 − x/24)²) dx = 48 ∫₀^½ √(1 + t²) dt = 6√5 + 24 asinh(1/2)
+    /// = 24.965491666…, which it returns: the sheet as trimmed is 2 · 10 L.
+    fn parabola_pair_trimmed(s: &mut Session) -> f64 {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(s, "sketch.spline.control_point", json!({"points": [[24, 0], [28, 8], [28, 16], [24, 24]]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "s2"], "distance": 20, "body_name": "P"}));
+        run(s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [[12, 3, 5], [27, 12, 5]]}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(s, "P") - 20.0 * l).abs() < 1e-6, "{} vs {}", area(s, "P"), 20.0 * l);
+        l
+    }
+
+    /// The sheet's faces, edges and shells.
+    fn sheet_topology(s: &Session, name: &str) -> (usize, usize, usize) {
+        let state = s.world_state().unwrap();
+        let b = &state.body(name).unwrap().body;
+        (b.face_count(), b.edge_count(), b.shell_count())
+    }
+
+    /// #34039: both top edges of the two-face sheet back to the bounds in one Surface Extend:
+    /// each face back to 0…20 on its own surface, 2 · 20 L, sewn along the whole seam (one shell,
+    /// 4 + 4 − 1 = 7 edges). 0.69.0 refused it ("not supported yet: going back to the bounds of
+    /// more than one face at a time"). Saved and opened again, it is the same.
+    #[test]
+    fn extend_two_faces_back_to_their_bounds_in_one_feature() {
+        let mut s = Session::default();
+        let l = parabola_pair_trimmed(&mut s);
+        run(&mut s, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10], [27, 12, 10]], "up_to": "bounds"}));
+        assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "P"), 40.0 * l);
+        assert_eq!(sheet_topology(&s, "P"), (2, 7, 1));
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "P") - 40.0 * l).abs() < 1e-6);
+        assert_eq!(sheet_topology(&cold, "P"), (2, 7, 1));
+    }
+
+    /// #34039: a face whose bounds no longer meet its neighbour's is left apart from it, and the
+    /// user is told. One parabola span of [`parabola_pair_trimmed`] extruded 0…20 twice, one copy
+    /// cut to z 0…10 and the other to 10…20, the two stitched along the cut (2 · 10 L, one shell,
+    /// 4 + 4 − 1 = 7 edges). The low one back to its bounds is the whole 0…20, lying over the high
+    /// one, so it can't be sewn along the cut again: 20 L + 10 L in two shells of 4 edges each, as
+    /// 0.69.0 built it without a word. Opened again, the warning is still there. A face that is
+    /// sewn back gives none.
+    #[test]
+    fn a_face_back_on_its_bounds_left_apart_from_its_neighbour_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, z) in [("Low", 5), ("High", 15)] {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 20, "body_name": name}));
+            run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [12, 3, z]}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High"]}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(&s, "Low") - 20.0 * l).abs() < 1e-6, "{}", area(&s, "Low"));
+        assert_eq!(sheet_topology(&s, "Low"), (2, 7, 1));
+        let reply = run(&mut s, "surface.extend", json!({"body": "Low", "edges": [[12, 3, 0]], "up_to": "bounds"}));
+        assert!((area(&s, "Low") - 30.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "Low"), 30.0 * l);
+        assert_eq!(sheet_topology(&s, "Low"), (2, 8, 2));
+        let apart = "the face is back on its bounds but no longer meets the faces beside it along the edges they shared, so it is left apart from the other faces, its edges open";
+        assert_eq!(reply["warning"], apart, "{reply}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let extend = cold.doc.features.last().unwrap().id;
+        assert_eq!(cold.model.result(extend).unwrap().warning.as_deref(), Some(apart));
+        // The command's schema names this outcome too, not only the sewn one.
+        let help = run(&mut s, "engine.describe", json!({"command": "surface.extend"}));
+        let input = help["input"].to_string();
+        assert!(input.contains("one face picked alone is left apart from them, with a warning, and several are refused"), "{input}");
+
+        let mut sewn = Session::default();
+        parabola_pair_trimmed(&mut sewn);
+        let reply = run(&mut sewn, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        assert!(reply["warning"].is_null(), "{reply}");
+    }
+
+    /// The names of the edges two faces of the sheet share, in order.
+    fn seam_names(s: &mut Session, body: &str) -> Vec<String> {
+        let edges = run(s, "model.edges", json!({"body": body}));
+        let mut names: Vec<String> = edges["edges"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap().to_string()).collect();
+        names.retain(|n| n.contains('|'));
+        names.sort();
+        names
+    }
+
+    /// #34039's two faces back on their bounds in two features, either one first: the second face
+    /// meets one that already reaches to z = 20 and is sewn to it all along, so the sheet is the
+    /// one both make in one feature: 40 L, 7 edges, one shell, no warning, also opened again. The
+    /// seam is one edge and keeps its name all the way, so what was picked on it stays picked.
+    #[test]
+    fn faces_back_to_their_bounds_in_two_features_are_the_sheet_they_are_in_one() {
+        let tops = [json!([12, 3, 10]), json!([27, 12, 10])];
+        for [first, second] in [[0, 1], [1, 0]] {
+            let mut s = Session::default();
+            let l = parabola_pair_trimmed(&mut s);
+            let seam = seam_names(&mut s, "P");
+            assert_eq!(seam.len(), 1, "{seam:?}");
+            for i in [first, second] {
+                let reply = run(&mut s, "surface.extend", json!({"body": "P", "edges": [tops[i]], "up_to": "bounds"}));
+                assert!(reply["warning"].is_null(), "{first} first, face {i}: {reply}");
+                assert_eq!(seam_names(&mut s, "P"), seam, "{first} first, after face {i}");
+            }
+            assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{first} first: {} vs {}", area(&s, "P"), 40.0 * l);
+            assert_eq!(sheet_topology(&s, "P"), (2, 7, 1), "{first} first");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "P") - 40.0 * l).abs() < 1e-6);
+            assert_eq!(sheet_topology(&cold, "P"), (2, 7, 1), "{first} first, opened again");
+        }
+    }
+
+    /// The two arcs of [`parabola_pair_trimmed`] extruded apart, the first cut at z = 10 and the
+    /// second in two at z = 14, all three stitched. Back on its bounds the first would run on past
+    /// the lower piece along the upper one, which it was not sewn to: it is left apart (40 L, two
+    /// shells, as 0.73.0 built it without a word) and the warning says why.
+    #[test]
+    fn a_face_back_on_its_bounds_along_a_face_it_was_not_sewn_to_says_so() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [8, 4], [16, 4], [24, 0]]}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[24, 0], [28, 8], [28, 16], [24, 24]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        for (name, curve, cut, keep) in [("P", "s1", 10, [12, 3, 5]), ("Q", "s2", 14, [27, 12, 5]), ("R", "s2", 14, [27, 12, 18])] {
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [curve], "distance": 20, "body_name": name}));
+            run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, cut], "normal": [0, 0, 1]}, "keep": keep}));
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R"]}));
+        let reply = run(&mut s, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        assert!((area(&s, "P") - 40.0 * l).abs() < 1e-6, "{} vs {}", area(&s, "P"), 40.0 * l);
+        assert_eq!(sheet_topology(&s, "P").2, 2);
+        let why = "the face is back on its bounds but would lie along an edge of a face it was not sewn to there, so it is left apart from the other faces, its edges open";
+        assert_eq!(reply["warning"], why, "{reply}");
+    }
+
+    /// `extend-bounds-one-face-of-two-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI
+    /// from [`parabola_pair_trimmed`] with only the first face's top edge (12, 3, 10) back to the
+    /// bounds. 0.69.0 untrimmed that face apart from the other: 10 L + 20 L = 30 L in two shells
+    /// of 4 edges each. This build sews it back to the other face along the seam they shared
+    /// (z 0…10), its side free on above (split at the other face's corner): the same 30 L, one
+    /// shell of 4 + 1 + 4 − 1 = 8 edges (the offset family's pending result version,
+    /// `offset-extend-bounds-sews-the-faces-back.txt`). Opened, the design is shown as saved,
+    /// the rebuild says the sheet came out differently (2 shells saved, 1 rebuilt) and keeps it,
+    /// and Undo shows it rebuilt, as the design built fresh here.
+    #[test]
+    fn one_face_back_to_its_bounds_saved_by_0_69_0_says_it_came_out_differently() {
+        let mut fresh = Session::default();
+        let l = parabola_pair_trimmed(&mut fresh);
+        run(&mut fresh, "surface.extend", json!({"body": "P", "edges": [[12, 3, 10]], "up_to": "bounds"}));
+        assert!((area(&fresh, "P") - 30.0 * l).abs() < 1e-6, "built here: {}", area(&fresh, "P"));
+        assert_eq!(sheet_topology(&fresh, "P"), (2, 8, 1), "built here: sewn");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-bounds-one-face-of-two-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 2), "shown as 0.69.0 saved it: apart");
+        assert!((area(&opened, "P") - 30.0 * l).abs() < 1e-6);
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("P came out differently") && said.contains("2 shells saved, 1 rebuilt"), "{said}");
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 2), "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        assert_eq!(sheet_topology(&opened, "P"), (2, 8, 1), "rebuilt here: sewn");
+        assert!((area(&opened, "P") - 30.0 * l).abs() < 1e-6);
+    }
+
+    /// Two designs saved by the SolidCraft 0.73.0 release CLI, each [`parabola_pair_trimmed`] with
+    /// its faces back to their bounds in two features, (12, 3, 10) then (27, 12, 10). 0.73.0 left
+    /// the two faces apart: 40 L in two shells of 4 edges each.
+    /// `extend-bounds-one-after-the-other-0.73.0.sc` ends there: it opens as saved, the rebuild
+    /// says the sheet came out differently (2 shells saved, 1 rebuilt), and Undo shows it sewn, 7
+    /// edges. `extend-bounds-parted-then-stitched-0.73.0.sc` goes on with a Stitch of the sheet,
+    /// which sewed the two by hand: the same 7 edges in one shell, so it opens with nothing to
+    /// say, the Stitch taking the sheet already sewn.
+    #[test]
+    fn faces_back_to_their_bounds_in_two_features_saved_by_0_73_0() {
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
+        let open = |file: &str| {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+            let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+            run(&mut opened, "doc.open", json!({"path": path}));
+            assert!((area(&opened, "P") - 40.0 * l).abs() < 1e-6, "{file}: {}", area(&opened, "P"));
+            let shown = sheet_topology(&opened, "P");
+            let said = opened.settle_recheck(true).join(" ");
+            (opened, shown, said)
+        };
+        let (mut parted, shown, said) = open("extend-bounds-one-after-the-other-0.73.0.sc");
+        assert_eq!(shown, (2, 8, 2), "shown as 0.73.0 saved it: apart");
+        assert!(said.contains("P came out differently") && said.contains("2 shells saved, 1 rebuilt"), "{said}");
+        run(&mut parted, "edit.undo", json!({}));
+        assert_eq!(sheet_topology(&parted, "P"), (2, 7, 1), "rebuilt here: sewn");
+        assert!((area(&parted, "P") - 40.0 * l).abs() < 1e-6);
+
+        let (stitched, shown, said) = open("extend-bounds-parted-then-stitched-0.73.0.sc");
+        assert_eq!((shown, said.as_str()), ((2, 7, 1), ""));
+        assert_eq!(sheet_topology(&stitched, "P"), (2, 7, 1));
+        assert!((area(&stitched, "P") - 40.0 * l).abs() < 1e-6);
+        for f in &stitched.doc.features {
+            assert!(stitched.model.result(f.id).is_none_or(|r| r.error.is_none()), "{} builds here", f.name);
+        }
     }
 
     /// Tangent off a straight side of a face trimmed within its cylinder runs off flat (a face
