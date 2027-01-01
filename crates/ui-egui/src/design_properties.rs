@@ -1094,7 +1094,7 @@ mod tests {
         super::open_object(&mut h.app, "occurrence.properties", &json!({"occurrence":seat["occurrence"],"path":path}), String::new());
         h.frames(4);
         assert!(h.widget("This placement belongs to the subassembly. Changing it affects every use of that subassembly.").is_some());
-        h.step(&json!({"widget":"Override"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
         h.frames(2);
         h.step(&json!({"click":{"handle":"dialog:Override:Reference"}})).unwrap();
         h.frames(3);
@@ -1125,7 +1125,7 @@ mod tests {
         h.frames(4);
         assert!(h.widget("This placement is read-only. Edit it in the linked design.").is_some());
         let undo = h.app.session.undo.len();
-        h.step(&json!({"widget":"Override"})).unwrap();
+        h.step(&json!({"click":{"handle":"dialog:Override"}})).unwrap();
         h.frames(2);
         assert!(crate::scenario::handle_at("dialog:Override:Reference").is_none());
         assert_eq!(h.app.session.undo.len(), undo);
