@@ -25,6 +25,8 @@ pub const MAX_COORD: f64 = 1e9;
 pub const POINT_SIZE: std::ops::RangeInclusive<f64> = 0.5..=16.0;
 /// Most filters on one cloud.
 pub const MAX_FILTERS: usize = 8;
+/// Filters the view applies: a cloud's first ones.
+pub const VIEW_FILTERS: usize = 4;
 /// Properties every cloud has besides its file's: the coordinates in the design.
 pub const COORDINATES: [&str; 3] = ["x", "y", "z"];
 /// Length units a point cloud file may be in, and millimetres per unit.
@@ -86,7 +88,9 @@ pub struct PointCloud {
     /// Only the elements within every filter's range are shown.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub filters: Vec<Filter>,
-    /// The file the cloud was read from, to read again (`pointcloud.reload`).
+    /// The file the cloud was read from, to read again (`pointcloud.reload`): whole in memory, and
+    /// relative to the design's folder in its file where they share a root. Designs saved before
+    /// that hold it whole.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source: String,
     /// The most points the file was read under, which a reload reads it under again; `None`: the
@@ -202,6 +206,49 @@ impl PointFilter<'_> {
     }
 }
 
+/// What a filter keeps as the view reads it ([`PointCloud::view_keep`]): the shaders compare in
+/// single precision, and know a set of values as 32 bits from the property's smallest named one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ViewKeep {
+    /// The values within a range, ends included.
+    Range([f32; 2]),
+    /// The whole values `offset + i` for each bit `i` set in `mask`.
+    Values { offset: i32, mask: u32 },
+}
+
+impl ViewKeep {
+    /// Whether the view shows a point with the value `v`. The same steps as `cloud_keeps` in the
+    /// viewport's shader (`viewport.wgsl`): change both together.
+    pub fn keeps(self, v: f32) -> bool {
+        match self {
+            ViewKeep::Range([lo, hi]) => v >= lo && v <= hi,
+            ViewKeep::Values { offset, mask } => {
+                let bit = (v.round_ties_even() as i32).wrapping_sub(offset as f32 as i32);
+                v.is_finite() && (0..32).contains(&bit) && (mask >> bit) & 1 == 1
+            }
+        }
+    }
+}
+
+/// The filters of a cloud as the view applies them to its points ([`PointCloud::view_filter`]).
+#[derive(Clone, Debug)]
+pub struct ViewFilter<'a> {
+    entries: Vec<(Source<'a>, ViewKeep)>,
+}
+
+impl ViewFilter<'_> {
+    /// Whether the view shows point `index`, which is at `world` in the design.
+    pub fn keeps(&self, index: usize, world: Vec3) -> bool {
+        self.entries.iter().all(|(source, keep)| {
+            let value = match *source {
+                Source::Coordinate(k) => [world.x, world.y, world.z].get(k).map(|v| *v as f32),
+                Source::Corners(v) | Source::Element(v) => v.get(index).copied(),
+            };
+            value.is_some_and(|v| keep.keeps(v))
+        })
+    }
+}
+
 /// How a cloud's points are coloured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -301,6 +348,11 @@ fn yes() -> bool {
     true
 }
 
+/// How far a point so far from the cloud's first can be off by its single precision.
+fn rounding(p: [f64; 3]) -> f64 {
+    f64::from(f32::EPSILON) * p.iter().fold(0.0_f64, |m, v| m.max(v.abs()))
+}
+
 impl PointCloud {
     pub fn len(&self) -> usize {
         self.points.len()
@@ -328,6 +380,40 @@ impl PointCloud {
         let local = self.origin + Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]));
         Some(crate::apply_point(&self.transform, local))
     }
+    /// Where the `i`th point is in the cloud's file, in its own units and up axis, and how far off
+    /// that can be: the points are single precision from the cloud's first. Changing the cloud's
+    /// units, up axis or placement leaves both alone.
+    pub fn file_place(&self, i: usize) -> Option<(Vec3, f64)> {
+        let [x, y, z] = self.points.get(i)?.map(f64::from);
+        let per_mm = 1.0 / unit_scale(&self.units).unwrap_or(1.0);
+        let p = (self.origin + Vec3::new(x, y, z)) * per_mm;
+        let within = rounding([x, y, z]) * per_mm;
+        let [x, y, z] = self.up.lay([p.x, p.y, p.z]);
+        Some((Vec3::new(x, y, z), within))
+    }
+    /// The points at `places` of the cloud's file ([`Self::file_place`]), by index: `None` where
+    /// the cloud has no point there now. A point read again from another first point can differ by
+    /// what rounding took from it then and now, which is allowed for, and no more.
+    pub fn points_at(&self, places: &[(Vec3, f64)]) -> Vec<Option<usize>> {
+        let scale = unit_scale(&self.units).unwrap_or(1.0);
+        let far = self.origin.x.abs().max(self.origin.y.abs()).max(self.origin.z.abs());
+        let wanted: Vec<([f64; 3], f64)> = places
+            .iter()
+            .map(|(p, within)| {
+                let [x, y, z] = self.up.stand([p.x * scale, p.y * scale, p.z * scale]);
+                let at = [x - self.origin.x, y - self.origin.y, z - self.origin.z];
+                (at, 2.0 * (rounding(at) + within * scale) + 4.0 * f64::EPSILON * far)
+            })
+            .collect();
+        cad_geom::near_points::points_at(self.points.iter().map(|p| p.map(f64::from)), &wanted)
+    }
+    /// The shown point nearest each of `at` (design positions), by index; `None` when none is
+    /// shown.
+    pub fn nearest_shown(&self, at: &[Vec3]) -> Vec<Option<usize>> {
+        let filter = self.point_filter();
+        let shown = (0..self.len()).map(|i| self.world_point(i).filter(|p| filter.is_empty() || filter.keeps(i, *p)).map(|p| [p.x, p.y, p.z]));
+        cad_geom::near_points::nearest_points(shown, &at.iter().map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>())
+    }
     /// Transform a world-space ray `(o, d)` into the raw `points` frame (before `origin` and
     /// `transform`). Because `transform` is rigid, distances along and perpendicular to the ray
     /// are preserved exactly.
@@ -341,11 +427,32 @@ impl PointCloud {
         let ld = (crate::apply_point(&inv, o + dir) - crate::apply_point(&inv, o)).normalized()?;
         Some((lo, ld))
     }
-    /// Pre-resolved filter test for points of this cloud: matches the GPU shader and histogram
-    /// filter semantics on `On::Point` properties and design coordinates (`x`, `y`, `z`).
+    /// Pre-resolved filter test for points of this cloud: every filter as it is written, in
+    /// double precision, on `On::Point` properties and design coordinates (`x`, `y`, `z`).
+    /// [`PointCloud::view_filter`] tells which points the view shows.
     pub fn point_filter(&self) -> PointFilter<'_> {
         let entries = self.filters.iter().filter_map(|f| self.source(&f.property, On::Point).map(|source| (source, &f.keep))).collect();
         PointFilter { entries }
+    }
+    /// What `filter` keeps in the view.
+    pub fn view_keep(&self, filter: &Filter) -> ViewKeep {
+        match &filter.keep {
+            Keep::Range { range } => ViewKeep::Range(range.map(|v| v as f32)),
+            Keep::Values { values } => {
+                let offset = self.complex.names(&filter.property).and_then(|n| n.values.iter().map(|(v, _)| *v).min()).unwrap_or(0);
+                let mask = values
+                    .iter()
+                    .filter_map(|v| u32::try_from(i64::from(*v) - i64::from(offset)).ok())
+                    .filter(|i| *i < 32)
+                    .fold(0u32, |m, i| m | 1 << i);
+                ViewKeep::Values { offset, mask }
+            }
+        }
+    }
+    /// The filters the view applies to this cloud's points, its first [`VIEW_FILTERS`].
+    pub fn view_filter(&self) -> ViewFilter<'_> {
+        let filters = self.filters.iter().take(VIEW_FILTERS);
+        ViewFilter { entries: filters.filter_map(|f| self.source(&f.property, On::Point).map(|s| (s, self.view_keep(f)))).collect() }
     }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.
@@ -547,11 +654,12 @@ type Corners = Option<([f32; 3], [f32; 3])>;
 pub struct Points {
     values: Arc<[f32]>,
     bounds: Arc<std::sync::OnceLock<Corners>>,
+    digest: Arc<std::sync::OnceLock<u64>>,
 }
 
 impl Points {
     pub fn new(values: Arc<[f32]>) -> Points {
-        Points { values, bounds: Default::default() }
+        Points { values, bounds: Default::default(), digest: Default::default() }
     }
     /// x, y, z per point.
     pub fn values(&self) -> &Arc<[f32]> {
@@ -582,6 +690,17 @@ impl Points {
                 }
                 (lo, hi)
             }))
+        })
+    }
+    /// A hash of the points, worked out once: what is built on them is built again when it changes.
+    pub fn digest(&self) -> u64 {
+        *self.digest.get_or_init(|| {
+            use std::hash::Hasher;
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            for v in self.values.iter() {
+                h.write_u32(v.to_bits());
+            }
+            h.finish()
         })
     }
     /// The points as stored: little-endian f32, x, y, z per point.

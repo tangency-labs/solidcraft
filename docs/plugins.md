@@ -25,6 +25,36 @@ are lists. Entries may declare named menu or ribbon slots; each app decides
 which slots exist and draws forms from the input schemas. Plugins ship no UI
 code. SolidCraft retains approval, cancellation and plugin preferences.
 
+## Command namespace permissions
+
+Declare `command-namespaces@0.1` alongside `commands@0.2` to use namespace
+patterns in `runtime.commands`, for example:
+
+```json
+"commands": ["drawing.*", "sketch.constraint.*", "model.faces"]
+```
+
+A pattern contains one or more nonempty command-name segments followed by `.*`.
+A bare `*`, an empty segment, or an asterisk elsewhere is refused. The limit of
+128 items counts patterns and exact names as written, rather than their expansion.
+Hosts without this capability refuse the package with the existing unsupported
+capability message.
+
+During install, including a dry run, the host expands each pattern against its
+registered command IDs, excluding commands plugins may never call. A pattern
+matching no commands is refused and the error names it. The install review shows
+each pattern and its command count, with a collapsed list of covered IDs. Exact
+names retain their existing presentation. The approval stores the expanded exact
+names: commands added in a later app version require reinstalling or updating the
+plugin. Updates expand again, and the review shows what the plugin can call that it
+could not before, and the reverse. Read entries still cannot run edit commands.
+
+A pattern doesn't ask for command groups. It leaves out the commands of a group that
+`runtime.permissions.command_groups` doesn't name, and the review lists them: `sketch.*`
+covers `sketch.export_dxf` only for a plugin that also asks for `file`. In the same way
+`storage.*` needs the storage capability. A pattern left with nothing is refused, and so
+is an exact name whose group isn't asked for.
+
 ## Design revisions and notifications
 
 Declare `design@0.1` alongside `commands@0.2` to import the optional
@@ -559,7 +589,10 @@ This gives one **Gears** ribbon button with a drop-down listing `spur`, `bevel` 
 that order, and an individual button for `inspect`. Clicking either the button or its arrow opens
 the menu; choosing an entry opens its usual input dialog. Opening the menu runs no plugin code.
 Menu rows use each entry's usual title and icon. Entries that a user pinned individually to the
-ribbon keep their own button as well as their place in the group menu.
+ribbon keep their own button as well as their place in the group menu. The user can take the
+group's button off the ribbon with the pin beside the group in the Plugins menu, or in Customize
+Toolbar; the group stays in the Plugins menu. That choice is kept under the group's `label`, so a
+group with a new label starts on the ribbon again.
 
 The Plugins menu (the one the ribbon's **Plugins** group label opens) follows the same groups:
 in the plugin's submenu, each group is a nested submenu with the group's label and its entries in
@@ -756,13 +789,15 @@ respect each panel's allowed zones and place each panel only once. Each workspac
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
 `browser`; one the layout the user came from does not have is left out, and entering never fails for it.
 
-While a plugin workspace is shown it holds exactly the panels it places; the plugin's other
-panels open again in the built-in workspaces. Entering a workspace seeds its declared panel
-placements once. User rearrangements are remembered per workspace, and leaving restores the
-previous workspace's layout. On restart, the host workspace opens first while plugins are
-discovered; returning to the plugin restores its saved arrangement. Updating a plugin with
-registered workspace panels requires restarting SolidCraft before re-entry. No design-format
-default changes. Missing, disabled or unsupported plugins leave Design and Render available.
+Entering a plugin workspace seeds only the panels its `panels` map places once; the plugin's other
+declared panels stay closed on entry, and other plugins' panels wait for built-in workspaces. While
+the plugin workspace is active, calling `show-panel(id, true)` on one of that plugin's own unplaced
+panels opens it in the workspace at its declared default dock zone, and `show-panel(id, false)`
+closes it. User rearrangements are remembered per workspace, and leaving restores the previous
+workspace's layout. On restart, the host workspace opens first while plugins are discovered;
+returning to the plugin restores its saved arrangement. Updating a plugin with registered workspace
+panels requires restarting SolidCraft before re-entry. No design-format default changes. Missing,
+disabled or unsupported plugins leave Design and Render available.
 
 `on_enter` and `on_exit` name optional `read` command entries. Their parameters contain
 `{"workspace":"cam"}` in this example, so the entry's `input_schema` must accept that object;
@@ -989,11 +1024,12 @@ subdirectories for this entry invocation:
 
 The dialog explains this permission beside the field. Browsing or editing/pasting its path gives
 consent when Run, Open file or Choose file… submits the entry. A default, including a conditional
-default, or a stored form value is not consent: the user must select or edit it, or it must already have read approval. The path
-must name an existing absolute local directory. Empty optional fields grant nothing. A hidden field
-is omitted and grants nothing; a disabled field cannot create new consent. Replacing the value
-replaces that field's root. Cancelling the entry or file picker grants nothing. Preview receives no
-folder grants. Closing or reopening a dialog starts fresh.
+default, a stored form value or a value filled in any other way is not consent: the user must select
+or edit it in the window, or it must already have read approval. The path must name an existing
+absolute local directory. Empty optional fields grant nothing. A hidden field is omitted and grants
+nothing; a disabled field cannot create new consent. Replacing the value replaces that field's root.
+Cancelling the entry or file picker grants nothing. Preview receives no folder grants. Closing or
+reopening a dialog starts fresh.
 
 Consent is bound to the reviewed package's content hash, entry and field, carried separately from
 parameters to that request's worker and consumed for that invocation. It is never saved to the design,
@@ -1508,7 +1544,13 @@ Starting with SolidCraft 0.45.0, manifests may also declare:
   An older host refuses the package before unknown-field or capability errors, naming both the
   required and running host versions. Omit it to keep the existing behaviour with no minimum.
 - `optional_capabilities`: capabilities the plugin can do without. The host grants each requested
-  capability whose version it supports and ignores unknown or incompatible optional capabilities.
+  capability whose version it supports and leaves unknown or incompatible optional capabilities unavailable.
+  Missing optional interface calls return the typed `unsupported` error only for interfaces mapped
+  by the host to that capability, allowing a fallback. Unknown capability names have no interface
+  mapping; their static imports remain unresolved and cannot load. Live screens still import only
+  `log` and `source`, including when optional capabilities are declared.
+  Such calls must return a result with the `unsupported(string)` error variant, or nothing, in
+  which case they do nothing. The install confirmation distinguishes supported optional grants from unavailable requests in plain words.
   Malformed requests still fail validation. Both capability lists accept `name@major.minor` or
   `name@major.minor.patch`; patch numbers do not change capability compatibility. Each list has
   at most 16 entries, and a capability name may appear only once across both lists. Major versions
@@ -1662,6 +1704,22 @@ Panel clicks put the event in the host command envelope's `ui_event` field and p
 event as the entry's `params`. `ui-provider.on-event` receives the typed event in the same
 transaction. For the table above, the event is
 `{"panel":"jobs","event":"edit","path":"/jobs","row":"op1","value":null}`.
+When an event carries a value (such as a form field's `change` event), `value` is encoded as a
+typed `UiValue`, not a plain JSON scalar:
+
+| `UiValue` variant | JSON shape in `ui_event.value` and `params.value` |
+| --- | --- |
+| absent (`None` option) | `null` |
+| `none` | `"none"` |
+| `flag` | `{"flag": true}` |
+| `integer` | `{"integer": 42}` |
+| `number` | `{"number": 6.0}` |
+| `text` | `{"text": "6"}` |
+| `geometry-ref` | `{"geometry-ref": "Face1"}` |
+
+For example, changing a numeric form field `diameter` in a form bound to `/filter` on panel
+`tools` sends
+`{"panel":"tools","event":"change","path":"/filter/diameter","row":null,"value":{"number":6.0}}`.
 An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an envelope containing
 `approval`, `params` and `ui_event`. Ordinary entry parameters, including fields named `panel`
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
@@ -1707,14 +1765,19 @@ workspaces' placements and does not cancel a command already running.
 A panel with nothing to show until one of the plugin's commands runs can declare
 `"initially_visible": false`. It then stays out of the dock until the plugin calls
 `show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
-keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+keeps it closed until then. A panel that belongs to the active workspace's plugin, even if the
+workspace does not list it in `panels`, also stays closed on entry and opens at its declared
+default dock zone when the plugin calls `show-panel(id, true)`. Without the key a panel is docked
+as soon as the plugin loads in built-in workspaces.
 
 A panel with little content, such as a button row over a short table, can declare the height it
 opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at
 the bottom or in a side column. A height below one control row opens at one control row, and a
 height above 1200 opens at 1200. The value must be a positive number, or the manifest is refused.
-Once the user resizes the panel, their height wins. Without the key a panel opens 320 points tall.
-Changing the height keeps the panel's remembered placement.
+Once the user resizes the panel, their height wins. If a saved height came from an earlier
+plugin default rather than a user resize, a changed manifest default replaces it. Existing
+saved layouts without this distinction keep their saved height until reset. Without the key
+a panel opens 320 points tall. Changing the height keeps the panel's remembered placement.
 
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, text,
 progress and empty states. Trees, charts and newer widget versions show a placeholder.
@@ -1933,14 +1996,20 @@ beside the built-in tools, so an agent can find and use what a plugin offers wit
   its `approve` object. Over MCP the result also carries it as data,
   `structuredContent.plugin_error`: `{plugin, grant, approve}`, or `{plugin, entry, refused_import}`
   and `{plugin, entry, refused_command}` for a read entry.
+- **An approved folder the agent can't reach is refused as that.** A run started by an agent or over
+  MCP uses the plugin's approved folders only where the caller may go too (its `--allow-path` folders,
+  or **Preferences > Assistant > Allowed folders** for a model used through an API). Outside them a plugin tool's error says that the
+  approval is there and how to allow the folder; approving the plugin again changes nothing. A direct
+  `plugin.run` call (without `named`) is refused as well, but gives the plugin runtime's own error text.
 - **Marked as plugin tools.** Each definition has a `plugin` field
   (`{id, name, version, entry, kind, effect}`), and its description starts "Plugin tool" and puts
   the plugin's own description between `<plugin-text>` and `</plugin-text>`, as text to read, not
   instructions to follow.
-- **The assistant asks first.** In the assistant chat a plugin tool call goes through the same
-  approval as every other tool call, and it always asks, whatever the permission mode or an earlier
-  **Always allow**: running a plugin's code needs your go each time. An importer tool, and any
-`file.import` or `doc.open` that would run an importer plugin, asks the same way.
+- **The assistant asks first for a model used through an API.** In the assistant chat its plugin tool
+  calls always ask, whatever the permission mode or an earlier **Always allow**: running a plugin's
+  code needs your go each time. An importer tool, and any `file.import` or `doc.open` that would run
+  an importer plugin, asks the same way. An agent installed on your computer is asked only with
+  **Ask first**.
 
 - **Described like commands.** `engine.describe` (MCP `describe_command`) of `<plugin>.<entry>`
   returns the entry with the same schema as `tools/list` (`tool.input`): a command entry as the
@@ -1973,7 +2042,9 @@ plugin and importer.
   case uses its own temporary user-settings folder, removed after the run. Cases never read or
   write the native settings folder or the folder named by `SOLIDCRAFT_SETTINGS_DIR`. A
   folder's cases are in its `tests/` folder; a `.zip`'s are the `tests/` folder it holds, so a
-  `.zip` made without one has none. A case names the entry, its parameters or file, the grants
+  `.zip` made without one has none. A case names the entry, its parameters or file, an optional
+  panel `ui_event` (when `params` is omitted, `plugin test` passes `ui_event` as both `ui_event`
+  and `params`, matching how the desktop app delivers panel actions and `UiValue` values), the grants
   (default: everything the manifest asks for, stored in the scratch folder's grant store as an
   install stores them, see [Headless use](#headless-use)), and what to expect: an error kind,
   values in the reply, values `inspect.measure` gives, files written. An entry with no case runs
@@ -2390,3 +2461,25 @@ Command discovery exposes each built-in command's default `ribbon` placements th
 placements to describe where a command lives; its legacy `panel` category and
 command label can differ from the ribbon's group and button caption. This is
 catalogue metadata and requires no new plugin capability or manifest field.
+
+### Reading your own grants
+
+A command or JSON-panel plugin may declare the read-only `plugin.own_grants`
+command. It needs no command group and accepts `{}` only. Its `grants` result
+contains `clock`, approved `command_groups`, `folders` (only `name`, `read`, and
+`write`), and supported requested `capabilities`, including optional capabilities.
+It never returns folder paths or another plugin's approvals. Outside a plugin run,
+`grants` is null. Each run reads the current approvals, including folders approved
+since installation. The result says what the user approved, not what this run may
+do: a read entry or workspace hook still sees `write: true` for a folder approved
+for writing, although that run cannot write.
+
+Wasm plugins declaring `host@0.1` may import `craft:host/grants@0.1.0` and call
+`get` for the same JSON object. Hosts without that interface refuse the import;
+existing plugins need no changes. The install review already lists `host@0.1`.
+
+Panel entries and static panel descriptions can use the same capability-gated
+Wasm grants import. Describing panels still grants no command, file, or clock
+access. Design listeners report their approved command groups even though their
+execution cannot use those groups. Dialog hooks, importers, and exporters read
+their own package's approvals, including when another plugin starts the call.

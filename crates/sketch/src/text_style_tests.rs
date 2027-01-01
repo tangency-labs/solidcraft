@@ -1,4 +1,4 @@
-//! Text styles: alignment along and up or down, letter and line spacing, a made-up italic, a bold the font lacks, and
+//! Text styles: alignment along and up or down, letter and line spacing, a made-up italic and bold, and
 //! text that follows a curve of its sketch; and text measured (`TextMetrics`) by the rule that draws it.
 
 use cad_geom::det::DetMath;
@@ -104,14 +104,64 @@ fn letter_spacing_adds_between_letters_and_line_spacing_scales_the_lines() {
 }
 
 #[test]
-fn italic_without_an_italic_face_slants_and_bold_without_a_bold_face_is_an_error() {
-    // The built-in font has neither: its I leans 12 degrees, its top moved right by the height times tan 12°.
+fn italic_without_an_italic_face_slants() {
+    // The built-in font has none: its I leans 12 degrees, its top moved right by the height times tan 12°.
     let upright = extent(&styled("I", &TextStyle::default(), None));
     let slanted = extent(&styled("I", &TextStyle { italic: true, ..TextStyle::default() }, None));
     assert!((slanted.1.x - upright.1.x - 10.0 * 12_f64.to_radians().det_tan()).abs() < 1e-6, "{upright:?} {slanted:?}");
     assert!((slanted.0.x - upright.0.x).abs() < 1e-9, "the baseline stays");
-    let e = text_geometry_styled(None, "I", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
-    assert!(e.to_string().contains("no bold face"), "{e}");
+}
+
+/// #5004: bold in a font without a bold face or a weight axis draws the letters heavier.
+#[test]
+fn bold_without_a_bold_face_draws_the_letters_heavier() {
+    let (plain, bold) = (TextStyle::default(), TextStyle { bold: true, ..TextStyle::default() });
+    // An I is one upright stroke: it gets a sixteenth of the capital height wider, starts where it did and is as high.
+    let (thin, thick) = (extent(&styled("I", &plain, None)), extent(&styled("I", &bold, None)));
+    assert!((thick.1.x - thin.1.x - 10.0 / 16.0).abs() < 1e-6, "{thin:?} {thick:?}");
+    for (a, b) in [(thin.0.x, thick.0.x), (thin.0.y, thick.0.y), (thin.1.y, thick.1.y)] {
+        assert!((a - b).abs() < 1e-6, "{thin:?} {thick:?}");
+    }
+    // Each letter moves the next one on by as much more, so the gaps between them stay.
+    let (thin, thick) = (extent(&styled("IIII", &plain, None)), extent(&styled("IIII", &bold, None)));
+    assert!((thick.1.x - thin.1.x - 4.0 * 10.0 / 16.0).abs() < 1e-6, "{thin:?} {thick:?}");
+    // Slanted letters too, whose pointed corners go further out than their sides: two of them stand as far apart as in
+    // the regular style, and capitals stay as high.
+    for pair in ["AA", "VV", "WW", "vv", "XX"] {
+        let gap = |style: &TextStyle| {
+            let one = extent(&styled(&pair[..1], style, None));
+            let two = extent(&styled(pair, style, None));
+            // The second letter is the first one moved on.
+            (two.1.x - one.1.x - (one.1.x - one.0.x), one.1.y - one.0.y)
+        };
+        let (thin, thick) = (gap(&plain), gap(&bold));
+        assert!((thin.0 - thick.0).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(pair == "vv" || (thin.1 - thick.1).abs() < 1e-6, "{pair}: {thin:?} {thick:?}");
+        assert!(thick.0 > 0.0, "{pair}: {thick:?}");
+    }
+    // Every letter and digit stays the same letter: as many profiles and as many counters, and more of it.
+    for ch in ('0'..='9').chain('A'..='Z').chain('a'..='z') {
+        let count = |style: &TextStyle| {
+            let source = LinkSource::Text {
+                text: ch.into(),
+                at: Vec2::ZERO,
+                height: 10.0,
+                angle: 0.0,
+                font: None,
+                color: None,
+                style: style.clone(),
+                exprs: Default::default(),
+            };
+            let mut sk = Sketch::new();
+            sk.add_link(LinkKind::Text, source, &styled(&ch.to_string(), style, None)).unwrap();
+            let profiles = crate::profiles::without_text_counters(&sk, crate::profiles::find_profiles(&sk));
+            let holes: usize = profiles.iter().map(|p| p.region.holes.len()).sum();
+            (profiles.len(), holes, profiles.iter().map(|p| p.area).sum::<f64>())
+        };
+        let (thin, thick) = (count(&plain), count(&bold));
+        assert_eq!((thin.0, thin.1), (thick.0, thick.1), "{ch}");
+        assert!(thick.2 > 1.15 * thin.2, "{ch}: {} {}", thin.2, thick.2);
+    }
 }
 
 /// #8211: a variable font (one file for every weight, as most web fonts ship) has no bold face of
@@ -127,9 +177,7 @@ fn bold_in_a_variable_font_sets_its_weight_axis() {
     assert!((bold.1.y - plain.1.y).abs() < 0.05 * 10.0, "the same height: {plain:?} {bold:?}");
     let (data, slanted) = crate::font_data_styled(Some(&font), true, false).unwrap();
     assert_eq!((data.weight, slanted), (Some(700.0), false));
-    // A font without a weight axis still has no bold to give.
-    let e = text_geometry_styled(None, "l", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
-    assert!(e.to_string().contains("no bold face"), "{e}");
+    assert!(!data.heavier);
 }
 
 /// A line with a right-to-left character is shaped; in a variable font set Bold it is shaped at the weight its outlines
@@ -246,6 +294,7 @@ fn a_style_is_saved_only_when_it_is_not_plain_and_reads_back() {
             vertical_align: TextVerticalAlign::Bottom,
             letter_spacing: -0.5,
             line_spacing: 1.5,
+            width: 42.0,
             path: Some("l3".into()),
             reverse: true,
         },
@@ -516,5 +565,70 @@ fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
         assert_eq!(geom, sk.text_source_geometry(&make_src(&clean, None)).unwrap());
         assert!(missing.is_empty(), "{clean:?}: {missing:?}");
         assert_eq!(missing_glyph_warning(None, &missing), None);
+    }
+}
+
+/// A box (#16738): lines break between words to fit its width, as they would if they were typed
+/// that way, and the alignment sets them inside it.
+#[test]
+fn a_box_breaks_lines_between_words_and_aligns_them_inside_it() {
+    let font = font_data(None).unwrap();
+    let metrics = TextMetrics::new(&font, &TextStyle::default()).unwrap();
+    let wide = |line: &str| metrics.line_width(line, 10.0).unwrap();
+    let boxed = |text: &str, width: f64, align| styled(text, &TextStyle { width, align, ..TextStyle::default() }, None);
+    let left = |text: &str, width: f64| boxed(text, width, TextAlign::Left);
+    let plain = |text: &str| styled(text, &TextStyle::default(), None);
+    // Just wide enough for two words, or a hair less.
+    let two = wide("HH HH");
+    assert_eq!(left("HH HH HH", two), plain("HH HH\nHH"));
+    assert_eq!(left("HH HH HH", two - 1e-3), plain("HH\nHH\nHH"));
+    assert_eq!(left("HH HH HH", 1e6), plain("HH HH HH"));
+    // Typed line breaks stay, empty lines too, and the spaces at a break go.
+    assert_eq!(left("HH\n\nHH   HH HH", two), plain("HH\n\nHH\nHH HH"));
+    // A word wider than the box stays whole on a line of its own.
+    assert_eq!(left("H HHHHHH H", wide("HH")), plain("H\nHHHHHH\nH"));
+    // So does one whose row a long word set closer than its letters are wide would make narrower again.
+    let close = |text: &str, width: f64| styled(text, &TextStyle { width, letter_spacing: -4.0, ..TextStyle::default() }, None);
+    assert_eq!(close("WW iiiiiiiiii", 20.0), close("WW\niiiiiiiiii", 0.0));
+    assert_eq!(close("iiiiiiiiii WW", 20.0), close("iiiiiiiiii\nWW", 0.0));
+    assert_eq!(close("i iiiiiiiiii WW i", 20.0), close("i iiiiiiiiii\nWW\ni", 0.0));
+    assert_eq!(close("i WW iiiiiiiiii", 20.0), close("i\nWW\niiiiiiiiii", 0.0));
+    // Every line lies inside: centred, both lines are about the box's middle; right, they end at its side.
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Center));
+    assert!((lo.x + hi.x - two).abs() < 0.05, "{lo:?} {hi:?}");
+    let bearing = extent(&plain("H")).0.x;
+    let (lo, hi) = extent(&boxed("HH HH H", two, TextAlign::Right));
+    assert!((lo.x - bearing).abs() < 1e-9 && hi.x < two && two - hi.x < 2.0, "{lo:?} {hi:?}");
+    let (last, _) = extent(&boxed("H", two, TextAlign::Right));
+    assert!((last.x - (two - wide("H") + bearing)).abs() < 1e-9, "{last:?}");
+    // The block counts the lines it was broken into.
+    let top = TextStyle { width: two, vertical_align: TextVerticalAlign::Bottom, ..TextStyle::default() };
+    assert!((extent(&styled("HH HH HH", &top, None)).0.y - metrics.descent(10.0).unwrap()).abs() < 1e-9);
+    for width in [-1.0, 2e6, f64::NAN, f64::INFINITY] {
+        let style = TextStyle { width, ..TextStyle::default() };
+        assert!(text_geometry_styled(None, "H", Vec2::ZERO, 10.0, 0.0, &style, None).is_err(), "{width}");
+    }
+}
+
+/// The widest box a text can have is still one after a group kept it as a part of its axis' length.
+#[test]
+fn the_widest_box_survives_a_groups_rounding() {
+    let scaled = crate::text::scaled_box_width;
+    assert!(std::hint::black_box(1e6) / 30.0 * 30.0 > 1e6, "the rounding this is about");
+    assert_eq!(scaled(1e6 / 30.0, 30.0), Some(1e6));
+    assert_eq!((scaled(0.0, 30.0), scaled(4.0, 10.0)), (Some(0.0), Some(40.0)));
+    assert_eq!((scaled(1e6, 1.0 + 1e-6), scaled(-1.0, 1.0), scaled(f64::NAN, 1.0)), (None, None, None));
+}
+
+/// The longest text in the narrowest box, and words of any script, are laid out in good time.
+#[test]
+fn a_box_takes_any_text() {
+    for text in ["a ".repeat(499) + "a", "W".repeat(1000), " ".repeat(999) + "a", "\u{5e9}\u{5dc} ".repeat(300), "\u{7ed3}\u{679c} ".repeat(300)] {
+        for width in [1e-9, 5.0, 1e6] {
+            let start = std::time::Instant::now();
+            let made = text_geometry_styled(None, &text, Vec2::ZERO, 1.0, 0.0, &TextStyle { width, ..TextStyle::default() }, None);
+            assert!(made.is_ok() || matches!(made, Err(SketchError::TooLarge)), "{width}: {made:?}");
+            assert!(start.elapsed().as_secs() < 20, "{width}: {:?}", start.elapsed());
+        }
     }
 }

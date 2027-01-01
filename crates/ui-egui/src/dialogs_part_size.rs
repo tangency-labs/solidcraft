@@ -44,8 +44,11 @@ pub(crate) fn browser_label(app: &SolveApp, component: u64, name: &str) -> Strin
 pub struct Resize {
     pub component: u64,
     pub size: usize,
+    /// The thread's pitch, as `dialogs_parts::Pt` counts them: 0 the coarse one.
+    pub pitch: usize,
     pub length: Option<f64>,
     original_size: usize,
+    original_pitch: usize,
     /// The part's thread is cut into its body, not cosmetic.
     pub modeled: bool,
     original_modeled: bool,
@@ -129,18 +132,29 @@ impl Resize {
                 *label = diameter.to_string();
             }
         }
-        let size = family.sizes.iter().position(|(s, _)| match family.id.as_str() {
-            "dowel_pin" | "dowel_pin_gost" | "shoulder_screw" | "wood_screw" => {
-                part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v))
-            }
-            "bearing" => s == part.size.trim(),
-            _ => s.eq_ignore_ascii_case(&part.size),
-        })?;
+        let fine = (0..family.sizes.len()).find_map(|size| {
+            let count = crate::dialogs_parts::fine_pitches(&family, size).len();
+            let named =
+                |pitch: &usize| crate::dialogs_parts::pitched_size(&family, size, *pitch).is_some_and(|s| s.eq_ignore_ascii_case(part.size.trim()));
+            (1..=count).find(named).map(|pitch| (size, pitch))
+        });
+        let coarse = || {
+            family.sizes.iter().position(|(s, _)| match family.id.as_str() {
+                "dowel_pin" | "dowel_pin_gost" | "shoulder_screw" | "wood_screw" => {
+                    part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v))
+                }
+                "bearing" => s == part.size.trim(),
+                _ => s.eq_ignore_ascii_case(&part.size),
+            })
+        };
+        let (size, pitch) = fine.or_else(|| coarse().map(|size| (size, 0)))?;
         let modeled = part.thread.as_deref() == Some("modeled");
         Some(Self {
             component,
             size,
+            pitch,
             original_size: size,
+            original_pitch: pitch,
             length: part.length,
             modeled,
             original_modeled: modeled,
@@ -177,10 +191,13 @@ impl Resize {
 }
 
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
-    if id != "parts.resize" {
+    if !matches!(id, "parts.resize" | "weld.part.edit") {
         return None;
     }
-    Some((Kind::PartSize(Resize::new(app, selected_component(app)?)?), vec![]))
+    let component = selected_component(app)?;
+    // (a weld-on part is changed together with its weld, in its own panel)
+    crate::dialogs_weld_part::for_component(app, component)
+        .or_else(|| Some((Kind::PartSize(Resize::new(app, component).filter(|_| id == "parts.resize")?), vec![])))
 }
 
 /// Change Part Size has no standard part to work on: say what it takes, not the command's
@@ -192,7 +209,7 @@ pub(crate) fn needs_a_part(app: &mut SolveApp) {
 
 /// Select the context menu's exact target before using the normal command-start lifecycle.
 pub fn open(app: &mut SolveApp, component: u64) {
-    if Resize::new(app, component).is_none() {
+    if Resize::new(app, component).is_none() && crate::dialogs_weld_part::for_component(app, component).is_none() {
         needs_a_part(app);
         return;
     }
@@ -201,11 +218,35 @@ pub fn open(app: &mut SolveApp, component: u64) {
     app.start("parts.resize");
 }
 
+/// A face of the body `body` double-clicked in the view: a weld-on part's panel opens, as from its row in the tree.
+/// Whether it did.
+pub(crate) fn double_click_weld_part(app: &mut SolveApp, body: &str) -> bool {
+    let Some(component) = component_for_bodies_where(app, &[body.to_owned()], |doc, c| doc.weld_parts.contains_key(&c)) else { return false };
+    // (the one double-clicked: all its places are changed from the history)
+    let frames = app.session.doc.body_frames(&app.session.model.state());
+    match frames.into_iter().find(|(name, ..)| name == body).and_then(|(_, _, path, _)| path.last().copied()) {
+        Some(occurrence) => crate::dialogs_weld_part::open_one(app, component, occurrence),
+        None => {
+            open(app, component);
+            true
+        }
+    }
+}
+
 pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
     let family = format!("{} ({})", crate::dialogs_parts::family_name(&k.family), k.family.standard);
     host.show([Field::value("family", "Type", &family)]);
     let sizes: Vec<&str> = k.family.sizes.iter().map(|s| s.0.as_str()).collect();
+    let shown = k.size;
     host.show([Field::choice("part_resize_size", "Size", &mut k.size, &sizes)]);
+    if k.size != shown {
+        k.pitch = 0;
+    }
+    let pitches = crate::dialogs_parts::pitch_labels(&k.family, k.size);
+    if !pitches.is_empty() {
+        let pitches: Vec<&str> = pitches.iter().map(String::as_str).collect();
+        host.show([Field::choice("part_resize_pitch", tr!("parts.dimension.pitch"), &mut k.pitch, &pitches)]);
+    }
     if let Some(lengths) = k.lengths() {
         let mut index = k.length.and_then(|l| lengths.iter().position(|x| *x == l)).unwrap_or(0);
         let labels: Vec<String> = lengths.iter().map(|l| crate::dialogs_parts::length_label(app, &k.family.id, *l)).collect();
@@ -214,8 +255,8 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Resize) -> bool {
         k.length = lengths.get(index).copied();
     }
     host.show(crate::dialogs_parts::thread_fields(&k.family, &mut k.modeled));
-    if let Some((size, _)) = k.family.sizes.get(k.size) {
-        host.show([Field::value("configuration", "Configuration", &configuration_name(&k.family.id, size, k.length))]);
+    if let Some(size) = crate::dialogs_parts::pitched_size(&k.family, k.size, k.pitch) {
+        host.show([Field::value("configuration", "Configuration", &configuration_name(&k.family.id, &size, k.length))]);
     }
     host.show([Field::hint("part_size_shared", tr!("ui.part_size_shared"))]);
     false
@@ -240,7 +281,7 @@ pub(crate) fn preview(k: &Resize, cmds: &mut [(String, Value)]) {
 
 pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, String> {
     k.current(app)?;
-    let (size, _) = k.family.sizes.get(k.size).ok_or("Pick a part size")?;
+    let size = crate::dialogs_parts::pitched_size(&k.family, k.size, k.pitch).ok_or("Pick a part size")?;
     let mut params = json!({"component":k.component,"size":size});
     if let Some(length) = k.length {
         if !length.is_finite() || length <= 0.0 || length > 2000.0 {
@@ -250,7 +291,8 @@ pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, Stri
     }
     if k.modeled != k.original_modeled {
         params["thread"] = json!(if k.modeled { "modeled" } else { "cosmetic" });
-    } else if k.size == k.original_size && k.source.parts.get(&k.component).is_some_and(|part| part.length == k.length) {
+    } else if k.size == k.original_size && k.pitch == k.original_pitch && k.source.parts.get(&k.component).is_some_and(|part| part.length == k.length)
+    {
         return Ok(Vec::new());
     }
     Ok(vec![("parts.resize".into(), params)])
@@ -294,6 +336,39 @@ mod tests {
         context_menu::run_item(app, item, egui::Pos2::ZERO);
     }
 
+    /// A weld-on part is changed in its own panel, with its weld: from its menu, by a double click on it in the view and
+    /// from the command search; the ribbon opens the same panel for a new one.
+    #[test]
+    fn a_weld_on_part_opens_its_own_panel_w913() {
+        let mut app = SolveApp::new(Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length": 80, "width": 40, "height": 8, "corner": [-40, -20, -8], "body_name": "Plate"})).unwrap();
+        let placed = app.run("weld.part.place", json!({"kind": "stud_pt", "size": "M8", "length": 20, "at": [[0, 0, 0]]})).unwrap();
+        let id = placed["component"].as_u64().unwrap();
+        let editing = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::WeldPart(k)) => k.editing,
+            _ => panic!("not the panel of weld-on parts"),
+        };
+        menu(&mut app, Target::Component { id });
+        assert_eq!(editing(&app), Some(id));
+        crate::dialogs::cancel(&mut app);
+
+        let body = app.session.world_state().unwrap().bodies.iter().find(|b| app.session.doc.model_body_component(b) == id).unwrap().name.clone();
+        assert!(!double_click_weld_part(&mut app, "Plate") && app.dialog.is_none());
+        assert!(double_click_weld_part(&mut app, &body));
+        assert_eq!(editing(&app), Some(id));
+        crate::dialogs::cancel(&mut app);
+
+        app.start("weld.part.edit");
+        assert_eq!(editing(&app), Some(id), "the part still selected");
+        crate::dialogs::cancel(&mut app);
+        app.session.clear_selection();
+        app.tree.picked_components.clear();
+        app.start("weld.part.edit");
+        assert!(app.dialog.is_none(), "no part selected");
+        app.start("weld.part.place");
+        assert_eq!(editing(&app), None);
+    }
+
     fn editor(app: &SolveApp) -> &Resize {
         let Kind::PartSize(k) = &app.dialog.as_ref().unwrap().kind else { panic!("not a part-size dialog") };
         k
@@ -333,6 +408,22 @@ mod tests {
         k.modeled = false;
         let commands = crate::dialogs::apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
         assert_eq!(commands[0].1["thread"], "cosmetic", "{commands:?}");
+    }
+
+    /// #42212: Change Part Size opens on the pitch a part has and changes it alone, keeping the length.
+    #[test]
+    fn change_part_size_shows_and_changes_the_pitch() {
+        let (mut app, id) = part("hex_bolt", "M10x1", Some(40.0));
+        assert_eq!(configuration(&app, id).as_deref(), Some("M10x1×40"));
+        open(&mut app, id);
+        let k = editor(&app);
+        assert_eq!((k.family.sizes[k.size].0.as_str(), k.pitch, k.length), ("M10", 2, Some(40.0)));
+        assert!(crate::dialogs::apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap().is_empty(), "nothing changed yet");
+        let Kind::PartSize(k) = &mut app.dialog.as_mut().unwrap().kind else { panic!("not a part-size dialog") };
+        k.pitch = 0;
+        apply(&mut app);
+        let saved = &app.session.doc.parts[&id];
+        assert_eq!((saved.size.as_str(), saved.length), ("M10", Some(40.0)));
     }
 
     /// A part with a modelled thread previews a new size with a cosmetic thread, though the
@@ -590,11 +681,21 @@ mod tests {
             ("washer_large_gost", "M6", None),
             ("dowel_pin_gost", "6", Some(20.0)),
             ("hex_nut_thin", "M6", None),
+            ("coupling_nut", "M6", None),
+            ("washer_large", "M6", None),
+            ("washer_extra_large", "M6", None),
+            ("hex_nut_flange", "M6", None),
             ("parallel_pin_unhardened", "2", Some(10.0)),
             ("hex_cap_screw_inch", "1/2-13 UNC", Some(2.0 * 25.4)),
+            ("socket_head_cap_screw_inch", "#10-32 UNF", Some(0.5 * 25.4)),
+            ("button_head_cap_screw_inch", "#10-32 UNF", Some(0.5 * 25.4)),
+            ("countersunk_socket_screw_inch", "#10-32 UNF", Some(0.5 * 25.4)),
+            ("set_screw_cup_inch", "#10-32 UNF", Some(0.25 * 25.4)),
             ("hex_nut_inch", "1/2-13 UNC", None),
+            ("machine_screw_nut_inch", "#10-32 UNF", None),
             ("washer_sae", "1/2", None),
             ("washer_uss", "1/2", None),
+            ("lock_washer_inch", "#10", None),
             ("wood_screw", "4", Some(30.0)),
             ("tee_nut", "M6", Some(13.3)),
         ] {

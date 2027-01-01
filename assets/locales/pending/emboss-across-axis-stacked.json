@@ -3,7 +3,7 @@
     "diagnostic.emboss_across_axis": "this sketch plane is square to the cylinder's axis, so the profiles would all land at one height; draw them on a plane along the axis"
   },
   "ar": {
-    "diagnostic.emboss_across_axis": "مستوى المخطط هذا متعامد مع محور الأسطوانة، لذا ستقع كل المقاطع على ارتفاع واحد؛ ارسمها على مستوى موازٍ للمحور"
+    "diagnostic.emboss_across_axis": "مستوى الرسم هذا متعامد مع محور الأسطوانة، لذا ستقع كل المقاطع على ارتفاع واحد؛ ارسمها على مستوى موازٍ للمحور"
   },
   "de": {
     "diagnostic.emboss_across_axis": "Diese Skizzierebene steht senkrecht zur Zylinderachse, sodass alle Profile auf derselben Höhe landen würden; zeichnen Sie sie auf einer Ebene entlang der Achse"

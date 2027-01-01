@@ -4,9 +4,9 @@ use solidcraft_derive::json;
 use super::{
     ArcSlotCenterParams, ArcSlotResult, ArcSlotThreePointParams, ArcTangentParams, BlendCurveParams, CenterlineParams, ConicParams,
     ControlPointDegreeSplineParams, ControlPointSplineParams, DrawResult, EditTextParams, EditTextResult, EllipseParams, FitPointSplineParams,
-    InfiniteLineParams, LineTypeResult, MidpointLineParams, SketchTextParams, SlotCenterPointParams, SplineInsertPointParams,
-    SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineReverseParams, SplineReverseResult, TextResult,
-    ThreeTangentCircleParams, TwoTangentCircleParams,
+    InfiniteLineParams, LineTypeResult, MidpointLineParams, SegmentKindParams, SegmentKindResult, SketchTextParams, SlotCenterPointParams,
+    SplineInsertPointParams, SplineInsertPointResult, SplineRemovePointParams, SplineRemovePointResult, SplineReverseParams, SplineReverseResult,
+    TextResult, ThreeTangentCircleParams, TwoTangentCircleParams,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -166,7 +166,22 @@ fn construction_line_contracts_and_replies_match() {
     use super::{ConstructionLineParams, ConstructionLineResult};
     assert_keys(
         input_schema_for::<ConstructionLineParams>(),
-        &["alternate", "angle", "at", "construction", "curve", "curve2", "length", "mode", "near", "offset", "sketch", "solution", "through"],
+        &[
+            "alternate",
+            "angle",
+            "at",
+            "bounded",
+            "construction",
+            "curve",
+            "curve2",
+            "length",
+            "mode",
+            "near",
+            "offset",
+            "sketch",
+            "solution",
+            "through",
+        ],
     );
     let schema = output_schema_for::<ConstructionLineResult>();
     let schema = schema.as_value();
@@ -236,14 +251,14 @@ fn issues(id: &str, p: Value) -> Vec<String> {
 #[test]
 fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<MidpointLineParams>(), &["construction", "end", "mid", "sketch"]);
-    assert_keys(input_schema_for::<ArcTangentParams>(), &["curve", "end", "sketch", "start"]);
+    assert_keys(input_schema_for::<ArcTangentParams>(), &["curve", "direction", "end", "sketch", "start"]);
     assert_keys(input_schema_for::<TwoTangentCircleParams>(), &["curves", "diameter", "near", "radius", "sketch"]);
     assert_keys(input_schema_for::<ThreeTangentCircleParams>(), &["curves", "near", "sketch"]);
     assert_keys(input_schema_for::<SlotCenterPointParams>(), &["center", "connect", "end", "sketch", "width"]);
     assert_keys(input_schema_for::<ArcSlotThreePointParams>(), &["end", "sketch", "start", "through", "width"]);
     assert_keys(input_schema_for::<ArcSlotCenterParams>(), &["center", "end", "sketch", "start", "sweep", "width"]);
     assert_keys(input_schema_for::<EllipseParams>(), &["axes", "center", "construction", "major", "minor", "minor_radius", "sketch"]);
-    assert_keys(input_schema_for::<FitPointSplineParams>(), &["construction", "periodic", "points", "sketch"]);
+    assert_keys(input_schema_for::<FitPointSplineParams>(), &["connect", "construction", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
@@ -270,6 +285,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     assert_keys(
@@ -295,6 +311,7 @@ fn creation_schemas_and_the_key_check_agree() {
             "text",
             "text_expression",
             "vertical_align",
+            "width",
         ],
     );
     // Every command has a contract and an output schema, and the edit's items too.
@@ -465,6 +482,8 @@ fn strict_keeps_todays_errors_before_the_sketch() {
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": "left"})),
         ("sketch.text", json!({"at": at, "text": "x", "vertical_align": 5})),
         ("sketch.text", json!({"at": at, "text": "x", "letter_spacing": "wide"})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": -5})),
+        ("sketch.text", json!({"at": at, "text": "x", "width": "wide"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": 0})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "1 - 1"})),
         ("sketch.text", json!({"at": at, "text": "x", "line_spacing": "no_such_parameter"})),
@@ -502,6 +521,8 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.arc.tangent", json!({"end": "no_such_point", "start": "l1.end"})),
         ("sketch.arc.tangent", json!({"end": [50, 20], "start": "l1.end", "curve": "no_such_curve"})),
         ("sketch.arc.tangent", json!({"end": [50, 0], "start": "l1.end"})),
+        ("sketch.arc.tangent", json!({"end": [50, 20], "start": "l1.end", "direction": "backwards"})),
+        ("sketch.arc.tangent", json!({"end": [50, 20], "start": "l1.end", "direction": 5})),
         ("sketch.circle.two_tangent", json!({"radius": 5, "near": [20, 10]})),
         ("sketch.circle.two_tangent", json!({"radius": 5, "near": [20, 10], "curves": null})),
         ("sketch.circle.two_tangent", json!({"radius": 5, "near": [20, 10], "curves": ["l1"]})),
@@ -579,6 +600,7 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"link": t, "align": "middle"})),
         ("sketch.edit_text", json!({"link": t, "vertical_align": "left"})),
         ("sketch.edit_text", json!({"link": t, "letter_spacing": true})),
+        ("sketch.edit_text", json!({"link": t, "width": true})),
         ("sketch.edit_text", json!({"link": t, "line_spacing": -1})),
         ("sketch.edit_text", json!({"link": t, "path": 3})),
         ("sketch.edit_text", json!({"edits": []})),
@@ -592,6 +614,27 @@ fn strict_keeps_todays_errors_in_a_sketch() {
         ("sketch.edit_text", json!({"edits": vec![json!({"link": t}); 1001]})),
         ("sketch.edit_text", json!({"edits": [{"link": t, "bold": 1}], "live": false})),
     ]);
+}
+
+/// Switching the Line tool between lines and arcs is the window's to do: the engine checks what
+/// was asked and echoes it, in a sketch only, and leaves the design and its undo as they were.
+#[test]
+fn the_segment_kind_command_echoes_its_kind_without_editing_the_design() {
+    assert_keys(input_schema_for::<SegmentKindParams>(), &["kind"]);
+    let schema = output_schema_for::<SegmentKindResult>();
+    let schema = schema.as_value();
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    assert!(s.execute("sketch.line.segment_kind", &json!({})).is_err(), "no sketch is open");
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let (before, undo) = (s.doc.to_json(), s.undo.len());
+    for (p, reply) in [(json!({}), json!({})), (json!({"kind": "line"}), json!({"kind": "line"})), (json!({"kind": "arc"}), json!({"kind": "arc"}))] {
+        let r = s.execute("sketch.line.segment_kind", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert_eq!(r, reply);
+        assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    }
+    let refused = s.execute("sketch.line.segment_kind", &json!({"kind": "circle"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("`kind` must be line or arc"), "{refused}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, undo), "nothing in the design changes");
 }
 
 /// A key the handler reads leniently (a wrong type read as left out) is a mistake the check
@@ -708,7 +751,7 @@ fn creation_replies_match_the_output_schema() {
     ] {
         drawn(&mut s, "sketch.line.midpoint", p);
     }
-    drawn(&mut s, "sketch.arc.tangent", json!({"start": "l2.end", "end": [60, 40], "curve": "l2"}));
+    drawn(&mut s, "sketch.arc.tangent", json!({"start": "l2.end", "end": [60, 40], "curve": "l2", "direction": null}));
     drawn(&mut s, "sketch.circle.two_tangent", json!({"radius": 5, "near": near, "curves": ["l1", "l2"]}));
     drawn(&mut s, "sketch.circle.two_tangent", json!({"radius": "tall", "near": near, "curves": ["l1", "l2"]}));
     drawn(&mut s, "sketch.circle.two_tangent", json!({"diameter": 8, "near": near, "curves": ["l1", "l2"]}));

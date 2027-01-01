@@ -10,8 +10,9 @@
 use serde_json::{Value, json};
 use solidcraft_io::Format;
 
-use super::easyprint::{Exported, export_bodies};
+use super::easyprint::{Exported, export_bodies_as};
 use super::export_laid_to;
+use super::print_face::ForPrint;
 use crate::apps;
 use crate::params::bad;
 use crate::schema::save_mesh::SlicerDelivery;
@@ -65,10 +66,15 @@ pub(super) struct Send<'a> {
     pub bodies: Vec<String>,
     /// 3MF objects with parts (`objects: "component"`, #8139). Only for [`Dest::Path`].
     pub parts: Vec<(String, Vec<String>)>,
+    /// A 3MF sent to the slicer folder: each body an object of its own (`objects: "body"`,
+    /// #35939), not the bodies of one placed component as one object (#27495).
+    pub separate: bool,
     pub format: Format,
     /// Only for [`Dest::Path`]; the slicer folder's file is always standard.
     pub quality: solidcraft_io::MeshOptions,
     pub dest: Dest<'a>,
+    /// Only for [`Dest::Path`]: the parts laid out beside each other (`side_by_side`).
+    pub side_by_side: bool,
     /// Only for [`Dest::Folder`]: the file's name without extension, already checked with
     /// `slicer_files::check_name`. `None` keeps the name made from the design and the bodies.
     pub name: Option<&'a str>,
@@ -99,7 +105,10 @@ pub(super) fn send(s: &mut Session, r: Send<'_>) -> Result<Value> {
         return Err(bad(r.cmd, format!("{} does not take {}", target.name, format_name(r.format))));
     }
     let mut out = match r.dest {
-        Dest::Path(path) => export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality)?,
+        Dest::Path(path) => {
+            let how = ForPrint { side_by_side: r.side_by_side, ..ForPrint::SLICER };
+            export_laid_to(s, path, r.format, &r.bodies, &r.parts, r.quality, how)?
+        }
         Dest::Folder => write_in_folder(s, &r)?,
     };
     let path = out.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -175,7 +184,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         let bytes = super::design_copy_bytes(s, r.cmd, &at.to_string_lossy())?;
         return Ok(Exported { bytes, ext: "sc", fell_back: false, bodies: Vec::new(), laid: Default::default() });
     }
-    export_bodies(s, r.cmd, &r.bodies, r.format)
+    export_bodies_as(s, r.cmd, &r.bodies, r.format, r.separate)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the
@@ -420,9 +429,11 @@ mod tests {
             format: Format::THREE_MF,
             quality: Default::default(),
             dest: Dest::Folder,
+            side_by_side: false,
             name: None,
             copy,
             single_instance: false,
+            separate: false,
             wait: Wait::No,
             design: true,
             wait_ms: 0,
