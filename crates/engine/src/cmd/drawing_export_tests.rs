@@ -2617,6 +2617,8 @@ fn an_older_section_with_its_letter_hidden_exports_as_it_did_until_its_line_is_s
     assert_ne!(with_line, before, "in a drawing made now the line stays without its letter");
 
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    // Format 39 with none of its changes: the cutting line's own switch came with it.
+    saved["drawings"][0]["format"] = json!("solidcraft-drawing/39");
     saved["drawings"][0]["format_pending"] = json!([]);
     let mut older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     run(&mut older, "drawing.open", json!({"drawing": ids::encode(open)}));
