@@ -141,7 +141,8 @@ The feature on which a solid loses its history says so too, on its own row in th
 features never report one.
 Where the feature's history names its other faces, such a face is named after the faces it lies
 on of the bodies the feature made it from (the body it changes, its targets and tools, also
-those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries), never
+those its history does not hold: a body a Split Body cuts with or a Solid Sweep carries, and the
+plates of a Tab Slot), never
 after another body that stands in the same place: a body built the same way as another there
 would take that body's names, and lose the references on them when that body is deleted. Builds
 before named it after any body it lay on, so it also answers to the name it had then while that

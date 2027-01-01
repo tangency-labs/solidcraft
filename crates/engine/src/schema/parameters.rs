@@ -930,7 +930,8 @@ pub struct ParamGroupAssigned {
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,
-/// configurations, joints, rules and canvases, and the features it drives. Changes nothing.
+/// configurations, joints, rules, canvases and sketches on drawing sheets, and the features it
+/// drives. Changes nothing.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamUsersParams {
@@ -979,6 +980,15 @@ pub enum ParameterUser {
     PartNumber { component: u64, name: String },
     /// A weld sized by an expression (`field` says which of its settings, e.g. `size.a`).
     Weld { weld: u64, name: String, field: String },
+    /// A sketch on a drawing's sheet or view, by a dimension or a point's coordinate.
+    SheetSketch {
+        /// The drawing's id.
+        drawing: String,
+        drawing_name: String,
+        /// The sketch's id.
+        sketch: String,
+        name: String,
+    },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -998,6 +1008,12 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Link { component, name, parameter } => ParameterUser::Link { component, name, parameter },
             ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
             ParamUser::Weld { weld, name, field } => ParameterUser::Weld { weld, name, field },
+            ParamUser::SheetSketch { drawing, drawing_name, sketch, name } => ParameterUser::SheetSketch {
+                drawing: solidcraft_doc::ids::encode(drawing),
+                drawing_name,
+                sketch: solidcraft_doc::ids::encode(sketch),
+                name,
+            },
         }
     }
 }
@@ -1161,6 +1177,9 @@ pub struct ParamImportResult {
     pub imported: Vec<String>,
     /// The features that failed to rebuild with them.
     pub errors: Vec<FailedFeature>,
+    /// The features the configuration rules switched, when they did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub switched: Vec<SwitchedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
