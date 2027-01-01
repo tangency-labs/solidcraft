@@ -399,16 +399,22 @@ fn result(app: &SolveApp, host: &mut impl ToolBody, r: &Value) {
     } else {
         host.show([Field::hint("groove_insert_same", tr!("dialog.groove_insert_same"))]);
     }
-    let text = match holder["clearance"].as_str() {
-        Some("clear") => room(number(&holder["clearance_mm"])),
+    // The row has the short answer, the line under it what it means.
+    let (text, why) = match holder["clearance"].as_str() {
+        Some("clear") => (room(number(&holder["clearance_mm"])), None),
         Some("blocked") => {
-            let (depth, short) = (mm(number(&holder["depth_reached_mm"])), mm(-number(&holder["clearance_mm"])));
-            tr!("dialog.groove_insert_held", depth = &depth, short = &short)
+            let (depth, clearance) = (number(&holder["depth_reached_mm"]), number(&holder["clearance_mm"]));
+            (room(clearance), Some(tr!("dialog.groove_insert_held", depth = &mm(depth), short = &mm(-clearance))))
         }
-        _ if holder["shank_width_mm"].is_null() => tr!("dialog.groove_insert_no_holder").to_string(),
-        _ => holder["reason"].as_str().unwrap_or_default().to_string(),
+        _ => {
+            let why = if holder["shank_width_mm"].is_null() { None } else { holder["reason"].as_str().map(str::to_string) };
+            (tr!("dialog.groove_insert_no_holder").to_string(), why)
+        }
     };
     host.show([Field::value("groove_insert_holder", "Holder clearance", &text)]);
+    if let Some(why) = why {
+        host.show([Field::warning("groove_insert_held", &why)]);
+    }
 }
 
 /// What the viewport fills, in the order drawn: both shoulders, the space the tool takes and the

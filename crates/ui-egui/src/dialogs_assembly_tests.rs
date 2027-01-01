@@ -9013,7 +9013,8 @@ mod groove_insert_dialog {
         o.frame();
         assert_eq!(o.row("groove_insert_side_0"), "0.5 mm clearance");
         assert!(o.row("groove_insert_narrow").contains("fits"), "{:?}", o.host.rows);
-        assert_eq!(o.row("groove_insert_holder"), "stops the insert at 0.6 mm depth, 0.4 mm short of the floor");
+        assert_eq!(o.row("groove_insert_holder"), "overlaps by 0.4 mm");
+        assert_eq!(o.row("groove_insert_held"), "The shank stops the insert at 0.6 mm depth, 0.4 mm short of the floor");
         assert_eq!((o.answer().swept.len(), o.answer().overlaps.len()), (2, 1), "the insert, the shank and its part in the shaft");
         assert!(o.answer().shoulders.iter().all(|s| !s.conflict), "the shank's conflict is not the insert's");
         o.f.shank_width = "3".into();
