@@ -13341,6 +13341,35 @@ fn a_face_look_waits_unattached_while_the_feature_that_made_its_face_is_gone() {
     }
 }
 
+/// A face look on a pattern copy's top does not move to the plate's top, 8 mm below, while that
+/// copy is not made: fewer copies, or the pattern suppressed.
+#[test]
+fn a_face_look_waits_unattached_while_its_pattern_copy_is_gone() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 10, 10], "length": 12, "width": 12, "height": 8, "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Boss"], "dir1": [1, 0, 0], "count1": 4, "spacing1": 30, "name": "Row"}));
+    // The top of the fourth boss.
+    run(&mut s, "appearance.assign", json!({"faces": [[106, 16, 18]], "color": "#ff0000"}));
+    let painted = |s: &mut Session| {
+        let faces = run(s, "appearance.list", json!({"body": "Plate"}))["body"]["faces"].clone();
+        faces.as_array().cloned().unwrap_or_default().iter().map(|f| f["face"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(painted(&mut s).len(), 1, "the look is on the boss top");
+    for (gone, back) in [
+        (("timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "2"}})), ("edit.undo", json!({}))),
+        (("timeline.suppress", json!({"feature": "Row", "suppressed": true})), ("timeline.suppress", json!({"feature": "Row", "suppressed": false}))),
+    ] {
+        run(&mut s, gone.0, gone.1.clone());
+        assert_eq!(painted(&mut s), Vec::<u64>::new(), "{}: no face keeps the look, the plate's top least", gone.0);
+        run(&mut s, back.0, back.1);
+        assert_eq!(painted(&mut s).len(), 1, "{}: back on the copy", back.0);
+    }
+    // The copy moved, and found by its name.
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.spacing1": "45"}}));
+    assert_eq!(painted(&mut s).len(), 1);
+}
+
 /// The evaluation cache gives exactly what evaluating from scratch gives, through edits,
 /// suppression, roll-back, undo and redo.
 #[test]

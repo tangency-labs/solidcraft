@@ -728,6 +728,11 @@ impl Document {
                 if self.face_maker_out_of_effect(n) {
                     continue;
                 }
+                // So is a pattern's or mirror's copy that is no longer made. Its look still takes a
+                // face that holds its point, where the copy was merged into one.
+                if !crate::history_names::instance_suffix(n).1.is_empty() && faces_within(b, p, b.body.tolerance()).is_empty() {
+                    continue;
+                }
             }
             if !f.strict_name
                 && let Some(i) = face_index_at(b, p)
