@@ -1557,10 +1557,10 @@ pub(crate) fn edges_renamed(b: &ModelBody, names: &std::collections::BTreeSet<St
 /// (#21997: a whole-turn revolve join's turned seam does): the saved name then answers to the
 /// numbered edges between its faces (`…~1`, `…~2`). Every such piece is returned when they join
 /// end to end, through the vertices they share in the B-rep, into one unbranched chain. Every
-/// edge between the name's faces must belong to that chain: the pieces together are that edge, as
-/// a pick made today stores one name per piece of it. A branched chain or another edge between
-/// the same faces outside that curve (a second intersection, split or whole) asks to be
-/// picked again.
+/// edge between the name's faces must belong to that chain, or to the unique intersection line
+/// of the same two planar faces: a cut can remove the middle of that line (#41229). A branched
+/// chain or another edge between the same names outside that curve (a second intersection,
+/// split or whole) asks to be picked again.
 pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec<EdgeHit>> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
@@ -1590,8 +1590,15 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
             }
         }
     }
-    // One connected chain, open or closed: internal vertices have degree two and an open
-    // chain has exactly two ends. A branch or another chain makes the name ambiguous.
+    let connected = pieces.len() == cands.len();
+    if !connected {
+        // Connectivity alone cannot recognise an edge whose middle a cut removed. The
+        // same two planes have only one intersection line, even with gaps in its trims.
+        split_edge_on_one_line(b, &cands)?;
+        pieces = cands;
+    }
+    // One connected chain has zero or two ends. Separated pieces on one intersection line
+    // can have more ends, but neither construction accepts a branch.
     if pieces.len() < 2 {
         return None;
     }
@@ -1599,10 +1606,7 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     ends.sort_unstable();
     let degrees: Vec<usize> = ends.chunk_by(|a, b| a == b).map(|group| group.len()).collect();
     let tips = degrees.iter().filter(|&&degree| degree == 1).count();
-    if degrees.iter().any(|&degree| degree > 2) || !matches!(tips, 0 | 2) {
-        return None;
-    }
-    if cands.iter().any(|i| !pieces.contains(i)) {
+    if degrees.iter().any(|&degree| degree > 2) || (connected && !matches!(tips, 0 | 2)) {
         return None;
     }
     // The reference's own point names one piece only: at a vertex two pieces share it, and every
@@ -1638,6 +1642,33 @@ pub(crate) fn recover_split_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
         hits.push(EdgeHit { edge: i, point, verified: false, on_point });
     }
     Some(hits)
+}
+
+/// Whether separated edges all lie on the unique intersection line of two defining planes.
+/// Matching face names alone is insufficient: opposite sides can share a name. Split faces
+/// may have different indices but keep identical surface definitions. The kernel decides
+/// whether those planes have an intersection line; no distance or display mesh decides it.
+fn split_edge_on_one_line(b: &ModelBody, edges: &[usize]) -> Option<()> {
+    let topology = b.body.topology();
+    let [a, c] = topology.edge_face_pair(*edges.first()?)?;
+    let plane = |face: u32| {
+        use solidcraft_kernel::api::record::brep::Surface;
+        let surface = b.body.face_exact(face as usize)?.surface;
+        if !matches!(surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+            return None;
+        }
+        Some((surface, b.body.planar_face(face as usize)?))
+    };
+    let (left, right) = (plane(a)?, plane(c)?);
+    solidcraft_kernel::datum::planes_meet(&left.1, &right.1).ok()?;
+    for &edge in edges {
+        let [a, c] = topology.edge_face_pair(edge)?;
+        let (a, c) = (b.body.face_exact(a as usize)?.surface, b.body.face_exact(c as usize)?.surface);
+        if !((a == left.0 && c == right.0) || (a == right.0 && c == left.0)) {
+            return None;
+        }
+    }
+    Some(())
 }
 
 /// Where a stored vertex name was found.
@@ -7147,6 +7178,76 @@ mod tests {
         }
         body.names = NameCell::known(Arc::new(names));
         assert!(recover_split_edge(&body, name, Vec3::new(10., 3., 4.)).is_none());
+    }
+
+    #[test]
+    fn a_whole_edge_recovers_both_sides_of_a_hole_breakthrough() {
+        use crate::{Document, Model, dir_expr, point_expr};
+
+        // The report's 40 x 40 x 12 plate, R4 bore at (38,20), and its reflection.
+        // At x=40 the missing interval is 20 +/- sqrt(4^2 - 2^2), so each
+        // survivor is 20 - 2*sqrt(3) mm long. The saved middle lies on neither.
+        let half_gap = 2.0 * 3.0_f64.sqrt();
+        for (side, hole_x, role) in [(40.0, 38.0, "+x"), (0.0, 2.0, "-x")] {
+            let mut doc = Document::default();
+            let plate = doc
+                .add_feature(
+                    FeatureKind::Box {
+                        corner: point_expr(Vec3::ZERO),
+                        length: "40".into(),
+                        width: "40".into(),
+                        height: "12".into(),
+                        operation: Operation::NewBody,
+                        centred: false,
+                        turn: None,
+                    },
+                    None,
+                )
+                .unwrap();
+            let hole = doc
+                .add_feature(
+                    FeatureKind::Cylinder {
+                        base: point_expr(Vec3::new(hole_x, 20.0, -5.0)),
+                        axis: dir_expr(Vec3::Z),
+                        radius: "4".into(),
+                        height: "30".into(),
+                        operation: Operation::Cut,
+                        references: Vec::new(),
+                    },
+                    None,
+                )
+                .unwrap();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            assert_eq!(model.result(hole).unwrap().error, None);
+            let state = model.state();
+            let body = &state.bodies[0];
+            let name = format!("F{plate}:{role}|F{plate}:+z");
+            let middle = Vec3::new(side, 20.0, 12.0);
+            assert!(locate_edge(body, &name, middle).is_err(), "the saved edge is no longer one edge");
+            let hits = recover_split_edge(body, &name, middle).expect("both surviving pieces of the whole edge");
+            assert_eq!(hits.len(), 2);
+            let mut intervals: Vec<[f64; 2]> = hits
+                .iter()
+                .map(|hit| {
+                    assert!(!hit.on_point);
+                    let line = body.body.edge_line(hit.edge).unwrap();
+                    assert!((line.start.x - side).abs() < 1e-8 && (line.end.x - side).abs() < 1e-8);
+                    assert!((line.start.z - 12.0).abs() < 1e-8 && (line.end.z - 12.0).abs() < 1e-8);
+                    assert!(solidcraft_kernel::edge_distance(&body.body, hit.edge, hit.point).unwrap().unwrap() < 1e-8);
+                    [line.start.y.min(line.end.y), line.start.y.max(line.end.y)]
+                })
+                .collect();
+            intervals.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            for (got, want) in intervals.iter().zip([[0.0, 20.0 - half_gap], [20.0 + half_gap, 40.0]]) {
+                assert!((got[0] - want[0]).abs() < 1e-8 && (got[1] - want[1]).abs() < 1e-8, "{got:?} vs {want:?}");
+            }
+            // A pick explicitly made on one of today's pieces still names just that piece.
+            let piece_name = naming::edge_name_index(body).names[hits[0].edge].clone();
+            assert_ne!(piece_name, name);
+            assert!(recover_split_edge(body, &piece_name, hits[0].point).is_none());
+            assert_eq!(locate_edge(body, &piece_name, hits[0].point).unwrap().edge, hits[0].edge);
+        }
     }
 
     #[test]
