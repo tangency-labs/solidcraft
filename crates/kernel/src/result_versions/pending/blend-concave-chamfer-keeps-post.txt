@@ -1,0 +1,1 @@
+blend: a concave chamfer filling an inside corner keeps the protruding part of a boss standing inside its band (#43467)

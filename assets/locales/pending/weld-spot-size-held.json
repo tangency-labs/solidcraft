@@ -1,0 +1,20 @@
+{
+  "en": {
+    "ui.weld.size.held": "Spot {spot} lies {off} from an edge: all spots are {fits}, the most that fits there. {proposed} is proposed for these sheets."
+  },
+  "ar": {
+    "ui.weld.size.held": "النقطة {spot} على بُعد {off} من حافة: كل النقاط بقطر {fits}، وهو أكبر ما يتسع هناك. المقترح لهذه الصفائح {proposed}."
+  },
+  "he": {
+    "ui.weld.size.held": "נקודה {spot} במרחק {off} מקצה: כל הנקודות בקוטר {fits}, המרב שנכנס שם. לפחים אלה מוצע {proposed}."
+  },
+  "ja": {
+    "ui.weld.size.held": "スポット {spot} は端から {off} です。すべてのスポットは、そこに収まる最大の {fits} になります。この板の提案値は {proposed} です。"
+  },
+  "vi": {
+    "ui.weld.size.held": "Điểm hàn {spot} cách mép {off}: mọi điểm hàn đều là {fits}, lớn nhất vừa ở đó. Đề xuất cho các tấm này là {proposed}."
+  },
+  "zh": {
+    "ui.weld.size.held": "焊点 {spot} 距边缘 {off}：所有焊点均为 {fits}，即该处可容纳的最大值。这些板材的建议值为 {proposed}。"
+  }
+}
