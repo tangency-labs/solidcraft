@@ -5036,6 +5036,8 @@ pub enum FeatureKind {
     /// are lengthened to meet it (else the extension's sides run square to the edge).
     /// `extend_target`: up to a whole body smaller than the extension, the faces of that body it
     /// stops on grow to meet it too (#31077; else only their surfaces are extended for the cut).
+    /// Law off edges between two faces (a solid's edges, a sheet's seams) makes the strip alone a
+    /// new body and leaves `body` as it is (#35407); `face` picks the face it leaves.
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
@@ -5047,6 +5049,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
+        /// Law mode only: a point on the face beside the edges the strip leaves and its angle is
+        /// measured from (#35407), named as the edges are, so it follows its face as they follow
+        /// theirs. Unset: the face beside the most picked edges, as Ruled Surface takes it; a
+        /// boundary edge has only the one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        face: Option<FacePick>,
         // A face it goes up to is picked (and named), so the extension follows it (#38548).
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Option::is_none")]

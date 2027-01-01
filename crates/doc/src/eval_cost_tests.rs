@@ -4279,6 +4279,7 @@ fn an_extension_finds_the_sheets_beside_it_without_searching_the_timeline() {
             distance: "10".into(),
             mode: ExtendMode::default(),
             angle: None,
+            face: None,
             up_to: None,
             neighbours: true,
             stays_surface: true,
