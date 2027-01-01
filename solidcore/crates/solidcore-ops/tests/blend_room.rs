@@ -5604,8 +5604,9 @@ fn a_strip_with_opposite_spans_picked_is_refused_whole() {
 /// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
 /// the strip changes nothing but the hole's share. A pocket 4 x 4 from x = 19.5, 1 deep, takes
 /// 80 / 3 of the strip and leaves 12 under its floor, 2 / 3 deep on average under a pin at 21.5.
-/// A peg on the step's side cannot be held: the chamfer goes the way of one rolled past, the same
-/// answer and body. Under the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
+/// A peg on the step's side, from 1 to 2 over the foot and 2 wide, keeps what lies straight behind it,
+/// `2 (6 / 4) (2^2 - 1^2) / 2`; rolled past, the chamfer would leave it loose and is refused. Under
+/// the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it
 /// leaves the top: 6 from the edge rolled past, `sqrt(36 - 4)` keeping the foot.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
@@ -5671,18 +5672,15 @@ fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
         let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
         assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
     }
-    // held by the step's side alone, which the chamfer takes whole
+    // held by the step's side alone, which the chamfer takes but for what lies behind the peg
     let peg = union(
         step(),
         make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
     );
-    let (past, past_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
-    let (kept, kept_body) = blended(&peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
-    assert_eq!(kept, past, "peg");
-    assert!(
-        kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
-        "peg: not the body rolled past gives"
-    );
+    let got = took("peg", &peg, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert!((got - (full - 4.5)).abs() < 1e-6, "peg: {got}");
+    let (past, _) = blended(&peg, Blend::Chamfer, EdgeOverflow::RollPast);
+    assert!(past.is_err(), "peg rolled past");
     for (overflow, reach) in [
         (EdgeOverflow::RollPast, 6.0),
         (EdgeOverflow::KeepEdges, 32.0_f64.sqrt()),
@@ -6066,34 +6064,239 @@ fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
     }
 }
 
-/// Where something stands against the side of the pad, a chamfer that took the side off down to the
-/// foot would leave a gap behind it (tangency-labs/solidcraft#43489): with Keep edges too it is
-/// refused, as one rolled past is, and the body stays as it was.
+/// The box `plate` from the origin, with boxes (their low corners and sizes) joined to it in turn.
+fn plate_with(plate: [f64; 3], boxes: &[([f64; 3], [f64; 3])]) -> Body {
+    let plate = make_box([0.; 3], plate).unwrap();
+    boxes.iter().fold(plate, |b, &(corner, size)| {
+        joined(b, make_box(corner, size).unwrap())
+    })
+}
+
+/// The union of `a` and `b`.
+fn joined(a: Body, b: Body) -> Body {
+    boolean::boolean(a, b, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// An equal chamfer that keeps the foot of a step stops at what stands against the step's side, as
+/// the one by two distances does (the asked one on the top, the side's height down it): what lies
+/// behind it, straight in from the side, stays (tangency-labs/solidcraft#46291). The side was taken
+/// whole along the edge, which left a gap there and told nobody. Of the whole chamfer, `d h / 2` of
+/// the section, an arm `w` wide that touches a side `h` high from `a` to `b` over the foot keeps
+/// `w (d / h) (b^2 - a^2) / 2`.
+///
+/// The last step's side leans: its foot is at (10, 10) and its edge at (11, 13), so the chamfer's
+/// face to (15, 13) turns from the side by an angle of tangent 6 / 7, and the arm meets the side from
+/// `a` = sqrt(10) / 6 to `b` = 2 sqrt(10) / 3 up it: `6 (6 / 7) (b^2 - a^2) / 2` = 75 / 7.
 #[test]
-fn a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side() {
-    use solidcore_ops::{boolean::boolean, BooleanOp::Union};
+fn a_chamfer_keeping_a_step_s_foot_stops_at_what_stands_against_its_side() {
+    use solidcore_ops::PointClass::Inside;
     all_fixes();
     // each reaches into what it stands on or against, so that no two faces only touch
-    let block = vec![([16., 6., 5.], [6., 5., 7.])];
-    // a leg on the plate, and an arm 0.5 over the plate to the pad: the foot runs on under it
-    let bracket = vec![
-        ([16., 2., 5.], [6., 2., 7.]),
-        ([16., 3., 10.5], [6., 8., 1.5]),
+    let plate = [40., 30., 10.];
+    let step = ([0., 10., 5.], [40., 10., 8.]);
+    let pad = ([10., 10., 5.], [20., 10., 8.]);
+    // a leg on the plate, and an arm 0.5 over the plate to the side
+    let bracket = |x: f64, w: f64| [([x, 2., 5.], [w, 2., 7.]), ([x, 3., 10.5], [w, 8., 1.5])];
+    let [leg, arm] = bracket(16., 6.);
+    let [leg_1, arm_1] = bracket(6., 4.);
+    let [leg_2, arm_2] = bracket(20., 9.);
+    let leaning = {
+        let side = [(10., 5.), (20., 5.), (20., 13.), (11., 13.), (10., 10.)];
+        let step = prism_in([[0.; 3], [0., 1., 0.], [0., 0., 1.]], &side, 0., 40.);
+        let arm = make_box([16., 3., 10.5], [6., 9., 1.5]).unwrap();
+        joined(joined(plate_with(plate, &[leg]), step), arm)
+    };
+    let larger = [
+        ([0., 24., 4.], [56., 14., 9.]),
+        ([20., 10., 4.], [9., 3., 7.5]),
+        ([20., 12., 9.], [9., 13., 2.5]),
     ];
-    for (what, stands) in [("a block on the plate", block), ("a bracket", bracket)] {
-        for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+    for (what, b, pick, distance, taken, behind) in [
+        (
+            "a bracket",
+            plate_with(plate, &[step, leg, arm]),
+            [30., 10., 13.],
+            4.,
+            240. - 15.,
+            vec![[19., 10.5, 11.]],
+        ),
+        (
+            "a bracket, the chamfer hardly wider than the side",
+            plate_with(plate, &[step, leg, arm]),
+            [30., 10., 13.],
+            3.01,
+            180.6 - 11.2875,
+            vec![[19., 10.1, 11.5]],
+        ),
+        (
+            "a wider arm on a larger part",
+            plate_with([56., 38., 8.], &larger),
+            [45., 24., 13.],
+            7.,
+            980. - 70.875,
+            vec![[24., 24.4, 10.]],
+        ),
+        (
+            "two brackets",
+            plate_with(plate, &[step, leg_1, arm_1, leg_2, arm_2]),
+            [15., 10., 13.],
+            4.,
+            240. - 10. - 22.5,
+            vec![[8., 10.5, 11.], [25., 10.5, 11.]],
+        ),
+        (
+            "a bracket at a pad",
+            plate_with(plate, &[pad, leg, arm]),
+            [25., 10., 13.],
+            4.,
+            120. - 15.,
+            vec![[19., 10.5, 11.]],
+        ),
+        (
+            "a leaning side",
+            leaning,
+            [30., 11., 13.],
+            4.,
+            240. - 75. / 7.,
+            vec![[19., 11.2, 11.]],
+        ),
+    ] {
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, pick);
+        let options = BlendOptions {
+            edge_overflow: EdgeOverflow::KeepEdges,
+            ..BlendOptions::default()
+        };
+        let (kept, cut_past) = (edges_kept(), chamfers_cut_past());
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[distance],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - taken).abs() < 1e-9 * before,
+            "{what}: removed {got} vs {taken}"
+        );
+        for p in behind {
+            assert_eq!(b.classify_point(p).unwrap(), Inside, "{what}: {p:?}");
+        }
+        assert_eq!(edges_kept(), kept + 1, "{what}");
+        assert_eq!(chamfers_cut_past(), cut_past, "{what}");
+    }
+}
+
+/// Where something stands against the side of a pad or a step and the chamfer by two distances is
+/// not built either, one that took the side off down to the foot would leave a gap behind it
+/// (tangency-labs/solidcraft#43489, #46291): with Keep edges too it is refused, as one rolled past
+/// is, and the body stays as it was. An arm whose joint is rounded all round has no inside corner
+/// left on the side. Where the step's top slopes along the edge, its foot is not parallel to the
+/// edge, and two distances would make another chamfer.
+#[test]
+fn a_chamfer_keeping_a_pad_s_foot_leaves_no_gap_behind_what_meets_its_side() {
+    all_fixes();
+    let plate = [40., 30., 10.];
+    // each reaches into what it stands on or against, so that no two faces only touch
+    let step = ([0., 10., 5.], [40., 10., 8.]);
+    let pad = ([10., 10., 5.], [20., 10., 8.]);
+    // a leg on the plate, and an arm 0.5 over the plate to the side: the foot runs on under it
+    let leg = ([16., 2., 5.], [6., 2., 7.]);
+    let arm = ([16., 3., 10.5], [6., 8., 1.5]);
+    let rounded = |base: ([f64; 3], [f64; 3])| {
+        let b = plate_with(plate, &[base, leg, arm]);
+        let joint = [
+            [19., 10., 10.5],
+            [19., 10., 12.],
+            [16., 10., 11.25],
+            [22., 10., 11.25],
+        ]
+        .map(|p| edge_at(&b, p));
+        blend(&b, Blend::Round, &joint, &[0.3; 4], &[], Corners::Filled).unwrap();
+        b
+    };
+    // its sides run 1 along the step for each 2 towards it
+    let askew = {
+        let arm = [(12., 2.), (18., 2.), (22.5, 11.), (16.5, 11.)];
+        let arm = prism_in([[0.; 3], [1., 0., 0.], [0., 1., 0.]], &arm, 10.5, 1.5);
+        joined(
+            plate_with(plate, &[step, ([12., 1., 5.], [6., 2., 7.])]),
+            arm,
+        )
+    };
+    let sloping = {
+        let step = [(0., 5.), (40., 5.), (40., 12.5), (0., 13.)];
+        let step = prism_in([[0., 20., 0.], [1., 0., 0.], [0., 0., 1.]], &step, 0., 10.);
+        let b = joined(plate_with(plate, &[leg]), step);
+        joined(b, make_box(arm.0, arm.1).unwrap())
+    };
+    let at_the_end = [
+        ([0., 2., 5.], [6., 2., 7.]),
+        ([0., 3., 10.5], [6., 8., 1.5]),
+    ];
+    let (keep, past) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
+    for (what, b, pick, overflows) in [
+        (
+            "a block on the plate at a pad",
+            plate_with(plate, &[pad, ([16., 6., 5.], [6., 5., 7.])]),
+            [25., 10., 13.],
+            vec![keep, past],
+        ),
+        (
+            "a bracket at a pad",
+            plate_with(plate, &[pad, leg, arm]),
+            [25., 10., 13.],
+            vec![past],
+        ),
+        (
+            "a bracket at a step",
+            plate_with(plate, &[step, leg, arm]),
+            [30., 10., 13.],
+            vec![past],
+        ),
+        (
+            "a bracket at the end of a step",
+            plate_with(plate, &[step, at_the_end[0], at_the_end[1]]),
+            [30., 10., 13.],
+            vec![keep, past],
+        ),
+        (
+            "a rounded joint at a pad",
+            rounded(pad),
+            [28., 10., 13.],
+            vec![keep, past],
+        ),
+        (
+            "a rounded joint at a step",
+            rounded(step),
+            [30., 10., 13.],
+            vec![keep, past],
+        ),
+        (
+            "an arm askew to the side",
+            askew,
+            [30., 10., 13.],
+            vec![keep, past],
+        ),
+        (
+            "a top that slopes",
+            sloping,
+            [30., 10., 12.625],
+            vec![keep, past],
+        ),
+    ] {
+        for overflow in overflows {
             let label = format!("{what} {overflow:?}");
-            let plate = make_box([0.; 3], [40., 30., 10.]).unwrap();
-            let pad = ([10., 10., 5.], [20., 10., 8.]);
-            let b = std::iter::once(&pad)
-                .chain(&stands)
-                .fold(plate, |b, &(corner, size)| {
-                    boolean(b, make_box(corner, size).unwrap(), Union)
-                        .unwrap()
-                        .unwrap()
-                });
+            let b = b.copy().unwrap();
             let before = b.volume(1e-12).unwrap();
-            let e = edge_at(&b, [20., 10., 13.]);
+            let e = edge_at(&b, pick);
             let options = BlendOptions {
                 edge_overflow: overflow,
                 ..BlendOptions::default()

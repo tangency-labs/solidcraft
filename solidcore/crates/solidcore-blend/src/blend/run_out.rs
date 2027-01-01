@@ -4173,9 +4173,9 @@ pub fn chamfer_wider_than_a_face(k: &Kernel, b: &mut Brep, e: EdgeId, d: f64) ->
 /// Where the far edge meets another inside corner at an end (a pad on a plate, a step that ends
 /// partway along it), other material can stand within the prism past the step's end, so the chamfer
 /// takes nothing past the flat faces its edge ends on ([`RunOut::knows_its_ends`]), and there is no
-/// plan where it does not end on one at each end. Nor is there one where anything else meets the
-/// step's side in an inside corner: the side goes, and a gap would be left behind what stood
-/// against it (#43489).
+/// plan where it does not end on one at each end. Nor is there one where anything else stands
+/// against the step's side ([`stands_against_side`]): the side goes, and a gap would be left behind
+/// it (#43489, #46291). [`chamfer_sides_to_far_edge`] tells how that one is built.
 fn chamfer_keeping_far_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -4184,30 +4184,16 @@ fn chamfer_keeping_far_edge(
     d: f64,
     tolerance: f64,
 ) -> Result<Option<RunOut>> {
-    let mut side = straight_narrow_side(k, b, w, d, tolerance)?;
-    let runs_through = side.is_some();
-    if !runs_through {
-        side = narrow_side_read_by(flat_wedge, k, b, w, d, tolerance)?;
-    }
-    let Some(ns) = side else {
+    let Some((ns, runs_through)) = side_above_far_edge(k, b, w, d, tolerance)? else {
         return Ok(None);
     };
-    if !kept_holds(k, b, w, &ns, d, tolerance)? {
+    if stands_against_side(k, b, w, &ns, tolerance)? {
         return Ok(None);
     }
     let Some(mut p) = chamfer_keeping_side(w, plain, d, &ns) else {
         return Ok(None);
     };
     if !runs_through {
-        let side = if ns.n == 0 { w.faces[0] } else { w.faces[1] };
-        let mut inside_corners = 0_usize;
-        for o in face_edges(b, side)? {
-            inside_corners += usize::from(is_concave_edge(k, b, o)?);
-        }
-        // the foot is one
-        if inside_corners != 1 {
-            return Ok(None);
-        }
         let [v0, v1] = w.vertices;
         let (Some(f0), Some(f1)) = (end_face(b, w, v0)?, end_face(b, w, v1)?) else {
             return Ok(None);
@@ -4219,6 +4205,119 @@ fn chamfer_keeping_far_edge(
         p.on_end = brep_zone_tol_3d(k, b, SmallTopoType::default()).max(tolerance);
     }
     Ok(Some(p))
+}
+
+/// The face beside `w` that its equal chamfer `d` is wider than, with a straight concave far edge
+/// spanning it, where the other face holds the chamfer's contact line; and whether that far edge
+/// runs through, its ends in no other inside corner. `None` where there is no such face.
+fn side_above_far_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    d: f64,
+    tolerance: f64,
+) -> Result<Option<(NarrowSide, bool)>> {
+    let mut side = straight_narrow_side(k, b, w, d, tolerance)?;
+    let runs_through = side.is_some();
+    if !runs_through {
+        side = narrow_side_read_by(flat_wedge, k, b, w, d, tolerance)?;
+    }
+    let Some(ns) = side else {
+        return Ok(None);
+    };
+    Ok(kept_holds(k, b, w, &ns, d, tolerance)?.then_some((ns, runs_through)))
+}
+
+/// Whether anything besides its one foot stands against the narrow side `ns` of `w`: a second
+/// inside corner on that face, or a face that runs on from it smoothly and out of its plane, such
+/// as the round where an arm meets it.
+fn stands_against_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    ns: &NarrowSide,
+    tolerance: f64,
+) -> Result<bool> {
+    let (side, out) = if ns.n == 0 {
+        (w.faces[0], w.normals[0])
+    } else {
+        (w.faces[1], w.normals[1])
+    };
+    let mut inside_corners = 0_usize;
+    for o in face_edges(b, side)? {
+        if is_concave_edge(k, b, o)? {
+            inside_corners += 1;
+        } else if let Some(next) = smooth_neighbour(k, b, side, o)? {
+            for e in face_edges(b, next)? {
+                let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+                for v in ends.into_iter().flatten() {
+                    if (vertex::point(b, v)? - w.start).dot(out) > tolerance {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    // the foot is one
+    Ok(inside_corners != 1)
+}
+
+/// The face that runs on smoothly from the face `f` across its edge `e`, by their normals at the
+/// edge's middle. `None` where the two meet at an angle, or the edge has no other face.
+fn smooth_neighbour(k: &Kernel, b: &mut Brep, f: FaceId, e: EdgeId) -> Result<Option<FaceId>> {
+    let Some(u0) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(u1) = eu1::radial(b, u0)? else {
+        return Ok(None);
+    };
+    let mid = b.edge(e)?.interval.evaluate(0.5);
+    let (f0, n0) = outward(k, b, u0, mid)?;
+    let (f1, n1) = outward(k, b, u1, mid)?;
+    let other = if f0 == f { f1 } else { f0 };
+    let smooth = n0.dot(n1) > 0.0 && n0.cross(n1).length() <= TANGENT_EDGE;
+    Ok((smooth && other != f).then_some(other))
+}
+
+/// The equal chamfer `d` of `e` that keeps the far edge of a face narrower than it, where
+/// [`plan_past_narrow_side`] has no plan because something stands against that face, as a chamfer
+/// by two distances: the outward unit normal of the edge's other face, along which the first is
+/// `d`, and the second, the narrow face's width. Both are measured in the two flat faces square to
+/// the edge, so at any angle between them the chamfer's face is the same one, from the contact `d`
+/// in to the far edge. `None` where the far edge is no straight foot parallel to the edge between
+/// flat faces, where the other face does not hold the contact line, where the edge ends in an
+/// inside corner, and where nothing stands against the narrow face.
+///
+/// # Errors
+/// The kernel's errors from the wedge, the topology walks and the bounding box.
+pub fn chamfer_sides_to_far_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    d: f64,
+) -> Result<Option<(Vec3, f64)>> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let Some(w) = straight_wedge(k, b, e, tolerance)?.filter(|w| !w.concave) else {
+        return Ok(None);
+    };
+    let Some((ns, _)) = side_above_far_edge(k, b, &w, d, tolerance)? else {
+        return Ok(None);
+    };
+    if !stands_against_side(k, b, &w, &ns, tolerance)? {
+        return Ok(None);
+    }
+    let along = if ns.n == 0 {
+        w.normals[1]
+    } else {
+        w.normals[0]
+    };
+    Ok(Some((along, ns.width)))
 }
 
 /// The section of `w`'s chamfer of `d` keeping the far edge of its narrow side `ns` (`plain` its
