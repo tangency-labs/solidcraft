@@ -1,0 +1,1 @@
+make: Midsurface joins a wall or plate with a rounded corner to the walls it meets, where it left the sheets apart (#38546)

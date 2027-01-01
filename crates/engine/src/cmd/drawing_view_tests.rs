@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cad_values::Vec3;
@@ -4620,6 +4621,8 @@ fn a_labels_words_print_in_the_drawings_language_and_typed_ones_as_typed() {
 /// printed them in English): a section of a 1:1 front view, on a sheet that also holds a 1:2 pictorial
 /// view, so its label gives its scale (`A-A` over `比例 1:1`), and the part template's title block
 /// Scale label and note: the three words the report found in English. None of them is left in English.
+/// A row is as many pieces as it takes fonts to print, so each cell's are put together first (#44848).
+/// The same check finds an English drawing's words, and each piece that isn't printed.
 #[test]
 fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     crate::paper_words::install_test_catalogs();
@@ -4632,28 +4635,62 @@ fn a_zh_cn_drawings_section_label_and_title_block_print_in_chinese() {
     let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "place": {"at": [280.0, 160.0]}}));
     assert_eq!(inspect_view(&mut s, cut)["label"]["text"], json!("A-A\n比例 1:1"));
 
-    // Built, not extracted: that waits for the font the Chinese words fall back to.
-    let drawing = s.drawing("test").unwrap().clone();
-    let scene = crate::drawing_scene::build(&s, &drawing, drawing.sheets[0].id).unwrap().scene;
-    let words: Vec<String> = scene
-        .groups
-        .iter()
-        .flat_map(|group| &group.items)
-        .filter_map(|item| if let solidcraft_geom::paper::Item::Text(run) = item { Some(run.text.clone()) } else { None })
-        .collect();
-    for english in ["SCALE", "Scale", "Unless stated"] {
-        assert!(!words.iter().any(|word| word.contains(english)), "{english} printed in English: {words:?}");
-    }
     let inspected = run(&mut s, "drawing.inspect", json!({}));
     let cells = inspected["sheets"][0]["title_block_cells"].as_array().unwrap();
     let note = cells.iter().find(|cell| cell["name"] == "general_tolerances").unwrap();
     assert!(note["text"].as_str().unwrap().starts_with("除非另有说明"), "{note}");
+    let whole = without_spaces(note["text"].as_str().unwrap());
+    let chinese = words_by_cell(&s);
+    for (cell, words) in &chinese {
+        let words = without_spaces(&words.concat());
+        assert!(!["SCALE", "Scale", "Unlessstated"].iter().any(|english| words.contains(english)), "{cell} in English: {words}");
+    }
     if note["notes"].to_string().contains("refused") {
         // No font on this computer has the script: the words are left off the paper.
         return;
     }
-    assert!(words.iter().any(|word| word == "比例"), "the Scale cell's label: {words:?}");
-    assert!(words.iter().any(|word| word.starts_with("除非另有说明")), "the template's note: {words:?}");
+    // The cells that lack a Chinese word they should print.
+    let lacking = |printed: &BTreeMap<String, Vec<String>>| -> Vec<&str> {
+        let lacks = |(cell, words): &(&'static str, &str)| !without_spaces(&printed[*cell].concat()).contains(words);
+        [("scale", "比例"), ("general_tolerances", whole.as_str())].into_iter().filter(lacks).map(|(cell, _)| cell).collect()
+    };
+    assert_eq!(lacking(&chinese), [""; 0], "{chinese:?}");
+    for cell in ["scale", "general_tolerances"] {
+        for piece in (0..chinese[cell].len()).filter(|at| !chinese[cell][*at].is_ascii()) {
+            let mut fewer = chinese.clone();
+            let lost = fewer.get_mut(cell).unwrap().remove(piece);
+            assert_eq!(lacking(&fewer), [cell], "without {lost:?}");
+        }
+    }
+    run(&mut s, "drawing.set", json!({"language": "en"}));
+    let english = words_by_cell(&s);
+    assert_eq!(lacking(&english), ["scale", "general_tolerances"], "{english:?}");
+}
+
+/// The words on the first sheet, by the title block cell they stand in: a cell's pieces, in the order
+/// they are read. Those outside the block, a view's label among them, are under "".
+fn words_by_cell(s: &Session) -> BTreeMap<String, Vec<String>> {
+    use solidcraft_geom::paper::Item;
+    let d = s.drawing("test").unwrap().clone();
+    let block = d.sheets[0].title_block.as_ref().unwrap();
+    let placed = d.sheets[0].title_block_layout().unwrap().unwrap();
+    // Built, not extracted: that waits for the font the Chinese words fall back to.
+    let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+    let mut words = BTreeMap::<String, Vec<String>>::new();
+    for item in scene.groups.iter().flat_map(|group| &group.items) {
+        let Item::Text(run) = item else { continue };
+        let holds = |at: &solidcraft_geom::title_block::CellLayout| {
+            (at.rect.min.x..at.rect.max.x).contains(&run.origin.x) && (at.rect.min.y..at.rect.max.y).contains(&run.origin.y)
+        };
+        let cell = block.cells.iter().zip(&placed.cells).find(|(_, at)| holds(at));
+        words.entry(cell.map_or_else(String::new, |(cell, _)| cell.name.clone())).or_default().push(run.text.clone());
+    }
+    words
+}
+
+/// `text` without its spaces: a row of a text ends at one that isn't printed.
+fn without_spaces(text: &str) -> String {
+    text.split_whitespace().collect()
 }
 
 /// [`three_views`] in `projection`, with a view projected above the front view and lined up at y 220:
@@ -4815,7 +4852,7 @@ fn section_of(
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
 /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
-/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
+/// an unsupported aligned section it has no layout and cannot be dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -4872,7 +4909,7 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
+    // Shading without edges leaves no outline to carry the dimension extension lines.
     let aligned = section_of(
         &mut s,
         front,
@@ -4881,21 +4918,31 @@ fn a_section_view_inspects_copies_and_draws() {
         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
-    for undrawn in [cut, aligned] {
-        s.edit_drawing(EDIT, |d| {
-            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
-            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
-            Ok(())
-        })
-        .unwrap();
-        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
-        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
-        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
-        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
-        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
+    let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    let mut expected = read["layout"].clone();
+    assert_eq!(expected["extension_lines"], json!([]));
+    expected["extension_lines"] = json!([[[100.0, 36.0], [100.0, 39.25]], [[200.0, 36.0], [200.0, 39.25]]]);
+    assert_eq!(shaded["layout"], expected);
+    // Restoring the edges covers both extensions again. No other part of the layout moves.
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible"] {
+        edit_view(&mut s, cut, json!({"visual_style": style}));
+        let edged = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+        assert_eq!(edged["layout"], read["layout"], "{style}");
     }
+    // An unsupported aligned section still has no layout.
+    s.edit_drawing(EDIT, |d| {
+        let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+        Arc::make_mut(&mut d.dimensions[at]).view = aligned;
+        Ok(())
+    })
+    .unwrap();
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
 }
 
 /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
@@ -5011,6 +5058,64 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+}
+
+/// A section showing only the cut faces leaves the mesh out. It explains that
+/// omission without warning that the mesh is visible on the sheet.
+#[test]
+fn a_cut_only_section_does_not_report_an_omitted_mesh_as_shown_uncut() {
+    for only in ["removed", "revolved"] {
+        let mut s = block();
+        with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "uncut-faces-only");
+        let (mut s, [front, ..]) = three_views_of(s);
+        let line = cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "right");
+        let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        let drawing = s.drawing("test").unwrap();
+        let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+        let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+        assert_eq!(view.status, crate::drawing_scene::Status::Drawn);
+        assert_eq!(view.why.as_deref(), Some("1 mesh body is left out: a mesh has no faces to cut"));
+        assert!(view.uncut_bodies.is_none());
+    }
+}
+
+/// A detail round the cut block leaves out the uncut mesh above it. A detail
+/// around the mesh corner keeps the warning, counting the two edges only once.
+#[test]
+fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    use solidcraft_geom::PlaneGeom;
+    let mut s = block();
+    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
+    let mut detail = |corner: Vec3, x: f64| {
+        let centre = basis.to_local(corner);
+        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
+        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
+        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
+    };
+    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
+    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
+    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
+    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
+    let parent = view(cut).uncut_bodies.as_deref().unwrap();
+    assert_eq!(parent.count, 1);
+    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
+    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.
@@ -5025,10 +5130,9 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
 
-/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
-/// draws its other views.
+/// A saved aligned section is still refused alongside a drawable shaded full section.
 #[test]
-fn other_sections_and_shaded_ones_wait() {
+fn a_shaded_section_draws_beside_an_aligned_section() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
     let (mut s, [front, ..]) = three_views();
     let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
@@ -5038,7 +5142,7 @@ fn other_sections_and_shaded_ones_wait() {
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
     assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
-    assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
+    assert_eq!(state(full)["status"], json!("drawn"), "{scene}");
     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
 }
 
@@ -7611,9 +7715,8 @@ fn a_bad_cutting_line_is_refused() {
     }
 }
 
-/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
-/// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
-/// failed view on the sheet that stops `drawing.export` (#19879).
+/// Refusing an aligned cut must leave the sheet exportable, both before and after
+/// the parent is shaded. Its shaded full section can be exported too (#19879).
 #[test]
 fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let mut s = block_drawing();
@@ -7623,23 +7726,26 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
         "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
         "place": {"at": [300.0, 60.0]},
     });
-    let why = create_refused(&mut s, SECTION, params);
+    let why = create_refused(&mut s, SECTION, params.clone());
     assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
 
-    // A full section of a shaded parent would inherit the shaded style, which isn't cut yet either.
     edit_view(&mut s, front, json!({"visual_style": "shaded"}));
-    let shaded = create_refused(
+    let why = create_refused(&mut s, SECTION, params);
+    assert!(why.contains("not supported yet: an aligned section"), "{why}");
+    let (_, cut) = create(
         &mut s,
         SECTION,
         json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"}}),
     );
-    assert!(shaded.contains(SECTION) && shaded.contains("not supported yet: a shaded section view"), "{shaded}");
+    assert_eq!(scene_entry(&mut s, cut).0, json!("drawn"));
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
-    assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
-    assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
+    let views = exported["views"].as_array().unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v["status"] == "drawn"));
+    assert_eq!(exported["svg"].as_str().unwrap().matches("<image").count(), 2);
 }
 
 /// A section view takes its letter as it is made, the next one free: A for the first, then B.

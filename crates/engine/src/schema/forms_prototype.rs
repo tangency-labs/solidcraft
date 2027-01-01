@@ -548,6 +548,36 @@ pub struct Smooth {
     #[serde(default = "control_points")]
     pub points: ProjectionPoints,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SlidePath {
+    /// Along the curve through the point, the next point and the point on the other side.
+    #[default]
+    Curved,
+    /// Along the straight edge to the next point.
+    Straight,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlideEdge {
+    /// The edges to slide: one path or one closed loop of cage edges.
+    pub edges: Vec<[usize; 2]>,
+    /// The share of each point's way to the next point, above -1 and below 1 and not 0. Positive
+    /// slides toward the face that has the first edge in the direction it is given, negative
+    /// toward the face on the other side. Give this or `distance`.
+    pub fraction: Option<f64>,
+    /// How far each point moves, in mm in a straight line, with the sign of `fraction`: at most
+    /// 0.999999 of the shortest edge the points slide along.
+    pub distance: Option<f64>,
+    /// `curved` (each point follows the curve through the point behind it, itself and the next
+    /// point; the default) or `straight` (each point follows its cage edge).
+    #[serde(default)]
+    pub path: SlidePath,
+    /// `surface` (the points on the evaluated Form slide, and their control points are solved
+    /// for) or `control` (the cage points slide).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Interpolate {
@@ -776,9 +806,19 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Bridge: join only the picked rim `edges`, two separate runs on one opening or on two,
+    /// instead of the two whole openings they lie on.
+    #[serde(default)]
+    pub picked: bool,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,
+    /// Inset faces: the width of the border, as a share of the cage edges it goes along, above 0.
+    /// Give this or `distance` in mm.
+    pub fraction: Option<f64>,
+    /// Inset faces: a border for each face on its own, instead of one around neighbouring faces.
+    #[serde(default)]
+    pub each: bool,
 }
 fn full_blend() -> f64 {
     1.0
@@ -829,12 +869,14 @@ pub struct ToolPreview {
     pub project: Option<Project>,
     pub pull: Option<Pull>,
     pub smooth: Option<Smooth>,
+    pub slide_edge: Option<SlideEdge>,
     pub interpolate: Option<Interpolate>,
     pub edit_curve: Option<EditCurve>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
+    pub merge_edge: Option<MergeEdge>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -891,6 +933,45 @@ pub struct Weld {
     /// Instead of the openings, a distance in mm: every rim point of the other Form at most this
     /// far from a rim point of this one joins it.
     pub within: Option<f64>,
+}
+/// Where the points of two merged rims go.
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeKeep {
+    /// Halfway between the two rims.
+    #[default]
+    Middle,
+    /// Onto the first rim.
+    First,
+    /// Onto the second rim.
+    Second,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MergeEdge {
+    /// The open edges of the first rim, each by its two points: a whole opening or a stretch of one.
+    pub first: Vec<[usize; 2]>,
+    /// The open edges of the second rim, as many as `first` has. With `other` they are edges of
+    /// that Form, and without them the nearest stretch of its openings is taken.
+    pub second: Option<Vec<[usize; 2]>>,
+    /// Another Form whose rim is merged; all of it becomes part of this Form.
+    pub other: Option<FormObject>,
+    #[serde(default)]
+    pub keep: MergeKeep,
+}
+/// What a Merge Edge did: `merge_edge` in the reply of `form.prototype.merge_edge` and of its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct MergeEdgeReply {
+    /// How many pairs of points became one point, those of the symmetry copies included.
+    pub merged: usize,
+    /// The largest distance between the two points of a pair before (mm).
+    pub gap: f64,
+    /// Whether the piece of the second rim was turned over to face the same way as the first.
+    pub flipped: bool,
+    /// The second rim as it was merged, given or found; with `other`, in that Form's point numbers.
+    pub second: Vec<[usize; 2]>,
+    /// How many times the pair of rims was merged: 1, or once per distinct copy of the pair of rims with symmetry on.
+    pub copies: usize,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1023,6 +1104,9 @@ pub struct Reply {
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_circular: Option<serde_json::Value>,
+    /// What Merge Edge did, in its own reply and in its preview's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_edge: Option<MergeEdgeReply>,
     /// What Pull did, in its own reply and in its preview's: the points it moved and left, and
     /// whether the evaluated Form keeps the offset.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -46,7 +46,7 @@ pub(crate) fn turn(
         SweepOrientation::Faces(on) => {
             // Refused before the faces are measured: the stations would follow such a twist.
             if !(twist.abs() <= kernel::SweepOptions::MAX_TWIST) {
-                return Err(DocError::Invalid("the sweep's twist must be within four turns".into()));
+                return Err(DocError::Invalid("the sweep's twist must be within 50 turns".into()));
             }
             Ok(Turn { orientation: on_faces(doc, st, comp, on, twist, path)?, lean: angle(on.angle.as_ref())?, twist })
         }
