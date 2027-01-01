@@ -3573,7 +3573,7 @@ fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
         assert!((common::volume(&b) - common::volume(&o)).abs() < 1e-6);
     }
 
-    // Refusal non-regressions: d >= R (1.5) and a central bore larger than R - d stay refused.
+    // A refusal stays one: d >= R (1.5). A central bore larger than R - d ends in the cone.
     {
         let b = make_rod_with_flat();
         let arc = edge_at(&b, [-1.5, 0.0, 10.0]);
@@ -3584,7 +3584,16 @@ fn issue_34350_chamfer_end_arc_of_rod_with_flat_past_flat_depth() {
             .unwrap()
             .unwrap();
         let arc = edge_at(&holed, [-1.5, 0.0, 10.0]);
-        assert!(blend(&holed, Blend::Chamfer, &[arc], &[1.0], &[], Corners::Filled).is_err());
+        blend(&holed, Blend::Chamfer, &[arc], &[1.0], &[], Corners::Filled).unwrap();
+        let rep = holed.check(CheckLevel::All).unwrap();
+        assert!(rep.is_valid(), "bore past the cone invalid:\n{}", rep.text);
+        assert_eq!(holed.solid_count().unwrap(), 1);
+        // the chamfered rod, less the bore below z = 9.7 and the cone's tip above it
+        let (b, tip) = (0.8_f64, 0.5_f64);
+        let bored = PI * b * b * (10.0 - (b - tip)) + PI / 3.0 * (b.powi(3) - tip.powi(3));
+        let want = closed_form(1.5, 1.0, 10.0, 8.0, 1.0) - bored;
+        let got = common::volume(&holed);
+        assert!((got - want).abs() < 1e-6, "bore past the cone: {got} vs {want}");
     }
 
     // #34410 review: a boss standing on the end face flush with the flat cut must not be cut
