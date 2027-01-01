@@ -73,7 +73,8 @@ pub(super) fn leg_picks(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Wel
         return None;
     }
     let mut read = Vec::new();
-    for (group, picks) in &s.picks {
+    // (a start or a backing named on the sheet is no part of the joint, and stays as it is)
+    for (group, picks) in s.picks.iter().filter(|(group, _)| ["line", "area", "groove"].contains(&group.as_str())) {
         let places = picks.iter().enumerate().filter(|(_, p)| p.point.is_none()).map(|(i, _)| i);
         read.extend(places.zip(picked(s, group, parts).ok()?).map(|(i, p)| (group, i, p)));
     }

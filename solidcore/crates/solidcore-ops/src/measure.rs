@@ -7,10 +7,12 @@
 // becomes `Argument` or a named cause when the status goes)
 #![allow(deprecated)]
 
+use solidcore::curve::curve::Curve;
 use solidcore::curve::from_parameters;
 use solidcore::error::query::QueryFailure;
 use solidcore::error::{EntityRef, Failure, Site, TargetEdge};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
+use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::Shape;
 use solidcore::geom::tol::{
@@ -85,6 +87,7 @@ impl Answer for Vec<Option<bool>> {}
 impl Answer for Vec<Option<DistanceAndSide>> {}
 impl Answer for Vec<Option<Result<FaceCentroid>>> {}
 impl Answer for Vec<Vec<Option<f64>>> {}
+impl Answer for Vec<Option<(f64, usize)>> {}
 impl Answer for Vec<Result<PointClass>> {}
 impl Answer for Vec<Result<PointLocation>> {}
 impl Answer for Vec<f64> {}
@@ -121,7 +124,7 @@ fn read_else_make<T>(
 
 /// Unit density over every material region, with no per-entity mass attribute (the attribute
 /// store is empty): the request [`Body::mass_properties`] measures.
-fn centroidal_properties(
+pub(crate) fn centroidal_properties(
     measure: impl FnOnce(&PropertyAttributes<'_>) -> solidcore::Result<EstimatedMassProperties>,
 ) -> solidcore::Result<EstimatedMassProperties> {
     let store = AttributeStore::default();
@@ -193,11 +196,7 @@ impl TrimmedFace<'_> {
 
 /// The curve of edge `e` of the caller's body `b`; without one, `operation`'s refusal of that
 /// input, naming the edge.
-fn curve_of<'b>(
-    b: &'b Brep,
-    e: EdgeId,
-    operation: &'static str,
-) -> solidcore::Result<&'b solidcore::curve::curve::Curve> {
+fn curve_of<'b>(b: &'b Brep, e: EdgeId, operation: &'static str) -> solidcore::Result<&'b Curve> {
     edge::curve(b, e)?.ok_or_else(|| {
         Failure::new(operation, QueryFailure::EdgeWithoutCurve)
             .at(EntityRef::Edge(e))
@@ -771,6 +770,10 @@ pub struct GapSample {
     pub surface_bound: Option<f64>,
 }
 
+/// An edge as [`Body::curve_on_edges`] reads it: its curve, its interval and whether it is closed
+/// (one vertex at both ends).
+type EdgeSpan<'a> = (&'a Curve, &'a Extent1d, bool);
+
 /// The point of an edge nearest a point ([`Body::edge_closest_point`]), or where it meets a curve
 /// ([`Body::edge_meets_curve`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -865,8 +868,8 @@ pub struct FaceLineHit {
 /// be measured against faces and edges of any body ([`Body::closest_to_curve`]).
 #[derive(Debug)]
 pub struct EdgeCurve {
-    curve: solidcore::curve::curve::Curve,
-    interval: solidcore::geom::extent1d::Extent1d,
+    curve: Curve,
+    interval: Extent1d,
 }
 
 impl Answer for EdgeCurve {}
@@ -1381,6 +1384,18 @@ pub fn angle_between_deg(a: [f64; 3], b: [f64; 3]) -> f64 {
     solidcore::query::edge_turn::angle_between_deg(Vec3::from(a), Vec3::from(b))
 }
 
+/// How far two round bars that join have to be lengthened, both by as much, for their flat ends to
+/// stand a wall apart, where the edge the ends share lies in a hollow's `wall` alone; `None` for any
+/// other two ends. Each end is its centre, the unit axis out of the bar and the bar's radius
+/// (`query::edge_turn::bar_ends_part_after`).
+#[must_use]
+pub fn bar_ends_part_after(ends: [([f64; 3], [f64; 3], f64); 2], wall: f64) -> Option<f64> {
+    let end = |(centre, axis, radius): ([f64; 3], [f64; 3], f64)| {
+        (Vec3::from(centre), Vec3::from(axis), radius)
+    };
+    solidcore::query::edge_turn::bar_ends_part_after(ends.map(end), wall)
+}
+
 /// How far point `p` lies from the line through `origin` along the direction `dir`
 /// (`query::edge_turn::distance_to_line`).
 #[must_use]
@@ -1795,7 +1810,7 @@ impl Body {
         measure_body("check_solid", self, |k, b| {
             Ok(match outward_solid_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }
@@ -1811,7 +1826,7 @@ impl Body {
         measure_body("check_solid_allowing_kinks", self, |k, b| {
             Ok(match solid_allowing_kinks_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }
@@ -1917,8 +1932,61 @@ impl Body {
         interval: [f64; 2],
         tol: f64,
     ) -> Result<bool> {
-        use solidcore::curve::from_parameters::from_parameters;
         use solidcore::intersect::curve_class::p3::curve_within_edge;
+
+        self.curve_against_edges(
+            "curve_on_edges",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| {
+                for &(target, span, closed) in edges {
+                    k.check_cancelled("curve_on_edges")?;
+                    if curve_within_edge(k, curve, (target, span), closed, tol)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            },
+        )
+    }
+
+    /// Whether a trimmed curve lies within `tol` of the given record edges taken together: each
+    /// stretch of it between two of the edges' ends on one of them, so that edges end to end
+    /// cover a curve none of them covers alone, and a gap between them is found.
+    ///
+    /// # Errors
+    ///
+    /// As [`Body::curve_on_edges`].
+    pub fn curve_on_edges_together(
+        &self,
+        order: &Order,
+        edges: &[usize],
+        curve: &solidcore_record::brep::Curve,
+        interval: [f64; 2],
+        tol: f64,
+    ) -> Result<bool> {
+        use solidcore::intersect::curve_class::p3::curve_within_edges;
+
+        self.curve_against_edges(
+            "curve_on_edges_together",
+            (order, edges),
+            (curve, interval),
+            tol,
+            |k, curve, edges| curve_within_edges(k, curve, edges, tol),
+        )
+    }
+
+    /// The kernel's answer `on` for a trimmed record curve and record edges.
+    fn curve_against_edges(
+        &self,
+        call: &'static str,
+        (order, edges): (&Order, &[usize]),
+        (curve, interval): (&solidcore_record::brep::Curve, [f64; 2]),
+        tol: f64,
+        on: impl FnOnce(&Kernel, (&Curve, &Extent1d), &[EdgeSpan<'_>]) -> solidcore::Result<bool>,
+    ) -> Result<bool> {
+        use solidcore::curve::from_parameters::from_parameters;
         use solidcore_record::brep::{check_curve, check_interval, Budget};
 
         if !(tol.is_finite() && tol > 0.0)
@@ -1932,27 +2000,19 @@ impl Body {
             .iter()
             .map(|&i| order::edge(order, i))
             .collect::<Result<Vec<_>>>()?;
-        read_body("curve_on_edges", self, |k, b| {
+        read_body(call, self, |k, b| {
             let curve = from_parameters(k, &curve, interval)?;
+            let mut targets = Vec::new();
             for id in ids {
-                k.check_cancelled("curve_on_edges")?;
                 let e = b.edge(id)?;
                 let Some(target) = e.curve.as_ref() else {
                     continue;
                 };
                 let start = edge::start_vertex(b, id)?;
                 let closed = start.is_some() && start == edge::end_vertex(b, id)?;
-                if curve_within_edge(
-                    k,
-                    (&curve.curve, &curve.interval),
-                    (target, &e.interval),
-                    closed,
-                    tol,
-                )? {
-                    return Ok(true);
-                }
+                targets.push((target, &e.interval, closed));
             }
-            Ok(false)
+            on(k, (&curve.curve, &curve.interval), &targets)
         })
     }
 
@@ -2266,7 +2326,7 @@ impl Body {
         let line =
             solidcore::primitive::api_curves::create_line_segment(point(start)?, point(end)?)
                 .map_err(status)?;
-        let curve = solidcore::curve::curve::Curve::from(line);
+        let curve = Curve::from(line);
         let segment = EdgeCurve {
             interval: curve.natural_interval(),
             curve,
@@ -2408,8 +2468,10 @@ impl Body {
     /// unit ray. `None` where the ray meets nothing. At a tie the lowest-dimensional entity is
     /// the answer, so a ray through an edge names the edge, not one of its faces. A ray through
     /// a vertex names the vertex also where the vertex's edges and faces put the ray's start in
-    /// different regions, which the point classification refuses: the start's region is not
-    /// read here. The kernel's solve may add UV trim curves to the body, as a point
+    /// different regions, and a ray that reaches an edge along one of the edge's faces, or tangent
+    /// to the edge, names the edge. The point classification refuses those rays: the start's
+    /// region is not read here. A ray that runs along a face it starts on is answered with what it
+    /// meets next, not with that face. The kernel's solve may add UV trim curves to the body, as a point
     /// classification does.
     ///
     /// [`Body::face_hit_by_ray`] answers the first face alone, with the point and its (u, v);
@@ -2429,8 +2491,8 @@ impl Body {
     /// # Errors
     /// [`Error::Argument`] for a coordinate that is not finite, a direction of no length (both
     /// as [`Ray::new`] refuses them) or a hit the conversion's [`Order`] does not hold; the
-    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start); any
-    /// other kernel error.
+    /// kernel's refusal of a ray that starts on the body (its nearest hit at the start) and runs
+    /// along none of the faces there; any other kernel error.
     pub fn fire_ray(
         &self,
         order: &Order,
@@ -2598,6 +2660,34 @@ impl Body {
             .collect::<Result<Vec<_>>>()?;
         with_body("face_distances_within", self, |k, b| {
             q::faces_closest_distances_within(k, b, BrepId::from_index(0), &faces, &points, reach)
+        })
+    }
+
+    /// For each of `points`, the record face nearest it and its distance (the first face of
+    /// equals), by the exact distance to each face as it is trimmed, looked for as far as
+    /// `farthest`, or however far the point is with `None`. `None` for a point no face answers.
+    /// Only the faces near a point are measured
+    /// ([`solidcore::query::api_queries::nearest_faces`]).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for a coordinate that is not finite; the kernel's refusal of a
+    /// `farthest` that is not finite and at least zero; any other kernel error. One point the
+    /// kernel fails on fails the call.
+    pub fn nearest_faces(
+        &self,
+        order: &Order,
+        points: &[[f64; 3]],
+        farthest: Option<f64>,
+    ) -> Result<Vec<Option<(f64, usize)>>> {
+        let faces = (0..order.faces.len())
+            .map(|f| order::face(order, f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("nearest_faces", self, |k, b| {
+            q::nearest_faces(k, b, BrepId::from_index(0), &faces, &points, farthest)
         })
     }
 
@@ -5402,6 +5492,75 @@ pub(crate) mod tests {
     use crate::{make_box, session};
     use solidcore::surface::surface::SurfaceKind;
 
+    /// Forty 8 x 8 tiles on z = 0, 10 apart along x, answered as measuring every face answers:
+    /// 0.5 above each tile's middle that tile is 0.5 away. In the middle of the 2 mm gap two tiles
+    /// are 1 away and the first is taken. Far past the last tile's edge at x = 398, at x = 100398,
+    /// that tile is 100000 away, unless the farthest reach stops short of it.
+    #[test]
+    fn the_nearest_faces_are_those_every_face_measured_gives() {
+        use crate::sweep::{planar_faces, Curve};
+        let tiles: Vec<Curve> = (0..40)
+            .flat_map(|i| {
+                let x = 10.0 * f64::from(i);
+                let c = [
+                    [x, 0.0, 0.0],
+                    [x + 8.0, 0.0, 0.0],
+                    [x + 8.0, 8.0, 0.0],
+                    [x, 8.0, 0.0],
+                ];
+                (0..4).map(move |k| Curve::Line {
+                    start: c[k],
+                    end: c[(k + 1) % 4],
+                })
+            })
+            .collect();
+        let b = planar_faces(&tiles).unwrap();
+        let (_, order) = b.to_record().unwrap();
+        assert_eq!(order.faces.len(), 40);
+        let every = |points: &[[f64; 3]]| -> Vec<Option<(f64, usize)>> {
+            let rows = b.face_distances_within(&order, points, 1e6).unwrap();
+            (0..points.len())
+                .map(|j| {
+                    let of = |(f, r): (usize, &Vec<Option<f64>>)| Some((r[j]?, f));
+                    rows.iter()
+                        .enumerate()
+                        .filter_map(of)
+                        .min_by(|a, b| a.0.total_cmp(&b.0))
+                })
+                .collect()
+        };
+        let above: Vec<[f64; 3]> = (0..40)
+            .map(|i| [10.0 * f64::from(i) + 4.0, 4.0, 0.5])
+            .collect();
+        let found = b.nearest_faces(&order, &above, None).unwrap();
+        assert_eq!(found, every(&above));
+        assert!(
+            found
+                .iter()
+                .all(|f| f.is_some_and(|(d, _)| (d - 0.5).abs() < 1e-9)),
+            "{found:?}"
+        );
+        let odd = [[9.0, 4.0, 0.0], [100_398.0, 4.0, 0.0], [4.0, 4.0, 30.0]];
+        let found = b.nearest_faces(&order, &odd, None).unwrap();
+        assert_eq!(found, every(&odd));
+        for (f, want) in found.iter().zip([1.0, 100_000.0, 30.0]) {
+            assert!(
+                f.is_some_and(|(d, _)| (d - want).abs() < 1e-6),
+                "{f:?} vs {want}"
+            );
+        }
+        assert_eq!(
+            b.nearest_faces(&order, &odd[1..2], Some(50.0)).unwrap(),
+            [None]
+        );
+        assert_eq!(b.nearest_faces(&order, &[], None).unwrap(), []);
+        assert_eq!(
+            b.nearest_faces(&order, &[[f64::NAN, 0.0, 0.0]], None),
+            Err(Error::Argument)
+        );
+        assert!(b.nearest_faces(&order, &odd, Some(f64::INFINITY)).is_err());
+    }
+
     /// Many points, located in lots beside each other: each has the answer it has in one pass, in
     /// the points' order, whether it is inside, outside or on the boundary.
     #[test]
@@ -5609,6 +5768,39 @@ pub(crate) mod tests {
         assert_eq!(
             body.curve_on_edges(&order, &[edge], &bowed_away, [0.0, 1.0], tol),
             Ok(false)
+        );
+    }
+
+    /// A line along a unit box's edge at y = 0, z = 1 is on that edge from x = 0 to 1, and past
+    /// it on neither the edge nor the edge taken together with those it ends at, which stand
+    /// square to it; an edge the body has not is refused.
+    #[test]
+    fn a_curve_past_the_edges_is_not_on_them_together() {
+        use solidcore_record::brep::Curve;
+
+        all_fixes();
+        let body = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
+        let order = kernel_order(&body);
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let line = |to: f64| Curve::Line {
+            start: [0.0, 0.0, 1.0],
+            end: [to, 0.0, 1.0],
+        };
+        for (to, on) in [(1.0, true), (0.5, true), (1.5, false)] {
+            assert_eq!(
+                body.curve_on_edges(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+            assert_eq!(
+                body.curve_on_edges_together(&order, &all, &line(to), [0.0, 1.0], 1e-5),
+                Ok(on),
+                "to {to}"
+            );
+        }
+        assert_eq!(
+            body.curve_on_edges_together(&order, &[all.len()], &line(1.0), [0.0, 1.0], 1e-5),
+            Err(Error::Argument)
         );
     }
 
