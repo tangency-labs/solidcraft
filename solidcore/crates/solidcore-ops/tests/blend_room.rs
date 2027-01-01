@@ -5937,6 +5937,7 @@ fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
 /// at `u` in is `L + t u`, which adds `t` times the integral of `(3 - 3 u / 4) u` over 0 to 4, `8 t`.
 /// What stands against an end of the pad, or on the plate near it, keeps all its material. Rolled
 /// past, the pad's chamfer takes `4 * 4 / 2` of the section, 1 deep into the plate, as before.
+/// The last two are 4 high on a plate 50 x 36 x 12 and chamfered 5: `5 * 4 / 2` of the section.
 #[test]
 fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
     use solidcore_ops::PointClass::{Inside, Outside};
@@ -6004,16 +6005,36 @@ fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
             keep,
             6. * 17.,
         ),
+        (
+            "a pad on a larger plate",
+            vec![(rect([13., 37.], [12., 24.]), 16.)],
+            [25., 12.],
+            keep,
+            10. * 24.,
+        ),
+        (
+            "a step that ends partway on a larger plate",
+            vec![(rect([0., 31.], [12., 24.]), 16.)],
+            [15.5, 12.],
+            keep,
+            10. * 31.,
+        ),
     ] {
         let label = format!("{what} {overflow:?}");
-        let plate = make_box([0.; 3], [40., 30., 10.]).unwrap();
+        let (plate, distance) = if what.ends_with("larger plate") {
+            ([50., 36., 12.], 5.)
+        } else {
+            ([40., 30., 10.], 4.)
+        };
+        let plate = make_box([0.; 3], plate).unwrap();
         // each from inside the plate, so that no step's bottom lies on a face of it
         let b = steps.iter().fold(plate, |b, (outline, top)| {
             let step = prism_in([[0.; 3], [1., 0., 0.], [0., 1., 0.]], outline, 5., top - 5.);
             boolean(b, step, Union).unwrap().unwrap()
         });
         let before = b.volume(1e-12).unwrap();
-        let e = edge_at(&b, [pick[0], pick[1], 13.]);
+        // the first step's top
+        let e = edge_at(&b, [pick[0], pick[1], steps[0].1]);
         let options = BlendOptions {
             edge_overflow: overflow,
             ..BlendOptions::default()
@@ -6023,7 +6044,7 @@ fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
             &b,
             Blend::Chamfer,
             &[e],
-            &[4.],
+            &[distance],
             &[],
             Corners::Filled,
             options,
