@@ -967,7 +967,9 @@ fn a_body_and_a_component_cut_together_both_paste_into_another_design() {
     let bodies = |app: &crate::SolveApp| app.session.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
     assert_eq!(bodies(&app), ["Cube", "Peg"]);
     assert!(app.session.doc.components.iter().any(|c| c.name == "Part"));
-    assert!(matches!(app.session.selection.as_slice(), [Sel::Body { .. }, Sel::Occurrence { .. }]), "{:?}", app.session.selection);
+    let selected = &app.session.selection;
+    assert!(selected.len() == 2 && selected.contains(&Sel::Body { name: "Cube".into() }), "{selected:?}");
+    assert!(selected.iter().any(|s| matches!(s, Sel::Occurrence { .. })), "{selected:?}");
     let (said, _, error) = app.status.clone().unwrap();
     assert!(!error && said.contains("Cube as imported bodies") && said.contains("copies of the components"), "{said}");
     crate::documents::switch(&mut app, 0);
