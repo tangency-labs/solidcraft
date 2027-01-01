@@ -3203,7 +3203,18 @@ impl FilletSession<'_> {
                     || varying_chain
                     || anchored
                     || on_chain.len() < 2
-                    || closed_unanchored.get(index).copied().unwrap_or(false),
+                    || closed_unanchored.get(index).copied().unwrap_or(false)
+                    // (nor the pieces of one rim whose section is one all round, as above)
+                    || (equal_chamfer
+                        && one_exact_section(
+                            k,
+                            target,
+                            edges,
+                            along,
+                            &on_chain,
+                            &wedges,
+                            (size, wedge),
+                        )?),
                 size,
                 offsets_at(size, wedge),
             ) {
@@ -3218,11 +3229,12 @@ impl FilletSession<'_> {
                     } = chain_members(k, target, edges, &on_chain, &wedges, size, along)?;
                     let tol = 0.5 * target.tolerance();
                     // beside another blend on a shared face not by choice: see T-7073 below
-                    // (a closed chain does not come here)
+                    // (`closed`: this chain may be of several picked edges, and the corner an open
+                    // one is let pass at is that of one edge in pieces)
                     let mut hold = if super::open_chains_one_offset() {
                         Hold::Never
                     } else if shares_a_face_with_another(
-                        k, target, edges, &chains, &on_chain, false, sizes, &wedges,
+                        k, target, edges, &chains, &on_chain, true, sizes, &wedges,
                     )? {
                         Hold::AnotherSize
                     } else {
