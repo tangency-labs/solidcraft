@@ -10069,7 +10069,7 @@ mod glass_tests {
             depth_override,
             scene,
             sketch,
-            [highlight, preview],
+            [highlight, preview, grid],
             oit,
             samples,
             clip,
@@ -10095,7 +10095,7 @@ mod glass_tests {
         let seen = |x: f32, y: f32| {
             let view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [-x, -y, -0.5, -1.0], [10.0 * x, 10.0 * y, 5.0, 10.0]];
             let lit = (view, [0.0, 0.0, 10.0, 1.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * 100u16)]);
-            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
+            middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene(), GpuScene::default(), [None, None, None], false, 1, [0.0; 4], lit)
         };
         let Some(middle) = seen(0.0, 0.0) else { return };
         assert!((60..200).contains(&middle[1]), "the face is drawn, not the white behind it: {middle:?}");
@@ -10150,17 +10150,17 @@ mod glass_tests {
         };
         let view = [[0.1, 0.0, 0.0, 0.0], [0.0, 0.1, 0.0, 0.0], [0.0, 0.0, -0.01, 0.0], [0.0, 0.0, 0.5, 1.0]];
         let lit = (view, [0.0, 0.0, 100.0, 0.0], [0.0, 0.0, 1.0, f32::from(16 + 256 * percent)]);
-        middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None], false, 1, [0.0; 4], lit)
+        middle_pixel_seen(wgpu::TextureFormat::Rgba8Unorm, None, scene, GpuScene::default(), [None, None, None], false, 1, [0.0; 4], lit)
     }
 
-    /// [`middle_pixel_with_layers`] in a view of its own: its matrix, its eye and its sky.
+    /// [`middle_pixel_with_grid`] in a view of its own: its matrix, its eye and its sky.
     #[allow(clippy::too_many_arguments)]
     fn middle_pixel_seen(
         format: wgpu::TextureFormat,
         depth_override: Option<wgpu::TextureFormat>,
         scene: GpuScene,
         sketch: GpuScene,
-        [highlight, preview]: [Option<GpuScene>; 2],
+        [highlight, preview, grid]: [Option<GpuScene>; 3],
         oit: bool,
         samples: u32,
         clip: [f32; 4],
