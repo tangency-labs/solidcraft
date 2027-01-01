@@ -1345,6 +1345,39 @@ pub(super) fn carry(k: &mut Kernel, b: &mut Brep, face: FaceId, surface: &Surfac
     Ok(ignored(joined)?.unwrap_or(false))
 }
 
+/// [`carry`] once the general way has refused the move too: the vertices that only split a rim of the
+/// thread's ends or chamfers are joined first, as Offset Face does it last, so that no corner slides past
+/// one. `false`, and the body as it came in, where there are none or that does not build either.
+///
+/// # Errors
+/// Those of [`offset`].
+pub(super) fn carry_past_splits(
+    k: &mut Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+) -> Result<bool> {
+    if surface
+        .kept_sweep()
+        .is_none_or(|definition| definition.normal_offset_source().is_none())
+    {
+        return Ok(false);
+    }
+    let moved = [(face, surface.clone())];
+    let splits = super::offset_faces::thread_rim_splits(b, &moved)?;
+    if splits.is_empty() {
+        return Ok(false);
+    }
+    let joined = b.with_rollback(
+        |b| {
+            crate::topology::brep::p5::remove_topological_joins_between_curves(k, b, &splits)?;
+            carry(k, b, face, surface)
+        },
+        |done| matches!(done, Ok(true)),
+    );
+    Ok(ignored(joined)?.unwrap_or(false))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

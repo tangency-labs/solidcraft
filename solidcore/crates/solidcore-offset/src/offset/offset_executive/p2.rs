@@ -6358,7 +6358,8 @@ pub fn local_operation_moved(
             Ok(false) | Err(_) => {}
         }
     }
-    let mut onto = |surface, turned_over| {
+    let flank = (!turned_over).then(|| surface.clone());
+    let onto = |kernel: &mut Kernel, b: &mut Brep, surface, turned_over| {
         let how = Moves {
             turned_over,
             rigid: true,
@@ -6366,14 +6367,23 @@ pub fn local_operation_moved(
         };
         local_operation_simple_for_thread(kernel, b, &[face], vec![surface], how).map(drop)
     };
-    let refused = match onto(surface, turned_over) {
+    let refused = match onto(kernel, b, surface, turned_over) {
         Err(e) if !e.is_cancelled() => e,
         done => return done,
     };
+    // (the same flank once more, its thread's split rims joined first: a second way, so what refuses it
+    // is not told)
+    if let Some(surface) = flank {
+        match crate::offset::thread_in_place::carry_past_splits(kernel, b, face, &surface) {
+            Ok(true) => return Ok(()),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(false) | Err(_) => {}
+        }
+    }
     let Some(asked) = as_asked else {
         return Err(refused);
     };
-    match onto(asked, false) {
+    match onto(kernel, b, asked, false) {
         Err(e) if !e.is_cancelled() => Err(refused),
         done => done,
     }

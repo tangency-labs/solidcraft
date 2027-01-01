@@ -2305,7 +2305,10 @@ fn ordinary_face_offset(
 
 /// The vertices that only split an edge between two faces beside the thread whose walls are among
 /// `replacements`: a land's rim in its end, or a chamfer's. No wall has them.
-fn thread_rim_splits(b: &Brep, replacements: &[(FaceId, Surface)]) -> Result<Vec<VertexId>> {
+pub(super) fn thread_rim_splits(
+    b: &Brep,
+    replacements: &[(FaceId, Surface)],
+) -> Result<Vec<VertexId>> {
     let walls: BTreeSet<FaceId> = replacements
         .iter()
         .filter(|(_, surface)| surface.kept_sweep().is_some())
