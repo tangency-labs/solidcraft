@@ -7,6 +7,11 @@
 //! body saved before the step, and the step takes the name that the face with the same area in the
 //! same place has now. From then on the step holds a name of this build, and it is looked up like
 //! any other.
+//!
+//! The round corner between two strips of a Ruled Surface has such a name too, but no number in it: it
+//! is told apart by the strip beside it. Builds before #41463 let that corner lean another way than its
+//! strips, so its area can be a third smaller now. It is the same corner where its three points are
+//! where they were ([`Stored::same_corner`]).
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
@@ -78,8 +83,9 @@ struct Stored<'a> {
 
 impl Stored<'_> {
     /// What the face is called in `now`, the state that `was` is as an older build saved it (`None`
-    /// where the file doesn't hold it). `None`: its name stays.
-    fn now(self, was: Option<&ModelState>, now: &ModelState) -> Option<String> {
+    /// where the file doesn't hold it). `None`: its name stays. `ruled`: the Ruled Surface steps whose
+    /// saved result is older than this build's.
+    fn now(self, was: Option<&ModelState>, now: &ModelState, ruled: &BTreeSet<u64>) -> Option<String> {
         let ask = || Some(format!("{}{}", naming::LEGACY_MARK, self.name));
         let Some(held) = was.map(|was| self.held(was)).filter(|held| !held.is_empty()) else { return self.at_its_point(now) };
         let mut found: BTreeSet<Option<String>> = BTreeSet::new();
@@ -98,7 +104,7 @@ impl Stored<'_> {
                         None => naming::locate_one(now, Some(&b.name), self.name).ok(),
                     };
                     let still = hit.is_some_and(|hit| hit.body == at && measured(hit.face).is_some_and(|m| saved.alike(m)));
-                    still.then(|| self.name.to_owned())
+                    (still || self.same_corner(b, body, ruled)).then(|| self.name.to_owned())
                 }
             });
         }
@@ -107,6 +113,27 @@ impl Stored<'_> {
             (Some(Some(name)), None) => (name != self.name).then_some(name),
             _ => ask(),
         }
+    }
+
+    /// Whether the name is that of a round corner of one of the steps `ruled`, each of the bodies `was`
+    /// and `now` has one face of that name, and the two have the same three corner points: the end of
+    /// the edge the strips hang off, and the strips' far ends beside it. A strip of another width or
+    /// angle, or off other edges, has them elsewhere. Only the way the corner leans between them can
+    /// then differ.
+    fn same_corner(self, was: &ModelBody, now: &ModelBody, ruled: &BTreeSet<u64>) -> bool {
+        let of_ruled = FaceName::parse(self.name).is_ok_and(|n| {
+            matches!(&n.base, Base::Blend { feature, .. } if ruled.contains(&feature.0)) && matches!(n.suffixes.as_slice(), [Suffix::Piece(_)])
+        });
+        if !of_ruled {
+            return false;
+        }
+        let face = |b: &ModelBody| {
+            let names = naming::face_names(b);
+            let mut named = names.iter().enumerate().filter(|(_, n)| *n == self.name).map(|(face, _)| face);
+            named.next().filter(|_| named.next().is_none())
+        };
+        let (Some(saved), Some(built)) = (face(was), face(now)) else { return false };
+        was.body.face_corners_match(saved, &now.body, built, REFIT_TOL) == Some(3)
     }
 
     /// The faces of `was` with this very name, one at most of each body, or else the one the name
@@ -280,11 +307,14 @@ impl Document {
 
     /// The faces of rounds that step `id` is made on (0: that the joints and colours are on) which
     /// have another name in `now`, the state before the step (0: the last state), than in `was`, that
-    /// state as an older build saved it.
-    pub fn renamed_round_pieces(&self, id: u64, was: Option<&ModelState>, now: &ModelState) -> RenamedFaces {
+    /// state as an older build saved it. `older`: the steps whose saved result is older than what this
+    /// build makes ([`crate::SavedModel::made_by_older_kernel`]).
+    pub fn renamed_round_pieces(&self, id: u64, was: Option<&ModelState>, now: &ModelState, older: &BTreeSet<u64>) -> RenamedFaces {
+        let ruled: BTreeSet<u64> =
+            self.features.iter().filter(|f| matches!(f.kind, FeatureKind::SurfaceRuled { .. }) && older.contains(&f.id)).map(|f| f.id).collect();
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let mut see = |stored: Stored<'_>| {
-            if let Some(new) = stored.now(was, now) {
+            if let Some(new) = stored.now(was, now, &ruled) {
                 names.insert(stored.name.to_owned(), new);
             }
             None

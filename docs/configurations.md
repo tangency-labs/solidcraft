@@ -79,6 +79,13 @@ coordinates is that point where this occurrence shows the component. When a row 
 occurrence of the active component, world coordinates are taken at its first occurrence as the
 design has it, and what is made shows there once a row places it again.
 
+## Suppress a weld
+
+**Add Column** lists the design's welds as **Suppress Weld: …**, each by its name and number with
+the components it is on. Pointing at an entry lights the weld and its parts in the model. The
+column stays with its weld when the weld is renamed, and removing the column leaves the weld in
+the design.
+
 ## Link several configurations from one file
 
 `component.insert_design` accepts `configuration` as a row name or row id. Each linked

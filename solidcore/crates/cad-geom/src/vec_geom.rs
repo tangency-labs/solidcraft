@@ -650,6 +650,17 @@ pub fn run_along(start: Vec3, end: Vec3, points: &[Vec3]) -> Option<f64> {
     Some(high.min(length) - low.max(0.0))
 }
 
+/// How many times as fast as `before` a curve goes on at `after`, its velocities either side of a
+/// joint. `None` where it stands still on a side, or turns there by more than the angle whose
+/// cosine is `least_cos`.
+pub fn speed_ratio(before: Vec3, after: Vec3, least_cos: f64) -> Option<f64> {
+    let (slow, fast) = (Vec3Geom::len(before), Vec3Geom::len(after));
+    if !(slow > 0.0 && fast > 0.0) {
+        return None;
+    }
+    (Vec3Geom::dot(before, after) / (slow * fast) >= least_cos).then_some(fast / slow)
+}
+
 /// The middle of a label set out from `anchor` along the unit `out`, each axis of `out` scaled by
 /// the label's half size on that axis (`half`: half its width, half its height). Along an axis,
 /// the middle of its nearest side sits on `anchor`: a detail or section letter past its mark.
@@ -661,6 +672,16 @@ pub fn label_beyond(anchor: Vec2, out: Vec2, half: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_joint_has_a_speed_ratio_where_the_curve_runs_straight_on() {
+        let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        assert_eq!(speed_ratio(v(2.0, 0.0), v(6.0, 0.0), 0.99), Some(3.0));
+        // A quarter turn, a turn back, and a side that stands still.
+        for after in [v(0.0, 6.0), v(-6.0, 0.0), v(0.0, 0.0)] {
+            assert_eq!(speed_ratio(v(2.0, 0.0), after, 0.99), None);
+        }
+    }
 
     /// A handle dragged about a centre gives the stretch and the turn that take it there:
     /// anticlockwise positive, clockwise negative, half a turn at most; a point on the centre gives

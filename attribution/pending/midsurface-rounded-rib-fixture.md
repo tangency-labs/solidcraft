@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/midsurface-rounded-rib-0.72.0.sc | SolidCraft contributors | Saved by the SolidCraft 0.72.0 release CLI from the script of issue #38546, our own boxes and fillet; no user part, no third-party geometry; saved-design test fixture | MIT OR Apache-2.0 |
