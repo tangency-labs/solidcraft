@@ -8209,7 +8209,13 @@ ENDSEC;END-ISO",
         assert_eq!(v2, [0.0, 2.0e-5_f32, 0.0]);
 
         // Also exercise the Format::STL_BINARY writer end-to-end on a mesh body holding that triangle.
-        let mesh_body = solidcraft_kernel::Body::from_packed_mesh(&[[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0]], &[[0, 1, 2]], &[]).unwrap();
+        let mesh_body = solidcraft_kernel::Body::from_packed_mesh_with_fan_diagonals(
+            &[[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0]],
+            &[[0, 1, 2]],
+            &[],
+            &[],
+        )
+        .unwrap();
         let body = solidcraft_doc::ModelBody::new("Tiny".into(), mesh_body, 1);
         let mut state = ModelState::default();
         state.bodies.push(body);
