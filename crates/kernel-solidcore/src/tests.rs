@@ -883,6 +883,20 @@ fn a_reduced_fillet_with_another_kernels_rounds_keeps_to_its_tries_and_its_cance
     assert!(rounds <= 44, "{rounds}");
     let own = fillet_max_each(&body, &edges, 3.5, FilletTurn::Mitre, None).unwrap().unwrap().1;
     assert!(rel(measure(&made).unwrap().volume, measure(&own).unwrap().volume) < 1e-9);
+    // Stopped while the last round of all is refused, with no try left after it and with one.
+    for left in [1, 2] {
+        let stop = Arc::new(After(rounds, built.clone()));
+        let (found, stopped_at) = crate::watch::watching(stop, || search(&body, &edges, 3.5, rounds + left, false));
+        assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, not a radius that isn't there");
+        assert_eq!(stopped_at, rounds);
+    }
+    // The same while the first group's own round is refused, the last one allowed (one more is kept
+    // for the round of all) and not the last.
+    for most in [2, 3] {
+        let (found, stopped_at) = crate::watch::watching(Arc::new(After(1, built.clone())), || search(&body, &edges, 3.5, most, true));
+        assert!(matches!(&found, Err(e) if e.to_string().contains("cancelled")), "a stop, with {most} allowed");
+        assert_eq!(stopped_at, 1);
+    }
     let (found, rounds) = search(&body, &edges, 3.5, 44, false);
     assert_eq!(radii(found), Some(vec![3.0; 5]));
     assert!(rounds <= 44, "{rounds}");

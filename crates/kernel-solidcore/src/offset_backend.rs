@@ -1001,13 +1001,13 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 }
 
 /// Whether the kernel refused a move because an edge beside the face closes to nothing on the way or
-/// crosses another, or because the faces beside it came to no solid: what it says also where the
-/// face goes past one of them.
+/// crosses another, because the faces beside it came to no solid, or because its new surface and a
+/// neighbour's meet nowhere near their edge (#41831): what it says also where the face goes past one
+/// of them.
 fn went_past(e: &SmError) -> bool {
-    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    use solidcore_ops::Error as Ops;
     let (SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. }) = e else { return false };
-    let Ops::OffsetRefused { why, .. } = refusal else { return false };
-    matches!(why, Why::EdgeVanishes { .. } | Why::LoopsCross { .. } | Why::LoopGapUncertified | Why::ReachUncertified | Why::Unsound { .. })
+    matches!(refusal, Ops::OffsetRefused { why, .. } if why.may_pass_a_neighbour())
 }
 
 /// [`crate::offset_faces`] through SMLib: the faces picked at `at`, and those on one surface

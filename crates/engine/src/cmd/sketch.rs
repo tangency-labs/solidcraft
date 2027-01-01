@@ -424,7 +424,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, sketch pattern, 3D curve or link ids] (a pattern's id deletes it with its copies, and its sources stay; a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why). Deleting part of a sketch pattern releases it: the copies left stay as ordinary geometry (listed in `released_patterns`)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -7611,6 +7611,8 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         let mut curves = Vec::new();
         let mut points = Vec::new();
         let mut cons = Vec::new();
+        let mut removed_patterns: Vec<String> = Vec::new();
+        let mut copy_points = Vec::new();
         // 3D constraints and curves (#10608) go after the loop, so a curve and its own
         // constraint can be deleted together.
         let (mut wire_cons, mut wires) = (Vec::new(), Vec::new());
@@ -7641,10 +7643,26 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             } else if sk.groups.iter().any(|b| &b.id == id) {
                 // A group's id ungroups it: its curves stay, as plain geometry.
                 sk.ungroup(id)?;
+            } else if let Some(pattern) = sk.patterns.iter().find(|pattern| &pattern.id == id) {
+                // A pattern goes with its copies and their relations; its sources stay (#12081).
+                removed_patterns.push(id.clone());
+                for instance in &pattern.instances {
+                    curves.extend(instance.curves.iter().filter_map(|c| sk.curve_index(c)));
+                    copy_points.extend(instance.points.iter().filter_map(|(_, q)| sk.point_index(q)));
+                    cons.extend(instance.constraints.iter().cloned());
+                }
+                // Its spacing dimension names the pattern, not a copy.
+                let spacing = sk.constraints.iter().filter(|c| matches!(&c.kind, ConstraintKind::PatternSpacing { pattern, .. } if pattern == id));
+                cons.extend(spacing.map(|c| c.id.clone()));
             } else {
                 return Err(bad(cmd, format!("unknown sketch entity `{id}`")));
             }
         }
+        // A copy's point that a curve which stays is drawn from stays with it: removing the point
+        // would take that curve along.
+        let kept_points: std::collections::BTreeSet<usize> =
+            sk.curves.iter().enumerate().filter(|(i, _)| !curves.contains(i)).flat_map(|(_, c)| c.kind.point_ids()).collect();
+        points.extend(copy_points.into_iter().filter(|q| !kept_points.contains(q)));
         super::sketch_group::refuse_open_axis(sk, &curves, &points, cmd)?;
         // A group whose axis goes is ungrouped first, while its axis still gives its size.
         let ungrouping: Vec<String> = sk
@@ -7700,6 +7718,7 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             points = named_points.iter().filter_map(|id| sk.point_index(id)).collect();
         }
         sk.constraints.retain(|c| !cons.contains(&c.id));
+        sk.patterns.retain(|pattern| !removed_patterns.contains(&pattern.id));
         let (kept, mut broken) =
             if preserve { super::sketch_links::omit_removed(sk, &pieces, &curves, &points, cmd)? } else { (Default::default(), Vec::new()) };
         // The source edge's name of each curve of a link that stays, by curve id, while its names

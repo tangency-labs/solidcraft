@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4|mirror, plane?}] (those edges so, the rest g0; mirror: the edge lies in a mirror plane, plane: \"XY\"|\"XZ\"|\"YZ\"|construction plane|{origin, normal}, and the patch leaves the plane at a right angle, so its mirror image carries on from it with no visible line; without plane, the plane the edge lies in, so a straight edge needs one; an edge that meets the plane at another angle is refused, naming the corner) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.patch";
     let crown = crown_param(p, cmd)?;
-    let continuity = patch_continuity(p, cmd)?;
+    let continuity = patch_continuity(s, p, cmd)?;
     let points: Vec<Position> = patch_points(p, cmd)?.into_iter().map(Position).collect();
     let profiles_3d = profiles_3d_param(p, cmd)?;
     let edges = edge_points(p.get("edges"), cmd, "`edges` must list points [x, y, z] on a closed loop of a body's edges")?;
@@ -211,6 +211,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
             points,
             shown_pick: false,
         };
+        super::surface_mirror::keep_positions(s, &kind)?;
         add_feature(s, p, pick_frame(s, kind))?
     } else {
         if !continuity.is_g0() || !points.is_empty() {
@@ -314,7 +315,7 @@ fn patch_order(v: Option<&Value>, cmd: &str) -> Result<Continuity> {
 
 /// The patch's `continuity`: one word for every edge, a list of `{edge, g}` for some edges (the
 /// rest g0), or `{all, edges}`.
-fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
+fn patch_continuity(s: &Session, p: &Value, cmd: &str) -> Result<PatchContinuity> {
     let edges = |list: &Value| -> Result<Vec<EdgeContinuity>> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`continuity` edges must be a list of {edge: [x,y,z], g}"))?;
         if list.len() > 10_000 {
@@ -323,7 +324,9 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
         list.iter()
             .map(|e| {
                 let edge = e.get("edge").and_then(vec3).ok_or_else(|| bad(cmd, "a `continuity` entry's `edge` must be a point [x,y,z]"))?;
-                Ok(EdgeContinuity { edge: Position(edge), g: patch_order(e.get("g"), cmd)? })
+                let mirror = super::surface_mirror::mirror_side(s, e, "g", "a `continuity` entry", cmd)?;
+                let g = if mirror.is_some() { Continuity::G0 } else { patch_order(e.get("g"), cmd)? };
+                Ok(EdgeContinuity { edge: Position(edge), g, mirror })
             })
             .collect()
     };
@@ -7273,10 +7276,23 @@ mod tests {
             assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
         }
 
+        // The square leaves x = 20 square to it and the slot x = 40, each by an edge of its own: both
+        // stay flat, with the areas above.
+        let mirrored = |edge: serde_json::Value, x: f64| json!({"edge": edge, "g": "mirror", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}});
+        let sides = json!([mirrored(json!([20, 15, 0]), 20.0), mirrored(json!([40, 12, 0]), 40.0)]);
+        run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "continuity": sides, "body_names": ["Square 2", "Slot 2", "Round 2"]}));
+        for ((name, got), (want, area)) in
+            areas(&mut s).into_iter().skip(3).zip([("Square 2", 80.0), ("Slot 2", 48.0), ("Round 2", 25.0 * std::f64::consts::PI)])
+        {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-6 * area, "{name}: {got}, not {area}");
+        }
+        assert_eq!(areas(&mut s).len(), 6);
+
         edges.as_array_mut().unwrap().pop();
         let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
         assert!(said.contains("do not form a closed loop"), "{said}");
-        assert_eq!(areas(&mut s).len(), 3);
+        assert_eq!(areas(&mut s).len(), 6);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
@@ -23089,10 +23105,128 @@ mod tests {
         assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
     }
 
+    /// Checks 25 points along every edge of `body`'s only face: each must lie on the face's surface
+    /// itself, within `tolerance`.
+    #[cfg(feature = "solidcore")]
+    fn assert_edges_on_surface(body: &solidcraft_kernel::Body, tolerance: f64) {
+        let face = solidcraft_kernel::face_geometry(body, 0).unwrap();
+        for (li, edges) in face.loops.iter().enumerate() {
+            for edge in edges {
+                for k in 0..=24 {
+                    let (point, _) = edge.at(f64::from(k) / 24.0).unwrap();
+                    assert!(face.parameters(point, None, tolerance).is_ok(), "loop {li}, point {k}, tolerance {tolerance}");
+                }
+            }
+        }
+    }
+
+    /// The reported 30 x 30 sheet `S`, wavy along X, with a round hole for each `(x, radius)` of
+    /// `holes`, all at mid height.
+    #[cfg(feature = "solidcore")]
+    fn wavy_sheet(holes: &[(i32, i32)]) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"name": "SS", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 3], [10, -2], [15, 4], [20, -1], [25, 3], [30, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SS", "distance": 30, "body_name": "S", "curves": ["s1"]}));
+        run(
+            &mut s,
+            "surface.rebuild",
+            json!({"body": "S", "faces": [[0, 0, 15]], "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 6}, "tolerance": 0.5}),
+        );
+        run(&mut s, "sketch.create", json!({"name": "H", "plane": {"origin": [0, -20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        for &(x, radius) in holes {
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": radius}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.trim", json!({"body": "S", "curves": {"sketch": "H"}, "keep": [0, 0, 1]}));
+        s
+    }
+
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_the_wavy_sheet_keeps_its_round_hole_on_the_finished_surface() {
+        // A cubic point uses only the controls whose knot supports contain its parameters.
+        // Holding those along the trim makes its expected movement exactly zero; the finished
+        // body's own tolerance bounds its edge/face gap.
+        for holes in [vec![(15, 5)], vec![(15, 14)], vec![(8, 3), (22, 3)]] {
+            let mut s = wavy_sheet(&holes);
+            let before = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let reply = run(&mut s, "surface.fair", json!({"body": "S", "strength": 1, "iterations": 20, "tolerance": 1}));
+            let after = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let check = |body: &solidcraft_kernel::Body| {
+                let loops = solidcraft_kernel::face_geometry(body, 0).unwrap().loops.len();
+                assert_eq!(loops, 1 + holes.len(), "the outer boundary and round holes are retained");
+                assert_edges_on_surface(body, body.record().tolerance);
+            };
+            check(&before);
+            check(&after);
+            let edge_points = |body: &solidcraft_kernel::Body| body.edges(0.01).unwrap().into_iter().map(|e| e.points).collect::<Vec<_>>();
+            assert_eq!(edge_points(&before), edge_points(&after));
+            assert!(reply["warning"].as_str().unwrap().contains("faired 1 face(s)"), "{reply}");
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            check(&cold.world_state().unwrap().body("S").unwrap().body);
+        }
+    }
+
+    /// The sheet's waves run from its lower side to its upper one, and between those sides and a hole of
+    /// 2 mm radius in the middle it has control points that no edge hangs on: the sides hold two rows
+    /// each, the hole the five columns and five rows round it, of 11 by 9. A surface held only at its
+    /// edges flattens between them, so the energy falls strictly and the area changes, while the
+    /// edges stay on the surface. Undo, redo, and a cold reopen keep it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn fairing_a_wavy_sheet_lowers_its_energy_and_moves_it_between_its_edges() {
+        let mut s = wavy_sheet(&[(15, 2)]);
+        let area_before = area(&s, "S");
+        let reply = run(&mut s, "surface.fair", json!({"body": "S", "tolerance": 1.0, "iterations": 3}));
+        let (energy_before, energy_after) = energies(&reply);
+        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
+        let area_after = area(&s, "S");
+        assert!((area_after - area_before).abs() > 1e-3, "the fairing did not move the face: {area_before} → {area_after}");
+        let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+        assert_edges_on_surface(&body, body.record().tolerance);
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s, "S") - area_before).abs() < 1e-9, "undo did not take the fairing back");
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "S") - area_after).abs() < 1e-9, "redo did not put the fairing back");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "S") - area_after).abs() < 1e-9, "a cold reopen did not rebuild the same sheet");
+    }
+
+    /// `fair-wavy-sheet-with-a-hole-0.75.0.sc` was saved by SolidCraft 0.75.0 (`solidcraft-cli run --save`)
+    /// from the first sheet above. The release moved the surface away under the hole's edge. It opens as
+    /// saved. A sheet with an edge off its surface can't be kept as a body of its own, so the open says
+    /// that it came out differently and shows it rebuilt, with the hole's edge on its surface.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_faired_sheet_with_a_hole_saved_by_0_75_0_is_said_and_made_again() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fair-wavy-sheet-with-a-hole-0.75.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        // Of 25 points along each edge, how many the surface under them no longer reaches.
+        let off = |s: &Session| {
+            let body = s.world_state().unwrap().body("S").unwrap().body.clone();
+            let face = solidcraft_kernel::face_geometry(&body, 0).unwrap();
+            let tolerance = body.record().tolerance;
+            let points = face.loops.iter().flatten().flat_map(|e| (0..=24).map(|k| e.at(f64::from(k) / 24.0).unwrap().0));
+            points.filter(|&p| face.parameters(p, None, tolerance).is_err()).count()
+        };
+        assert!(off(&opened) > 0, "0.75.0 left the hole's edge off the surface");
+        let saved = area(&opened, "S");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("it is shown as rebuilt"), "{said}");
+        assert_ne!(area(&opened, "S"), saved, "the sheet is rebuilt");
+        assert_eq!(off(&opened), 0, "every edge lies on the surface again");
+    }
+
     /// Surface Fair on the fitted B-spline face of a patch on a rim that is not planar (a box's
-    /// top cut away by a sideways cylinder): the face is smoothed in place, its edges do not move
-    /// at all, the reply carries the energy before and after, undo, redo and a cold reopen keep
-    /// it, and hostile inputs are refused.
+    /// top cut away by a sideways cylinder). The rim runs inside the patch's own surface, and the control
+    /// points it leaves free are already as fair as they get: only a surface that left the rim (by
+    /// up to 0.18 mm in 0.75.0) could lower the energy. So the surface stays on its rim, the area
+    /// stays the same, the edges do not move at all, the reply carries both energies, undo, redo and a
+    /// cold reopen keep it, and hostile inputs are refused.
+    #[cfg(feature = "solidcore")]
     #[test]
     fn fairing_a_b_spline_face_keeps_its_edges_and_reports_its_energy() {
         let mut s = Session::default();
@@ -23111,18 +23245,21 @@ mod tests {
         let before: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert!(!before.is_empty());
         let area_before = area(&s, "Shell");
-        // The fairing reports both energies. The fit is not the fairest surface on its own rim, so
-        // the energy falls strictly and the face moves: its area changes.
+        // The fitted surface starts within 1e-5 mm of its rim. It must still be there afterwards,
+        // measured on the surface, not only on the edges' own points.
+        let on_rim = 1e-4;
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         let reply = run(&mut s, "surface.fair", json!({"body": "Shell", "tolerance": 1.0, "iterations": 3}));
         let (energy_before, energy_after) = energies(&reply);
         let area_after = area(&s, "Shell");
-        assert!(energy_before > 0.0 && energy_after < energy_before, "{energy_before:e} → {energy_after:e}");
-        assert_ne!(area_after, area_before, "the fairing did not move the face");
+        assert!(energy_before > 0.0 && energy_after <= energy_before, "{energy_before:e} → {energy_after:e}");
+        assert!((area_after - area_before).abs() < 1e-6, "the surface moved between its rim: {area_before} → {area_after}");
         // The edges do not move: every boundary point of the faired body is where it was, bit for
         // bit, and the sheet is still the one face.
         let st = s.world_state().unwrap();
         let after: Vec<cad_values::Vec3> = st.body("Shell").unwrap().body.edges(0.1).unwrap().iter().flat_map(|e| e.points.clone()).collect();
         assert_eq!(after, before, "fairing must not move the face's edges");
+        assert_edges_on_surface(&st.body("Shell").unwrap().body, on_rim);
         assert_eq!(st.body("Shell").unwrap().body.face_count(), 1);
         // Undo takes the fairing back, redo puts it back, and a cold reopen rebuilds the same.
         run(&mut s, "edit.undo", json!({}));
