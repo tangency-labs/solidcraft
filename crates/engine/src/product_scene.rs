@@ -136,7 +136,7 @@ pub fn extract_with(s: &Session, beads: &ShownBeads) -> Result<ProductScene> {
     Ok(scene)
 }
 
-fn settled(s: &Session) -> Result<()> {
+pub(crate) fn settled(s: &Session) -> Result<()> {
     if s.model.is_stale() {
         return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
     }
@@ -246,6 +246,14 @@ fn add(s: &Session, scene: &mut ProductScene, body: &ModelBody, original: Option
         faces,
     });
     Ok(())
+}
+
+/// The finish face `face` of `body` is drawn with: its own, else the body's. `None` where the design
+/// gives neither, and the product is drawn matt.
+pub(crate) fn finish(s: &Session, body: &ModelBody, face: usize) -> Result<Option<solidcraft_viewport::surface::OpaqueSurface>> {
+    let look = face_looks(s, body, None).into_iter().find(|(index, _)| *index == face).map(|(_, look)| look);
+    let look = look.or_else(|| s.doc.model_body_look(body));
+    Ok(look.map(|l| l.opaque_surface()).transpose().map_err(|e| EngineError::Other(e.to_string()))?.flatten())
 }
 
 /// For each of `scene`'s meshes, the shared mesh it is drawn from and the placement that moves

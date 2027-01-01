@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intensitat",
   "render.light_missing": "Aquest llum ja no existeix. Seleccioneu un llum a l'Explorador.",
   "render.light_place_highlight": "Col·locar pel reflex",
-  "render.light_place_pending": "La col·locació pel reflex necessita seleccionar llums al visor i encara no s'admet.",
   "render.light_position": "POSICIÓ",
   "render.light_preview_help": "La vista en directe no té ombres; els llums d'Àrea fan servir una aproximació de mostra central. El renderitzat fa servir el model de llum complet.",
   "render.light_product_centre": "Centre del producte",

@@ -5693,7 +5693,6 @@
   "render.light_intensity": "עוצמה",
   "render.light_missing": "האור הזה כבר לא קיים. בחר אור בדפדפן.",
   "render.light_place_highlight": "מקם לפי הדגשה",
-  "render.light_place_pending": "מיקום לפי הדגשה דורש בחירת אורות בחלון התצוגה ואינו נתמך עדיין.",
   "render.light_position": "מיקום",
   "render.light_preview_help": "התצוגה החיה ללא צללים; אורות שטח משתמשים בקירוב דגימת מרכז. הרינדור משתמש במודל האור המלא.",
   "render.light_product_centre": "מרכז המוצר",

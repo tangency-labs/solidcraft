@@ -3052,7 +3052,6 @@
   "render.light_intensity": "Intenzitás",
   "render.light_missing": "Ez a fény már nem létezik. Jelöljön ki egy fényt a Böngészőben.",
   "render.light_place_highlight": "Elhelyezés csúcsfény alapján",
-  "render.light_place_pending": "A csúcsfény szerinti elhelyezéshez fénykijelölés szükséges a nézetablakban, ez még nem támogatott.",
   "render.light_position": "POZÍCIÓ",
   "render.light_preview_help": "Az élő nézet árnyék nélküli; a területi fények középponti mintás közelítést használnak. A renderelés a teljes fénymodellt használja.",
   "render.light_product_centre": "Termék középpontja",

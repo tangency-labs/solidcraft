@@ -159,6 +159,117 @@ pub struct EditParams {
     pub expected_revision: Option<u64>,
 }
 
+/// What a light is placed by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceOperation {
+    /// The light moves to where the picked point shows its reflection to the viewer.
+    #[default]
+    Reflection,
+    /// The light moves onto the picked point's normal and faces straight down it.
+    Normal,
+    /// The light stays where it is and faces the picked point.
+    Aim,
+    /// The light turns about target_mm by angle_deg about axis, as far from it as it is, and faces it.
+    Orbit,
+}
+
+/// A sight line in world coordinates: where it starts and the way the viewer looks.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SightLine {
+    pub origin_mm: [f64; 3],
+    pub direction: [f64; 3],
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceParams {
+    pub name: String,
+    pub id: String,
+    /// Complete unsaved setup, used as the edit's starting point without losing other controls.
+    #[schemars(with = "Option<std::collections::BTreeMap<String, Value>>")]
+    pub settings: Option<Value>,
+    pub expected_revision: Option<u64>,
+    /// Default: reflection.
+    #[serde(default)]
+    pub operation: PlaceOperation,
+    /// The place in the setup's picture to pick at, [x, y] from 0 to 1 from its upper left corner.
+    /// Give this or ray, except for orbit.
+    pub picture: Option<[f64; 2]>,
+    /// The sight line to pick along, in place of the setup's camera.
+    pub ray: Option<SightLine>,
+    /// From the picked point to the light. Default: as far as it is from it now.
+    pub distance_mm: Option<f64>,
+    /// How an area light lies: the turn of its u edge about the direction back towards it, from the
+    /// x direction that the shortest turn of +Z to that direction gives. Default: turned as little as possible.
+    pub roll_deg: Option<f64>,
+    /// Full side lengths of an area light.
+    pub width_mm: Option<f64>,
+    pub height_mm: Option<f64>,
+    /// Orbit only.
+    pub target_mm: Option<[f64; 3]>,
+    pub axis: Option<[f64; 3]>,
+    pub angle_deg: Option<f64>,
+}
+
+/// Why the outline of a reflection is an estimate. Its centre is exact all the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Estimate {
+    /// The surface is not flat at the picked point, so it widens or narrows the reflection.
+    Curved,
+    /// The finish is too rough for a sharp reflection, or the body has none.
+    Rough,
+}
+
+/// Where a placed light stands, and what it lights.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct Placement {
+    /// The picked body and its face; absent for orbit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face: Option<usize>,
+    /// The picked point, or the orbit's target.
+    pub point_mm: [f64; 3],
+    /// The surface's exact unit normal there, on the viewer's side.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f64; 3]>,
+    /// The sight line's angle above the surface.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation_deg: Option<f64>,
+    /// The unit direction from the point to the light.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_direction: Option<[f64; 3]>,
+    /// The light's centre and its distance from the point; absent for a directional light.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_mm: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
+    /// An area light's full sides and how it lies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub roll_deg: Option<f64>,
+    /// The light's intensity, which placing never changes: a light moved away lights less.
+    pub intensity: f64,
+    /// The first shown body between the point and the light's centre.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
+    /// Empty where the reflection's outline is exact: on a flat face with a polished finish.
+    pub estimate: Vec<Estimate>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlaceResult {
+    #[serde(flatten)]
+    pub edit: EditResult,
+    pub placement: Placement,
+}
+
 /// A surviving source's address before and after this exact structural edit.
 /// `before` verifies the mapping belongs to the caller's draft, not a different
 /// settings override. New or duplicated sources never inherit an old identity.

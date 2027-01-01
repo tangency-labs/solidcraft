@@ -3634,7 +3634,6 @@
   "render.light_intensity": "Intensità",
   "render.light_missing": "Questa luce non esiste più. Seleziona una luce nella Struttura.",
   "render.light_place_highlight": "Posiziona in base al riflesso",
-  "render.light_place_pending": "Il posizionamento in base al riflesso richiede la selezione delle luci nella vista e non è ancora supportato.",
   "render.light_position": "POSIZIONE",
   "render.light_preview_help": "La vista live è senza ombre; le luci ad area usano un'approssimazione con un campione centrale. Il rendering usa il modello di luce completo.",
   "render.light_product_centre": "Centro del prodotto",

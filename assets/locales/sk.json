@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intenzita",
   "render.light_missing": "Svetlo už neexistuje. Vyberte svetlo v prehliadači.",
   "render.light_place_highlight": "Umiestniť podľa odlesku",
-  "render.light_place_pending": "Umiestnenie podľa odlesku vyžaduje výber svetla v pracovnom okne a zatiaľ nie je podporované.",
   "render.light_position": "POLOHA",
   "render.light_preview_help": "Živé zobrazenie je bez tieňov a plošné svetlá aproximuje vzorkou zo stredu. Renderovanie používa úplný model svetla.",
   "render.light_product_centre": "Stred produktu",

@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Cường độ",
   "render.light_missing": "Đèn này không còn tồn tại. Hãy chọn một đèn trong Trình duyệt.",
   "render.light_place_highlight": "Đặt theo điểm sáng",
-  "render.light_place_pending": "Đặt theo điểm sáng cần chọn đèn trong khung nhìn và chưa được hỗ trợ.",
   "render.light_position": "VỊ TRÍ",
   "render.light_preview_help": "Chế độ xem trực tiếp không có bóng; đèn vùng sáng dùng xấp xỉ lấy mẫu tại tâm. Kết xuất dùng mô hình ánh sáng đầy đủ.",
   "render.light_product_centre": "Tâm sản phẩm",

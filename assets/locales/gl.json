@@ -3053,7 +3053,6 @@
   "render.light_intensity": "Intensidade",
   "render.light_missing": "Esta luz xa non existe. Selecciona unha luz no navegador.",
   "render.light_place_highlight": "Colocar polo realce",
-  "render.light_place_pending": "A colocación polo realce necesita escoller luces na ventá gráfica e aínda non se admite.",
   "render.light_position": "POSICIÓN",
   "render.light_preview_help": "A vista en directo non ten sombras; as luces de área usan unha aproximación cunha mostra no centro. O render usa o modelo de luz completo.",
   "render.light_product_centre": "Centro do produto",

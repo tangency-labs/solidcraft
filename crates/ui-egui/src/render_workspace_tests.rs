@@ -8531,9 +8531,341 @@ fn render_lights_each_kind_contains_design_sections_and_real_parameter_fields_in
         for key in ["render.lighting_solo", "render.lighting_mute", "render.light_duplicate", "render.light_delete"] {
             assert!(h.widget(h.app.tr_by_id(key)).is_some(), "{method}/{kind}: {key}");
         }
-        assert!(crate::scenario::rect_of("dialog:note:render.light_place_pending").is_some());
+        // Place by highlight is ready for every kind; only a light with a position can be aimed.
+        let press = |h: &mut Harness, name: &str| {
+            let at = crate::scenario::rect_of(name).unwrap().center();
+            light_place_drag(h, &[at]);
+            h.frames(2);
+        };
+        press(&mut h, "render:light:place-highlight");
+        assert!(light_place::active(&h.app), "{method}/{kind}");
+        let card = crate::scenario::rect_of("render:light:place:card").unwrap();
+        assert!(card.is_finite() && h.app.viewport.rect.unwrap().contains_rect(card), "{method}/{kind}: {card:?}");
+        press(&mut h, "render:light:place:target");
+        let aims = crate::scenario::rect_of("dialog:note:render.light_place_target_help").is_some();
+        assert_eq!(aims, kind != "directional", "{method}/{kind}");
+        press(&mut h, "render:light:place-highlight");
+        assert!(!light_place::active(&h.app), "{method}/{kind}");
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
     }
+}
+
+/// A polished plate 200 x 200 x 20 seen from above at a slant, with two area lights and the first
+/// one being placed.
+fn light_place_fixture() -> Harness {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1440,"height":1400}));
+    h.app.run("solid.box", json!({"length":200,"width":200,"height":20,"body_name":"Plate"})).unwrap();
+    h.app
+        .run("appearance.assign", json!({"bodies":["Plate"],"color":"#404448","pbr":{"metallic":0.0,"roughness":0.05,"dielectric_ior":1.5}}))
+        .unwrap();
+    h.app
+        .run(
+            "render.settings.set",
+            json!({"name":"Studio","set":{"job":{"method":"cpu_raytrace","options":{"lights":[],"area_lights":[
+                {"center_mm":[100,100,140],"edge_u_mm":[60,0,0],"edge_v_mm":[0,-20,0],"color":[1,1,1],"intensity":3},
+                {"center_mm":[30,40,70],"edge_u_mm":[10,0,0],"edge_v_mm":[0,-10,0],"color":[1,0.5,0.25],"intensity":1}
+            ]}}}}),
+        )
+        .unwrap();
+    enter(&mut h.app, true).unwrap();
+    setups::load(&mut h.app);
+    h.app.pending_fit = None;
+    // Here a left drag turns the view unless the light takes it.
+    h.app.preferences.navigation.nav = crate::prefs::OPENSCAD_NAV.into();
+    h.app.cam = solidcraft_viewport::Camera { target: cad_values::Vec3::new(100.0, 100.0, 20.0), distance: 500.0, fov: 0.0, ..h.app.cam };
+    h.app.run("view.render_select", json!({"kind":"light","id":"area:0"})).unwrap();
+    light_place::toggle(&mut h.app);
+    h.frames(3);
+    assert!(light_place::active(&h.app));
+    h
+}
+
+/// The product's own frame on the canvas, as picking and the overlay use it.
+fn light_place_projection(app: &SolveApp) -> crate::viewport::Proj {
+    let viewport = app.viewport.rect.unwrap();
+    crate::viewport::projection(app, live::projection_rect(app, shot::render_rect(app, viewport)))
+}
+
+fn light_place_pointer(h: &mut Harness, pos: egui::Pos2, pressed: Option<bool>) {
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    h.frame_with(events);
+}
+
+fn light_place_drag(h: &mut Harness, way: &[egui::Pos2]) {
+    light_place_pointer(h, way[0], None);
+    light_place_pointer(h, way[0], Some(true));
+    for at in way {
+        light_place_pointer(h, *at, None);
+    }
+    light_place_pointer(h, way[way.len() - 1], Some(false));
+}
+
+fn light_place_panel(app: &SolveApp, id: &str) -> cad_geom::mirrored_source::Panel {
+    let light = light::rows(app).unwrap().into_iter().find(|light| light.id == id).unwrap();
+    solidcraft_engine::render_lights::place::panel(&light_place::live(app, light)).unwrap()
+}
+
+fn light_place_target(name: &str) -> egui::Pos2 {
+    crate::scenario::rect_of(&format!("render:light:place:{name}")).unwrap_or_else(|| panic!("{name}")).center()
+}
+
+/// The panels and bars over the picture, the navigation bar too.
+fn light_place_bars(app: &SolveApp) -> Vec<egui::Rect> {
+    let mut bars = crate::shell::covered_rects(app);
+    bars.push(app.viewport.layout.as_ref().unwrap().navigation);
+    bars
+}
+
+/// The card stands in the picture's own room, clear of the panels and bars round it.
+fn light_place_card_has_room(app: &SolveApp) {
+    let card = crate::scenario::rect_of("render:light:place:card").unwrap();
+    let room = crate::shell::workspace_content(app, app.viewport.rect.unwrap());
+    assert!(room.contains_rect(card), "{card:?} in {room:?}");
+    for bar in light_place_bars(app) {
+        assert!(!bar.intersects(card), "{card:?} over {bar:?}");
+    }
+}
+
+fn light_place_near(a: cad_values::Vec3, b: cad_values::Vec3) {
+    assert!(a.dist(b) < 1e-3, "{a:?} is not {b:?}");
+}
+
+#[test]
+fn render_light_follows_its_reflection_with_the_camera_still_and_one_undo() {
+    use cad_values::Vec3;
+    let mut h = light_place_fixture();
+    let (before, camera, undo) = (h.app.session.doc.clone(), h.app.cam, h.app.session.undo.len());
+    let other = light_place_panel(&h.app, "area:1");
+    let proj = light_place_projection(&h.app);
+    let hits = [Vec3::new(80.0, 90.0, 20.0), Vec3::new(120.0, 110.0, 20.0), Vec3::new(130.0, 70.0, 20.0)];
+    let at = hits.map(|hit| proj.to_screen(hit).unwrap());
+    let sight = -proj.ray(at[0]).1;
+    let way = Vec3::new(-sight.x, -sight.y, sight.z);
+    // The light is 130 mm from the middle of the plate, which its numbers are measured from.
+    light_place_pointer(&mut h, at[0], None);
+    light_place_pointer(&mut h, at[0], Some(true));
+    for (hit, at) in hits.iter().zip(at) {
+        light_place_pointer(&mut h, at, None);
+        let live = light_place_panel(&h.app, "area:0");
+        light_place_near(live.centre, *hit + way * 130.0);
+        light_place_near(live.axis().unwrap(), -way);
+        assert!(light_place::previewing(&h.app));
+        let rows = light::preview(&h.app).unwrap();
+        let [x, y, z] = [0, 1, 2].map(|i| f64::from(rows[0][i]));
+        light_place_near(Vec3::new(x, y, z), live.centre);
+        assert!(Arc::ptr_eq(&before, &h.app.session.doc), "the drag is temporary");
+        assert_eq!(h.app.cam, camera);
+    }
+    assert!(crate::scenario::rect_of("render:light:place:values").is_some());
+    assert!(h.app.viewport.hover.is_none(), "what is under the pointer is not offered for picking");
+    // Off the plate the light keeps its last place, and the card says so.
+    let off = proj.to_screen(Vec3::new(-60.0, 100.0, 20.0)).unwrap();
+    let last = light_place_panel(&h.app, "area:0");
+    light_place_pointer(&mut h, off, None);
+    assert!(crate::scenario::rect_of("render:light:place:missed").is_some());
+    light_place_card_has_room(&h.app);
+    assert_eq!(light_place_panel(&h.app, "area:0"), last);
+    light_place_pointer(&mut h, off, Some(false));
+    light_place_pointer(&mut h, at[0], None);
+    h.frames(2);
+    assert!(h.app.viewport.hover.is_none(), "nor while nothing is held");
+    // Every number has room on the card, whatever it told before.
+    let card = crate::scenario::rect_of("render:light:place:card").unwrap();
+    assert!(card.width() > 240.0, "{card:?}");
+    assert!(crate::scenario::rect_of("render:light:place:size").is_some());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    assert_eq!(h.app.cam, camera);
+    light_place_near(light_place_panel(&h.app, "area:0").centre, last.centre);
+    assert_eq!(light_place_panel(&h.app, "area:1"), other);
+    // The number fields go on from the picked point: its distance, and the roll stays.
+    light_place_near(light::aim(&h.app).into(), hits[2]);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc, before);
+    h.frames(2);
+    assert_eq!(light_place::state(&h.app)["contact"], serde_json::Value::Null, "what was picked before the undo is gone");
+
+    // Escape during a drag puts the light back; the rest of the press moves nothing.
+    light_place_pointer(&mut h, at[1], Some(true));
+    light_place_pointer(&mut h, at[2], None);
+    assert!(light_place::previewing(&h.app));
+    let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![escape.clone()]);
+    light_place_pointer(&mut h, at[0], None);
+    light_place_pointer(&mut h, at[0], Some(false));
+    assert!(light_place::active(&h.app) && !light_place::previewing(&h.app));
+    assert_eq!((h.app.session.doc.clone(), h.app.cam, h.app.session.undo.len()), (before.clone(), camera, undo));
+    light_place_near(light_place_panel(&h.app, "area:0").centre, Vec3::new(100.0, 100.0, 140.0));
+    // Nor is letting go where it was pressed a click on the plate.
+    light_place_pointer(&mut h, at[0], Some(true));
+    h.frame_with(vec![escape.clone()]);
+    light_place_pointer(&mut h, at[0], Some(false));
+    h.frames(2);
+    assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("area:0".into()));
+    h.frame_with(vec![escape]);
+    assert!(!light_place::active(&h.app));
+    assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("area:0".into()));
+}
+
+#[test]
+fn render_light_strip_is_sized_rolled_and_moved_away_by_its_handles_and_the_wheel() {
+    use cad_values::Vec3;
+    let mut h = light_place_fixture();
+    let proj = light_place_projection(&h.app);
+    let hit = Vec3::new(100.0, 100.0, 20.0);
+    light_place_drag(&mut h, &[proj.to_screen(hit).unwrap()]);
+    h.frames(2);
+    let placed = light_place_panel(&h.app, "area:0");
+    let (camera, undo) = (h.app.cam, h.app.session.undo.len());
+
+    // Its side, drawn out to twice as far from the middle, makes it twice as wide about the middle.
+    let middle = light_place_target("contact");
+    let side = light_place_target("side:1:0");
+    light_place_drag(&mut h, &[side, side + (side - middle)]);
+    h.frames(2);
+    let wide = light_place_panel(&h.app, "area:0");
+    assert!((wide.sides[0].len() - 120.0).abs() < 0.5, "{}", wide.sides[0].len());
+    assert!((wide.sides[1].len() - 20.0).abs() < 1e-6);
+    light_place_near(wide.centre, placed.centre);
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+
+    // The roll handle turns it about its own axis and nothing else.
+    let roll = light_place_target("roll");
+    let middle = light_place_target("contact");
+    let out = roll - middle;
+    light_place_drag(&mut h, &[roll, middle + egui::vec2(out.y, -out.x)]);
+    h.frames(2);
+    let rolled = light_place_panel(&h.app, "area:0");
+    assert!((rolled.roll().unwrap() - wide.roll().unwrap()).abs() > 0.5);
+    light_place_near(rolled.centre, placed.centre);
+    light_place_near(rolled.axis().unwrap(), placed.axis().unwrap());
+    assert!((rolled.sides[0].len() - wide.sides[0].len()).abs() < 1e-6);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // The wheel moves it along its reflection, as one edit once it rests; the camera does not zoom.
+    let at = light_place_target("contact");
+    let wheel = |y: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, y),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: egui::MouseWheelSource::Unknown,
+    };
+    light_place_pointer(&mut h, at, None);
+    for _ in 0..3 {
+        h.frame_with(vec![wheel(40.0)]);
+    }
+    assert!(light_place::previewing(&h.app));
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.frames(60);
+    assert!(!light_place::previewing(&h.app));
+    let away = light_place_panel(&h.app, "area:0");
+    assert!(away.centre.dist(hit) > placed.centre.dist(hit) + 1.0);
+    light_place_near(away.axis().unwrap(), placed.axis().unwrap());
+    assert!((away.roll().unwrap() - rolled.roll().unwrap()).abs() < 1e-9);
+    assert_eq!(h.app.session.undo.len(), undo + 3);
+    assert_eq!(h.app.cam, camera);
+
+    // The Distance field moves it on the same line and keeps the roll.
+    light::edit(&mut h.app, "render.lights.set", Some("area:0"), Some(json!({"distance_mm":90.0}))).unwrap();
+    let typed = light_place_panel(&h.app, "area:0");
+    light_place_near(typed.centre, hit - placed.axis().unwrap() * 90.0);
+    assert!((typed.roll().unwrap() - rolled.roll().unwrap()).abs() < 1e-6);
+}
+
+#[test]
+fn render_light_is_aimed_orbited_and_picked_by_its_handle() {
+    use cad_values::Vec3;
+    let mut h = light_place_fixture();
+    let proj = light_place_projection(&h.app);
+    let from = light_place_panel(&h.app, "area:0").centre;
+    light_place_drag(&mut h, &[light_place_target("target")]);
+    h.frames(2);
+    let target = Vec3::new(60.0, 130.0, 20.0);
+    light_place_drag(&mut h, &[proj.to_screen(Vec3::new(150.0, 150.0, 20.0)).unwrap(), proj.to_screen(target).unwrap()]);
+    h.frames(2);
+    let aimed = light_place_panel(&h.app, "area:0");
+    light_place_near(aimed.centre, from);
+    light_place_near(aimed.axis().unwrap(), (target - from).normalized().unwrap());
+
+    // The point picked through the screen's own rounding.
+    let target = Vec3::from(light::aim(&h.app));
+
+    // A ring about the target: as far away as before, still facing it, one undo step.
+    let (undo, camera) = (h.app.session.undo.len(), h.app.cam);
+    let on = |turn: f64| {
+        let world = crate::gizmo::handle_point("rz", Vec3::ZERO, turn).unwrap();
+        proj.to_screen(world).unwrap()
+    };
+    let way: Vec<egui::Pos2> = [30.0, 40.0, 55.0, 70.0].map(on).to_vec();
+    light_place_drag(&mut h, &way);
+    h.frames(2);
+    let turned = light_place_panel(&h.app, "area:0");
+    assert!((turned.centre.dist(target) - from.dist(target)).abs() < 1e-6);
+    assert!((turned.centre.z - from.z).abs() < 1e-6, "about the vertical ring it stays as high");
+    assert!(turned.centre.dist(from) > 5.0, "{:?}", turned.centre);
+    light_place_near(turned.axis().unwrap(), (target - turned.centre).normalized().unwrap());
+    assert_eq!((h.app.session.undo.len(), h.app.cam), (undo + 1, camera));
+
+    // The other light is taken by its own handle and placed next.
+    let handle = crate::scenario::rect_of("render:light:handle:area:1").unwrap().center();
+    light_place_drag(&mut h, &[handle]);
+    h.frames(2);
+    assert_eq!(h.app.render_workspace.view.selection, RenderSelection::Light("area:1".into()));
+    assert_eq!(light_place::state(&h.app)["id"], "area:1");
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+}
+
+#[test]
+fn render_light_placement_names_what_stands_in_the_way() {
+    use cad_values::Vec3;
+    let mut h = light_place_fixture();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":5,"corner":[80,80,100],"operation":"new","body_name":"Roof"})).unwrap();
+    h.frames(3);
+    light_place_drag(&mut h, &[light_place_target("along-normal")]);
+    h.frames(2);
+    let proj = light_place_projection(&h.app);
+    let back = h.app.cam.basis().2;
+    let under = Vec3::new(100.0, 100.0, 20.0);
+    // Nearer to the viewer, straight below it on the screen.
+    let beside = under + Vec3::new(back.x, back.y, 0.0).normalized().unwrap() * 60.0;
+    light_place_drag(&mut h, &[proj.to_screen(under).unwrap()]);
+    h.frames(2);
+    // Straight above, past the roof: placed all the same, and the card says what is in between. The
+    // light is as far off as it was from the middle of plate and roof, 52.5 mm up.
+    light_place_near(light_place_panel(&h.app, "area:0").centre, under + Vec3::Z * 87.5);
+    assert!(light_place::state(&h.app)["notice"].as_str().unwrap().contains("Roof"));
+    assert!(crate::scenario::rect_of("render:light:place:blocked").is_some());
+    // The card is by the picked point, wherever the strip is seen in that face.
+    light_place_card_has_room(&h.app);
+    assert!(crate::scenario::rect_of("render:light:place:card").unwrap().top() < light_place_target("contact").y + 60.0);
+    // Low in a small window it goes above the bar there.
+    h.call("ui.resize", json!({"width":960,"height":600}));
+    h.frames(3);
+    light_place_card_has_room(&h.app);
+    let view = h.app.viewport.rect.unwrap();
+    let bars = light_place_bars(&h.app).into_iter().filter(|r| r.top() > view.center().y && r.x_range().contains(view.center().x));
+    let top = bars.map(|r| r.top()).fold(view.bottom(), f32::min);
+    for _ in 0..200 {
+        if light_place_projection(&h.app).to_screen(beside).unwrap().y < top - 30.0 {
+            h.app.cam.target.z += 2.0;
+        }
+    }
+    h.frames(2);
+    // A press on the card goes through to the model under it.
+    let pos = light_place_projection(&h.app).to_screen(beside).unwrap();
+    assert!(crate::scenario::rect_of("render:light:place:card").unwrap().contains(pos));
+    light_place_drag(&mut h, &[pos]);
+    h.frames(2);
+    light_place_card_has_room(&h.app);
+    light_place_near(light_place_panel(&h.app, "area:0").centre, beside + Vec3::Z * 87.5);
+    assert!(light_place::state(&h.app)["notice"].is_null());
 }
 
 fn render_results_compare_fixture() -> (Harness, solidcraft_engine::render::job::JobId, solidcraft_engine::render::job::JobId) {

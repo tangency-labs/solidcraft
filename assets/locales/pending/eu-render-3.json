@@ -283,7 +283,6 @@
     "render.light_intensity": "Intentsitatea",
     "render.light_missing": "Argi hau ez dago jada. Hautatu argi bat nabigatzailean.",
     "render.light_place_highlight": "Kokatu distira-gunearen arabera",
-    "render.light_place_pending": "Distira-gunearen araberako kokapenak ikuspegiko argi-hautapena behar du eta oraindik ez da onartzen.",
     "render.light_position": "POSIZIOA",
     "render.light_preview_help": "Zuzeneko bistak ez du itzalik; azalera-argiek erdiko laginaren hurbilketa erabiltzen dute. Errendatzeak argi-modelo osoa erabiltzen du.",
     "render.light_product_centre": "Produktuaren zentroa",

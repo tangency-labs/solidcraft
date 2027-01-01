@@ -3062,7 +3062,6 @@
   "render.light_intensity": "Intensitet",
   "render.light_missing": "Dette lyset finnes ikke lenger. Velg et lys i modelltreet.",
   "render.light_place_highlight": "Plasser etter høylys",
-  "render.light_place_pending": "Plassering etter høylys krever valg av lys i visningsområdet og støttes ikke ennå.",
   "render.light_position": "POSISJON",
   "render.light_preview_help": "Live-visningen er uten skygger; arealys bruker en tilnærming med én prøve i midten. Rendring bruker den fullstendige lysmodellen.",
   "render.light_product_centre": "Produktets senter",

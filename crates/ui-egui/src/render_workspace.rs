@@ -58,6 +58,8 @@ pub(crate) mod assign;
 pub(crate) mod displayed;
 #[path = "render_workspace_light.rs"]
 pub(crate) mod light;
+#[path = "render_workspace_light_place.rs"]
+pub(crate) mod light_place;
 #[path = "render_workspace_live.rs"]
 pub(crate) mod live;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3871,7 +3873,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     // and selection are separately limited to the actual image camera below.
     let input_rect = if app.preferences.render_legacy_image_defaults { rect } else { viewport };
     let response = ui.interact(input_rect, ui.scope_id().with("render_preview"), Sense::click_and_drag());
-    if !environment::ring_input(app, ui, rect, &response) {
+    if !light_place::input(app, ui, rect, &response) && !environment::ring_input(app, ui, rect, &response) {
         let camera_before_input = app.cam;
         let input = crate::navigation::handle(app, ui, input_rect, &response, crate::navigation::NavCaps::RENDER);
         if app.cam != camera_before_input || app.viewport.trackpad_gesture || (input.mode.is_some() && ui.input(|i| i.pointer.any_down())) {
@@ -3899,7 +3901,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let primary_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
         let hits = input
             .hover
-            .filter(|_| image_inside && !navigating && geometry_current)
+            // A press places the light then, so nothing under the pointer is offered for picking.
+            .filter(|_| image_inside && !navigating && geometry_current && !light_place::active(app))
             .map(|p| {
                 let proj = crate::viewport::projection(app, rect);
                 if input.primary_down || primary_released || response.clicked() || response.secondary_clicked() {
@@ -3945,7 +3948,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         background.viewport_middle,
         background.viewport_bottom,
     );
-    if live::has_picture(app) && (!tiled(app) || live::picking_current(app)) {
+    // A light being placed shows at once: the finished picture follows its edit.
+    if !light_place::previewing(app) && live::has_picture(app) && (!tiled(app) || live::picking_current(app)) {
         live::paint(app, ui, rect);
         if live::picking_current(app) {
             paint_product_feedback(app, ui, rect, app.cam);
@@ -3991,7 +3995,7 @@ fn paint_product_kind(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, c
         }
         let ppp = ui.ctx().pixels_per_point();
         let setup = &app.render_workspace.view.draft;
-        let framing_preview = image.is_none() && live::waiting_for_picture(app);
+        let framing_preview = image.is_none() && (live::waiting_for_picture(app) || light_place::previewing(app));
         if !feedback
             && !framing_preview
             && ((app.render_workspace.view.method == ImageMethod::Raster && setup.exposure_ev != 0.0)
@@ -4352,6 +4356,7 @@ pub(crate) fn progress_pill(app: &mut SolveApp, ui: &mut egui::Ui, key: &str) ->
 
 pub(crate) fn environment_overlay(app: &mut SolveApp, ui: &mut egui::Ui, viewport: egui::Rect) {
     environment::ring_overlay(app, ui, viewport);
+    light_place::overlay(app, ui, viewport);
 }
 
 pub(crate) fn interactive_command_info(app: &SolveApp, command: &solidcraft_engine::CommandSpec) -> solidcraft_engine::CommandInfo {

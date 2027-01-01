@@ -96,6 +96,34 @@ A directional source without angular_radius_rad is hard on either method. GPU
 Add offers both Directional and the existing Sun (.02-radian radius). Finite Sun
 duplication refuses; hard sources duplicate until the combined eight-source cap.
 
+`render.lights.place` places one light by a point of the model, in one undo step. It takes `name`,
+`id`, optional `settings` and `expected_revision` as above, and the point to pick: `picture`,
+`[x, y]` from 0 to 1 from the upper left corner of the setup's own picture, or `ray`
+`{origin_mm, direction}`. The pick and its normal are exact, never a mesh's. `operation` says what
+happens:
+
+- `reflection` (the default): the light moves to where the picked point mirrors the viewer, so the
+  viewer sees its reflection there.
+- `normal`: the light moves onto the point's normal and shines straight down it.
+- `aim`: the light stays where it is and faces the point.
+- `orbit`: the light turns by `angle_deg` about the line through `target_mm` along `axis`, as far
+  from the target as it is, and faces it. It takes no point.
+
+`distance_mm` is measured from the point and stays as it is when left out. An area light also takes
+`roll_deg`, `width_mm` and `height_mm`; without a roll it turns as little as it can. The intensity
+never changes, so a light placed farther away lights less. The reply is that of `render.lights.set`
+with `placement`: the point, its normal, the direction to the light, position, distance, size and
+roll. `blocked_by` names the first shown body between the point and the light's centre; the light is
+placed all the same. `estimate` lists why the outline of the reflection is not exact there:
+`curved`, `rough` or both. A sight line that meets no shown body, or that runs less than 5 degrees
+above the surface, is refused and changes nothing.
+
+In the Render workspace, Place by highlight in the light's Position section does the same by
+dragging over the model. The camera stays still, and the picture is the quick preview while the
+button is down. An area light shows the outline of its reflection with handles for its width, its
+height and its roll. Scrolling changes the distance. Target aims the light without moving it, and
+its rings orbit the light about the point. Esc takes back a drag.
+
 `render.lights.solo {id?, solo}` and `render.lights.mute {id, mute}` validate and
 echo view requests. Enabling solo requires an id; disabling solo clears it.
 The UI also verifies that the address exists in its current lighting draft.

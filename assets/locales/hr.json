@@ -3050,7 +3050,6 @@
   "render.light_intensity": "Intenzitet",
   "render.light_missing": "Ovo svjetlo više ne postoji. Odaberite svjetlo u stablu modela.",
   "render.light_place_highlight": "Postavi prema odsjaju",
-  "render.light_place_pending": "Postavljanje prema odsjaju zahtijeva odabir svjetla u prozoru prikaza i još nije podržano.",
   "render.light_position": "POLOŽAJ",
   "render.light_preview_help": "Prikaz uživo je bez sjena; površinska svjetla koriste aproksimaciju s uzorkom u središtu. Renderiranje koristi potpuni model svjetla.",
   "render.light_product_centre": "Središte proizvoda",

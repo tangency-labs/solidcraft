@@ -5667,7 +5667,6 @@
   "render.light_intensity": "강도",
   "render.light_missing": "이 조명이 더 이상 없습니다. 브라우저에서 조명을 선택하세요.",
   "render.light_place_highlight": "하이라이트로 배치",
-  "render.light_place_pending": "하이라이트 배치는 뷰포트 조명 선택이 필요하며 아직 지원되지 않습니다.",
   "render.light_position": "위치",
   "render.light_preview_help": "라이브 뷰에는 그림자가 없으며 영역 조명은 중심 샘플로 근사됩니다. 렌더는 전체 조명 모델을 사용합니다.",
   "render.light_product_centre": "제품 중심",

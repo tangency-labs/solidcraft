@@ -5693,7 +5693,6 @@
   "render.light_intensity": "强度",
   "render.light_missing": "此灯光已不存在。请在浏览器中选择灯光。",
   "render.light_place_highlight": "按高光放置",
-  "render.light_place_pending": "按高光放置需要视口灯光拾取，目前尚不支持。",
   "render.light_position": "位置",
   "render.light_preview_help": "实时视图不含阴影，区域光使用中心采样近似；渲染使用完整灯光模型。",
   "render.light_product_centre": "产品中心",

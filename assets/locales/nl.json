@@ -3069,7 +3069,6 @@
   "render.light_intensity": "Intensiteit",
   "render.light_missing": "Dit licht bestaat niet meer. Selecteer een licht in de browser.",
   "render.light_place_highlight": "Plaatsen via highlight",
-  "render.light_place_pending": "Plaatsen via highlight vereist het kiezen van lichten in de viewport en wordt nog niet ondersteund.",
   "render.light_position": "POSITIE",
   "render.light_preview_help": "De live weergave heeft geen schaduwen; vlaklichten gebruiken een benadering met één sample in het midden. Renderen gebruikt het volledige lichtmodel.",
   "render.light_product_centre": "Productmidden",

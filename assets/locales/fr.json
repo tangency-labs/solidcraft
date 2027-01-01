@@ -5693,7 +5693,6 @@
   "render.light_intensity": "Intensité",
   "render.light_missing": "Cette lumière n’existe plus. Sélectionnez une lumière dans le navigateur.",
   "render.light_place_highlight": "Placer selon le reflet",
-  "render.light_place_pending": "Le placement selon le reflet nécessite la sélection des lumières dans la vue 3D et n’est pas encore pris en charge.",
   "render.light_position": "POSITION",
   "render.light_preview_help": "La vue en direct est sans ombres ; les lumières surfaciques utilisent une approximation par échantillon central. Le rendu utilise le modèle d’éclairage complet.",
   "render.light_product_centre": "Centre du produit",

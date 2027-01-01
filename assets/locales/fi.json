@@ -4832,7 +4832,6 @@
   "render.light_intensity": "Voimakkuus",
   "render.light_missing": "Tätä valoa ei enää ole. Valitse valo selaimesta.",
   "render.light_place_highlight": "Sijoita kohokohdan mukaan",
-  "render.light_place_pending": "Kohokohtasijoitus edellyttää valon valintaa näkymäikkunassa, eikä sitä vielä tueta.",
   "render.light_position": "SIJAINTI",
   "render.light_preview_help": "Live-näkymä on varjoton; aluevalot käyttävät keskinäytteeseen perustuvaa likiarvoa. Renderöinti käyttää täydellistä valomallia.",
   "render.light_product_centre": "Tuotteen keskipiste",

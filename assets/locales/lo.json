@@ -2777,7 +2777,6 @@
   "render.light_intensity": "ຄວາມແຮງ",
   "render.light_missing": "ແສງນີ້ບໍ່ມີຢູ່ແລ້ວ. ເລືອກແສງຈາກຕົວທ່ອງເວັບ.",
   "render.light_place_highlight": "ວາງຕາມຈຸດໄຮໄລທ໌",
-  "render.light_place_pending": "ການວາງຕາມຈຸດໄຮໄລທ໌ຕ້ອງການການເລືອກແສງໃນໜ້າຕ່າງສະແດງຜົນ ແລະ ຍັງບໍ່ຮອງຮັບເທື່ອ.",
   "render.light_position": "ຕຳແໜ່ງ",
   "render.light_preview_help": "ມຸມມອງສົດແມ່ນບໍ່ມີເງົາ; ແສງພື້ນທີ່ຈະໃຊ້ຄ່າປະມານຕາມຕົວຢ່າງກາງ. ການເຣນເດີຈະໃຊ້ແບບຈຳລອງແສງທີ່ສົມບູນ.",
   "render.light_product_centre": "ຈຸດໃຈກາງຜະລິດຕະພັນ",
