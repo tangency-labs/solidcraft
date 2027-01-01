@@ -219,6 +219,12 @@ fn with_references(s: &Session, items: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
+/// Whether `b`, a body that has the name `it` was saved with, is the body it was saved on: made by
+/// the same feature, and `it` not marked `gone`.
+fn same_body(it: &Value, b: &solidcraft_doc::ModelBody) -> bool {
+    it.get("gone").and_then(Value::as_bool) != Some(true) && it.get("made_by").is_none_or(|f| f.as_u64() == Some(b.feature))
+}
+
 /// The item to select for a saved one (`None`: it is gone). A body, face or edge whose body name
 /// now belongs to a body another feature made is gone, as is one marked `gone` (another body was
 /// renamed to its name after it went, see `Document::rename_body_keys`). A named face or edge is found again by
@@ -231,14 +237,10 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
         "face" | "edge" => "body",
         _ => return Some(it),
     };
-    if it.get("gone").and_then(Value::as_bool) == Some(true) {
-        return None;
-    }
-    let made_by = it.as_object_mut().and_then(|o| o.remove("made_by"));
     let body_name = it.get(body_key).and_then(Value::as_str)?.to_string();
-    let b = state.body(&body_name)?;
-    if made_by.is_some_and(|f| f.as_u64() != Some(b.feature)) {
-        return None;
+    let b = state.body(&body_name).filter(|b| same_body(&it, b))?;
+    if let Some(o) = it.as_object_mut() {
+        o.remove("made_by");
     }
     if kind == "body" {
         return Some(it);
@@ -270,6 +272,26 @@ fn feature_is_gone(s: &Session, it: &Value) -> bool {
 }
 
 impl Session {
+    /// The bodies and placements the named selection `name` holds, in its order, as Select would
+    /// pick them now: one that is gone is left out, and so is everything else it holds. The
+    /// selection stays as it is.
+    pub fn named_selection_parts(&self, name: &str) -> Vec<Sel> {
+        let Some(saved) = self.doc.named_selections.iter().find(|x| x.name == name) else { return Vec::new() };
+        let Ok(state) = self.world_state() else { return Vec::new() };
+        let bodies = state.bodies_by_name();
+        let part = |it: &Value| match it.get("type").and_then(Value::as_str)? {
+            "body" => {
+                let b = bodies.get(it.get("name").and_then(Value::as_str)?).filter(|b| same_body(it, b))?;
+                Some(Sel::Body { name: b.name.clone() })
+            }
+            "occurrence" => super::edit::selection_item(self, it.clone())
+                .ok()
+                .filter(|sel| matches!(sel, Sel::Occurrence { path } if self.occurrence_placement(path).is_ok())),
+            _ => None,
+        };
+        saved.items.iter().filter_map(part).collect()
+    }
+
     /// Selections that can name STEP faces. A mixed selection is never exported in part.
     pub fn named_face_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
         self.doc

@@ -26,7 +26,9 @@ use solidcraft_engine::{
 };
 
 use crate::SolveApp;
+use export_rows::Taken;
 
+pub(crate) mod export_rows;
 mod submenus;
 pub use crate::context_menu_selection::delete;
 
@@ -937,6 +939,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let mut v = body_items(app, std::slice::from_ref(name), true);
             // Commands that work on several bodies keep the selection when opened on one of its
             // rows. A row outside the selection still targets only that body.
+            let exported = Taken::of(app, target);
+            v.iter_mut().for_each(|item| exported.aim(app, item));
             let selected = sel_bodies(app);
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
@@ -948,13 +952,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                             item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
                             item.params = Some(json!({ "bodies": selected }));
                         }
-                        "component.from_bodies"
-                        | "ui.material"
-                        | "ui.properties"
-                        | "ui.export"
-                        | "ui.saveMesh"
-                        | "ui.sendToSlicer"
-                        | "ui.isolate" => {
+                        "component.from_bodies" | "ui.material" | "ui.properties" | "ui.isolate" => {
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.lock" => {
@@ -1947,11 +1945,13 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "inspect.measure", "Measure"));
     } else if has(|s| matches!(s, Sel::Body { .. })) {
         let mut items = body_items(app, &sel_bodies(app), false);
+        let exported = Taken::of(app, &Target::Viewport);
         let all_bodies = selected_viewport_bodies(app);
         let all_hidden = !all_bodies.is_empty() && all_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
         let mut placements = crate::dialogs::PlacementPaths::new(&app.session);
         let mut isolate = viewport_isolate_item(&all_bodies, &mut placements);
         for item in &mut items {
+            exported.aim(app, item);
             match item.id.as_str() {
                 "ui.hide" | "ui.show" => {
                     item.id = if all_hidden { "ui.show" } else { "ui.hide" }.into();
@@ -2616,15 +2616,6 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
     let has_bodies = !bodies.is_empty();
     let selected_paths = crate::browser::selected_occurrence_paths(app, path);
     let show_selected = selected_paths.iter().all(|path| app.session.occurrence_hidden(path));
-    // What Export and the mesh rows take: the bodies of every selected placement.
-    let mut selected_bodies: Vec<String> = Vec::new();
-    for path in &selected_paths {
-        for body in app.session.occurrence_bodies(path, true).unwrap_or_default() {
-            if !selected_bodies.contains(&body) {
-                selected_bodies.push(body);
-            }
-        }
-    }
     // Show All Bodies is for the selected placements, not for the component's first one.
     let at = entries.iter().position(|item| item.id == "ui.showAllBodies" || item.id == "ui.hide" || item.id == "ui.show");
     entries.retain(|item| item.id != "ui.showAllBodies");
@@ -2685,15 +2676,6 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
             if selected_paths.len() > 1 {
                 item.params = Some(json!({"paths": selected_paths}));
             }
-        }
-        "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" => {
-            // The component names the exported file only while one placement is exported.
-            item.params = Some(if item.id == "ui.export" && selected_paths.len() == 1 {
-                json!({"bodies": bodies, "component": placement.component})
-            } else {
-                json!({"bodies": selected_bodies})
-            });
-            item.enabled = !selected_bodies.is_empty() && (item.id != "ui.sendToSlicer" || crate::dialogs_save_mesh::available(app));
         }
         // The new group shows under this placement's row, which may not be the component's first.
         "ui.newGroup" => item.params = Some(json!({"component": placement.component, "path": path})),
@@ -2891,8 +2873,8 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
     let visibility_bodies = crate::browser::selected_component_bodies(app, id);
     let hidden = !visibility_bodies.is_empty() && visibility_bodies.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
     let names = json!(bodies);
-    // What Physical Material and the Export rows take: on a row among several picked components,
-    // the bodies of every one of them, as Show/Hide does; otherwise this component's.
+    // What Physical Material takes: on a row among several picked components, the bodies of every
+    // one of them, as Show/Hide does; otherwise this component's.
     let picked = &app.tree.picked_components;
     let several = id != 0 && picked.len() > 1 && picked.contains(&id);
     // Show/Hide's list reaches every placement of each picked component; this one's alone is `bodies`.
@@ -3025,28 +3007,8 @@ fn component_items(app: &SolveApp, id: u64, path: Option<&[u64]>) -> Vec<Item> {
         own.push(act("ui.designProperties", "Design Properties", "settings"));
     }
     v.push(group(if id == 0 { "Design" } else { "Component" }, "component", own));
-    v.push(group(
-        "Export",
-        "export",
-        vec![
-            // The component names the exported file only while it is exported alone. The top row
-            // is the whole design: no bodies named, so it writes what File > Export does, a STEP
-            // assembly where there are components (#31156).
-            act("ui.export", "Export…", "export")
-                .with(if several {
-                    json!({ "bodies": selected_names })
-                } else if id == 0 {
-                    json!({ "bodies": [], "component": id })
-                } else {
-                    json!({ "bodies": names, "component": id })
-                })
-                .on(has_selected_bodies),
-            act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": selected_names })).on(has_selected_bodies),
-            act("ui.sendToSlicer", "Send to Slicer", "export")
-                .with(json!({ "bodies": selected_names }))
-                .on(has_selected_bodies && crate::dialogs_save_mesh::available(app)),
-        ],
-    ));
+    let row = path.map_or(Target::Component { id }, |path| Target::Occurrence { path: path.to_vec() });
+    v.push(Taken::of(app, &row).flyout(app));
     v.push(Item::sep());
     // The clipboard, then Delete, in the same place for the design and its components (the design
     // is copied as a saved design to link, and is neither cut nor deleted).
