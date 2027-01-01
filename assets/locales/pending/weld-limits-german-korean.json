@@ -1,0 +1,10 @@
+{
+  "de": {
+    "ui.weld.notice.limit_lost": "Der Anfang oder das Ende, an das diese Naht gebunden ist, ist nicht mehr vorhanden ({why}): Die Naht behält die zuletzt gemessene Länge. Bitte neu wählen.",
+    "ui.weld.notice.limits_not_laid": "Die Auswahl für Von und Bis konnte entlang dieser Naht nicht gemessen werden: Sie braucht einen einzigen Pfad ohne Unterbrechung. Die Naht ist ganz aufgebaut."
+  },
+  "ko": {
+    "ui.weld.notice.limit_lost": "이 용접의 시작이나 끝으로 삼은 대상이 없어졌습니다({why}). 용접은 마지막으로 측정한 길이를 유지합니다. 다른 대상을 선택하세요.",
+    "ui.weld.notice.limits_not_laid": "이 용접을 따라 시작과 끝 선택을 측정할 수 없습니다. 끊김 없는 하나의 경로가 필요합니다. 용접 전체를 만들었습니다."
+  }
+}

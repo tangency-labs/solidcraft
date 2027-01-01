@@ -11,7 +11,7 @@ pub(super) fn admit(gpu: &Device, source: &EnvironmentSource, textures: bool) ->
     if !gpu.supports_hdr_storage(textures) {
         return Err(invalid("Penumbra HDRI needs another native storage binding; this device cannot combine the requested resources"));
     }
-    if bytes > gpu.geometry_binding_limit() {
+    if bytes > gpu.map_binding_limit() {
         return Err(JobError::new(ErrorCode::LimitExceeded, "Penumbra HDRI table exceeds the native binding envelope"));
     }
     Ok(source.admitted_bytes())
