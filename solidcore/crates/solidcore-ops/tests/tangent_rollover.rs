@@ -12598,9 +12598,9 @@ mod concave_two_sided_end_rollover {
             arc_stations.push((sc, zc, sct, zct, ct, st / sin_a));
         }
 
-        let (ns, nz_g) = (320, 320);
-        let (s_min, s_max) = (33.5, 44.5);
-        let (z_min, z_max) = (36.0, 52.8);
+        let (ns, nz_g) = (500, 500);
+        let (s_min, s_max) = (33.0, 46.0);
+        let (z_min, z_max) = (33.0, 53.5);
         let ds = (s_max - s_min) / f64::from(ns);
         let dz_g = (z_max - z_min) / f64::from(nz_g);
 
@@ -12697,8 +12697,9 @@ mod concave_two_sided_end_rollover {
             let added = vol - base_vol;
             let expected = single_lower_added_volume(r);
             assert!(
-                (added - expected).abs() < 0.6,
-                "single edge r={r}: added volume {added:.4}, expected {expected:.4}"
+                (added - expected).abs() < 0.05,
+                "single edge r={r}: added volume {added:.4}, expected {expected:.4}, diff={:+.4}",
+                added - expected
             );
         }
     }
@@ -12793,5 +12794,156 @@ mod concave_two_sided_end_rollover {
             .is_err(),
             "r=15.0 should be refused"
         );
+    }
+
+    /// Flat-top valley whose single V-edge meets the main cylinder below and a flat top above
+    /// (both boolean orders so the valley edge runs both `V_bot -> V_top` and `V_top -> V_bot`
+    /// after a schema-4 record round-trip). At `r = 5.1973 mm` (10% past the ~4.725 mm limit
+    /// where both rails leave the flat walls onto the bottom arcs), both orientations build a
+    /// valid manifold solid adding ~313.93 mm^3; a genuinely oversize radius (`r = 30.0 mm`)
+    /// is refused as `Error::TooLarge` naming the fitting radius rather than a generic blend
+    /// failure.
+    #[test]
+    fn flat_top_valley_two_sided_rollover_both_edge_directions() {
+        use solidcore_ops::sweep::{extrude, Curve as SCurve, DraftCorner};
+        use solidcore_ops::{blend_with_turns, Turn};
+        fixes();
+        let make_cyl = || {
+            let circle = SCurve::Arc {
+                center: [0.0, 0.0, -15.652],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 34.29,
+                start: 0.6131,
+                end: 0.6131 + 2.0 * PI,
+            };
+            extrude(
+                &[circle],
+                [0.0, 0.0, 1.0],
+                34.872176,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap()
+        };
+        let make_boss = |x_dir: [f64; 3], ref_at_start: bool| {
+            let len = x_dir[0].hypot(x_dir[1]);
+            let x = [x_dir[0] / len, x_dir[1] / len, 0.0];
+            let y = [0.0, 0.0, 1.0];
+            let z = [x[1], -x[0], 0.0];
+            let pt = |u: f64, v: f64| {
+                [
+                    u * x[0] + v * y[0],
+                    u * x[1] + v * y[1],
+                    u * x[2] + v * y[2],
+                ]
+            };
+            let r_bot = 9.186937_f64.hypot(-2.959947);
+            let a_s = det::atan2(-2.959947, -9.186937) + 2.0 * PI;
+            let a_e = det::atan2(-2.959947, 9.186937) + 2.0 * PI;
+            let (arc_ref, arc_start, arc_end) = if ref_at_start {
+                let p = pt(-9.186937, -2.959947);
+                ([p[0] / r_bot, p[1] / r_bot, p[2] / r_bot], 0.0, a_e - a_s)
+            } else {
+                (x, a_s, a_e)
+            };
+            let curves = [
+                SCurve::Arc {
+                    center: [0.0, 0.0, 0.0],
+                    axis: z,
+                    reference: arc_ref,
+                    radius: r_bot,
+                    start: arc_start,
+                    end: arc_end,
+                },
+                SCurve::Line {
+                    start: pt(9.186937, -2.959947),
+                    end: pt(14.722215, 14.220176),
+                },
+                SCurve::Line {
+                    start: pt(14.722215, 14.220176),
+                    end: pt(-14.722215, 14.220176),
+                },
+                SCurve::Line {
+                    start: pt(-14.722215, 14.220176),
+                    end: pt(-9.186937, -2.959947),
+                },
+            ];
+            extrude(&curves, z, 90.510873, 0.0, DraftCorner::default(), true).unwrap()
+        };
+
+        for (swap_bool, ref_at_start) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let cyl = make_cyl();
+            let b0 = make_boss([-0.382683, 0.92388, 0.0], ref_at_start);
+            let b1 = make_boss([0.382683, 0.92388, 0.0], ref_at_start);
+            let u1 = if swap_bool {
+                boolean(b0, cyl, BooleanOp::Union).unwrap().unwrap()
+            } else {
+                boolean(cyl, b0, BooleanOp::Union).unwrap().unwrap()
+            };
+            let b = if swap_bool {
+                boolean(b1, u1, BooleanOp::Union).unwrap().unwrap()
+            } else {
+                boolean(u1, b1, BooleanOp::Union).unwrap().unwrap()
+            };
+            let (rec, _) = b.to_record().unwrap();
+            let (b, _) = Body::from_record(&rec, true).unwrap();
+            let v0 = b.volume(1e-7).unwrap();
+            let e = common::nearest_edge(&b, [36.380501, 0.0, 11.737175]);
+            let opts = BlendOptions {
+                turn: Turn::Auto,
+                ..BlendOptions::default()
+            };
+            blend_with_turns(
+                &b,
+                Blend::Round,
+                &[e],
+                &[5.1973],
+                &[],
+                &[],
+                Corners::Filled,
+                opts,
+            )
+            .unwrap_or_else(|err| panic!("swap_bool={swap_bool}: {err:?}"));
+            let v1 = check_manifold_and_roundtrip(&b, &format!("flat_top_swap_{swap_bool}"));
+            let delta = v1 - v0;
+            assert!(
+                (delta - 313.93).abs() < 0.05,
+                "swap_bool={swap_bool}: added volume {delta:.4}, expected ~313.93"
+            );
+
+            // Genuinely oversize radius on the same flat-top valley must be refused as TooLarge
+            // naming a fitting radius, never a generic blend failure.
+            let (too_big, _) = Body::from_record(&rec, true).unwrap();
+            let e_big = common::nearest_edge(&too_big, [36.380501, 0.0, 11.737175]);
+            let err = blend_with_turns(
+                &too_big,
+                Blend::Round,
+                &[e_big],
+                &[30.0],
+                &[],
+                &[],
+                Corners::Filled,
+                BlendOptions {
+                    turn: Turn::Auto,
+                    ..BlendOptions::default()
+                },
+            )
+            .expect_err("r=30.0 must be refused");
+            match err {
+                Error::TooLarge { size, .. } => {
+                    assert!(
+                        size > 4.5 && size < 30.0,
+                        "swap_bool={swap_bool}: expected positive fitting radius < 30, got {size}"
+                    );
+                }
+                other => panic!(
+                    "swap_bool={swap_bool}: expected TooLarge with fitting radius, got {other:?}"
+                ),
+            }
+        }
     }
 }

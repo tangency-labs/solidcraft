@@ -163,8 +163,8 @@ pub(crate) fn split_rollover_end_at_seam_crossing<'a>(
     };
     let (end_srf, end_is_extended) = if let Some(ext) = extended_end_surface(end_face) {
         (ext.clone(), true)
-    } else if let Some(own) = target.face(end_face)?.surface.clone() {
-        (own, false)
+    } else if let Some(own) = target.face(end_face)?.surface.as_ref() {
+        (own.copy(k)?, false)
     } else {
         return Ok(false);
     };
@@ -647,12 +647,7 @@ fn trim_or_lift_uv_curve(
             return Ok(Some(trimmed));
         }
     }
-    for mult in [2.0, 10.0, 50.0] {
-        if let Some(lifted) = lifted_trim(k, surface, curve_3d, mult * tol)? {
-            return Ok(Some(lifted));
-        }
-    }
-    Ok(None)
+    lifted_trim(k, surface, curve_3d, tol)
 }
 
 fn trim_directed_uv_curve(
@@ -820,12 +815,11 @@ fn trim_surface_u_to_curves(k: &Kernel, surface: &mut Surface, uv_curves: &[&Cur
     let mut u_hi = f64::NEG_INFINITY;
     for &c in uv_curves {
         let ivl = c.natural_interval();
-        for step in 0..=8 {
-            let t = ivl.evaluate(f64::from(step) / 8.0);
-            let p = c.evaluate_point(k, t)?;
-            u_lo = u_lo.min(p.x);
-            u_hi = u_hi.max(p.x);
-        }
+        let Some(bbox) = c.certified_bounding_box(k, &ivl)? else {
+            return Ok(());
+        };
+        u_lo = u_lo.min(bbox.min().x);
+        u_hi = u_hi.max(bbox.max().x);
     }
     if !u_lo.is_finite() || !u_hi.is_finite() || u_hi <= u_lo {
         return Ok(());
@@ -1015,4 +1009,75 @@ fn build_end_rib_piece(
     pseudo.set_uv(mate, curves.uv_curve2)?;
     pseudo.geom_mut(geom_id)?.add_side_fillet_edgeuse(prim);
     Ok(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::KernelOptions;
+    use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+    use crate::nurbs::b_spline_surface::{
+        BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData,
+    };
+
+    #[test]
+    fn trim_surface_u_to_curves_uses_certified_hull_not_samples() -> Result<()> {
+        let k = Kernel::new(&KernelOptions::default());
+        let net = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(100.0, 0.0, 0.0),
+            Point3::new(100.0, 10.0, 0.0),
+        ];
+        let mut srf = Surface::from(BSplineSurface::create_canonical(&CanonicalSurfaceData {
+            u_degree: 1,
+            v_degree: 1,
+            control_points: &net,
+            form: BSplineSurfaceForm::PlaneSurf,
+            u_multiplicities: &[2, 2],
+            v_multiplicities: &[2, 2],
+            u_knots: &[0.0, 100.0],
+            v_knots: &[0.0, 10.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            uv_domain: None,
+        })?);
+        // Piecewise linear UV curve that stays in [50, 55] at every k/8 sample (k = 0..=8),
+        // but spikes down to u = 10 at t = 0.0625 strictly between 0/8 and 1/8.
+        let pts = [
+            Point3::new(50.0, 1.0, 0.0),
+            Point3::new(10.0, 2.0, 0.0),
+            Point3::new(50.0, 3.0, 0.0),
+            Point3::new(55.0, 9.0, 0.0),
+        ];
+        let uv = Curve::from(BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 1,
+            control_points: &pts,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 1, 1, 2],
+            knots: &[0.0, 0.0625, 0.125, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?);
+        trim_surface_u_to_curves(&k, &mut srf, &[&uv])?;
+        let dom = srf.natural_uv_domain_with_nurb(&k)?;
+        assert!(
+            dom.u_min() <= 10.0 + 1e-12,
+            "trimmed u_min {} clipped interior excursion to u = 10",
+            dom.u_min()
+        );
+        assert!(
+            dom.u_max() >= 55.0 - 1e-12,
+            "trimmed u_max {} clipped u = 55",
+            dom.u_max()
+        );
+        assert!(
+            dom.u_max() < 90.0,
+            "expected unused tail above u = 55 to be trimmed (got u_max = {})",
+            dom.u_max()
+        );
+        Ok(())
+    }
 }

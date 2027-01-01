@@ -5419,6 +5419,17 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                             }
                         }
                         if placed {
+                            if let Some(held) = corner.refusal_carried_past.take() {
+                                let edge = held.edge.map(|e| {
+                                    FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))
+                                });
+                                let at = held.edge.and_then(|e| {
+                                    let rec = target.edge(e).ok()?;
+                                    let t = rec.interval.evaluate(0.5);
+                                    rec.curve.as_ref()?.evaluate_point(k, t).ok()
+                                });
+                                executive.hold_end(held, edge, at);
+                            }
                             for fv in ends.iter().flatten().copied() {
                                 pseudo.fillet_vertex_mut(fv)?.set_stands_in();
                                 executive
@@ -5428,7 +5439,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                             return Ok(());
                         }
                     }
-                    None
+                    corner.refusal_carried_past.take()
                 }
                 crate::blend::blend_corner::end::EndEdges::Refused(refusal) => Some(refusal),
             };
