@@ -2079,6 +2079,34 @@ impl ZoneCrossings {
     }
 }
 
+/// Not upstream (tangency-labs/solidcraft#38322): whether an inset takes out the chamfers beside
+/// curved faces that close up in it, and whether it took any out. Only a shell asks for it: one
+/// that was refused after such a chamfer was taken out is made again with them left in.
+#[derive(Debug, Default)]
+pub struct CurvedStrips {
+    taken_out: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl CurvedStrips {
+    /// Whether such chamfers are taken out.
+    #[must_use]
+    pub fn taken_out(&self) -> bool {
+        self.taken_out.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Takes them out from here on, or not. Whether one was taken out since this was last called.
+    pub fn take_out(&self, take: bool) -> bool {
+        self.taken_out.set(take);
+        self.met.replace(false)
+    }
+}
+
 /// Counts of the work done by the steps of a boolean, a blend or a tight box whose cost once
 /// grew with the square of the body's size, so a test can check how that work grows: the same
 /// on every machine, where a ratio of times is not (the SolidCraft fork's `SmWorkCounters`,
@@ -4804,6 +4832,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#43041): whether the merge left a closed shell's inset
     /// open.
     pub open_insets: OpenInsets,
+    /// Not upstream (tangency-labs/solidcraft#38322): how a shell takes a chamfer beside curved
+    /// faces whose inset closes up.
+    pub curved_strips: CurvedStrips,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -5049,6 +5080,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -5258,6 +5290,7 @@ impl Kernel {
             zone_crossings: ZoneCrossings::default(),
             closed_ledges: ClosedLedges::default(),
             open_insets: OpenInsets::default(),
+            curved_strips: CurvedStrips::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
