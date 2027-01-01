@@ -23,7 +23,7 @@ use super::{
 use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
 use crate::session::{code_back, code_now, note, note_back, read_body, with_body};
-use crate::{BooleanOp, Error, FitKind, PointClass, Result, RoomReason};
+use crate::{BooleanOp, Error, FitKind, PointClass, RefusedAt, Result, RoomReason};
 
 /// The faces of the piece a chamfer takes off an edge that are neither the edge's walls nor the
 /// chamfer's own: the one at each end.
@@ -170,21 +170,34 @@ pub(super) fn where_refused(asked: Asked<'_>) -> Result<Option<Vec<usize>>> {
 }
 
 /// `refused`, the refusal of the chamfer `asked` as too large, with why where no offsets hold an edge's
+/// beside a round face, or its flat ends on no face past one and the kernel gives no size
 /// ([`RoomReason::TooLargeForRoundFace`]). It names no size then: the kernel's is the largest only
 /// among those that end on the round face.
 ///
 /// # Errors
 /// A cancel, a spent budget, and a change of the body meanwhile.
 pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Result<Error> {
-    let Error::TooLarge {
-        kind,
-        at,
-        face,
-        why: Some(RoomReason::BallDoesNotFit),
-        ..
-    } = refused
-    else {
-        return Ok(refused);
+    let (kind, at, face, no_size) = match &refused {
+        Error::TooLarge {
+            kind,
+            at,
+            face,
+            why: Some(RoomReason::BallDoesNotFit),
+            ..
+        } => (*kind, *at, *face, false),
+        Error::NoRoomBecause {
+            kind,
+            why: RoomReason::BallDoesNotFit,
+            at,
+            face,
+            ..
+        } => {
+            let at = at.as_ref().map(|at| match at {
+                RefusedAt::Edge(p) | RefusedAt::Point(p) => *p,
+            });
+            (*kind, at, *face, true)
+        }
+        _ => return Ok(refused),
     };
     let (noted, code) = (note(), code_now());
     let unheld = or_none(copied(asked).and_then(|(copy, order, _)| {
@@ -197,7 +210,9 @@ pub(super) fn why_refused(asked: Asked<'_>, refused: Error) -> Result<Error> {
             };
             let faces = first_faces(k, b, order.as_ref(), &edges, asked.along)?;
             for (&e, &first) in edges.iter().zip(faces.iter().flatten()) {
-                if held_by_no_offsets(k, b, e, first, asked.size)? {
+                if no_size && beside_a_round_face(b, e)?
+                    || held_by_no_offsets(k, b, e, first, asked.size)?
+                {
                     return Ok(Some(()));
                 }
             }

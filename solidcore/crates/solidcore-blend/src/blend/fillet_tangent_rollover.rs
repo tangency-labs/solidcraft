@@ -558,7 +558,8 @@ pub(crate) fn flat_past_round_sides(
         tol,
     };
     let AskedFeet::At(asked) = asked else {
-        return Ok(None);
+        let rolls = decided.iter().any(Option::is_some);
+        return Ok((!rolls).then_some((decided, None)));
     };
     let Some((into, feet)) = feet_in_section(k, target, &section, t_mid, faces, asked)? else {
         return Ok(Some((decided, None)));
@@ -597,6 +598,8 @@ pub(crate) type RolledFlat = ([Option<Rollover>; 2], Option<CarriedFlat>);
 /// edge, before its foot there: the chamfer would run through the part. And where the foot lies past a
 /// smooth far edge that the chamfer doesn't roll over, onto a face of another surface, unless the
 /// flat meets that face before it: the flat is built as far as its foot, and would end inside the part.
+/// A chamfer with both feet on the edge's own faces is not judged here where its offsets lie off the
+/// flat: its caller cuts it at its size, or names one that fits.
 ///
 /// # Errors
 ///
@@ -625,6 +628,7 @@ fn held_on_the_flat(
     let on = |t: f64| (f0.0 + line.0 * t, f0.1 + line.1 * t);
     // on each side, the ball's centre and the face's normal for each point it may touch there
     let mut centres = [[None; 2]; 2];
+    let mut leaves = false;
     let sides = faces.into_iter().zip(profiles).zip(offsets).zip(decided);
     let ends = feet.into_iter().zip([f1, f0]);
     for ((((face, own), offset), rollover), ((towards, (foot, from)), slots)) in
@@ -645,6 +649,7 @@ fn held_on_the_flat(
         if through {
             return Ok(false);
         }
+        leaves |= rollover.is_some() || far.is_some_and(|far| reach > far.along + tol);
         let (support, offset, points) = if let Some(rollover) = rollover {
             let Some(curve) = edge::curve(target, rollover.edge)? else {
                 return Ok(false);
@@ -695,14 +700,15 @@ fn held_on_the_flat(
         }
     }
     let [first, second] = centres;
-    Ok(first.into_iter().flatten().any(|(c, n)| {
-        second.into_iter().flatten().any(|(e, o)| {
-            let sine = (n.0 * o.1 - n.1 * o.0).abs();
-            let apart = ((c.0 - e.0) * (c.0 - e.0) + (c.1 - e.1) * (c.1 - e.1)).sqrt();
-            // (the skew counts for no more than the tolerance again, however flat they cross)
-            sine > DIR_TOL && apart <= tol + section.drift(sine).min(tol)
-        })
-    }))
+    Ok(!leaves
+        || first.into_iter().flatten().any(|(c, n)| {
+            second.into_iter().flatten().any(|(e, o)| {
+                let sine = (n.0 * o.1 - n.1 * o.0).abs();
+                let apart = ((c.0 - e.0) * (c.0 - e.0) + (c.1 - e.1) * (c.1 - e.1)).sqrt();
+                // (the skew counts for no more than the tolerance again, however flat they cross)
+                sine > DIR_TOL && apart <= tol + section.drift(sine).min(tol)
+            })
+        }))
 }
 
 /// The directions from the edge into each face, and where the feet `asked`

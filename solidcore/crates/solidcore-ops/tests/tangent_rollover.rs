@@ -15693,10 +15693,10 @@ mod round_consumes_small_arc {
         let e = edge_at(&b, [0.0, 33.768, 7.5]);
         let wall = [1.0, 0.0, 0.0];
         let refused = chamfer_sides_facing(&b, &[e], 1.098, ChamferSecond::Distance(2.196), wall);
-        let Err(Error::NoRoomBecause { kind, why, .. }) = refused else {
+        let Err(Error::TooLarge { why, .. }) = refused else {
             panic!("{refused:?}");
         };
-        assert_eq!((kind, why), (FitKind::Distance, RoomReason::BallDoesNotFit));
+        assert_eq!(why, Some(RoomReason::TooLargeForRoundFace));
         check(&b, before);
 
         chamfer_sides_facing(&b, &[e], 2.196, ChamferSecond::Distance(1.098), wall).unwrap();

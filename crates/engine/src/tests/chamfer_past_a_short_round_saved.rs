@@ -82,6 +82,6 @@ fn a_chamfer_0_79_0_made_too_small_under_the_next_face_opens_as_saved() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(failed(&s), ["Chamfer1"], "{:?}", s.model.results);
     let why = s.model.results.iter().find_map(|r| r.error.as_ref()).map(|e| format!("{e:?}")).unwrap_or_default();
-    assert!(why.contains("TooLarge"), "{why}");
+    assert!(why.contains("): it is too large for the round face beside the edge; it builds at "), "{why}");
     holds(&mut s, "rebuilt without the chamfer", 29_710.665_004_297 - 60.0 * PI);
 }
