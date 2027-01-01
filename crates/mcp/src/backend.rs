@@ -135,6 +135,11 @@ pub trait Backend {
     fn in_process(&self) -> bool {
         false
     }
+    /// Toggle deferred edit refreshes on an in-process session (`coalesce_edits: true`). Returns
+    /// `true` when supported by this backend.
+    fn set_defer_edit_refreshes(&mut self, _on: bool) -> bool {
+        false
+    }
     /// A line every tool result carries (a session that is not what the user expects).
     fn notice(&self) -> Option<String> {
         None
@@ -262,7 +267,7 @@ pub struct Headless {
 
 impl Default for Headless {
     fn default() -> Self {
-        Headless::new(Session::default())
+        Headless::new(Session::new_design("Untitled"))
     }
 }
 
@@ -537,6 +542,10 @@ impl Backend for Headless {
         self.session.path.clone()
     }
     fn in_process(&self) -> bool {
+        true
+    }
+    fn set_defer_edit_refreshes(&mut self, on: bool) -> bool {
+        self.session.set_defer_edit_refreshes(on);
         true
     }
     fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {

@@ -2097,3 +2097,35 @@ fn helpers_ask_with_the_callers_rays_and_keep_nothing_of_it() {
     }
     assert!(!rays_as_asked());
 }
+
+/// tangency-labs/solidcraft#21194: the try with a sunk cylinder told apart from its flat face comes
+/// only after an answer that does not stand, once, and as a later try. A line in doubt starts no try
+/// of its own in it. It is not made inside a later try, and its answer counts only where it stands.
+#[test]
+fn a_sunk_cylinder_is_told_apart_once_and_starts_no_other_try() {
+    let apart = || SUNK_APART.with(Cell::get);
+    let run = |first: usize, stands_at: usize| {
+        let mut ran = 0_usize;
+        let made = settling_sunk_cylinders(
+            first,
+            || {
+                settling_short_lines(
+                    || {
+                        ran += 1;
+                        assert!(apart() && later_try());
+                        CONTACTS.with(|c| c.borrow().note_short_line());
+                        ran
+                    },
+                    |_| false,
+                )
+            },
+            |&made| made == stands_at,
+        );
+        (made, ran)
+    };
+    assert_eq!(run(0, 0), (0, 0));
+    assert_eq!(run(0, 1), (1, 1));
+    assert_eq!(run(0, 2), (0, 1));
+    assert_eq!(trying_again(|| run(0, 1)), (0, 0));
+    assert!(!apart() && !later_try());
+}
