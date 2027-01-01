@@ -516,6 +516,10 @@ pub struct Dimension {
     /// dimension saved before then, so an older drawing draws as it did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extension_from_point: bool,
+    /// Its extension lines start beside the round of a rounded corner, as before #44296, not past it:
+    /// set only on a dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_beside_round: bool,
 }
 
 impl Dimension {
@@ -1681,15 +1685,15 @@ impl Document {
 
     /// The straight edge `pick` names, found as [`Document::edge_reference`] finds it: its two ends in
     /// the design's frame, exactly, from the body's record (a line's two vertices), never from its
-    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't a
-    /// line is refused.
+    /// mesh, for a decision about the model (which way an auxiliary view looks). An edge that isn't
+    /// straight, whatever curve the body keeps it as, is refused.
     pub fn edge_line(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<[Vec3; 2]> {
         let mut picker = Picker::new(self, model, path);
         let (body, edge) = picker.edge(pick)?;
         let b = picker.state.bodies.get(body).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
         let not_straight = || DocError::Invalid(format!("edge {edge} of `{}` isn't straight: give a straight edge", b.name));
         // The model's edges are listed in the record's order, so the pick's index is the record's.
-        if !b.body.edge_exact(edge).is_some_and(|e| matches!(e.curve, solidcraft_kernel::api::record::brep::Curve::Line { .. })) {
+        if !is_straight(b, edge) {
             return Err(not_straight());
         }
         self.placed_ends(b, edge, path)?.ok_or_else(not_straight)
@@ -2588,8 +2592,7 @@ impl Document {
             LinePick::Edge { pick, path } => {
                 let mut picker = Picker::new(self, model, path);
                 let (body, edge) = picker.edge(pick)?;
-                let straight =
-                    picker.state.bodies.get(body).and_then(|b| b.body.edge_exact(edge)).is_some_and(|e| matches!(e.curve, Curve::Line { .. }));
+                let straight = picker.state.bodies.get(body).is_some_and(|b| is_straight(b, edge));
                 if !straight && picker.round(body, edge).is_err() {
                     let body_name = picker.state.bodies.get(body).map_or("", |b| b.name.as_str());
                     return Err(DocError::Invalid(format!(
@@ -3581,8 +3584,9 @@ impl<'a> Lookup<'a> {
             Err(why) => (None, Some(why)),
         };
         let shows = if own.is_plain() { followed.clone().unwrap_or_default() } else { own };
+        let tolerance_number = drawing.tolerance_number_format();
         let (mut text, mut tolerance, mut warnings) =
-            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format);
+            resolve_display(d, shows.tolerance.as_ref(), measured, label, bare.as_deref(), unit, units, format, tolerance_number);
         warnings.extend(unfollowed);
         if let (Some(theirs), Some(from)) = (&followed, &d.tolerance_from)
             && *theirs != shows
@@ -5136,10 +5140,19 @@ fn surface_tolerance(b: &ModelBody) -> f64 {
     (b.body.size() * 1e-7).max(1e-9) * 10.0
 }
 
-/// The two ends of edge `e` of `b`, placed by `frame`, when it is a line: exactly, its two vertices
-/// from start to end, never its mesh. A line of a virtual sharp and a midpoint read it alike.
+/// Whether edge `e` of `b` runs along one straight line, whatever curve the body keeps it as: the
+/// straight side of a loft's section is a spline there (#39050). The kernel's exact answer, from the
+/// curve's own control points, never its mesh. Every reference that takes a straight edge asks this.
+fn is_straight(b: &ModelBody, e: usize) -> bool {
+    // A body another kernel holds says that its edge is a line, but gives no record for the rest.
+    b.body.edge_exact(e).is_some_and(|edge| matches!(edge.curve, Curve::Line { .. }) || solidcraft_kernel::datum::edge_line(&b.body, e).is_ok())
+}
+
+/// The two ends of edge `e` of `b`, placed by `frame`, when it is straight ([`is_straight`]):
+/// exactly, its record's two vertices, never its mesh. A line of a virtual sharp and a midpoint read
+/// it alike.
 fn straight_ends(b: &ModelBody, e: usize, frame: &Mat) -> Option<[Vec3; 2]> {
-    b.body.edge_exact(e).filter(|edge| matches!(edge.curve, Curve::Line { .. }))?;
+    is_straight(b, e).then_some(())?;
     let vertex = |v: u32| usize::try_from(v).ok().and_then(|v| b.body.vertex_point(v)).map(|p| apply_point(frame, p));
     let [Some(start), Some(end)] = b.body.topology().edge_vertices(e)?.map(vertex) else { return None };
     Some([start, end])
@@ -5456,7 +5469,8 @@ pub fn in_role(role: DimensionRole, text: String) -> String {
 /// Formats `d`'s displayed text with `shown`, the tolerance it shows, an optional structured ISO
 /// 129-1 tolerance layout, and any warnings from `measured` and `label` in `units`. `after` is what
 /// follows its `bare` number, the unit's sign ([`unit_after`]): it stands once, after a numeric
-/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`).
+/// tolerance (`80 ±0.1 mm`) and before a fit (`80 mm H7`). A tolerance's own numbers are in
+/// `tolerance_number`.
 fn resolve_display(
     d: &Dimension,
     shown: Option<&DimensionTolerance>,
@@ -5466,6 +5480,7 @@ fn resolve_display(
     after: &str,
     units: &str,
     format: LengthFormat,
+    tolerance_number: NumberFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
     let number = bare.map(|bare| format!("{bare}{after}"));
     let number = number.as_deref();
@@ -5495,13 +5510,8 @@ fn resolve_display(
         DimensionTolerance::PlusMinus { plus, minus } => {
             let decimals = if is_angle { d.decimals } else { nominal_places(m.value, units, d.decimals, format) };
             let tol_decimals = tolerance_places(decimals, [*plus, *minus], display_scale);
-            let style = DimensionStyle {
-                unit: unit.into(),
-                number: NumberFormat::default(),
-                decimals,
-                tolerance_decimals: tol_decimals,
-                repeat: Repeat::Times,
-            };
+            let style =
+                DimensionStyle { unit: unit.into(), number: tolerance_number, decimals, tolerance_decimals: tol_decimals, repeat: Repeat::Times };
             let tol_enum = if is_symmetric(*plus, *minus) {
                 Tolerance::Symmetric { deviation: *plus }
             } else {
@@ -5563,7 +5573,7 @@ fn resolve_display(
             let tol_decimals = tolerance_places(d.decimals, [*upper, *lower], display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
-                number: NumberFormat::default(),
+                number: tolerance_number,
                 decimals: d.decimals,
                 tolerance_decimals: tol_decimals,
                 repeat: Repeat::Times,

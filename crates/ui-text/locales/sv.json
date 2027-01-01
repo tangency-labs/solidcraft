@@ -16,7 +16,7 @@
   "nav.creo.help": "Mittdrag roterar vyn, Skift+mittdrag panorerar, Ctrl+mittdrag i lodrät led zoomar (nedåt för att zooma in); rullning med hjulet zoomar",
   "nav.drag_keeps_mode.help": "Ett drag med mitten- eller högerknappen fortsätter att rotera, panorera eller zooma på det sätt det började tills knappen släpps, oavsett vilka tangenter som trycks ned eller släpps under tiden. Av: tangenterna som hålls ned avgör i varje ögonblick under draget.",
   "nav.drag_keeps_mode.label": "Ett drag behåller den navigering det började med",
-  "nav.free_orbit.snap_help": "Mus och 3D-mus roterar genom båda polerna och bevarar rullningen. Håll ned Skift under en vyrotation för att fästa vyriktningen och rullningen.",
+  "nav.free_orbit.snap_help": "Musen roterar genom båda polerna och bevarar rullningen. 3D-musen följer den här inställningen om du inte väljer en annan rotationsstil på dess egen sida. Håll ned Skift under en vyrotation för att fästa vyriktningen och rullningen.",
   "nav.free_orbit_key.help": "Håll ned den här tangenten när en vyrotation med drag startar så blir draget fri rotation, eller rotation med vridskiva om Fri är valt ovan. Draget behåller sin stil tills knappen släpps när \"Ett drag behåller den navigering det började med\" är på; när den är av avgör tangenten som hålls ned i varje ögonblick. En tangent som musinställningen redan använder för rotationen har ingen effekt.",
   "nav.free_orbit_key.label": "Fri rotation medan tangenten hålls ned",
   "nav.free_orbit_upright.help": "Sidledes musdrag vrider modellen runt världens lodräta axel; drag uppåt och nedåt tippar över toppen utan gräns.",

@@ -891,6 +891,12 @@ impl App {
     /// unsaved changes for recovery as a forced quit does (the window can't ask about them), and
     /// start again once closed ([`device_lost::restart`]).
     fn watch_device(&mut self) {
+        // Its window buffers can't be filled any more, though wgpu keeps it (#42766).
+        if let Some(gpu) = &self.gpu
+            && self.recovery.reset.as_ref().is_some_and(|reset| reset.take_unusable())
+        {
+            gpu.lost.mark(device_lost::unusable(self.up));
+        }
         let Some(gpu) = self.gpu.as_mut().filter(|g| g.lost_at.is_none() && g.lost.is_lost()) else { return };
         let reason = gpu.lost.reason().unwrap_or_default();
         let oom = device_lost::is_out_of_memory(Some(&reason));
@@ -2625,7 +2631,7 @@ pub fn run() -> eframe::Result {
         // now, so the answer is there when a file is opened (#10159).
         #[cfg(target_os = "linux")]
         desktop_chooser::start(&cc.egui_ctx);
-        let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
+        let mut app = SolveApp::new(Session::new_design("Untitled"), services(cc, native_window.as_deref(), &dialog_folder));
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL when the child surface host could not attach: fall back to the system title bar (#22530, #2063).
         #[cfg(target_os = "windows")]
@@ -2991,6 +2997,7 @@ fn spawn_recovery_scan(folder: std::path::PathBuf, ctx: egui::Context, wake: con
 
 #[test]
 fn recovery_scan_wakes_logic_with_the_result_ready_without_a_frame() {
+    solidcraft_engine_app::install();
     let h = solidcraft_ui_egui::scenario::Harness::new();
     let wake = control_server::Wake::default();
     let (tx, woken) = std::sync::mpsc::channel();
@@ -3612,6 +3619,7 @@ mod prefs_writer_tests {
     #[test]
     fn app_management_mcp_tools_reach_the_real_ui_without_dialogs() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3690,6 +3698,7 @@ mod prefs_writer_tests {
     #[test]
     fn assistant_mcp_tools_reach_the_real_ui_and_leave_the_composer_alone() {
         use serde_json::{Value, json};
+        solidcraft_engine_app::install();
         struct Desktop(solidcraft_ui_egui::scenario::Harness);
         impl solidcraft_mcp::Backend for Desktop {
             fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -3794,7 +3803,7 @@ mod prefs_writer_tests {
     }
 
     fn new_app() -> solidcraft_ui_egui::SolveApp {
-        solidcraft_ui_egui::SolveApp::new(solidcraft_engine::Session::default(), solidcraft_ui_egui::Services::default())
+        solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), solidcraft_ui_egui::Services::default())
     }
 
     #[test]
@@ -4175,7 +4184,7 @@ mod viewport_tests {
             let ctx = egui::Context::default();
             solidcraft_ui_egui::fonts::setup_bundled_fonts(&ctx);
             ctx.set_zoom_factor(zoom);
-            let mut app = super::SolveApp::new(super::Session::default(), Default::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), Default::default());
             app.integrated_titlebar = true;
             app.preferences.language = "en".into();
             for (command, params) in [
@@ -4293,6 +4302,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11"] {
             let mut h = Harness::new();
             let path = h.dir.join("graphics.json");
@@ -4332,6 +4342,7 @@ mod msaa_tests {
         use serde_json::json;
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         let mut h = Harness::new();
         let path = h.dir.join("graphics.json");
         std::fs::write(&path, json!({"msaa": 4}).to_string()).unwrap();
@@ -4351,7 +4362,7 @@ mod msaa_tests {
         use serde_json::json;
 
         for saved in [None, Some(json!(null)), Some(json!({})), Some(json!({"window_system": 7})), Some(json!({"window_system": "unknown"}))] {
-            let mut app = super::SolveApp::new(super::Session::default(), super::Services::default());
+            let mut app = super::SolveApp::new(solidcraft_engine_app::session(), super::Services::default());
             app.preferences.window_system = "wayland".into();
             super::restore_graphics_preferences(&mut app, saved.as_ref());
             assert_eq!(app.preferences.window_system, "auto", "{saved:?}");
@@ -4365,6 +4376,7 @@ mod msaa_tests {
         use serde_json::{Value, json};
         use solidcraft_ui_egui::scenario::Harness;
 
+        solidcraft_engine_app::install();
         for choice in ["wayland", "x11", "auto", " wayland ", " x11 "] {
             for stale in [None, Some("auto"), Some("wayland"), Some("x11")] {
                 let mut h = Harness::new();
