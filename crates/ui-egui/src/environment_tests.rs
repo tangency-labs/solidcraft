@@ -387,6 +387,8 @@ fn cancel_assemble_says_what_it_dropped() {
     h.app.run("assemble.cancel", json!({})).unwrap();
     assert_eq!(status(&h), "Assemble cancelled: 2 changes dropped. Undo brings them back.");
 
+    // The first part is grounded, so the second one is moved.
+    h.app.run("component.create", json!({})).unwrap();
     let part = h.app.run("component.create", json!({})).unwrap()["occurrence"].clone();
     h.app.run("assemble.begin", json!({})).unwrap();
     h.app.run("occurrence.move", json!({"occurrence": part, "translate": [0, 0, 9], "capture": false})).unwrap();
