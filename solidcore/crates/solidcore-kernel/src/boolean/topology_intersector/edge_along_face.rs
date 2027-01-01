@@ -99,6 +99,18 @@
 //! more unions came out so than with the rule. The rule stays until the end of the flush stretch is
 //! imprinted.
 //!
+//! **A bulging edge.** Not upstream (tangency-labs/solidcraft#44374). The bound of [`lies_along`]
+//! is read off the edge's control polygon. The arc between two pieces of a round whose radius
+//! changes stands a little askew: a cut whose side runs through the arc's ends leaves the arc by
+//! 0.005 and its polygon by 0.012, past the limit. The curve beside the arc is then imprinted, and
+//! most cuts build with it. Some are refused, as the sliver between the two is no wider than half a
+//! hundredth. So such a cut is noted ([`crate::kernel::ContactReadings::along_bulging_edges`]), and
+//! an operation that is refused is done again with the arc itself measured (its polygon halved
+//! [`HALVINGS`] times) and the curve taken as on it. That is only for an edge whose two faces run on
+//! into each other within [`RUNS_ON`]: the sliver given up lies along both, off either by no more
+//! than its width times that angle. Under an arched top the faces meet at a right angle and the
+//! sliver is material of its own, so nothing changes there.
+//!
 //! **What it leaves alone.** An edge whose curve is a line or a conic is exact, not an
 //! approximation of where it should lie: a cut that takes a thin strip off a straight or a
 //! circular edge is imprinted as before. A closed edge is left to the run test's seam
@@ -163,11 +175,13 @@ use std::collections::BTreeMap;
 
 use crate::curve::curve::p2::CurveKind;
 use crate::error::Result;
+use crate::geom::extent1d::Extent1d;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::query::continuity::edge_seam_normal_angle;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
 use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
 use crate::surface::surface::Surface;
@@ -193,6 +207,13 @@ const LIMIT: f64 = 0.5 * LARGE_SMALL_SIZE_RATIO;
 /// (module docs, "Only for an edge that lies along the faces, all of it"). Its chain is held to
 /// [`LIMIT`]; its steep ends, imprinted as they are, may stray farther.
 const ALONG: f64 = LARGE_SMALL_SIZE_RATIO;
+
+/// How often a second look at a bulging edge halves it ([`lies_along`]).
+const HALVINGS: usize = 3;
+
+/// The most the normals of the two faces at a bulging edge may part (radians, read at stations
+/// along it) for the faces to run on into each other (module docs, "A bulging edge").
+const RUNS_ON: f64 = 0.3;
 
 /// How far beside an edge both operands have a curve may run and still be that edge, in body
 /// tolerances (module docs, "An edge both operands have"): over a wider strip two faces of
@@ -421,8 +442,25 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
                 cutting.extend(face::surface(ob, f)?);
             }
         }
-        if !flush && !lies_along(k, eb, id, &cutting, ALONG * body_tol)? {
-            continue;
+        if !flush && !lies_along(k, eb, id, &cutting, ALONG * body_tol, 0)? {
+            // (#44374) an edge that bulges may lie there though its control polygon does not
+            // (module docs, "A bulging edge"); one that cannot be measured does not
+            let along = lies_along(k, eb, id, &cutting, ALONG * body_tol, HALVINGS);
+            k.check_cancelled(OP)?;
+            if !along.unwrap_or(false) {
+                continue;
+            }
+            // (an edge with one face, or whose faces' angle cannot be read, does not run on)
+            let angle = edge_seam_normal_angle(k, eb, id).ok().flatten();
+            k.check_cancelled(OP)?;
+            if angle.is_none_or(|a| a > RUNS_ON) {
+                continue;
+            }
+            let readings = k.contact_readings();
+            if !readings.runs_along_bulges() {
+                readings.note_cut_beside_bulge();
+                continue;
+            }
         }
 
         brep.set_topology_tolerance(k, e, gap, true, true)?;
@@ -467,41 +505,63 @@ fn is_fitted(b: &Brep, e: EdgeId) -> Result<bool> {
 /// Whether the B-spline edge `e` is proved within `limit` of each of `surfaces` over its whole
 /// length, on an enclosure: of a plane, a cylinder or a cone as it runs on past its face
 /// ([`curve_off_bound`]), of any other surface over its own domain
-/// ([`curve_surface_gap_bound_within`]). `false` where no bound is found.
+/// ([`curve_surface_gap_bound_within`]). `false` where no bound is found. A piece whose bound is not
+/// under `limit` is halved up to `halvings` times: the first bound is that of the control polygon,
+/// up to about 2.4 times an arc's own distance, and three halvings come within a few percent of it.
 ///
 /// # Errors
 ///
 /// Those of the edge and domain queries, the curve's copy and trim, and the bounds; the kernel's
 /// unported and cancelled statuses.
-fn lies_along(k: &Kernel, b: &Brep, e: EdgeId, surfaces: &[&Surface], limit: f64) -> Result<bool> {
+fn lies_along(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    surfaces: &[&Surface],
+    limit: f64,
+    halvings: usize,
+) -> Result<bool> {
     let Some(curve) = edge::curve(b, e)? else {
         return Ok(false);
     };
-    let mut interval = edge::interval(b, e)?;
-    let mut piece = curve.copy(k)?;
-    if !interval.are_same(&piece.natural_interval()) {
-        piece.trim(k, &mut interval, TrimMode::Notify)?;
-    }
-    let CurveKind::BSpline(piece) = piece.kind() else {
-        return Ok(false);
-    };
+    let whole = edge::interval(b, e)?;
     for surface in surfaces {
-        k.check_cancelled(OP)?;
-        let unbounded = match AnalyticSupport::of(surface).map(|s| s.implicit()) {
-            Some(implicit) => curve_off_bound(piece, &implicit)?,
-            None => None,
-        };
-        let gap = if unbounded.is_some() {
-            unbounded
-        } else {
-            let domain = surface.natural_uv_domain_with_nurb(k)?;
-            let range = [interval.min(), interval.max()];
-            let within = [limit, limit];
-            curve_surface_gap_bound_within(k, surface, &domain, piece, range, limit, within, false)?
-        };
-        // written so that a NaN bound is not near
-        if !gap.is_some_and(|g| g < limit) {
-            return Ok(false);
+        let support = AnalyticSupport::of(surface).map(|s| s.implicit());
+        let mut parts = vec![(whole, halvings)];
+        while let Some((mut interval, left)) = parts.pop() {
+            k.check_cancelled(OP)?;
+            let mut piece = curve.copy(k)?;
+            if !interval.are_same(&piece.natural_interval()) {
+                piece.trim(k, &mut interval, TrimMode::Notify)?;
+            }
+            let CurveKind::BSpline(piece) = piece.kind() else {
+                return Ok(false);
+            };
+            let unbounded = match &support {
+                Some(implicit) => curve_off_bound(piece, implicit)?,
+                None => None,
+            };
+            let gap = if unbounded.is_some() {
+                unbounded
+            } else {
+                let domain = surface.natural_uv_domain_with_nurb(k)?;
+                let range = [interval.min(), interval.max()];
+                let within = [limit, limit];
+                curve_surface_gap_bound_within(
+                    k, surface, &domain, piece, range, limit, within, false,
+                )?
+            };
+            // written so that a NaN bound is not near
+            if gap.is_some_and(|g| g < limit) {
+                continue;
+            }
+            // (the other bound halves by itself)
+            if left == 0 || unbounded.is_none() {
+                return Ok(false);
+            }
+            let middle = 0.5 * (interval.min() + interval.max());
+            parts.push((Extent1d::from_min_max(interval.min(), middle), left - 1));
+            parts.push((Extent1d::from_min_max(middle, interval.max()), left - 1));
         }
     }
     Ok(true)
