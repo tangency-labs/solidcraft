@@ -11891,6 +11891,43 @@ impl Document {
         Ok(crate::json_layout::pretty(&compact))
     }
 
+    /// The name of a construction plane on a body's face that comes after feature `id` in the
+    /// timeline, among the features `used` and the planes those are built on. Feature `id` finds
+    /// such a plane where it was saved, not where its face is.
+    pub fn later_face_plane(&self, mut used: Vec<u64>, id: u64) -> Option<&str> {
+        let at = self.feature_index(id)?;
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(next) = used.pop() {
+            if seen.insert(next)
+                && let Some(Feature { kind: kind @ FeatureKind::ConstructionPlane { plane }, name, .. }) = self.feature(next)
+            {
+                if crate::face_anchor::plane_face_anchor(plane).is_some() && self.feature_index(next).is_some_and(|i| i > at) {
+                    return Some(name);
+                }
+                used.extend(kind.referenced_features());
+            }
+        }
+        None
+    }
+
+    /// `st`, the model before feature `f`, for working out something of `f` outside its build: with
+    /// a plane on a face that comes after `f` used as the build uses it ([`Self::later_face_plane`]).
+    pub fn state_to_build<'a>(&self, st: &'a crate::ModelState, f: &Feature) -> std::borrow::Cow<'a, crate::ModelState> {
+        if st.building.is_some() || self.later_face_plane(f.kind.referenced_features(), f.id).is_none() {
+            return std::borrow::Cow::Borrowed(st);
+        }
+        let mut st = st.clone();
+        st.building = Some(f.id);
+        std::borrow::Cow::Owned(st)
+    }
+
+    /// Whether feature `id` comes after the one being built on `st`, so `st` can't hold what it
+    /// makes. `false` when nothing is being built, as when a command asks.
+    fn still_to_come(&self, id: u64, st: &crate::ModelState) -> bool {
+        let user = st.building.and_then(|user| self.feature_index(user));
+        self.feature_index(id).zip(user).is_some_and(|(at, user)| at > user)
+    }
+
     pub fn feature(&self, id: u64) -> Option<&Feature> {
         #[cfg(test)]
         crate::eval::cost_tests::count_feature_search();
@@ -12835,7 +12872,9 @@ impl Document {
                     Some(Feature { kind: FeatureKind::ConstructionPlane { plane }, component: owner, name, .. }) => {
                         // Not built (suppressed or failed). One on a body's face saved the frame the
                         // face had when the plane was made: where the face is now is not known here.
-                        if st.is_some() && crate::face_anchor::plane_face_anchor(plane).is_some() {
+                        // One that comes later in the timeline than what uses it has not failed: it is
+                        // used where it was saved, as designs with a sketch on such a plane need.
+                        if st.is_some_and(|st| !self.still_to_come(feature.0, st)) && crate::face_anchor::plane_face_anchor(plane).is_some() {
                             return Err(DocError::Invalid(format!(
                                 "construction plane `{name}` is on a face and is not built (suppressed or failed)"
                             )));
