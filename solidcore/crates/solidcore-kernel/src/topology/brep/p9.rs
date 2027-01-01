@@ -4676,9 +4676,10 @@ mod tests {
 
     /// A cone is farthest along its axis on its edges where it ends in a circle there, and not known
     /// to be where it ends in its tip: a face may reach the tip without an edge or a vertex at it.
-    /// The same for the cone's net without its form.
+    /// The same for a sloping flat net, from `base` wide to `top` wide, in either direction.
     #[test]
     fn a_cone_is_not_farthest_on_its_edges_at_its_tip() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::primitive::api_primitives::create_cone_surface;
         let k = Kernel::default();
         for (base, top, down, up) in [
@@ -4686,11 +4687,18 @@ mod tests {
             (5.0, 0.0, true, false),
             (0.0, 5.0, false, true),
         ] {
-            let mut cone = create_cone_surface(&k, Point3::ZERO, base, top, 10.0).unwrap();
-            let net = Surface::from(cone.base_mut().clone());
+            let cone = create_cone_surface(&k, Point3::ZERO, base, top, 10.0).unwrap();
             let cone = Surface::from(cone);
             let found = [-Vec3::Z, Vec3::Z].map(|out| is_farthest_on_its_edges(&cone, out));
             assert_eq!(found, [down, up], "{base} to {top}");
+            let at = |x: f64, z: f64| Point3::new(x, z, z);
+            let net = BSplineSurface::create_bilinear_surface(
+                at(0.0, 0.0),
+                at(base, 0.0),
+                at(0.0, 10.0),
+                at(top, 10.0),
+            );
+            let net = Surface::from(net.unwrap());
             let found = [-Vec3::Z, Vec3::Z].map(|out| is_farthest_on_its_edges(&net, out));
             assert_eq!(found, [down && up; 2], "the net, {base} to {top}");
         }
