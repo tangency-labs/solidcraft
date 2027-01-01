@@ -414,8 +414,21 @@ pub(crate) fn family_picture_resource(f: &Family) -> String {
     part_recipe(f, size, selected_length(f, size, None), "", 1.0).as_ref().map(preview_resource).unwrap_or_default()
 }
 
+/// The first read of the library, for a dialog the gallery didn't open: it opens on the family's
+/// default size, which is not always the first in the list.
+fn read_on_opening(app: &SolveApp, k: &mut Pt) {
+    if k.lib.is_none() {
+        let lib = library_read(app);
+        if let Some(f) = lib.get(k.family) {
+            k.size = default_size(f);
+        }
+        k.lib = Some(lib);
+    }
+}
+
 /// Keep just the current catalog picture in the desktop host across changes and dialog reopenings.
 pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut Pt) {
+    read_on_opening(app, k);
     let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else { return };
     let scale = crate::prefs::unit_scale(&app.session.doc.units).0;
@@ -447,6 +460,7 @@ pub(crate) fn prepare_preview(ctx: &egui::Context, app: &mut SolveApp, k: &mut P
 }
 
 pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: &mut impl crate::dialogs::tool_body::ToolBody) {
+    read_on_opening(app, k);
     let lib = k.lib.get_or_insert_with(|| library_read(app));
     let Some(f) = lib.get(k.family) else {
         host.fields(vec![Field::hint("parts_unavailable", solidcraft_ui_text::tr_label("the parts library is not available"))]);
@@ -527,7 +541,7 @@ pub(crate) fn fields(app: &mut SolveApp, k: &mut Pt, inputs: &[SelInput], host: 
     // The same part by another standard's number, which its name and part number then carry.
     let standards: Vec<&str> = std::iter::once(f.standard.as_str()).chain(f.same_as.iter().map(String::as_str)).collect();
     let mut standard = k.standard.min(f.same_as.len());
-    if !f.same_as.is_empty() && pitch == 0 {
+    if !f.same_as.is_empty() && fine_pitch.is_none() {
         fields.push(Field::choice("pt_standard", "Standard", &mut standard, &standards));
     }
     // What it is made of, for a family that comes in materials: a bearing is bought as a unit.
@@ -660,6 +674,10 @@ fn dimension_label(key: &str) -> Option<&'static str> {
         "thread" => "parts.dimension.thread",
         "thread_length" => "parts.dimension.thread_length",
         "width" => "parts.dimension.width",
+        "opening" => "parts.dimension.opening",
+        "slot_depth" => "parts.dimension.slot_depth",
+        "slot_width" => "parts.dimension.slot_width",
+        "wing_span" => "parts.dimension.wing_span",
         _ => return None,
     })
 }
@@ -923,6 +941,7 @@ mod tests {
             from_gallery: true,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };
@@ -952,6 +971,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };
@@ -985,6 +1005,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };
@@ -1044,6 +1065,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };
@@ -1086,6 +1108,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };
@@ -1153,6 +1176,7 @@ mod tests {
             from_gallery: false,
             hole: None,
             looked: false,
+            standard: 0,
             grade: None,
             sized: false,
         };

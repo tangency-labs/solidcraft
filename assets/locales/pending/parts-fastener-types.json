@@ -18,7 +18,11 @@
     "parts.family.clevis_pin": "Clevis pin with head",
     "parts.family.angular_contact_bearing": "Angular contact ball bearing (envelope)",
     "parts.family.cylindrical_roller_bearing": "Cylindrical roller bearing (envelope)",
-    "parts.family.tapered_roller_bearing": "Tapered roller bearing (envelope)"
+    "parts.family.tapered_roller_bearing": "Tapered roller bearing (envelope)",
+    "parts.dimension.wing_span": "Wing span",
+    "parts.dimension.slot_width": "Slot width",
+    "parts.dimension.slot_depth": "Slot depth",
+    "parts.dimension.opening": "Opening"
   },
   "ar": {
     "parts.family.lock_nut": "صامولة سداسية ذاتية القفل بحشوة نايلون",
@@ -39,7 +43,11 @@
     "parts.family.clevis_pin": "مسمار مفصلي برأس",
     "parts.family.angular_contact_bearing": "محمل كريات بتلامس زاوي (الغلاف)",
     "parts.family.cylindrical_roller_bearing": "محمل أسطوانات (الغلاف)",
-    "parts.family.tapered_roller_bearing": "محمل أسطوانات مخروطية (الغلاف)"
+    "parts.family.tapered_roller_bearing": "محمل أسطوانات مخروطية (الغلاف)",
+    "parts.dimension.wing_span": "امتداد الجناحين",
+    "parts.dimension.slot_width": "عرض الشق",
+    "parts.dimension.slot_depth": "عمق الشق",
+    "parts.dimension.opening": "الفتحة"
   },
   "bs": {
     "parts.family.lock_nut": "Samoosiguravajuća šesterokutna matica s najlonskim uloškom",
@@ -60,7 +68,11 @@
     "parts.family.clevis_pin": "Svornjak s glavom",
     "parts.family.angular_contact_bearing": "Kuglični ležaj s kosim dodirom (obris)",
     "parts.family.cylindrical_roller_bearing": "Valjkasti ležaj (obris)",
-    "parts.family.tapered_roller_bearing": "Konusni valjkasti ležaj (obris)"
+    "parts.family.tapered_roller_bearing": "Konusni valjkasti ležaj (obris)",
+    "parts.dimension.wing_span": "Raspon krila",
+    "parts.dimension.slot_width": "Širina ureza",
+    "parts.dimension.slot_depth": "Dubina ureza",
+    "parts.dimension.opening": "Otvor"
   },
   "ca": {
     "parts.family.lock_nut": "Femella hexagonal autoblocant amb niló",
@@ -81,7 +93,11 @@
     "parts.family.clevis_pin": "Passador amb cap",
     "parts.family.angular_contact_bearing": "Rodament de boles de contacte angular (envolupant)",
     "parts.family.cylindrical_roller_bearing": "Rodament de corrons cilíndrics (envolupant)",
-    "parts.family.tapered_roller_bearing": "Rodament de corrons cònics (envolupant)"
+    "parts.family.tapered_roller_bearing": "Rodament de corrons cònics (envolupant)",
+    "parts.dimension.wing_span": "Envergadura de les ales",
+    "parts.dimension.slot_width": "Amplada de la ranura",
+    "parts.dimension.slot_depth": "Profunditat de la ranura",
+    "parts.dimension.opening": "Obertura"
   },
   "cs": {
     "parts.family.lock_nut": "Samojistná šestihranná matice s nylonovou vložkou",
@@ -102,7 +118,11 @@
     "parts.family.clevis_pin": "Čep s hlavou",
     "parts.family.angular_contact_bearing": "Kuličkové ložisko s kosoúhlým stykem (obrys)",
     "parts.family.cylindrical_roller_bearing": "Válečkové ložisko (obrys)",
-    "parts.family.tapered_roller_bearing": "Kuželíkové ložisko (obrys)"
+    "parts.family.tapered_roller_bearing": "Kuželíkové ložisko (obrys)",
+    "parts.dimension.wing_span": "Rozpětí křídel",
+    "parts.dimension.slot_width": "Šířka drážky",
+    "parts.dimension.slot_depth": "Hloubka drážky",
+    "parts.dimension.opening": "Rozevření"
   },
   "da": {
     "parts.family.lock_nut": "Låsemøtrik med nylonindsats",
@@ -123,7 +143,11 @@
     "parts.family.clevis_pin": "Bolt med hoved",
     "parts.family.angular_contact_bearing": "Vinkelkontaktkugleleje (omrids)",
     "parts.family.cylindrical_roller_bearing": "Cylinderrulleleje (omrids)",
-    "parts.family.tapered_roller_bearing": "Konisk rulleleje (omrids)"
+    "parts.family.tapered_roller_bearing": "Konisk rulleleje (omrids)",
+    "parts.dimension.wing_span": "Vingefang",
+    "parts.dimension.slot_width": "Kærvbredde",
+    "parts.dimension.slot_depth": "Kærvdybde",
+    "parts.dimension.opening": "Åbning"
   },
   "de": {
     "parts.family.lock_nut": "Sechskantmutter selbstsichernd mit Nylonring",
@@ -144,7 +168,11 @@
     "parts.family.clevis_pin": "Bolzen mit Kopf",
     "parts.family.angular_contact_bearing": "Schrägkugellager (Hüllform)",
     "parts.family.cylindrical_roller_bearing": "Zylinderrollenlager (Hüllform)",
-    "parts.family.tapered_roller_bearing": "Kegelrollenlager (Hüllform)"
+    "parts.family.tapered_roller_bearing": "Kegelrollenlager (Hüllform)",
+    "parts.dimension.wing_span": "Flügelspannweite",
+    "parts.dimension.slot_width": "Schlitzbreite",
+    "parts.dimension.slot_depth": "Schlitztiefe",
+    "parts.dimension.opening": "Öffnung"
   },
   "el": {
     "parts.family.lock_nut": "Εξαγωνικό περικόχλιο ασφαλείας με νάιλον",
@@ -165,7 +193,11 @@
     "parts.family.clevis_pin": "Πείρος με κεφαλή",
     "parts.family.angular_contact_bearing": "Ρουλεμάν γωνιακής επαφής (περίγραμμα)",
     "parts.family.cylindrical_roller_bearing": "Κυλινδρικό ρουλεμάν (περίγραμμα)",
-    "parts.family.tapered_roller_bearing": "Κωνικό ρουλεμάν (περίγραμμα)"
+    "parts.family.tapered_roller_bearing": "Κωνικό ρουλεμάν (περίγραμμα)",
+    "parts.dimension.wing_span": "Άνοιγμα φτερών",
+    "parts.dimension.slot_width": "Πλάτος εγκοπής",
+    "parts.dimension.slot_depth": "Βάθος εγκοπής",
+    "parts.dimension.opening": "Άνοιγμα"
   },
   "es": {
     "parts.family.lock_nut": "Tuerca hexagonal autoblocante con nailon",
@@ -186,7 +218,11 @@
     "parts.family.clevis_pin": "Pasador con cabeza",
     "parts.family.angular_contact_bearing": "Rodamiento de bolas de contacto angular (envolvente)",
     "parts.family.cylindrical_roller_bearing": "Rodamiento de rodillos cilíndricos (envolvente)",
-    "parts.family.tapered_roller_bearing": "Rodamiento de rodillos cónicos (envolvente)"
+    "parts.family.tapered_roller_bearing": "Rodamiento de rodillos cónicos (envolvente)",
+    "parts.dimension.wing_span": "Envergadura de las alas",
+    "parts.dimension.slot_width": "Anchura de la ranura",
+    "parts.dimension.slot_depth": "Profundidad de la ranura",
+    "parts.dimension.opening": "Abertura"
   },
   "eu": {
     "parts.family.lock_nut": "Azkoin hexagonal autoblokeatzailea, nylonduna",
@@ -207,7 +243,11 @@
     "parts.family.clevis_pin": "Burudun pasadorea",
     "parts.family.angular_contact_bearing": "Ukipen angeluarreko bola-errodamendua (bilgarria)",
     "parts.family.cylindrical_roller_bearing": "Arrabol zilindrikoen errodamendua (bilgarria)",
-    "parts.family.tapered_roller_bearing": "Arrabol konikoen errodamendua (bilgarria)"
+    "parts.family.tapered_roller_bearing": "Arrabol konikoen errodamendua (bilgarria)",
+    "parts.dimension.wing_span": "Hegalen zabalera",
+    "parts.dimension.slot_width": "Artekaren zabalera",
+    "parts.dimension.slot_depth": "Artekaren sakonera",
+    "parts.dimension.opening": "Irekidura"
   },
   "fa": {
     "parts.family.lock_nut": "مهره شش‌گوش قفلی با لایه نایلونی",
@@ -228,7 +268,11 @@
     "parts.family.clevis_pin": "پین سردار",
     "parts.family.angular_contact_bearing": "بلبرینگ تماس زاویه‌ای (پوشش)",
     "parts.family.cylindrical_roller_bearing": "رولبرینگ استوانه‌ای (پوشش)",
-    "parts.family.tapered_roller_bearing": "رولبرینگ مخروطی (پوشش)"
+    "parts.family.tapered_roller_bearing": "رولبرینگ مخروطی (پوشش)",
+    "parts.dimension.wing_span": "دهانه بال‌ها",
+    "parts.dimension.slot_width": "پهنای شیار",
+    "parts.dimension.slot_depth": "عمق شیار",
+    "parts.dimension.opening": "دهانه"
   },
   "fi": {
     "parts.family.lock_nut": "Lukitusmutteri nylonrenkaalla",
@@ -249,7 +293,11 @@
     "parts.family.clevis_pin": "Kannallinen tappi",
     "parts.family.angular_contact_bearing": "Viistokuulalaakeri (ääriviiva)",
     "parts.family.cylindrical_roller_bearing": "Lieriörullalaakeri (ääriviiva)",
-    "parts.family.tapered_roller_bearing": "Kartiorullalaakeri (ääriviiva)"
+    "parts.family.tapered_roller_bearing": "Kartiorullalaakeri (ääriviiva)",
+    "parts.dimension.wing_span": "Siipien kärkiväli",
+    "parts.dimension.slot_width": "Uran leveys",
+    "parts.dimension.slot_depth": "Uran syvyys",
+    "parts.dimension.opening": "Aukko"
   },
   "fr": {
     "parts.family.lock_nut": "Écrou hexagonal autofreiné à bague nylon",
@@ -270,7 +318,11 @@
     "parts.family.clevis_pin": "Axe à tête",
     "parts.family.angular_contact_bearing": "Roulement à billes à contact oblique (enveloppe)",
     "parts.family.cylindrical_roller_bearing": "Roulement à rouleaux cylindriques (enveloppe)",
-    "parts.family.tapered_roller_bearing": "Roulement à rouleaux coniques (enveloppe)"
+    "parts.family.tapered_roller_bearing": "Roulement à rouleaux coniques (enveloppe)",
+    "parts.dimension.wing_span": "Envergure des ailettes",
+    "parts.dimension.slot_width": "Largeur de fente",
+    "parts.dimension.slot_depth": "Profondeur de fente",
+    "parts.dimension.opening": "Ouverture"
   },
   "gl": {
     "parts.family.lock_nut": "Porca hexagonal autoblocante con nailon",
@@ -291,7 +343,11 @@
     "parts.family.clevis_pin": "Pasador con cabeza",
     "parts.family.angular_contact_bearing": "Rodamento de bólas de contacto angular (envolvente)",
     "parts.family.cylindrical_roller_bearing": "Rodamento de rolos cilíndricos (envolvente)",
-    "parts.family.tapered_roller_bearing": "Rodamento de rolos cónicos (envolvente)"
+    "parts.family.tapered_roller_bearing": "Rodamento de rolos cónicos (envolvente)",
+    "parts.dimension.wing_span": "Envergadura das ás",
+    "parts.dimension.slot_width": "Largura da rañura",
+    "parts.dimension.slot_depth": "Profundidade da rañura",
+    "parts.dimension.opening": "Abertura"
   },
   "he": {
     "parts.family.lock_nut": "אום משושה ננעל עם טבעת ניילון",
@@ -312,7 +368,11 @@
     "parts.family.clevis_pin": "פין עם ראש",
     "parts.family.angular_contact_bearing": "מסב כדורי במגע זוויתי (מעטפת)",
     "parts.family.cylindrical_roller_bearing": "מסב גלילים (מעטפת)",
-    "parts.family.tapered_roller_bearing": "מסב גלילים חרוטיים (מעטפת)"
+    "parts.family.tapered_roller_bearing": "מסב גלילים חרוטיים (מעטפת)",
+    "parts.dimension.wing_span": "מוטת כנפיים",
+    "parts.dimension.slot_width": "רוחב חריץ",
+    "parts.dimension.slot_depth": "עומק חריץ",
+    "parts.dimension.opening": "פתח"
   },
   "hr": {
     "parts.family.lock_nut": "Samoosiguravajuća šesterokutna matica s najlonskim uloškom",
@@ -333,7 +393,11 @@
     "parts.family.clevis_pin": "Svornjak s glavom",
     "parts.family.angular_contact_bearing": "Kuglični ležaj s kosim dodirom (obris)",
     "parts.family.cylindrical_roller_bearing": "Valjkasti ležaj (obris)",
-    "parts.family.tapered_roller_bearing": "Konični valjkasti ležaj (obris)"
+    "parts.family.tapered_roller_bearing": "Konični valjkasti ležaj (obris)",
+    "parts.dimension.wing_span": "Raspon krila",
+    "parts.dimension.slot_width": "Širina utora",
+    "parts.dimension.slot_depth": "Dubina utora",
+    "parts.dimension.opening": "Otvor"
   },
   "hu": {
     "parts.family.lock_nut": "Önbiztosító hatlapú anya nejlonbetéttel",
@@ -354,7 +418,11 @@
     "parts.family.clevis_pin": "Fejes csapszeg",
     "parts.family.angular_contact_bearing": "Ferde hatásvonalú golyóscsapágy (befoglaló)",
     "parts.family.cylindrical_roller_bearing": "Hengergörgős csapágy (befoglaló)",
-    "parts.family.tapered_roller_bearing": "Kúpgörgős csapágy (befoglaló)"
+    "parts.family.tapered_roller_bearing": "Kúpgörgős csapágy (befoglaló)",
+    "parts.dimension.wing_span": "Szárnyfesztávolság",
+    "parts.dimension.slot_width": "Horonyszélesség",
+    "parts.dimension.slot_depth": "Horonymélység",
+    "parts.dimension.opening": "Nyílás"
   },
   "id": {
     "parts.family.lock_nut": "Mur segi enam pengunci dengan sisipan nilon",
@@ -375,7 +443,11 @@
     "parts.family.clevis_pin": "Pin berkepala",
     "parts.family.angular_contact_bearing": "Bantalan bola kontak sudut (selubung)",
     "parts.family.cylindrical_roller_bearing": "Bantalan rol silinder (selubung)",
-    "parts.family.tapered_roller_bearing": "Bantalan rol tirus (selubung)"
+    "parts.family.tapered_roller_bearing": "Bantalan rol tirus (selubung)",
+    "parts.dimension.wing_span": "Rentang sayap",
+    "parts.dimension.slot_width": "Lebar alur",
+    "parts.dimension.slot_depth": "Kedalaman alur",
+    "parts.dimension.opening": "Bukaan"
   },
   "it": {
     "parts.family.lock_nut": "Dado esagonale autobloccante con inserto in nylon",
@@ -396,7 +468,11 @@
     "parts.family.clevis_pin": "Perno con testa",
     "parts.family.angular_contact_bearing": "Cuscinetto a sfere a contatto obliquo (ingombro)",
     "parts.family.cylindrical_roller_bearing": "Cuscinetto a rulli cilindrici (ingombro)",
-    "parts.family.tapered_roller_bearing": "Cuscinetto a rulli conici (ingombro)"
+    "parts.family.tapered_roller_bearing": "Cuscinetto a rulli conici (ingombro)",
+    "parts.dimension.wing_span": "Apertura delle alette",
+    "parts.dimension.slot_width": "Larghezza intaglio",
+    "parts.dimension.slot_depth": "Profondità intaglio",
+    "parts.dimension.opening": "Apertura"
   },
   "ja": {
     "parts.family.lock_nut": "ナイロンインサート付き戻り止め六角ナット",
@@ -417,7 +493,11 @@
     "parts.family.clevis_pin": "頭付きピン",
     "parts.family.angular_contact_bearing": "アンギュラ玉軸受（外形）",
     "parts.family.cylindrical_roller_bearing": "円筒ころ軸受（外形）",
-    "parts.family.tapered_roller_bearing": "円すいころ軸受（外形）"
+    "parts.family.tapered_roller_bearing": "円すいころ軸受（外形）",
+    "parts.dimension.wing_span": "翼幅",
+    "parts.dimension.slot_width": "すりわり幅",
+    "parts.dimension.slot_depth": "すりわり深さ",
+    "parts.dimension.opening": "開口幅"
   },
   "ka": {
     "parts.family.lock_nut": "თვითმბლოკავი ექვსწახნაგა ქანჩი ნეილონის ჩანართით",
@@ -438,7 +518,11 @@
     "parts.family.clevis_pin": "თავიანი სარი",
     "parts.family.angular_contact_bearing": "კუთხური კონტაქტის ბურთულსაკისარი (კონტური)",
     "parts.family.cylindrical_roller_bearing": "ცილინდრულგორგოლაჭებიანი საკისარი (კონტური)",
-    "parts.family.tapered_roller_bearing": "კონუსურგორგოლაჭებიანი საკისარი (კონტური)"
+    "parts.family.tapered_roller_bearing": "კონუსურგორგოლაჭებიანი საკისარი (კონტური)",
+    "parts.dimension.wing_span": "ფრთების გაშლა",
+    "parts.dimension.slot_width": "ღარის სიგანე",
+    "parts.dimension.slot_depth": "ღარის სიღრმე",
+    "parts.dimension.opening": "ღიობი"
   },
   "ko": {
     "parts.family.lock_nut": "나일론 인서트 풀림 방지 육각 너트",
@@ -459,7 +543,11 @@
     "parts.family.clevis_pin": "머리붙이 핀",
     "parts.family.angular_contact_bearing": "앵귤러 콘택트 볼 베어링(외형)",
     "parts.family.cylindrical_roller_bearing": "원통 롤러 베어링(외형)",
-    "parts.family.tapered_roller_bearing": "테이퍼 롤러 베어링(외형)"
+    "parts.family.tapered_roller_bearing": "테이퍼 롤러 베어링(외형)",
+    "parts.dimension.wing_span": "날개 폭",
+    "parts.dimension.slot_width": "홈 너비",
+    "parts.dimension.slot_depth": "홈 깊이",
+    "parts.dimension.opening": "개구부"
   },
   "lv": {
     "parts.family.lock_nut": "Pašbloķējošs sešstūra uzgrieznis ar neilona ieliktni",
@@ -480,7 +568,11 @@
     "parts.family.clevis_pin": "Tapa ar galvu",
     "parts.family.angular_contact_bearing": "Leņķkontakta lodīšu gultnis (apvalks)",
     "parts.family.cylindrical_roller_bearing": "Cilindrisku rullīšu gultnis (apvalks)",
-    "parts.family.tapered_roller_bearing": "Konisku rullīšu gultnis (apvalks)"
+    "parts.family.tapered_roller_bearing": "Konisku rullīšu gultnis (apvalks)",
+    "parts.dimension.wing_span": "Spārnu platums",
+    "parts.dimension.slot_width": "Rievas platums",
+    "parts.dimension.slot_depth": "Rievas dziļums",
+    "parts.dimension.opening": "Atvērums"
   },
   "ms": {
     "parts.family.lock_nut": "Nat heksagon mengunci dengan sisipan nilon",
@@ -501,7 +593,11 @@
     "parts.family.clevis_pin": "Pin berkepala",
     "parts.family.angular_contact_bearing": "Galas bebola sentuhan sudut (sampul)",
     "parts.family.cylindrical_roller_bearing": "Galas penggelek silinder (sampul)",
-    "parts.family.tapered_roller_bearing": "Galas penggelek tirus (sampul)"
+    "parts.family.tapered_roller_bearing": "Galas penggelek tirus (sampul)",
+    "parts.dimension.wing_span": "Rentang sayap",
+    "parts.dimension.slot_width": "Lebar alur",
+    "parts.dimension.slot_depth": "Kedalaman alur",
+    "parts.dimension.opening": "Bukaan"
   },
   "nb": {
     "parts.family.lock_nut": "Låsemutter med nyloninnsats",
@@ -522,7 +618,11 @@
     "parts.family.clevis_pin": "Bolt med hode",
     "parts.family.angular_contact_bearing": "Vinkelkontaktkulelager (omriss)",
     "parts.family.cylindrical_roller_bearing": "Sylinderrullelager (omriss)",
-    "parts.family.tapered_roller_bearing": "Konisk rullelager (omriss)"
+    "parts.family.tapered_roller_bearing": "Konisk rullelager (omriss)",
+    "parts.dimension.wing_span": "Vingespenn",
+    "parts.dimension.slot_width": "Sporbredde",
+    "parts.dimension.slot_depth": "Spordybde",
+    "parts.dimension.opening": "Åpning"
   },
   "nl": {
     "parts.family.lock_nut": "Zelfborgende zeskantmoer met nylon ring",
@@ -543,7 +643,11 @@
     "parts.family.clevis_pin": "Pen met kop",
     "parts.family.angular_contact_bearing": "Hoekcontactkogellager (omhullende)",
     "parts.family.cylindrical_roller_bearing": "Cilinderlager (omhullende)",
-    "parts.family.tapered_roller_bearing": "Kegellager (omhullende)"
+    "parts.family.tapered_roller_bearing": "Kegellager (omhullende)",
+    "parts.dimension.wing_span": "Vleugelspanwijdte",
+    "parts.dimension.slot_width": "Sleufbreedte",
+    "parts.dimension.slot_depth": "Sleufdiepte",
+    "parts.dimension.opening": "Opening"
   },
   "pl": {
     "parts.family.lock_nut": "Nakrętka sześciokątna samohamowna z wkładką nylonową",
@@ -564,7 +668,11 @@
     "parts.family.clevis_pin": "Sworzeń z łbem",
     "parts.family.angular_contact_bearing": "Łożysko kulkowe skośne (obrys)",
     "parts.family.cylindrical_roller_bearing": "Łożysko walcowe (obrys)",
-    "parts.family.tapered_roller_bearing": "Łożysko stożkowe (obrys)"
+    "parts.family.tapered_roller_bearing": "Łożysko stożkowe (obrys)",
+    "parts.dimension.wing_span": "Rozpiętość skrzydełek",
+    "parts.dimension.slot_width": "Szerokość rowka",
+    "parts.dimension.slot_depth": "Głębokość rowka",
+    "parts.dimension.opening": "Rozwarcie"
   },
   "pt-BR": {
     "parts.family.lock_nut": "Porca sextavada autotravante com náilon",
@@ -585,7 +693,11 @@
     "parts.family.clevis_pin": "Pino com cabeça",
     "parts.family.angular_contact_bearing": "Rolamento de esferas de contato angular (envoltória)",
     "parts.family.cylindrical_roller_bearing": "Rolamento de rolos cilíndricos (envoltória)",
-    "parts.family.tapered_roller_bearing": "Rolamento de rolos cônicos (envoltória)"
+    "parts.family.tapered_roller_bearing": "Rolamento de rolos cônicos (envoltória)",
+    "parts.dimension.wing_span": "Envergadura das abas",
+    "parts.dimension.slot_width": "Largura da fenda",
+    "parts.dimension.slot_depth": "Profundidade da fenda",
+    "parts.dimension.opening": "Abertura"
   },
   "ro": {
     "parts.family.lock_nut": "Piuliță hexagonală autoblocantă cu inel de nailon",
@@ -606,7 +718,11 @@
     "parts.family.clevis_pin": "Bolț cu cap",
     "parts.family.angular_contact_bearing": "Rulment cu bile cu contact unghiular (gabarit)",
     "parts.family.cylindrical_roller_bearing": "Rulment cu role cilindrice (gabarit)",
-    "parts.family.tapered_roller_bearing": "Rulment cu role conice (gabarit)"
+    "parts.family.tapered_roller_bearing": "Rulment cu role conice (gabarit)",
+    "parts.dimension.wing_span": "Deschiderea aripilor",
+    "parts.dimension.slot_width": "Lățimea crestăturii",
+    "parts.dimension.slot_depth": "Adâncimea crestăturii",
+    "parts.dimension.opening": "Deschidere"
   },
   "ru": {
     "parts.family.lock_nut": "Самоконтрящаяся гайка с нейлоновой вставкой",
@@ -627,7 +743,11 @@
     "parts.family.clevis_pin": "Палец с головкой",
     "parts.family.angular_contact_bearing": "Радиально-упорный шарикоподшипник (габарит)",
     "parts.family.cylindrical_roller_bearing": "Цилиндрический роликоподшипник (габарит)",
-    "parts.family.tapered_roller_bearing": "Конический роликоподшипник (габарит)"
+    "parts.family.tapered_roller_bearing": "Конический роликоподшипник (габарит)",
+    "parts.dimension.wing_span": "Размах крыльев",
+    "parts.dimension.slot_width": "Ширина шлица",
+    "parts.dimension.slot_depth": "Глубина шлица",
+    "parts.dimension.opening": "Раскрытие"
   },
   "sk": {
     "parts.family.lock_nut": "Samoistná šesťhranná matica s nylonovou vložkou",
@@ -648,7 +768,11 @@
     "parts.family.clevis_pin": "Čap s hlavou",
     "parts.family.angular_contact_bearing": "Guľkové ložisko s kosouhlým stykom (obrys)",
     "parts.family.cylindrical_roller_bearing": "Valčekové ložisko (obrys)",
-    "parts.family.tapered_roller_bearing": "Kuželíkové ložisko (obrys)"
+    "parts.family.tapered_roller_bearing": "Kuželíkové ložisko (obrys)",
+    "parts.dimension.wing_span": "Rozpätie krídel",
+    "parts.dimension.slot_width": "Šírka drážky",
+    "parts.dimension.slot_depth": "Hĺbka drážky",
+    "parts.dimension.opening": "Rozovretie"
   },
   "sr": {
     "parts.family.lock_nut": "Самоосигуравајућа шестоугаона навртка са најлонским улошком",
@@ -669,7 +793,11 @@
     "parts.family.clevis_pin": "Осовиница са главом",
     "parts.family.angular_contact_bearing": "Куглични лежај са косим додиром (обрис)",
     "parts.family.cylindrical_roller_bearing": "Ваљкасти лежај (обрис)",
-    "parts.family.tapered_roller_bearing": "Конусни ваљкасти лежај (обрис)"
+    "parts.family.tapered_roller_bearing": "Конусни ваљкасти лежај (обрис)",
+    "parts.dimension.wing_span": "Распон крила",
+    "parts.dimension.slot_width": "Ширина уреза",
+    "parts.dimension.slot_depth": "Дубина уреза",
+    "parts.dimension.opening": "Отвор"
   },
   "sv": {
     "parts.family.lock_nut": "Låsmutter med nyloninsats",
@@ -690,7 +818,11 @@
     "parts.family.clevis_pin": "Bult med huvud",
     "parts.family.angular_contact_bearing": "Vinkelkontaktkullager (ytterform)",
     "parts.family.cylindrical_roller_bearing": "Cylindriskt rullager (ytterform)",
-    "parts.family.tapered_roller_bearing": "Koniskt rullager (ytterform)"
+    "parts.family.tapered_roller_bearing": "Koniskt rullager (ytterform)",
+    "parts.dimension.wing_span": "Vingspann",
+    "parts.dimension.slot_width": "Spårbredd",
+    "parts.dimension.slot_depth": "Spårdjup",
+    "parts.dimension.opening": "Öppning"
   },
   "tr": {
     "parts.family.lock_nut": "Naylon ekli emniyetli altıgen somun",
@@ -711,7 +843,11 @@
     "parts.family.clevis_pin": "Başlı pim",
     "parts.family.angular_contact_bearing": "Eğik bilyalı rulman (dış hat)",
     "parts.family.cylindrical_roller_bearing": "Silindirik makaralı rulman (dış hat)",
-    "parts.family.tapered_roller_bearing": "Konik makaralı rulman (dış hat)"
+    "parts.family.tapered_roller_bearing": "Konik makaralı rulman (dış hat)",
+    "parts.dimension.wing_span": "Kanat açıklığı",
+    "parts.dimension.slot_width": "Yarık genişliği",
+    "parts.dimension.slot_depth": "Yarık derinliği",
+    "parts.dimension.opening": "Açıklık"
   },
   "uk": {
     "parts.family.lock_nut": "Самоконтрівна гайка з нейлоновою вставкою",
@@ -732,7 +868,11 @@
     "parts.family.clevis_pin": "Палець із головкою",
     "parts.family.angular_contact_bearing": "Радіально-упорний кульковий підшипник (габарит)",
     "parts.family.cylindrical_roller_bearing": "Циліндричний роликовий підшипник (габарит)",
-    "parts.family.tapered_roller_bearing": "Конічний роликовий підшипник (габарит)"
+    "parts.family.tapered_roller_bearing": "Конічний роликовий підшипник (габарит)",
+    "parts.dimension.wing_span": "Розмах крил",
+    "parts.dimension.slot_width": "Ширина шліца",
+    "parts.dimension.slot_depth": "Глибина шліца",
+    "parts.dimension.opening": "Розкриття"
   },
   "vi": {
     "parts.family.lock_nut": "Đai ốc lục giác tự hãm có vòng nylon",
@@ -753,7 +893,11 @@
     "parts.family.clevis_pin": "Chốt trụ có đầu",
     "parts.family.angular_contact_bearing": "Ổ bi đỡ chặn (bao hình)",
     "parts.family.cylindrical_roller_bearing": "Ổ đũa trụ (bao hình)",
-    "parts.family.tapered_roller_bearing": "Ổ đũa côn (bao hình)"
+    "parts.family.tapered_roller_bearing": "Ổ đũa côn (bao hình)",
+    "parts.dimension.wing_span": "Sải cánh",
+    "parts.dimension.slot_width": "Bề rộng rãnh",
+    "parts.dimension.slot_depth": "Chiều sâu rãnh",
+    "parts.dimension.opening": "Độ mở"
   },
   "zh": {
     "parts.family.lock_nut": "尼龙嵌件防松六角螺母",
@@ -774,7 +918,11 @@
     "parts.family.clevis_pin": "带头销轴",
     "parts.family.angular_contact_bearing": "角接触球轴承（外形）",
     "parts.family.cylindrical_roller_bearing": "圆柱滚子轴承（外形）",
-    "parts.family.tapered_roller_bearing": "圆锥滚子轴承（外形）"
+    "parts.family.tapered_roller_bearing": "圆锥滚子轴承（外形）",
+    "parts.dimension.wing_span": "翼展",
+    "parts.dimension.slot_width": "槽宽",
+    "parts.dimension.slot_depth": "槽深",
+    "parts.dimension.opening": "开口"
   },
   "zh-TW": {
     "parts.family.lock_nut": "尼龍嵌入防鬆六角螺帽",
@@ -795,6 +943,10 @@
     "parts.family.clevis_pin": "帶頭銷",
     "parts.family.angular_contact_bearing": "角接觸滾珠軸承（外形）",
     "parts.family.cylindrical_roller_bearing": "圓柱滾子軸承（外形）",
-    "parts.family.tapered_roller_bearing": "圓錐滾子軸承（外形）"
+    "parts.family.tapered_roller_bearing": "圓錐滾子軸承（外形）",
+    "parts.dimension.wing_span": "翼展",
+    "parts.dimension.slot_width": "槽寬",
+    "parts.dimension.slot_depth": "槽深",
+    "parts.dimension.opening": "開口"
   }
 }

@@ -660,16 +660,16 @@ pub(super) fn sizes(family: &str) -> Vec<Value> {
     match family {
         "square_nut" => SQUARE_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2}))).collect(),
         "lock_nut" => {
-            LOCK_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2, "thread_height": r.3}))).collect()
+            LOCK_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.2}))).collect()
         }
         "cap_nut" => CAP_NUT
             .iter()
-            .map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "nut_height": r.2, "height": r.3, "dome_diameter": r.4})))
+            .map(|r| threaded(r.0, json!({"size": r.0, "across_flats": r.1, "height": r.3, "head_diameter": r.4})))
             .collect(),
         "wing_nut" => WING_NUT
             .iter()
             .map(|r| {
-                threaded(r.0, json!({"size": r.0, "hub_diameter": r.1, "wing_span": r.2, "height": r.3, "wing_thickness": r.4, "hub_height": r.5}))
+                threaded(r.0, json!({"size": r.0, "barrel_diameter": r.1, "wing_span": r.2, "height": r.3, "thickness": r.4}))
             })
             .collect(),
         "flange_bolt" => FLANGE_BOLT
@@ -690,11 +690,11 @@ pub(super) fn sizes(family: &str) -> Vec<Value> {
             .collect(),
         "threaded_rod" => super::HEX_NUT.iter().map(|r| threaded(r.0, json!({"size": r.0}))).collect(),
         "clevis_pin" => CLEVIS.iter().map(|r| json!({"size": r.0, "d": r.1, "head_diameter": r.2, "head_height": r.3})).collect(),
-        "spring_pin" => SPRING_PIN.iter().map(|r| json!({"size": r.0, "outer": r.1, "wall": r.2})).collect(),
+        "spring_pin" => SPRING_PIN.iter().map(|r| json!({"size": r.0, "outer": r.1, "thickness": r.2})).collect(),
         "circlip_external" => CIRCLIP_EXT.iter().map(|r| json!({"size": r.0, "thickness": r.1, "inner": r.2, "width": r.3})).collect(),
         "circlip_internal" => CIRCLIP_INT.iter().map(|r| json!({"size": r.0, "thickness": r.1, "outer": r.2, "width": r.3})).collect(),
         "e_clip" => E_CLIP.iter().map(|r| json!({"size": r.0, "thickness": r.1, "opening": r.2, "outer": r.3, "inner": r.4})).collect(),
-        "tooth_lock_washer" => TOOTH.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3, "teeth": r.4})).collect(),
+        "tooth_lock_washer" => TOOTH.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
         "parallel_key" => KEY.iter().map(|r| json!({"size": r.0, "width": r.1, "height": r.2})).collect(),
         "angular_contact_bearing" | "cylindrical_roller_bearing" | "tapered_roller_bearing" => {
             bearings(family).iter().map(|r| json!({"size": r.0, "bore": r.1, "outer": r.2, "width": r.3})).collect()
