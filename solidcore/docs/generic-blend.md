@@ -769,7 +769,8 @@ of end face i stands at h_i(w) = −(n_i · w) / (n_i · u) over the point w. Wi
 rays the two side faces leave the edge along, and g_i = h_0(b_i) − h_1(b_i), neither plane alone
 ends both rails where g_0 and g_1 have opposite signs. On a ridge (g_0 < 0 < g_1) the end is the
 lower of the two planes, and in a valley (g_1 < 0 < g_0) the higher one; an overhanging block's
-corner over a box's is a valley as well. One plane carried on over the whole end closes a solid all
+corner over a box's is a valley as well, and so is the inside corner of a notch whose top edges are
+chamfered (the back chamfer above the edge, the back wall below it). One plane carried on over the whole end closes a solid all
 the same in a valley, of a slightly wrong volume. The end rib is two pieces, one on each end
 face, joined at S, where the fourth edge's line continued past the vertex meets the blend: the ray
 w* = |g_1| b_0 + |g_0| b_1, against the ball's circle or the chamfer's chord.
