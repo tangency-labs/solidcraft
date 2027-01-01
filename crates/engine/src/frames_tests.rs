@@ -2200,6 +2200,43 @@ fn a_root_cut_splitting_a_placed_parts_body_leaves_both_pieces_where_the_part_is
     assert_eq!(xs, [(-10.0, 8.0), (12.0, 30.0)]);
 }
 
+/// #45169: a root pattern of two slots splits a placed part's body, then splits one of its own new
+/// pieces again. Every piece stays in the part and where the part is shown: the piece split twice
+/// went to the root, at the part's unplaced place. The part is lifted 20 mm and its bar is
+/// 80 × 20 × 10 at x 0..80; slot A is at x 20..24 and slot B 10 mm to one side of it, both copied
+/// 30 mm along x, so B's copy cuts one of the two pieces A's copy left, on either side.
+#[test]
+fn a_root_pattern_that_splits_a_placed_parts_piece_twice_leaves_it_in_the_part() {
+    for (b, expected) in [
+        (10, [(0.0, 10.0), (14.0, 20.0), (24.0, 40.0), (44.0, 50.0), (54.0, 80.0)]),
+        (30, [(0.0, 20.0), (24.0, 30.0), (34.0, 50.0), (54.0, 60.0), (64.0, 80.0)]),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let lift = json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "0 deg", "origin": [0, 0, 0], "translate": [0, 0, 20]});
+        run(&mut s, "occurrence.move", lift);
+        run(&mut s, "component.capture_position", json!({}));
+        for (name, x) in [("A", 20), ("B", b)] {
+            let slot = json!({"length": 4, "width": 40, "height": 20, "corner": [x, -10, 15], "operation": "cut", "targets": ["*"], "name": name});
+            run(&mut s, "solid.box", slot);
+        }
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["A", "B"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 30}));
+        let part = s.doc.components.iter().find(|c| c.name == "Part").map(|c| c.id).expect("Part");
+        let state = s.model.state();
+        let mut xs = Vec::new();
+        for body in &state.bodies {
+            let (min, max) = world_bbox(&s, &body.name);
+            assert_eq!(s.doc.model_body_component(body), part, "B at {b}: {} belongs to Part", body.name);
+            assert!((min.z - 20.0).abs() < 1e-6 && (max.z - 30.0).abs() < 1e-6, "B at {b}: {} is at z {}..{}", body.name, min.z, max.z);
+            xs.push((min.x.round(), max.x.round()));
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(xs, expected, "B at {b}");
+    }
+}
+
 /// Adding primitives after a Combine (which marks `placement_local` false) evaluates the timeline
 /// once per command instead of twice, skips `param_rename_from` when feature counts differ, and
 /// avoids building `world_state()` in `frames::to_local` for identity active-frame primitives

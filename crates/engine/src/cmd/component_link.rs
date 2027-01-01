@@ -27,7 +27,7 @@ use solidcraft_doc::{DesignLink, Document, FeatureKind, LinkedBodyProperties, Me
 use super::CommandSpec;
 use super::design_link::{
     CycleWalkCache, LinkState, absolute, check_component_cycles, check_component_cycles_cached, component_cycle_error, inside_design_folder,
-    link_presence, link_stat, link_target, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
+    link_presence, link_stat, link_target, may_be_asked, read_linked_file, real_file, resolve, same_file, same_link_target, stored,
 };
 use crate::params::{bad, move3, str_};
 use crate::schema::component_link::{
@@ -48,10 +48,13 @@ mod link_reads_cache;
 pub(super) use extract::extract as extract_component;
 pub(super) use extract::extract_for_split;
 pub(super) use extract::file_in_use;
+pub(super) use extract::opened_for_welds;
 pub(super) use extract::references;
 pub(super) use extract::same_shape;
 pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
+#[path = "component_link_faces.rs"]
+mod faces;
 #[path = "component_link_tree.rs"]
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
@@ -3054,6 +3057,9 @@ fn importer_file_refusal_for(
     linked_files: &std::collections::BTreeSet<PathBuf>,
     file: &Path,
 ) -> Option<String> {
+    if !may_be_asked(file) {
+        return Some(format!("{}: this linked file can't be read under the folder limit.", file.display()));
+    }
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());
@@ -5528,7 +5534,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // The design's own components, as components inside the new one.
-    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, &mut warnings)? } else { tree::Synced::default() };
+    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, None, &mut warnings)? } else { tree::Synced::default() };
     if keep.flexible == Some(true) && flexible_occurrences(s, comp).is_empty() {
         warnings.push("the linked design has no joints to carry: the occurrence is rigid".to_string());
     }
@@ -9622,6 +9628,8 @@ fn take_design(
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
     let bodies_before = bodies_to_rebind(s, link.feature);
+    // What is on the faces of these bodies, where the link starts or stops keeping components.
+    let on_faces = (structure != link.tree.is_some()).then(|| faces::LinkFaces::of(s, comp, link.feature));
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
         let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
@@ -9737,7 +9745,7 @@ fn take_design(
     // The components and joints the link keeps follow the new design; a link told to keep
     // none gives up the ones it had (the read gave no structure then).
     let kept = if structure || link.tree.is_some() {
-        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), &mut warnings)?
+        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), on_faces.as_ref(), &mut warnings)?
     } else {
         tree::Synced::default()
     };
@@ -10320,6 +10328,55 @@ fn list_links(s: &mut Session, p: &Value) -> Result<Value> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// Under a folder limit, a file an importer reads is not asked about behind a link to a network
+    /// share the limit doesn't include: it is refused as one that isn't allowed, also when it was
+    /// named for a link before. A link that stays on this computer is followed as without a limit.
+    #[cfg(windows)]
+    #[test]
+    fn an_importers_file_behind_a_link_to_a_share_is_refused_under_a_scope() {
+        use std::os::windows::fs::symlink_dir;
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        let dir = temp.path();
+        std::fs::create_dir(dir.join("parts")).unwrap();
+        std::fs::write(dir.join("parts").join("board.smp"), b"board").unwrap();
+        // Links need rights this account may lack (Windows without Developer Mode).
+        if symlink_dir(dir.join("parts"), dir.join("near")).is_err() {
+            eprintln!("skipped: this account may not make symbolic links");
+            return;
+        }
+        symlink_dir(r"\\files.invalid\cad", dir.join("far")).unwrap();
+        let own = dir.join("own.sc").to_string_lossy().into_owned();
+        let (near, far) = (dir.join("near").join("board.smp"), dir.join("far").join("board.smp"));
+        let named: std::collections::BTreeSet<PathBuf> = [link_target(&far)].into();
+        let refusal = |file: &Path| importer_file_refusal_for(Some(&own), &[], &named, file);
+        assert_eq!((may_be_asked(&far), refusal(&near)), (true, None), "no limit");
+        solidcraft_io::vfs::scoped(Some(solidcraft_io::vfs::PathScope::new([dir.to_path_buf()])), || {
+            assert_eq!(refusal(&near), None, "a link that stays on this computer");
+            assert!(refusal(&far).is_some_and(|why| why.ends_with("can't be read under the folder limit.")), "a link to a share");
+        });
+    }
+
+    /// Without a folder limit, an importer's file is allowed as ever: in the design's folder, or
+    /// elsewhere once it was named for a link or its folder was allowed.
+    #[test]
+    fn without_a_folder_limit_an_importers_file_is_allowed_as_before() {
+        let temp = tempfile::tempdir_in(solidcraft_io::vfs::temp_dir()).unwrap();
+        let (project, other) = (temp.path().join("project"), temp.path().join("other"));
+        for folder in [&project, &other] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("board.smp"), b"board").unwrap();
+        }
+        let own = project.join("own.sc").to_string_lossy().into_owned();
+        let (inside, outside) = (project.join("board.smp"), other.join("board.smp"));
+        let named: std::collections::BTreeSet<PathBuf> = [link_target(&outside)].into();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(importer_file_refusal_for(Some(&own), &[], &none, &inside), None);
+        assert_eq!(importer_file_refusal_for(Some(&own), &[], &named, &outside), None);
+        assert_eq!(importer_file_refusal_for(Some(&own), std::slice::from_ref(&other), &none, &outside), None);
+        let asks = importer_file_refusal_for(Some(&own), &[], &none, &outside);
+        assert!(asks.is_some_and(|why| why.contains("its folder is not allowed yet")), "neither named nor allowed");
+    }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -17166,7 +17223,7 @@ mod tests {
         let run_sequential = |s: &mut Session, meta: &[(u64, u64, tree::Keep)], sources: &[tree::SourceTree]| -> Vec<String> {
             let mut warnings = Vec::new();
             for (&(comp, feature, keep), source) in meta.iter().zip(sources) {
-                tree::sync(s, comp, feature, source, keep, None, &mut warnings).unwrap();
+                tree::sync(s, comp, feature, source, keep, None, None, &mut warnings).unwrap();
             }
             warnings
         };

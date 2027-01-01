@@ -581,8 +581,8 @@ pub struct ConstructionResult {
     pub param_warnings: Vec<String>,
 }
 
-/// Delete curves, points and constraints (dimensions too) from a sketch, by id; a sketch's
-/// wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
+/// Delete curves, points, constraints (dimensions too) and sketch patterns from a sketch, by id;
+/// a sketch's wires and linked geometry too. The sketch origin cannot be deleted. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = entities_required)]
 pub struct DeleteParams {
@@ -592,7 +592,8 @@ pub struct DeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     // Optional in the type and required in the schema (`entities_required`).
-    /// What to delete: curve, point, constraint, wire, link or group ids. A group's id, or its
+    /// What to delete: curve, point, constraint, wire, link, group or sketch pattern ids.
+    /// A pattern goes with its copies; its sources stay. A group's id, or its
     /// axis line, ungroups the group (its curves stay); deleting a group's last member deletes
     /// the group and its axis.
     #[serde(default, deserialize_with = "entities", skip_serializing_if = "Option::is_none")]

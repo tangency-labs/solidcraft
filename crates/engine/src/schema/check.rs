@@ -542,7 +542,7 @@ pub(crate) fn run_detached_checked(level: ParamCheck, p: &Value, id: &str, handl
 }
 
 fn checked_value(level: ParamCheck, p: &Value, id: &str, contract: &dyn Contract, handler: impl FnOnce() -> Result<Value>) -> Result<Value> {
-    let recording = record::enabled();
+    let recording = record::enabled() && !crate::old_certificates::held_by(p);
     if level == ParamCheck::Off && !recording {
         return handler();
     }

@@ -645,6 +645,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "quality": {"type": "string", "enum": ["standard", "fine", "finest"], "description": "stl, stla, obj, osd, 3mf, glb, usd, 3dm, urdf and sdf: how closely the mesh follows curved faces, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size (default standard)"},
                     "chord": {"type": "number", "minimum": 0.001, "maximum": 1000, "description": "Instead of quality, for the same formats: one chord tolerance for every body, in mm; coarser gives fewer triangles (a simulator's limit on triangles per mesh file). Refused with quality"},
                     "lay_on_print_faces": {"type": "boolean", "description": "stl, stla and 3mf: write each body that has a print face (body.print_face) laid on it, as a slicer export lays it; the reply's print_faces names the bodies laid (default false: as they lie in the design)"},
+                    "side_by_side": {"type": "boolean", "description": "stl, stla and 3mf: lay the parts out beside each other in rows, 5 mm apart, each on Z = 0 and on its print face if it has one, so none lies over another; the design is not changed; the reply's side_by_side gives how many parts and the size of the whole in mm (default false: where they lie in the design)"},
                     "mesh_prefix": string("urdf: put before each mesh file name (default: none, so relative to the .urdf)"),
                     "place_meshes": {"type": "boolean", "description": "urdf: write the meshes where mesh_prefix points, making its folder (default false: next to the .urdf)"},
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
@@ -1697,6 +1698,30 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
         let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
         scoped.say_design(&mut result, opts);
         return with_lost_projection_hint(result);
+    }
+    // A dry run that names no tab puts the design back at its end, and the app runs a request that
+    // names none on the tab then in front: another tab brought forward meanwhile would be
+    // restored in its place (#42039). So the run is pinned to the tab it started on.
+    // Not without a window, which has one design, and not for a batch that starts or opens
+    // another design: its later steps and the way back must follow it there.
+    if matches!(name, "batch" | "run_script")
+        && a.get("dry_run").and_then(Value::as_bool) == Some(true)
+        && b.has_ui()
+        && !a.get("commands").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(changes_design))
+    {
+        let state = match b.batch_backend() {
+            Some(active) => active.design_state(),
+            None => b.design_state(),
+        };
+        if let Some(state) = state {
+            let target = if let Some(active) = b.batch_backend() { active } else { b };
+            let document = json!(state.document_id);
+            let mut scoped =
+                DocumentScopedBackend { inner: target, document: document.clone(), named: document, moved: false, beside: None, takes_back };
+            let mut result = call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+            scoped.say_design(&mut result, opts);
+            return with_lost_projection_hint(result);
+        }
     }
     // Steps after a new design are for that one, also where the call names none.
     if matches!(name, "batch" | "run_script") {
@@ -2780,6 +2805,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3217,6 +3243,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "quality",
                     "chord",
                     "lay_on_print_faces",
+                    "side_by_side",
                     "mesh_prefix",
                     "place_meshes",
                     "effort",
@@ -3823,6 +3850,9 @@ pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String
             | "diagnostics.crash_reports.clear"
             | "diagnostics.report_issue"
             | "diagnostics.crash_test"
+            | "weld.library.set"
+            | "weld.library.delete"
+            | "weld.library.import"
     );
     let writes_file = always_side_effect
         || solidcraft_engine::control_pending::command_effect(canonical, params.unwrap_or(&Value::Null)) == solidcraft_control::Effect::WritesFile

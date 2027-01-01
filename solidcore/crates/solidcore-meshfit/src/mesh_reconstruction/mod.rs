@@ -562,6 +562,10 @@ fn resolve_slivers(
         }
     }
     let mut ready: VecDeque<_> = slivers.iter().copied().collect();
+    // Kept triangles a sliver cancelled, taken out once the indices in `users` are done with.
+    let mut gone = Vec::new();
+    // The split points such a cancelled triangle had for a corner.
+    let mut cancelled_at = std::collections::BTreeSet::new();
     let mut waiting = BTreeMap::<(u32, u32), Vec<(u32, u32, u32, Option<[u32; 3]>)>>::new();
     while let Some((u, v, middle, source)) = ready.pop_front() {
         let Some(&[i]) = users.get(&edge(u, v)).map(Vec::as_slice) else {
@@ -586,6 +590,19 @@ fn resolve_slivers(
                 list.retain(|&j| j != i);
             }
         }
+        if z == middle {
+            // The triangle on the long side is the sliver's own three corners: the half an
+            // earlier split left of a neighbour, where the split point lies on two sides at
+            // once (a part smaller than the weld distance is across). Splitting it at its own
+            // corner would make two triangles of two corners each. The two run opposite ways
+            // over the same corners and bound nothing, so both go, as a fin does.
+            gone.push(i);
+            cancelled_at.insert(middle);
+            for side in [edge(x, y), edge(y, z), edge(z, x)] {
+                ready.extend(waiting.remove(&side).into_iter().flatten());
+            }
+            continue;
+        }
         let j = kept.len();
         let left = [x, middle, z];
         let right = [middle, y, z];
@@ -609,7 +626,44 @@ fn resolve_slivers(
         .filter_map(|(.., source)| source)
         .collect();
     restore_closing_needles(kept, &users, needles);
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        let mut index = 0;
+        kept.retain(|_| {
+            let stays = gone.binary_search(&index).is_err();
+            index += 1;
+            stays
+        });
+        remove_pairs_at(kept, &cancelled_at);
+    }
     Ok(())
+}
+
+/// Remove what a cancelled half leaves behind at its split point: the split's other half, lying
+/// back on the triangle behind it. The two are on the same three corners and bound nothing,
+/// whichever way each runs: a part this small need not be wound one way, and the winding is
+/// only made consistent after the weld. Taking out two triangles on the same corners changes
+/// the use of each of their sides by two, so a mesh that is closed without them was closed by
+/// the rest alone, and the closed-mesh check still refuses any other.
+fn remove_pairs_at(kept: &mut Vec<[u32; 3]>, points: &std::collections::BTreeSet<u32>) {
+    let mut on = BTreeMap::<[u32; 3], Vec<usize>>::new();
+    for (i, &triangle) in kept.iter().enumerate() {
+        if triangle.iter().any(|corner| points.contains(corner)) {
+            let mut corners = triangle;
+            corners.sort_unstable();
+            on.entry(corners).or_default().push(i);
+        }
+    }
+    let mut paired = vec![false; kept.len()];
+    for pair in on.values().flat_map(|list| list.as_chunks::<2>().0) {
+        for &i in pair {
+            if let Some(slot) = paired.get_mut(i) {
+                *slot = true;
+            }
+        }
+    }
+    let mut paired = paired.into_iter();
+    kept.retain(|_| !paired.next().unwrap_or(false));
 }
 
 /// Close the sides a strip of slivers leaves open. A strip says only in what order points lie on

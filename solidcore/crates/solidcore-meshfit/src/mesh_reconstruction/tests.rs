@@ -861,6 +861,78 @@ fn chained_collinear_slivers_are_resolved_in_either_order() {
     }
 }
 
+/// A 10 mm cube and, beside it, a speck as a decimated scan leaves them: a closed tetrahedron
+/// 0.12 mm long and 3.6e-6 mm across, whose corner `m` lies on its side `c`-`d` and within the
+/// weld distance of its side `c`-`a`. The mesh is 24.7 mm across, so corners weld within
+/// 2.47e-6 mm: `m` is 1.8e-6 mm off `c`-`a`, which makes `a m c` and `c m d` slivers, while `a`
+/// is 3.6e-6 mm off `c`-`d`, so `a c d` and `a d m` are kept. Both slivers have their long side
+/// on `a c d`. Whichever splits it first leaves a half on the other's three corners, which was
+/// then split at its own corner into triangles of two corners, and the cube was refused with
+/// "degenerate triangle". The speck bounds no volume: the cube converts as it does alone, and
+/// no triangle of the speck is left, with either kept triangle wound either way.
+#[test]
+fn a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order() {
+    let l = 0.1;
+    let (c, a, d, m) = (8, 9, 10, 11);
+    let mut positions: Vec<_> = [
+        [0., 0., 0.],
+        [10., 0., 0.],
+        [10., 10., 0.],
+        [0., 10., 0.],
+        [0., 0., 10.],
+        [10., 0., 10.],
+        [10., 10., 10.],
+        [0., 10., 10.],
+    ]
+    .map(|[x, y, z]| Vec3::new(x, y, z))
+    .into();
+    positions.extend([
+        Vec3::new(20., 0., 0.),
+        Vec3::new(20. + l, 3.6e-6, 0.),
+        Vec3::new(20. + 1.2 * l, 0., 0.),
+        Vec3::new(20. + 0.5 * l, 0., 0.),
+    ]);
+    let cube = [
+        [0, 2, 1],
+        [0, 3, 2],
+        [4, 5, 6],
+        [4, 6, 7],
+        [0, 1, 5],
+        [0, 5, 4],
+        [1, 2, 6],
+        [1, 6, 5],
+        [2, 3, 7],
+        [2, 7, 6],
+        [3, 0, 4],
+        [3, 4, 7],
+    ];
+    let (on_ca, on_cd) = ([a, m, c], [c, m, d]);
+    // A scan's speck is not always wound one way: either kept triangle may run backwards.
+    for kept in [
+        [[a, c, d], [a, d, m]],
+        [[a, c, d], [a, m, d]],
+        [[a, d, c], [a, d, m]],
+        [[a, d, c], [a, m, d]],
+    ] {
+        for slivers in [[on_ca, on_cd], [on_cd, on_ca]] {
+            let triangles: Vec<_> = cube.into_iter().chain(kept).chain(slivers).collect();
+            // Nothing of the speck is left for the later steps, whichever way it was wound.
+            let welded = weld(&positions, &triangles, 0.05).unwrap();
+            assert_eq!(
+                welded.triangles.len(),
+                12,
+                "kept {kept:?}, slivers {slivers:?}"
+            );
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &triangles, 0.05)
+                .unwrap_or_else(|e| panic!("kept {kept:?}, slivers {slivers:?}: {e:?}"));
+            assert_eq!(result.kind, ReconstructionKind::Analytic);
+            assert_eq!(result.body.face_list().len(), 6);
+            assert_volume(&mut k, &mut { result.body }, 1000., 1e-7);
+        }
+    }
+}
+
 /// A 30 x 20 x 10 mm box whose edge `y = 0, z = 10` is split at `top` by the top face and at
 /// `front` by the front face, the two joined by the zero-area triangles of `strip`, each given by
 /// the `x` of its corners along that edge.

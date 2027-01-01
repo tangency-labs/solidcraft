@@ -715,6 +715,7 @@ impl Document {
                     geometry(axis, depth + 1, targets);
                     geometry(point, depth + 1, targets);
                 }
+                PlaneRef::BestFit { points } => points.iter_mut().for_each(|g| geometry(g, depth + 1, targets)),
                 PlaneRef::ThreePoints { a, b, c } => {
                     geometry(a, depth + 1, targets);
                     geometry(b, depth + 1, targets);
@@ -2153,7 +2154,7 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
         PlaneRef::Midplane { a, b, .. }
         | PlaneRef::TwoEdges { a, b }
         | PlaneRef::AxisPoint { axis: a, point: b }
-        | PlaneRef::SquareToLine { line: a, point: b } => {
+        | PlaneRef::SquareToLine { line: a, point: b, .. } => {
             collect_geo_anchors(a, depth + 1, out);
             collect_geo_anchors(b, depth + 1, out);
         }
@@ -2161,6 +2162,7 @@ fn collect_plane_anchors<'a>(p: &'a PlaneRef, depth: usize, out: &mut Vec<&'a Fa
             collect_geo_anchors(plane, depth + 1, out);
             collect_geo_anchors(line, depth + 1, out);
         }
+        PlaneRef::BestFit { points } => points.iter().for_each(|g| collect_geo_anchors(g, depth + 1, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             collect_geo_anchors(a, depth + 1, out);
             collect_geo_anchors(b, depth + 1, out);
@@ -2217,7 +2219,7 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
         PlaneRef::Midplane { a, b, .. }
         | PlaneRef::TwoEdges { a, b }
         | PlaneRef::AxisPoint { axis: a, point: b }
-        | PlaneRef::SquareToLine { line: a, point: b } => {
+        | PlaneRef::SquareToLine { line: a, point: b, .. } => {
             collect_geo_anchors_mut(a, depth + 1, out);
             collect_geo_anchors_mut(b, depth + 1, out);
         }
@@ -2225,6 +2227,7 @@ fn collect_plane_anchors_mut<'a>(p: &'a mut PlaneRef, depth: usize, out: &mut Ve
             collect_geo_anchors_mut(plane, depth + 1, out);
             collect_geo_anchors_mut(line, depth + 1, out);
         }
+        PlaneRef::BestFit { points } => points.iter_mut().for_each(|g| collect_geo_anchors_mut(g, depth + 1, out)),
         PlaneRef::ThreePoints { a, b, c } => {
             collect_geo_anchors_mut(a, depth + 1, out);
             collect_geo_anchors_mut(b, depth + 1, out);
