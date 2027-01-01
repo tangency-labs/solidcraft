@@ -1921,6 +1921,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.boundary", "Select Boundary"));
         let on_mesh = |s: &Sel| matches!(s, Sel::Face { body, .. } if crate::open_meshing::session_world(&app.session).body(body).is_some_and(|b| b.body.is_mesh()));
         v.push(cmd(app, "select.same_surface", "Select Same Surface Type").on(!sel.iter().any(on_mesh)));
+        v.push(cmd(app, "select.tangent_faces", "Select Tangent Faces"));
+        v.push(cmd(app, "select.region", "Select Region"));
         v.push(cmd(app, "inspect.measure", "Measure"));
         // What cannot act on these faces is left out; Repeat stays, greyed (#28162).
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
@@ -5574,6 +5576,31 @@ mod tests {
         let faces: Vec<usize> =
             h.app.session.selection.iter().filter_map(|s| if let Sel::Face { index, .. } = s { Some(*index) } else { None }).collect();
         assert_eq!(faces, [1, 2, 3, 4, 5]);
+    }
+
+    /// #18097: the Select submenu of a face has Tangent Faces and Region beside Select Boundary, and
+    /// the menu has no row for them outside it. Tangent Faces on one wall of a block with a rounded
+    /// upright edge selects that wall, the round and the next wall.
+    #[test]
+    fn the_face_menu_selects_tangent_faces() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"A"})).unwrap();
+        h.app.run("solid.fillet", json!({"edges":[[0,0,5]],"radius":2})).unwrap();
+        h.app.run("select.set", json!({"items":[{"type":"face","body":"A","point":[6,0,5]}]})).unwrap();
+        let menu = shown(&h.app, &Target::Viewport);
+        assert!(!menu.iter().any(|i| i.id.starts_with("select.")), "only in the submenu");
+        let select = menu.iter().find(|i| i.id == "ui.menu.select").expect("a face offers Select");
+        let rows: Vec<_> = select.children.iter().map(|i| (i.id.as_str(), i.label.to_string(), i.enabled)).collect();
+        let at = rows.iter().position(|row| row.0 == "select.boundary").expect("Select Boundary");
+        let row = |id: &'static str, label: &str| (id, label.to_string(), true);
+        assert_eq!(
+            rows[at..at + 3],
+            [row("select.boundary", "Select Boundary"), row("select.tangent_faces", "Select Tangent Faces"), row("select.region", "Select Region")]
+        );
+        let item = select.children.iter().find(|i| i.id == "select.tangent_faces").expect("Select Tangent Faces");
+        run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+        let faces = h.app.session.selection.iter().filter(|s| matches!(s, Sel::Face { body, .. } if body == "A")).count();
+        assert_eq!((faces, h.app.session.selection.len()), (3, 3));
     }
 
     /// #20660: a point's distance from a construction line offers Toggle Radius / Diameter; the
