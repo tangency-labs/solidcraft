@@ -7054,6 +7054,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
         Purpose::Plane => Some(selection::PLANE_PICKS),
         Purpose::Point => Some(selection::POINT_PICKS),
         Purpose::Frame => Some(selection::FRAME_PICKS),
+        Purpose::PlaneOrCylinder => Some(selection::PLANES | selection::FACES),
     };
     let h = fixture();
     let mut fields: Vec<(String, SelInput)> = Vec::new();
@@ -7115,7 +7116,6 @@ fn fields_of_one_purpose_take_the_same_picks() {
             "construct.plane.midplane: Second plane",
             "construct.plane.offset: Plane",
             "construct.plane.perpendicular: Plane",
-            "construct.plane.tangent: Reference plane",
             "construct.point.edge_plane: Plane",
             "construct.point.three_planes: First plane",
             "construct.point.three_planes: Second plane",

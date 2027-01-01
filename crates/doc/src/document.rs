@@ -137,6 +137,16 @@ pub struct PlaneTrimPiece {
     pub at: Option<Position>,
 }
 
+/// Which of the up to four planes that touch two cylinders a [`PlaneRef::Tangent`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TangentSides {
+    /// It runs between the cylinders, not with both on one side of it.
+    pub between: bool,
+    /// It touches the first cylinder on the left of the way to the second, seen along the first
+    /// one's axis.
+    pub left: bool,
+}
+
 /// Where a sketch lies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -258,6 +268,10 @@ pub enum PlaneRef {
         angle: Option<Expr>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         point: Option<Box<GeoRef>>,
+        /// With a second cylinder as the `reference`: which of the planes that touch both it is
+        /// (#12563). None: the one nearest the two picks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sides: Option<TangentSides>,
     },
     /// Square to an edge or sketch curve, a fraction `t` (expression, 0…1) of the way along it.
     /// With `chain`, an edge brings the edges that continue it tangentially and `t` runs along
@@ -8253,7 +8267,9 @@ pub struct Feature {
     /// finds the piece where no piece has the face the cut made any more (its outline drawn anew).
     /// A Split Body made since #39553 records its piece too, its largest the first time: the place of
     /// the piece among those the tool gives (`piece:1`), or a face name the body had that only that
-    /// piece holds (`lineage::kept_split_piece`). A whole solid as the tool goes before it: its inside keeps the
+    /// piece holds (`lineage::kept_split_piece`). Where a plane trim cuts, the piece's side of each plane, which
+    /// way each looked then and, of several pieces on those sides, the faces only it has follow that entry, and
+    /// only a piece on those sides has the name while there is one (#45528). A whole solid as the tool goes before the record: its inside keeps the
     /// name. A split by planes whose piece is picked by a point (`keep_name_at`, or the `at` of the one piece it
     /// keeps) records the piece at the point when it was picked (#45358, `lineage::split_pick`): `[id, "picked"]`,
     /// its side of the planes, which way each plane looked then, and of several pieces on that side the faces only
@@ -8434,6 +8450,9 @@ pub struct Feature {
     /// doesn't know it changed them ([`Feature::as_saved`]). The list is empty otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_by_open: Option<Vec<BodyName>>,
+    /// Source rows of an embedded scan mesh. Undo snapshots share the row lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_mesh_source: Option<std::sync::Arc<crate::scan_mesh::ScanMeshSource>>,
     #[serde(flatten)]
     pub kind: FeatureKind,
 }
@@ -12288,6 +12307,7 @@ impl Document {
             split_names: Vec::new(),
             profile_frame: None,
             added_by_open: None,
+            scan_mesh_source: None,
             kind,
         };
         self.place_feature(f);

@@ -2431,8 +2431,36 @@ fn nearest_on_edge(
     p: Vec3,
     guess: f64,
 ) -> Result<Option<f64>> {
+    let away = |t: f64| -> Result<f64> {
+        let e = curve.evaluate_point(k, t)? - p;
+        Ok(e.dot(e))
+    };
     // (max then min: no panic on an inverted or NaN range)
-    let mut t = guess.max(t0).min(t1);
+    let seed = guess.max(t0).min(t1);
+    let found = descend_on_edge(k, curve, (t0, t1), p, seed, None)?;
+    match found {
+        // Where the curve's speed changes much from one span to the next (one span a
+        // thousandth of its neighbour's length, each as long in the parameter), a full step
+        // from the slow one runs to the edge's far end and stays: farther from `p` than the
+        // seed. The strip then folds over itself there, and its volume is wrong. Solved again
+        // with every step kept only as long as it comes nearer.
+        Some(t) if away(t)? > away(seed)? => {
+            descend_on_edge(k, curve, (t0, t1), p, seed, Some(&away))
+        }
+        found => Ok(found),
+    }
+}
+
+/// [`nearest_on_edge`]'s steps from `t`: full ones, or, with `away` (how far a parameter's
+/// point is from `p`, squared), each halved until it comes no farther.
+fn descend_on_edge(
+    k: &Kernel,
+    curve: &Curve,
+    (t0, t1): (f64, f64),
+    p: Vec3,
+    mut t: f64,
+    away: Option<&dyn Fn(f64) -> Result<f64>>,
+) -> Result<Option<f64>> {
     for _ in 0..64 {
         let e = curve.evaluate(k, t, 1, true, false)?;
         let (Some(&ep), Some(&d1)) = (e.first(), e.get(1)) else {
@@ -2444,7 +2472,16 @@ fn nearest_on_edge(
         if !(df > 0.0 && df.is_finite() && f.is_finite()) {
             return Ok(None);
         }
-        let next = (t - f / df).max(t0).min(t1);
+        let mut next = (t - f / df).max(t0).min(t1);
+        if let Some(away) = away {
+            let here = (ep - p).dot(ep - p);
+            for _ in 0..64 {
+                if away(next)? <= here {
+                    break;
+                }
+                next = 0.5 * (t + next);
+            }
+        }
         let step = (next - t).abs();
         t = next;
         if step <= 1e-15 * (1.0 + t.abs()) {
@@ -4924,6 +4961,47 @@ fn faces_area_about(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The nearest point to one 0.01 along a U-shaped edge, its first span 0.001 long and its
+    /// second 0.999, from the middle of the first. A full step from there is 9.5 spans long and
+    /// ends at the U's other end, a millimeter away, where the edge leads away from the point on
+    /// both sides. On the second span, `x = 0.001 + 0.999 (t - 1)`, so the nearest is at
+    /// `t = 1 + 0.009 / 0.999`. A point on the first span is found as before.
+    #[test]
+    fn the_nearest_point_is_not_sought_past_a_short_span() {
+        use crate::nurbs::b_spline_curve::p1::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let points = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(0.001, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(1.0, 1.0, 0.0),
+            Point3::new(0.0, 1.0, 0.0),
+        ];
+        let edge = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 1,
+                control_points: &points,
+                form: BSplineCurveForm::default(),
+                knot_multiplicities: &[2, 1, 1, 1, 2],
+                knots: &[0.0, 1.0, 2.0, 3.0, 4.0],
+                knot_type: KnotType::default(),
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        for (x, want) in [(0.01, 1.0 + 0.009 / 0.999), (0.0003, 0.3)] {
+            let p = Vec3::new(x, 0.0, 0.0);
+            let t = nearest_on_edge(&k, &edge, 0.0, 4.0, p, 0.5)
+                .unwrap()
+                .unwrap();
+            assert!((t - want).abs() < 1e-9, "{x}: {t}, not {want}");
+        }
+    }
 
     /// The 15-point Gauss-Kronrod rule integrates `x^n` on `[-1, 1]` exactly up to degree 22
     /// and its embedded 7-point Gauss rule up to degree 13; and the 7-point rule's to 10 and 5.

@@ -2393,7 +2393,7 @@ fn resolvable(curve: BCurve) -> R<BCurve> {
     let n = points.len();
     let Some(degree) = knots.len().checked_sub(n + 1) else { return Ok(curve) };
     let p = degree as f64;
-    // The rational bound's factor `D_i / min w` over the points `i + 1 − p ..= i + p` (weights
+    // The rational bound's `D_i` and `min w` over the points `i + 1 − p ..= i + p` (weights
     // are positive, `check_values`).
     let spread = |h: &[[f64; 4]], i: usize| -> Option<(f64, f64)> {
         let (from, to) = ((i + 1).saturating_sub(degree), (i + degree).min(n.saturating_sub(1)));

@@ -6005,6 +6005,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved shells must rebuild once: disconnected walls now become separate bodies.
         "shell-separated-bodies-30444".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Rib { normal: false, growth: None, .. }) {
+        // Saved ribs in the sketch plane that stand with one face against a face of the part could
+        // stop half their thickness from their line: they rebuild once.
+        "rib-against-a-face".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Rib { .. }) {
         // Saved ribs predating an end that follows a slanted wall (#31260) rebuild once, so a
         // design that comes out differently says so.
@@ -7588,6 +7593,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         added_by_open,
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         plate_face_history,
         network_face_history,
         geometry_face_names,
@@ -7707,6 +7713,8 @@ fn feature_json(f: &Feature, steps: &ImportDigests) -> String {
     };
     if matches!(&f.kind, FeatureKind::MeshImport { .. }) {
         let mut g = f.clone();
+        // The saved source rows describe the mesh but do not build it.
+        g.scan_mesh_source = None;
         let mut digests = Vec::new();
         if let FeatureKind::MeshImport { meshes, .. } = &mut g.kind {
             for (index, mesh) in meshes.iter_mut().enumerate() {
@@ -51749,8 +51757,8 @@ fn put_name_keeping_piece_first(
     let (at, record) = if let Some(point) = point {
         crate::lineage::split_pick(parts, cut, source, st, f, |among| named_split_piece(parts, among, point.0))?
     } else {
-        let Some((at, record)) = crate::lineage::kept_split_piece(parts, source, st, f) else { return Ok(0) };
-        (at, Some(vec![record]))
+        let Some((at, record)) = crate::lineage::kept_split_piece(parts, cut, source, st, f) else { return Ok(0) };
+        (at, Some(record))
     };
     if let Some(ordered) = parts.get_mut(..=at) {
         ordered.rotate_right(1);

@@ -40,6 +40,70 @@ pub struct ScanMesh {
     pub duplicates: Vec<u32>,
 }
 
+/// A scan indexed by its used vertices, for storing or exporting an open mesh.
+#[derive(Debug, Default)]
+pub struct IndexedScan {
+    /// Original row of each vertex, in order of first use.
+    pub vertex_rows: Vec<u32>,
+    /// Three vertex indices per face in patch order, with the original winding.
+    pub indices: Vec<u32>,
+    /// Upper median of the shortest incident edge at each used vertex, in mm.
+    pub spacing: Option<f64>,
+}
+
+impl Patch {
+    /// Number of faces this patch contributes to the indexed mesh.
+    pub fn triangle_count(&self) -> usize {
+        self.triangles.len()
+    }
+}
+
+impl ScanMesh {
+    /// Index the retained faces against their original samples without welding
+    /// close points or carrying unused points into the bounds of the mesh.
+    ///
+    /// # Errors
+    /// Cancelled, an oversized scan or a face that names a missing sample.
+    pub fn indexed(&self, k: &Kernel, points: &[Vec3]) -> Result<IndexedScan> {
+        k.check_cancelled(OP)?;
+        if points.len() > MAX_SAMPLES {
+            return Err(invalid("too many scan samples"));
+        }
+        let mut indexed = IndexedScan::default();
+        let mut vertices = vec![None; points.len()];
+        let mut nearest = vec![f64::INFINITY; points.len()];
+        for &[a, b, c] in self.patches.iter().flat_map(|p| &p.triangles) {
+            k.check_cancelled(OP)?;
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let length = point(points, u)?.distance(point(points, v)?);
+                for end in [u, v] {
+                    let distance = nearest
+                        .get_mut(end as usize)
+                        .ok_or_else(|| invalid("missing scan row"))?;
+                    *distance = distance.min(length);
+                }
+                let slot = vertices
+                    .get_mut(u as usize)
+                    .ok_or_else(|| invalid("missing scan row"))?;
+                let vertex = *slot.get_or_insert_with(|| {
+                    // There is at most one vertex per row, bounded by MAX_SAMPLES.
+                    let vertex = indexed.vertex_rows.len() as u32;
+                    indexed.vertex_rows.push(u);
+                    vertex
+                });
+                indexed.indices.push(vertex);
+            }
+        }
+        nearest.retain(|d| d.is_finite());
+        if !nearest.is_empty() {
+            let middle = nearest.len() / 2;
+            indexed.spacing = Some(*nearest.select_nth_unstable_by(middle, f64::total_cmp).1);
+        }
+        k.check_cancelled(OP)?;
+        Ok(indexed)
+    }
+}
+
 /// Why this scan could not be meshed.
 #[derive(Debug)]
 pub enum ScanMeshError {
@@ -357,6 +421,29 @@ mod tests {
             assert_eq!(patch.boundaries.len(), 1);
             assert_eq!(patch.boundaries[0].len(), 16);
         }
+    }
+
+    #[test]
+    fn indexing_keeps_winding_and_omits_unused_rows() {
+        let k = Kernel::default();
+        let mut points = tiles();
+        points.push(points[0]);
+        points.push(Vec3::new(100., 100., 10.));
+        let mesh = mesh_heights(&k, &points, Vec3::Z, 1.5).unwrap();
+        let indexed = mesh.indexed(&k, &points).unwrap();
+        assert_eq!(indexed.vertex_rows.len(), 50);
+        assert_eq!(indexed.indices.len(), 64 * 3);
+        assert_eq!(indexed.spacing, Some(1.));
+        let rows = indexed
+            .indices
+            .iter()
+            .map(|&i| indexed.vertex_rows[i as usize]);
+        assert!(
+            rows.eq(mesh
+                .patches
+                .iter()
+                .flat_map(|p| p.triangles.iter().flatten().copied()))
+        );
     }
 
     #[test]
