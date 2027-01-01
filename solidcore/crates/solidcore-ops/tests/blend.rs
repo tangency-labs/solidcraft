@@ -60865,10 +60865,10 @@ fn window_lips_round_together_whichever_of_them_roll_over_a_seam() {
 /// * The right ball's centre C = (27,c), c = 15 - sqrt(140), is 12 from the
 ///   old centre O = (25,15). Internal tangency puts the contact at
 ///   O + (15/12)(C-O) = (27.5,15 - 1.25 sqrt(140)).
-///   F_R(u) = (u sqrt(R^2-u^2) + R^2 asin(u/R))/2 integrates a semicircle.
+///   `F_R(u) = (u sqrt(R^2-u^2) + R^2 asin(u/R))/2` integrates a semicircle.
 ///   Integrating the new lower arc above y=0 on [24,25], then above the old
 ///   lower arc on [25,27.5], gives area
-///   3.5c - F_3(0.5) + F_3(-3) - 15*2.5 + F_15(2.5).
+///   `3.5c - F_3(0.5) + F_3(-3) - 15*2.5 + F_15(2.5)`.
 /// The bands occupy [5,8] and [24,27.5], so their removals add. Reflection
 /// x -> 40-x preserves volume. Without R15, or below the 1 mm strip width,
 /// both sides remove ordinary quarter-square spandrels.
@@ -60952,14 +60952,14 @@ fn separated_window_lips_round_together_across_a_tangent_seam() {
 
 /// Two windows, and a strip of 3.0314 mm beside the far one, narrower than the R3.6637 round on
 /// its edge: that round's contact lies past the block's sharp corner, so it ends in the corner.
-/// With F_R(u) = (u sqrt(R^2 - u^2) + R^2 asin(u/R))/2 the integral of a semicircle:
+/// With `F_R(u) = (u sqrt(R^2 - u^2) + R^2 asin(u/R))/2` the integral of a semicircle:
 /// * Far edge, x = s = 3.0314: the ball's centre is s - r along x, and sqrt(r^2 - (s - r)^2) deep
 ///   for the arc to pass through the corner. The area is s times that depth less
-///   F_r(r) - F_r(r - s). Carried on past the corner with its centre r deep it would be larger.
+///   `F_r(r) - F_r(r - s)`. Carried on past the corner with its centre r deep it would be larger.
 /// * Near edge, x = a = 18.0443, beside the older round of R = 10.7517 about (30 - R, R): the
 ///   centre is (a + r, c), c = R - sqrt((R - r)^2 - (a + r - 30 + R)^2), and the two circles
-///   touch at x = t. The area is c (t - a) - F_r(t - a - r) + F_r(-r), less the older round's
-///   R (t - 30 + R) - F_R(t - 30 + R).
+///   touch at x = t. The area is `c (t - a) - F_r(t - a - r) + F_r(-r)`, less the older round's
+///   `R (t - 30 + R) - F_R(t - 30 + R)`.
 ///
 /// Over 25.053 - 6.2632 mm these are 50.7763 and 81.3448, 132.1211 mm3 together (135.2525 with the
 /// far round carried on). In one pick the pair is refused; it never removes another amount.
