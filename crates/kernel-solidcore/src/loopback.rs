@@ -484,6 +484,16 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::patch_edges(Self::own(body)?, at))
     }
 
+    fn patch_edges_with(
+        &self,
+        body: &dyn HeldBody,
+        at: &[solidcore_record::Vec3],
+        spec: &crate::PatchSpec,
+    ) -> Option<Result<(Arc<dyn HeldBody>, crate::PatchReport), BackendError>> {
+        let made = crate::patch_edges_report(Self::own(body)?, at, spec);
+        Some(made.map(|(patch, report)| (Self::hold_made(patch), report)).map_err(BackendError::from))
+    }
+
     fn remove_faces(&self, body: &dyn HeldBody, faces: &[u64]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         let faces = Self::indices(faces)?;
         Self::held(crate::remove_faces(Self::own(body)?, &faces))

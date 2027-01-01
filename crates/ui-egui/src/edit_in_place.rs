@@ -789,7 +789,7 @@ pub(crate) fn refresh(app: &mut SolveApp) {
         let _ = tx.send(r);
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if std::thread::Builder::new().name("edit-in-place-links".into()).spawn(run).is_err() {
+    if solidcraft_engine::kernel::kernel_thread("edit-in-place-links").spawn(run).is_err() {
         app.set_status(tr!("ui.edit_in_place_refresh_stopped").to_string(), true);
         return;
     }

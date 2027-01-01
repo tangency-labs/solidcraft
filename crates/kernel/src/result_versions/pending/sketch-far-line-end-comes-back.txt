@@ -1,1 +1,0 @@
-sketch: a refused dimension change is solved once more with a far line end placed where the lines cross (#29608)
