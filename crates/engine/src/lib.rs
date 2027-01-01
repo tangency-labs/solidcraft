@@ -297,14 +297,15 @@ impl EngineError {
         }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
-    /// the backend reported one (#10849).
+    /// the backend reported one (#10849). None where the refusal only names a size at which the
+    /// blend stays on its faces: larger ones may build (#36093 review).
     pub fn largest_fit(&self) -> Option<solidcraft_kernel::BlendFit> {
         let text = match self {
             EngineError::Feature(f) => f.error.as_str(),
             EngineError::Other(s) => s.as_str(),
             _ => return None,
         };
-        solidcraft_kernel::named_blend_fit(text)
+        solidcraft_kernel::largest_blend_fit(text)
     }
 }
 
