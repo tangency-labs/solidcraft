@@ -3524,6 +3524,28 @@ pub(crate) fn all_bodies_touched(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
+// For a few bodies, even on a long timeline, direct searches cost less than a feature map.
+const INDEXED_SCOPE_BODIES: usize = 32;
+
+/// The last automatic target list. A selection or camera movement can advance the
+/// revision without changing this list. Weak references identify the design and model
+/// without keeping either alive, as in the placement visibility cache.
+pub(crate) struct ShownScope {
+    doc: std::sync::Weak<solidcraft_doc::Document>,
+    model: std::sync::Weak<solidcraft_doc::ModelState>,
+    active: u64,
+    operation: Operation,
+    bodies: Vec<String>,
+    paths: Vec<Vec<u64>>,
+    folders: Vec<String>,
+    targets: Option<Vec<String>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SCOPE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The bodies a Join, Cut or Intersect that names none may change, less the hidden ones, when
 /// some of them are hidden: stored as the feature's `targets`, so a hidden body is left alone
 /// (#3961, #6901) and showing it again later doesn't change the model. None when every one is
@@ -3535,12 +3557,51 @@ pub fn shown_scope(s: &Session) -> Option<Vec<String>> {
 
 /// The shown targets for an operation before an automatic selection is stored by name.
 pub fn shown_scope_for(s: &Session, operation: Operation) -> Option<Vec<String>> {
-    let st = s.model.state();
-    let scope = active_scope(s, &st);
-    if scope.iter().all(|b| s.body_visible(&b.name)) {
+    use std::sync::Arc;
+
+    // When every body is shown, no choice of active component can narrow the list by visibility.
+    if s.shows_every_body() {
         return None;
     }
-    Some(shown_targets(s, scope, operation))
+    let st = s.model.state();
+    // Inside a sketch the marker can hide a body removed later. Keep using the live
+    // visibility test there. For small parts a lookup takes less work than keeping a copy.
+    let reuse = s.active_sketch.is_none() && st.bodies.len() >= INDEXED_SCOPE_BODIES;
+    let v = &s.visibility;
+    if reuse
+        && let Ok(cache) = s.shown_scope_cache.lock()
+        && let Some(c) = cache.as_deref()
+        && std::ptr::eq(c.doc.as_ptr(), Arc::as_ptr(&s.doc))
+        && std::ptr::eq(c.model.as_ptr(), Arc::as_ptr(&st))
+        && c.active == s.active_component
+        && c.operation == operation
+        && c.bodies == v.hidden_bodies
+        && c.paths == v.hidden_occurrences
+        && c.folders == v.hidden_folders
+    {
+        return c.targets.clone();
+    }
+
+    #[cfg(test)]
+    SCOPE_SEARCHES.with(|n| n.set(n.get() + 1));
+    if reuse {
+        s.check_body_visibility_index();
+    }
+    let scope = active_scope(s, &st);
+    let targets = scope.iter().any(|b| !s.body_visible(&b.name)).then(|| shown_targets(s, scope, operation));
+    if reuse && let Ok(mut cache) = s.shown_scope_cache.lock() {
+        *cache = Some(Box::new(ShownScope {
+            doc: Arc::downgrade(&s.doc),
+            model: Arc::downgrade(&st),
+            active: s.active_component,
+            operation,
+            bodies: v.hidden_bodies.clone(),
+            paths: v.hidden_occurrences.clone(),
+            folders: v.hidden_folders.clone(),
+            targets: targets.clone(),
+        }));
+    }
+    targets
 }
 
 fn shown_targets(s: &Session, mut bodies: Vec<&solidcraft_doc::ModelBody>, operation: Operation) -> Vec<String> {
@@ -3564,23 +3625,28 @@ fn shown_solid(s: &Session, b: &solidcraft_doc::ModelBody) -> bool {
 /// part where it is shown (#3223).
 fn active_scope<'a>(s: &Session, st: &'a solidcraft_doc::ModelState) -> Vec<&'a solidcraft_doc::ModelBody> {
     let active = s.active_component;
-    // A component's envelope stands in for its parts in checks only: it is never worked on.
-    let own: Vec<_> = st.bodies.iter().filter(|b| !b.envelope && s.doc.model_body_component(b) == active).collect();
+    // Extrude asks every frame. Both passes use the same owners in model order.
+    let owners = if st.bodies.len() < INDEXED_SCOPE_BODIES {
+        st.bodies.iter().map(|b| s.doc.model_body_component(b)).collect()
+    } else {
+        s.doc.model_body_components(st)
+    };
+    // An envelope stands in for its parts in checks only. It is never a target.
+    let bodies = st.bodies.iter().zip(owners.iter().copied()).filter(|(b, _)| !b.envelope);
+    let own: Vec<_> = bodies.clone().filter_map(|(b, owner)| (owner == active).then_some(b)).collect();
     if !own.is_empty() {
         return own;
     }
     let Some(into_active) = solidcraft_doc::mat_inverse(&s.doc.component_transform(active)) else { return own };
-    st.bodies
-        .iter()
-        .filter(|b| {
-            let comp = s.doc.model_body_component(b);
-            if b.envelope || !s.doc.component_within(comp, active) {
-                return false;
-            }
-            let frame = s.doc.component_transform(comp);
-            let world = s.doc.model_body_offset(b).map_or(frame, |offset| solidcraft_doc::mat_mul(&frame, offset));
+    // Two bodies in one part share its placement but may have different offsets.
+    let mut frames = std::collections::HashMap::new();
+    bodies
+        .filter_map(|(b, comp)| {
+            let frame = frames.entry(comp).or_insert_with(|| s.doc.component_within(comp, active).then(|| s.doc.component_transform(comp)));
+            let frame = frame.as_ref()?;
+            let world = s.doc.model_body_offset(b).map_or(*frame, |offset| solidcraft_doc::mat_mul(frame, offset));
             let rel = solidcraft_doc::mat_mul(&into_active, &world);
-            rel.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9)
+            rel.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9).then_some(b)
         })
         .collect()
 }
