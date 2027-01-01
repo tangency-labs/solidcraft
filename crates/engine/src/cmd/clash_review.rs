@@ -392,7 +392,7 @@ fn settings(s: &Session, p: &Value) -> ClashCheck {
 /// Runs the check `p` asks for and compares it with the saved one.
 fn compare(s: &Session, p: &Value, cmd: &str) -> Result<Compared> {
     // As the check places them: a finding saves where its bodies stand.
-    let st = s.assembled(s.world_state()?);
+    let st = s.world_to_check()?;
     let bodies = Bodies::new(s, &st);
     let saved = SavedFindings::new(&bodies, &s.doc.assembly.clash_review.findings);
     // The saved pairs that are still there, for what the check says of those it does not find.

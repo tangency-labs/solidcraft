@@ -321,7 +321,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let ignore_engaged = super::thread_engagement::ignore_requested(p, cmd)?;
     let from_drill = super::thread_engagement::from_drill_requested(p, cmd)?;
     // Where the design has its parts, also while an exploded view shows them apart.
-    let st = s.assembled(s.world_state()?);
+    let st = s.world_to_check()?;
     // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
     // body was never checked and the answer read as no interference (#9740).
     if let Some(n) = want.iter().chain(against.iter().flatten()).find(|n| st.body(n).is_none()) {

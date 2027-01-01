@@ -1161,6 +1161,32 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
+/// The overlap and clearance checks measure a previewed step also while a view shows its part apart:
+/// B, 10 mm wide like A, ends 5 mm inside A at the last step and 2.5 mm from it halfway, and the view
+/// that shows it 50 mm up changes neither.
+#[test]
+fn a_previewed_step_is_checked_without_an_exploded_views_shift() {
+    for apart in [false, true] {
+        let mut s = rail();
+        run(&mut s, "motion.study", json!({"name": "Push", "steps": 100, "keys": [{"joint": "Rail", "points": [[0, 10], [100, -5]]}]}));
+        run(&mut s, "explode.create", json!({"name": "Apart", "moves": [{"occurrence": "B", "translate": [0, 0, 50]}]}));
+        if apart {
+            run(&mut s, "explode.show", json!({"view": "Apart"}));
+        }
+        assert_eq!(s.shown_apart(), apart);
+        run(&mut s, "motion.play", json!({"study": "Push", "step": 50, "preview": true}));
+        let i = run(&mut s, "inspect.interference", json!({}));
+        assert_eq!(i["count"], 0, "view shown: {apart}, {i}");
+        let c = run(&mut s, "inspect.clearance", json!({"clearance": 3}));
+        let gap = c["near"][0]["distance_mm"].as_f64().unwrap_or(f64::NAN);
+        assert!((gap - 2.5).abs() < 1e-6, "view shown: {apart}, {c}");
+        run(&mut s, "motion.play", json!({"study": "Push", "step": 100, "preview": true}));
+        let i = run(&mut s, "inspect.interference", json!({}));
+        let volume = i["interferences"][0]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((volume - 500.0).abs() < 1e-6, "view shown: {apart}, {i}");
+    }
+}
+
 /// A study keying a suppressed joint moves nothing there, and leaves the joint as it was: its
 /// value and the expression it follows. Playing it stored the keyed value, so the part jumped to
 /// it when the joint was unsuppressed, as a drive of a suppressed joint once did (#9742).
