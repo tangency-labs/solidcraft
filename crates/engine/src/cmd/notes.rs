@@ -1,8 +1,9 @@
 //! Note commands (#1631): personal notes anchored to points in model space, saved with the
 //! design and drawn in the viewport as screen-facing callouts. `note.add` anchors a note,
-//! `note.update` edits its text, anchor, color, or hidden flag, `note.delete` removes it, and
-//! `note.list` reads them back. Everything lives in the document, so notes are saved and
-//! undone like any other design change.
+//! `note.update` edits its text, anchor, color, or its hidden or requirement flag, `note.delete` removes
+//! it, and `note.list` reads them back. Everything lives in the document, so notes are saved and
+//! undone like any other design change. A note with `requirement` set is an instruction for whoever
+//! makes the part (#36559); without it, a note is personal.
 
 use serde_json::{Value, json};
 
@@ -30,12 +31,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("drawing_note")
         .contract(&ADD)
         .output(output_schema_for::<NoteId>)
-        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
+        .params("anchor?: [x,y,z] (the point in model space, mm; without it, where the selection points, or the origin); text: the note (may span lines); hidden?: bool (saved but not drawn); requirement?: bool (part of the requirements: an instruction for whoever makes the part; default false, a personal note); color?: red, orange, yellow, green, blue or purple (the callout's fill; default: none); plane?: an annotation plane's id (the note lies on it: listed under it, hidden with it, removed with it); component?: id (default: the plane's, else 0, the root) → note: id"),
     CommandSpec::new("note.update", "Edit Note", crate::checked!("note.update", note_update)).begins_edit_when(crate::edit_start::changes_editor_fields)
         .icon("edit")
         .contract(&UPDATE)
         .output(output_schema_for::<NoteId>)
-        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide); color?: red, orange, yellow, green, blue, purple, or default (no color) → note: id"),
+        .params("note: id; text?: the new text; anchor?: [x,y,z] (move the anchor); hidden?: bool (show or hide); requirement?: bool (part of the requirements, or a personal note again); color?: red, orange, yellow, green, blue, purple, or default (no color) → note: id"),
     CommandSpec::new("note.delete", "Delete Note", crate::checked!("note.delete", note_delete))
         .icon("delete")
         .contract(&DELETE)
@@ -48,7 +49,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .doc_only()
-        .params("→ notes: [{id, anchor: [x,y,z], text, hidden, component, plane?, color?}] in creation order"),
+        .params("requirement?: bool (true: only the notes that are part of the requirements; false: only the personal ones; default: all) → notes: [{id, anchor: [x,y,z], text, hidden, component, plane?, requirement, color?}] in creation order"),
 ];
 
 fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -89,7 +90,8 @@ fn note_add(s: &mut Session, p: &Value) -> Result<Value> {
     let color = color(CMD, p)?.flatten();
     let id = s.doc_mut().new_object_id()?;
     let hidden = bool_(p, "hidden").unwrap_or(false);
-    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, color });
+    let requirement = bool_(p, "requirement").unwrap_or(false);
+    s.doc_mut().notes.push(Note { id, anchor, text: text.to_string(), hidden, component, plane, color, requirement });
     Ok(json!({ "note": id }))
 }
 
@@ -126,9 +128,10 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         None => None,
     };
     let hidden = bool_(p, "hidden");
+    let requirement = bool_(p, "requirement");
     let color = color(CMD, p)?;
-    if text.is_none() && anchor.is_none() && hidden.is_none() && color.is_none() {
-        return Err(bad(CMD, "give at least one of `text`, `anchor`, `hidden`, `color`"));
+    if text.is_none() && anchor.is_none() && hidden.is_none() && color.is_none() && requirement.is_none() {
+        return Err(bad(CMD, "give at least one of `text`, `anchor`, `hidden`, `color`, `requirement`"));
     }
     let id = {
         let n = &mut s.doc_mut().notes[i];
@@ -140,6 +143,9 @@ fn note_update(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(h) = hidden {
             n.hidden = h;
+        }
+        if let Some(r) = requirement {
+            n.requirement = r;
         }
         if let Some(c) = color {
             n.color = c;
@@ -155,11 +161,13 @@ fn note_delete(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "deleted": n.id }))
 }
 
-fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
+fn note_list(s: &mut Session, p: &Value) -> Result<Value> {
+    let requirement = bool_(p, "requirement");
     let notes: Vec<NoteItem> = s
         .doc
         .notes
         .iter()
+        .filter(|n| requirement.is_none_or(|r| n.requirement == r))
         .map(|n| NoteItem {
             id: n.id,
             anchor: [n.anchor.x, n.anchor.y, n.anchor.z],
@@ -167,6 +175,7 @@ fn note_list(s: &mut Session, _p: &Value) -> Result<Value> {
             hidden: n.hidden,
             component: n.component,
             plane: n.plane,
+            requirement: n.requirement,
             color: n.color.map(NoteColor::name),
         })
         .collect();

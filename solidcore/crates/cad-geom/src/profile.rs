@@ -1238,6 +1238,9 @@ pub trait Loop2Geom {
     fn inradius(&self, tol: f64) -> f64;
     /// Signed area: positive when counter-clockwise.
     fn signed_area(&self) -> f64;
+    /// How wide what the loop bounds is on average: twice its area over the length round it, which
+    /// for a long thin loop is the area over the length of one side. 0 for a loop of no length.
+    fn mean_width(&self) -> f64;
     /// The same loop run the other way round.
     fn reversed(&self) -> Loop2;
     /// Whether the loop runs counter-clockwise ([`Loop2::ccw`] keeps it as it is).
@@ -1272,6 +1275,13 @@ impl Loop2Geom for Loop2 {
             .iter()
             .map(|s| s.mapped(|p| p - o, ArcMap::turn(0.0, false)).area_term())
             .sum()
+    }
+    fn mean_width(&self) -> f64 {
+        let around: f64 = self.segs.iter().map(Seg2::length).sum();
+        if around == 0.0 {
+            return 0.0;
+        }
+        2.0 * self.signed_area().abs() / around
     }
     fn reversed(&self) -> Loop2 {
         Loop2 {
@@ -1360,6 +1370,50 @@ pub trait Region2Geom {
     /// it follows a curve, not its control points (holes included, though they lie inside). Empty
     /// for a region with no pieces.
     fn bounds(&self) -> Aabb2;
+}
+
+/// Distance from `p` to a profile's 2D segments: `0.0` when `p` lies inside the closed
+/// region they bound (by even-odd loop containment), else the distance to the nearest segment.
+/// Returns `f64::INFINITY` when `segs` is empty or `p` is non-finite.
+#[must_use]
+pub fn distance_to_segments(segs: &[Seg2], p: Vec2) -> f64 {
+    const LOOP_JOIN_TOL: f64 = 1e-5;
+    if segs.is_empty() || !p.is_finite() {
+        return f64::INFINITY;
+    }
+    let mut inside_count = 0usize;
+    let mut chain: Vec<Seg2> = Vec::new();
+    let flush = |chain: &mut Vec<Seg2>, inside_count: &mut usize| {
+        if chain.is_empty() {
+            return;
+        }
+        let lp = Loop2 {
+            segs: std::mem::take(chain),
+        };
+        if lp.is_closed(LOOP_JOIN_TOL) && lp.contains(p) {
+            *inside_count += 1;
+        }
+    };
+    for &seg in segs {
+        if let Some(prev) = chain.last()
+            && prev.end().dist(seg.start()) > LOOP_JOIN_TOL
+        {
+            flush(&mut chain, &mut inside_count);
+        }
+        chain.push(seg);
+        if let Some(first) = chain.first()
+            && seg.end().dist(first.start()) <= LOOP_JOIN_TOL
+        {
+            flush(&mut chain, &mut inside_count);
+        }
+    }
+    flush(&mut chain, &mut inside_count);
+    if inside_count % 2 == 1 {
+        return 0.0;
+    }
+    segs.iter()
+        .map(|s| s.distance_to(p))
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// The chord error of the polylines a point is tested against.
@@ -2329,10 +2383,14 @@ pub enum BoundaryCurve {
         /// Start and end angle, in traversal order.
         interval: [f64; 2],
     },
+    /// Any other edge in the plane, in its coordinates and in traversal order: an ellipse's or a
+    /// spline's piece.
+    Piece(Seg2),
 }
 
 /// Exact enclosed area and probes just inside a planar loop and above its plane.
-/// Circular sectors contribute their analytic area, rather than a chord polygon's.
+/// Circular sectors contribute their analytic area, rather than a chord polygon's, and other
+/// pieces what they enclose with the plane's origin, a conic's exactly whatever its weight.
 pub fn boundary_area_and_probes(
     curves: &[BoundaryCurve],
     plane: &cad_values::Plane,
@@ -2343,6 +2401,21 @@ pub fn boundary_area_and_probes(
     let mut mids = Vec::new();
     for curve in curves {
         let (a, b, mid, tangent, sector) = match curve {
+            BoundaryCurve::Piece(s) => {
+                area += match *s {
+                    // (even steps miss the bend of a conic of large weight)
+                    Seg2::Conic { a, apex, b, w } => {
+                        let [segment, ..] = crate::conic_segment::moments(a, apex, b, w);
+                        a.cross(b) + 2.0 * segment
+                    }
+                    _ => 2.0 * s.area_term(),
+                };
+                mids.push((
+                    plane.to_world(s.point_at(0.5)),
+                    plane.dir_to_world(s.derivative(0.5)),
+                ));
+                continue;
+            }
             BoundaryCurve::Line(a, b) => (*a, *b, (*a + *b) * 0.5, *b - *a, 0.0),
             BoundaryCurve::Circle {
                 centre,
@@ -2596,6 +2669,65 @@ pub fn trim_open_path(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loop of an ellipse with half axes 5 and 3, in four pieces, encloses 15π either way round
+    /// and wherever it is in the plane; its probes are just inside it and above the plane.
+    #[test]
+    fn a_boundary_of_ellipse_pieces_has_its_exact_area() {
+        let plane = cad_values::Plane::XY;
+        let quarter = |a: [f64; 2], apex: [f64; 2], b: [f64; 2]| Seg2::Conic {
+            a: Vec2::new(40.0 + a[0], a[1] - 7.0),
+            apex: Vec2::new(40.0 + apex[0], apex[1] - 7.0),
+            b: Vec2::new(40.0 + b[0], b[1] - 7.0),
+            w: std::f64::consts::FRAC_1_SQRT_2,
+        };
+        let round = [
+            quarter([5.0, 0.0], [5.0, 3.0], [0.0, 3.0]),
+            quarter([0.0, 3.0], [-5.0, 3.0], [-5.0, 0.0]),
+            quarter([-5.0, 0.0], [-5.0, -3.0], [0.0, -3.0]),
+            quarter([0.0, -3.0], [5.0, -3.0], [5.0, 0.0]),
+        ];
+        let back: Vec<Seg2> = round.iter().rev().map(Seg2::reversed).collect();
+        for pieces in [round.to_vec(), back] {
+            let curves: Vec<BoundaryCurve> = pieces.into_iter().map(BoundaryCurve::Piece).collect();
+            let (area, probes) = boundary_area_and_probes(&curves, &plane, 0.01);
+            assert!((area - 15.0 * PI).abs() < 1e-11, "{area}");
+            assert_eq!(probes.len(), 3);
+            for p in probes {
+                let (x, y) = ((p.x - 40.0) / 5.0, (p.y + 7.0) / 3.0);
+                let from_centre = (x * x + y * y).sqrt();
+                assert!(from_centre < 1.0 && from_centre > 0.99, "{p:?}");
+                assert!((p.z - 0.01).abs() < 1e-12, "{p:?}");
+            }
+        }
+    }
+
+    /// A conic from (0, 0) to (10, 10) with its control point at (0, 10), closed by its chord. At
+    /// weight 1 it is a parabola's segment, two thirds of the triangle of its controls (100/3).
+    /// At weight `w` it is, with `k = sqrt(w² - 1)`, `50 (w² - w acosh(w) / k) / k²`: 49.99967 at
+    /// 1000, where the arc hugs the triangle's legs.
+    #[test]
+    fn a_boundary_with_a_heavy_conic_has_its_exact_area() {
+        let (a, apex, b) = (
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.0, 10.0),
+            Vec2::new(10.0, 10.0),
+        );
+        for w in [1.0f64, 20.0, 1000.0] {
+            let k = w * w - 1.0;
+            let want = if k == 0.0 {
+                100.0 / 3.0
+            } else {
+                50.0 * (w * w - w * det::acosh(w) / k.sqrt()) / k
+            };
+            let curves = [
+                BoundaryCurve::Piece(Seg2::Conic { a, apex, b, w }),
+                BoundaryCurve::Piece(Seg2::Line { a: b, b: a }),
+            ];
+            let (area, _) = boundary_area_and_probes(&curves, &cad_values::Plane::XY, 0.01);
+            assert!((area - want).abs() < 1e-11, "{w}: {area} for {want}");
+        }
+    }
 
     /// Our own arch, 720 units high: its curve is tightest at its top, where v = (24, 0) and
     /// a = (0, -5760), so the radius is 0.1. Upright its box is 600 by 720, a diagonal of 937.23,
@@ -4340,6 +4472,32 @@ mod tests {
         assert!(sq.centroid().dist(Vec2::new(2.0, 1.5)) < 1e-9);
     }
 
+    /// A rectangle 3 by 1 is 2·3/8 wide on average, either way round. A half disc of radius 2, a
+    /// line and an arc, has area 2π and 4 + 2π round it.
+    #[test]
+    fn mean_width_is_twice_the_area_over_the_length_round() {
+        let corners = [(5.0, 7.0), (8.0, 7.0), (8.0, 8.0), (5.0, 8.0)];
+        let rectangle = Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y)));
+        assert!((rectangle.mean_width() - 0.75).abs() < 1e-12);
+        assert!((rectangle.reversed().mean_width() - 0.75).abs() < 1e-12);
+        let half_disc = Loop2 {
+            segs: vec![
+                Seg2::Line {
+                    a: Vec2::new(3.0, 7.0),
+                    b: Vec2::new(7.0, 7.0),
+                },
+                Seg2::Arc {
+                    center: Vec2::new(5.0, 7.0),
+                    radius: 2.0,
+                    start: 0.0,
+                    sweep: PI,
+                },
+            ],
+        };
+        assert!((half_disc.mean_width() - 4.0 * PI / (4.0 + 2.0 * PI)).abs() < 1e-12);
+        assert_eq!(Loop2 { segs: Vec::new() }.mean_width(), 0.0);
+    }
+
     /// A profile far from the origin has the area and centre it has at the origin: they are
     /// summed about a point of the loop, not about the origin, whose terms are the distance
     /// squared (and cubed) and round away a small loop's digits.
@@ -4393,5 +4551,36 @@ mod tests {
                 "{far}: plate centre off by {centre:?}"
             );
         }
+    }
+
+    #[test]
+    fn distance_to_segments_handles_interior_boundary_holes_and_open_chains() {
+        let outer = Loop2::polygon(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(10.0, 10.0),
+            Vec2::new(0.0, 10.0),
+        ]);
+        let hole = Loop2::polygon(&[
+            Vec2::new(3.0, 3.0),
+            Vec2::new(3.0, 7.0),
+            Vec2::new(7.0, 7.0),
+            Vec2::new(7.0, 3.0),
+        ]);
+        assert_eq!(distance_to_segments(&outer.segs, Vec2::new(5.0, 5.0)), 0.0);
+        assert_eq!(distance_to_segments(&outer.segs, Vec2::new(0.0, 4.0)), 0.0);
+        assert!((distance_to_segments(&outer.segs, Vec2::new(-2.5, 4.0)) - 2.5).abs() < 1e-12);
+
+        let ring_segs: Vec<Seg2> = outer.segs.iter().chain(hole.segs.iter()).copied().collect();
+        assert_eq!(distance_to_segments(&ring_segs, Vec2::new(1.5, 5.0)), 0.0);
+        assert!((distance_to_segments(&ring_segs, Vec2::new(5.0, 5.0)) - 2.0).abs() < 1e-12);
+
+        let open = [Seg2::Line {
+            a: Vec2::new(0.0, 0.0),
+            b: Vec2::new(4.0, 0.0),
+        }];
+        assert!((distance_to_segments(&open, Vec2::new(2.0, 3.0)) - 3.0).abs() < 1e-12);
+        assert!(distance_to_segments(&[], Vec2::ZERO).is_infinite());
+        assert!(distance_to_segments(&open, Vec2::new(f64::NAN, 0.0)).is_infinite());
     }
 }

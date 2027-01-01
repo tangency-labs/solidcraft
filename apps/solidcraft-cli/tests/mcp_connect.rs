@@ -318,17 +318,23 @@ mod scratch_cleanup {
     fn command(case: &str) -> (PathBuf, Command) {
         let dir = std::env::temp_dir().join(format!("solidcraft-mcp-lifecycle-{case}-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
+        let command = plain_again(&dir);
+        (dir, command)
+    }
+
+    /// Another server in the folder of a [`command`].
+    fn plain_again(dir: &Path) -> Command {
         let mut command = crate::cli_support::command();
         command
             .args(["mcp", "--headless"])
-            .env("TMPDIR", &dir)
-            .env("TMP", &dir)
-            .env("TEMP", &dir)
+            .env("TMPDIR", dir)
+            .env("TMP", dir)
+            .env("TEMP", dir)
             .env("SOLIDCRAFT_RECOVERY_DIR", dir.join("recovery"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        (dir, command)
+        command
     }
 
     fn scratch_folders(dir: &Path) -> Vec<PathBuf> {
@@ -351,7 +357,8 @@ mod scratch_cleanup {
 
     #[test]
     fn eof_removes_only_the_process_scratch_folder() {
-        let (dir, command) = command("eof");
+        let (dir, mut command) = command("eof");
+        command.arg("--allow-path").arg(&dir);
         let unrelated = dir.join("solidcraft-mcp-unrelated");
         std::fs::create_dir(&unrelated).unwrap();
         let out = run(command, initialize());
@@ -360,6 +367,110 @@ mod scratch_cleanup {
         assert!(reply.get("result").is_some(), "{reply}");
         assert_eq!(scratch_folders(&dir), vec![unrelated]);
         assert!(dir.join("recovery").is_dir(), "cleanup must leave the recovery folder alone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A tool call's reply from `child`.
+    fn asking(child: &mut std::process::Child) -> impl FnMut(&str, Value) -> Value {
+        let mut input = child.stdin.take().unwrap();
+        let mut replies = BufReader::new(child.stdout.take().unwrap());
+        move |name, arguments| {
+            let params = json!({"name": name, "arguments": arguments});
+            writeln!(input, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})).unwrap();
+            let mut line = String::new();
+            replies.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"))["result"].take()
+        }
+    }
+
+    /// An agent may use every folder its user can: a new design is saved into a folder nobody
+    /// named, and opened from there. `--allow-path` limits it to the folders named.
+    #[test]
+    fn a_headless_agent_saves_in_any_folder_unless_the_server_names_folders() {
+        let (dir, mut plain) = command("any-folder");
+        let (named, other) = (dir.join("named"), dir.join("Documents"));
+        std::fs::create_dir(&named).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let file = other.join("part.sc");
+        let save = json!({"command": "file.save", "params": {"path": file}});
+
+        let mut limited = plain_again(&dir);
+        let mut child = limited.arg("--allow-path").arg(&named).spawn().unwrap();
+        let mut ask = asking(&mut child);
+        let refused = ask("execute", save.clone());
+        let text = refused.to_string();
+        assert!(refused["isError"] == true && text.contains("outside the folders this agent may use"), "{refused}");
+        assert!(text.contains("--allow-path DIR") && !file.exists(), "{refused}");
+        let kept = ask("execute", json!({"command": "file.save", "params": {"path": named.join("part.sc")}}));
+        assert!(kept["isError"] != true && named.join("part.sc").is_file(), "{kept}");
+        drop(ask);
+        let err = child.wait_with_output().unwrap().stderr;
+        assert!(String::from_utf8_lossy(&err).contains("files limited to"), "{}", String::from_utf8_lossy(&err));
+
+        let mut child = plain.spawn().unwrap();
+        let mut ask = asking(&mut child);
+        let saved = ask("execute", save);
+        assert!(saved["isError"] != true && file.is_file(), "{saved}");
+        let opened = ask("open", json!({"path": file}));
+        assert_ne!(opened["isError"], true, "{opened}");
+        // Neither needs a folder made at the start.
+        let recovery = ask("execute", json!({"command": "doc.recovery_list", "params": {}}));
+        assert_ne!(recovery["isError"], true, "{recovery}");
+        drop(ask);
+        let err = child.wait_with_output().unwrap().stderr;
+        assert!(String::from_utf8_lossy(&err).contains("every folder you can"), "{}", String::from_utf8_lossy(&err));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Bridged, the app limits a request to the folders it carries: a plain server sends none.
+    #[test]
+    fn a_bridged_server_sends_folders_only_when_it_was_given_some() {
+        for limited in [false, true] {
+            let (dir, _) = command(if limited { "bridge-named" } else { "bridge-plain" });
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(dir.join(format!("{port}.token")), "0123456789abcdef".repeat(4)).unwrap();
+            let app = std::thread::spawn(move || {
+                loop {
+                    let (stream, _) = listener.accept().unwrap();
+                    for line in BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok) {
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        writeln!(&stream, "{}", json!({"id": req["id"], "ok": true, "result": {}})).unwrap();
+                        if req["method"] == "engine.execute" {
+                            return req["params"].clone();
+                        }
+                    }
+                }
+            });
+            let mut server = crate::cli_support::command();
+            server.args(["mcp", "--connect", &format!("127.0.0.1:{port}")]).env("SOLIDCRAFT_CONTROL_DIR", &dir);
+            server.env_remove("SOLIDCRAFT_CONTROL_TOKEN").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+            if limited {
+                server.arg("--allow-path").arg(&dir);
+            }
+            let mut child = server.spawn().unwrap();
+            let mut ask = asking(&mut child);
+            ask("execute", json!({"command": "file.save", "params": {"path": dir.join("part.sc")}}));
+            let sent = app.join().unwrap();
+            assert_eq!(sent["command"], "file.save", "{sent}");
+            for key in ["allow_paths", "design_folders", "allow_open_design"] {
+                assert!(limited && key == "allow_paths" || sent.get(key).is_none(), "{limited} {key}: {sent}");
+            }
+            assert_eq!(sent["allow_paths"].is_array(), limited, "{sent}");
+            drop(ask);
+            assert!(child.wait().unwrap().success());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// Asking for a limit without naming a folder never starts a server without one.
+    #[test]
+    fn require_allow_path_without_a_folder_refuses_to_start() {
+        let (dir, mut command) = command("require");
+        let out = command.arg("--require-allow-path").stdin(Stdio::null()).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("--require-allow-path needs at least one --allow-path DIR"), "{stderr}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -377,6 +488,7 @@ mod scratch_cleanup {
     #[test]
     fn shutdown_preserves_nonempty_scratch_folder() {
         let (dir, mut command) = command("nonempty");
+        command.arg("--allow-path").arg(&dir);
         let mut child = command.spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
         writeln!(input, "{}", initialize()).unwrap();
@@ -403,6 +515,7 @@ mod scratch_cleanup {
     fn a_terminated_server_leaves_no_empty_scratch_folder() {
         for keep in [false, true] {
             let (dir, mut command) = command(if keep { "terminated-nonempty" } else { "terminated" });
+            command.arg("--allow-path").arg(&dir);
             let mut child = command.spawn().unwrap();
             let mut input = child.stdin.take().unwrap();
             writeln!(input, "{}", initialize()).unwrap();
@@ -496,8 +609,7 @@ mod scratch_cleanup {
 
     #[test]
     fn failed_screenshot_scratch_folder_is_removed_without_a_path_scope() {
-        let (dir, mut command) = command("screenshot");
-        command.arg("--allow-any-path");
+        let (dir, command) = command("screenshot");
         // A headless server cannot capture a window. The request still allocates a scratch
         // path before the backend refuses it, without relying on a GPU or installed renderer.
         let out = run(

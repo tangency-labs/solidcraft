@@ -183,6 +183,28 @@ pub fn paint_contact_shading(p: &Painter, rect: Rect, on: bool) {
     }
 }
 
+/// A panel's name in the window preview; returns how much lower what is under it has to start
+/// than under a one-line name.
+fn panel_label(p: &Painter, panel: Rect, centre: Pos2, text: &str, tall: bool) -> Vec2 {
+    let t = Tokens::get();
+    let room = (panel.width() - t.space_4).max(0.0);
+    let longest = text
+        .split_whitespace()
+        .map(|word| p.layout_no_wrap(word.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim).size().x)
+        .fold(0.0, f32::max);
+    // A little smaller keeps a long word whole; past that it ends in an ellipsis.
+    let size = t.font_small * (room / longest.max(1.0)).clamp(0.8, 1.0);
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), egui::FontId::proportional(size), t.form_dim, room);
+    job.wrap.max_rows = if tall { 2 } else { 1 };
+    job.halign = egui::Align::Center;
+    let galley = p.layout_job(job);
+    // The first line stays where a one-line label sits; a tall panel's second line goes below it.
+    let first = galley.rows.first().map_or(0.0, |row| row.rect().height());
+    let below = vec2(0.0, galley.size().y - first);
+    p.galley(Pos2::new(centre.x, centre.y - first * 0.5), galley, t.form_dim);
+    below
+}
+
 /// A single carefully composed shell preview demonstrates the four layout settings.
 /// It is explanatory vector content: no second viewport, live scene, or nested host.
 /// A restrained workspace schematic: panel placement remains primary, with a few
@@ -211,20 +233,15 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     let panel = |x: f32, y: f32, w: f32, h: f32, label: &str, fill: Color32| {
         let rect = Rect::from_min_max(c.at(x, y), c.at(x + w, y + h));
         p.rect(rect, if state.compact { 0 } else { t.radius_sm }, fill, t.control_border_stroke(t.control_border), egui::StrokeKind::Inside);
+        let mut below = Vec2::ZERO;
         if !label.is_empty() {
             let centre = if h > 20.0 { c.at(x + w * 0.5, y + 7.0) } else { rect.center() };
-            p.with_clip_rect(rect.intersect(p.clip_rect())).text(
-                centre,
-                egui::Align2::CENTER_CENTER,
-                solidcraft_ui_text::tr_label(label),
-                egui::FontId::proportional(t.font_small),
-                t.form_dim,
-            );
+            below = panel_label(&p.with_clip_rect(rect.intersect(p.clip_rect())), rect, centre, solidcraft_ui_text::tr_label(label), h > 20.0);
         }
-        rect
+        (rect, below)
     };
     panel(inset, inset, 120.0 - inset * 2.0, ribbon_height, "", t.toolbar);
-    let browser = panel(bx, top, bw, browser_height, "Browser", t.panel);
+    let (browser, below_name) = panel(bx, top, bw, browser_height, "Browser", t.panel);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview:browser", browser);
     // A full row of quiet tool symbols, with label marks only when labels are enabled.
     let quiet = t.form_dim.lerp_to_gamma(t.viewport_top, 0.55);
@@ -236,11 +253,13 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
             p.line_segment([c.at(x - 3.0, y + 4.5), c.at(x + 3.0, y + 4.5)], Stroke::new(c.width(0.65), quiet));
         }
     }
+    // The tree rows move down when the name above them takes two lines.
     for index in 0..3 {
         let y = top + 15.0 + index as f32 * 5.0;
         if y < top + browser_height - 3.0 {
             let indent = if index == 1 { 2.5 } else { 0.0 };
-            p.line_segment([c.at(bx + 5.0 + indent, y), c.at(bx + bw - 5.0, y)], Stroke::new(c.width(0.7), t.form_dim.gamma_multiply(0.4)));
+            let ends = [c.at(bx + 5.0 + indent, y) + below_name, c.at(bx + bw - 5.0, y) + below_name];
+            p.line_segment(ends, Stroke::new(c.width(0.7), t.form_dim.gamma_multiply(0.4)));
         }
     }
     let viewport_left = bx + bw + gap;
@@ -248,10 +267,10 @@ pub fn paint_layout(ui: &mut egui::Ui, state: super::preferences::LayoutPreview,
     crate::icons::glyphs::brand_mark_silhouette(&p, object_centre, c.width(22.0), quiet);
     p.circle_filled(c.at(110.0 - inset, top + 7.0), c.width(3.5), quiet);
     if !state.history_in_browser {
-        let history = panel(inset, bottom - 10.0, 120.0 - inset * 2.0, 10.0, "History", t.selected_bg);
+        let (history, _) = panel(inset, bottom - 10.0, 120.0 - inset * 2.0, 10.0, "History", t.selected_bg);
         solidcraft_ui_registry::publish_rect("prefs:layout_preview:history", history);
     }
-    let dialog = panel(120.0 - inset - bw, top, bw, (viewport_bottom - top) * 0.65, "Dialogs", t.dialog_footer);
+    let (dialog, _) = panel(120.0 - inset - bw, top, bw, (viewport_bottom - top) * 0.65, "Dialogs", t.dialog_footer);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview:dialog", dialog);
     solidcraft_ui_registry::publish_rect("prefs:layout_preview", outer);
     ui.interact(outer, ui.make_persistent_id("layout_preview_help"), egui::Sense::hover()).backing_on_hover_text(note);

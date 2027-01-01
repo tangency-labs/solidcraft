@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.weld_check.findings": "Findings",
+    "ui.weld_check.on_welds": "{count} welds: {what}"
+  },
+  "ar": {
+    "ui.weld_check.findings": "الملاحظات",
+    "ui.weld_check.on_welds": "{count} من اللحامات: {what}"
+  },
+  "de": {
+    "ui.weld_check.findings": "Befunde",
+    "ui.weld_check.on_welds": "{count} Schweißnähte: {what}"
+  },
+  "he": {
+    "ui.weld_check.findings": "ממצאים",
+    "ui.weld_check.on_welds": "{count} ריתוכים: {what}"
+  },
+  "ja": {
+    "ui.weld_check.findings": "検出事項",
+    "ui.weld_check.on_welds": "溶接 {count} か所: {what}"
+  },
+  "ko": {
+    "ui.weld_check.findings": "발견 사항",
+    "ui.weld_check.on_welds": "용접 {count}개: {what}"
+  },
+  "vi": {
+    "ui.weld_check.findings": "Phát hiện",
+    "ui.weld_check.on_welds": "{count} mối hàn: {what}"
+  },
+  "zh": {
+    "ui.weld_check.findings": "检查结果",
+    "ui.weld_check.on_welds": "{count} 条焊缝：{what}"
+  }
+}

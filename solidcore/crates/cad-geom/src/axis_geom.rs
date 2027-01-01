@@ -10,6 +10,7 @@ use std::f64::consts::{PI, TAU};
 
 use cad_values::{Plane, Vec2, Vec3};
 
+use crate::UnitVec3;
 use crate::cylinder::towards_axis;
 use crate::det::DetMath;
 use crate::plane_geom::PlaneGeom;
@@ -75,6 +76,57 @@ pub fn span_along_axis(points: &[Vec3], on_axis: Vec3, axis: Vec3) -> Option<[f6
     let mut along = points.iter().map(|p| (*p - on_axis).dot(unit));
     let first = along.next()?;
     Some(along.fold([first, first], |[lo, hi], t| [lo.min(t), hi.max(t)]))
+}
+
+/// Closest points on the infinite axis and the segment from `a` to `b`, in that order.
+/// For a parallel segment all its points are equally near, so take the one nearest
+/// `on_axis`. A segment of zero length is a point.
+#[must_use]
+pub fn closest_axis_segment(
+    on_axis: Vec3,
+    axis: UnitVec3,
+    a: Vec3,
+    b: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let edge = b - a;
+    let across = edge.cross(axis);
+    // Budget one unit roundoff (EPSILON/2) for each endpoint and four for
+    // subtraction, axis normalisation and the product. Propagate each coordinate's
+    // error separately so a long run along X cannot hide a real step in Y.
+    let error = |lo: f64, hi: f64, delta: f64| {
+        f64::EPSILON * lo.abs().max(hi.abs()) + 2.0 * f64::EPSILON * delta.abs()
+    };
+    let x = error(a.x, b.x, edge.x);
+    let y = error(a.y, b.y, edge.y);
+    let z = error(a.z, b.z, edge.z);
+    let parallel = across.x.abs() <= y * axis.z.abs() + z * axis.y.abs()
+        && across.y.abs() <= z * axis.x.abs() + x * axis.z.abs()
+        && across.z.abs() <= x * axis.y.abs() + y * axis.x.abs();
+    let (run, offset) = if parallel {
+        (edge, on_axis - a)
+    } else {
+        // Crossing with the unit axis drops the axial component and turns the
+        // rest a quarter turn. Find the nearest point in that view.
+        (across, (on_axis - a).cross(axis))
+    };
+    // The common scale cancels in the ratio. Avoid squaring a very long run.
+    let scale = run.x.abs().max(run.y.abs()).max(run.z.abs());
+    let direction = if scale == 0.0 { run } else { run / scale };
+    let along = offset.dot(direction);
+    let span = run.dot(direction);
+    if !along.is_finite() || !span.is_finite() {
+        return None;
+    }
+    let q = if along <= 0.0 {
+        a
+    } else if along >= span {
+        b
+    } else {
+        a.lerp(b, along / span)
+    };
+    // At an end of a sloping segment the nearest point on the axis moves too.
+    let p = on_axis + axis * (q - on_axis).dot(axis);
+    (p.is_finite() && q.is_finite()).then_some((p, q))
 }
 
 /// The ends of a segment of the axis through `on_axis` along `axis` (any length but zero) that
@@ -354,6 +406,98 @@ mod tests {
             let far = corners.map(|c| (c - apex).dot(way)).fold(0.0, f64::max);
             let width = cone_radius_within(apex, axis, 0.3, on, min, max);
             assert_eq!(width.to_bits(), (far * 0.3_f64.det_tan()).to_bits());
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_keeps_both_points_level_on_a_slope() {
+        // The first edge runs away from the axis, the second passes it halfway.
+        let end = Vec3::new(3.0, 4.0, 5.0);
+        for (a, b, near) in [
+            (end, Vec3::new(6.0, 8.0, 11.0), end),
+            (
+                Vec3::new(-2.0, 3.0, 1.0),
+                Vec3::new(2.0, 3.0, 9.0),
+                Vec3::new(0.0, 3.0, 5.0),
+            ),
+        ] {
+            for (start, stop) in [(a, b), (b, a)] {
+                assert_eq!(
+                    closest_axis_segment(Vec3::ZERO, UnitVec3::Z, start, stop),
+                    Some((Vec3::new(0.0, 0.0, 5.0), near))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_finds_the_middle_of_a_nearly_parallel_edge() {
+        let a = Vec3::new(0.0, -1.0, 3.0);
+        let b = Vec3::new(1e7, 1.0, 3.0);
+        assert_eq!(
+            closest_axis_segment(Vec3::ZERO, UnitVec3::X, a, b),
+            Some((Vec3::new(5e6, 0.0, 0.0), Vec3::new(5e6, 0.0, 3.0)))
+        );
+    }
+
+    #[test]
+    fn closest_axis_segment_keeps_the_foot_when_the_endpoints_round() {
+        let axis = UnitVec3::new(Vec3::new(1.0, 2.0, 3.0)).unwrap();
+        // (10, -5, 0) is perpendicular to (1, 2, 3). Adding the unit direction
+        // to the offset and subtracting it again loses a few bits.
+        let foot = Vec3::new(10.0, -5.0, 0.0);
+        for step in [axis, -axis] {
+            let (p, q) = closest_axis_segment(Vec3::ZERO, axis, foot - step, foot + step).unwrap();
+            assert!(p.len() < 1e-9 && q.dist(foot) < 1e-9, "{p:?} {q:?}");
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_uses_the_nearest_point_on_a_tilted_parallel_edge() {
+        let d = Vec3::new(1.0, 2.0, 5.0);
+        let axis = UnitVec3::new(d).unwrap();
+        // The offset is perpendicular to d. The first segment contains the
+        // foot, the second starts beyond it. Crossing 2d with the rounded
+        // unit direction leaves a small residue in both orders.
+        let offset = Vec3::new(-5.0, 0.0, 1.0);
+        let long = d * 1e160;
+        for (a, b, on_axis, on_edge) in [
+            (offset - d, offset + d, Vec3::ZERO, offset),
+            (offset + d, offset + d * 3.0, d, offset + d),
+            (-long, long, Vec3::ZERO, Vec3::ZERO),
+        ] {
+            for (start, stop) in [(a, b), (b, a)] {
+                let (p, q) = closest_axis_segment(Vec3::ZERO, axis, start, stop).unwrap();
+                assert!(
+                    p.dist(on_axis) < 1e-14 && q.dist(on_edge) < 1e-14,
+                    "{p:?} {q:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_keeps_a_small_rise_over_a_very_long_run() {
+        // Only the midpoint reaches y = 0, even though the angle is below one ulp at 1.
+        let a = Vec3::new(0.0, -1.0, 3.0);
+        let b = Vec3::new(1e160, 1.0, 3.0);
+        for (start, stop) in [(a, b), (b, a)] {
+            assert_eq!(
+                closest_axis_segment(Vec3::ZERO, UnitVec3::X, start, stop),
+                Some((Vec3::new(5e159, 0.0, 0.0), Vec3::new(5e159, 0.0, 3.0)))
+            );
+        }
+    }
+
+    #[test]
+    fn closest_axis_segment_stays_on_a_parallel_edge() {
+        let a = Vec3::new(3.0, 4.0, 5.0);
+        let b = Vec3::new(3.0, 4.0, 9.0);
+        for (start, stop) in [(a, b), (b, a), (a, a)] {
+            assert_eq!(
+                closest_axis_segment(Vec3::ZERO, -UnitVec3::Z, start, stop),
+                Some((Vec3::new(0.0, 0.0, 5.0), a))
+            );
         }
     }
 

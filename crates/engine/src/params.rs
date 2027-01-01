@@ -147,6 +147,15 @@ pub fn vec3(v: &Value) -> Option<Vec3> {
     }
 }
 
+/// The places listed under `k`: none when it is left out (or null), and nothing when it isn't a
+/// list or an entry isn't a place, so a slip is refused rather than skipped or read as "all".
+pub fn listed_points(p: &Value, k: &str) -> Option<Vec<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Some(Vec::new()),
+        Some(v) => v.as_array()?.iter().map(vec3).collect(),
+    }
+}
+
 /// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
 /// numbers is refused rather than read as zero.
 pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
@@ -466,9 +475,10 @@ pub fn has_definition(p: &Value) -> bool {
         *budget -= 1;
         match v {
             Value::String(s) => {
-                use solidcraft_doc::expr::{definition, halved_definition};
-                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
-                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+                use solidcraft_doc::expr::{definition, halved_definition, sized_definition};
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233), and a
+                // Scale's factor given as the size it was kept from.
+                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some() || sized_definition(s).is_some())
             }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),
