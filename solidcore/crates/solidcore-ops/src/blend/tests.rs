@@ -1170,21 +1170,10 @@ fn an_edge_crossing_a_picked_edge_at_its_middle_does_not_leave_it_sharp() {
     assert_eq!(left_sharp(&part, &[front], &part).unwrap(), Some(0));
 }
 
-/// Another call's edit of the body right after the picks' places were read, before the rims are
-/// rounded on a copy: the places would name edges of the body as it was, so the blend is
-/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
-#[test]
+/// The edges of `body` at the height `high` whose points there have a y over `over`.
 #[allow(clippy::disallowed_methods)] // finds the picks, not ops geometry
-fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
-    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
-        .unwrap();
-    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
-    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
-    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    // the edges at the bar's top on the post's half: the long rim and the post's foot
-    let picks = measure_body("top_edges", &body, |k, b| {
+fn edges_at(body: &Body, high: f64, over: f64) -> Vec<usize> {
+    measure_body("edges_at", body, |k, b| {
         let mut picks = Vec::new();
         for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
             let along = edge::interval(b, e)?;
@@ -1194,7 +1183,7 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
             let mut level = true;
             for s in [0.25, 0.5, 0.75] {
                 let at = curve.evaluate_point(k, along.evaluate(s))?;
-                level &= (at.z - 10.0).abs() < 1e-6 && at.y > -1e-6;
+                level &= (at.z - high).abs() < 1e-6 && at.y > over;
             }
             if level {
                 picks.push(i);
@@ -1202,7 +1191,136 @@ fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
         }
         Ok(picks)
     })
-    .unwrap();
+    .unwrap()
+}
+
+/// tangency-labs/solidcraft#41317: a post on a disc that touches its edge, the disc's edge and the
+/// post's foot rounded together, in two turns: the rims, then the foot. The two turns are built
+/// once, and so are a bar's. A post a hair past the edge, whose foot only a later try builds, is
+/// the document's test: whether that builds depends on where the cylinders' seams lie, and without
+/// the application's judge ([`BlendOptions::judge`]) the result is refused here.
+///
+/// The volumes by hand, from the ball's path round the post: the disc with its edge rounded
+/// (Pappus), the post over it, and the foot's round, which dies out where the post touches the
+/// edge: 6851.9917 + 537.2293 + 11.5025 and 4102.4337 + 217.3913 + 16.0526.
+#[test]
+fn a_post_touching_a_discs_edge_is_rounded_with_it_in_two_turns_built_once() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let on = |base: Body, post: Body| {
+        crate::boolean::boolean(base, post, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let turns = |run: &dyn Fn()| {
+        let before = RIMS_TURNS.with(std::cell::Cell::get);
+        run();
+        RIMS_TURNS.with(std::cell::Cell::get) - before
+    };
+    let round = |b: &Body, picks: &[usize], r: f64| {
+        blend(b, Blend::Round, picks, &[r], &[], Corners::Filled).map(|_| ())
+    };
+    let bar = on(
+        crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap(),
+        crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap(),
+    );
+    let picks = edges_at(&bar, 10.0, -1e-6);
+    // the last try for square walls answers convex edges only: the foot makes it one it does not.
+    // Asking does not count as an edit of the body
+    let seen = bar.copy_counted().unwrap().1;
+    assert!(any_concave(&bar, None, &picks));
+    assert!(!any_concave(&bar, None, &edges_at(&bar, 0.0, -20.0)));
+    assert_eq!(bar.copy_counted().unwrap().1, seen);
+    assert_eq!(turns(&|| round(&bar, &picks, 1.0).unwrap()), 1);
+    // radius and height of the disc, radius and height of the post, 1 of it in the disc; the
+    // round and the volume
+    let discs = [
+        ([13.427, 12.168, 5.094, 7.566], 1.5, 7400.7236),
+        ([11.325, 10.408, 2.722, 10.152], 2.507, 4335.8776),
+    ];
+    for ([disc, high, post, tall], r, want) in discs {
+        let body = on(
+            crate::make_cylinder([0.0; 3], disc, high).unwrap(),
+            crate::make_cylinder([0.0, disc - post, high - 1.0], post, tall).unwrap(),
+        );
+        let picks = edges_at(&body, high, -20.0);
+        let built = turns(&|| {
+            let made = round(&body, &picks, r);
+            assert!(made.is_ok(), "disc {disc}, post {post}: {made:?}");
+        });
+        assert_eq!(built, 1, "disc {disc}, post {post}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let volume = body.volume(1e-9).unwrap();
+        assert!(
+            (volume - want).abs() < 1e-3,
+            "disc {disc}, post {post}: {volume}"
+        );
+    }
+}
+
+/// tangency-labs/solidcraft#41317: a turn refused keeping an edge is refused, and never built rolling
+/// past the edge it was asked to keep. Where rolling past builds, the edge stays counted as kept: a
+/// caller may ask for that. Refused both ways, nothing is left for a caller to try again.
+#[test]
+fn a_turn_refused_keeping_an_edge_leaves_rolling_past_to_the_caller() {
+    let options = BlendOptions::default();
+    assert_eq!(options.edge_overflow, EdgeOverflow::KeepEdges);
+    // a turn that keeps an edge where it is asked to, and what it says each way
+    let tried = |keeping: Result<u8>, past: Result<u8>| {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let before = edges_kept();
+        let made = tried_both_ways(options, |o| {
+            asked.borrow_mut().push(o.edge_overflow);
+            if o.edge_overflow.keeps_edges() {
+                EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+                return keeping.clone();
+            }
+            past.clone()
+        });
+        (made, asked.into_inner(), edges_kept() != before)
+    };
+    let (keep, roll) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
+    let (first, second) = (Error::Empty, Error::Exception);
+    assert_eq!(tried(Ok(1), Ok(2)), (Ok(1), vec![keep], true));
+    assert_eq!(
+        tried(Err(first.clone()), Ok(2)),
+        (Err(first.clone()), vec![keep, roll], true)
+    );
+    assert_eq!(
+        tried(Err(first.clone()), Err(second)),
+        (Err(first.clone()), vec![keep, roll], false)
+    );
+    assert_eq!(
+        tried(Err(first.clone()), Err(Error::Cancelled)),
+        (Err(Error::Cancelled), vec![keep, roll], true)
+    );
+    assert_eq!(
+        tried(Err(Error::Cancelled), Ok(2)),
+        (Err(Error::Cancelled), vec![keep], true)
+    );
+    // a turn that kept no edge rolled past already
+    let runs = std::cell::Cell::new(0);
+    let made: Result<u8> = tried_both_ways(options, |_| {
+        runs.set(runs.get() + 1);
+        Err(first.clone())
+    });
+    assert_eq!((made, runs.get()), (Err(first), 1));
+}
+
+/// Another call's edit of the body right after the picks' places were read, before the rims are
+/// rounded on a copy: the places would name edges of the body as it was, so the blend is
+/// refused for it. A bar's top rim and the foot of a post on it that touches that side.
+#[test]
+fn an_edit_after_the_places_were_read_refuses_rims_before_feet() {
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let bar = crate::make_box([-25.0, -10.0, 0.0], [50.0, 20.0, 10.0]).unwrap();
+    let post = crate::make_cylinder([5.0, 5.0, 0.0], 5.0, 20.0).unwrap();
+    let body = crate::boolean::boolean(bar, post, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    // the edges at the bar's top on the post's half: the long rim and the post's foot
+    let picks = edges_at(&body, 10.0, -1e-6);
     let each = vec![1.0; picks.len()];
     let asked = Asked {
         order: None,

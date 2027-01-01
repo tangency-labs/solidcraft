@@ -7036,6 +7036,10 @@ pub fn no_other_run_ons() -> NoOtherRunOnsScope {
 /// takes [`EdgeOverflow::KeepEdges`]. A caller that asked for it and sees the count unchanged
 /// across its blends knows each of them ran as [`EdgeOverflow::RollPast`] would run it, step
 /// for step, so the same blends asked to roll past give the same answers.
+///
+/// A blend that is a turn of a larger one (a wall's foot after the rims that touch it) and was
+/// refused is not counted where it is refused rolling past as well: that was tried, so rolling the
+/// larger blend past gives no answer either.
 #[must_use]
 pub fn edges_kept() -> u64 {
     EDGES_KEPT.with(std::cell::Cell::get)
@@ -9093,7 +9097,12 @@ fn blend_routes(
                 // try would only repeat every answer above
                 let note = crate::session::note();
                 let failed = crate::session::failed_so_far();
-                match round_into_wall::plans_square_runs(body, order, edges, &each) {
+                let planned = if any_concave(body, order, edges) {
+                    Ok(false)
+                } else {
+                    round_into_wall::plans_square_runs(body, order, edges, &each)
+                };
+                match planned {
                     Ok(true) => {
                         SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -11052,6 +11061,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [`rims_before_feet`] has built its two turns on this thread (unit tests only).
+    static RIMS_TURNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The rounds of `asked` built in two turns where a convex rim among them touches the concave
 /// foot of a wall on its face and runs on past it, the foot asked too ([`touching_rim_plan`]):
 /// the rims of a bar and the foot of a post as wide as the bar, away from the bar's end. The
@@ -11073,13 +11088,7 @@ fn rims_before_feet(
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     const CALL: &str = "blend_rims_before_feet";
-    let Asked {
-        order,
-        edges,
-        each,
-        edge_turns,
-        split,
-    } = asked;
+    let Asked { order, edges, .. } = asked;
     // the picks' places, with the body's count of edits: the copies below must be of the body as
     // it was here, or the places would name other edges
     let picked = read_held(CALL, body, |_, held| {
@@ -11114,6 +11123,72 @@ fn rims_before_feet(
     let Some(first) = first else {
         return Ok(None);
     };
+    rims_then_feet(body, asked, options, (&places, seen), &first).map(Some)
+}
+
+/// What `turn` makes with `options`, a turn of [`rims_then_feet`]. Where it is refused having kept an
+/// edge ([`edges_kept`]: a turn of one edge does, as a lone round), the turn alone is tried rolling
+/// past that edge, only to learn whether that builds: the refusal stands either way, with what the
+/// session held for it, and no edge asked to be kept is rolled past here.
+///
+/// A caller may roll a refused blend past the edges it kept, all of it built again
+/// ([`edges_kept`]). Where the turn is refused both ways that cannot help, so the count is as if it
+/// had kept none and the rims are not built twice more (tangency-labs/solidcraft#41317). Where it
+/// builds rolling past, the count stays, and rolling past is the caller's choice.
+fn tried_both_ways<T>(
+    options: BlendOptions,
+    turn: impl Fn(BlendOptions) -> Result<T>,
+) -> Result<T> {
+    let before = edges_kept();
+    let refused = match turn(options) {
+        Err(e)
+            if options.edge_overflow == EdgeOverflow::KeepEdges
+                && edges_kept() != before
+                && !ends_the_work(&e) =>
+        {
+            e
+        }
+        made => return made,
+    };
+    let kept = edges_kept();
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let past = turn(BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    });
+    let after = match past {
+        Err(e) if ends_the_work(&e) => return Err(e),
+        Err(_) => before,
+        Ok(_) => kept,
+    };
+    EDGES_KEPT.with(|n| n.set(after));
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    Err(refused)
+}
+
+/// The two turns of [`rims_before_feet`]: the picks at `places` of `body` as it was when it had been
+/// open to change `seen` times, those `first` says before the others.
+///
+/// # Errors
+/// As [`rims_before_feet`].
+fn rims_then_feet(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+    (places, seen): (&[usize], u64),
+    first: &[bool],
+) -> Result<Blended> {
+    const CALL: &str = "blend_rims_before_feet";
+    let Asked {
+        edges,
+        each,
+        edge_turns,
+        split,
+        ..
+    } = asked;
+    #[cfg(test)]
+    RIMS_TURNS.with(|n| n.set(n.get() + 1));
     let (out, copied) = body.copy_counted()?;
     if copied != seen {
         return Err(Error::ChangedMeanwhile);
@@ -11128,22 +11203,25 @@ fn rims_before_feet(
         }
     }
     // the caller's judge is asked of the body it keeps, after the second turn
-    let rims = blend_impl_in(
-        &out,
-        None,
-        Blend::Round,
-        &at,
-        &sizes,
-        &turns,
-        &[],
-        Corners::Filled,
-        BlendOptions {
-            judge: None,
-            ..options
-        },
-        InTurn::No,
-        split,
-    )?;
+    let judged_last = BlendOptions {
+        judge: None,
+        ..options
+    };
+    let rims = tried_both_ways(judged_last, |options| {
+        blend_impl_in(
+            &out,
+            None,
+            Blend::Round,
+            &at,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::No,
+            split,
+        )
+    })?;
     // what the rims left of the other edges: the edges whose middles lie on them
     let left = with_body(CALL, &out, |k, b| {
         let faces = b.face_list().to_vec();
@@ -11234,19 +11312,21 @@ fn rims_before_feet(
         .iter()
         .filter_map(|&(_, i)| edge_turns.get(i).copied())
         .collect();
-    let foot = blend_impl_in(
-        &out,
-        None,
-        Blend::Round,
-        &at,
-        &sizes,
-        &turns,
-        &[],
-        Corners::Filled,
-        options,
-        InTurn::No,
-        split,
-    )?;
+    let foot = tried_both_ways(options, |options| {
+        blend_impl_in(
+            &out,
+            None,
+            Blend::Round,
+            &at,
+            &sizes,
+            &turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::No,
+            split,
+        )
+    })?;
     // the marks off; the faces both turns made, by index
     let made = with_body(CALL, &out, |_, b| {
         let mut made = foot.made.clone();
@@ -11270,11 +11350,11 @@ fn rims_before_feet(
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
     }
-    Ok(Some(Blended {
+    Ok(Blended {
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
         made,
-    }))
+    })
 }
 
 /// (#27832) The rounds of `asked` built in two turns where their chain passes a vertex at
@@ -12546,6 +12626,47 @@ fn full_round_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// Whether one of `edges` of `body` (through `order`) is concave. [`square_walls`] has no answer to
+/// a blend of such an edge ([`round_into_wall::blend_into_walls`] and
+/// [`round_into_wall::separate_square_runs`] plan convex edges only), so its refusal is not counted
+/// for the caller's last try, which would build the whole blend again to be refused again
+/// (tangency-labs/solidcraft#41317). `false` where it cannot be read. The thread's note and failure
+/// code stay as the refusal left them.
+fn any_concave(body: &Body, order: Option<&crate::Order>, edges: &[usize]) -> bool {
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    // read only: opened to change, the body would count as edited, and the blend's later tries
+    // are refused on a body another call edited ([`Body::take_from_unchanged`])
+    let places = read_held("any_concave", body, |_, held| {
+        let native = held.edge_list();
+        let edge_order = order.map_or(native, |o| o.edges.as_slice());
+        let places: Vec<usize> = edges
+            .iter()
+            .filter_map(|&i| {
+                let e = edge_order.get(i)?;
+                native.iter().position(|n| n == e)
+            })
+            .collect();
+        Ok(Some(places))
+    });
+    let read = places.and_then(|places| {
+        measure_body("any_concave", body, |k, b| {
+            let native = b.edge_list().to_vec();
+            for place in places.into_iter().flatten() {
+                let Some(&e) = native.get(place) else {
+                    return Ok(Ok(false));
+                };
+                if is_concave_edge(k, b, e)? {
+                    return Ok(Ok(true));
+                }
+            }
+            Ok(Ok::<_, Error>(false))
+        })?
+    });
+    crate::session::note_back(note);
+    crate::session::failure_back(failed);
+    matches!(read, Ok(true))
 }
 
 /// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by

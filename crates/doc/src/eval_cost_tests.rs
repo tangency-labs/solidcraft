@@ -9210,6 +9210,54 @@ fn a_fast_build_its_check_refuses_is_run_again_certified_wherever_the_check_runs
     });
 }
 
+/// With "Certify geometry" off, a fillet of a rim and of the foot of a post that touches it, refused
+/// at the foot, is run again certified, and that run builds it (#41317): the post's side stands a
+/// millionth of a millimetre past the disc's. So the blend runs twice at least, and a refusal of the foot must
+/// not end the work after the first. By hand, with the post exactly on the edge, 4335.8776 mm³: the
+/// disc with its rim rounded 4102.4337, the post over it 217.3913 and the foot's round 16.0526. The
+/// millionth is worth less than 1e-4, the build's own tolerance (2.8e-4) the rest of the 1e-3 allowed.
+#[test]
+fn a_foot_refused_after_the_rim_it_touches_is_built_by_the_certified_run() {
+    kernel::rigor::following_designs(|| {
+        let mut doc = Document::new("post on a disc");
+        let cylinder = |base: Vec3, radius: &str, height: &str, operation: Operation| FeatureKind::Cylinder {
+            base: point_expr(base),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: radius.into(),
+            height: height.into(),
+            operation,
+            references: Vec::new(),
+        };
+        doc.add_feature(cylinder(Vec3::ZERO, "11.325", "10.408", Operation::NewBody), None).unwrap();
+        doc.add_feature(cylinder(Vec3::new(0.0, 8.603_001, 9.408), "2.722", "10.152", Operation::Join), None).unwrap();
+        let picks = [Vec3::new(-4.355_769, -10.453_846, 10.408), Vec3::new(0.0, 5.881_001, 10.408)];
+        let kind = FeatureKind::Fillet {
+            faces: Vec::new(),
+            edges: picks.into_iter().map(Position).collect(),
+            radius: "2.507".into(),
+            body: None,
+            style: Default::default(),
+            fit: Default::default(),
+            corner: Default::default(),
+            setbacks: Vec::new(),
+            turn: Default::default(),
+            tangent_chain: true,
+            edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::KeepEdges,
+            saved_radii: Vec::new(),
+        };
+        let fillet = doc.add_feature(kind, None).unwrap();
+        let mut model = Model::new();
+        let work = counted(|| model.evaluate(&doc));
+        let built = model.result(fillet).unwrap();
+        assert!(built.error.is_none(), "{:?}", built.error);
+        let volume: f64 = built.state.bodies.iter().map(|b| b.measure().unwrap().volume).sum();
+        assert!((volume - 4335.8776).abs() < 1e-3, "{volume}");
+        // (a first run refused within half a second also asks each pick alone, for the message)
+        assert!(work.blends >= 2, "the fast run and the certified one: {work:?}");
+    });
+}
+
 /// A round the kernel refuses without naming a radius that fits does not make the document
 /// search for the largest radius that fits (#4282): the search cannot be guided then, and it
 /// blends every edge again for each of the sizes it tries. On the design of #4282 (a cube with
