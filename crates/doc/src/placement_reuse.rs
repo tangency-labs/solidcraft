@@ -1398,6 +1398,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         faces_renumbered: _,
         pieces_named_before: _,
         rounds_named_before: _,
+        unstitch_names_unsettled: _,
         renamed_faces: _,
         pieces_never_asked: _,
         tangents_estimated: _,
@@ -1406,6 +1407,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         joins_saved_as_one: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        beads_rebuilt: _,
         // Read from the evaluation, never an input.
         copied_bodies: _,
         body_name_log: _,
@@ -1457,6 +1459,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         print_faces,
         // Read only by Use Rebuilt Body: no feature's geometry depends on it.
         kept_faces: _,
+        // Read only as an edit brings such a body back: no feature's geometry depends on it.
+        kept_pieces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.
@@ -1486,6 +1490,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         hidden_sketch_copies,
         placement_orders,
         point_clouds,
+        // Read only when a Capture Position entry is deleted.
+        placed_after: _,
         // Display only: a plane's drawn size shapes nothing.
         plane_extents: _,
         // Display only: the design's own view frame shapes nothing.
@@ -1504,13 +1510,16 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
+        kept_on_solidcore: _,
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
         weld_standard: _,
         weld_bodies: _,
+        weld_parts: _,
         weld_symbol_look: _,
         weld_execution_class: _,
+        weld_procedures: _,
         bend_notes: _,
         // Design notes record changes; no feature reads them.
         design_notes: _,
@@ -1627,6 +1636,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         complex_unit_factors,
         pattern_names_in_order,
         pattern_names_by_place,
+        names_by_pick,
         copy_places,
         inactive_pattern_pieces: _, // Only used to settle names after rebuilding.
         made_component,
@@ -1636,6 +1646,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         require_sheet_faces,
         profile_frame,
         added_by_open,
+        scan_mesh_source: _, // Provenance does not affect the embedded triangles.
         kind,
     } = a;
     *id == b.id
@@ -1680,6 +1691,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *complex_unit_factors == b.complex_unit_factors
         && *pattern_names_in_order == b.pattern_names_in_order
         && *pattern_names_by_place == b.pattern_names_by_place
+        && *names_by_pick == b.names_by_pick
         && *copy_places == b.copy_places
         && *made_component == b.made_component
         && *link_faces == b.link_faces

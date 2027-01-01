@@ -732,6 +732,9 @@ struct SessionObjects<'target> {
     corners: Vec<FilletCorner>,
     generators: Vec<FilletSurfaceGenerator>,
     laws: Vec<FilletLaw>,
+    /// (not upstream) Held where an edge this session blends is a concave knife edge
+    /// ([`SessionObjects::blend_cusp`]).
+    cusps: Option<crate::topology::edgeuse::p2::CuspScope>,
     attributes: AttributeStore,
     /// (not upstream) The target's and the second base's own attribute stores as the
     /// session took them, put back by `Drop` if handing the session's back fails.
@@ -2751,6 +2754,7 @@ impl<'target> FilletSession<'target> {
                 corners: Vec::new(),
                 generators: Vec::new(),
                 laws: Vec::new(),
+                cusps: None,
                 attributes,
                 attributes_before,
                 merge_attributes: None,
@@ -8928,21 +8932,46 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
         k: &Kernel,
         corner: FilletObject,
         fitting: &[FilletObject],
-    ) -> Result<Option<(FilletObject, FilletObject)>> {
+    ) -> Result<Vec<[FilletObject; 2]>> {
         let FilletObject::Corner(id) = corner else {
             return Err(invalid("object is not a corner"));
         };
         let Some(corner) = self.corners.get(id.0 as usize) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
-        // Mitres and tight bridges require a shared construction in both tries.
+        // Equal-radius multi-edge vertex corners (`Ball` and `SupportBall`) require all their
+        // blended edges together in one pass: splitting them across passes replaces the corner
+        // ball with a mitre plus an ending cylinder (missing sphere patch and extra material), or
+        // destroys the vertex before the remaining edges run.
+        if corner
+            .blend
+            .is_some_and(|blend| blend.is_ball() || blend.is_support_ball())
+        {
+            if !fitting.is_empty() {
+                return Ok(Vec::new());
+            }
+            let blended = self.geometry_corner_blended_edges(FilletObject::Corner(id))?;
+            let Some(&first) = blended.first() else {
+                return Ok(Vec::new());
+            };
+            return Ok(blended
+                .iter()
+                .skip(1)
+                .map(|&other| [first, other])
+                .collect());
+        }
+        // Mitres, swept turns and tight bridges require a shared construction in both tries.
         // With no fitting edges, report only those mandatory pairs. Fitting
         // tangent joins with tilted side seams are additional retry candidates:
         // their untrimmed rails do not prove the joined construction will build.
         let coupled = corner.tight_corner.is_some()
-            || (corner.corner_type() == FilletCornerType::NByTwo && corner.is_mitre());
+            || (corner.corner_type() == FilletCornerType::NByTwo
+                && (corner.is_mitre()
+                    || corner
+                        .blend
+                        .is_some_and(crate::blend::blend_corner::BlendCorner::is_swept)));
         if !coupled && (fitting.is_empty() || !corner.is_tangent_corner()) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let (first, second) = corner.filleted_edgeuses()?;
         let edge = |edgeuse| -> Result<FilletObject> {
@@ -8953,14 +8982,18 @@ impl SolverGeometryAccess<FilletObject> for SessionObjects<'_> {
                 EntityRef::Edge(edge),
             ))
         };
-        let pair = (edge(first)?, edge(second)?);
+        let pair = [edge(first)?, edge(second)?];
         if coupled {
-            return Ok(Some(pair));
+            return Ok(vec![pair]);
         }
-        if !fitting.contains(&pair.0) || !fitting.contains(&pair.1) {
-            return Ok(None);
+        if !fitting.contains(&pair[0]) || !fitting.contains(&pair[1]) {
+            return Ok(Vec::new());
         }
-        Ok((!corner.join_has_square_side_seams(k, self.target)?).then_some(pair))
+        Ok(if corner.join_has_square_side_seams(k, self.target)? {
+            Vec::new()
+        } else {
+            vec![pair]
+        })
     }
     fn geometry_corner_blended_edges(&self, corner: FilletObject) -> Result<Vec<FilletObject>> {
         let FilletObject::Corner(id) = corner else {
@@ -10955,6 +10988,18 @@ impl SolverLoadingAccess<FilletObject> for SessionObjects<'_> {
 }
 
 impl SessionObjects<'_> {
+    /// Not upstream: from the first solver of a concave knife edge on, this session reads knife
+    /// edges by how their faces curve ([`crate::blend::fillet_solver::p5::concave_cusp`]). A session
+    /// that blends none reads them as before, also where one ends at the end of an edge it blends.
+    fn blend_cusp(&mut self, k: &Kernel, edgeuse: EdgeuseId, tan_tol_rad: f64) -> Result<()> {
+        if self.cusps.is_none() {
+            if let Some(edge) = crate::topology::edgeuse::p1::edge(self.target, edgeuse)? {
+                let concave = crate::blend::fillet_solver::p5::concave_cusp;
+                self.cusps = concave(k, self.target, edge, tan_tol_rad)?;
+            }
+        }
+        Ok(())
+    }
     fn allocate_generator(&mut self, generator: FilletSurfaceGenerator) -> Result<FilletObject> {
         let id =
             u32::try_from(self.generators.len()).map_err(|_| invalid("too many generators"))?;
@@ -10975,6 +11020,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // Reserve the identity before construction writes a geometry pointing at it;
         // a later constructor failure must not let another solver reuse that id.
         self.solvers.push(None);
@@ -11012,6 +11058,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
         let solver = ConstantDistanceFs::from_edgeuse(
@@ -11061,6 +11108,7 @@ impl SessionObjects<'_> {
         let id = FilletSolverId(
             u32::try_from(self.solvers.len()).map_err(|_| invalid("too many solvers"))?,
         );
+        self.blend_cusp(k, edgeuse, tan_tol_rad)?;
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
         let mut solver = VariableRadiusFs::from_edgeuse(

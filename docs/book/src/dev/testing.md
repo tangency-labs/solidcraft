@@ -46,10 +46,18 @@ does: without the heavy tests and the action matrix sample. Without it the tests
 first (`cargo install --locked cargo-nextest`, https://nexte.st).
 
 CI checks the rest. On the pull request it tests the packages and solidcore crates you changed,
-compiles what depends on them and runs web-offline-test; the merge batch adds the tests of what
-depends on them, the wasm build of the application crates,
+compiles what depends on them and runs web-offline-test. A kernel change also runs the engine tests
+of its kind of operation (fillets, booleans and so on), unless it changes only `solidcore/`. The merge
+batch adds the tests of what depends on them, the wasm build of the application crates,
 the doc tests, the heavy tests and the action matrix sample, so a green pull request run does
 not show that those pass.
+
+Two limits of that selection:
+
+- A data file that one package names and another reads with its whole folder starts only the first
+  package's tests on the pull request. The merge batch runs both.
+- A push to `main` that no batch tested, such as a release, is tested by its own run. If a tested
+  batch lands while that run still waits, GitHub cancels it, and the nightly run is the next to test it.
 
 | Harness | Where | What it catches |
 |---|---|---|

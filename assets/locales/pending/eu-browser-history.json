@@ -23,7 +23,7 @@
     "ui.browser_search_kinds": "Iragazi motaren arabera",
     "ui.browser_search_none": "Bat etortzerik ez",
     "ui.browser_search_nothing_named": "Ez dago “{text}” izeneko ezer",
-    "ui.browser_search_tip": "Bilatu osagaiak, gorputzak, bozetoak, junturak eta eraikuntza-planoak, -ardatzak eta -puntuak izenaren bidez. * ikurrak edozein testu adierazten du eta ? ikurrak edozein karaktere bat. Ctrl+F",
+    "ui.browser_search_tip": "Bilatu osagaiak, gorputzak, bozetoak, junturak eta eraikuntza-planoak, -ardatzak eta -puntuak izenaren bidez, eta soldadurak zenbakiaren, etiketaren edo motaren bidez. * ikurrak edozein testu adierazten du eta ? ikurrak edozein karaktere bat. Ctrl+F",
     "ui.browser_search_wildcards": "Erabili * edo ? izen baten zati bat bilatzeko, adibidez *:1",
     "ui.browser_select_all": "Hautatu denak ({count})",
     "ui.browser_select_all_tip": "Hautatu bilaketak aurkitu duen guztia",

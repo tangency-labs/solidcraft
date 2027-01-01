@@ -81,6 +81,18 @@ pub(super) fn number(app: &SolveApp, value: &str, kind: Kind) -> Option<f64> {
     };
     parsed.is_finite().then_some(parsed)
 }
+/// A typed share, such as `25 %`, or a length, such as `3 mm`.
+pub(super) enum Measure {
+    Share(f64),
+    Length(f64),
+}
+pub(super) fn share_or_length(app: &SolveApp, text: &str) -> Option<Measure> {
+    let text = text.trim();
+    match text.strip_suffix('%') {
+        Some(percent) => number(app, percent.trim(), Kind::Unitless).map(|percent| Measure::Share(percent / 100.0)),
+        None => number(app, text, Kind::Length).map(Measure::Length),
+    }
+}
 pub(super) fn tolerance(app: &SolveApp) -> Option<f64> {
     number(app, &app.forms_prototype.controls.tolerance, Kind::Length).filter(|v| (1e-6..=1.0).contains(v))
 }
@@ -522,15 +534,18 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         for (tool, key) in [
             ("extrude_faces", "forms.prototype.extrude_faces"),
             ("extrude_edges", "forms.prototype.extrude_edges"),
+            ("inset_faces", "forms.inset.inset_faces"),
             ("delete_faces", "forms.prototype.delete_faces"),
             ("delete_edges", "forms.prototype.delete_edges"),
             ("delete_points", "forms.prototype.delete_points"),
             ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
+            ("spin_edge", "forms.spin.spin_edge"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
             ("bridge", "forms.prototype.bridge"),
             ("weld", "forms.prototype.weld"),
+            ("merge_edge", "forms.merge_edge.merge_edge"),
             ("collapse", "forms.prototype.collapse"),
             ("unweld", "forms.prototype.unweld"),
             ("thicken", "forms.prototype.thicken"),
@@ -564,6 +579,18 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         let faces: Vec<_> = surface::selected_faces(app).into_iter().collect();
         let edges: Vec<_> = app.forms_prototype.elements.iter().filter_map(|e| if let Element::Edge(v) = e { Some(*v) } else { None }).collect();
+        if tool == "spin_edge" {
+            // The edges stay selected where they went, so that another click turns them further, and the
+            // active one, which Selection orientation follows, stays the active one.
+            let active = edges.iter().position(|&edge| selection::active(app) == Some(Element::Edge(edge)));
+            if let Some(reply) = reply(app, "form.prototype.topology", json!({"tool":tool,"edges":edges})) {
+                let went: Vec<[usize; 2]> = serde_json::from_value(reply["spun_edges"].clone()).unwrap_or_default();
+                app.forms_prototype.selection.active = active.and_then(|at| went.get(at)).copied().map(Element::Edge);
+                app.forms_prototype.elements.extend(went.into_iter().map(Element::Edge));
+                selection::sync(app);
+            }
+            return;
+        }
         // Delete Edges and Delete Points are one command; both send the picked edges and points
         // (not the ends of the picked edges).
         let deleting = matches!(tool, "delete_edges" | "delete_points");
@@ -1116,6 +1143,47 @@ mod tests {
         assert!(app.session.forms_prototype.as_ref().unwrap().cage.edge_creases.is_empty());
     }
 
+    /// The button with a picked edge is in the scenario `forms_spin_edge`.
+    #[test]
+    fn spin_edge_keeps_the_turned_edges_selected_and_a_refusal_keeps_the_pick() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"plane","dimensions":[30,20,1],"segments":[3,2,1],"levels":0})).unwrap();
+        let ctx = egui::Context::default();
+        let cage = |app: &SolveApp| app.session.forms_prototype.as_ref().unwrap().cage.clone();
+        let source = cage(&app);
+        let place = |v: usize| [source.points[v].x.round() as i64, source.points[v].y.round() as i64];
+        let edge = |from, to| {
+            let ends = [from, to].map(|at| (0..source.points.len()).find(|&v| place(v) == at).unwrap());
+            Element::Edge([ends[0].min(ends[1]), ends[0].max(ends[1])])
+        };
+        assert_eq!(tool_panel::topology_unavailable(&app, "spin_edge"), Some("forms.prototype.select_edges_for_tool"));
+        let middle = edge([-5, 0], [5, 0]);
+        app.forms_prototype.elements.insert(middle);
+        selection::sync(&mut app);
+        for turned in [edge([-5, -10], [5, 10]), edge([-5, 10], [5, -10]), middle] {
+            click_topology(&mut app, &ctx, "spin_edge");
+            assert_eq!((app.forms_prototype.elements.clone(), app.status.is_none()), (BTreeSet::from([turned]), true));
+        }
+        // Of two edges the active one stays the active one.
+        app.forms_prototype.elements = BTreeSet::from([edge([-15, 0], [-5, 0]), edge([5, 0], [15, 0])]);
+        app.forms_prototype.selection.active = Some(edge([5, 0], [15, 0]));
+        selection::sync(&mut app);
+        click_topology(&mut app, &ctx, "spin_edge");
+        let right = edge([5, -10], [15, 10]);
+        assert_eq!(app.forms_prototype.elements, BTreeSet::from([edge([-15, -10], [-5, 10]), right]));
+        assert_eq!(selection::active(&app), Some(right));
+        app.run("form.prototype.undo", json!({})).unwrap();
+        // Two edges of one face are refused, and stay picked.
+        let picked = BTreeSet::from([edge([-5, 0], [-5, 10]), edge([5, 0], [5, 10])]);
+        app.forms_prototype.elements.clone_from(&picked);
+        selection::sync(&mut app);
+        let before = cage(&app);
+        click_topology(&mut app, &ctx, "spin_edge");
+        let status = format!("{:?}", app.status);
+        assert!(status.contains("lie on one face"), "{status}");
+        assert_eq!((cage(&app), app.forms_prototype.elements.clone()), (before, picked));
+    }
+
     /// The Delete edges button on a picked loop is in the scenario `forms_delete_edges`.
     #[test]
     fn delete_points_takes_a_mixed_pick_and_delete_edges_sends_only_the_picked_edge() {
@@ -1223,7 +1291,7 @@ mod tests {
         let opened = draw(&mut app, Vec::new());
         assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 18);
+        assert_eq!(actions.len(), 21);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));

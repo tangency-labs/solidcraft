@@ -242,8 +242,9 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
             None => run_without_window(ctx, immediate),
         }
     });
-    let mut runner =
-        Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset: DeviceReset::default() };
+    // The painter's, so that the app hears from it as well (`DeviceReset::take_unusable`).
+    let reset = shared.borrow().painter.reset.clone();
+    let mut runner = Runner { shared, app: None, create: Some(Box::new(create)), waker, saved_at: Instant::now(), error: None, reset };
     event_loop.run_app(&mut runner)?;
     match runner.error.take() {
         Some(error) => Err(error),

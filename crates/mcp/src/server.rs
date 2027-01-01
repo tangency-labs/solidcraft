@@ -893,6 +893,10 @@ pub(crate) fn structure(result: &mut Value) {
 }
 
 impl Tools for Agent {
+    fn set_cancel_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
+        self.cancel = flag;
+    }
+
     fn holds_work(&mut self) -> bool {
         self.backend.holds_work()
     }
@@ -1005,7 +1009,11 @@ impl Tools for Agent {
         self.backend.set_cancel_flag(None);
         let on_own = self.own_document.as_deref().is_some_and(|own| own_args.is_some() || args["document"] == *own);
         // Asked after the call: the first call may be the one that bridged to the app.
-        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) {
+        // A refused `documents` call did nothing, so the client's tab stays what it was. A lost
+        // reply is an error too, and says nothing of what the app did.
+        let refused_documents =
+            name == "documents" && result["isError"] == true && self.backend.last_revisions() != crate::backend::Revisions::NoReply;
+        if self.own_tabs && !self.backend.in_process() && turns_tab(name, args) && !refused_documents {
             // The tab a successful reply names (`file.new` in a new tab, `document.activate`).
             // Any other outcome leaves the tab unknown: a reply that names none (an open, which may
             // land behind the tab shown; a switch; a batch), a call still running, or an error
