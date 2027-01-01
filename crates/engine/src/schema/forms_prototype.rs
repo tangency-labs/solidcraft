@@ -776,6 +776,10 @@ pub struct Topology {
     /// openings, from 0 (straight lines between the openings) to 1 (the default).
     #[serde(default = "full_blend")]
     pub blend: f64,
+    /// Bridge: join only the picked rim `edges`, two separate runs on one opening or on two,
+    /// instead of the two whole openings they lie on.
+    #[serde(default)]
+    pub picked: bool,
     /// Weld within a distance, in mm: every two points on open rims at most this far apart join
     /// (only the picked `vertices` when there are any), instead of the picked points into one.
     pub within: Option<f64>,
@@ -965,6 +969,9 @@ pub struct Reply {
     /// Logical seam edges created by base cage Insert Loop.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub loop_seams: Option<Vec<[usize; 2]>>,
+    /// Where the edges turned by Spin Edge went, in the order they were given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spun_edges: Option<Vec<[usize; 2]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finish_options: Option<FinishOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]

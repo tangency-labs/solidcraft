@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_patch")
         .contract(&PATCH_CONTRACT)
         .output(output_schema_for::<PatchResult>)
-        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
+        .params(concat!("sketch?: id|name and profiles? (planar patches of sketch regions) or profiles_3d: [indices] (the sketch's closed 3D-sketch loops as listed by sketch.inspect: a planar one patched in its own plane, one that lies in no plane with one smooth B-spline face on its curves, after the planar ones; the patch keeps that loop by its curves, however the list is numbered later) | edges: [[x,y,z]] (points on a closed loop of a body's edges: one face on them, planar when the loop is, else a smooth B-spline surface; points on several loops apart from each other make a patch, and a body, for each) and body?; continuity?: g0|g1|g2|g3|g4 (edges only, default g0: how the patch meets the faces beside the loop — g1 their tangent planes, g2 also their curvature across the edges, g3 also its rate of change, g4 the change of that rate) or [{edge: [x,y,z], g: g0|g1|g2|g3|g4}] (those edges so, the rest g0) or {all, edges}; points?: [[x,y,z]] (edges of one loop only, up to 64: points the patch passes through); crown?: number −0.9…3 (default 0: only a fitted patch, whose middle becomes fuller by this many times the loop's size — the bump vanishes on the loop, so the face still meets the picked edges and the continuity across them; a loop that is planar and g0 is the exact plane whatever the crown; with points, crown needs a g1 or higher edge). The reply's `continuity` is what was asked; where an edge asked only g0 curves differently from the face beside its neighbour, so that no surface is g2 to both, the patch may be only tangent near that corner: `tangent_corners` counts such corners (left out when there are none) and `warning` says so", feature_common_doc!())),
     CommandSpec::new("surface.stitch", "Stitch", crate::checked!("surface.stitch", stitch)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_stitch")
@@ -103,7 +103,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation by a direction or faces; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
+        .params(concat!("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude) | profile_edges: [[x,y,z]] (points on a body's edges, all round one flat face: they come into a sketch on that face as linked curves, so the sweep follows them) and profile_body?: body name; path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation by a direction or faces; false: a wall per span, as surface sweeps saved before it keep); omit_construction?: bool (default true: a construction curve is not swept as a profile, alone or with other curves; the path and the rails are followed either way; a pick of only construction profiles says why nothing was built; false: construction profile curves are swept, as features saved before this keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep). A surface body, no caps", feature_common_doc!())),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
@@ -704,8 +704,19 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
-    let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+    // A body's edges picked as the profile come in as linked curves of a sketch on their face (#14313).
+    let (sketch, profiles, curves) = match super::edge_profile::picked(p, cmd)? {
+        Some((edges, body)) => {
+            let path = super::features::sweep_path(s, p, cmd)?;
+            let (sketch, curves) = super::edge_profile::sketch_of_edges(s, &edges, body.as_deref(), &path, cmd)?;
+            (sketch, None, curves)
+        }
+        None => {
+            let sketch = feature_sketch(s, p, cmd)?;
+            let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+            (sketch, profiles, curves)
+        }
+    };
     // The sweep moves a profile drawn on a plane: a curve of a 3D sketch is refused with what to
     // do, not later as a curve the sketch does not have (#35740).
     let sk = super::sketch_store::read(&s.doc, sketch)?;
@@ -7225,6 +7236,43 @@ mod tests {
             let st = s.world_state().unwrap();
             assert!(!st.body("Corner").unwrap().body.is_surface(), "{name}");
         }
+    }
+
+    /// Several holes patched in one step (#15922): edges on loops apart from each other are a patch
+    /// each, whatever order they are picked in, in the order of the loops' first picks. A loop that
+    /// is not whole refuses the step, and so do points to pass through, which name no loop.
+    #[test]
+    fn a_patch_on_the_edges_of_several_holes_fills_each() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [10, 15], "radius": 5}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 10], "p1": [28, 20]}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [52, 14]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"profiles": [0], "body_name": "Plate"}));
+        let areas = |s: &mut Session| -> Vec<(String, f64)> {
+            let measured = run(s, "inspect.measure", json!({}));
+            let bodies = measured["bodies"].as_array().unwrap().iter();
+            bodies.map(|b| (b["name"].as_str().unwrap().to_string(), b["area_mm2"].as_f64().unwrap())).filter(|(name, _)| name != "Plate").collect()
+        };
+        assert_eq!(s.world_state().unwrap().body("Plate").unwrap().body.edges(0.1).unwrap().len(), 13);
+
+        let mut edges = json!([[20, 15, 0], [40, 12, 0], [24, 20, 0], [15, 15, 0], [52, 12, 0], [28, 15, 0], [46, 10, 0], [24, 10, 0], [46, 14, 0]]);
+        let with_points = json!({"body": "Plate", "edges": edges, "points": [[24, 15, 1]]});
+        let said = s.execute("surface.patch", &with_points).unwrap_err().to_string();
+        assert!(said.contains("one loop of edges"), "{said}");
+        let made = run(&mut s, "surface.patch", json!({"body": "Plate", "edges": edges, "body_names": ["Square", "Slot", "Round"]}));
+        assert_eq!(made["created_bodies"], json!(["Square", "Slot", "Round"]));
+        for ((name, got), (want, area)) in areas(&mut s).into_iter().zip([("Square", 80.0), ("Slot", 48.0), ("Round", 25.0 * std::f64::consts::PI)]) {
+            assert_eq!(name, want);
+            assert!((got - area).abs() < 1e-9 * area, "{name}: {got}, not {area}");
+        }
+
+        edges.as_array_mut().unwrap().pop();
+        let said = s.execute("surface.patch", &json!({"body": "Plate", "edges": edges})).unwrap_err().to_string();
+        assert!(said.contains("do not form a closed loop"), "{said}");
+        assert_eq!(areas(&mut s).len(), 3);
     }
 
     /// Halfway along the wide plate's side over x's crown, clear of the capped corner, the patch
@@ -14322,6 +14370,27 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
         let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
+    }
+
+    /// The same hook extended 16 mm in Natural mode, saved by the 0.71.0 release CLI: it built the
+    /// extension through the face, down to y = -8.743, with the note that it was not checked
+    /// (#35351: the check's grid had no line between the edge and the crossing). It opens as
+    /// saved; the rebuild refuses it, and the saved body is kept and said. Undo shows the rebuild:
+    /// `Q` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_0_71_0_only_noted_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-natural-16-0.71.0.sc");
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.71.0 built it");
+        assert!((bbox(&s, "Q").min.y + 8.743_077).abs() < 1e-5, "shown as saved: {:?}", bbox(&s, "Q"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("Q came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!((bbox(&s, "Q").min.y + 8.743_077).abs() < 1e-5, "kept as saved: {:?}", bbox(&s, "Q"));
+        run(&mut s, "edit.undo", json!({}));
+        let bb = bbox(&s, "Q");
         assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
     }
 
@@ -21478,6 +21547,102 @@ mod tests {
         }
         let reply = run(&mut s, "surface.patch", p);
         (s, reply)
+    }
+
+    /// The lofted floor of #37173 with a hole of `sides` sides in it (four: the issue's 101.6 x 76.2
+    /// rectangle; else on a circle of radius 45), filled by a Patch, `Fill`, with `crown`.
+    fn crowned_floor(sides: usize, continuity: &str, crown: f64) -> Session {
+        let mut s = Session::default();
+        let sections = [
+            (-127.0, [-60.033418, -33.048077, -25.4, -27.276923, -28.866582]),
+            (-63.5, [-72.733418, -48.923077, -44.45, -49.501923, -54.266582]),
+            (0.0, [-72.733418, -52.098077, -50.8, -59.026923, -66.966582]),
+            (63.5, [-60.033418, -42.573077, -44.45, -55.851923, -66.966582]),
+            (127.0, [-34.633418, -20.348077, -25.4, -39.976923, -54.266582]),
+        ];
+        for (k, (offset, heights)) in sections.iter().enumerate() {
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": offset, "name": format!("Section {k}")}));
+            let points: Vec<[f64; 2]> = heights.iter().zip([-127.0, -63.5, 0.0, 63.5, 127.0]).map(|(h, x)| [x, *h]).collect();
+            run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..5).map(|k| json!({"sketch": format!("Section {k}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Floor"}));
+        let hole: Vec<[f64; 2]> = if sides == 4 {
+            vec![[-50.8, -38.1], [50.8, -38.1], [50.8, 38.1], [-50.8, 38.1]]
+        } else {
+            let at = |k: usize| std::f64::consts::TAU * k as f64 / sides as f64 + 0.4;
+            (0..sides).map(|k| [45.0 * at(k).det_cos(), 45.0 * at(k).det_sin()]).collect()
+        };
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+        run(&mut s, "sketch.line", json!({"points": hole, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let keep = json!([[114.3, 114.3, 54.257497], [-114.3, -114.3, 57.629503]]);
+        run(&mut s, "surface.trim", json!({"body": "Floor", "curves": {"sketch": "Hole"}, "keep": keep}));
+        let edges = run(&mut s, "model.edges", json!({"body": "Floor"}));
+        let inside = |m: &Value| [0, 1].iter().all(|k| m[k].as_f64().unwrap().abs() < 100.0);
+        let rim: Vec<Value> = edges["edges"].as_array().unwrap().iter().map(|e| e["mid"].clone()).filter(inside).collect();
+        assert_eq!(rim.len(), sides);
+        run(&mut s, "surface.patch", json!({"body": "Floor", "edges": rim, "continuity": continuity, "crown": crown, "body_name": "Fill"}));
+        s
+    }
+
+    /// The area of `Floor` with `Fill` stitched into it, which must be the two areas' sum, with only
+    /// the floor's four outer edges open: the patch still meets every edge of the hole.
+    fn stitched_into_the_floor(s: &mut Session, what: &str) {
+        let parts = area(s, "Floor") + area(s, "Fill");
+        run(s, "surface.stitch", json!({"bodies": ["Floor", "Fill"]}));
+        let said = s.model.results.iter().filter_map(|r| r.warning.clone()).collect::<Vec<_>>().join(" ");
+        assert!(said.contains("remains open (boundary edges: 4)"), "{what}: {said}");
+        let whole = area(s, "Floor");
+        assert!((whole - parts).abs() < 1e-6 * parts, "{what}: {whole} against {parts}");
+    }
+
+    /// A Patch with a crown over a lofted floor's hole stitches into the floor (#37173).
+    /// The hole's edges break where the loft's spans join, and from a crown of 0.08 on, or -0.1, the
+    /// patch had creases of 1.3 degrees and more across those breaks, which Stitch refused. At 0.05
+    /// they stay under the degree Stitch takes, and the patch is the one 0.72.1 made, by its area.
+    #[test]
+    fn a_crowned_patch_on_a_lofted_floor_stitches() {
+        let mut s = crowned_floor(4, "g1", 0.05);
+        let made = area(&s, "Fill");
+        assert!((made - 7940.4936973131435).abs() < 1e-8, "the patch at crown 0.05 changed: {made}");
+        stitched_into_the_floor(&mut s, "crown 0.05");
+        for crown in [0.08, 0.1, 0.2, -0.1] {
+            let mut s = crowned_floor(4, "g1", crown);
+            stitched_into_the_floor(&mut s, &format!("crown {crown}"));
+        }
+    }
+
+    /// `patch-crown-floor-0.72.1.sc` was saved by the SolidCraft 0.72.1 release CLI: the floor above
+    /// with a crown of 0.1. Opened, its patch is shown as saved, the rebuild beside the window says it
+    /// came out differently and keeps it, and Undo shows the patch without creases, which stitches.
+    #[test]
+    fn a_creased_patch_saved_by_0_72_1_is_kept_until_it_is_rebuilt() {
+        let saved = 8308.070099980632;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/patch-crown-floor-0.72.1.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "shown as 0.72.1 saved it: {}", area(&s, "Fill"));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&s, "Fill") - saved).abs() < 1e-6, "kept as saved: {}", area(&s, "Fill"));
+        run(&mut s, "edit.undo", json!({}));
+        let rebuilt = area(&s, "Fill");
+        assert!((rebuilt - saved).abs() < 1e-3 * saved, "hardly another size: {rebuilt} against {saved}");
+        stitched_into_the_floor(&mut s, "rebuilt");
+    }
+
+    /// The same over holes of three, five and six sides, the last two made of a piece to each corner,
+    /// held to the floor's edges, tangent planes and curvature.
+    #[test]
+    fn crowned_patches_of_any_count_of_sides_stitch_into_a_lofted_floor() {
+        for sides in [3, 4, 5, 6] {
+            for continuity in ["g0", "g1", "g2"] {
+                let mut s = crowned_floor(sides, continuity, 0.15);
+                stitched_into_the_floor(&mut s, &format!("{sides} sides, {continuity}"));
+            }
+        }
     }
 
     /// `surface.patch crown`: a fitted patch's middle is fuller by `crown` times the loop's size,

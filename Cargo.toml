@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.78.0"
+version = "0.79.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.100"
@@ -444,6 +444,14 @@ opt-level = 2
 opt-level = 2
 [profile.ci.package.cadmpeg-measure]
 opt-level = 2
+
+# The browser build of the merge check (ci.yml, "Compile WebAssembly and test browser startup"): `ci`
+# with the engine optimised a little. wasm-bindgen refuses a module of more than 1,000,000 functions,
+# and unoptimised the engine is not inlined at all.
+[profile.ci-web]
+inherits = "ci"
+[profile.ci-web.package.solidcraft-engine]
+opt-level = 1
 
 [profile.release]
 opt-level = 3

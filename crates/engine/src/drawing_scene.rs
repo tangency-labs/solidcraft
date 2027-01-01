@@ -260,6 +260,8 @@ pub struct ViewState {
     /// configuration row fails to build, and the joints or motion study its position names that are
     /// gone ([`crate::drawing_view::state_reason`]).
     pub why: Option<String>,
+    /// Skipped cuts in the model lines actually shown. The sheet page translates this warning.
+    pub uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     /// Its label, when it draws one ([`Drawing::label_text`]).
     pub label: Option<LabelState>,
     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
@@ -1432,25 +1434,29 @@ pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeN
 /// view of a sheet for one dimension costs as much as the sheet. None when the page hasn't drawn it; the
 /// sheet lays the dimension out again among the boxes it draws. On a preview's copy ([`preview_cache`]),
 /// which the sheet doesn't lay out again, the box the page drew if it would draw it so now, else the view
-/// drawn now: as the sheet will draw it.
+/// drawn now ([`drawn_now`] tells the two apart): as the sheet will draw it.
 fn last_box(s: &Session, d: &Drawing, id: u64) -> Option<Aabb2> {
     let cache = &s.drawing_scenes;
     if cache.drawing == Some(d.id) {
         return cache.views.get(&id).and_then(|entry| entry.drawn.boundary);
     }
-    let (_, boxes) = cache.boxes.as_ref().filter(|(drawing, _)| *drawing == d.id)?;
-    boxes.get(&id).copied().or_else(|| drawn_now(s, d, id).and_then(|(boundary, ..)| boundary))
+    if cache.preview_of != Some(d.id) {
+        return None;
+    }
+    drawn_now(s, d, id).and_then(|(boundary, ..)| boundary)
 }
 
-/// The cache for a preview's copy of `s` ([`Session::scratch_for_preview`]): the boxes of the open
-/// drawing's views as its page last drew them, from its cache whether active or parked, those it would
-/// draw so now. What [`last_box`] reads there.
+/// The cache for a preview's copy of `s` ([`Session::scratch_for_preview`]): the open drawing's views as
+/// its page last drew them, from its cache whether active or parked, those it would draw so now. What
+/// [`drawn_now`] reads there. A tool asks for its preview at every step of the pointer, and drawing a view
+/// of a large assembly takes seconds (#32755). The lines are shared, not copied; the pictures' pixels stay
+/// behind, as a preview shows none.
 pub(crate) fn preview_cache(s: &Session) -> Cache {
     let Some(open) = s.open_drawing else { return Cache::default() };
     let all = &s.drawing_scenes;
     let source = if all.drawing == Some(open) { Some(all) } else { all.parked.get(&open).map(Box::as_ref) };
     let state = s.pending_moves.is_empty().then(|| s.world_state().ok()).flatten();
-    let boxes = match (source, s.drawing("drawing.dimension.preview"), state) {
+    let views = match (source, s.drawing("drawing.dimension.preview"), state) {
         (Some(source), Ok(d), Some(state)) => {
             // One for every view: it works out once whether the design is in the configuration views name.
             let sessions = ViewSessions::new(s);
@@ -1459,25 +1465,42 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
                 let view = DrawnView::of(s, d, view);
                 !entry.retold && source.fresh(id, &state, &view) && sessions.choice(&view).is_placed()
             };
-            source.views.iter().filter(|(id, entry)| current(**id, entry)).filter_map(|(id, entry)| Some((*id, entry.drawn.boundary?))).collect()
+            source.views.iter().filter(|(id, entry)| current(**id, entry)).map(|(id, entry)| (*id, entry.without_pixels())).collect()
         }
         _ => BTreeMap::new(),
     };
-    Cache { boxes: Some((open, boxes)), ..Cache::default() }
+    Cache { preview_of: Some(open), views, ..Cache::default() }
+}
+
+/// View `id` of `d`, drawing as `view` now, as the page last drew it, if it would draw it so now: from the
+/// page of `d` in `s`, or the views of it a preview's copy holds ([`preview_cache`]). None with a move
+/// pending, as the page's lines are of the design as it places its parts.
+fn current_entry<'a>(s: &'a Session, d: &Drawing, id: u64, view: &DrawnView) -> Option<&'a Entry> {
+    let cache = &s.drawing_scenes;
+    if !s.pending_moves.is_empty() || ![cache.drawing, cache.preview_of].contains(&Some(d.id)) {
+        return None;
+    }
+    let entry = cache.views.get(&id).filter(|entry| !entry.retold)?;
+    let state = s.world_state().ok()?;
+    (cache.fresh(id, &state, view) && ViewSessions::new(s).choice(view).is_placed()).then_some(entry)
+}
+
+/// The frame the page drew view `id` of `d` through, and the middle of what it drew
+/// ([`crate::drawing_view::ViewOnSheet::middle`]), if it would draw it through the same one now: what
+/// [`crate::drawing_view::view_on_sheet`] works out by measuring every body the view shows.
+pub(crate) fn page_frame(s: &Session, d: &Drawing, id: u64, view: &ResolvedView) -> Option<(ViewFrame, Vec2)> {
+    let drawn = &current_entry(s, d, id, &DrawnView::of(s, d, view.clone()))?.drawn;
+    Some((drawn.frame?, drawn.middle))
 }
 
 /// View `id` of `d`'s box, lines and centre-mark strokes as [`view_shape_now`] reads them.
 fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>, Vec<(Vec2, Vec2)>)> {
     let view = DrawnView::of(s, d, d.resolve_view(id).ok()?);
-    // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
-    if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
-        let cache = &s.drawing_scenes;
-        let state = s.world_state().ok()?;
-        let kept = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, &view));
-        if let Some(entry) = kept.filter(|_| ViewSessions::new(s).choice(&view).is_placed()) {
-            return Some((entry.drawn.boundary, entry.drawn.group.clone(), centre_strokes_for_view(s, d, id, entry)));
-        }
+    if let Some(entry) = current_entry(s, d, id, &view) {
+        return Some((entry.drawn.boundary, entry.drawn.group.clone(), centre_strokes_for_view(s, d, id, entry)));
     }
+    #[cfg(test)]
+    VIEWS_DRAWN_ALONE.set(VIEWS_DRAWN_ALONE.get() + 1);
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
     let s = copy.as_ref().unwrap_or(s);
     let mut sessions = ViewSessions::new(s);
@@ -1499,6 +1522,12 @@ fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option
         marks::centre_strokes(&marks)
     });
     Some((drawn.boundary, drawn.group, centre_strokes))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many views [`drawn_now`] drew on this thread rather than reading them off the page (tests).
+    pub(crate) static VIEWS_DRAWN_ALONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A view's box, lines, centre-mark strokes and its neighbours' boxes read by [`view_shape_now`].
@@ -2127,10 +2156,14 @@ struct Drawn {
     unbroken: Option<Arc<Group>>,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
+    /// The middle of what it draws, on that frame's plane ([`crate::drawing_view::ViewOnSheet::middle`]).
+    middle: Vec2,
     /// What drew each item of `group`, for [`line_at`].
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
     why: Option<String>,
+    /// Keep the skipped cuts with their lines, including while a replacement is pending.
+    uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     tessellation_failure: Option<TessellationFailure>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
@@ -2530,15 +2563,17 @@ fn draw_with_width(
     // A successful cut replaces this boundary with the shortened one below.
     let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
     let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
-    // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
-    let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     // An offset section also says when it closed a step of its line.
-    let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
-        (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
-        (closed, uncut) => closed.or(uncut),
+    let closed = measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone());
+    let explain = |uncut: Option<String>| {
+        let uncut = match (closed.clone(), uncut) {
+            (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
+            (closed, uncut) => closed.or(uncut),
+        };
+        view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()))
     };
+    let failure_note = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
     let cuts_nothing = view.cut.is_some() && view.detail.is_none() && measured.as_ref().is_ok_and(|(set, ..)| crate::drawing_view::cuts_no_part(set));
-    let why = view_reason(s, view, failing, uncut, overlays.iter().map(|overlay| overlay.as_ref().err().copied()));
     let none = |status| Drawn {
         group: None,
         status,
@@ -2547,8 +2582,10 @@ fn draw_with_width(
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
-        why: why.clone(),
+        why: explain(failure_note.clone()),
+        uncut_bodies: None,
         tessellation_failure: tessellation_failure.clone(),
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -2587,8 +2624,8 @@ fn draw_with_width(
     let reference_hides_model = view.reference_hides_model.value;
     let (hidden, reference_hidden) = (view.visual_style.value.draws_hidden(), view.reference_style.value.draws_hidden());
     let request = LineRequest { shows: around, hidden, reference_hidden, reference_hides_model, tangent_edges, chord_mm };
-    let frame = match placement {
-        Ok((_, frame)) => frame,
+    let (middle, frame) = match placement {
+        Ok((placed, frame)) => (placed.extents.model.center(), frame),
         Err(e) => return none(Status::Failed(reason(e))),
     };
     // An overlay's lines are its visible ones, each from the session its position draws from.
@@ -2702,6 +2739,16 @@ fn draw_with_width(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
+            // Count skipped placements by their surviving strokes, before adding the
+            // underlay's ownerless items. The parent still reports the whole section.
+            let kept = window
+                .filter(|_| set.uncut.is_some())
+                .map(|_| drew.iter().flatten().filter_map(|&at| lines.lines.get(at).map(|line| line.shown)).collect::<BTreeSet<_>>());
+            let (uncut, uncut_bodies) = set.uncut_summary(kept.as_ref());
+            let why = explain(match (uncut, &uncut_bodies) {
+                (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
+                (why, _) => why,
+            });
             // Each stroke names what it draws of the part, which a section's cut body numbers afresh.
             let owner = |at: usize| lines.lines.get(at).and_then(|line| Some((line.shown, set.part_source(line.shown, line.source)?)));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
@@ -2721,7 +2768,7 @@ fn draw_with_width(
                 let name = set.bodies.get(*at).map_or("a body", |b| b.body.as_str());
                 format!("{name} isn't drawn: {why}")
             });
-            let says = why.clone().into_iter().chain(left_out).chain(unhatched.iter().cloned()).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
+            let says = why.into_iter().chain(left_out).chain(unhatched.iter().cloned()).chain(doubted).reduce(|a, b| format!("{a}; {b}"));
             let hatches = hatched
                 .bodies
                 .iter()
@@ -2774,8 +2821,10 @@ fn draw_with_width(
                 plane_box: Some(around),
                 unbroken,
                 frame: Some(frame),
+                middle,
                 owners,
                 why: says,
+                uncut_bodies,
                 tessellation_failure,
                 hatches,
                 unhatched,
@@ -3117,8 +3166,10 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: None,
+        middle: Vec2::ZERO,
         owners: None,
         why: None,
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -3167,8 +3218,10 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
+        middle: flat.model.center(),
         owners: None,
         why: None,
+        uncut_bodies: None,
         tessellation_failure: None,
         hatches: Vec::new(),
         unhatched: Vec::new(),
@@ -3505,7 +3558,10 @@ struct SheetText {
 /// previews while the note follows the pointer.
 pub fn note_preview_scene(s: &Session, params: &serde_json::Value) -> Result<Scene> {
     const ADD: &str = "drawing.note.add";
-    let mut copy = s.scratch();
+    // A note on a sheet reads no view, so the page's are not looked at for it: telling whether they are
+    // still current places the whole design when nothing has placed it yet.
+    let on_sheet = params.get("anchor").and_then(|anchor| anchor.get("sheet")).is_some();
+    let mut copy = if on_sheet { s.scratch() } else { s.scratch_for_preview() };
     let reply = copy.execute(ADD, params)?;
     let id = reply["note"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the note wasn't added"))?;
     let d = copy.drawing(ADD)?.clone();
@@ -4649,6 +4705,7 @@ fn assemble<D: Borrow<Drawn>>(
             status,
             stats: drawn.stats,
             why: drawn.why.clone(),
+            uncut_bodies: drawn.uncut_bodies.clone(),
             label: None,
             hatches: drawn.hatches.clone(),
             unhatched: drawn.unhatched.clone(),
@@ -4970,9 +5027,9 @@ pub struct Cache {
     /// The work asked of [`begin`] last, and the views asked of [`begin_beside`] since: the results
     /// [`finish`] may take.
     requested: Vec<Request>,
-    /// A drawing's view boxes as its page last drew them, by view id, in a preview's copy of the session
-    /// ([`preview_cache`]), which keeps no views of its own: what [`last_box`] reads there.
-    boxes: Option<(u64, BTreeMap<u64, Aabb2>)>,
+    /// The drawing whose page drew `views`, in a preview's copy of the session ([`preview_cache`]): apart
+    /// from `drawing`, as the copy holds only the views still valid and nothing else of the page.
+    preview_of: Option<u64>,
     /// The bodies pictures are drawn from, for the last world state and design they were read for.
     bodies: Option<Bodies>,
     /// The picture being drawn.
@@ -5242,6 +5299,23 @@ struct Entry {
     /// ([`keep_what_shows_the_same`]): what drawing it said besides (a section's uncut parts, a
     /// hatch left out) is no longer in it, so a command's read draws it again for its words.
     retold: bool,
+}
+
+impl Entry {
+    /// The entry without its pictures' pixels, for a copy that shows none; its lines are shared.
+    fn without_pixels(&self) -> Entry {
+        Entry {
+            state: self.state.clone(),
+            shows: self.shows.clone(),
+            view: self.view.clone(),
+            drawn: self.drawn.clone(),
+            marks: self.marks.clone(),
+            centre_key: self.centre_key.clone(),
+            serial: self.serial,
+            pixels: BTreeMap::new(),
+            retold: self.retold,
+        }
+    }
 }
 
 /// One picture's pixels as [`step`] drew them, centred on its view as its lines are, or why it
@@ -6616,8 +6690,8 @@ struct ViewJob {
     /// Whether its view draws the design as it places its parts, whose shown set the cache keeps.
     placed: bool,
     /// The design as it places its parts, where its view's overlays' copies are made from (#13048),
-    /// when `copy` isn't it: a view in another position, with overlays. Boxed, so a job keeps one
-    /// session's size in [`Work`], beside a picture's.
+    /// when `copy` isn't it: a view in another position, with overlays. Boxed to avoid embedding
+    /// a second session in the view job.
     base: Option<Box<Session>>,
     /// The drawing open when the job was asked for: its records of the view's dimensions and notes.
     drawing: Arc<Drawing>,

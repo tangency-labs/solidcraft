@@ -626,6 +626,31 @@ mod tests {
         assert!(s.scratch().execute("parts.insert", &pin_recipe).is_ok());
     }
 
+    /// The inch socket screws, set screws, small nuts and lock washers appear in the gallery with
+    /// their name, standard and sizes, are found by size and by standard, and have a picture.
+    #[test]
+    fn inch_socket_screws_and_their_nuts_and_washers_appear_in_gallery() {
+        let mut s = solidcraft_engine_app::session();
+        let lib = dialogs_parts::families(&s.execute("parts.library", &json!({})).unwrap());
+        for (id, name, standard, range, search) in [
+            ("socket_head_cap_screw_inch", "Socket head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF socket"),
+            ("button_head_cap_screw_inch", "Button head cap screw (inch)", "ASME B18.3", "#0-80 UNF – 5/8-18 UNF", "#10-32 UNF button"),
+            ("countersunk_socket_screw_inch", "Countersunk socket screw, 82° (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF 82"),
+            ("set_screw_cup_inch", "Hex socket set screw, cup point (inch)", "ASME B18.3", "#0-80 UNF – 1-12 UNF", "#10-32 UNF cup"),
+            ("machine_screw_nut_inch", "Machine screw nut, hex (inch)", "ASME B18.2.2", "#0-80 UNF – #10-32 UNF", "#10-32 UNF B18.2.2"),
+            ("lock_washer_inch", "Spring lock washer, regular (inch)", "ASME B18.21.1", "#2 – 1", "#10 lock washer"),
+        ] {
+            let f = lib.iter().find(|f| f.id == id).unwrap_or_else(|| panic!("{id} in gallery"));
+            assert!(in_system(f, 0) && !in_system(f, 1) && in_system(f, 2), "{id}");
+            assert_eq!((dialogs_parts::family_name(f).as_str(), pill_standard(&f.standard), size_range(f).as_str()), (name, standard, range), "{id}");
+            let size = if id == "lock_washer_inch" { "#10" } else { "#10-32 UNF" };
+            assert_eq!(match_family(f, search), Some(Some(size.into())), "{id}: {search}");
+            assert!(f.materials.is_empty(), "{id}: the metric classes are not an inch part's");
+            let recipe = dialogs_parts::picture_recipe(f).unwrap_or_else(|| panic!("{id} picture recipe"));
+            assert!(s.scratch().execute("parts.insert", &recipe).is_ok(), "{id}");
+        }
+    }
+
     /// The large and extra large washers and the coupling nut appear in the gallery with their name,
     /// standard and sizes, are found by both standards' names, and have a picture.
     #[test]

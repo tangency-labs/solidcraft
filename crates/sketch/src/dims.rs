@@ -411,6 +411,55 @@ pub fn decode_text(f: &DimFrame, stored: Vec2) -> Vec2 {
     }
 }
 
+/// Where an angle's label stands beside the two lines it measures ([`angle_labels`]).
+pub struct AngleLabel {
+    id: String,
+    /// The four ends of the two lines, and the label's centre.
+    ends: [Vec2; 4],
+    at: Vec2,
+}
+
+/// The ends of the two lines angle `k` is between, and their crossing.
+fn angle_ends(sk: &Sketch, k: &ConstraintKind) -> Option<([Vec2; 4], Vec2)> {
+    let ConstraintKind::Angle { a, b, .. } = *k else { return None };
+    let Some(DimFrame::Angular { vertex, .. }) = dim_frame(sk, k) else { return None };
+    let ((a0, a1), (b0, b1)) = (line_ends(sk, a)?, line_ends(sk, b)?);
+    Some(([a0, a1, b0, b1], vertex))
+}
+
+/// The placed labels of the angles between lines that don't reach their crossing, as they stand
+/// before a solve. The crossing of nearly parallel lines runs far away when the angle changes a
+/// little, and a label kept from there went with it (#44833).
+pub fn angle_labels(sk: &Sketch) -> Vec<AngleLabel> {
+    sk.constraints
+        .iter()
+        .filter_map(|c| {
+            let (text, (ends, vertex)) = (c.text?, angle_ends(sk, &c.kind)?);
+            (!cad_geom::dimension::crosses_on_a_line(vertex, ends)).then(|| AngleLabel { id: c.id.clone(), ends, at: vertex + text })
+        })
+        .collect()
+}
+
+/// Put `labels` back beside their lines after the solve: each moves as the end of its lines that
+/// moved least, so it stays put while a line turns and follows when both move.
+pub fn keep_angle_labels(sk: &mut Sketch, labels: &[AngleLabel]) {
+    for label in labels {
+        let Some(i) = sk.constraints.iter().position(|c| c.id == label.id) else { continue };
+        let Some((ends, vertex)) = sk.constraints.get(i).and_then(|c| angle_ends(sk, &c.kind)) else { continue };
+        if ends == label.ends {
+            continue;
+        }
+        let text = cad_geom::dimension::label_beside(label.at, label.ends, ends) - vertex;
+        if let Some(c) = sk.constraints.get_mut(i)
+            && text.is_finite()
+            && text.x.abs() < 1e9
+            && text.y.abs() < 1e9
+        {
+            c.text = Some(text);
+        }
+    }
+}
+
 /// The linear frame a [`DimFrame::HalfAxis`] is drawn as for the stored text `t`: to the end
 /// on the text's side, with `t` re-expressed for that frame.
 fn half_axis_side(center: Vec2, dir: Vec2, len: f64, t: Vec2) -> (DimFrame, Vec2) {
@@ -1052,6 +1101,33 @@ mod tests {
         let l = dim_layout(&DimFrame::Angular { vertex, d0, sweep }, None, 0.1, Vec2::ZERO);
         assert_eq!(l.arrows.len(), 2);
         assert!(l.text.x > 0.0 && l.text.y > 0.0);
+    }
+
+    /// #44833: with both lines moved, the label of an angle whose lines don't reach their crossing
+    /// goes with them; at a corner the label is left to the corner.
+    #[test]
+    fn an_angles_label_follows_its_lines_and_stays_with_a_corner() {
+        let lines = |corner: bool| {
+            let mut sk = Sketch::new();
+            let foot = if corner { Vec2::ZERO } else { Vec2::new(5.0, 0.0) };
+            let a = sk.add_line(foot, Vec2::new(5.0, 60.0), None, None, None).unwrap();
+            let b = sk.add_line(-foot, Vec2::new(-10.0, 61.0), None, None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Angle { a, b, value: 0.1, flip: false }, None).unwrap();
+            let Some(DimFrame::Angular { vertex, .. }) = dim_frame(&sk, &sk.constraints[0].kind) else { panic!("no frame") };
+            sk.constraints[0].text = Some(Vec2::new(0.0, 30.0) - vertex);
+            sk
+        };
+        let mut sk = lines(false);
+        let labels = angle_labels(&sk);
+        assert_eq!(labels.len(), 1);
+        for p in &mut sk.points {
+            p.pos += Vec2::new(100.0, 7.0);
+        }
+        keep_angle_labels(&mut sk, &labels);
+        let Some(DimFrame::Angular { vertex, .. }) = dim_frame(&sk, &sk.constraints[0].kind) else { panic!("no frame") };
+        let at = vertex + sk.constraints[0].text.unwrap();
+        assert!(at.dist(Vec2::new(100.0, 37.0)) < 1e-6, "{at:?}");
+        assert!(angle_labels(&lines(true)).is_empty());
     }
 
     #[test]

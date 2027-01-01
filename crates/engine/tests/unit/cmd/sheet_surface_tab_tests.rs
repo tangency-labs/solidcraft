@@ -492,6 +492,10 @@ fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
         "sheet.flange",
         json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
     );
+    // The 90-degree flange covers this corner's end by itself (#34869); "butt" cuts both back alike,
+    // which leaves the 45-degree one short of x = 0 with nothing beyond it.
+    let edge = |flange: &str, side: &str| format!("{flange}:bend.inner:F2:side:{side}|{flange}:top:F2:side:{side}");
+    run(&mut s, "sheet.corner_join", json!({"covering": edge("F4", "l4"), "covered": edge("F3", "l1"), "kind": "butt"}));
     let before = volume(&mut s);
     let diag_plane =
         json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2]});

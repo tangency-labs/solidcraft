@@ -33,10 +33,6 @@ fn linear(m: &Mat) -> Tensor3 {
     [0, 1, 2].map(|i| [0, 1, 2].map(|j| m[j][i]))
 }
 
-fn placed_doc(s: &Session) -> Document {
-    s.design_document().into_owned()
-}
-
 /// A property total must cover the entire assembly. The display traversal intentionally
 /// truncates hostile designs, so use an explicit error instead of accepting its prefix.
 pub(in crate::cmd) fn placements(doc: &Document, cmd: &str) -> Result<Vec<(u64, Vec<u64>, Mat)>> {
@@ -57,7 +53,7 @@ fn subtree(doc: &Document, root: (u64, Vec<u64>, Mat), descendants: bool, cmd: &
 pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.properties";
     let id = if p.get("component").is_some() { super::component(s, p, "component", cmd)? } else { s.active_component };
-    let doc = placed_doc(s);
+    let doc = s.design_document();
     let path = doc.first_path(id);
     let name = if id == 0 {
         doc.name.clone()
@@ -73,12 +69,43 @@ pub(super) fn component(s: &mut Session, p: &Value) -> Result<Value> {
     super::reply(PropertiesResult { component: id, name, properties, physical_override, param_warnings: Vec::new() })
 }
 
+/// An occurrence placed once under a chain of unique parents can be measured even when
+/// expanding an unrelated branch would exceed the assembly limit. If any link is uncertain,
+/// leave the existing ambiguity and incomplete-walk diagnostics to the full walk.
+fn sole_occurrence_path(doc: &Document, id: u64) -> Option<Vec<u64>> {
+    let mut matches = doc.active_occurrences().filter(|o| o.id == id);
+    let mut owner = matches.next()?.parent;
+    if matches.next().is_some() {
+        return None;
+    }
+    let mut path = vec![id];
+    if owner == 0 {
+        return Some(path);
+    }
+    let mut parents = std::collections::HashMap::new();
+    for o in doc.active_occurrences() {
+        parents.entry(o.component).and_modify(|only| *only = None).or_insert(Some(o));
+    }
+    while owner != 0 {
+        let parent = parents.get(&owner).copied().flatten()?;
+        if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH || path.contains(&parent.id) {
+            return None;
+        }
+        path.push(parent.id);
+        owner = parent.parent;
+    }
+    path.reverse();
+    Some(path)
+}
+
 pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.properties";
     let id = super::occurrence(s, p, cmd)?;
-    let doc = placed_doc(s);
+    let doc = s.design_document();
     let path = if p.get("path").is_some() {
         super::occurrence_path(s, p, id, cmd)?
+    } else if let Some(path) = sole_occurrence_path(&doc, id) {
+        path
     } else {
         let paths: Vec<Vec<u64>> =
             placements(&doc, cmd)?.into_iter().filter(|(_, path, _)| path.last() == Some(&id)).map(|(_, path, _)| path).collect();

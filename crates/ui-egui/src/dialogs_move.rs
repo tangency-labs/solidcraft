@@ -10,6 +10,7 @@
 //! Where no sum of angles can make a turn, the turns so far go into the move made so far and the
 //! angle starts over (`bake_turn`).
 
+pub(crate) mod contact;
 pub(crate) mod coordinates;
 
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -150,10 +151,11 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     }
     let Kind::Move { mode, .. } = d.kind else { return };
     let enabled = matches!(move_constraint, MoveConstraint::Free);
-    let mut m = mode;
+    let mut m = contact::type_chosen(d).filter(|_| enabled).unwrap_or(mode);
     render(host, [Field::choice("move_type", "Move Type", &mut m, &TYPES).enabled(enabled)]);
-    if enabled && m != mode {
+    if !contact::type_after(app, d, m) && enabled && m != mode {
         switch_type(app, d, m);
+        host.request_repaint();
     } else if enabled && mode == FREE && d.editing.is_none() && !bodies_empty(d) {
         let mut clicked = false;
         let ready = can_start_from_pivot(d);
@@ -185,11 +187,12 @@ pub(crate) fn direction_row(app: &SolveApp, d: &mut Dialog, host: &mut impl Tool
     }
     let enabled = matches!(constraint(app, d), MoveConstraint::Free);
     let current = usize::from(along_picked(&d.kind, &d.inputs));
-    let mut choice = current;
+    let mut choice = contact::direction_chosen(d).filter(|_| enabled).unwrap_or(current);
     let help = solidcraft_ui_text::tr_by_id("move.translate_direction_help");
     render(host, [Field::choice("move_direction", "Direction", &mut choice, &DIRECTIONS).enabled(enabled).with_help(help)]);
-    if enabled && choice != current {
+    if !contact::direction_after(app, d, choice, current) && enabled && choice != current {
         switch_direction(app, d, choice == 1);
+        host.request_repaint();
     }
 }
 
@@ -202,7 +205,7 @@ fn switch_direction(app: &SolveApp, d: &mut Dialog, picked: bool) {
     }
     switch_type(app, d, TRANSLATE);
     if picked {
-        d.inputs.push(SelInput::direction("move.translate_along").tip("move.translate_direction_needed"));
+        d.inputs.push(SelInput::axis_or_face("move.translate_along").tip("move.translate_direction_needed"));
         d.active = usize::from(!bodies_empty(d));
         d.awaiting_pick = true;
     }
@@ -324,7 +327,10 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     let carried = match (m, &d.kind) {
         _ if coordinates::active(d) => None,
         (TRANSLATE, _) => unturned_free_translation(app, d),
-        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !along_picked(&d.kind, &d.inputs) => Some([x.clone(), y.clone(), z.clone()]),
+        // Stopped at contact, the move made so far is as far as it went, not the distances typed.
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) if !contact::active(app, d) && !along_picked(&d.kind, &d.inputs) => {
+            Some([x.clone(), y.clone(), z.clone()])
+        }
         _ => None,
     };
     // An edited move switched to Point to Point or Point to Position starts again from the
@@ -336,17 +342,24 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove("chain");
     }
     // A type whose picks are missing or whose values don't evaluate adds nothing.
+    let made = if contact::active(app, d) {
+        contact::reached(app, d)
+    } else if let Ok(Step::Made(p)) = step(app, d) {
+        transform(app, &p).ok()
+    } else {
+        None
+    };
     if carried.is_none()
         && !restart
         && validate_directions(app, d).is_ok()
-        && let Ok(Step::Made(p)) = step(app, d)
-        && let Ok(made) = transform(app, &p)
+        && let Some(made) = made
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
         d.extra.insert("chain".into(), json!(total));
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     coordinates::clear(d);
+    contact::clear_chosen(d);
     if d.extra.remove(FROM_PIVOT).is_some() {
         d.awaiting_pick = false;
         d.pick_refused = None;
@@ -566,8 +579,12 @@ pub(crate) fn dragging(app: &SolveApp) -> bool {
     app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. }) && (d.extra.contains_key("drag0") || coordinates::dragging(d)))
 }
 
-/// The current type's own move, when its picks and values make one.
+/// The current type's own move, when its picks and values make one. Stopped at contact, it is the
+/// one the preview shows, which can be for inputs since changed.
 fn made(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    if contact::active(app, d) {
+        return contact::drawn(app, d);
+    }
     if coordinates::active(d) {
         return coordinates::motion(app, d).ok();
     }
@@ -868,7 +885,11 @@ fn clamp_single_joint_delta(base_values: &[f64], limits: &[Option<(f64, f64)>], 
 /// Cached per `(doc pointer, session revision, picked placements)` so `joints::solve` runs at
 /// most once per edit/selection instead of multiple times per frame.
 pub(crate) fn constraint(app: &SolveApp, d: &Dialog) -> MoveConstraint {
-    let places = placements(d);
+    constraint_of(app, placements(d))
+}
+
+/// What the joints leave free of the components placed at `places` (see [`constraint`]).
+pub(crate) fn constraint_of(app: &SolveApp, places: Vec<Vec<u64>>) -> MoveConstraint {
     if places.is_empty() {
         return MoveConstraint::Free;
     }
@@ -1177,6 +1198,9 @@ pub(crate) fn commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<
     }
 
     let p = params(app, d)?;
+    if contact::active(app, d) {
+        return contact::commands(app, d, &p);
+    }
     let mut out = Vec::new();
     if !places.is_empty() {
         let m = if coordinates::active(d) { coordinates::total(app, d)? } else { transform(app, &p)? };
@@ -1269,6 +1293,11 @@ fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
 /// is hidden is left out of the preview (it still moves on OK), so hiding a body or a component
 /// while it moves hides it; with everything hidden there is nothing to preview.
 pub(crate) fn preview(app: &SolveApp, d: &Dialog, cmds: &mut Vec<(String, Value)>) {
+    if contact::active(app, d) {
+        // The command itself, on the preview's worker: only it knows where the component stops.
+        cmds.retain(|(id, _)| id == "occurrence.move");
+        return;
+    }
     let places = placements(d);
     if !places.is_empty() {
         match constraint(app, d) {
@@ -1750,7 +1779,7 @@ fn snap_candidates(app: &SolveApp, hit: &crate::viewport::Hit) -> Vec<(u8, Vec3)
         .map(|p| {
             let rank = match p.kind {
                 SnapKind::Vertex | SnapKind::End => 0,
-                SnapKind::Middle => 1,
+                SnapKind::Middle | SnapKind::AxisMiddle => 1,
                 SnapKind::Centre | SnapKind::FaceCentre => 2,
             };
             (rank, p.at)
@@ -1977,7 +2006,7 @@ pub(crate) fn step_degrees(v: f64) -> String {
 /// body turns by exactly the turns entered (#35635). [`deg`]'s four decimals fall short by up to
 /// 0.00005 deg, more than the modelling tolerance at a body's corners. A value that four decimals
 /// already hold to within 1e-9 deg (round-off of a whole turn like 90 deg) keeps that short form.
-fn saved_deg(v: f64) -> String {
+pub(crate) fn saved_deg(v: f64) -> String {
     let d = v.to_degrees();
     if (d - (d * 1e4).round() / 1e4).abs() < 1e-9 {
         return deg(v);

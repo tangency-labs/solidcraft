@@ -29,6 +29,35 @@ fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// The edits a batch evaluates once for a run of them ([`crate::Session::set_defer_edit_refreshes`]).
+#[derive(Clone, Copy, PartialEq)]
+enum EditRun {
+    /// `timeline.edit` steps.
+    Timeline,
+    /// Moves of points of sketches the steps name (#39688).
+    SketchMoves,
+}
+
+fn edit_run(id: &str, params: &Value) -> Option<EditRun> {
+    match crate::find_command(id)?.id {
+        "timeline.edit" => Some(EditRun::Timeline),
+        "sketch.move_point" | "sketch.move_points" if params.get("sketch").is_some_and(|s| !s.is_null()) => Some(EditRun::SketchMoves),
+        _ => None,
+    }
+}
+
+/// Whether a batch's step and the one after it (each its command and parameters) are edits of one
+/// run, so that the first leaves the design for the last of the run to evaluate.
+pub fn evaluate_together(step: (&str, &Value), next: (&str, &Value)) -> bool {
+    edit_run(step.0, step.1).is_some_and(|run| edit_run(next.0, next.1) == Some(run))
+}
+
+/// [`evaluate_together`] for a run of moves of sketch points: a host that runs its steps one by one
+/// (a script, a batch without `rollback`, a background tab's batch) evaluates each of them.
+pub fn moves_together(step: (&str, &Value), next: (&str, &Value)) -> bool {
+    [step, next].iter().all(|(id, params)| edit_run(id, params) == Some(EditRun::SketchMoves))
+}
+
 /// The parameters a plain `parameters.change` step sets, with their expressions: `{name,
 /// expression}` (or `value`), or `{changes}`. `None` for any other step or form (a rename, a
 /// unit, a comment, a deletion), which then runs as it is.
@@ -166,6 +195,28 @@ mod tests {
         );
         // Off (the default): every step on its own.
         assert_eq!(plan(&steps, false), (0..steps.len()).map(BatchRun::Step).collect::<Vec<_>>());
+    }
+
+    /// #39688: moves of sketch points that name their sketch join in a run, `timeline.edit` steps in
+    /// another, and nothing else does.
+    #[test]
+    fn edits_of_one_kind_are_evaluated_together() {
+        let named = json!({"sketch": "Base", "moves": [{"near": [0, 0], "to": [1, 0]}]});
+        let open = json!({"sketch": null, "moves": [{"near": [0, 0], "to": [1, 0]}]});
+        let edit = json!({"feature": 1, "set": {"height": "2"}});
+        let (points, point, timeline) = ("sketch.move_points", "sketch.move_point", "timeline.edit");
+        assert!(evaluate_together((points, &named), (points, &named)));
+        assert!(evaluate_together((point, &named), (points, &named)));
+        assert!(evaluate_together((timeline, &edit), (timeline, &edit)));
+        assert!(moves_together((point, &named), (points, &named)));
+        assert!(!moves_together((timeline, &edit), (timeline, &edit)));
+        assert!(!moves_together((points, &named), (points, &open)));
+        assert!(!evaluate_together((points, &named), (points, &open)));
+        assert!(!evaluate_together((points, &open), (points, &named)));
+        assert!(!evaluate_together((points, &named), (timeline, &edit)));
+        assert!(!evaluate_together((timeline, &edit), (points, &named)));
+        assert!(!evaluate_together((points, &named), ("inspect.measure", &Value::Null)));
+        assert!(!evaluate_together(("no.such_command", &named), ("no.such_command", &named)));
     }
 
     #[test]

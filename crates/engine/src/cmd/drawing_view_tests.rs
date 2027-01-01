@@ -5011,6 +5011,64 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
+}
+
+/// A section showing only the cut faces leaves the mesh out. It explains that
+/// omission without warning that the mesh is visible on the sheet.
+#[test]
+fn a_cut_only_section_does_not_report_an_omitted_mesh_as_shown_uncut() {
+    for only in ["removed", "revolved"] {
+        let mut s = block();
+        with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "uncut-faces-only");
+        let (mut s, [front, ..]) = three_views_of(s);
+        let line = cutting("full", json!([[50.0, -10.0], [50.0, 70.0]]), "right");
+        let (_, cut) = create(&mut s, SECTION, json!({"parent": ids::encode(front), "line": line, "cut_only": only}));
+        let drawing = s.drawing("test").unwrap();
+        let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+        let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+        assert_eq!(view.status, crate::drawing_scene::Status::Drawn);
+        assert_eq!(view.why.as_deref(), Some("1 mesh body is left out: a mesh has no faces to cut"));
+        assert!(view.uncut_bodies.is_none());
+    }
+}
+
+/// A detail round the cut block leaves out the uncut mesh above it. A detail
+/// around the mesh corner keeps the warning, counting the two edges only once.
+#[test]
+fn a_section_detail_reports_only_the_uncut_parts_in_its_window() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+    use solidcraft_geom::PlaneGeom;
+    let mut s = block();
+    with_mesh_cube(&mut s, [60.0, 10.0, 30.0], "section-detail");
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
+    let basis = s.drawing("test").unwrap().resolve_view(cut).unwrap().basis;
+    let mut detail = |corner: Vec3, x: f64| {
+        let centre = basis.to_local(corner);
+        let boundary = json!({"circle": {"centre": [centre.x, centre.y], "radius": 6.0}});
+        let params = json!({"parent": ids::encode(cut), "boundary": boundary, "place": {"at": [x, 100.0]}});
+        ids::decode(run(&mut s, "drawing.view.detail", params)["view"].as_str().unwrap()).unwrap()
+    };
+    let block = detail(Vec3::new(50.0, 0.0, 20.0), 260.0);
+    let mesh = detail(Vec3::new(60.0, 10.0, 30.0), 320.0);
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = |id| scene.views.iter().find(|v| v.view == id).unwrap();
+    assert_eq!(view(block).status, crate::drawing_scene::Status::Drawn);
+    assert!(view(block).uncut_bodies.is_none() && !view(block).why.as_deref().unwrap_or_default().contains("uncut"));
+    let parent = view(cut).uncut_bodies.as_deref().unwrap();
+    assert_eq!(parent.count, 1);
+    assert_eq!(view(mesh).uncut_bodies.as_deref(), Some(parent));
+    assert!(view(mesh).why.as_deref().unwrap().contains("1 mesh body is drawn uncut"));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.
@@ -6227,6 +6285,59 @@ fn a_flat_view_of_a_body_that_isnt_sheet_metal_is_refused() {
     });
     let (strokes, status) = flat_strokes(&s, id);
     assert!(strokes.is_empty() && status.reason().is_some_and(|why| why.contains("`Plate` is not a sheet metal body")), "{status:?}");
+}
+
+/// Editing a flat view's `body` shows that body's flat where the view was, at its scale, in one undo step
+/// (#37216). It is how a view of a body renamed since is mended, too. Refused with nothing changed: a body
+/// that isn't sheet metal, a view that isn't a flat pattern's, and a view whose dimension measures the flat
+/// it shows now.
+#[test]
+fn a_flat_view_changes_the_body_it_shows() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [230, 45]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"type": "base", "sketch": "Second", "body_name": "Lid"}));
+        run(s, "solid.box", json!({"name": "Block", "length": 10, "width": 10, "height": 10, "center": [400, 0, 0]}));
+    });
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::encode(id);
+    let size = |s: &mut Session| boundary(&inspect_view(s, id)).0;
+    let plate = size(&mut s);
+
+    let steps = s.undo.len();
+    let reply = run(&mut s, EDIT, json!({"view": view, "set": {"body": "Lid"}}));
+    assert_eq!((reply["changed"].clone(), s.undo.len()), (json!(["body"]), steps + 1), "{reply}");
+    // The lid is a 30 x 45 mm plate with no bend, so that is its flat, and its size at 1:1.
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+    assert_eq!(s.drawing("test").unwrap().view_centre(id).unwrap(), Vec2::new(200.0, 150.0), "it stays where it was");
+
+    for (body, why) in [("Block", "`Block` is not a sheet metal body"), ("Nothing", "`Nothing` is not a sheet metal body")] {
+        let error = s.execute(EDIT, &json!({"view": view, "set": {"body": body}})).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let base = run(&mut s, BASE, json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [60, 60]}));
+    let error = s.execute(EDIT, &json!({"view": base["view"], "set": {"body": "Lid"}})).unwrap_err().to_string();
+    assert!(error.contains("only a flat pattern view"), "{error}");
+
+    // A renamed body leaves its view with nothing to draw until the body is chosen again.
+    with_the_model(&mut s, |s| {
+        run(s, "body.rename", json!({"body": "Lid", "name": "Cover"}));
+    });
+    assert!(flat_strokes(&s, id).0.is_empty());
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Cover"}}));
+    assert!((size(&mut s) - Vec2::new(30.0, 45.0)).len() < 1e-6, "{:?}", size(&mut s));
+
+    // A dimension of this flat has no place on another body's.
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate"}}));
+    assert!((size(&mut s) - plate).len() < 1e-6);
+    run(&mut s, "drawing.dimension.add", json!({"view": view, "kind": {"flat_length": {"line": {"bend": 1}}}}));
+    let before = s.drawing("test").unwrap().clone();
+    let error = s.execute(EDIT, &json!({"view": view, "set": {"body": "Cover"}})).unwrap_err().to_string();
+    assert!(error.contains("the dimensions on this view read the flat of `Plate`"), "{error}");
+    assert_eq!(*s.drawing("test").unwrap(), before, "nothing changes");
+    run(&mut s, EDIT, json!({"view": view, "set": {"body": "Plate", "scale": "1:2"}}));
 }
 
 /// A flat view follows the model: a taller flange and a smaller K-factor each change its size by what

@@ -934,6 +934,28 @@ fn a_stopped_script_cannot_forget_another_tabs_checkpoint() {
     }
 }
 
+/// Each tab with its own conversation: the steps a stopped script made in another tab's design stay
+/// there, and the chat says so, once.
+#[test]
+fn a_stopped_script_says_that_its_steps_stay_in_another_tab() {
+    let (mut app, tx, ctx, _, second) = app_with_two_tabs_in_a_call(false);
+    let there = |mut request: Value| {
+        request["document"] = json!(second);
+        request
+    };
+    let taken = chat_tool(&mut app, &tx, &ctx, "engine.execute", there(json!({"command": "edit.checkpoint", "params": {}})));
+    let taken = taken["result"]["checkpoint"].clone();
+    assert!(taken.is_u64(), "{taken}");
+    assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", there(boxed(20.0)))["ok"], true);
+    cancel(&mut app);
+    for _ in 0..2 {
+        assert_eq!(chat_tool(&mut app, &tx, &ctx, "engine.execute", there(restore(&taken)))["ok"], false);
+    }
+    assert_eq!(app.docs.slot_mut(1).unwrap().session.doc.features.len(), 2, "its step stays");
+    end_turn(&mut app);
+    assert_eq!(notices(&app), ["Stopped. Any steps already done in the other tab's design stay in it."]);
+}
+
 /// A new design started by the script takes its checkpoint along: Stop goes back to the design
 /// before it.
 #[test]
@@ -4277,6 +4299,46 @@ fn switching_tabs_completes_background_jobs_while_closing_refuses_them() {
         assert_eq!(app.session.log, log);
         assert!(app.session.undo.is_empty());
     }
+}
+
+/// #39688: a batch with a run of sketch moves is computed ahead for the shown tab with the design
+/// after the last move only. When its tab goes to the background meanwhile, where each move is
+/// evaluated, it is computed again with every design, so nothing is built on the window thread.
+#[test]
+fn a_run_of_sketch_moves_that_goes_to_the_background_is_computed_again_beside_the_window() {
+    let (mut app, tx) = app_in_a_turn();
+    let ctx = crate::fonts::test_context();
+    app.run("sketch.create", json!({"plane": "XY", "name": "First"})).unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30], [0, 30]], "closed": true})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch": "First", "distance": 10, "operation": "new"})).unwrap();
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    app.preferences.agent_off_thread = true;
+    app.preferences.ai_permissions = agents::Mode::All;
+    let step =
+        |near: [i32; 2], to: [i32; 2]| json!({"command": "sketch.move_points", "params": {"sketch": "First", "moves": [{"near": near, "to": to}]}});
+    let reply = ask(&tx, "engine.batch", json!({"commands": [step([40, 30], [50, 30]), step([50, 30], [60, 30])]}));
+    pump_tools(&mut app);
+    app.drain_control(&ctx);
+    assert!(app.chat_jobs.job.is_some(), "computed beside the window");
+    crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
+    let built = |app: &mut SolveApp| app.docs.background_mut().next().map(|slot| slot.session.model.recomputed).expect("the first tab");
+    let before = built(&mut app);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let response = loop {
+        app.poll_control_jobs(&ctx);
+        if let Ok(r) = reply.try_recv() {
+            break r;
+        }
+        assert!(std::time::Instant::now() < deadline, "background job did not finish");
+        std::thread::yield_now();
+    };
+    assert_eq!(response["result"]["completed"], 2, "{response}");
+    assert_eq!(built(&mut app), before, "no feature is built on the window thread");
+    crate::documents::switch(&mut app, 0);
+    // 40 x 30 x 10, and a triangle of 20 x 30 / 2 mm² for the corner moved 20 along.
+    let volume = app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((volume - 15000.0).abs() < 1e-6, "{volume}");
 }
 
 #[test]

@@ -7,7 +7,13 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 - [**Flange**](../reference/commands.md#command-sheet.flange): a base flange from a sketch profile, a contour flange from an open
   sketch of lines and circular arcs, or an edge flange from a part edge. A contour flange along an ellipse, a conic or a
   spline is not supported yet ([#15743](https://github.com/tangency-labs/solidcraft/issues/15743)): the free-form panel it
-  would make has no closed-form flat, so the flange is refused, naming the curve.
+  would make has no closed-form flat, so the flange is refused, naming the curve. Draw a contour's
+  corners sharp: the rule gives every bend its radius. An arc between two lines whose inside radius
+  is under about five thicknesses (DIN 6935's line, where the neutral fiber settles at mid-thickness)
+  and which turns at most 150° is read as a corner drawn in: the lines run on to where they meet, which
+  bends at the rule's radius (or the one typed for the flange), and the flange says so, with how far the bend starts from where it was
+  drawn. Any other arc is a roll that keeps its radius. In a turn past 150° the arc sets how far apart
+  its two sides lie, so it stays as drawn.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
@@ -346,7 +352,12 @@ to the sheet, on a line in the flat chosen so that the edges nearest each other 
 faces) run parallel, the rule's **gap** apart, either side of the plane halfway between the
 flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
-the rule always gave. A corner that can't be closed (a gap under 0.01 mm, flanges bending
+the rule always gave. Where one flange would end square to its own bend and the other slanted
+by more than about 40°, cutting both back would leave a slot as deep as the sheet is thick, so
+the slanted one covers the other instead: beside a 45° flange, a 90° wall runs on over the
+flange's end, and the flange stops the gap short of the wall's inside face, whichever was made
+first. A 90° wall beside a 60°, 75° or 120° flange is cut back like the flange. A corner that
+can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
 reports a warning saying where. A flange added by a later feature closes the corner with the
 flange already there in the same way: the earlier flange runs on to meet it. To keep a flange

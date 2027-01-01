@@ -2846,6 +2846,126 @@ fn tolerance_on(s: &mut Session, plane: u64, controls: Value, characteristic: &s
     run(s, "annotation.frame.add", frame)["id"].as_u64().unwrap()
 }
 
+/// The list must not allocate system IDs, change a frame or consume a redo step.
+fn datum_systems(s: &mut Session, params: Value) -> Value {
+    let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
+    let reply = run(s, "annotation.datum_system.list", params);
+    assert_eq!((serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len()), before);
+    reply
+}
+
+#[test]
+fn datum_systems_read_saved_frames_without_evaluating_a_stale_model() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    datum_on(&mut s, plane, [40., 20., 0.]);
+    let frame = tolerance_on(&mut s, plane, json!({"face": [40, 20, 30]}), "parallelism", 0.1, &["A"]);
+    let saved = datum_systems(&mut s, json!({}));
+    assert_eq!(saved["systems"][0]["frames"], json!([frame]));
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 0], "to": [45, 3], "live": true}));
+    assert!(s.model.is_stale());
+    let evaluations = s.evaluation_count();
+    assert_eq!(datum_systems(&mut s, json!({})), saved);
+    assert!(s.model.is_stale(), "listing saved frames must leave the live drag alone");
+    assert_eq!(s.evaluation_count(), evaluations);
+}
+
+#[test]
+fn datum_systems_share_across_planes_but_keep_order_and_each_material_modifier() {
+    let mut s = model_fixture();
+    let front = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let top = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, front, [40., 20., 0.]);
+    let b = datum_on(&mut s, top, [0., 20., 15.]);
+    let hole = json!({"face": [46, 20, 15]});
+    tolerance_on(&mut s, front, hole.clone(), "cylindricity", 0.02, &[]);
+    assert_eq!(datum_systems(&mut s, json!({})), json!({"systems": [], "unresolved": []}));
+
+    let first = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["A", "B"]);
+    let second = tolerance_on(&mut s, top, hole.clone(), "surface_profile", 0.2, &["A", "B"]);
+    let reverse = tolerance_on(&mut s, front, hole.clone(), "surface_profile", 0.1, &["B", "A"]);
+    let modified = tolerance_on(&mut s, front, hole, "surface_profile", 0.1, &["A", "B"]);
+    run(&mut s, "annotation.frame.edit", json!({"frame": modified, "set": {"datums": [{"letters": "A"}, {"letters": "B", "material": "least"}]}}));
+
+    let primary = json!({"letters": "A", "material": "none", "status": "resolved", "datum": a});
+    let secondary = json!({"letters": "B", "material": "none", "status": "resolved", "datum": b});
+    let least = json!({"letters": "B", "material": "least", "status": "resolved", "datum": b});
+    let expected = json!({"systems": [
+        {"component": 0, "datums": [primary, secondary], "frames": [first, second]},
+        {"component": 0, "datums": [primary, least], "frames": [modified]},
+        {"component": 0, "datums": [secondary, primary], "frames": [reverse]}
+    ], "unresolved": []});
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+
+    // Keep today's rename behaviour. The four consumers still ask for B, including the
+    // reverse order's first reference. Undo restores the original feature and sharing.
+    run(&mut s, "annotation.datum.edit", json!({"datum": b, "set": {"letters": "D"}}));
+    let lost = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(lost["systems"], json!([]));
+    let rows = lost["unresolved"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for (row, id) in rows.iter().zip([first, reverse, modified, second]) {
+        assert_eq!(row["frame"], id);
+        let i = usize::from(id != reverse);
+        assert_eq!(row["datums"][1 - i], primary);
+        assert_eq!(row["datums"][i]["letters"], "B");
+        assert_eq!(row["datums"][i]["status"], "missing");
+        assert!(row["datums"][i].get("datum").is_none());
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), expected);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(datum_systems(&mut s, json!({})), lost);
+}
+
+#[test]
+fn datum_systems_never_borrow_a_letter_or_guess_between_duplicate_datums() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": part, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let a = datum_on(&mut s, plane, [20., 10., 0.]);
+    let side = json!({"face": [40, 10, 5]});
+    let inner = tolerance_on(&mut s, plane, side.clone(), "perpendicularity", 0.1, &["A"]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let other = datum_on(&mut s, root, [20., 10., 0.]);
+    let outer = tolerance_on(&mut s, root, side, "perpendicularity", 0.1, &["A"]);
+    let both = datum_systems(&mut s, json!({}));
+    assert_eq!(both["systems"].as_array().unwrap().len(), 2);
+    assert_eq!(both["systems"][0]["datums"][0]["datum"], other);
+    assert_eq!(both["systems"][0]["frames"], json!([outer]));
+    assert_eq!(both["systems"][1]["datums"][0]["datum"], a);
+    assert_eq!(both["systems"][1]["frames"], json!([inner]));
+
+    run(&mut s, "annotation.datum.delete", json!({"datum": other}));
+    let missing = datum_systems(&mut s, json!({"component": 0}));
+    assert_eq!(missing["systems"], json!([]));
+    assert_eq!(missing["unresolved"][0]["frame"], outer);
+    assert_eq!(missing["unresolved"][0]["datums"][0]["status"], "missing");
+    run(&mut s, "edit.undo", json!({}));
+    // Simulate a saved design with a repeated letter, which the editor refuses to create.
+    datum_on(&mut s, root, [0., 10., 5.]);
+    s.doc_mut().annotations.plane_mut(root).unwrap().datums[1].letters = "A".into();
+    let repeated = datum_systems(&mut s, json!({}));
+    assert_eq!(repeated["systems"], json!([both["systems"][1]]));
+    assert_eq!(
+        repeated["unresolved"],
+        json!([{"component": 0, "frame": outer, "datums": [
+            {"letters": "A", "material": "none", "status": "ambiguous"}
+        ]}])
+    );
+    assert_eq!(datum_systems(&mut s, json!({"component": part})), json!({"systems": [both["systems"][1]], "unresolved": []}));
+    assert!(s.execute("annotation.datum_system.list", &json!({"component": -1})).is_err());
+}
+
 /// `command` with `params`, which leaves the design and its undo steps as they were.
 fn read_only(s: &mut Session, command: &str, params: Value) -> Value {
     let before = (serde_json::to_string(&*s.doc).unwrap(), s.undo.len(), s.redo.len());
@@ -4655,6 +4775,29 @@ fn step_export_with_pmi_lists_the_notes_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!(["2 notes: notes are not written to STEP"]), "{reply}");
 }
 
+/// #36559: notes that are part of the requirements are not written either yet, and the reply counts
+/// them apart from the personal ones.
+#[test]
+fn step_export_with_pmi_counts_requirement_notes_apart() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-requirement-notes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Noted.step");
+    let left_out = |s: &mut Session| {
+        let reply = run(s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Ream after plating"));
+        reply["pmi"]["not_written"].clone()
+    };
+    run(&mut s, "note.add", json!({"text": "Ream after plating", "anchor": [10, 5, 10], "requirement": true}));
+    assert_eq!(left_out(&mut s), json!(["1 requirement note: requirement notes are not written to STEP"]));
+    run(&mut s, "note.add", json!({"text": "Ask about the finish", "anchor": [0, 0, 10]}));
+    run(&mut s, "note.add", json!({"text": "Break sharp edges", "anchor": [0, 5, 10], "requirement": true}));
+    let both = left_out(&mut s);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(both, json!(["2 requirement notes: requirement notes are not written to STEP", "1 note: notes are not written to STEP"]));
+}
+
 /// The distance between the edges of `body` at `ends`, on `plane`, with a position frame on it: the
 /// frame has no size a STEP file can hold yet, the dimension is written.
 fn frame_on_a_width(s: &mut Session, plane: &Value, body: &str, ends: [[i32; 3]; 2], datums: Value) {
@@ -5013,7 +5156,7 @@ fn pmi_of(text: &str, file: &str) -> (Session, Value) {
 
 /// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
 /// same letter on its component, and so is the datum. The feature #9214 of the second A names no
-/// face, as a plain or a complex instance and tied to its datum either way round, or is a datum
+/// face, tied to its datum either way round, is a group with no members, or is a datum
 /// target or a plain shape aspect; the sample's own A comes in. Without the fix F2 and F4 named that one.
 #[test]
 fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
@@ -5024,12 +5167,13 @@ fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
     let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
     let other_way = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9216,#9214);";
     let no_face = "datum A: #9214 names no face, edge or vertex";
+    let no_members = "datum A: #9214 is a group with no members";
     let a_target = "datum target A1 (#9214): datum targets are not brought in yet";
     let not_a_feature = "datum A: #9214, a SHAPE_ASPECT, is not read as its feature";
     for (feature, tie, why) in [
         (plain, tied, no_face),
         (plain, other_way, no_face),
-        (complex, tied, no_face),
+        (complex, tied, no_members),
         (target, tied, a_target),
         (target, other_way, a_target),
         (aspect, tied, not_a_feature),

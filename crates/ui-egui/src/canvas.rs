@@ -682,6 +682,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::handles(app, d, proj)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_capture::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || crate::tspline_edit::owns_pointer(app, proj, p)
         || crate::dialogs_tspline::owns_pointer(app, proj, p)
@@ -806,6 +807,23 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
                 crate::gizmo::show(ui, painter, proj, egui::Id::unique("sc_transform_face_triad"), &t, snap_step(app.cam.half_height(), grid_ctx))
         {
             crate::dialogs::transform_face::drag(app, &mut d, g, grid_ctx);
+        }
+        app.dialog = Some(d);
+        return;
+    }
+    // Capture Position: Move/Copy's triad on the part, where the feature puts it.
+    if matches!(d.kind, Kind::CapturePosition(_)) {
+        if let Some(t) = crate::dialogs_capture::triad(app, &d)
+            && let Some(g) = crate::gizmo::show(
+                ui,
+                painter,
+                proj,
+                egui::Id::unique(crate::dialogs_capture::TRIAD_ID),
+                &t,
+                snap_step(app.cam.half_height(), grid_ctx),
+            )
+        {
+            crate::dialogs_capture::drag(app, &mut d, g, grid_ctx);
         }
         app.dialog = Some(d);
         return;
@@ -2377,7 +2395,7 @@ impl Drop for ToolWindow {
 /// top-left corner. `select_all` re-selects the whole field, both right after a pick and on every
 /// frame a drag is changing the value underneath it: without the latter, a drag that grows the
 /// text (e.g. "4 mm" -> "15 mm") would leave the stale, shorter selection from the pick in place,
-/// covering only part of the new text. With value stepping on, the box stays where it is while
+/// covering only part of the new text. With wheel stepping on, the box stays where it is while
 /// the pointer is over it: the wheel steps its value (`value_step`), which moves the arrow tip
 /// the box follows, and a box sliding out from under the pointer would hand the next notch to
 /// the camera.
@@ -2666,7 +2684,7 @@ fn value_box_full(
         let (r, pivot) = dock.clear_place(bar, box_size(ui, area, label, note), view, place)?;
         Some((pivot.pos_in_rect(&r), pivot))
     });
-    // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
+    // Held in place while the pointer is over it and the wheel can step it (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
     let held =

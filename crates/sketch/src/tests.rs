@@ -8137,6 +8137,78 @@ fn a_slanted_infinite_line_fixed_by_angle_and_offset_shows_no_freedom_wherever_i
     }
 }
 
+/// #28954: the freedoms without those of construction geometry. A 20 x 10 rectangle on the origin
+/// is placed; a construction line from its corner with a loose end has two freedoms, a loose
+/// construction circle three, and neither moves the drawing. A rectangle that slides, or that a
+/// loose construction line carries, still shows that freedom.
+#[test]
+fn freedoms_that_move_construction_geometry_only_can_be_left_out() {
+    use crate::drawing_dof;
+    let rectangle = |tied: bool| {
+        let mut sk = Sketch::new();
+        let at = [v(0.0, 0.0), v(20.0, 0.0), v(20.0, 10.0), v(0.0, 10.0)];
+        let p: Vec<usize> = at.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+        let l: Vec<usize> = (0..4).map(|i| sk.add_line_pts(p[i], p[(i + 1) % 4], None).unwrap()).collect();
+        for (i, l) in l.iter().enumerate() {
+            let k = if i % 2 == 0 { ConstraintKind::Horizontal { l: *l } } else { ConstraintKind::Vertical { l: *l } };
+            sk.add_constraint(k, None).unwrap();
+        }
+        sk.add_constraint(ConstraintKind::Distance { p: p[0], q: p[1], value: 20.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: p[1], q: p[2], value: 10.0 }, None).unwrap();
+        if tied {
+            sk.add_constraint(ConstraintKind::Coincident { p: p[0], q: 0 }, None).unwrap();
+        }
+        (sk, p, l)
+    };
+    let counts = |sk: &mut Sketch| {
+        let rep = crate::solve(sk);
+        assert!(rep.ok(), "{rep:?}");
+        (rep.shown_dof(), drawing_dof(sk, &rep))
+    };
+    let (mut sk, p, _) = rectangle(true);
+    assert_eq!(counts(&mut sk), (0, 0));
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2), "a line of the drawing counts");
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (2, 0));
+    let circle = sk.add_circle(v(40.0, 5.0), 3.0, None, None).unwrap();
+    assert_eq!(counts(&mut sk), (5, 3));
+    sk.curves[circle].construction = true;
+    assert_eq!(counts(&mut sk), (5, 0));
+    let parts = sk.construction_parts();
+    assert!(parts.point(end) && !parts.point(p[2]) && !parts.point(0) && parts.curve(aid) && !parts.curve(0), "{parts:?}");
+
+    // The rectangle itself slides: its two freedoms stay, the loose end's go.
+    let (mut sk, p, _) = rectangle(false);
+    let end = sk.add_point(v(31.0, 22.0), None).unwrap();
+    let aid = sk.add_line_pts(p[2], end, None).unwrap();
+    sk.curves[aid].construction = true;
+    assert_eq!(counts(&mut sk), (4, 2));
+
+    // Carried by a construction line from the origin that may turn: that one freedom moves the
+    // drawing, so it counts.
+    let (mut sk, p, _) = rectangle(false);
+    let aid = sk.add_line_pts(0, p[2], None).unwrap();
+    sk.curves[aid].construction = true;
+    let long = 500f64.sqrt();
+    sk.add_constraint(ConstraintKind::Distance { p: 0, q: p[2], value: long }, None).unwrap();
+    assert_eq!(counts(&mut sk), (1, 1));
+
+    // A point on its own can place a hole: it counts.
+    let mut sk = Sketch::new();
+    sk.add_point(v(3.0, 4.0), None).unwrap();
+    assert_eq!(counts(&mut sk), (2, 2));
+
+    // An infinite line's slides were never shown, and its angle and offset are its own.
+    let (mut sk, _, _) = rectangle(true);
+    let a = sk.add_point(v(-3.0, 1.0), None).unwrap();
+    let b = sk.add_point(v(-5.0, 9.0), None).unwrap();
+    let l = sk.add_line_pts(a, b, None).unwrap();
+    (sk.curves[l].infinite, sk.curves[l].construction) = (true, true);
+    assert_eq!(counts(&mut sk), (2, 0));
+}
+
 /// #28843: freedoms that are not a slide stay. Two free infinite lines kept parallel have an
 /// angle and two offsets (3), and a free point at a distance from an infinite line's point ties
 /// that point, which then keeps its slide: the line's two freedoms, the point's slide and the

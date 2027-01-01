@@ -1453,7 +1453,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 (s, rest, differs)
             }
             None => {
-                let mut s = Session::default();
+                let mut s = Session::new_design("Untitled");
                 s.set_validation(validation);
                 (s, overrides.clone(), Vec::new())
             }
@@ -1694,7 +1694,7 @@ fn open_overriding(
             if !overrides.is_empty() {
                 override_script(cmd, &mut script, overrides, false)?;
             }
-            let mut s = Session::default();
+            let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, "-", &script, lost)?;
@@ -1703,7 +1703,7 @@ fn open_overriding(
         (None, Some(p)) if !overrides.is_empty() && is_script(p) => {
             let mut script = script_of(read_script_json(p)?)?;
             override_script(cmd, &mut script, overrides, false)?;
-            let mut s = Session::default();
+            let mut s = Session::new_design("Untitled");
             s.param_check = check;
             s.set_validation(validation);
             run_script_noting(&mut s, p, &script, lost)?;
@@ -2664,7 +2664,7 @@ fn cmd_exec(args: &[String]) -> Result<(), String> {
     }
     let mut s = match input {
         Some(path) => load(path)?,
-        None => Session::default(),
+        None => Session::new_design("Untitled"),
     };
     if !command_may_undo(id) {
         s.set_keep_step_evaluations(false);

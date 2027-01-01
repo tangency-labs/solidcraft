@@ -16,6 +16,7 @@ use solidcore_ops::boolean::{
     boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
+use solidcore_ops::session::telling_sunk_cylinders;
 use solidcore_ops::sweep::{
     extrude, join_arcs, revolve, sweep_placed, zone_tolerance, Curve, DraftCorner, Join, SweepFrame,
 };
@@ -2476,6 +2477,318 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
             volume(&cut)
         );
     }
+}
+
+/// #38419: a box over the foot of a tube, its one side a gap g inside the wall of the bore, whose
+/// two rims are rounded. The side meets the lower round in two branches that end on the rim
+/// 2√(2 r g) apart, 0.005 to 0.006 mm for a gap of a millionth. The trace of one was ended on the other's end, the
+/// cut line was left open, and the cut gave the whole tube back. The box shares with the tube,
+/// at each height, the part between the box's two sides of the ring from the bore to the
+/// outside; over the round, `size` high, the bore's radius is r + size (1 − sin θ) at
+/// size (1 − cos θ) above the foot.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_box_side_a_hair_inside_a_bore_with_rounded_rims_combines() {
+    all_fixes();
+    let (outside, bore, height, size) = (
+        13.052656520475987,
+        3.988068071802873,
+        41.018923941911495,
+        1.274587613290846,
+    );
+    // the box from 1.3 below the tube's foot, `far` to `bore - gap` across, 31.3 mm wide
+    let (far, half_width, tall): (f64, f64, f64) =
+        (-12.980386493792784, 15.663187824571184, 27.860192461162825);
+    let circle = |radius: f64, z: f64, tall: f64| {
+        let rim = [Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let up = [0.0, 0.0, 1.0];
+        extrude(&rim, up, tall, 0.0, DraftCorner::default(), true).unwrap()
+    };
+    let hole = through_record(&circle(bore, -height - 5.0, height + 10.0));
+    let tube = through_record(&circle(outside, -height, height));
+    let tube = boolean(tube, hole, BooleanOp::Subtract).unwrap().unwrap();
+    let tube = through_record(&tube);
+    let rims = [-height, 0.0]
+        .map(|z| common::edge_at(&tube, [-2.3928408430817236, 3.1904544574422986, z]));
+    let sizes = [size; 2];
+    blend(&tube, Blend::Round, &rims, &sizes, &[], Corners::Filled).unwrap();
+    let tube = through_record(&tube);
+
+    // the disc of radius `r` up to `y` from its centre
+    let disc = |r: f64, y: f64| {
+        let y = y.clamp(-r, r);
+        r * r * (PI / 2.0 + (y / r).asin()) + y * (r * r - y * y).sqrt()
+    };
+    let a = bore + size;
+    let rounded = PI * size * (a * a - PI / 2.0 * a * size + 2.0 / 3.0 * size * size);
+    let whole =
+        PI * outside * outside * height - PI * bore * bore * (height - 2.0 * size) - 2.0 * rounded;
+    for (gap, op) in [
+        (-1e-6, BooleanOp::Subtract),
+        (1e-7, BooleanOp::Subtract),
+        (3e-7, BooleanOp::Subtract),
+        (5e-7, BooleanOp::Subtract),
+        (8e-7, BooleanOp::Subtract),
+        (1e-6, BooleanOp::Subtract),
+        (1.0889768729995239e-6, BooleanOp::Subtract),
+        (1.0889768729995239e-6, BooleanOp::Intersect),
+        (1.0889768729995239e-6, BooleanOp::Union),
+        (1.2e-6, BooleanOp::Subtract),
+        (1e-4, BooleanOp::Subtract),
+    ] {
+        let near_side = bore - gap;
+        let plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 0.0, -height - 1.3),
+            x: solidcore_record::Vec3::new(0.14328979964186886, 0.9896807734409075, 0.0),
+            y: solidcore_record::Vec3::new(-0.9896807734409075, 0.14328979964186886, 0.0),
+        };
+        let corners = [
+            Vec2::new(-half_width, far),
+            Vec2::new(half_width, far),
+            Vec2::new(half_width, near_side),
+            Vec2::new(-half_width, near_side),
+        ];
+        let region = Region2 {
+            outer: Loop2::polygon(&corners),
+            holes: vec![],
+        };
+        let tool = extrude_planar_regions(&plane, &[region], 0.0, tall).unwrap();
+        let made = boolean(tube.copy().unwrap(), through_record(&tool), op);
+        let made = made
+            .unwrap_or_else(|e| panic!("{gap} {op:?}: {e:?}"))
+            .unwrap();
+
+        let ring = |r: f64| {
+            disc(outside, near_side) - disc(outside, far) - disc(r, near_side) + disc(r, far)
+        };
+        let step = PI / 2.0 / 4000.0;
+        let round: f64 = (0..4000)
+            .map(|i| {
+                let sin = ((f64::from(i) + 0.5) * step).sin();
+                ring(bore + size * (1.0 - sin)) * size * sin * step
+            })
+            .sum();
+        let shared = round + ring(bore) * (tall - 1.3 - size);
+        let want = match op {
+            BooleanOp::Subtract => whole - shared,
+            BooleanOp::Intersect => shared,
+            BooleanOp::Union => whole + 2.0 * half_width * (near_side - far) * tall - shared,
+        };
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{gap} {op:?}: {}", report.text);
+        assert!(
+            near(volume(&made), want),
+            "{gap} {op:?}: {}, closed form {want}",
+            volume(&made)
+        );
+    }
+}
+
+/// #38419: a box whose side stands a gap g inside the wall of a bore with a chamfered rim. The
+/// side meets the chamfer in two branches that end on the rim 2√(2 r g) apart, 0.0055 to
+/// 0.0086 mm here, and the wall in a line that ends on the rim between them. That third point
+/// joins whichever of the two rounding makes the nearer, so the angle of the bore's seam decided
+/// between the right body, a refusal and the whole tube. Where that fails, it is now done again
+/// with the point in the place of both. At each height the box shares with the
+/// tube the segments that its side cuts off the outside and off the bore, the one less the other;
+/// over a chamfer the bore's radius grows by the height past the chamfer's edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_box_side_a_hair_inside_a_chamfered_bore_does_not_depend_on_the_seam() {
+    // outside, bore, height, chamfer, whether the foot is chamfered too; the box's foot, its
+    // height, its side and far side from the axis, half its width, and the way along its side
+    type Part = ([f64; 4], bool, [f64; 5], [f64; 2]);
+    all_fixes();
+    let parts: [Part; 3] = [
+        (
+            [
+                12.191575155913437,
+                6.391204067650012,
+                28.069915259794726,
+                0.22885856438845825,
+            ],
+            false,
+            [
+                -21.352080605782746,
+                22.452080605782747,
+                -6.391203383610449,
+                -22.240251086297917,
+                14.629890187096123,
+            ],
+            [0.1258403021278747, -0.9920505120004551],
+        ),
+        (
+            [
+                11.05362561146036,
+                5.907776875352701,
+                33.23964740996554,
+                0.9298041852709333,
+            ],
+            false,
+            [
+                -29.326356617476648,
+                30.42635661747665,
+                5.9077753229059695,
+                20.277488617804437,
+                13.264350733752432,
+            ],
+            [0.9784432934416505, 0.20651566894319742],
+        ),
+        (
+            [
+                13.974831278694303,
+                8.150700708271819,
+                17.781622524608455,
+                0.7133447858522626,
+            ],
+            true,
+            [
+                -19.081622524608456,
+                16.554196065601637,
+                8.150700243771924,
+                26.317980906074517,
+                16.769797534433163,
+            ],
+            [0.9248319543868408, 0.38037594054437296],
+        ),
+    ];
+    let up = [0.0, 0.0, 1.0];
+    for ([outside, bore, height, size], foot, [low, tall, side, far, half], [c, s]) in parts {
+        let plane = Plane {
+            origin: solidcore_record::Vec3::new(0.0, 0.0, low),
+            x: solidcore_record::Vec3::new(c, s, 0.0),
+            y: solidcore_record::Vec3::new(-s, c, 0.0),
+        };
+        let (y0, y1) = (side.min(far), side.max(far));
+        let corners = [[-half, y0], [half, y0], [half, y1], [-half, y1]];
+        let region = Region2 {
+            outer: Loop2::polygon(&corners.map(|[x, y]| Vec2::new(x, y))),
+            holes: vec![],
+        };
+        let tool = extrude_planar_regions(&plane, &[region], 0.0, tall).unwrap();
+        let tool = through_record(&tool);
+
+        // the bore's radius `depth` from a chamfered end, and a disc's part past the side
+        let radius = |depth: f64| bore + (size - depth).max(0.0);
+        let segment = |r: f64| {
+            let h = side.abs().min(r);
+            r * r * (h / r).acos() - h * (r * r - h * h).sqrt()
+        };
+        let (bottom, top) = (low.max(-height), (low + tall).min(0.0));
+        let steps = 40_000;
+        let step = (top - bottom) / f64::from(steps);
+        let shared: f64 = (0..steps)
+            .map(|i| {
+                let z = bottom + (f64::from(i) + 0.5) * step;
+                let end = if foot { (-z).min(z + height) } else { -z };
+                (segment(outside) - segment(radius(end))) * step
+            })
+            .sum();
+        // the ring a chamfer takes off beyond the bore, a cone's frustum less its core
+        let wide = bore + size;
+        let ring = PI * size * ((wide * wide + wide * bore + bore * bore) / 3.0 - bore * bore);
+        let ends = if foot { 2.0 } else { 1.0 };
+        let whole = PI * (outside * outside - bore * bore) * height - ends * ring;
+
+        for seam in [0.0, 0.6131, 2.0, 4.0] {
+            let post = |radius: f64, z: f64, tall: f64| {
+                let rim = [Curve::Arc {
+                    center: [0.0, 0.0, z],
+                    axis: up,
+                    reference: [1.0, 0.0, 0.0],
+                    radius,
+                    start: seam,
+                    end: seam + TAU,
+                }];
+                let post = extrude(&rim, up, tall, 0.0, DraftCorner::default(), true);
+                through_record(&post.unwrap())
+            };
+            let hole = post(bore, -height - 5.0, height + 10.0);
+            let tube = boolean(post(outside, -height, height), hole, BooleanOp::Subtract);
+            let tube = through_record(&tube.unwrap().unwrap());
+            let at = |z: f64| [-0.6 * bore, 0.8 * bore, z];
+            let mut rims = vec![common::edge_at(&tube, at(0.0))];
+            if foot {
+                rims.push(common::edge_at(&tube, at(-height)));
+            }
+            let sizes = vec![size; rims.len()];
+            blend(&tube, Blend::Chamfer, &rims, &sizes, &[], Corners::Filled).unwrap();
+            let tube = through_record(&tube);
+            for (op, want) in [
+                (BooleanOp::Subtract, whole - shared),
+                (BooleanOp::Intersect, shared),
+            ] {
+                let made = common::settled(&tube, &tool, op);
+                let made = made.unwrap_or_else(|e| panic!("{bore} {seam} {op:?}: {e:?}"));
+                let made = made.unwrap();
+                let report = made.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{bore} {seam} {op:?}: {}", report.text);
+                let got = volume(&made);
+                assert!(
+                    near(got, want),
+                    "{bore} {seam} {op:?}: {got}, closed form {want}"
+                );
+            }
+        }
+    }
+}
+
+/// #38419, #37299: a box whose side stands 1.2e-6 mm inside the wall of a bore with chamfered
+/// rims, the box on the bore's side of it. What the box shares with the tube lies on both sides
+/// of the bore, 0.007 mm apart along its wall, and comes out as one body, as designs were saved.
+/// Reading the touch between the two crossings in the place of both makes two, so that is
+/// tried only where this fails. At each height the two hold the box's section less the bore's; over
+/// a chamfer the bore's radius grows by the height past the chamfer's edge.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_box_side_a_hair_inside_a_bore_leaves_its_two_sides_joined() {
+    all_fixes();
+    let (bore, chamfer): (f64, f64) = (5.002790573655601, 1.0005581147311202);
+    let cylinder = |radius, foot, height| {
+        through_record(&solidcore_ops::make_cylinder([0.0, 0.0, foot], radius, height).unwrap())
+    };
+    let hole = cylinder(bore, -45.0, 50.0);
+    let tube = boolean(
+        cylinder(8.504743975214522, -40.0, 40.0),
+        hole,
+        BooleanOp::Subtract,
+    );
+    let tube = through_record(&tube.unwrap().unwrap());
+    let rims = [-40.0, 0.0].map(|z| common::edge_at(&tube, [-bore, 0.0, z]));
+    let sizes = [chamfer; 2];
+    blend(&tube, Blend::Chamfer, &rims, &sizes, &[], Corners::Filled).unwrap();
+    let tube = through_record(&tube);
+    let corner = [-6.2954859336358435, 2.3238208790412536, -37.99944188526888];
+    let size = [12.590971867271687, 2.678968536391457, 37.49916282790332];
+    let tool = through_record(&make_box(corner, size).unwrap());
+    let made = common::settled(&tube, &tool, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+
+    // half of a disc's part from its middle to `y`
+    let half = |y: f64, r: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).asin());
+    let steps = 40_000;
+    let step = size[2] / f64::from(steps);
+    let want: f64 = (0..steps)
+        .map(|i| {
+            let depth = -corner[2] - (f64::from(i) + 0.5) * step;
+            let r = bore + (chamfer - depth).max(0.0);
+            let disc = half(corner[1] + size[1], r) - half(corner[1], r);
+            (size[0] * size[1] - 2.0 * disc) * step
+        })
+        .sum();
+    let report = made.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let got = volume(&made);
+    assert!(near(got, want), "{got}, closed form {want}");
+    assert_eq!(made.solid_count().unwrap(), 1);
 }
 
 /// A hole of radius 1 along y beside a hole of radius 2.5 along z, its axis 3.5 − ε from the
@@ -11570,7 +11883,8 @@ fn a_ball_a_hair_past_a_square_bars_corners_rounds_them_off() {
 
 /// A 40 × 30 × 10 box and an r 5 cylinder lying along its top face, 50 long so that it runs
 /// past both ends, sunk d into it just past the zone tolerance (1e-5 per edge, so t = 2e-5 for
-/// two edges), its seam at five angles from its lowest line (solidcraft#21194's sweep). The
+/// two edges; d past 1e-5 is a depth of its own, `booleans.md` §5), its seam at five angles from
+/// its lowest line (solidcraft#21194's sweep). The
 /// cylinder meets the top face in two lines h = √(2 r d − d²) either side of y = 15 (0.0297
 /// apart at d = 2.2e-5), leaving it at asin(h / r) = 0.17°. Between them the plane and the
 /// cylinder's lowest strip part to d at the middle and close again, and the sector search,
@@ -11585,37 +11899,43 @@ fn a_ball_a_hair_past_a_square_bars_corners_rounds_them_off() {
 /// between the lines, 2 r asin(h / r) wide; the union adds the cylinder less that groove.
 /// The faces cross at the small angle θ = asin(h / r), so each line is fixed along them only
 /// to the edge tolerance over sin θ (`booleans.md`, near-coincident strips): the areas are
-/// checked within 40 · 2 · 1e-5 / sin θ = 0.28 of the closed form, a quarter of the strip
-/// (1.15 to 1.19) a refused cut would leave.
+/// checked within 40 · 2 · 1e-5 / sin θ = 0.28 (0.38 at d = 1.1e-5) of the closed form, where a
+/// lost groove leaves the whole strip, 80 h = 1.15 to 1.19 (0.84 at d = 1.1e-5).
+///
+/// Up to t the two are told apart only on request (`telling_sunk_cylinders`), a second try at a
+/// refused boolean. The finer tolerance that takes is the boolean's alone: the result has the
+/// operands' own.
+///
+/// The counts, by hand: the lines split the top face in two and take the middle out of the
+/// box's two end edges there, with an arc across each gap. So the box's 6 faces, 12 edges and 8
+/// vertices become 7, 12 + 2 · 2 + 2 = 18 and 12, and the difference adds the floor. The union
+/// adds the wall and the two caps, two rims and the seam, and the seam's two ends. A seam on the
+/// lowest line splits the floor and both arcs of the difference; in the union it leaves the
+/// box's inside in two pieces and splits both arcs.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
     all_fixes();
     let r: f64 = 5.0;
-    for d in [2.05e-5, 2.1e-5, 2.2e-5] {
+    for d in [1.1e-5, 1.5e-5, 1.9e-5, 1.99e-5, 2.05e-5, 2.1e-5, 2.2e-5] {
         let h = (2.0 * r * d - d * d).sqrt();
         let groove = (r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h) * 40.0;
         let top = 40.0 * (30.0 - 2.0 * h);
         let floor = 40.0 * 2.0 * r * det::asin(h / r);
         let slack = 40.0 * 2.0 * 1e-5 / (h / r);
         for seam in [0.0, 0.01, 0.6131, PI / 2.0, PI] {
-            let (sin, cos) = det::sin_cos(seam);
             for op in [BooleanOp::Union, BooleanOp::Subtract] {
                 let case = format!("d {d}, seam {seam}, {op:?}");
                 let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
-                // Its seam (the local x axis) at `seam` from straight down, its axis along x.
-                let cylinder = solidcore_ops::make_cylinder([0.0; 3], r, 50.0).unwrap();
-                cylinder
-                    .transform(&[
-                        [0.0, sin, -cos, 0.0],
-                        [0.0, cos, sin, 0.0],
-                        [1.0, 0.0, 0.0, 0.0],
-                        [-5.0, 15.0, 15.0 - d, 1.0],
-                    ])
-                    .unwrap();
-                let got = boolean(block, cylinder, op)
-                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
-                    .unwrap();
+                let own = block.to_record().unwrap().0.tolerance;
+                let cylinder = cylinder_sunk(d, seam);
+                let got = if d < 2e-5 {
+                    telling_sunk_cylinders(|| boolean(block, cylinder, op))
+                } else {
+                    boolean(block, cylinder, op)
+                }
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                .unwrap();
                 assert_eq!(got.solid_count().unwrap(), 1, "{case}");
                 assert!(got.is_manifold_solid().unwrap(), "{case}");
                 assert!(got.check(CheckLevel::All).unwrap().is_valid(), "{case}");
@@ -11629,6 +11949,19 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
                     volume(&got)
                 );
                 let (record, order) = got.to_record().unwrap();
+                let counts = (
+                    record.faces.len(),
+                    record.edges.len(),
+                    record.vertices.len(),
+                );
+                let want = match (op, seam == 0.0) {
+                    (BooleanOp::Union, false) => (7 + 3, 18 + 3, 12 + 2),
+                    (BooleanOp::Union, true) => (7 + 3, 18 + 3 + 3, 12 + 2 + 2),
+                    (_, false) => (7 + 1, 18, 12),
+                    (_, true) => (7 + 2, 18 + 3, 12 + 2),
+                };
+                assert_eq!(counts, want, "{case}: faces, edges, vertices");
+                assert_eq!(record.tolerance, own, "{case}");
                 let area_on = |on: &dyn Fn(&Surface) -> bool| -> f64 {
                     (0..record.faces.len())
                         .filter(|&f| on(&record.faces[f].surface))
@@ -11664,6 +11997,66 @@ fn a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it() {
             }
         }
     }
+}
+
+/// The r 5 cylinder of [`a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it`],
+/// 50 long along x at y = 15 and sunk `d` into the face z = 10, its seam at `seam` from its
+/// lowest line.
+#[allow(clippy::disallowed_methods)] // the test's placement, not ops computing geometry
+fn cylinder_sunk(d: f64, seam: f64) -> Body {
+    let (sin, cos) = det::sin_cos(seam);
+    let cylinder = solidcore_ops::make_cylinder([0.0; 3], 5.0, 50.0).unwrap();
+    cylinder
+        .transform(&[
+            [0.0, sin, -cos, 0.0],
+            [0.0, cos, sin, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [-5.0, 15.0, 15.0 - d, 1.0],
+        ])
+        .unwrap();
+    cylinder
+}
+
+/// One tool with a cylinder sunk 1.5e-5 into a block's top and, bridged to it above, a 6 × 5
+/// foot 3e-6 over the same top. The foot is in contact at the bodies' own tolerance and would
+/// not be at the one that tells the cylinder from the top, so the union keeps the first
+/// (solidcraft#21194), also where a second try asks for the other: the foot's end and the top
+/// under it are gone, 30 each, and no slit is left between them. By hand, over the block and the
+/// tool apart, that is 60 less, and less the groove's strip of the top, its floor and its two ends. The areas hold within the
+/// tolerance over the small angle the cylinder crosses the top at, as in
+/// [`a_cylinder_sunk_just_past_the_tolerance_into_a_box_face_joins_and_cuts_it`].
+///
+/// Faces: the block's 6 and one more for the parted top, the cylinder's 3, the bridge's 4
+/// between its ends and the foot's 5 over its end. A slit would add a sixth.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_foot_resting_beside_a_cylinder_sunk_a_hair_stays_joined() {
+    all_fixes();
+    let (r, d): (f64, f64) = (5.0, 1.5e-5);
+    let area = |body: &Body| -> f64 {
+        let (record, order) = body.to_record().unwrap();
+        (0..record.faces.len())
+            .map(|f| body.face_area(&order, f, 1e-10).unwrap())
+            .sum()
+    };
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let bridge = make_box([6.0, 3.0, 14.0], [4.0, 12.0, 1.5]).unwrap();
+    let foot = make_box([5.0, 1.0, 10.0 + 3e-6], [6.0, 5.0, 6.0]).unwrap();
+    let tool = union(union(cylinder_sunk(d, 0.6131), bridge), foot);
+    let apart = 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0) + area(&tool);
+    let block = make_box([0.0; 3], [40.0, 30.0, 10.0]).unwrap();
+    let joined = telling_sunk_cylinders(|| union(block, tool));
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    assert!(joined.is_manifold_solid().unwrap());
+    assert!(joined.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(joined.to_record().unwrap().0.faces.len(), 6 + 1 + 3 + 4 + 5);
+    let h = (2.0 * r * d - d * d).sqrt();
+    let segment = r * r * 2.0 * det::asin((d / (2.0 * r)).sqrt()) - (r - d) * h;
+    let groove = 40.0 * 2.0 * h + 40.0 * 2.0 * r * det::asin(h / r) + 2.0 * segment;
+    let want = apart - 2.0 * 6.0 * 5.0 - groove;
+    let slack = 2.0 * 40.0 * 2.0 * 1e-5 / (h / r);
+    let got = area(&joined);
+    assert!((got - want).abs() <= slack, "{got} vs {want}");
 }
 
 /// The length of the line through (x, z) parallel to y that lies in the cube −20..20 less a
