@@ -2696,3 +2696,75 @@ fn legs_and_throat_gives_no_sizes_for_a_half_past_its_bound() {
     assert!((a - throat).abs() <= 1e-12, "{a}");
     assert!(legs_and_throat(Size::Throat(throat), right, BeadFace::Halves([1.0, 0.0])).is_some());
 }
+
+/// Beads round two ribs that cross run into each other (tangency-labs/solidcraft#46272): on a base
+/// a rib `w` wide along x from -80 to 80, another along y halved over it, so that its foot stands
+/// from w / 2 to 80 each way. With legs of a * sqrt(2) a bead holds a * a to the millimetre: two of
+/// 160 beside the first rib, four of 80 - w / 2 beside the other. For w = 8, a = 3 that is
+/// 9 * (2 * 160 + 4 * 76) = 5616, for w = 6, a = 2 it is 4 * (2 * 160 + 4 * 77) = 2512. An end
+/// of each of the four lies in a long one, against the first rib's side, so the beads have edges
+/// in common and a point of a bead's end can lie inside the other. Each stays a solid of its
+/// own, in whatever order they are asked for; what two hold in common is the caller's to join.
+#[test]
+fn beads_that_run_into_each_other_stay_solids_of_their_own() {
+    let sizes = [(8.0, 3.0, 5616.0), (6.0, 2.0, 2512.0)];
+    for ((w, a, want), m) in sizes.into_iter().flat_map(|s| [(s, 0.0), (s, 600.0)]) {
+        let (half, leg) = (w / 2.0, a * std::f64::consts::SQRT_2);
+        let cut = |from: [f64; 3], size: [f64; 3], tool: [f64; 3]| {
+            let (whole, notch) = (make_box(from, size), make_box(tool, [w, w, 25.0]));
+            let op = solidcore_ops::BooleanOp::Subtract;
+            solidcore_ops::boolean::boolean(whole.unwrap(), notch.unwrap(), op)
+                .unwrap()
+                .unwrap()
+        };
+        let base = make_box([-100.0, m - 100.0, 0.0], [200.0, 200.0, 10.0]).unwrap();
+        let notch = |z: f64| [-half, m - half, z];
+        let along_x = cut([-80.0, m - half, 10.0], [160.0, w, 50.0], notch(35.0));
+        let along_y = cut([-half, m - 80.0, 10.0], [w, 160.0, 50.0], notch(10.0));
+        let (top, base_order) = record_face_at(&base, [50.0, m + 50.0, 10.0]);
+        let (_, x_order) = along_x.to_record().unwrap();
+        let (_, y_order) = along_y.to_record().unwrap();
+        let parts = [
+            (&along_x, &x_order),
+            (&along_y, &y_order),
+            (&base, &base_order),
+        ];
+        let between = |part: usize, on: [f64; 3], line: [[f64; 3]; 2]| {
+            let (side, _) = record_face_at(parts[part].0, on);
+            Placed::Between(Between {
+                parts: [part, 2],
+                faces: [side, top],
+                line,
+                size: Size::Legs([leg, leg]),
+            })
+        };
+        let mut joints = Vec::new();
+        for s in [-half, half] {
+            let at = |x: f64| [x, m + s, 10.0];
+            joints.push(between(0, [50.0, m + s, 20.0], [at(-80.0), at(80.0)]));
+        }
+        for s in [-half, half] {
+            for way in [-1.0, 1.0] {
+                let at = |y: f64| [s, m + way * y, 10.0];
+                joints.push(between(1, [s, m + 50.0, 50.0], [at(half), at(80.0)]));
+            }
+        }
+        for first in 0..joints.len() {
+            for back in [false, true] {
+                let mut order = joints.clone();
+                order.rotate_left(first);
+                if back {
+                    order.reverse();
+                }
+                let name =
+                    format!("{w} wide, a {a}, about y = {m}, from joint {first}, back {back}");
+                let made = weld_among(&parts, &order, 0.0, &[], [End::Square; 2])
+                    .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                let v = made.volume(1e-9);
+                let v = v.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert!((v - want).abs() <= 1e-3, "{name}: {v}");
+                assert_eq!(made.solid_count().unwrap(), 6, "{name}");
+            }
+        }
+    }
+}

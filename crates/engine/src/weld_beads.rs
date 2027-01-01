@@ -623,12 +623,22 @@ impl AsSaved {
     }
 }
 
-/// How `built`, a weld's beads as this build makes them, differ from its `saved` ones; none where they are the same.
+/// How `built`, a weld's beads as this build makes them, differ from its `saved` ones; none where they are the same,
+/// in whatever order.
 fn beads_differ(saved: &[ModelBody], built: &Result<Vec<ModelBody>, String>) -> Option<String> {
     match built {
         Err(why) => Some(format!("it is no longer built: {}", why.trim_end_matches('.'))),
         Ok(built) if built.len() != saved.len() => Some(format!("beads: {} saved, {} rebuilt", saved.len(), built.len())),
-        Ok(built) => saved.iter().zip(built).find_map(|(saved, built)| difference(saved, Some(built))),
+        Ok(built) => {
+            let told = saved.iter().zip(built).find_map(|(saved, built)| difference(saved, Some(built)))?;
+            // (each saved one is taken by one rebuilt one that is the same)
+            let mut left: Vec<&ModelBody> = built.iter().collect();
+            let paired = saved.iter().all(|saved| {
+                let same = left.iter().position(|built| difference(saved, Some(built)).is_none());
+                same.map(|k| left.swap_remove(k)).is_some()
+            });
+            (!paired).then_some(told)
+        }
     }
 }
 
@@ -4726,6 +4736,11 @@ fn a_bead_that_comes_out_differently_stays_as_it_was_saved() {
 
     let saved = s.weld_beads.lock().unwrap().built[&id].beads.clone().unwrap();
     assert_eq!(beads_differ(&saved, &Ok(saved.clone())), None);
+    // the same beads in another order are the same weld; one of them twice is not
+    let (three, four) = (saved[0].clone(), older.weld_beads.lock().unwrap().built[&older.doc.welds[0].id].beads.clone().unwrap().remove(0));
+    let both = [three.clone(), four.clone()];
+    assert_eq!(beads_differ(&both, &Ok(vec![four, three.clone()])), None);
+    assert!(beads_differ(&both, &Ok(vec![three.clone(), three])).is_some());
     assert_eq!(beads_differ(&saved, &Err("no joint.".into())).as_deref(), Some("it is no longer built: no joint"));
     assert_eq!(beads_differ(&saved, &Ok(Vec::new())).as_deref(), Some("beads: 1 saved, 0 rebuilt"));
 }

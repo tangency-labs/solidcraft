@@ -12292,6 +12292,31 @@ fn ribs_crossing_in_slots_are_welded_on_every_foot_edge_w349() {
     }
 }
 
+/// #46272: the ribs above at other widths `w` and throats `a`, the four foot edges picked in other orders: eight
+/// runs of 80 - w / 2, each of the four corners sharing the leg cubed over three, so
+/// 8 a a (80 - w / 2) - 4 (a sqrt 2)^3 / 3. By the order most of the metal was lost (640 of 2433.83), or a bead
+/// ran on through the other rib (5493.09 for 5370.18).
+#[test]
+fn ribs_crossing_in_slots_hold_the_same_weld_whatever_the_order_of_their_edges() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let base = block([-100.0, -100.0, 0.0], [100.0, 100.0, 10.0]);
+    for (w, a, want) in [(8.0, 3.0, 5370.18), (6.0, 2.0, 2433.83), (12.0, 2.5, 3641.07)] {
+        let h = w / 2.0;
+        let x = cut(&block([-80.0, -h, 10.0], [80.0, h, 60.0]), &block([-h, -h, 35.0], [h, h, 60.0]));
+        let z = cut(&block([-h, -80.0, 10.0], [h, 80.0, 60.0]), &block([-h, -h, 10.0], [h, h, 35.0]));
+        let foot = |name: &str, b: &Body, q: [f64; 3]| edge_pick(name, b.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
+        let edges =
+            [foot("x", &x, [50.0, -h, 10.0]), foot("x", &x, [50.0, h, 10.0]), foot("z", &z, [-h, 50.0, 10.0]), foot("z", &z, [h, 50.0, 10.0])];
+        for order in [[0, 1, 2, 3], [0, 1, 3, 2], [2, 3, 0, 1], [3, 0, 2, 1]] {
+            let line = order.iter().map(|&i: &usize| edges[i].clone()).collect();
+            let s = saved("fillet", &[("a", a)], vec![("line", line)], |s| s.face = "flat".into());
+            let got = build_weld(&s, &[("base", &base), ("x", &x), ("z", &z)]).unwrap_or_else(|e| panic!("{w}, {order:?}: {e}"));
+            let v = volume_of(&got.bodies);
+            assert!((v - want).abs() < 0.5, "{w}, {order:?}: {v} for {want}, {:?}", got.notices);
+        }
+    }
+}
+
 /// W561 (B18-1): one foot edge of each of the ribs above: 2 x 9 x 152 less the 25.456 the two beads share in the one
 /// corner they meet in, 2710.54, the far stretch of rib z with it (cut at rib z, x's bead took it away as a crumb).
 /// With 0.25 mm play in the slots, all four edges: x's beads less what lies in rib z, which ends 0.25 behind x's
