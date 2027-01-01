@@ -77,8 +77,9 @@ fn a_choice_scx_does_not_build_is_refused() {
     assert!(matches!(e, BackendError::Unsupported(_)), "{e:?}");
 }
 
-/// Where a chamfer's two distances go: the first along the face that leans most the way asked. Where
-/// neither leans more it is refused, as the wrong one would be another shape.
+/// Where a chamfer's two distances go: the first along the face that leans most the way asked. Of two
+/// that lean alike it is the first one scx names, and the other with `flip`; along a direction of its own
+/// that is refused, as the wrong one would be another shape.
 #[test]
 fn the_first_distance_runs_along_the_face_asked() {
     let body = made(BOX);
@@ -90,8 +91,35 @@ fn the_first_distance_runs_along_the_face_asked() {
         let side = cut(first);
         assert!(has(&side, 8.0, 33.0) && has(&side, 11.0, 31.0), "{first:?}: {side:?}");
     }
-    let e = sides(&*body, UPRIGHT, FirstFace::default()).unwrap_err();
+    // At the corner (11, 22), what the chamfer leaves of the two sides.
+    let ends = |flip| {
+        let at = corners(&*sides(&*body, UPRIGHT, FirstFace { flip, ..FirstFace::default() }).unwrap());
+        (has_at(&at, 9.0, 22.0) && has_at(&at, 11.0, 19.0), has_at(&at, 8.0, 22.0) && has_at(&at, 11.0, 20.0))
+    };
+    assert!(
+        matches!((ends(false), ends(true)), ((true, false), (false, true)) | ((false, true), (true, false))),
+        "{:?} {:?}",
+        ends(false),
+        ends(true)
+    );
+    let e = sides(&*body, UPRIGHT, FirstFace { along: Some(Vec3::Z), ..FirstFace::default() }).unwrap_err();
     assert!(matches!(&e, BackendError::Failed(why) if why.contains("lean alike")), "{e:?}");
+}
+
+/// A round of half the rod's radius touches the rod's axis. The neutral model has no form for that
+/// surface, so the round is refused, and no body comes out that nothing could show.
+#[test]
+fn a_round_that_can_not_be_handed_on_is_refused() {
+    let rod = made(Primitive::Cylinder { base: Vec3::ZERO, axis: Vec3::Z, radius: 4.0, height: 15.0 });
+    let rim = v(4.0, 0.0, 15.0);
+    let e = rounded(&*rod, &[rim], &[2.0], BlendChoices::default()).unwrap_err();
+    assert!(matches!(e.kind(), BackendError::Unsupported(_)), "{e:?}");
+    assert!(rounded(&*rod, &[rim], &[1.5], BlendChoices::default()).unwrap().to_neutral().unwrap().is_ok());
+}
+
+/// Whether one of `corners` is at `x`, `y`, at any height.
+fn has_at(corners: &[[f64; 3]], x: f64, y: f64) -> bool {
+    corners.iter().any(|c| (c[0] - x).abs() < 1e-9 && (c[1] - y).abs() < 1e-9)
 }
 
 /// A blend with no room is too large, and where scx names a size that builds, it does build.

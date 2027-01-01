@@ -142,6 +142,29 @@ fn blends() -> Vec<Blend> {
             volume: 5940.0,
             faces: 7,
         },
+        // Both faces at this edge are upright: which of them takes the 2 is the kernels' to agree on.
+        Blend {
+            what: "an upright edge chamfered by two distances",
+            part: block,
+            blend: |b| chamfer_sides(b, &[UPRIGHT], 2.0, ChamferSide::Distance(3.0), false),
+            volume: 5910.0,
+            faces: 7,
+        },
+        Blend {
+            what: "the same, the other way about",
+            part: block,
+            blend: |b| chamfer_sides(b, &[UPRIGHT], 2.0, ChamferSide::Distance(3.0), true),
+            volume: 5910.0,
+            faces: 7,
+        },
+        // The chamfer takes the hole's whole mouth, 3 deep at the hole's axis.
+        Blend {
+            what: "a chamfer over a hole's mouth",
+            part: bored,
+            blend: |b| chamfer(b, &[ALONG_Y], 8.0),
+            volume: 6000.0 - 120.0 * PI - 640.0 + 12.0 * PI,
+            faces: 8,
+        },
         Blend {
             what: "a chamfer of a distance and an angle",
             part: block,

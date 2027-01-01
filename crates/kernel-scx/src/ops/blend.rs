@@ -13,14 +13,17 @@ mod warned;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use scx_blend::{BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TurnChoice};
+use scx_blend::{BlendAsk, BlendOptions, Blended, Chamfer, EdgeOverflow, InsertError, MadeFace, Size, SurfaceExtension, TraceError, TurnChoice};
 use scx_brep::op::{NotHonoured, WarningKind};
-use scx_brep::{Document, EdgeId, Entity, FaceId};
+use scx_brep::{Document, EdgeId, Entity, FaceId, Origin};
 use scx_num::error::ErrorKind;
 use scx_num::units::Length;
 use scx_surface::blend::Section;
+use solidcraft_kernel_api::history::{Change, FaceOrigin, FaceProv};
 use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
-use solidcraft_kernel_api::{BackendError, BlendChoices, ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, FirstFace, Note, Vec3};
+use solidcraft_kernel_api::{
+    BackendError, BlendChoices, ChamferCorner, ChamferSide, FilletOverflow, FilletTurn, FirstFace, HeldBody as _, Note, Vec3,
+};
 
 use crate::body::ScxBody;
 use crate::call::with_cx;
@@ -109,8 +112,8 @@ pub(crate) fn chamfer_sides(
     }
     // An ask's first face has to be one of the two at each of its edges.
     let mut by_face: BTreeMap<FaceId, Vec<EdgeId>> = BTreeMap::new();
-    for edge in picks::edges(CHAMFER, body, edges)? {
-        by_face.entry(first_face(body, edge, first)?).or_default().push(edge);
+    for (edge, face) in first_faces(body, picks::edges(CHAMFER, body, edges)?, first)? {
+        by_face.entry(face).or_default().push(edge);
     }
     let asks: Vec<BlendAsk> = by_face
         .into_iter()
@@ -125,24 +128,36 @@ pub(crate) fn chamfer_sides(
     blend(CHAMFER, body, &asks, &options(choices)?)?.finish(body, Vec::new())
 }
 
-/// The face of `edge` that a chamfer's first distance runs along: the one whose outward normal leans
-/// most along the direction `first` names (up, where it names none), or the other one with `flip`.
-fn first_face(body: &ScxBody, edge: EdgeId, first: FirstFace) -> Result<FaceId, BackendError> {
+/// Each of `edges` with the face its chamfer's first distance runs along: the one whose outward normal
+/// leans most along the direction `first` names (up, where it names none), or the other one with `flip`.
+/// Along a chain of tangent edges, and across a face that edges with no such lean share, the distance
+/// stays on one side, and where nothing else says it, it goes to the first of an edge's two faces in
+/// scx's order, which is solidcore's.
+fn first_faces(body: &ScxBody, edges: Vec<EdgeId>, first: FirstFace) -> Result<Vec<(EdgeId, FaceId)>, BackendError> {
     let FirstFace { along, flip, sewn_from } = first;
     if sewn_from.is_some() {
         return Err(not_asked(CHAMFER, "its first distance is to run along the surface a face was sewn from"));
     }
-    let [(f0, lean0), (f1, lean1)] = with_cx(CHAMFER, &Document::default(), |cx| {
+    let (leans, kept) = with_cx(CHAMFER, &Document::default(), |cx| {
         let mut budget = cx.budget();
-        scx_blend::edge_faces_along(body.brep(), edge, vector(along.unwrap_or(Vec3::Z)), &mut budget, cx.stop)
-            .map_err(|e| sorted(CHAMFER, e.kind(), e))
+        let toward = vector(along.unwrap_or(Vec3::Z));
+        let failed = |e: TraceError| sorted(CHAMFER, e.kind(), e);
+        let lean = |e| Ok((e, scx_blend::edge_faces_along(body.brep(), e, toward, &mut budget, cx.stop).map_err(failed)?));
+        let leans = edges.into_iter().map(lean).collect::<Result<Vec<_>, BackendError>>()?;
+        let kept = scx_blend::sides_kept_along_chains(body.brep(), &leans).map_err(failed)?;
+        Ok((leans, kept))
     })?;
-    // Solidcore takes the first of two that lean alike in its own order of an edge's faces, which
-    // isn't known here: the wrong one would give another shape without a word.
-    if (lean1 - lean0).abs() <= scx_blend::SIDES_LEAN_APART {
+    // Along a direction of its own, two faces that lean alike are told apart by the surfaces they were
+    // sewn from, which isn't read here.
+    let alike = |(_, [(_, a), (_, b)]): &(EdgeId, [(FaceId, f64); 2])| (a - b).abs() <= scx_blend::SIDES_LEAN_APART;
+    if along.is_some() && leans.iter().any(alike) {
         return Err(not_asked(CHAMFER, "both faces at an edge lean alike, so which of them takes the first distance can't be told"));
     }
-    Ok(if (lean1 > lean0) == flip { f0 } else { f1 })
+    Ok(leans
+        .into_iter()
+        .zip(kept)
+        .map(|((edge, [(f0, _), (f1, _)]), face)| (edge, if flip { if face == f0 { f1 } else { f0 } } else { face }))
+        .collect())
 }
 
 /// What every blend takes besides its edges and sizes: the user's choices, and where there is none,
@@ -242,7 +257,20 @@ impl Made {
         }
         let mut notes = said;
         notes.extend(warned::notes(self.what, body, &done.body, &done.report.warnings, self.gave_up_edge)?);
-        Ok(ScxBody::from_operands(done.body, &done.changes, &[body], |_| None)?.with_notes(notes))
+        // Where the blend is wider than a face beside it, scx cuts the body with a tool: the changes then
+        // say of its face only that it is new, and the blend itself which edge it was made along.
+        let along: BTreeMap<FaceId, EdgeId> = self.blended.made.iter().map(|m| (m.face(), m.edge())).collect();
+        let own = |f: FaceId| {
+            let untold = done.changes.faces.origins(f)?.iter().all(|o| matches!(o, Origin::Free));
+            let edge = body.ids().edge(*along.get(&f).filter(|_| untold)?).ok()?;
+            Some(FaceProv { origins: vec![FaceOrigin::Edge { operand: 0, edge: usize::try_from(edge).ok()? }], change: Change::Generated })
+        };
+        let made = ScxBody::from_operands(done.body, &done.changes, &[body], own)?;
+        // A surface that can't be handed on would leave a body that nothing can show or measure.
+        if let Some(Err(e)) = made.to_neutral() {
+            return Err(e);
+        }
+        Ok(made.with_notes(notes))
     }
 }
 
