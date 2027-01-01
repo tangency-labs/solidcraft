@@ -1108,6 +1108,19 @@ fn point_class(c: solidcraft_smlib::PointClass) -> PointClass {
     }
 }
 
+/// solidcore's location of a point, a region it is unsure of named as that and never read as
+/// material or as outside.
+pub(crate) fn point_location(l: solidcore_ops::PointLocation) -> solidcraft_kernel_api::points::PointLocation {
+    use solidcore_ops::PointLocation as Found;
+    use solidcraft_kernel_api::points::PointLocation;
+    match l {
+        Found::Inside => PointLocation::Inside,
+        Found::Outside => PointLocation::Outside,
+        Found::OnBoundary => PointLocation::On,
+        Found::Unsure { .. } => PointLocation::Undecided,
+    }
+}
+
 /// Refuses a point to classify with a coordinate that is not finite.
 fn finite_point(p: Vec3) -> Result<()> {
     if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
@@ -1168,6 +1181,12 @@ impl solidcraft_kernel_api::BodyQueries for QueriesOf<'_> {
                 .collect::<Result<_>>()?;
             hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
             return Ok(hits);
+        }
+        // a ray past the body's box meets no face of it: no exact form is made to say so (a spot's line
+        // through its stack is asked of every part of the model)
+        let usable = origin.iter().chain(&direction).all(|v| v.is_finite()) && direction.iter().any(|v| *v != 0.0);
+        if usable && !body.is_mesh() && !body.ray_meets_exact_bounds(Vec3::from(origin), Vec3::from(direction)) {
+            return Ok(Vec::new());
         }
         let (form, queries) = match &mut self.rays {
             Some(rays) => rays,
@@ -1696,6 +1715,31 @@ impl Body {
             Ok(Some(p)) => Some(Vec3::from(p)),
             Ok(None) => self.record().vertices.get(vertex).map(|v| Vec3::from(v.point)),
         }
+    }
+
+    /// How many corners face `face` has, where face `other_face` of `other` has as many and each
+    /// corner of this one lies within `tol` of one of that one's
+    /// ([`cad_geom::close_points::each_within`]): the two faces stand on the same points, however
+    /// their surfaces run between them. A corner is an end of one of the face's own edges
+    /// ([`Body::vertex_point`]). `None` where the corners differ, for a face past either body's
+    /// faces, and where a corner has no point.
+    #[track_caller]
+    pub fn face_corners_match(&self, face: usize, other: &Body, other_face: usize, tol: f64) -> Option<usize> {
+        let (here, there) = (self.face_corners(face)?, other.face_corners(other_face)?);
+        cad_geom::close_points::each_within(&here, &there, tol).then_some(here.len())
+    }
+
+    /// The points of the ends of face `face`'s own edges, each once, in vertex order; `None` past
+    /// the body's faces or where a vertex has no point.
+    #[track_caller]
+    fn face_corners(&self, face: usize) -> Option<Vec<Vec3>> {
+        let record = self.try_record().ok()?;
+        if face >= record.faces.len() {
+            return None;
+        }
+        let own = record.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == face));
+        let ends: std::collections::BTreeSet<usize> = own.flat_map(|e| e.vertices).map(|v| v as usize).collect();
+        ends.into_iter().map(|v| self.vertex_point(v)).collect()
     }
 
     /// For each of `edges` (canonical indices), whether its faces meet within `angle` all along
@@ -2934,9 +2978,7 @@ impl Body {
         if let Some(form) = self.ops.get() {
             return Ok(Some(form));
         }
-        solidcraft_smlib::start();
-        let fast = self.unchecked_faces();
-        match solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast)) {
+        match self.ops_form_from_record() {
             Ok(form) => Ok(Some(std::sync::Arc::new(form))),
             Err(e @ (solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })) => {
                 log::debug!("no form for this look: {e}");
@@ -2947,6 +2989,29 @@ impl Body {
                 if self.ops.refuse(OpsRefusal::of(&e)).is_some() { Ok(None) } else { Err(()) }
             }
         }
+    }
+
+    /// A form made from the record now, for the caller alone: nothing of it is kept.
+    fn ops_form_from_record(&self) -> solidcore_ops::Result<(solidcore_ops::Body, solidcore_ops::Order)> {
+        solidcraft_smlib::start();
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcore_ops::Body::from_record_unchecked(&self.record, true, &fast))
+    }
+
+    /// The form as the record gives it, the caller's own: for work whose answer must not depend on
+    /// what was asked of the body before. A question asked of the shared form ([`Body::ops_body`])
+    /// may make the trims a face lacks there, and raise edge tolerances with them (#45447). So this
+    /// is a copy of the shared form while nothing wrote to it, else a form made from the record
+    /// again. None where [`Body::ops_body`] gives none; an error where the body has a form and this
+    /// one could not be made now, which is not to be taken for a body without one.
+    pub(crate) fn ops_body_as_read(&self) -> Option<solidcore_ops::Result<OpsForm>> {
+        if let Some(own) = self.own() {
+            return own.ops_body_as_read();
+        }
+        let shared = self.ops_body()?;
+        let (ops, order) = &*shared;
+        let form = ops.copy_as_made(order).and_then(|copy| copy.map_or_else(|| self.ops_form_from_record(), Ok));
+        Some(form.map(std::sync::Arc::new))
     }
 
     /// For each edge of `self`, the faces it bounds (each once) and its exact polyline points.
@@ -5597,6 +5662,54 @@ impl Body {
         boxes.iter().any(|b| solidcore_ops::affine::point_may_reach_box(corner(b.min), corner(b.max), corner(p), reach))
     }
 
+    /// Whether a circular edge of the body, or the centre of one, may lie within `reach` of `p`,
+    /// as [`crate::circle_edge_at`] measures them: `false` only when none does. Read from the
+    /// record, so asking neither moves a placed copy nor makes its kernel form.
+    ///
+    /// The boxes of [`Body::edges_may_reach`] take a circle or an arc of one by its whole circle,
+    /// so they hold its centre too. The centre of an arc held as a rational spline may lie outside
+    /// its control points, so it is asked for on its own
+    /// ([`solidcore_ops::pick::circle_centres_may_reach`]).
+    #[must_use]
+    pub fn circle_edges_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let p = [p.x, p.y, p.z];
+        let (record, placed) = self.record_as_held();
+        let Some(matrix) = placed else {
+            return solidcore_ops::pick::circle_centres_may_reach(record, &[p], reach);
+        };
+        // Where the copy is placed or, should the move fail, where its part is.
+        let Ok(back) = solidcore_ops::affine::inverse(matrix) else { return true };
+        solidcore_ops::pick::circle_centres_may_reach(record, &[solidcore_ops::affine::apply_point(&back, p), p], reach)
+    }
+
+    /// Whether a cylindrical wall of the body may lie within `reach` of `p`: `false` only when none
+    /// does. Read from the record, as [`Body::circle_edges_may_reach`].
+    ///
+    /// Each straight line of such a wall ends on its face's edges, so the wall is in the box that
+    /// holds them, but for how far they lie off it: an edge or a vertex of an imported part may lie
+    /// its own tolerance off its faces.
+    #[must_use]
+    pub fn cylinder_walls_may_reach(&self, p: Vec3, reach: f64) -> bool {
+        if self.edges_may_reach(p, reach) {
+            return true;
+        }
+        let (record, _) = self.record_as_held();
+        let loosest = record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).fold(record.tolerance, f64::max);
+        self.edges_may_reach(p, reach + loosest)
+    }
+
+    /// The record without moving a copy placed lazily: for one not moved yet its part's, and the
+    /// rigid move that places it.
+    fn record_as_held(&self) -> (&Brep, Option<&[[f64; 4]; 4]>) {
+        match &self.record {
+            RecordCell::Moved(lazy) if lazy.made.get().is_none() => (lazy.source(), Some(&lazy.matrix)),
+            _ => (self.record(), None),
+        }
+    }
+
     /// Where `p` lies against the body, decided exactly on its faces' surfaces and edges' curves
     /// (SMLib's point classification at the body's own tolerance, no mesh): on the boundary when
     /// within that tolerance of a face, an edge or a vertex, else inside its material or outside
@@ -5654,13 +5767,18 @@ impl Body {
                             curve.point(interval[1]).ok_or_else(|| KernelError::Invalid("rim edge".into()))?,
                         )
                     }
-                    brep::Curve::Ellipse { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("an ellipse").into()),
-                    brep::Curve::Polyline { .. } => return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a polyline").into()),
-                    brep::Curve::Spline { .. } | brep::Curve::RationalSpline { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a spline").into());
-                    }
-                    brep::Curve::SurfaceIntersection { .. } => {
-                        return Err(solidcraft_kernel_api::LipRefusal::RimCurve("a curve where two surfaces meet").into());
+                    // Any other curve as the pieces it is in the plane, read exactly.
+                    other => {
+                        let refused = || match other {
+                            brep::Curve::Ellipse { .. } => "an ellipse",
+                            brep::Curve::Polyline { .. } => "a polyline",
+                            brep::Curve::SurfaceIntersection { .. } => "a curve where two surfaces meet",
+                            _ => "a spline",
+                        };
+                        let pieces = rim_pieces(other, interval, plane, self.record.tolerance)
+                            .ok_or_else(|| KernelError::from(solidcraft_kernel_api::LipRefusal::RimCurve(refused())))?;
+                        curves.extend(pieces.into_iter().map(BoundaryCurve::Piece));
+                        continue;
                     }
                 };
                 curves.push(curve);
@@ -6138,13 +6256,38 @@ impl Body {
                 ClassifiedPoint::On { face, normal: UnitNormal { value: normal.value, bound: normal.bound } }
             }
         };
-        body.classify_points_with_normals(order, &points, face).map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
+        // (under the job's stop token: a direct ops call has none of its own)
+        let found = crate::watch::under_stop(|| body.classify_points_with_normals(order, &points, face));
+        found.map(|v| v.into_iter().map(class).collect()).map_err(|e| match e {
             solidcore_ops::Error::Argument => {
                 KernelError::Invalid("the point must lie on the selected face, or on an exact boundary face when face is omitted".into())
             }
-            solidcore_ops::Error::Internal(message) => KernelError::Internal(format!("classify points with normals: {message}")),
-            e => KernelError::Failed(format!("classify points with normals: {e}")),
+            solidcore_ops::Error::Degenerate => KernelError::Invalid(
+                "a point lies on the boundary where there is no single outward normal (the tip of a cone): ask for the classes alone".into(),
+            ),
+            e => ops_failure("classify points with normals", e),
         })
+    }
+
+    /// Where each of `points` lies against the body, in order, through one exact classification
+    /// ([`solidcore_ops::Body::locate_points`]) at the tolerance
+    /// [`Self::classify_points_with_normals`] uses. It reads no face and no normal, so a point at
+    /// the tip of a cone has an answer too, and a region the kernel cannot tell the material of is
+    /// named as that. The first point it cannot place fails them all; a stop comes before every
+    /// other failure.
+    pub fn locate_points(&self, points: &[Vec3]) -> Result<Vec<solidcraft_kernel_api::points::PointLocation>> {
+        const WHAT: &str = "locate points";
+        for &p in points {
+            finite_point(p)?;
+        }
+        let form = self.ops_body_result(WHAT, || KernelError::Invalid("point classification needs an exact body".into()))?;
+        let points: Vec<[f64; 3]> = points.iter().copied().map(Into::into).collect();
+        // (under the job's stop token, as with normals)
+        let found = crate::watch::under_stop(|| form.0.locate_points(&points)).map_err(|e| ops_failure(WHAT, e))?;
+        if let Some(Err(stop)) = found.iter().find(|l| l.as_ref().is_err_and(ops_stopped)) {
+            return Err(KernelError::Stopped(format!("{WHAT}: {stop}")));
+        }
+        found.into_iter().map(|l| l.map(point_location).map_err(|e| ops_failure(WHAT, e))).collect()
     }
 
     /// Which sides of the plane through `p` with normal `normal` immediately enter material of
@@ -7999,6 +8142,10 @@ mod display_mesh_tests;
 #[path = "regularization_protection_tests.rs"]
 mod regularization_protection_tests;
 
+#[cfg(test)]
+#[path = "face_corners_tests.rs"]
+mod face_corners_tests;
+
 /// The box of a record's vertices and its edges' control hulls ([`Body::outline_bounds`]).
 fn record_outline(record: &Brep) -> Aabb3 {
     let mut b = Aabb3::EMPTY;
@@ -8211,6 +8358,17 @@ fn section_nearest(n: solidcore_ops::section_nearest::SectionNearest) -> Section
         Ops::OffSection => SectionNearest::OffSection,
         Ops::Unsettled => SectionNearest::Unsettled,
     }
+}
+
+/// The rim edge `curve`, run over `interval` in its own parameter (from its first value to its
+/// second), as the pieces it is in `plane` ([`crate::prism_curve::projected`]). `None` where it
+/// isn't read exactly there.
+fn rim_pieces(curve: &brep::Curve, interval: [f64; 2], plane: &solidcore_record::Plane, tolerance: f64) -> Option<Vec<solidcore_record::Seg2>> {
+    let exact = solidcore_ops::eval_curve::ExactCurve::read(curve).ok()?;
+    let [from, to] = interval;
+    let run =
+        crate::prism_curve::Run { curve, interval: [from.min(to), from.max(to)], forward: from <= to, ends: [exact.point(from)?, exact.point(to)?] };
+    crate::prism_curve::projected(&run, plane, tolerance, &mut 2_000_000)
 }
 
 /// Whether solidcore's error `e` is work that was stopped (cancelled, or out of fuel) rather than

@@ -422,7 +422,9 @@ pub(super) fn follow_selection(app: &SolveApp, d: &mut ParamsDialog, sections: &
         app.session.selection.iter().rev().find_map(|selection| match selection {
             Sel::Profile { sketch, .. } | Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } => Some(*sketch),
             Sel::SketchCurve { sketch, .. } => sketch.or(app.session.active_sketch),
-            Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchMidpoint { .. } => app.session.active_sketch,
+            Sel::SketchPoint { .. } | Sel::SketchConstraint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchPattern { .. } => {
+                app.session.active_sketch
+            }
             _ => None,
         })
     });

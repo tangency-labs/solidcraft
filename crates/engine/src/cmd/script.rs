@@ -706,15 +706,15 @@ script_fields! {
         welds, weld_execution_class, weld_standard, weld_symbol_look, named_selections, gears, collision_shapes, material_contacts,
         body_visual_styles,
         edgeless_bodies, triangle_edge_bodies, massless_bodies, body_masses, plane_extents, view_frame, plugin_data, render,
-        bend_notes, plugin_screens, file_materials, measurements,
+        bend_notes, plugin_screens, file_materials, measurements, placed_after,
     ],
     other: [
         // File, load, naming and allocation state.
-        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, renamed_faces, pieces_never_asked, tangents_estimated, unsure_picks, threads_as_symbols, kept_faces, joins_saved_as_one, body_name_log,
-        param_name_log, remade_log, newer_file, container_generator, weld_touches, kernel, kept_on_solidcore, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
+        load_warnings, faces_renumbered, pieces_named_before, rounds_named_before, unstitch_names_unsettled, renamed_faces, pieces_never_asked, tangents_estimated, unsure_picks, threads_as_symbols, kept_faces, kept_pieces, joins_saved_as_one, body_name_log,
+        param_name_log, remade_log, newer_file, container_generator, weld_touches, beads_rebuilt, kernel, kept_on_solidcore, runs_on, next_id, reserved_body_names, first_box_picks, deleted_feature_names,
         copied_bodies, next_component_color_index, linked_bodies_left_out, plugin_data_omissions,
         // Additional weld and review records.
-        weld_bodies, weld_sequence, markup_images,
+        weld_bodies, weld_sequence, weld_parts, weld_procedures, markup_images,
     ],
 }
 script_fields! {
@@ -774,6 +774,7 @@ fn timeline_steps(
             "Browser folders and order",
         ),
         (doc.timeline_groups.is_empty(), "timeline folders"),
+        (doc.placed_after.is_empty(), "which components stay in place when an earlier Capture Position entry is deleted"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
         (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
