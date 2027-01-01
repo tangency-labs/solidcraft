@@ -47,6 +47,7 @@ pub mod boolean;
 pub mod bspline;
 pub mod cancel;
 pub mod cap;
+pub mod cavity;
 pub mod check;
 pub mod cone_gap;
 pub mod cone_plug;

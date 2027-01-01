@@ -41,6 +41,8 @@ crates/solidcore-kernel/src/query/face_ball.rs	push_chords	with_capacity	1	prove
 crates/solidcore-kernel/src/query/path_drop.rs	Onto::drop	int-div	1	proven	div_ceil(2)	constant non-zero divisor
 crates/solidcore-kernel/src/query/path_drop.rs	drop_path	Ord::clamp	1	proven	clamp(4, MOST[0])	constant bounds, 4 <= MOST[0] = 512
 crates/solidcore-kernel/src/query/path_drop.rs	drop_path	int-div	1	proven	MOST[1] / curves	curves is .max(1) on the line above, so at least 1
+crates/solidcore-kernel/src/query/way_out/search.rs	Search::along	Vec::insert	1	proven	insert(seg + 1, to)	way.get(seg + 1) was Some above, so seg + 1 is less than the length.
+crates/solidcore-kernel/src/query/way_out/tree.rs	ask	chunks	1	proven	chunks(BATCH)	BATCH is the constant 8192, so the chunk size is never zero.
 crates/solidcore-step/src/eval.rs	expanded	with_capacity	1	proven	Vec::with_capacity(total)	total == points + degree + 1 with degree < points, checked just above: at most twice the points, already in memory
 crates/solidcore-step/src/eval.rs	de_boor_lazy	with_capacity	1	proven	Vec::with_capacity(count)	count = degree + 1; every caller gets its span from span_and_window, whose validate_knots refuses degree >= the control-point count, so count is at most the control points already in memory
 crates/solidcore-step/src/read.rs	Reader::bspline_surface	with_capacity	1	proven	Vec::with_capacity(rows.len().min(MAX_CTRL))	rows.len() of rows already in memory, and at most MAX_CTRL

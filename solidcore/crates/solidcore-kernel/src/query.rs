@@ -74,6 +74,7 @@ pub mod touching_faces;
 pub mod trim_onto_domain;
 pub mod vertex_meet;
 pub mod walls_square;
+pub mod way_out;
 
 pub use face_surface::{
     face_line_hits, face_surface_feet, face_surface_intersect, FaceLineHit, SurfaceFoot,

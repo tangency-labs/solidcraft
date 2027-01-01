@@ -3948,3 +3948,85 @@ fn farthest_from_point_finds_a_corner_inside_an_edge() {
         ],
     );
 }
+
+/// `cavities` of the 30 mm cube with a 20 mm hollow in its middle (#45016), for a clear width of 4:
+/// sealed by its 6 faces; open through the 5 mm floor by a hole of radius 1, which is 2 wide on its
+/// axis x = y = 15, or of radius 3, which is 6 wide. The body is as it was afterwards.
+#[test]
+fn cavities_of_a_hollow_cube_have_the_width_of_its_hole() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::cavity::Verdict;
+    all_fixes();
+    for (radius, verdict) in [
+        (None, Verdict::Sealed),
+        (Some(1.0), Verdict::TooNarrow),
+        (Some(3.0), Verdict::WideEnough),
+    ] {
+        let cut = |a, b| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        let mut b = cut(
+            make_box([0.0; 3], [30.0; 3]).unwrap(),
+            make_box([5.0; 3], [20.0; 3]).unwrap(),
+        );
+        if let Some(r) = radius {
+            b = cut(b, make_cylinder([15.0, 15.0, -1.0], r, 7.0).unwrap());
+        }
+        let (before, order) = b.to_record().unwrap();
+        let found = b.cavities(&order, 4.0).unwrap();
+        assert!(found.complete && found.smallest <= 4.0, "{found:?}");
+        let [one] = found.list.as_slice() else {
+            panic!("{found:?}")
+        };
+        assert_eq!(one.verdict, verdict);
+        let (middle, width) = one.ball.unwrap();
+        assert!(
+            near(width, 20.0, 1e-2) && near(middle[0], 15.0, 0.1),
+            "{one:?}"
+        );
+        assert_eq!(one.outline.len(), 3);
+        assert!(one.outline.iter().flatten().all(|p| {
+            let d = [0, 1, 2].map(|a| p[a] - middle[a]);
+            near(root(d.iter().map(|x| x * x).sum()), width / 2.0, 1e-9)
+        }));
+        match (&one.opening, radius) {
+            (None, None) => {
+                assert_eq!(one.faces.len(), 6);
+                // the hollow's own sides: each face's vertices lie between 5 and 25
+                assert!(one.faces.iter().all(|&f| f < before.faces.len()));
+            }
+            (Some(o), Some(r)) => {
+                assert!(
+                    near(o.width, 2.0 * r, 4e-3) && o.at_least <= 2.0 * r + 4e-5,
+                    "{o:?}"
+                );
+                assert!(one.at_most.unwrap() >= 2.0 * r - 1e-9, "{one:?}");
+                assert!(
+                    near(o.at[0], 15.0, 0.05) && near(o.at[1], 15.0, 0.05),
+                    "{o:?}"
+                );
+                assert!(near(o.along[2], -1.0, 1e-3), "out through the floor: {o:?}");
+                assert!(o.rim.iter().all(|p| near(p[2], o.at[2], 1e-2)), "{o:?}");
+                assert_eq!(o.rim.first(), o.rim.last());
+            }
+            _ => panic!("{one:?}"),
+        }
+        assert_eq!(b.to_record().unwrap().0, before);
+    }
+}
+
+/// `cavities` refuses a width that is none and a sheet, and stops with the token over the call.
+#[test]
+fn cavities_refuse_what_they_cannot_check() {
+    all_fixes();
+    let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let (_, order) = b.to_record().unwrap();
+    for width in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(
+            matches!(b.cavities(&order, width), Err(Error::Argument)),
+            "{width}"
+        );
+    }
+    assert!(b.cavities(&order, 4.0).unwrap().list.is_empty());
+    let token = solidcore_ops::cancel::CancelToken::after_polls(20);
+    let stopped = solidcore_ops::cancel::within(&token, || b.cavities(&order, 4.0));
+    assert!(matches!(stopped, Err(Error::Cancelled)), "{stopped:?}");
+}
