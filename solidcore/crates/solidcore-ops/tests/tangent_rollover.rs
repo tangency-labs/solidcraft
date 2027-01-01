@@ -1116,14 +1116,16 @@ fn a_curvature_round_past_the_flat_beside_a_leaning_wall_is_not_cut_off() {
 }
 
 /// #38792: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot that rolls
-/// on over the rim of a strip longer than the wall. A chamfer takes away what stands out of it, so it
-/// isn't built between the wall's ends (a pin 20 high was gone, with no message), and neither is a
-/// round. A pin 1 high lies wholly under the blend and goes under it: the blend adds its section less
-/// the pin.
+/// on over the rim of a strip longer than the wall. A pin 20 high was gone, with no message. A chamfer
+/// leaves what stands out of it (#43467): it adds its section less what it buries of the pin, and a round
+/// isn't built. The chamfer's front is flat between the ball's two contacts, `foot` from the corner on the
+/// wall and `deep` below the strip's flat, `high` along it, so 3 from the corner, over the pin's middle, it
+/// buries `(foot - 3) / (foot + deep) * high` of it. A pin 1 high lies wholly under the blend and goes
+/// under it: the blend adds its section less the pin.
 #[test]
 fn a_blend_past_the_flat_takes_no_tall_pin_away() {
     fixes();
-    let (w, r1, r) = (8.0, 3.0, 5.75);
+    let (w, r1, r) = (8.0_f64, 3.0_f64, 5.75_f64);
     let foot = [0.0, 0.0, LENGTH / 2.0];
     let pin = |radius: f64, height: f64| {
         let plane = Plane {
@@ -1138,11 +1140,15 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
         extrude_planar_regions(&plane, &[circle], -1.0, height).unwrap()
     };
     let block = || make_box([-1.0, 2.0, 4.0], [21.0, 2.0, 2.0]).unwrap();
-    for (what, stands, buried) in [
-        ("a pin", pin(1.0, 20.0), None),
-        ("a thin pin", pin(0.3, 20.0), None),
-        ("a block", block(), None),
-        ("a low pin", pin(1.0, 1.0), Some(PI)),
+    let foot_at = ((r + r1) * (r + r1) - (r - (w - r1)) * (r - (w - r1))).sqrt() - r1;
+    let turn = ((r - (w - r1)) / (r + r1)).asin();
+    let (deep, high) = (r1 - r1 * turn.cos(), w - r1 + r1 * turn.sin());
+    let under = (foot_at - 3.0) / (foot_at + deep) * high;
+    for (what, stands, buried, tall) in [
+        ("a pin", pin(1.0, 20.0), PI * under, true),
+        ("a thin pin", pin(0.3, 20.0), 0.09 * PI * under, true),
+        ("a block", block(), 4.0 * under, true),
+        ("a low pin", pin(1.0, 1.0), PI, false),
     ] {
         let b = longer_strip(w, r1, [3.0, 3.0]);
         let b = boolean(b, stands, BooleanOp::Union).unwrap().unwrap();
@@ -1155,24 +1161,20 @@ fn a_blend_past_the_flat_takes_no_tall_pin_away() {
                 Ok(b)
             };
             let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
-            match (
-                carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build),
-                buried,
-            ) {
-                (Ok(Some(made)), Some(buried)) => {
+            match carry_on(&Steps::default(), &b, &found, 30.0, section(kind), build) {
+                Ok(Some(made)) => {
                     let added = made.body.volume(1e-9).unwrap() - before;
+                    assert!(
+                        kind == Blend::Chamfer || !tall,
+                        "{kind:?}: built over {what}, adding {added}"
+                    );
                     let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;
                     assert!(
                         (added - expected).abs() < 1e-4,
                         "{kind:?} over {what}: adds {added}, expected {expected}"
                     );
                 }
-                (Ok(Some(made)), None) => {
-                    let added = made.body.volume(1e-9).unwrap() - before;
-                    panic!("{kind:?}: built over {what}, adding {added}");
-                }
-                (_, None) => {}
-                (_, Some(_)) => assert_eq!(kind, Blend::Round, "refused over {what}"),
+                _ => assert_eq!(kind, Blend::Round, "refused over {what}"),
             }
         }
     }
@@ -14734,6 +14736,45 @@ fn a_rim_is_not_rounded_into_a_leg_with_a_sharp_foot() {
     fixes();
     let sharp = rim_past_a_leg(143.0, 0.0, 2.0);
     assert!(sharp.is_err(), "{sharp:?}");
+}
+
+/// SolidCraft #41919: a rib on a block's side, 1 from a slot exactly as high as the rib, the block
+/// going on above both. The round at the rib's foot is wider than the strip to the slot, so its
+/// ball rests on the slot's rim. Where the rib ends, the contact on the block's side lies on the
+/// slot's end edge, which was read as on the face: the round was refused, and in the app rolled on
+/// over the rim. Also with both ends of the rib level with the slot's. The added section is the
+/// strip's, up to the ball that touches the rib and passes through the rim.
+#[test]
+fn a_rib_foot_beside_a_slot_as_high_as_the_rib_rests_on_the_slot_s_rim() {
+    fixes();
+    let top = 10.0;
+    for (block_z, slot_z, rib_z) in [(0.0, -1.0, 0.0), (0.0, 3.0, 3.0)] {
+        for r in [1.2, 2.0, 2.5] {
+            let what = format!("slot and rib from {slot_z} and {rib_z}, r {r}");
+            let block = make_box([-20.0, -20.0, block_z], [40.0, 20.0, 20.0]).unwrap();
+            let slot = make_box([4.0, -5.0, slot_z], [4.0, 6.0, top - slot_z]).unwrap();
+            let side = boolean(block, slot, BooleanOp::Subtract).unwrap().unwrap();
+            let rib = make_box([-3.0, -1.0, rib_z], [6.0, 6.0, top - rib_z]).unwrap();
+            let b = boolean(side, rib, BooleanOp::Union).unwrap().unwrap();
+            let v0 = b.volume(1e-9).unwrap();
+            let e = edge_at(&b, [3.0, 0.0, 0.5 * (rib_z + top)]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+                .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {report}");
+            // the ball's centre is r from the rib and r from the rim, 1 from the rib: the strip
+            // times the centre's height, less the ball's part over the strip
+            let u: f64 = r - 1.0;
+            let h = (r * r - u * u).sqrt();
+            let under = 0.25 * PI * r * r - 0.5 * (u * h + r * r * det::asin(u / r));
+            let want = (top - rib_z) * (h - under);
+            let added = b.volume(1e-9).unwrap() - v0;
+            assert!(
+                (added - want).abs() < 1e-6,
+                "{what}: adds {added}, not {want}"
+            );
+        }
+    }
 }
 
 /// A convex round can consume the small circular face beside its edge altogether. Its
