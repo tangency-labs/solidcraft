@@ -121,6 +121,28 @@ fn a_shell_open_at_a_dome_with_its_rim_in_four_saved_by_0_78_0_gets_its_rim_back
     holds(&mut s, "rebuilt", &[("P", PI * (128.0 + 16.0 * 3f64.sqrt()), 6)]);
 }
 
+/// #46125: `shell-half-of-a-split-dome-0.79.0.sc`, saved by SolidCraft 0.79.0, is the same part
+/// split at 45 degrees and open at one half of the dome only. Closed, the hollow is the pin moved
+/// in by 2, which leaves `pi (160 + 128 / 3 - 32 - 16 / 3)`. The open half takes away half the wall of
+/// the ball, `56 pi / 3`, and 0.79.0 cut its rim flat with it. The inner
+/// side of the wall meets the ball `sqrt 12` above the edge, so `pi 12 sqrt 12 / 3` of it stays.
+///
+/// The design opens as saved, the note names the part, and Undo shows it with its rim.
+#[test]
+fn a_shell_open_at_one_half_of_a_dome_saved_by_0_79_0_gets_its_rim_back() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-half-of-a-split-dome-0.79.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let flat = PI * (160.0 + 128.0 / 3.0 - 32.0 - 16.0 / 3.0 - 56.0 / 3.0);
+    holds(&mut s, "shown as saved", &[("P", flat, 8)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("P", flat, 8)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("P", flat + PI * 4.0 * 12f64.sqrt(), 8)]);
+}
+
 /// #38184: `shell-loft-seam-at-start-refused-0.69.0.sc`, saved by SolidCraft 0.69.0, is a loft
 /// 7.4 high through two closed splines, shelled 1.56 inward and open at its top. A connector put
 /// the loft's seam at 5/6 of both splines, where 0.69.0 built the shell; it was then moved to
