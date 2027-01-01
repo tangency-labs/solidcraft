@@ -648,6 +648,35 @@ fn a_butt_weld_on_two_channels_back_to_back_lies_where_it_was_picked_w421() {
     }
 }
 
+/// W239: with both sides picked at the outer edge of a tube that leans on a plate the inner bead is there, and it is the one that is laid
+/// when the bore is picked, as it is for a tube that stands square. Before, a notice told that there is no corner in there.
+#[test]
+fn both_sides_of_a_leaning_tube_are_welded_w239() {
+    let cut = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    for (degrees, outer) in [(0.0_f64, 30.0), (1.0, 30.0), (15.0, 40.0), (45.0, 30.0)] {
+        let a = degrees.to_radians();
+        let (way, from) = ([a.det_sin(), 0.0, a.det_cos()], [-60.0 * a.det_tan(), 0.0, 8.0 - 60.0]);
+        let round = |r: f64| solidcraft_kernel::cylinder(from.into(), way.into(), r, 260.0).unwrap();
+        let tube = cut(&cut(&round(outer), &round(outer - 4.0)), &block([-300.0, -300.0, -292.0], [300.0, 300.0, 8.0]));
+        let plate = block([-150.0, -150.0, 0.0], [190.0, 150.0, 8.0]);
+        let parts = [("plate", &plate), ("tube", &tube)];
+        // (picked 45 degrees round the foot, which is `r / cos` long the way it leans and `r` across)
+        let weld = |r: f64, both: bool| {
+            let at = [r * std::f64::consts::FRAC_1_SQRT_2 / a.det_cos(), r * std::f64::consts::FRAC_1_SQRT_2, 8.0];
+            let edge = tube.nearest_edge(at.into(), 1e-3).unwrap().unwrap().0;
+            let s = saved("fillet", &[("a", 2.5)], vec![("line", vec![edge_pick("tube", edge, at)])], |s| {
+                (s.face, s.all_around, s.both_sides) = ("flat".into(), true, both);
+            });
+            build_weld(&s, &parts).unwrap_or_else(|e| panic!("{degrees} degrees, radius {outer}: {e}"))
+        };
+        let [outside, inside] = [outer, outer - 4.0].map(|r| volume_of(&weld(r, false).bodies));
+        let both = weld(outer, true);
+        assert_eq!(both.bodies.len(), 2, "{degrees} degrees, radius {outer}: {:?}", both.notices);
+        let sum = volume_of(&both.bodies);
+        assert!((sum - outside - inside).abs() < 1e-2, "{degrees} degrees, radius {outer}: {sum} of {outside} and {inside}");
+    }
+}
+
 /// W420 (B17-4): a 40 x 40 x 3 box section (corners r 6) lying 50 long on a plate, or on a wider box
 /// section, is a flare-bevel on both sides, whichever part is picked first, and by the tube's side wall
 /// as by its corner: 6² (1 - π/4) along the 50 in each lower corner, y from -20 to 20.

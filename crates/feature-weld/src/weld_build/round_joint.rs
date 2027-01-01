@@ -11,7 +11,7 @@ use super::{
     BuiltWeld, FAR_SIDE_IS_ARROW_SIDE, Result, WeldBuildRefusal, WeldEdit, WeldNotice, WeldTask, build_current, build_parts, fillet_in_passes,
     fillet_passes, fillet_size, lengths, other_side_added,
 };
-use super::{arr, far_pick, fillet_joints, joint_faces, joint_picks, picked};
+use super::{arr, dot, far_pick, fillet_joints, joint_faces, joint_picks, picked};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_fillet::FilletSize;
 
@@ -57,8 +57,8 @@ fn two_sides(near: &WeldSettings, parts: &[(&str, &Body)], task: &WeldTask, curv
     Ok((built, start))
 }
 
-/// The other side of a joint on a ball, a cone or a ring (a nozzle on a head, a lug on an elbow) as the
-/// arrow side of the edges behind its standing part, as if those had been clicked: the curved builder
+/// The other side of a joint on a ball, a cone or a ring (a nozzle on a head, a lug on an elbow), or of a tube that leans on a
+/// flat face, as the arrow side of the edges behind its standing part, as if those had been clicked: the curved builder
 /// then lays it as it lays this side. The builders before it take only a ring square on such a part.
 /// `None` for every other weld, and where a joint picked has no corner behind it.
 pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
@@ -72,10 +72,20 @@ pub(super) fn from_behind(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<W
     let round = |(part, face, _): &(usize, usize, [f64; 3])| {
         matches!(face_surface(parts[*part].1, *face), Some(FaceSurface::Sphere { .. } | FaceSurface::Cone { .. } | FaceSurface::Torus { .. }))
     };
+    let leans = |on: &[(usize, usize, [f64; 3]); 2]| {
+        let [a, b] = [0, 1].map(|i| face_surface(parts[on[i].0].1, on[i].1));
+        let ((Some(FaceSurface::Plane { normal, .. }), Some(FaceSurface::Cylinder { axis, .. }))
+        | (Some(FaceSurface::Cylinder { axis, .. }), Some(FaceSurface::Plane { normal, .. }))) = (a, b)
+        else {
+            return false;
+        };
+        (1e-6..1.0 - 1e-6).contains(&dot(arr(axis.vec()), arr(normal.vec())).abs())
+    };
     let mut edges: Vec<(usize, usize)> = Vec::new();
     for pick in fillet_joints(&picked(s, "line", parts).ok()?, parts).0 {
         let far = far_pick(&pick, parts)?;
-        if !joint_faces(&far, parts)?.1.iter().any(round) {
+        let (_, on) = joint_faces(&far, parts)?;
+        if !on.iter().any(round) && !leans(&on) {
             return None;
         }
         for e in contact_edges(&joint_picks(&far, parts)?, parts, false, true)? {
