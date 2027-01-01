@@ -316,5 +316,5 @@ pub(crate) fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     let [from, to] = sides(app, d).map(Result::ok);
     let allowed = to.as_ref().map_or_else(|| frames::axes(d), |to| axes(d, to));
     let to = to.filter(|to| to.gives != Gives::Place);
-    frames::draw(app, painter, proj, [from, to].map(|side| side.map(|s| s.frame)), allowed);
+    frames::draw(app, painter, proj, ([from, to].map(|side| side.map(|s| s.frame)), 0), allowed);
 }

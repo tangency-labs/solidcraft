@@ -4603,6 +4603,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
                 to_document,
             });
         }
+        built.align_moves = crate::dialogs_align::shown_moves(s, &preview, cmds, &built.replaced);
         built.stopped = stopped;
         built.placed = placed;
         built.report = contact.and_then(|stop| serde_json::to_value(stop).ok());
