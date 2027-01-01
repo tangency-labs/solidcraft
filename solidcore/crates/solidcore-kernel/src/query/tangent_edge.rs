@@ -4996,6 +4996,17 @@ mod tests {
         };
         assert!(exact_circle_about(&arc(1e-8), o, a));
         assert!(!exact_circle_about(&arc(0.01), o, a));
+        // an arc a hundredth of a degree short of a half turn: its middle control point 23 m out
+        let turn = 179.99_f64.to_radians();
+        let ((sin, cos), (up, half)) = (det::sin_cos(turn), det::sin_cos(0.5 * turn));
+        let mut wide = NurbsCurve::of(&c).unwrap();
+        wide.pw = [
+            [2.0, 0.0, 4.0, 1.0],
+            [2.0 * half, 2.0 * up, 4.0 * half, half],
+            [2.0 * cos, 2.0 * sin, 4.0, 1.0],
+        ]
+        .concat();
+        assert!(exact_circle_about(&wide, o, a));
         // a quarter circle's data on unclamped knots is another curve (not on the circle)
         let mut loose = NurbsCurve::of(&c).unwrap();
         assert_eq!(loose.n, 3, "one Bezier span");
