@@ -22549,6 +22549,21 @@ fn a_second_edge_flanges_set_back_says_where_it_is_measured_from() {
         run(&mut s, "timeline.edit", json!({"feature": "First", "set": {"position": position}}));
         assert_eq!(flange_runs(&mut s, "Second"), (60.0, 200.0), "first {position}");
     }
+    // A flange on the edge across the plate is no part of this one, however far its bend's sharp
+    // lies off it: at 170 degrees (3 + 2) tan 85° = 57 mm, past this plate's 50 mm. The front edge
+    // starts at x = 50, where that flange ends, so the set-back of 60 is measured from there.
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": 2, "bend_radius": 3, "k_factor": 0.4, "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.line", json!({"points": [[50, 0], [200, 0], [200, 50], [0, 50], [0, 25], [50, 25]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+    let across = json!({"edges": [[25, 50, 2]], "height": 60, "angle": 170, "start_setback": 150, "position": "material_outside", "name": "Across"});
+    run(&mut s, "sheet.flange", across);
+    assert!((face_centroid(&mut s, "Body1", "F3:end1")[0] - 50.0).abs() < 1e-6);
+    run(&mut s, "sheet.flange", json!({"edges": [[70, 0, 2]], "height": 30, "end_setback": 110, "position": "inside", "name": "First"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[150, 0, 2]], "height": 30, "start_setback": 60, "name": "Second"}));
+    assert_eq!((flange_runs(&mut s, "First"), flange_runs(&mut s, "Second")), ((50.0, 90.0), (110.0, 200.0)));
     // A set-back no longer than the first flange never starts the second inside it.
     for (set_back, start) in [(10, 40.0), (40, 40.0), (41, 41.0)] {
         let mut s = plate_with_a_flange_on_part_of_its_edge("inside", true, (0.0, 40.0));

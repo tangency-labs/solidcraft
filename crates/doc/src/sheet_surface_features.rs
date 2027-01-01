@@ -985,9 +985,10 @@ impl SurfaceSheet {
         self.bends_beside(i, a, b, d).filter(move |(off, _, _)| *off >= -1e-6 && *off <= t + 1e-6).map(|(_, bend, _)| bend)
     }
 
-    /// The bends of panel `i` parallel to its edge `a`–`b` (way `d`), on or off the edge's line: how
-    /// far inside that line each starts, its stretch as [`SurfaceSheet::bends_along`] has it, and
-    /// how far its panels' sharp lies from its start.
+    /// The bends of panel `i` parallel to its edge `a`–`b` (way `d`) that leave the panel on the same
+    /// side as that edge (so not one on the edge across it), on or off the edge's line: how far off
+    /// it each is, its stretch as [`SurfaceSheet::bends_along`] has it, and how far its panels'
+    /// sharp lies from its start.
     fn bends_beside(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = (f64, ((f64, f64), (bool, bool)), f64)> + '_ {
         let t = self.sheet.thickness;
         self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
@@ -999,7 +1000,9 @@ impl SurfaceSheet {
                 let (length, sharp) = bend?;
                 let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
                 let (oa, ob) = (off(a), off(b));
-                if (oa - ob).abs() > 1e-6 {
+                // An edge runs with its panel's material on its left, a bend's anchor `a` the other
+                // way: on the edge across the panel both are turned round.
+                if (oa - ob).abs() > 1e-6 || side * an.dir.dot(d) > 0.0 {
                     return None;
                 }
                 let at = |along: f64| (an.origin + an.dir * along - a).dot(d);
