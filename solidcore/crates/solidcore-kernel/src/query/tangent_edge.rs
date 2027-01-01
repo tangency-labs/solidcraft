@@ -4060,7 +4060,9 @@ fn circle_tube_bounds(
 /// Whether `cn` is an exact circle about the line through `o` along the unit `a`, piece by
 /// piece: degree 2, in Bezier form (each inner knot of multiplicity 2), and each span a circular
 /// arc in its rational quadratic form, its ends at one distance `rho` from the axis in one plane
-/// square to it, its middle control point where the ends' tangents meet, and its middle weight
+/// square to it, its middle control point where the ends' tangents meet (its distance from the
+/// centre too: a short arc's tangents nearly coincide, and a point far up them lies near both), and
+/// its middle weight
 /// `cos(theta / 2)` of the ends' (`theta` the arc's turn), each to `1e-10` of the circle's radius
 /// (plus the rounding of its coordinates); its end knots tripled (clamped).
 /// Such a curve is the circle exactly (up to the rounding of its data), its curvature
@@ -4125,6 +4127,9 @@ fn exact_circle_about(cn: &NurbsCurve, o: Vec3, a: Vec3) -> bool {
             return false;
         }
         let half = ((1.0 + cos_theta) / 2.0).max(0.0).sqrt();
+        if ((p1 - centre).length() * half - rho).abs() > eps {
+            return false;
+        }
         let ratio = w1 / (w0 * w2).sqrt();
         if (ratio - half).abs() > 1e-10 {
             return false;
@@ -4968,6 +4973,29 @@ mod tests {
         let w1 = cn_far.pw[7];
         cn_far.pw[5] += 1e-7 * w1;
         assert!(!exact_circle_about(&cn_far, o, a));
+        // a hair of an arc, 1e-8 radians: its middle control point 0.01 up the tangent lies
+        // within 1e-10 of both ends' tangents, and the curve 6e-6 off the circle
+        let (sin, cos) = det::sin_cos(1e-8);
+        let arc = |up: f64| {
+            let mut cn = NurbsCurve::of(&c).unwrap();
+            cn.pw = vec![
+                2.0,
+                0.0,
+                4.0,
+                1.0,
+                2.0,
+                up,
+                4.0,
+                1.0,
+                2.0 * cos,
+                2.0 * sin,
+                4.0,
+                1.0,
+            ];
+            cn
+        };
+        assert!(exact_circle_about(&arc(1e-8), o, a));
+        assert!(!exact_circle_about(&arc(0.01), o, a));
         // a quarter circle's data on unclamped knots is another curve (not on the circle)
         let mut loose = NurbsCurve::of(&c).unwrap();
         assert_eq!(loose.n, 3, "one Bezier span");
