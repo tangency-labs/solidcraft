@@ -4343,7 +4343,7 @@ impl SolveApp {
         // Refused before anything ends or moves, so the running tool and the ribbon's tab stay
         // (#44209).
         if tools::Tool::for_command(sketch3d::tool_command(self, id)).is_some_and(|t| sketch3d::needs_a_plane(self, &t)) {
-            let label = solidcraft_engine_app::find_command(id).map_or("", |c| c.label);
+            let label = solidcraft_engine::find_command(id).map_or("", |c| c.label);
             let why = tr!(self, "sketch.needs_plane_in_3d", tool = self.tr_command(id, label)).to_string();
             self.set_status(why, true);
             return;
