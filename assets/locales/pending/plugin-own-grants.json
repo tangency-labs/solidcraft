@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.plugin.own_grants": "Plugin Own Grants"
+  },
+  "ar": {
+    "cmd.plugin.own_grants": "أذونات الإضافة نفسها"
+  },
+  "de": {
+    "cmd.plugin.own_grants": "Eigene Freigaben des Plug-ins"
+  },
+  "he": {
+    "cmd.plugin.own_grants": "ההרשאות של התוסף עצמו"
+  },
+  "ja": {
+    "cmd.plugin.own_grants": "プラグイン自身の許可"
+  },
+  "ko": {
+    "cmd.plugin.own_grants": "플러그인 자체 권한"
+  },
+  "vi": {
+    "cmd.plugin.own_grants": "Quyền của chính plugin"
+  },
+  "zh": {
+    "cmd.plugin.own_grants": "插件自身的授权"
+  }
+}

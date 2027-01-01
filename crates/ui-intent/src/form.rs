@@ -70,6 +70,8 @@ pub enum Element<'a> {
         targets: Option<&'a [&'a str]>,
         /// An explicit pick also fires when the selected option is chosen again.
         picked: Option<&'a mut bool>,
+        /// A value of the user's own can be typed in the same box: it stands while `selected` is past the options.
+        typed: Option<Typed<'a>>,
     },
     Binary {
         label: &'a str,
@@ -111,6 +113,13 @@ pub enum Element<'a> {
     Numeric(Numeric<'a>),
     Content(Content<'a>),
     Control(Control<'a>),
+}
+
+/// The value typed in the box of a choice.
+pub struct Typed<'a> {
+    pub value: &'a mut String,
+    /// It is a value with units or parameters, not a name.
+    pub expression: bool,
 }
 
 pub struct CardDelete<'a> {
@@ -162,13 +171,24 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Toggle(label, value))
     }
     pub fn choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None, typed: None })
+    }
+    /// A list whose box also takes a typed value: `selected` is then past the options.
+    pub fn typed_choice(
+        id: &'a str,
+        label: &'a str,
+        selected: &'a mut usize,
+        options: &'a [&'a str],
+        value: &'a mut String,
+        expression: bool,
+    ) -> Self {
+        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: None, typed: Some(Typed { value, expression }) })
     }
     pub fn segments(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], targets: &'a [&'a str]) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(targets), picked: None, typed: None })
     }
     pub fn segments_picked(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: Some(&[]), picked: Some(picked), typed: None })
     }
     pub fn step(
         id: &'a str,
@@ -181,7 +201,7 @@ impl<'a> Field<'a> {
         Self::new(id, Element::Step { label, value, hint, step, advance })
     }
     pub fn pick_choice(id: &'a str, label: &'a str, selected: &'a mut usize, options: &'a [&'a str], picked: &'a mut bool) -> Self {
-        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked) })
+        Self::new(id, Element::Choice { label, selected, options, targets: None, picked: Some(picked), typed: None })
     }
     pub fn text(id: &'a str, label: &'a str, value: &'a mut String, placeholder: &'a str) -> Self {
         Self::new(id, Element::Text { label, value, placeholder, changed: None })
@@ -593,6 +613,19 @@ pub enum Accessory<'a> {
         flagged: bool,
     },
     WeldSize(weld::SizeSection<'a>),
+    /// A side view to scale with its dimensions, drawn by the host.
+    Drawing(&'a Drawing),
+    /// Choices told by small drawings, in a grid that scrolls.
+    Tiles {
+        tiles: Vec<Tile<'a>>,
+        chosen: &'a mut Option<usize>,
+    },
+    /// Buttons in a row that wraps, by key and caption, one of them or none selected.
+    Buttons {
+        buttons: Vec<(&'a str, String)>,
+        selected: Option<usize>,
+        chosen: &'a mut Option<usize>,
+    },
     WeldTexture {
         label: &'a str,
         pattern: Option<usize>,
@@ -601,12 +634,18 @@ pub enum Accessory<'a> {
     SpotLooks {
         labels: &'a [&'a str],
         selected: &'a mut usize,
+        /// The looks greyed, which cannot be chosen now.
+        off: &'a [usize],
     },
     /// A weld symbol's reference line between its two sides' fields: the arrow at its left end,
     /// the tail at its right, and an identification line (dashed) below it (`Some(true)`), above
     /// it (`Some(false)`) or none.
     WeldReferenceLine {
         dashed_below: Option<bool>,
+        /// The leader ends in half an arrowhead, on one side of it, not in a whole one.
+        half_arrow: bool,
+        /// Whether the line has a tail.
+        tail: bool,
     },
     GroupHeading(&'a str),
     InactiveGroup(&'a str),
@@ -641,6 +680,49 @@ pub enum Accessory<'a> {
         count: usize,
         children: Vec<Field<'a>>,
     },
+}
+
+/// One choice of [`Accessory::Tiles`].
+pub struct Tile<'a> {
+    pub key: &'a str,
+    pub name: &'a str,
+    /// Told with the name when the pointer rests on it; empty: nothing.
+    pub note: &'a str,
+    pub selected: bool,
+}
+
+/// What [`Accessory::Drawing`] shows: outlines and dimensions in mm, x to the right and y up.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Drawing {
+    pub outlines: Vec<DrawingOutline>,
+    pub dimensions: Vec<DrawingDimension>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DrawingInk {
+    #[default]
+    Part,
+    Base,
+    Weld,
+    Hidden,
+}
+
+/// A closed outline is a convex piece and filled; pieces of one ink that touch are drawn as one shape. An open one is a line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawingOutline {
+    pub points: Vec<[f64; 2]>,
+    pub closed: bool,
+    pub ink: DrawingInk,
+}
+
+/// A dimension from one point to another. `offset` is the lane its line stands in: 1 is the nearest, a negative one is on the
+/// other side; the host sets the lanes as far apart as its text needs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawingDimension {
+    pub from: [f64; 2],
+    pub to: [f64; 2],
+    pub offset: f64,
+    pub text: String,
 }
 
 /// Status, editable source text, and structured validation reports.

@@ -110,7 +110,7 @@ fn vm_bytes(field: &str) -> Option<u64> {
 }
 
 #[test]
-#[ignore = "measure: cargo test -p solidcraft-kernel-solidcore --test step_import_key_copy -- step_import_peak_memory --ignored --nocapture"]
+#[ignore = "measure: cargo test -p solidcraft-kernel-solidcore --test integration -- step_import_peak_memory --ignored --nocapture"]
 fn step_import_peak_memory() {
     let text = step_text("2026-12-12T10:00:00", 40 << 20);
     let Some(before) = vm_bytes("VmHWM:") else {

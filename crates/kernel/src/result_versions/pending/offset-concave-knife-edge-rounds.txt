@@ -1,1 +1,0 @@
-offset: a round that Move Face or Offset Face puts back into a concave knife edge, two faces tangent along it with air between them, is built instead of being refused
