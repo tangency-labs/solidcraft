@@ -6974,6 +6974,8 @@ impl SolveApp {
             self.ui.up_axis = to.up;
         } else {
             to.up = self.cam.up;
+            // Only a render shot moves its picture.
+            to.shift = [0.0; 2];
         }
         if animate {
             self.animate_to(to);

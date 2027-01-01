@@ -2,7 +2,7 @@
 //! picks and the order of the steps are here; how a line runs in the picture, and the turns that
 //! follow from it, are `cad_geom::shot_camera`'s.
 
-use cad_geom::shot_camera::{Across, Depth, PictureAxes, depth_of, rolled_to, seen_line, square_sight};
+use cad_geom::shot_camera::{Across, Depth, PictureAxes, depth_of, line_through, rolled_to, seen_line, square_sight};
 use cad_geom::vector::{direction_between, with_sense_of};
 use cad_values::Vec3;
 use serde_json::Value;
@@ -19,6 +19,8 @@ const NEEDS_FACE: &str = "select a planar face, a cut face of a section or a pla
 const NEEDS_REFERENCE: &str = "select a straight edge, an axis, a round face, two points or a planar face as the reference";
 const SEEN_AS_A_POINT: &str = "the reference points straight at the camera, so the picture shows it as a point; select another one";
 const NEEDS_POINT: &str = "select a face, an edge, a vertex or a point to focus on";
+
+const NOT_ON_SHAPE: &str = "the picked point was not found on the exact face or edge; select another one";
 
 /// A line in space the picture is lined up with.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -48,7 +50,7 @@ fn line_of(s: &Session, pick: &Sel) -> Option<Reference> {
     };
     // Where it was picked rather than where its line happens to start, which may be out of sight.
     let point = match pick {
-        Sel::Edge { .. } => focus_point(s, pick).unwrap_or(point),
+        Sel::Edge { .. } => focus_point(s, pick).ok().flatten().unwrap_or(point),
         _ => point,
     };
     Some(Reference { point, direction })
@@ -163,22 +165,27 @@ pub(super) fn align(s: &mut Session, params: &Value) -> Result<Value> {
     typed_reply(cmd, CameraAligned { camera: RenderCamera(to), reference, document_changed: false, param_warnings: Vec::new() })
 }
 
-/// The exact point a pick focuses on: a click on a curved face or edge lands on its drawn
-/// approximation, so it is taken to the surface or curve itself.
-fn focus_point(s: &Session, pick: &Sel) -> Option<Vec3> {
-    let clicked = selection::anchor_of(s, pick)?;
-    let exact = || {
-        let state = s.world_state().ok()?;
-        match pick {
-            Sel::Edge { body, index, .. } => solidcraft_kernel::edge_closest_point(&state.body(body)?.body, *index, clicked).ok()?,
-            Sel::Face { body, index, .. } => {
-                let members = solidcraft_kernel::Members::Faces(std::slice::from_ref(index));
-                solidcraft_kernel::point_closest(clicked, &state.body(body)?.body, members).ok()?.map(|found| found.to)
-            }
-            _ => None,
-        }
+/// The exact point a pick focuses on, `None` for a pick with no point. A click on a curved face or
+/// edge lands on its drawn approximation, so it is taken to the surface or curve itself, and one
+/// that can't be is refused. A mesh body's faces are its exact shape.
+///
+/// # Errors
+/// Why a picked face or edge gave no point of its own.
+pub fn focus_point(s: &Session, pick: &Sel) -> std::result::Result<Option<Vec3>, String> {
+    let (Sel::Edge { body: name, .. } | Sel::Face { body: name, .. }) = pick else { return Ok(selection::anchor_of(s, pick)) };
+    let state = s.world_state().map_err(|e| e.to_string())?;
+    let body = &state.body(name).ok_or_else(|| format!("no body `{name}`"))?.body;
+    let Some(clicked) = selection::anchor_of(s, pick) else { return Ok(None) };
+    if body.is_mesh() {
+        return Ok(Some(clicked));
+    }
+    let exact = match pick {
+        Sel::Edge { index, .. } => solidcraft_kernel::edge_closest_point(body, *index, clicked),
+        Sel::Face { index, .. } => solidcraft_kernel::point_closest(clicked, body, solidcraft_kernel::Members::Faces(std::slice::from_ref(index)))
+            .map(|found| found.map(|found| found.to)),
+        _ => Ok(None),
     };
-    Some(exact().unwrap_or(clicked))
+    exact.map_err(|e| format!("{NOT_ON_SHAPE}: {e}"))?.ok_or_else(|| NOT_ON_SHAPE.into()).map(Some)
 }
 
 /// How deep `point` lies for `camera`.
@@ -189,8 +196,7 @@ fn depth(camera: &Camera, point: Vec3) -> Depth {
 /// The ends of a line that shows `reference` in the picture of `camera`: from a point on it, a
 /// quarter of the picture's height to either side when it is seen from the side.
 pub fn reference_ends(camera: &Camera, reference: &Reference) -> [Vec3; 2] {
-    let reach = reference.direction * (camera.half_height_at(reference.point) * 0.5);
-    [reference.point - reach, reference.point + reach]
+    line_through(reference.point, reference.direction, camera.half_height_at(reference.point))
 }
 
 /// The corners, in order, of what the focus plane of `camera` at `focus_mm` cuts out of `bounds`:
@@ -211,7 +217,12 @@ pub(super) fn focus(s: &mut Session, params: &Value) -> Result<Value> {
     }
     let point = match input.point {
         Some(point) => point.0,
-        None => picks(s, input.items)?.iter().rev().find_map(|pick| focus_point(s, pick)).ok_or_else(|| bad(cmd, NEEDS_POINT))?,
+        None => picks(s, input.items)?
+            .iter()
+            .rev()
+            .find_map(|pick| focus_point(s, pick).transpose())
+            .ok_or_else(|| bad(cmd, NEEDS_POINT))?
+            .map_err(|why| bad(cmd, why))?,
     };
     let depth = depth(&camera, point);
     // The nearest and farthest a lens may focus (`ThinLens::validate`).

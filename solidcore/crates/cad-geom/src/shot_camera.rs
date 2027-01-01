@@ -129,6 +129,40 @@ pub fn depth_of(eye: Vec3, back: Vec3, point: Vec3) -> Depth {
     }
 }
 
+/// The two ends of a line through `point` along `direction` (a unit vector) that reaches a quarter
+/// of the picture's height to either side of it when it is seen from the side; `half_height` is
+/// half that height at the point's depth.
+#[must_use]
+pub fn line_through(point: Vec3, direction: Vec3, half_height: f64) -> [Vec3; 2] {
+    let reach = direction * (half_height * 0.5);
+    [point - reach, point + reach]
+}
+
+/// The eye and the back vector (one `distance` long) of rays made from the picture's half axes,
+/// with the picture moved by `shift` (right and up, in the plane at `distance`): a point of the
+/// picture at `offset` from its middle has the ray `offset - back * distance` in perspective, and
+/// starts at `eye + offset` without one (orthographic).
+#[must_use]
+pub fn shifted_rays(
+    axes: &PictureAxes,
+    eye: Vec3,
+    shift: [f64; 2],
+    distance: f64,
+    perspective: bool,
+) -> (Vec3, Vec3) {
+    let [x, y] = shift;
+    let moved = axes.right * x + axes.up * y;
+    if perspective {
+        (eye, axes.back + moved / distance)
+    } else {
+        (eye - moved, axes.back)
+    }
+}
+
+/// A depth this close to the focus plane is on it, as a share of the depths compared: their
+/// rounding, and nothing a part is made to.
+const ON_PLANE: f64 = 1e-12;
+
 /// Where the plane square to the line of sight at depth `axial` cuts the box from `min` to `max`:
 /// its corners in order round the cut, none when the plane passes the box.
 #[must_use]
@@ -140,18 +174,39 @@ pub fn focus_outline(axes: &PictureAxes, eye: Vec3, axial: f64, min: Vec3, max: 
             if z { max.z } else { min.z },
         )
     };
+    let size = [eye, min, max].map(Vec3Geom::len).into_iter().sum::<f64>() + axial.abs();
+    if !size.is_finite() {
+        return Vec::new();
+    }
+    let off = |p: Vec3| {
+        let off = depth_of(eye, axes.back, p).axial - axial;
+        if off.abs() <= size * ON_PLANE {
+            0.0
+        } else {
+            off
+        }
+    };
     let mut cut: Vec<Vec3> = Vec::new();
+    let mut add = |p: Vec3| {
+        if !cut.contains(&p) {
+            cut.push(p);
+        }
+    };
     let mut edge = |a: Vec3, b: Vec3| {
-        let (da, db) = (
-            depth_of(eye, axes.back, a).axial - axial,
-            depth_of(eye, axes.back, b).axial - axial,
-        );
-        // One end on each side, or on the plane: an edge in the plane gives its first end, and
-        // its neighbours give the other.
-        if !(da.is_finite() && db.is_finite()) || (da > 0.0) == (db > 0.0) {
+        let (da, db) = (off(a), off(b));
+        if !(da.is_finite() && db.is_finite()) {
             return;
         }
-        cut.push(a.lerp(b, da / (da - db)));
+        // An end on the plane is a corner of the cut, which its other edges give as well.
+        if da == 0.0 {
+            add(a);
+        }
+        if db == 0.0 {
+            add(b);
+        }
+        if da * db < 0.0 {
+            add(a.lerp(b, da / (da - db)));
+        }
     };
     for (i, j) in [(false, false), (false, true), (true, false), (true, true)] {
         edge(corner(false, i, j), corner(true, i, j));
@@ -298,6 +353,29 @@ mod tests {
     }
 
     #[test]
+    fn a_reference_is_drawn_to_a_quarter_of_the_picture_either_way() {
+        let (p, along) = (Vec3::new(3.0, -4.0, 2.0), Vec3::new(0.6, 0.0, 0.8));
+        let [from, to] = line_through(p, along, 50.0);
+        assert!((from - (p - along * 25.0)).len() < 1e-12);
+        assert!((to - (p + along * 25.0)).len() < 1e-12);
+    }
+
+    #[test]
+    fn shifted_rays_show_the_target_where_the_picture_was_moved() {
+        let axes = axes(Vec3::new(3.0, -4.0, 2.0));
+        let (target, distance, shift) = (Vec3::new(10.0, 20.0, 30.0), 200.0, [12.0, -7.0]);
+        let eye = target + axes.back * distance;
+        // The picture's point that shows the target lies `shift` from its middle.
+        let offset = axes.right * shift[0] + axes.up * shift[1];
+        let (from, back) = shifted_rays(&axes, eye, shift, distance, true);
+        assert_eq!(from, eye);
+        assert!((from + offset - back * distance - target).len() < 1e-9);
+        let (from, back) = shifted_rays(&axes, eye, shift, distance, false);
+        assert_eq!(back, axes.back);
+        assert!((from + offset - back * distance - target).len() < 1e-9);
+    }
+
+    #[test]
     fn the_focus_plane_cuts_the_box_in_an_ordered_outline() {
         let (min, max) = (Vec3::new(-40.0, -24.0, 0.0), Vec3::new(40.0, 24.0, 30.0));
         let square = axes(-Vec3::Y);
@@ -305,6 +383,29 @@ mod tests {
         let front = focus_outline(&square, eye, 150.0, min, max);
         assert_eq!(front.len(), 4);
         assert!(front.iter().all(|p| (p.y - 6.0).abs() < 1e-12));
+        // On the near face, on the far one and just past either.
+        for (depth, y, corners) in [
+            (120.0, -24.0, 4),
+            (168.0, 24.0, 4),
+            (119.9, 0.0, 0),
+            (168.1, 0.0, 0),
+        ] {
+            let cut = focus_outline(&square, eye, depth, min, max);
+            assert_eq!(cut.len(), corners, "{depth}: {cut:?}");
+            assert!(cut.iter().all(|p| p.y == y), "{depth}: {cut:?}");
+            for p in &cut {
+                assert_eq!(cut.iter().filter(|q| *q == p).count(), 1, "{cut:?}");
+            }
+        }
+        // The same where the depths are rounded.
+        let (min, max) = (Vec3::new(-0.7, 0.2, 0.1), Vec3::new(0.3, 0.7, 1.3));
+        for (depth, y) in [(0.1 + 0.2, 0.2), (0.1 + 0.7, 0.7)] {
+            for depth in [depth, depth - 2e-16, depth + 2e-16] {
+                let cut = focus_outline(&square, Vec3::new(0.0, -0.1, 0.4), depth, min, max);
+                assert_eq!(cut.len(), 4, "{depth}: {cut:?}");
+                assert!(cut.iter().all(|p| p.y == y), "{depth}: {cut:?}");
+            }
+        }
         // Cut off a corner, and through the middle of a box seen over its corner.
         let corner = axes(Vec3::new(1.0, -1.0, 1.0));
         let far = corner.back * 500.0;

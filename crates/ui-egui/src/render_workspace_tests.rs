@@ -804,6 +804,97 @@ fn a_shot_focuses_on_a_corner_picked_in_the_picture() {
     assert_eq!(shot::line_up::armed(&h.app), None);
 }
 
+/// #45622: the focus is picked with the Camera section folded too, on the shot open now.
+#[test]
+fn a_shot_focuses_on_a_pick_while_its_camera_section_is_folded() {
+    use solidcraft_engine::doc::render_settings::RenderJob;
+    let mut h = housing_shots();
+    for name in ["Hero", "Second"] {
+        let job = json!({"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":8,"seed":81}}});
+        shot::edit_settings(&mut h.app, name, json!({ "job": job })).unwrap();
+    }
+    h.step(&json!({"click":{"handle":"dialog:section:Camera"}})).unwrap();
+    h.frames(20);
+    assert!(crate::scenario::rect_of("dialog:field:Reference").is_none(), "the section is folded");
+    for name in ["Second", "Hero"] {
+        h.app.run("view.render_select", json!({"kind":"shot","id":name})).unwrap();
+        h.app.render_workspace.view.name = name.into();
+        setups::load(&mut h.app);
+        h.settle();
+        let corner = Vec3::new(80.0, 0.0, 30.0);
+        let depth = (h.app.cam.eye() - corner).dot(h.app.cam.back());
+        pick_into(&mut h, "Focus on", [corner.x, corner.y, corner.z]);
+        let Some(RenderJob::CpuRaytrace { options, .. }) = &h.app.session.doc.render.setups[name].job else { panic!("the method stays") };
+        assert!((options.lens.unwrap().focus_distance_mm - depth).abs() < 1e-9, "{name}: {:?} {depth}", options.lens);
+    }
+}
+
+/// #45622: the clicks belong to one tool: the looks sampler, the brush and a dragged look each end
+/// a pick the shot waits for.
+#[test]
+fn picking_up_a_look_or_painting_ends_a_shots_pick() {
+    let mut h = housing_shots();
+    let look = h.app.run("appearance.pick_up", json!({"target":{"body":"Housing"}})).unwrap()["look"].clone();
+    for (what, start) in [
+        (
+            "sampler",
+            Box::new(|app: &mut SolveApp, _| assert!(assign::start(app, "appearance.pick_up"))) as Box<dyn Fn(&mut SolveApp, serde_json::Value)>,
+        ),
+        ("brush", Box::new(|app, look| assign::arm(app, look).unwrap())),
+        ("drag", Box::new(|app, look| assign::tile(app, look, true).unwrap())),
+    ] {
+        shot::line_up::arm(&mut h.app, shot::line_up::Slot::Focus);
+        assert!(shot::line_up::armed(&h.app).is_some(), "{what}");
+        start(&mut h.app, look.clone());
+        assert_eq!(shot::line_up::armed(&h.app), None, "{what}");
+        if what == "sampler" {
+            assert!(h.app.render_workspace.view.assign.sampling);
+            // The next click samples the look, which hands over to the brush.
+            let (doc, at) = (h.app.session.doc.to_json(), on_screen(&h, [40.0, 0.0, 15.0]));
+            h.step(&json!({"click":[at.x,at.y]})).unwrap();
+            assert!(h.app.render_workspace.view.assign.painting && !h.app.render_workspace.view.assign.sampling);
+            assert_eq!(h.app.session.doc.to_json(), doc, "the shot's focus stays");
+        }
+        assign::stop(&mut h.app);
+    }
+}
+
+/// #45622: `ui.camera` and `view.apply` keep a shot's picture shift, a reply passed back sets the
+/// same view again, moved or not, and the other workspaces have no moved picture.
+#[test]
+fn a_camera_reply_passed_back_keeps_the_picture_shift() {
+    let mut h = housing_shots();
+    let camera = |h: &mut Harness, p: serde_json::Value| {
+        let r = h.call("ui.camera", p);
+        assert_eq!(r["ok"], true, "{r}");
+        r["result"].clone()
+    };
+    let plain = camera(&mut h, json!({}));
+    let moved = camera(&mut h, json!({"shift":[0.25, 0]}));
+    assert_eq!((moved["shift"].clone(), h.app.cam.shift), (json!([0.25, 0.0]), [0.25, 0.0]));
+    assert_eq!(camera(&mut h, json!({"yaw":0.4}))["shift"], json!([0.25, 0.0]), "a field left out keeps its value");
+    assert_eq!(camera(&mut h, plain.clone()), plain, "a whole camera without a shift has none");
+    assert_eq!(camera(&mut h, moved.clone()), moved);
+    for bad in [json!({"shift":[0, 1.5]}), json!({"shift":[0]}), json!({"shift":null})] {
+        let (before, r) = (h.app.cam, h.call("ui.camera", bad.clone()));
+        assert!(r["ok"] == false && h.app.cam == before, "{bad}: {r}");
+    }
+    // The View angles card turns the view through `view.apply`.
+    let angles = h.app.cam.view_angles();
+    crate::view_angles::apply(&mut h.app, solidcraft_viewport::ViewAngles { yaw: angles.yaw + 10.0, ..angles });
+    h.settle();
+    assert!((h.app.cam.view_angles().yaw - angles.yaw - 10.0).abs() < 1e-6);
+    assert_eq!(h.app.cam.shift, [0.25, 0.0]);
+
+    let mut h = Harness::new();
+    let before = h.app.cam;
+    let r = h.call("ui.camera", json!({"shift":[0.25, 0]}));
+    assert!(r["ok"] == false && h.app.cam == before, "{r}");
+    h.app.run("view.apply", json!({"camera":{"target":[0,0,0],"yaw":0.5,"pitch":0.2,"distance":80,"shift":[0.25, 0]}})).unwrap();
+    h.app.follow_view_request(false);
+    assert_eq!((h.app.cam.yaw, h.app.cam.shift), (0.5, [0.0; 2]));
+}
+
 #[test]
 fn render_workspace_frame_guides_are_transient_and_overlay_visibility_is_contextual() {
     let mut h = frame_editor_fixture();

@@ -45,9 +45,9 @@ pub(crate) const MAX_GIF_PIXELS: usize = 1 << 30;
 /// about 500 frames of 1920 × 1080.
 pub(crate) const MAX_PNG_PIXELS: usize = 1 << 30;
 /// The camera fields `camera` may set: those of `ui.camera`'s reply.
-pub(crate) const CAMERA_FIELDS: [&str; 7] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up"];
+pub(crate) const CAMERA_FIELDS: [&str; 8] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "shift"];
 /// The handler's message for a camera that isn't finite or is out of range.
-const BAD_CAMERA: &str = "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians";
+pub(crate) const BAD_CAMERA: &str = "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2, a fov of 0 (orthographic) to 3 radians and a shift of at most 1 each way";
 
 /// Easing applied across one keyframe interval `[k0, k1]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -435,6 +435,12 @@ impl JsonSchema for ExportAnimationParams {
                 "default": default
             })
         };
+        // Left out, it keeps its value as the other fields do, so it states no default.
+        let mut shift = super::render_camera::picture_shift();
+        if let Some(keys) = shift.as_object_mut() {
+            keys.remove("default");
+            keys.insert("description".into(), "How far the lens moves the picture, [right, up], as shares of the picture's height.".into());
+        }
         let camera_field_props = json_schema!({
             "target": {
                 "description": "The point looked at, [x, y, z] in mm.",
@@ -463,7 +469,8 @@ impl JsonSchema for ExportAnimationParams {
                 "minimum": 0,
                 "exclusiveMaximum": 3
             },
-            "up": {"description": "The world's up axis.", "enum": ["z", "y"]}
+            "up": {"description": "The world's up axis.", "enum": ["z", "y"]},
+            "shift": shift
         });
         let mut camera_key_props = camera_field_props.as_value().as_object().cloned().unwrap_or_default();
         camera_key_props.insert(

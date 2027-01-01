@@ -3283,11 +3283,22 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     if !(v.pitch.abs() <= std::f64::consts::FRAC_PI_2 + 1e-9) {
         return Err("camera `pitch` must be within ±π/2 radians (±90°)".into());
     }
-    let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..camera_of(&v) };
+    // A named view holds no moved picture, but a camera does.
+    let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), shift: given_shift(c)?, ..camera_of(&v) };
     if !usable_camera(&cam) {
         return Err(camera_problem(&cam));
     }
     Ok(cam)
+}
+
+/// The picture shift a camera states, or none. [`usable_camera`] checks how far it goes.
+fn given_shift(c: &Value) -> std::result::Result<[f64; 2], String> {
+    c.get("shift").map_or(Ok([0.0; 2]), |shift| serde_json::from_value(shift.clone()).map_err(|_| shift_problem()))
+}
+
+fn shift_problem() -> String {
+    let most = solidcraft_viewport::MAX_PICTURE_SHIFT;
+    format!("camera `shift` must be two numbers, [right, up], each from -{most} to {most} of the picture's height")
 }
 
 /// Whether a camera is placed by the point it looks from ([`eye_camera_form`]).
@@ -3353,6 +3364,7 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
         fov,
         roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI),
         frame: None,
+        shift: given_shift(c)?,
         ..Default::default()
     };
     if !usable_camera(&cam) {
@@ -3361,11 +3373,13 @@ fn eye_camera_form(c: &Value) -> std::result::Result<solidcraft_viewport::Camera
     Ok(cam)
 }
 
-/// Why a camera that is not [`usable_camera`] is refused: its field of view, named with its value
-/// and the limit, when the camera would be usable at 0 (orthographic), else the numbers or the
-/// distance. Every command that takes a camera, and the screenshot tool, give this one rule.
+/// Why a camera that is not [`usable_camera`] is refused: its picture shift when it would be usable
+/// without one, its field of view, named with its value and the limit, when it would be usable at 0
+/// (orthographic), else the numbers or the distance. Every command that takes a camera, and the screenshot tool, give this one rule.
 pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> String {
-    if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
+    if !cam.is_valid() && (solidcraft_viewport::Camera { shift: [0.0; 2], ..*cam }).is_valid() {
+        shift_problem()
+    } else if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
         format!("camera `fov` is {}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)", cam.fov)
     } else {
         "the camera must be finite with a positive distance".into()
@@ -9366,6 +9380,40 @@ mod tests {
             json!({"camera": "x"}),
         ] {
             assert!(s.execute("view.apply", &p).is_err(), "{p}");
+        }
+    }
+
+    /// #45622: a camera keeps the picture shift it states, by its angles or its eye; a named view
+    /// has none, and one past the picture's own height is refused by name.
+    #[test]
+    fn applying_a_camera_keeps_its_picture_shift() {
+        let mut s = Session::default();
+        for camera in [
+            json!({"target": [1, 2, 3], "yaw": 0.5, "pitch": -0.25, "distance": 80, "fov": 0.5, "frame": null, "shift": [0.25, -0.5]}),
+            json!({"target": [1, 2, 3], "yaw": 0.5, "pitch": -0.25, "distance": 80, "shift": [0.25, -0.5]}),
+            json!({"eye": [200, -200, 150], "target": [0, 0, 0], "fov": 0.5, "shift": [0.25, -0.5]}),
+        ] {
+            let r = run(&mut s, "view.apply", json!({ "camera": camera }));
+            assert_eq!(s.camera.unwrap().shift, [0.25, -0.5], "{camera}");
+            assert_eq!(r["camera"]["shift"], json!([0.25, -0.5]));
+            // The reply sets the same view again (the up axis is the design's).
+            let (shown, mut again) = (s.camera, r["camera"].clone());
+            again.as_object_mut().unwrap().remove("up");
+            run(&mut s, "view.apply", json!({ "camera": again }));
+            assert_eq!(s.camera, shown);
+        }
+        let shown = s.camera;
+        run(&mut s, "view.save", json!({"name": "Photo", "camera": shown}));
+        run(&mut s, "view.apply", json!({"view": "Photo"}));
+        assert_eq!(s.camera.unwrap().shift, [0.0; 2], "a named view holds no moved picture");
+        let before = s.camera;
+        for shift in [json!([1.5, 0]), json!([0, -1.01]), json!([0.1]), json!([0, 0, 0]), json!("up"), json!(null)] {
+            for mut camera in [json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 80}), json!({"eye": [0, -80, 0], "target": [0, 0, 0]})] {
+                camera["shift"] = shift.clone();
+                let error = s.execute("view.apply", &json!({ "camera": camera })).unwrap_err().to_string();
+                assert!(error.contains("camera `shift` must be two numbers"), "{camera}: {error}");
+                assert_eq!(s.camera, before);
+            }
         }
     }
 

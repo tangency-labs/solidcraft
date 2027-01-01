@@ -1738,6 +1738,16 @@ fn a_shot_focuses_by_the_depth_along_its_line_of_sight() {
     }
     let found = s.execute("render.camera.focus", &json!({"items":[{"type":"vertex","body":"Body1","point":corner}]})).unwrap();
     assert!((found["focus_distance_mm"].as_f64().unwrap() - deep).abs() < 1e-9, "{found}");
+    // A face or an edge that isn't there gives no focus, though the click has a place.
+    for lost in [
+        json!({"type":"face","body":"Gone","index":0,"point":corner}),
+        json!({"type":"edge","body":"Gone","index":0,"point":corner}),
+        json!({"type":"face","body":"Body1","index":99,"point":corner}),
+        json!({"type":"edge","body":"Body1","index":99,"point":corner}),
+    ] {
+        let error = s.execute("render.camera.focus", &json!({"items":[lost]})).unwrap_err().to_string();
+        assert!(error.contains("no body `Gone`") || error.contains("not found on the exact face or edge"), "{lost}: {error}");
+    }
     for refused in [json!({"point":camera.eye() + back}), json!({"items":[]}), json!({}), json!({"point":[1e300, 0, 0]})] {
         assert!(s.execute("render.camera.focus", &refused).is_err(), "{refused}");
     }
@@ -1745,6 +1755,30 @@ fn a_shot_focuses_by_the_depth_along_its_line_of_sight() {
     s.execute("render.camera.set", &json!({"camera":Camera { fov: 0.0, ..camera }})).unwrap();
     assert!(s.execute("render.camera.focus", &json!({"point":camera.target})).is_err(), "parallel light has no focus");
     assert_eq!(s.doc.to_json(), doc);
+}
+
+/// #45622: on a curved face the focus is the surface's own depth, not that of the facet clicked;
+/// a mesh body has no surface but its facets.
+#[test]
+fn a_shot_focuses_on_the_surface_behind_the_facet_clicked() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius":20,"height":30})).unwrap();
+    let camera = Camera { target: Vec3::new(0.0, 0.0, 15.0), yaw: 0.0, pitch: 0.0, distance: 200.0, fov: 0.6, ..Default::default() };
+    s.execute("render.camera.set", &json!({"camera":camera})).unwrap();
+    let mut pick = serde_json::to_value(picked(&s, Vec3::new(0.0, -20.0, 15.0), true)).unwrap();
+    pick["point"] = json!([0.0, -19.5, 15.0]);
+    let found = s.execute("render.camera.focus", &json!({"items":[pick]})).unwrap();
+    assert!((found["focus_distance_mm"].as_f64().unwrap() - 180.0).abs() < 1e-9, "{found}");
+    let dir = std::env::temp_dir().join(format!("solidcraft-focus-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("facets.stl");
+    s.execute("file.export", &json!({"path":stl.to_string_lossy()})).unwrap();
+    s.execute("file.insert_mesh", &json!({"path":stl.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let pick = json!({"type":"face","body":mesh,"index":0,"point":[0.0, -19.5, 15.0]});
+    let found = s.execute("render.camera.focus", &json!({"items":[pick]})).unwrap();
+    assert!((found["focus_distance_mm"].as_f64().unwrap() - 180.5).abs() < 1e-9, "{found}");
 }
 
 /// #45622: a reference the picture shows as a point, or none at all, leaves the camera alone.

@@ -2094,7 +2094,8 @@ pub fn apply_camera_schema() -> Value {
             "up": point("With `eye` only: a world direction the screen's up leans to, [x, y, z] (default [0, 0, 1], the same as `roll` 0). Not along the line of sight, and not with `roll`."),
             "fov": {"description": "Vertical field of view in radians; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "default": 0.0},
             "roll": {"description": "Turn about the viewing direction, clockwise, in radians; a finite number, clamped to ±π. Default: 0.", "type": "number", "default": 0.0},
-            "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused. Not with `eye`.", "type": ["object", "null"]}
+            "frame": {"description": "The design frame the angles are in, as `ui.camera` and the view commands always give it: {front, top}, two principal world axes at right angles, or null for none (the up axis); a camera given back is turned into the design's current frame and shows the view it was captured at. Omitted: the angles are in the design's current frame. Anything else is refused. Not with `eye`.", "type": ["object", "null"]},
+            "shift": super::render_camera::picture_shift()
         },
         "required": ["target"],
         "anyOf": [

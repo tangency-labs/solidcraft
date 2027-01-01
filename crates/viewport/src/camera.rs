@@ -760,6 +760,12 @@ impl Camera {
     pub fn shift_at_target(&self) -> [f64; 2] {
         self.shift.map(|share| share * 2.0 * self.half_height())
     }
+    /// Half the width and height of the picture at the target, widened round its middle to hold what
+    /// the picture shift brings in.
+    pub fn half_holding_shift(&self, aspect: f64) -> [f64; 2] {
+        let half = self.half_height();
+        cad_geom::view_part::half_holding_shift([half * aspect, half], self.shift)
+    }
     /// The eye and the back vector (one `distance` long in perspective) of a renderer that makes
     /// its rays from them and the picture's half axes, with the picture shift taken in: a point of
     /// the picture at `offset` from its middle has the ray `offset - back * distance` in
@@ -770,9 +776,8 @@ impl Camera {
         if unshifted(&self.shift) {
             return (eye, back);
         }
-        let [x, y] = self.shift_at_target();
-        let moved = right * x + up * y;
-        if self.fov > 0.0 { (eye, back + moved / self.distance) } else { (eye - moved, back) }
+        let axes = cad_geom::shot_camera::PictureAxes { right, up, back };
+        cad_geom::shot_camera::shifted_rays(&axes, eye, self.shift_at_target(), self.distance, self.fov > 0.0)
     }
     /// Projection to clip space (OpenGL/wgpu style, depth 0..1).
     pub fn proj(&self, aspect: f64, near: f64, far: f64) -> Mat4 {

@@ -2850,13 +2850,14 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
 /// `distance` in mm, `fov`, `up`, and `frame`: the design frame the angles are in, null for none),
 /// or a new one. A field left out keeps its value, so a reply passed back sets the same view
 /// again, even after the design's frame changed; angles given without `frame` are in the active
-/// frame. `fov` is the angle the window draws with (see [`drawn`]). `fit`: frame the listed occurrences (ids or names;
+/// frame. `shift` ([right, up], shares of the picture's height) is in a reply when the picture is
+/// moved, which only the Render workspace does. `fov` is the angle the window draws with (see [`drawn`]). `fit`: frame the listed occurrences (ids or names;
 /// `root`: the bodies outside every component), or everything (`true`), keeping the direction;
 /// `false` frames nothing.
 /// Nothing changes when a field is refused.
 fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
     // `frame` is what a reply carries for a design with its own orientation (#6455).
-    const FIELDS: [&str; 9] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "frame", "fit"];
+    const FIELDS: [&str; 10] = ["target", "yaw", "pitch", "roll", "distance", "fov", "up", "frame", "shift", "fit"];
     let o = match p {
         Value::Null => serde_json::Map::new(),
         Value::Object(o) => o.clone(),
@@ -2875,6 +2876,10 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         for (k, x) in o.iter().filter(|(k, _)| *k != "fit") {
             v[k] = x.clone();
         }
+        // A reply leaves out a zero shift, so a whole camera without one has none.
+        if ["target", "yaw", "pitch", "distance", "frame"].iter().all(|k| o.contains_key(*k)) && !o.contains_key("shift") {
+            v["shift"] = json!([0.0, 0.0]);
+        }
         cam = serde_json::from_value(v).map_err(|e| format!("bad camera: {e}"))?;
         // A reply (which always says its frame, null included) from another frame turns into the
         // active frame, keeping the view it was captured at; a partial update with no `frame` is
@@ -2888,7 +2893,10 @@ fn camera(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         }
         // The distance cap is far past any Fit (so every reply replays) and still finite in f32.
         if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 {
-            return Err("the camera must be finite, with a distance up to 1e15 mm and a pitch within ±π/2".into());
+            return Err("the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a shift of at most 1 each way".into());
+        }
+        if cam.shift != [0.0; 2] && !crate::render_workspace::active(app) {
+            return Err("`shift` moves the picture of a render shot: open the Render workspace for it".into());
         }
         // Straight up or down keeps a heading, as the standard views do.
         let lim = std::f64::consts::FRAC_PI_2 - 1e-6;

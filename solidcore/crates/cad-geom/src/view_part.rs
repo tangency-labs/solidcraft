@@ -53,6 +53,15 @@ struct Side {
 /// the box's size: nothing a mesh is made to.
 const ON_SIDE: f64 = 1e-9;
 
+/// Half the width and height of a picture that, kept in the middle, holds all that one of `half`
+/// shows after its lens moved it by `shift`: right and up, as shares of the picture's height. A
+/// moved picture shows more to one side only.
+#[must_use]
+pub fn half_holding_shift(half: [f64; 2], shift: [f64; 2]) -> [f64; 2] {
+    let ([w, h], [x, y]) = (half, shift);
+    [w + 2.0 * x.abs() * h, h + 2.0 * y.abs() * h]
+}
+
 impl ViewVolume {
     /// The space a picture `aspect` times as wide as it is high shows from `eye`, with the unit
     /// directions to the right, up and back toward the eye. An orthographic picture gives half its
@@ -88,6 +97,16 @@ impl ViewVolume {
         let [x, y] = by;
         ViewVolume {
             half: [w * x, h * y],
+            ..*self
+        }
+    }
+
+    /// The view round the same middle that holds this one with its picture moved by `shift`
+    /// ([`half_holding_shift`]).
+    #[must_use]
+    pub fn holding_shift(&self, shift: [f64; 2]) -> ViewVolume {
+        ViewVolume {
+            half: half_holding_shift(self.half, shift),
             ..*self
         }
     }
@@ -318,6 +337,28 @@ mod tests {
             perspective,
             depth: [f64::NEG_INFINITY, f64::INFINITY],
         }
+    }
+
+    /// Moved by a quarter of its height to the left and a tenth up, a picture 60 mm wide and 40 mm
+    /// high shows up to 40 mm to one side and 24 mm down, at whatever depth its size is given for.
+    #[test]
+    fn a_wider_picture_holds_all_that_a_moved_one_shows() {
+        let [w, h] = half_holding_shift([30.0, 20.0], [-0.25, 0.1]);
+        assert!(
+            (w - 40.0).abs() < 1e-12 && (h - 24.0).abs() < 1e-12,
+            "{w} {h}"
+        );
+        assert_eq!(half_holding_shift([30.0, 20.0], [0.0; 2]), [30.0, 20.0]);
+        let view = from_above([0.3, 0.2], true);
+        let held = view.holding_shift([-0.25, 0.1]);
+        assert_eq!(held.half, half_holding_shift([0.3, 0.2], [-0.25, 0.1]));
+        assert_eq!(
+            ViewVolume {
+                half: view.half,
+                ..held
+            },
+            view
+        );
     }
 
     /// A picture twice as wide as it is high: one 30 mm from middle to top shows 60 mm to each side

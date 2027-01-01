@@ -6,7 +6,7 @@ use crate::viewport::{Hit, Proj};
 use crate::{SolveApp, ui_kit};
 use egui::{Rect, Stroke};
 use serde_json::{Value, json};
-use solidcraft_engine::cmd::{ShotReference, focus_plane, shot_faces, shot_reference, shot_reference_ends, shot_reference_seen};
+use solidcraft_engine::cmd::{ShotReference, focus_plane, shot_faces, shot_focus_point, shot_reference, shot_reference_ends, shot_reference_seen};
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::{Sel, render::job::ThinLens};
 use solidcraft_theme::Tokens;
@@ -33,8 +33,9 @@ pub(crate) struct State {
     up: bool,
 }
 
-/// Start afresh for another shot or after the model changed.
-fn refresh(app: &mut SolveApp, shot: &str) {
+/// Start afresh for another shot or after the model changed. The editor does it whichever of its
+/// sections are open, as more than one holds a box.
+pub(super) fn refresh(app: &mut SolveApp, shot: &str) {
     let model = Arc::downgrade(&crate::open_meshing::session_world(&app.session));
     let state = &mut app.render_workspace.view.frame.line_up;
     if state.shot != shot || !Weak::ptr_eq(&state.model, &model) {
@@ -64,10 +65,13 @@ pub(crate) fn arm(app: &mut SolveApp, slot: Slot) {
 /// Escape ends the pick and leaves the shot as it was.
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     let waiting = armed(app).is_some();
-    if waiting {
-        app.render_workspace.view.frame.line_up.armed = None;
-    }
+    stop(app);
     waiting
+}
+
+/// Another tool takes the clicks from here on.
+pub(crate) fn stop(app: &mut SolveApp) {
+    app.render_workspace.view.frame.line_up.armed = None;
 }
 
 /// The picked faces, lit while a box waits for a pick.
@@ -170,7 +174,11 @@ pub(crate) fn flip(app: &mut SolveApp) -> Result<(), String> {
 /// Set the lens's focus to the picked point's depth. The camera stays where it is.
 fn focus_on(app: &mut SolveApp, shot: &str, sel: &Sel) -> Result<(), String> {
     hand_over_camera(app)?;
-    let reply = app.run("render.camera.focus", json!({"items":[sel]})).map_err(|_| tr!(app, "render.line_up_behind").to_string())?;
+    let reply = match app.run("render.camera.focus", json!({"items":[sel]})) {
+        Ok(reply) => reply,
+        Err(_) if shot_focus_point(&app.session, sel).is_err() => return Err(tr!(app, "render.line_up_no_point").into()),
+        Err(_) => return Err(tr!(app, "render.line_up_behind").into()),
+    };
     let focus_distance_mm = reply["focus_distance_mm"].as_f64().ok_or_else(|| tr!(app, "render.line_up_behind").to_string())?;
     let lens = lens_state(app, shot).and_then(|state| state.lens).unwrap_or(app.render_workspace.view.studio.lens);
     set_lens(app, shot, Some(ThinLens { focus_distance_mm, ..lens }))
@@ -219,7 +227,6 @@ fn names(picks: &[Sel]) -> Option<String> {
 
 /// The camera's lines for shifting the picture and for lining it up with a face and an edge.
 pub(super) fn camera_rows(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str) {
-    refresh(app, shot);
     let mut camera = app.cam;
     for (axis, label, target) in
         [(0, "render.line_up_shift_right", "render:shot:shift-right"), (1, "render.line_up_shift_up", "render:shot:shift-up")]

@@ -205,6 +205,7 @@ pub(super) fn revert(app: &mut SolveApp, name: &str) -> Result<(), String> {
 /// E7: saved camera, lens, exposure and frame in approved order.
 pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, shot: &str) {
     let Some(saved) = app.session.doc.render.setups.get(shot).cloned() else { return };
+    line_up::refresh(app, shot);
     if app.render_workspace.view.frame.name.as_ref().is_none_or(|(name, _)| name != shot) {
         app.render_workspace.view.frame.name = Some((shot.into(), shot.into()));
     }

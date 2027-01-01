@@ -112,6 +112,7 @@ fn apply(app: &mut SolveApp, look: &Value, targets: Value) -> Result<(), String>
 pub(crate) fn arm(app: &mut SolveApp, look: Value) -> Result<(), String> {
     let look = app.run("appearance.paint", look)?["look"].clone();
     app.tool = None;
+    super::shot::line_up::stop(app);
     app.render_workspace.view.result = false;
     app.render_workspace.view.assign.look = Some(look);
     app.render_workspace.view.assign.painting = true;
@@ -123,6 +124,7 @@ pub(crate) fn tile(app: &mut SolveApp, look: Value, drag: bool) -> Result<(), St
     let look = app.run("appearance.paint", look)?["look"].clone();
     app.render_workspace.view.assign.look = Some(look.clone());
     if drag {
+        super::shot::line_up::stop(app);
         let identity = std::sync::Arc::as_ptr(&app.session.doc) as usize;
         app.render_workspace.view.assign.drag = Some((look, app.session.revision, identity));
         // A Ctrl-drop paints a part; the drag ends if the design changes, so one walk serves it.
@@ -185,6 +187,7 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) -> bool {
         } else if id == "appearance.pick_up" {
             app.run(id, json!({}))?;
             stop(app);
+            super::shot::line_up::stop(app);
             app.tool = None;
             app.render_workspace.view.assign.sampling = true;
             Ok(())

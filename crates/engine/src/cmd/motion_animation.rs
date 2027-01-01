@@ -14,8 +14,8 @@ use crate::capture::{self, Renderer, Sequence, SequenceRenderer, SlotMotion};
 use crate::params::{bad, str_};
 use crate::schema::motion_analysis::StudyStop;
 use crate::schema::motion_animation::{
-    AnimationBackground, AnimationExported, CAMERA_FIELDS, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS, MAX_SIDE,
-    OutputFormat, parse_background, parse_camera_keys, parse_output_path,
+    AnimationBackground, AnimationExported, BAD_CAMERA, CAMERA_FIELDS, CameraEasing, DEFAULT_GIF_PIXELS, MAX_FRAMES, MAX_GIF_PIXELS, MAX_PNG_PIXELS,
+    MAX_SIDE, OutputFormat, parse_background, parse_camera_keys, parse_output_path,
 };
 use crate::schema::motion_play::UnmovedJoint;
 use crate::view::TrackedOccurrence;
@@ -424,10 +424,7 @@ fn apply_camera_fields(base: Camera, fields: &Map<String, Value>, cmd: &str) -> 
     }
     let mut cam: Camera = serde_json::from_value(v).map_err(|e| bad(cmd, format!("bad camera: {e}")))?;
     if !cam.is_valid() || cam.distance > 1e15 || cam.pitch.abs() > std::f64::consts::FRAC_PI_2 || !(0.0..3.0).contains(&cam.fov) {
-        return Err(bad(
-            cmd,
-            "the camera must be finite, with a distance up to 1e15 mm, a pitch within ±π/2 and a fov of 0 (orthographic) to 3 radians",
-        ));
+        return Err(bad(cmd, BAD_CAMERA));
     }
     // Straight up or down keeps a heading, as ui.camera does.
     let lim = std::f64::consts::FRAC_PI_2 - 1e-6;
