@@ -6,7 +6,7 @@ use solidcraft_geom::table::BALLOONED;
 use solidcraft_sketch::PaperFonts;
 
 use super::*;
-use crate::drawing_scene::tests::in_the_model;
+use crate::drawing_scene::tests::{in_the_model, reopened};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -1296,4 +1296,410 @@ fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
     assert_eq!(read(&mut s, &balloon_str)["record"]["tip"], json!(target_view_tip));
     run(&mut s, "edit.undo", json!({}));
     assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
+}
+
+/// Whether two replies say the same, their numbers within a millionth: a part that is where it was
+/// through other placements is there but for rounding.
+fn alike(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(a), Value::Number(b)) => a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| (a - b).abs() < 1e-6),
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| alike(a, b)),
+        (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(key, a)| b.get(key).is_some_and(|b| alike(a, b))),
+        _ => a == b,
+    }
+}
+
+/// A dimension and a balloon on the Box of [`placed`], and a second view that hides the Bracket
+/// (#41888): their ids, and what the dimension reads.
+struct OnBox {
+    hiding: u64,
+    dimension: Value,
+    balloon: Value,
+    value: Value,
+    layout: Value,
+    /// The middle of the edge they are on.
+    middle: [i32; 3],
+}
+
+impl OnBox {
+    fn new(s: &mut Session, view: u64, path: &[u64]) -> OnBox {
+        OnBox::at(s, view, path, [40, 0, 0])
+    }
+
+    /// On the bottom front edge of the Box placed through `path`, whose middle is `middle`.
+    fn at(s: &mut Session, view: u64, path: &[u64], middle: [i32; 3]) -> OnBox {
+        let v = json!(ids::encode(view));
+        let length = json!({"view": v, "kind": {"length": {"edge": {"point": middle, "path": path}}}});
+        let made = run(s, "drawing.dimension.add", length);
+        let balloon = run(s, ADD, json!({"view": v, "edge": {"point": middle, "path": path}, "at": [60, 40]}));
+        let mut d = (**s.drawing("test").unwrap()).clone();
+        let id = d.allocate_id(&mut ids::IdSource::seeded(41888)).unwrap();
+        let mut hiding = View { id, place: ViewPlace::At([300.0, 150.0]), ..d.view(view).unwrap().clone() };
+        hiding.settings.hide = Some(vec![path.to_vec()].into());
+        d.add_views([Arc::new(hiding)]);
+        d.validate().unwrap();
+        s.doc_mut().put_drawing(Arc::new(d));
+        let read = run(s, "drawing.dimension.inspect", json!({"dimension": made["dimension"]}));
+        assert_eq!(read["status"], "ok", "{read}");
+        OnBox {
+            hiding: id,
+            dimension: made["dimension"].clone(),
+            balloon: balloon["balloon"].clone(),
+            value: read["value"].clone(),
+            layout: read["layout"].clone(),
+            middle,
+        }
+    }
+
+    /// Both read as when they were made, through `path`, and the second view hides `path`.
+    fn read_through(&self, s: &mut Session, path: &[u64], when: &str) {
+        let read = run(s, "drawing.dimension.inspect", json!({"dimension": self.dimension}));
+        assert!(self.reads(&read), "{when}: {read}");
+        assert_eq!(read["record"]["kind"]["length"]["edge"]["path"], json!(path), "{when}: {read}");
+        let read = run(s, INSPECT, json!({"balloon": self.balloon}));
+        assert_eq!((&read["status"], &read["record"]["edge"]["path"]), (&json!("ok"), &json!(path)), "{when}: {read}");
+        ends_at(&read, self.middle.map(f64::from));
+        self.hides(s, path, when);
+    }
+
+    /// Whether the dimension's reply gives its value where it was on the sheet.
+    fn reads(&self, read: &Value) -> bool {
+        read["status"] == "ok" && alike(&read["value"], &self.value) && alike(&read["layout"], &self.layout)
+    }
+
+    fn hides(&self, s: &Session, path: &[u64], when: &str) {
+        let hidden = s.drawing("test").unwrap().view(self.hiding).unwrap().settings.hide.clone().unwrap();
+        assert_eq!(hidden[..], [path.to_vec()], "{when}");
+    }
+
+    /// Neither finds its body, and the drawing is still one that can be saved.
+    fn lost(&self, s: &mut Session, when: &str) {
+        for (command, params) in [("drawing.dimension.inspect", json!({"dimension": self.dimension})), (INSPECT, json!({"balloon": self.balloon}))] {
+            assert_eq!(run(s, command, params)["status"], "lost", "{when}: {command}");
+        }
+        s.drawing("test").unwrap().validate().unwrap();
+    }
+}
+
+/// #41888: a part moved into a subassembly, or with its subassembly, or out again, keeps its dimension
+/// and balloon, which read the same at the same place on the sheet, and stays hidden where a view hides
+/// it: also undone, redone, saved and opened, and after an undo in the drawing.
+#[test]
+fn a_part_moved_into_a_subassembly_keeps_its_dimension_and_balloon_and_stays_hidden() {
+    let (mut s, view, [_, bracket]) = placed();
+    let on = OnBox::new(&mut s, view, &[bracket]);
+    let of = |made: Value| made["occurrence"].as_u64().unwrap();
+    let asm = of(in_the_model(&mut s, "component.create", json!({"name": "Asm", "activate": false})));
+    let top = of(in_the_model(&mut s, "component.create", json!({"name": "Top", "activate": false})));
+    // Frames of their own, so a dimension read in the wrong one shows.
+    for (occurrence, translate) in [(asm, [30, 20, 10]), (top, [-7, 5, 60])] {
+        in_the_model(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": translate, "axis": [0, 1, 0], "angle": "90 deg"}));
+    }
+    on.read_through(&mut s, &[bracket], "before");
+    let mut path = vec![bracket];
+    for (occurrence, parent, next) in [
+        (bracket, json!("Asm"), vec![asm, bracket]),
+        (asm, json!("Top"), vec![top, asm, bracket]),
+        (bracket, json!("Top"), vec![top, bracket]),
+        (bracket, json!(0), vec![bracket]),
+    ] {
+        in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": occurrence, "parent": parent}));
+        on.read_through(&mut s, &next, "moved");
+        in_the_model(&mut s, "edit.undo", json!({}));
+        on.read_through(&mut s, &path, "undone");
+        in_the_model(&mut s, "edit.redo", json!({}));
+        on.read_through(&mut s, &next, "redone");
+        let drawing = s.open_drawing.unwrap();
+        let mut opened = reopened(&mut s, drawing, "moved.sc");
+        on.read_through(&mut opened, &next, "saved and opened");
+        path = next;
+    }
+    // The drawing's own last step was taken while the part was elsewhere: in `Asm`, which is in `Top`.
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+    let note = json!({"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": [top, asm, bracket]}, "at": [0, 0]});
+    run(&mut s, ADD, note);
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Top"}));
+    run(&mut s, "edit.undo", json!({}));
+    on.read_through(&mut s, &[top, bracket], "undone in the drawing");
+}
+
+/// #41888: a body moved to another part keeps its dimension and balloon. Moved to the design itself its
+/// dimension stays and its balloon, which needs a part, is lost until the body is in a part again.
+#[test]
+fn a_body_moved_to_another_part_keeps_its_dimension_and_balloon() {
+    let (mut s, view, [_, bracket]) = placed();
+    let on = OnBox::new(&mut s, view, &[bracket]);
+    let other = in_the_model(&mut s, "component.create", json!({"name": "Other", "activate": false}))["occurrence"].as_u64().unwrap();
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": other, "translate": [30, 20, 10], "axis": [0, 1, 0], "angle": "90 deg"}));
+    let reads = |s: &mut Session, path: &[u64], when: &str| {
+        let read = run(s, "drawing.dimension.inspect", json!({"dimension": on.dimension}));
+        assert!(on.reads(&read), "{when}: {read}");
+        let read = run(s, INSPECT, json!({"balloon": on.balloon}));
+        assert_eq!((&read["status"], &read["record"]["edge"]["path"]), (&json!("ok"), &json!(path)), "{when}: {read}");
+        ends_at(&read, [40.0, 0.0, 0.0]);
+        // The view hides the Bracket, which has not moved.
+        on.hides(s, &[bracket], when);
+    };
+    for (to, path, was) in [("Other", [other], [bracket]), ("Bracket", [bracket], [other])] {
+        in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": to}));
+        reads(&mut s, &path, to);
+        in_the_model(&mut s, "edit.undo", json!({}));
+        reads(&mut s, &was, "undone");
+        in_the_model(&mut s, "edit.redo", json!({}));
+        reads(&mut s, &path, "redone");
+    }
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": 0}));
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": on.dimension}));
+    assert!(on.reads(&read), "in the design: {read}");
+    assert_eq!(run(&mut s, INSPECT, json!({"balloon": on.balloon}))["status"], "lost");
+    s.drawing("test").unwrap().validate().unwrap();
+    in_the_model(&mut s, "edit.undo", json!({}));
+    reads(&mut s, &[bracket], "out of the design again");
+}
+
+/// A step undone in the drawing can be redone after a part was moved in the model (#42270's review), whether the
+/// move ran in the session or was worked out on a copy and taken over, as the window does. The step itself
+/// follows the part too. A step taken in the drawing on the copy ends the Redo, as it does in the session.
+#[test]
+fn a_part_moved_on_a_copy_keeps_the_drawings_redo() {
+    for on_a_copy in [false, true] {
+        let (mut s, view, [_, bracket]) = placed();
+        let asm = in_the_model(&mut s, "component.create", json!({"name": "Asm", "activate": false}))["occurrence"].as_u64().unwrap();
+        let on = OnBox::new(&mut s, view, &[bracket]);
+        let edge = |path: &[u64]| json!({"view": ids::encode(view), "edge": {"point": [40, 0, 0], "path": path}, "at": [0, 0]});
+        run(&mut s, ADD, edge(&[bracket]));
+        run(&mut s, "edit.undo", json!({}));
+        let drawing = s.open_drawing.unwrap();
+        let count = |s: &Session| s.doc.drawing(drawing).unwrap().balloons.iter().count();
+        assert_eq!(count(&s), 1);
+        run(&mut s, "drawing.close", json!({}));
+        let apply = |s: &mut Session, command: &str, params: Value| {
+            if on_a_copy {
+                let prepared = s.scratch().compute_commands(&[(command.to_string(), params)], None).unwrap();
+                s.accept_commands(prepared).unwrap();
+            } else {
+                run(s, command, params);
+            }
+        };
+        apply(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+        run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+        on.read_through(&mut s, &[asm, bracket], "moved");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(count(&s), 2, "on a copy: {on_a_copy}");
+        assert!(s.doc.drawing(drawing).unwrap().balloons.iter().all(|b| b.edge.path == [asm, bracket]), "on a copy: {on_a_copy}");
+        run(&mut s, "edit.undo", json!({}));
+        apply(&mut s, ADD, edge(&[asm, bracket]));
+        assert!(count(&s) == 2 && s.redo.iter().all(|step| step.part != Some(drawing)), "on a copy: {on_a_copy}");
+    }
+}
+
+/// A body move edited to take the body to another part (#42270's review): no placement and no feature is new,
+/// and the dimension and the balloon follow all the same, back with Undo and there again with Redo.
+#[test]
+fn an_edited_body_move_takes_its_dimension_and_balloon_along() {
+    let (mut s, view, [_, bracket]) = placed();
+    let on = OnBox::new(&mut s, view, &[bracket]);
+    let [(first, _), (second, target)] = ["First", "Second"].map(|name| {
+        let made = in_the_model(&mut s, "component.create", json!({"name": name, "activate": false}));
+        (made["occurrence"].as_u64().unwrap(), made["component"].as_u64().unwrap())
+    });
+    let reads = |s: &mut Session, path: &[u64], when: &str| {
+        let read = run(s, "drawing.dimension.inspect", json!({"dimension": on.dimension}));
+        assert!(on.reads(&read), "{when}: {read}");
+        let read = run(s, INSPECT, json!({"balloon": on.balloon}));
+        assert_eq!((&read["status"], &read["record"]["edge"]["path"]), (&json!("ok"), &json!(path)), "{when}: {read}");
+    };
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "First"}));
+    reads(&mut s, &[first], "moved");
+    let feature = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::BodyTransfer { .. })).unwrap().id;
+    in_the_model(&mut s, "timeline.edit", json!({"feature": feature, "set": {"to": target}}));
+    reads(&mut s, &[second], "edited");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    reads(&mut s, &[first], "undone");
+    in_the_model(&mut s, "edit.redo", json!({}));
+    reads(&mut s, &[second], "redone");
+}
+
+/// #41888: with the part placed twice, what is on the placement that moves follows it, and what is on
+/// the other placement never reads the moved one: it is lost when its body is no longer there.
+#[test]
+fn a_reference_on_another_placement_does_not_follow_the_one_that_moved() {
+    let (mut s, view, [_, bracket]) = placed();
+    // As high as both placements, so the view, centred on what it shows, stays where it is on the sheet.
+    let pillar = json!({"length": 10, "width": 10, "height": 130, "corner": [200, 20, 0], "operation": "new", "body_name": "Pillar"});
+    in_the_model(&mut s, "solid.box", pillar);
+    let second = in_the_model(&mut s, "occurrence.copy", json!({"occurrence": bracket, "translate": [0, 0, 100]}))["occurrence"].as_u64().unwrap();
+    let on = OnBox::new(&mut s, view, &[bracket]);
+    let v = json!(ids::encode(view));
+    let above = json!({"view": v, "kind": {"length": {"edge": {"point": [40, 0, 100], "path": [second]}}}});
+    let above = run(&mut s, "drawing.dimension.add", above)["dimension"].clone();
+    let read_above = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": above}));
+    let before = read_above(&mut s);
+    let asm = in_the_model(&mut s, "component.create", json!({"name": "Asm", "activate": false}))["occurrence"].as_u64().unwrap();
+
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+    on.read_through(&mut s, &[asm, bracket], "one of two moved");
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], &read["layout"], &read["record"]), (&json!("ok"), &before["layout"], &before["record"]), "{read}");
+    in_the_model(&mut s, "edit.undo", json!({}));
+
+    // The body leaves both placements, and is now where the first one showed it.
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Asm"}));
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": on.dimension}));
+    assert!(on.reads(&read), "{read}");
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], &read["record"]), (&json!("lost"), &before["record"]), "{read}");
+
+    // Moved out to the design and undone, what is on the second placement is on the second again, and not
+    // on the first.
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": 0, "from_path": [second]}));
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"])), (&json!("ok"), true), "{read}");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"]), &read["record"]), (&json!("ok"), true, &before["record"]), "{read}");
+
+    // The other part deleted, its body is back in both placements, and each reference on its own.
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Asm"}));
+    in_the_model(&mut s, "component.delete", json!({"component": "Asm"}));
+    on.read_through(&mut s, &[bracket], "the move deleted");
+    let read = read_above(&mut s);
+    assert_eq!((&read["status"], alike(&read["layout"], &before["layout"]), &read["record"]), (&json!("ok"), true, &before["record"]), "{read}");
+    // The part deleted, they are lost as before.
+    in_the_model(&mut s, "component.delete", json!({"component": "Bracket"}));
+    on.lost(&mut s, "the part deleted");
+}
+
+/// `Asm`, an empty component shifted and turned, so that a dimension read in the wrong frame shows: its
+/// placement.
+fn turned_asm(s: &mut Session) -> u64 {
+    let asm = in_the_model(s, "component.create", json!({"name": "Asm", "activate": false}))["occurrence"].as_u64().unwrap();
+    in_the_model(s, "occurrence.move", json!({"occurrence": asm, "translate": [30, 20, 10], "axis": [0, 1, 0], "angle": "90 deg"}));
+    asm
+}
+
+/// #41888: a mirrored placement and its source, each moved into another component, keep what is on them,
+/// at the place the mirror puts them.
+#[test]
+fn a_mirrored_part_moved_into_a_subassembly_keeps_its_dimension_and_balloon() {
+    let (mut s, view, [_, bracket]) = placed();
+    let before: Vec<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    in_the_model(&mut s, "component.mirror", json!({"components": ["Bracket:1"], "plane": {"origin": [-100, 0, 0], "normal": [1, 0, 0]}}));
+    // From x = -280 to -200.
+    let image = s.doc.occurrences.iter().map(|o| o.id).find(|id| !before.contains(id)).unwrap();
+    let asm = turned_asm(&mut s);
+    let source = OnBox::at(&mut s, view, &[bracket], [40, 0, 0]);
+    let mirrored = OnBox::at(&mut s, view, &[image], [-240, 0, 0]);
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+    source.read_through(&mut s, &[asm, bracket], "the source moved");
+    mirrored.read_through(&mut s, &[image], "the source moved");
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": image, "parent": "Asm"}));
+    source.read_through(&mut s, &[asm, bracket], "both moved");
+    mirrored.read_through(&mut s, &[asm, image], "both moved");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    in_the_model(&mut s, "edit.undo", json!({}));
+    source.read_through(&mut s, &[bracket], "undone");
+    mirrored.read_through(&mut s, &[image], "undone");
+}
+
+/// #41888: a patterned part moved into another component takes its pattern's copies with it, and what is
+/// on a copy stays on that copy.
+#[test]
+fn a_patterned_part_moved_into_a_subassembly_keeps_what_is_on_it_and_on_its_copy() {
+    let (mut s, view, [_, bracket]) = placed();
+    let row = json!({"components": ["Bracket"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 60});
+    let copies: Vec<u64> =
+        in_the_model(&mut s, "solid.pattern.rectangular", row)["occurrences"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    let asm = turned_asm(&mut s);
+    let seed = OnBox::at(&mut s, view, &[bracket], [40, 0, 0]);
+    let last = OnBox::at(&mut s, view, &[copies[1]], [40, 0, 120]);
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": bracket, "parent": "Asm"}));
+    assert!(s.doc.occurrences.iter().filter(|o| copies.contains(&o.id)).all(|o| o.parent != 0), "the copies go where their original is");
+    seed.read_through(&mut s, &[asm, bracket], "moved");
+    last.read_through(&mut s, &[asm, copies[1]], "moved");
+    in_the_model(&mut s, "edit.undo", json!({}));
+    seed.read_through(&mut s, &[bracket], "undone");
+    last.read_through(&mut s, &[copies[1]], "undone");
+}
+
+/// What is on a suppressed copy of a patterned part doesn't go to the one placement left when the part's body
+/// is moved to another part: it keeps its path, while what is on that placement follows.
+#[test]
+fn what_is_on_a_suppressed_copy_does_not_follow_to_another_placement() {
+    let (mut s, view, [_, bracket]) = placed();
+    let row = json!({"components": ["Bracket"], "dir1": [0, 0, 1], "count1": 2, "spacing1": 60});
+    let made = in_the_model(&mut s, "solid.pattern.rectangular", row);
+    let copy = made["occurrences"][0].as_u64().unwrap();
+    let dimension = |s: &mut Session, path: u64, z: f64| {
+        let edge = json!({"point": [40, 0, z], "path": [path]});
+        run(s, "drawing.dimension.add", json!({"view": ids::encode(view), "kind": {"length": {"edge": edge}}}))["dimension"].clone()
+    };
+    let (seed, last) = (dimension(&mut s, bracket, 0.0), dimension(&mut s, copy, 60.0));
+    let path = |s: &mut Session, id: &Value| {
+        run(s, "drawing.dimension.inspect", json!({"dimension": id}))["record"]["kind"]["length"]["edge"]["path"].clone()
+    };
+    in_the_model(&mut s, "timeline.suppress", json!({"feature": made["feature"], "suppressed": true}));
+    let other = in_the_model(&mut s, "component.create", json!({"name": "Other", "activate": false}))["occurrence"].as_u64().unwrap();
+    in_the_model(&mut s, "component.move_bodies", json!({"bodies": ["Box"], "component": "Other"}));
+    assert_eq!((path(&mut s, &seed), path(&mut s, &last)), (json!([other]), json!([copy])));
+}
+
+/// #41888: a body of the design made a part (New Component from Bodies) keeps its dimension, which now
+/// names the part's placement, and so goes with the part from there.
+#[test]
+fn a_body_made_a_part_keeps_its_dimension() {
+    let (mut s, view, _) = placed();
+    let length = json!({"view": ids::encode(view), "kind": {"length": {"edge": {"point": [205, 0, 0]}}}});
+    let made = run(&mut s, "drawing.dimension.add", length);
+    let read = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": made["dimension"]}));
+    let before = read(&mut s);
+    let same = |s: &mut Session, path: &[u64], when: &str| {
+        let now = read(s);
+        assert_eq!(now["status"], "ok", "{when}: {now}");
+        assert!(alike(&now["value"], &before["value"]) && alike(&now["layout"], &before["layout"]), "{when}: {now}");
+        let edge = &now["record"]["kind"]["length"]["edge"];
+        assert_eq!(edge.get("path").cloned().unwrap_or(json!([])), json!(path), "{when}: {now}");
+    };
+    in_the_model(&mut s, "component.from_bodies", json!({"bodies": ["Base"]}));
+    let part = s.doc.components.iter().find(|c| c.name == "Base").unwrap().id;
+    let part = s.doc.occurrence_of(part).unwrap().id;
+    same(&mut s, &[part], "made a part");
+    let asm = turned_asm(&mut s);
+    in_the_model(&mut s, "occurrence.reparent", json!({"occurrence": part, "parent": "Asm"}));
+    same(&mut s, &[asm, part], "moved");
+    for _ in 0..4 {
+        in_the_model(&mut s, "edit.undo", json!({}));
+    }
+    same(&mut s, &[], "all undone");
+}
+
+/// #41888: Update Links brings in a linked design in which a part was put in a subassembly: what is on the
+/// part stays on it.
+#[test]
+fn a_part_moved_in_a_linked_design_keeps_its_dimension_and_balloon_through_update_links() {
+    let folder = crate::tests::Folder::new("drawing-follows-linked-parts");
+    let path = folder.path("unit.sc");
+    let mut unit = Session::default();
+    run(&mut unit, "component.create", json!({"name": "Bracket"}));
+    run(&mut unit, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut unit, "component.activate", json!({"component": "root"}));
+    run(&mut unit, "file.save_as", json!({"path": path}));
+
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": path, "structure": true}))["occurrence"].as_u64().unwrap();
+    let bracket = s.doc.occurrences.iter().find(|o| o.parent != 0).unwrap().id;
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = json!({"sheet": sheet, "view": "front", "scale": "1:1", "position_mm": [200, 150]});
+    let view = ids::decode(run(&mut s, "drawing.view.base", base)["view"].as_str().unwrap()).unwrap();
+    let on = OnBox::new(&mut s, view, &[top, bracket]);
+
+    run(&mut unit, "component.create", json!({"name": "Group", "activate": false}));
+    run(&mut unit, "occurrence.reparent", json!({"occurrence": "Bracket:1", "parent": "Group"}));
+    run(&mut unit, "file.save_as", json!({"path": path}));
+    let updated = in_the_model(&mut s, "component.update_links", json!({}));
+    let group = s.doc.occurrences.iter().find(|o| o.id == bracket).and_then(|o| s.doc.occurrence_of(o.parent)).unwrap().id;
+    assert_ne!(group, top, "{updated}");
+    on.read_through(&mut s, &[top, group, bracket], "updated");
 }

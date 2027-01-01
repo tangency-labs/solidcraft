@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/imported-narrow-round-bar-0.73.0.sc` | SolidCraft | made for the test, not from anyone's model: a bar with a narrow round cut off on a slant, written as STEP from formulas with sizes of its own, imported and saved with SolidCraft 0.73.0 | MIT OR Apache-2.0 |

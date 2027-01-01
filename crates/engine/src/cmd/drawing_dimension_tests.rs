@@ -7268,6 +7268,38 @@ fn tolerance_respects_drawing_units_angles_overrides_and_refusals() {
     }
 }
 
+/// A new drawing with a comma profile writes a dimension's tolerance and both its limits with a comma, and one
+/// that prints as it was saved with the point it had. Setting the profile again gives it the comma too.
+#[test]
+fn a_drawings_decimal_mark_reaches_tolerances_and_limits() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 62.5, "width": 30, "height": 10, "body_name": "Plate"}));
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let mut add_with =
+        |tolerance: Value| run(&mut s, ADD, json!({"view": v, "kind": {"overall": {"body": "Plate"}}, "tolerance": tolerance}))["dimension"].clone();
+    let dimensions = [
+        add_with(json!({"plus": 0.05, "minus": 0.05})),
+        add_with(json!({"plus": 0.1, "minus": 0.05})),
+        add_with(json!({"upper": 62.6, "lower": 62.45})),
+    ];
+    let said = |s: &mut Session| dimensions.each_ref().map(|id| run(s, INSPECT, json!({"dimension": id}))["text"].as_str().unwrap().to_string());
+    assert_eq!(said(&mut s), ["62.50 ±0.05", "62.50 +0.10/−0.05", "62.60/62.45"]);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    let comma = ["62,50 ±0,05", "62,50 +0,10/−0,05", "62,60/62,45"];
+    assert_eq!(said(&mut s), comma);
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(said(&mut s), ["62,50 ±0.05", "62,50 +0.10/−0.05", "62.60/62.45"], "as it was saved");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(said(&mut s), comma);
+    run(&mut s, "drawing.set", json!({"show_units": true}));
+    assert_eq!(said(&mut s), comma.map(|text| format!("{text} mm")), "with the unit after it");
+}
+
 /// First cylindrical face index of `body` in `s`, for picking cylinder axes cleanly in tests.
 fn cylinder_face_index(s: &Session, body: &str) -> usize {
     let state = s.model.state();
@@ -8422,6 +8454,50 @@ fn a_flat_pattern_view_dimensions_its_flat() {
             let found = s.execute("drawing.scene.line", &at).unwrap();
             assert!(found["flat"]["place"].get("edge").is_some(), "{scale} {turn}: {found} at {p}");
         }
+    }
+}
+
+/// On a detail of a flat pattern view (#35304), a flat pattern dimension reads the flat's own size and is
+/// laid out at the detail's scale: the cut-out's centre is 30 mm from the left edge, 60 on paper at
+/// 2:1, and its diameter 10. One that measures to the right edge, or along the whole bend line, past
+/// the region, is refused, and so is one of the model's edges. A pick finds the flat's cut-out in the
+/// region, and nothing past its circle. Saved and opened again, both read the same.
+#[test]
+fn a_detail_of_a_flat_view_dimensions_its_flat() {
+    let (mut s, flat, _) = flat_plate("1:1", 0);
+    let region = json!({"circle": {"centre": [20, 35], "radius": 22}});
+    let made =
+        run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(flat), "boundary": region, "scale": "2:1", "place": {"at": [340, 150]}}));
+    let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let from_left = add_flat(&mut s, detail, json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [0, 35]}}}));
+    let [a, b] = dimension_line(&from_left);
+    assert!((value_of(&from_left) - 30.0).abs() < 1e-9 && (a.dist(b) - 60.0).abs() < 1e-6, "{from_left}");
+    let diameter = add_flat(&mut s, detail, json!({"flat_radial": {"hole": {"hole": [30, 35]}}}));
+    assert!((value_of(&diameter) - 10.0).abs() < 1e-9, "{diameter}");
+    for (kind, why) in [
+        (json!({"flat_distance": {"a": {"hole": [30, 35]}, "b": {"edge": [100, 35]}}}), "outside the detail"),
+        (json!({"flat_length": {"line": {"bend": 1}}}), "outside the detail"),
+        (json!({"length": {"edge": [50, 60, 2]}}), "nothing on it points at the model"),
+    ] {
+        let said = refused(&mut s, json!({"view": ids::encode(detail), "kind": kind}));
+        assert!(said.contains(why), "{kind}: {said}");
+    }
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let mut under = |x: f64, y: f64| {
+        let at = [340.0 + (x - 20.0) * 2.0, 150.0 + (y - 35.0) * 2.0];
+        s.execute("drawing.scene.line", &json!({"sheet": sheet, "point_mm": at, "band_mm": 1.0})).unwrap()
+    };
+    let hole = under(35.0, 35.0);
+    assert!(hole["flat"]["place"].get("hole").is_some(), "{hole}");
+    // On the left edge 21 mm above the region's middle: in its box, 29 mm from its centre.
+    let past = under(0.0, 56.0);
+    assert!(past.get("flat").is_none_or(Value::is_null), "{past}");
+
+    let drawing = s.open_drawing.unwrap();
+    let mut opened = reopened(&mut s, drawing, "flat-detail-dimensions.sc");
+    for added in [&from_left, &diameter] {
+        let p = json!({"dimension": added["dimension"]});
+        assert_eq!(run(&mut opened, INSPECT, p.clone())["value"], run(&mut s, INSPECT, p)["value"]);
     }
 }
 

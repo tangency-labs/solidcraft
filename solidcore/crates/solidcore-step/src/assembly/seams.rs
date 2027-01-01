@@ -59,6 +59,31 @@ use solidcore::math::det;
 
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
+
+/// Parameters, ascending, at which an edge's angle about a periodic surface is followed from one
+/// sample to the next: [`SAMPLES`] even steps over the interval, and the start and middle of each
+/// piece of a spline within it. A step is taken the shorter way round, so it must stay under half a
+/// period: a helix of 24 turns sampled 16 times stepped a turn and a half each time and was counted
+/// as winding the other way. Knots may be bunched, so the pieces are sampled where they are.
+fn angle_samples(curve: &BCurve, [lo, hi]: [f64; 2]) -> Vec<f64> {
+    let joints: Vec<f64> = match curve {
+        BCurve::Spline { knots, .. } | BCurve::RationalSpline { knots, .. } => knots.clone(),
+        BCurve::Polyline { .. } => (lo.floor() as i64..=hi.ceil() as i64).map(|i| i as f64).collect(),
+        BCurve::SurfaceIntersection { leader, .. } => return angle_samples(leader, [lo, hi]),
+        BCurve::Line { .. } | BCurve::Circle { .. } | BCurve::Ellipse { .. } => Vec::new(),
+    };
+    let mut at: Vec<f64> = (0..=SAMPLES).map(|k| lo + (hi - lo) * k as f64 / SAMPLES as f64).collect();
+    let mut from = lo;
+    for to in joints.into_iter().filter(|k| *k > lo && *k < hi).chain([hi]) {
+        if to > from {
+            at.extend([from, 0.5 * (from + to)]);
+            from = to;
+        }
+    }
+    at.sort_by(f64::total_cmp);
+    at.dedup();
+    at
+}
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
 /// arcs before its edge is taken to reach every angle.
 const MAX_HALVINGS: u32 = 4;
@@ -190,7 +215,7 @@ fn widest_free(samples: &[[f64; 2]], k: usize, radius: f64, tol: f64) -> Option<
 }
 
 /// An edge's interval in [`SAMPLES`] equal parts, whose pieces' hulls lie close to its curve.
-fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
+pub(crate) fn parts([lo, hi]: [f64; 2]) -> impl Iterator<Item = [f64; 2]> {
     let at = move |k: usize| lo + (hi - lo) * k as f64 / SAMPLES as f64;
     (0..SAMPLES).map(move |k| [at(k), at(k + 1)])
 }
@@ -806,9 +831,7 @@ impl Assembly<'_> {
                 for &(e, _) in es {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [a, b] = edge.interval;
-                    for k in 0..=SAMPLES {
-                        let t = a + (b - a) * k as f64 / SAMPLES as f64;
+                    for t in angle_samples(&edge.curve, edge.interval) {
                         let Some(q) = c.point(t).and_then(|p| eval.project(p, None, f64::INFINITY)) else { continue };
                         let u = last.map_or(q[0], |x| x + wrap_by(q[0] - x, period));
                         (lo, hi) = (lo.min(u), hi.max(u));
@@ -939,6 +962,9 @@ impl Assembly<'_> {
                 continue;
             };
             let surface = face.surface.clone();
+            // A sphere's face with a vertex among its bounds states what it is, as a whole sphere
+            // bounded by one does: its seam is no repair to tell of.
+            let stated = matches!(surface, BSurface::Sphere { .. }) && face.loops.iter().any(|l| matches!(l, Bound::Vertex(_)));
             let natural = super::natural_periods(&surface);
             let eval = SurfaceEval::new(&surface).map_err(|e| e.to_string())?;
             // Periodic as the surface is, or as a spline closed on itself is (its knot width).
@@ -1052,6 +1078,7 @@ impl Assembly<'_> {
                 }
             }
             added += 1;
+            self.stated_seams += usize::from(stated);
             fi += 1;
         }
         Ok((added, split_faces))
@@ -1388,11 +1415,12 @@ impl Assembly<'_> {
                 for &(e, forward) in es {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [a, b] = edge.interval;
                     let reach = self.tol.max(edge.tolerance);
-                    for k in 0..=SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
-                        let t = if forward { a + (b - a) * s } else { b - (b - a) * s };
+                    let mut at = angle_samples(&edge.curve, edge.interval);
+                    if !forward {
+                        at.reverse();
+                    }
+                    for t in at {
                         let p = c.point(t).ok_or("edge point")?;
                         if poles.iter().any(|q| p.dist(*q) <= reach) {
                             continue;
@@ -1537,12 +1565,14 @@ impl Assembly<'_> {
         for (i, &(e, forward)) in es.iter().enumerate() {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let [lo, hi] = edge.interval;
             let reach = self.tol.max(edge.tolerance);
-            for k in 0..=SAMPLES {
-                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == SAMPLES);
-                let s = k as f64 / SAMPLES as f64;
-                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+            let mut at = angle_samples(&edge.curve, edge.interval);
+            if !forward {
+                at.reverse();
+            }
+            let n = at.len() - 1;
+            for (k, t) in at.into_iter().enumerate() {
+                let end = (i == 0 && k == 0) || (i + 1 == es.len() && k == n);
                 let p = c.point(t).ok_or("edge point")?;
                 if poles.iter().any(|q| p.dist(*q) <= reach) {
                     closed &= !end;
@@ -2180,10 +2210,13 @@ impl Assembly<'_> {
                 for &(e, forward) in l {
                     let edge = self.edges.get(e as usize).ok_or("edge reference")?;
                     let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-                    let [lo, hi] = edge.interval;
-                    for k in 0..SAMPLES {
-                        let s = k as f64 / SAMPLES as f64;
-                        let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+                    let mut at = angle_samples(&edge.curve, edge.interval);
+                    if !forward {
+                        at.reverse();
+                    }
+                    // The next edge starts where this one ends.
+                    at.pop();
+                    for t in at {
                         let q = angles(c.point(t).ok_or("edge point")?);
                         samples.push(q);
                         let q = match path.last() {
@@ -2570,6 +2603,57 @@ impl Assembly<'_> {
         let ring = self.new_edge(ring, [0.0, TAU], [v, v])?;
         let tube = self.new_edge(tube, [0.0, TAU], [v, v])?;
         Ok(Bound::Edges(vec![(ring, true), (tube, true), (ring, false), (tube, false)]))
+    }
+
+    /// The whole of a spline closed on itself both ways with no pole, a ring torus written as a
+    /// spline (#45099): its loop round a seam on each of its first control lines, as
+    /// [`Self::torus_seams`] goes, and each use's pcurve, the side of the parameter box it runs
+    /// along (a closed surface has no closed form for them). `None` for any other surface, with
+    /// nothing added.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn ring_spline(&mut self, surface: &BSurface) -> R<Option<(Vec<Bound>, Vec<Vec<Option<Curve2>>>)>> {
+        let closed = crate::topology::closed_within(surface, self.tol).unwrap_or_else(|| surface.clone());
+        let both = SurfaceEval::new(&closed).is_ok_and(|e| e.domain().period.iter().all(Option::is_some));
+        let (u_knots, v_knots, rows, rational): (_, _, Vec<Vec<[f64; 4]>>, _) = match &closed {
+            BSurface::Spline { u_knots, v_knots, points } => {
+                (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect(), false)
+            }
+            BSurface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone(), true),
+            _ => return Ok(None),
+        };
+        let Some(first_row) = rows.first().filter(|_| both) else { return Ok(None) };
+        let Some(first_column) = rows.iter().map(|r| r.first().copied()).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+        // A side drawn to a point is a pole, not a seam.
+        let pole = |line: &[[f64; 4]]| line.first().is_some_and(|p| line.iter().all(|h| point(h).dist(point(p)) <= self.tol));
+        if pole(first_row) || pole(&first_column) {
+            return Ok(None);
+        }
+        // The knots are clamped ([`spline_surface`]), so a first control line is an isocurve.
+        let range = |knots: &[f64], count: usize| -> Option<[f64; 2]> {
+            let degree = knots.len().checked_sub(count + 1)?;
+            Some([*knots.get(degree)?, *knots.get(count)?]).filter(|[lo, hi]| lo < hi)
+        };
+        let (Some(u), Some(v)) = (range(u_knots, rows.len()), range(v_knots, first_row.len())) else { return Ok(None) };
+        let isocurve = |knots: &[f64], line: &[[f64; 4]]| {
+            if rational {
+                BCurve::RationalSpline { knots: knots.to_vec(), homogeneous: line.to_vec() }
+            } else {
+                BCurve::Spline { knots: knots.to_vec(), points: line.iter().map(|h| [h[0], h[1], h[2]]).collect() }
+            }
+        };
+        let corner = first_row.first().map(point).ok_or("seam point")?;
+        let vertex = self.add_vertex([corner.x, corner.y, corner.z])?;
+        let a = self.new_edge(isocurve(u_knots, &first_column), u, [vertex, vertex])?;
+        let b = self.new_edge(isocurve(v_knots, first_row), v, [vertex, vertex])?;
+        let line = |[t0, t1]: [f64; 2], from: [f64; 2], to: [f64; 2]| Some(Curve2::Spline { knots: vec![t0, t0, t1, t1], points: vec![from, to] });
+        let pcurves = vec![
+            line(u, [u[0], v[0]], [u[1], v[0]]),
+            line(v, [u[1], v[0]], [u[1], v[1]]),
+            line(u, [u[0], v[1]], [u[1], v[1]]),
+            line(v, [u[0], v[0]], [u[0], v[1]]),
+        ];
+        Ok(Some((vec![Bound::Edges(vec![(a, true), (b, true), (a, false), (b, false)])], vec![pcurves])))
     }
 
     /// Turn each torus face whose bounds hold a seam round the axis (a full circle about it,
@@ -3422,7 +3506,9 @@ impl Assembly<'_> {
             kept.push(l.clone());
         }
         if kept.len() == face.loops.len() {
-            return self.complete_sphere_round_holes(fi, frame, radius);
+            let done = self.complete_sphere_round_holes(fi, frame, radius)?;
+            self.stated_outsides += usize::from(done);
+            return Ok(done);
         }
         let Some(face) = self.faces.get_mut(fi) else { return Ok(false) };
         let read = (std::mem::replace(&mut face.loops, kept), std::mem::replace(&mut face.outer, outer));
@@ -3587,19 +3673,23 @@ impl Assembly<'_> {
     fn sphere_patch(&self, l: &[(u32, bool)], o: Vec3, x: Vec3, y: Vec3, radius: f64) -> R<Option<(Vec<Vec3>, Option<f64>)>> {
         let z = x.cross(y);
         let mut through_pole = false;
-        let (mut points, mut path): (Vec<Vec3>, Vec<[f64; 2]>) = (Vec::new(), Vec::new());
+        // Even along each edge: the mean of these points is where the sphere's pole is turned to, and
+        // for a circle that is its middle.
+        let points = self.loop_samples(l)?;
+        let mut path: Vec<[f64; 2]> = Vec::new();
         for &(e, forward) in l {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
-            let [lo, hi] = edge.interval;
             for pole in [o + z * radius, o - z * radius] {
                 through_pole = through_pole || self.at(self.start((e, forward))?, pole)? || self.through_at(e, pole)?.is_some();
             }
-            for k in 0..SAMPLES {
-                let s = k as f64 / SAMPLES as f64;
-                let t = if forward { lo + (hi - lo) * s } else { hi - (hi - lo) * s };
+            let mut at = angle_samples(&edge.curve, edge.interval);
+            if !forward {
+                at.reverse();
+            }
+            at.pop();
+            for t in at {
                 let p = c.point(t).ok_or("edge point")?;
-                points.push(p);
                 let d = p - o;
                 let h = d.dot(z);
                 let q = [det::atan2(d.dot(y), d.dot(x)), det::atan2(h, (d - z * h).len())];
@@ -4695,7 +4785,8 @@ impl Assembly<'_> {
     /// of a helix, the next quarter of a circle) has the piece across the joint come that near
     /// without crossing: where both run one way round the axis the loop passes the ruling once
     /// there, and that piece is the loop going on from the seam's end, no matter unless it reaches
-    /// back along the seam from there by more than the tolerance. Vertices are tried in loop order,
+    /// back along the seam from there by more than the tolerance; nor is a wall along the ruling
+    /// that starts where the seam ends. Vertices are tried in loop order,
     /// `la`'s first.
     fn wound_band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         let frame = Perpendicular::new(ax);
@@ -4786,7 +4877,9 @@ impl Assembly<'_> {
                 // from there. It is on the seam only where it reaches back along it.
                 let goes_on = crossed.is_some_and(|(at, way)| {
                     let apart = at.abs_diff(place);
-                    way.is_some() && way == runs && (apart == 1 || apart.checked_add(1) == Some(count))
+                    // (or a piece that runs no one way, a wall along the ruling, from the
+                    // vertex where the seam ends)
+                    way.is_some() && (way == runs || runs.is_none()) && (apart == 1 || apart.checked_add(1) == Some(count))
                 });
                 if !(goes_on && reach > d - self.tol) {
                     other = other.min(reach);
@@ -5921,7 +6014,7 @@ impl Blocked {
 
     /// The middle of the widest range of angles no arc reaches, if any is left (with no arcs,
     /// the frame's angle 0).
-    fn widest_clear(&self) -> Option<f64> {
+    pub(crate) fn widest_clear(&self) -> Option<f64> {
         if self.arcs.is_empty() {
             return Some(0.0);
         }

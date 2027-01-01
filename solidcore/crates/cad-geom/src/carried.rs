@@ -261,7 +261,8 @@ fn laid(samples: &[Station], points: &[Vec2], tol: f64) -> Option<Vec<Station>> 
 }
 
 /// Whether the rails of `points` between the first and the last of `samples` keep within `tol` of
-/// every one between them, across the path: along it a rail runs on over itself.
+/// every one between them, across the path, and across the rail's own way there: along that it runs on
+/// over itself, and where the section grows or shrinks that way leans off the path's.
 fn holds(samples: &[Station], points: &[Vec2], tol: f64) -> bool {
     let (Some(a), Some(b)) = (samples.first(), samples.last()) else {
         return false;
@@ -276,7 +277,8 @@ fn holds(samples: &[Station], points: &[Vec2], tol: f64) -> bool {
                 + b.point(q) * (uu * (3.0 - 2.0 * u))
                 - b.speed(q) * (h * uu * v);
             let off = on - p.point(q);
-            (off - p.along * off.dot(p.along)).len() <= tol
+            let across = |way: Vec3| (off - way * off.dot(way)).len() <= tol;
+            across(p.along) && p.speed(q).normalized().is_none_or(across)
         })
     })
 }
@@ -659,6 +661,43 @@ mod tests {
         }
         for p in &at {
             assert!(p.x.cross(p.y).dist(p.along) < 1e-6, "square to the path");
+        }
+    }
+
+    /// A line of 14 and 6 round an arc of radius 20, rounded over 10 from either end: a point 4 outside the path
+    /// draws y = 4 times the size at its own x, or stands that far outside the arc at its own angle. Beside the
+    /// joint, where the size falls, the rail kept to it only at like places along the path, and lay 0.0047 outside.
+    #[test]
+    fn a_shrinking_section_keeps_its_outline_round_a_joint() {
+        let path = [
+            PathSpan::Line {
+                a: v(-14.0, 0.0, 0.0),
+                b: Vec3::ZERO,
+            },
+            PathSpan::Arc {
+                a: Vec3::ZERO,
+                center: v(0.0, 20.0, 0.0),
+                axis: v(0.0, 0.0, 1.0),
+                angle: 0.3,
+            },
+        ];
+        let (x, y) = (v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0));
+        let section = [Vec2::ZERO, Vec2::new(-4.0, 0.0), Vec2::new(0.0, 4.0)];
+        let ends = [PathEnd::Round(10.0); 2];
+        let at = all(&stations(&path, x, y, &section, 1e-3, ends).unwrap());
+        for i in 0..=2000 {
+            let p = on_rail(&at, section[1], 8.0 + 10.0 * f64::from(i) / 2000.0);
+            let (s, out) = if p.x < 0.0 {
+                (14.0 + p.x, -p.y)
+            } else {
+                let turn = crate::det::atan2(p.x, 20.0 - p.y);
+                (
+                    14.0 + 20.0 * turn,
+                    crate::det::hypot(p.x, 20.0 - p.y) - 20.0,
+                )
+            };
+            let want = 4.0 * ends[0].size(s).0 * ends[1].size(20.0 - s).0;
+            assert!((out - want).abs() <= 2e-3, "{s}: {out} for {want}");
         }
     }
 

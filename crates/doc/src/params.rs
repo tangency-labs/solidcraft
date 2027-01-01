@@ -20,6 +20,21 @@ use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 /// Most rows a refused import names one by one.
 const MOST_ROWS_NAMED: usize = 10;
 
+thread_local! {
+    /// Whether this thread read the named inputs of a design's features ([`reads_named_inputs`]).
+    static NAMED_INPUTS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What `f` gives, and whether it read any named input of a design's features: every way to a
+/// parameter's value walks them ([`Document::walk_named_inputs`]).
+pub(crate) fn reads_named_inputs<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    let outer = NAMED_INPUTS_READ.replace(false);
+    let made = f();
+    let read = NAMED_INPUTS_READ.get();
+    NAMED_INPUTS_READ.set(outer || read);
+    (made, read)
+}
+
 /// Whether an expression of a feature is one of its inputs, which become model parameters named
 /// in walk order (`dN`), or a coordinate of a primitive's placement point, which gets no name and
 /// keeps bare numbers in mm whatever the design's units.
@@ -1028,10 +1043,10 @@ impl Document {
             // too, named as `parameters.graph` names it (#12293).
             let rules = self.rule_reads();
             let reads: Vec<(String, BTreeSet<String>)> =
-                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).collect();
-            for (feature, names) in &reads {
+                self.features.iter().map(|f| (format!("Feature:{}", f.name), Self::feature_reads(f, &rules))).chain(self.drawing_reads()).collect();
+            for (reader, names) in &reads {
                 for n in names {
-                    users.entry(n.clone()).or_default().push(feature.clone());
+                    users.entry(n.clone()).or_default().push(reader.clone());
                 }
             }
             // The sketches whose texts' words read each name, in timeline order, found in one pass
@@ -2131,6 +2146,15 @@ pub enum ParamUser {
     Weld { weld: u64, name: String, field: String },
     /// A saved plane's distance from its support.
     Section { section: u64, name: String, plane: u64 },
+    /// A sketch on a drawing's sheet or view, by a dimension or a point's coordinate (#39397).
+    SheetSketch {
+        #[serde(with = "crate::ids")]
+        drawing: u64,
+        drawing_name: String,
+        #[serde(with = "crate::ids")]
+        sketch: u64,
+        name: String,
+    },
 }
 
 impl ParamUser {
@@ -2153,6 +2177,7 @@ impl ParamUser {
             ParamUser::Section { name, plane, .. } => format!("section {name} (plane {plane})"),
             ParamUser::Occurrence { name, input, .. } => format!("occurrence {name} ({input})"),
             ParamUser::Weld { name, field, .. } => format!("weld {name} ({field})"),
+            ParamUser::SheetSketch { drawing_name, name, .. } => format!("sketch {name} in drawing {drawing_name}"),
         }
     }
 }
@@ -2327,6 +2352,7 @@ impl Document {
     /// Each named feature input, in the order [`Self::param_defs`] lists them: its name,
     /// expression and kind.
     fn walk_named_inputs<'a>(&'a self, visit: &mut dyn FnMut(&'a str, &'a Expr, Kind)) {
+        NAMED_INPUTS_READ.set(true);
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;
@@ -2736,6 +2762,11 @@ impl Document {
         for w in &self.welds {
             for (field, _) in w.settings.expressions.iter().filter(|(_, e)| uses(e)) {
                 out.push(ParamUser::Weld { weld: w.id, name: w.name(), field: field.clone() });
+            }
+        }
+        for d in &self.drawings {
+            for s in d.sketches.iter().filter(|s| s.parameters().contains(name)) {
+                out.push(ParamUser::SheetSketch { drawing: d.id, drawing_name: d.name.clone(), sketch: s.id, name: s.name.clone() });
             }
         }
         out
@@ -3253,7 +3284,8 @@ impl Document {
     }
 
     /// Dependency edges: (user, parameter used). Users are parameter names, or
-    /// `Feature:<name>` for a feature whose inputs or dimensions use the parameter.
+    /// `Feature:<name>` for a feature whose inputs or dimensions use the parameter, and
+    /// `Drawing:<name>` for a drawing with a sketch that does.
     pub fn param_graph(&self) -> Vec<(String, String)> {
         let mut out = expr::param_edges(&self.param_defs());
         let rules = self.rule_reads();
@@ -3265,7 +3297,15 @@ impl Document {
             names.extend(Self::feature_reads(f, &rules));
             out.extend(names.into_iter().map(|n| (format!("Feature:{}", f.name), n)));
         }
+        for (drawing, names) in self.drawing_reads() {
+            out.extend(names.into_iter().map(|n| (drawing.clone(), n)));
+        }
         out
+    }
+
+    /// Each drawing as `Drawing:<name>`, with the parameters its sketches name (#39397).
+    fn drawing_reads(&self) -> impl Iterator<Item = (String, BTreeSet<String>)> + '_ {
+        self.drawings.iter().map(|d| (format!("Drawing:{}", d.name), d.sketches.iter().flat_map(|s| s.parameters()).collect()))
     }
 
     /// The parameters a feature reads through expressions it holds itself, not through a named
