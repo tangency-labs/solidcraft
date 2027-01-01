@@ -240,7 +240,7 @@ pub(crate) fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         let _ = tx.send(());
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if std::thread::Builder::new().name("cut face".into()).spawn(find).is_err() {
+    if solidcraft_engine::kernel::kernel_thread("cut face").spawn(find).is_err() {
         app.cut_faces.gave_up = Some(what);
         return;
     }

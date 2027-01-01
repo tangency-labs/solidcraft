@@ -143,7 +143,8 @@ fn meet_elsewhere((a, fa, gone_a): Opened, (b, fb, gone_b): Opened, tol: f64) ->
     Ok(false)
 }
 
-/// The bodies without their faces `gone`, sewn, refused unless they close into one skin.
+/// The bodies without their faces `gone`, sewn, refused where that leaves an edge open. A join that
+/// closes round a cavity has a skin for each side of it.
 fn joined(bodies: &[&Body], closed: &[bool], gone: &mut [Vec<usize>], tol: f64, sew: Sew, stays_surface: bool) -> Result<Body> {
     // The distance of the whole bodies: opened, they can only be smaller.
     let tol = if tol.is_finite() && tol > 0.0 { tol } else { stitch_distance(bodies, tol) };

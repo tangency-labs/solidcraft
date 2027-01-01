@@ -4897,12 +4897,13 @@ fn sheet_batch_extend_and_path_trim_keep_paper_geometry_without_model_pruning() 
 /// Existing fillet/chamfer geometry must use an authored sheet expression, never a model param.
 #[test]
 fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
-    for (command, chamfer_dimensions) in [
-        ("sketch.fillet", None),
-        ("sketch.chamfer.equal_distance", Some(["4 mm", "4 mm"])),
-        ("sketch.chamfer.two_distance", Some(["3 mm", "4 mm"])),
-        ("sketch.chamfer.distance_angle", Some(["4 mm", "45 deg"])),
-        ("sketch.rectangle.rounded", None),
+    for (command, kind, chamfer_dimensions) in [
+        ("sketch.fillet", None, None),
+        ("sketch.fillet", Some("curvature"), None),
+        ("sketch.chamfer.equal_distance", None, Some(["4 mm", "4 mm"])),
+        ("sketch.chamfer.two_distance", None, Some(["3 mm", "4 mm"])),
+        ("sketch.chamfer.distance_angle", None, Some(["4 mm", "45 deg"])),
+        ("sketch.rectangle.rounded", None, None),
     ] {
         let (mut s, drawing, sketch, _) = sheet_editor();
         s.doc_mut().set_param("Inset", "1", Some("in"), None).unwrap();
@@ -4915,7 +4916,12 @@ fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
             let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 20], "p1": [90, 60]}))["curves"].as_array().unwrap().clone();
             let mut request = json!({"a": sides[0], "b": sides[1]});
             match command {
-                "sketch.fillet" => request["radius"] = json!("Inset / 5"),
+                "sketch.fillet" => {
+                    request["radius"] = json!("Inset / 5");
+                    if let Some(kind) = kind {
+                        request["type"] = json!(kind);
+                    }
+                }
                 "sketch.chamfer.equal_distance" => request["distance"] = json!(4),
                 "sketch.chamfer.two_distance" => {
                     request["distance"] = json!(3);
@@ -4932,6 +4938,9 @@ fn sheet_batch_fillet_chamfer_and_rounded_rectangle_are_drawing_local() {
         assert!(result["curves"].is_array(), "{command}: {result}");
         let saved = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
         assert!(saved.curves.len() >= 5, "{command}");
+        let rounds: Vec<f64> = (0..saved.curves.len()).filter_map(|i| Some(saved.lead_in_round(i)?.1)).collect();
+        assert_eq!(rounds.len(), usize::from(kind.is_some()), "{command}");
+        assert!(rounds.iter().all(|r| (r - 25.4 / 5.0).abs() < 1e-9), "{rounds:?}");
         if let Some(expected) = chamfer_dimensions {
             let bindings: Vec<_> = saved.constraints.iter().filter_map(|c| c.param.as_deref()).collect();
             assert_eq!(bindings, expected, "{command}");
@@ -6493,6 +6502,75 @@ fn a_recovered_design_keeps_its_drawing_in_the_drawing_file() {
         std::fs::read_dir(&recovery).unwrap().filter(|e| e.as_ref().is_ok_and(|e| e.path().extension().is_none_or(|x| x != "lock"))).count(),
         0
     );
+}
+
+/// A drawing file marked read-only on disk (a PDM marks checked-in files so) is replaced neither by
+/// the design's save nor by `drawing.save_file`; the drawing saved to another file, the design saves.
+#[test]
+fn a_drawing_file_read_only_on_disk_is_not_replaced() {
+    let folder = Folder::new("drawing-file-read-only");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    for (command, params) in [("file.save", json!({})), ("drawing.save_file", json!({"path": file}))] {
+        let why = refused(&mut s, command, params);
+        assert!(why.contains("read-only on disk") && why.contains("drawing.save_file"), "{command}: {why}");
+        assert_eq!(std::fs::read(&file).unwrap(), before, "{command}: the drawing file is as it was");
+    }
+    assert_eq!(std::fs::read(&part).unwrap(), part_before, "nothing of the design was written either");
+    assert!(s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": other}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&other).unwrap().name, "Renamed");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    // So the folder can be removed on Windows.
+    lock(false);
+}
+
+/// A save that would not change a read-only drawing file goes through: only the part changed, the
+/// drawing file asked for again as it is, or a copy saved to another file, which holds its drawings
+/// itself.
+#[test]
+fn a_save_that_changes_no_read_only_drawing_file_goes_through() {
+    let folder = Folder::new("drawing-file-read-only-unchanged");
+    let (part, file, copy) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("copy.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+
+    run(&mut s, "parameters.add", json!({"name": "only_the_part", "expression": "5 mm"}));
+    run(&mut s, "file.save", json!({}));
+    assert_ne!(std::fs::read(&part).unwrap(), part_before, "the part's change is saved");
+    assert!(!s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    assert!(std::path::Path::new(&copy).is_file());
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the copy holds the drawing; the drawing file is as it was");
+    // So the folder can be removed on Windows.
+    lock(false);
 }
 
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.

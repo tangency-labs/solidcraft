@@ -4531,6 +4531,14 @@ pub(crate) fn refresh_sketch_links_with(
                 lost_by_name.extend(lose_named(doc, sk, l, name, lost_names, &mut warn));
                 continue;
             };
+            // The name keeps its face. Where the link's own pick lies on another feature's face
+            // now (a join that made one face of two parted again), say so.
+            if let Some(other) = st.body(body).and_then(|b| {
+                let other = crate::name_lookup::face_at_pick_instead(b, &[index], *at)?;
+                crate::naming::face_names(b).get(other).cloned()
+            }) {
+                warn.push(format!("projected {}", crate::name_lookup::picked_on_another("face", name, &other)));
+            }
             *at = p;
             named_face = Some((body.clone(), index, p));
         }
@@ -4589,7 +4597,20 @@ pub(crate) fn refresh_sketch_links_with(
                         .body(&body)
                         .and_then(|b| crate::name_lookup::recover_numbered_projected_edge(b, name, *at))
                         .is_some_and(|saved| saved.edge == hit.edge);
-                warn.extend(hit.note(name).map(|note| format!("projected {note}")));
+                match hit.note(name) {
+                    Some(note) => warn.push(format!("projected {note}")),
+                    // The name keeps its edge. Where the link's own pick lies on another
+                    // feature's edge now (a join that made one edge of two parted again), say so.
+                    None if !hit.on_point => warn.extend(
+                        st.body(&body)
+                            .and_then(|b| {
+                                let other = crate::name_lookup::edge_at_pick_instead(b, hit.edge, *at)?;
+                                crate::naming::edge_name_index(b).names.get(other).cloned()
+                            })
+                            .map(|other| format!("projected {}", crate::name_lookup::picked_on_another("edge", name, &other))),
+                    ),
+                    None => {}
+                }
                 named_edge = Some((body, hit.edge, *at, hit.verified && hit.on_point));
             }
         }
@@ -5583,12 +5604,21 @@ pub(crate) fn nearest_face(m: &Mesh, p: Vec3) -> Option<(u32, Vec3, f64)> {
 /// A full circle split by a seam comes out as two arcs between the same two points, but some
 /// meshes give the same half twice. That is a circle too: turn the duplicate into the other half
 /// so re-reading an unchanged face always gives the same two complementary arcs.
+///
+/// Only a half turn can be read as either half. Any other arc given twice is two edges on the same
+/// arc, such as both rims of a rounded corner seen along its axis, and stays as it is.
 fn merge_split_circles(geom: Vec<LinkGeom>) -> Vec<LinkGeom> {
     const TOL: f64 = 1e-6;
+    /// How far off its centre a half turn's chord may pass, as a share of the chord: a half fitted
+    /// to a mesh is not exact.
+    const HALF: f64 = 1e-3;
     let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len().max(q.len()));
     let mut out = geom.clone();
     for (i, first) in geom.iter().enumerate() {
         let LinkGeom::Arc { c, a, b } = *first else { continue };
+        if a.lerp(b, 0.5).dist(c) > HALF * a.dist(b) {
+            continue;
+        }
         for (second, slot) in geom.iter().zip(out.iter_mut()).skip(i + 1) {
             if let LinkGeom::Arc { c: c2, a: a2, b: b2 } = *second
                 && near(c, c2)
@@ -8231,6 +8261,7 @@ mod exact_loop_tests {
                 copy_of: None,
                 sheet: false,
                 unchecked_faces: Vec::new(),
+                own_form: None,
             }],
             Vec::new(),
             Vec::new(),
