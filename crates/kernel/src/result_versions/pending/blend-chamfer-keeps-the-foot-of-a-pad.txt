@@ -1,0 +1,1 @@
+blend: a chamfer asked to keep edges ends on the foot of a pad, or of a step that ends partway along its plate, instead of cutting past it into the plate (#46121)

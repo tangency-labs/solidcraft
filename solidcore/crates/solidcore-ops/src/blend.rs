@@ -15943,15 +15943,18 @@ fn build_run_out(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Ok(None) | Err(_) => {}
         }
-        if which == RunOutPlan::PastOverlappingStrips {
+        // the blends of overlapping strips, and a chamfer that keeps the foot of a step which ends
+        // on what it stands on: what it takes ends with its edge
+        if p.knows_its_ends() {
             let mut within = true;
             for piece in &pieces {
                 within &= p.within_picks(&corners_of(piece)?);
             }
             if !within {
                 // where the edge goes on past a notch, what it takes reaches under the notch
-                // through material the strip's other blends take there: this one ends with its
-                // edge, whatever they took of the part before it
+                // through material the strip's other blends take there, or beside a step's end
+                // another one stands against it: this one ends with its edge, whatever they took
+                // of the part before it
                 let Some(span) = p.pick_span() else {
                     return Ok(None);
                 };

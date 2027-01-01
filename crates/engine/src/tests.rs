@@ -7826,6 +7826,7 @@ mod chamfer_beside_round_faces;
 mod chamfer_foot_v_top_saved;
 mod chamfer_groove_chain_saved;
 mod chamfer_hair_past_step_saved;
+mod chamfer_on_a_pad_saved;
 mod chamfer_on_a_shelled_rings_open_end;
 mod chamfer_open_rim_saved;
 mod chamfer_past_a_short_round_saved;
@@ -19260,6 +19261,45 @@ fn a_chamfer_that_cuts_past_an_edge_it_was_to_keep_says_so() {
             let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
             let said = usize::from(warns && overflow == "keep_edges");
             assert_eq!(warning.matches(past).count(), said, "{what} {overflow}: {warning:?}");
+        }
+    }
+}
+
+/// #46121: a step 3 high on a plate 40 x 30 x 10 (12000), its top edge chamfered 4 with Keep edges.
+/// The chamfer ends on the step's foot, 4 x 3 / 2 = 6 of the section, also where the foot meets
+/// another inside corner: on a pad 20 long (600), and on a step that starts at the plate's side and
+/// ends 25 along it (750). Cut past, it took 4 x 4 / 2 = 8, and said nothing.
+///
+/// Where it cannot end there it cuts past as `roll_past` does, and says so:
+/// - a step 30 long against a wall 5 x 30 x 8 (900 + 1200), its edge ending at the wall: 8 x 30;
+/// - the pad with a block 6 x 4 and 2 high (48) against the middle of its foot: 8 x 20;
+/// - the rim of a pocket 20 x 10 and 3 deep (-600), its edge ending in the pocket's corners: 8 x 20.
+#[test]
+fn a_chamfer_keeps_the_foot_of_a_step_that_ends_on_its_plate() {
+    let past = "Couldn't keep the edge here, so the chamfer cuts past it.";
+    let pad = ([10, 10, 10], [20, 10, 3], "join");
+    for (what, steps, edge, whole, kept, cut_past) in [
+        ("pad", vec![pad], [20, 10, 13], 12_600.0, Some(120.0), 160.0),
+        ("ends partway", vec![([0, 10, 10], [25, 10, 3], "join")], [12, 10, 13], 12_750.0, Some(150.0), 200.0),
+        ("across the plate", vec![([0, 10, 10], [40, 10, 3], "join")], [20, 10, 13], 13_200.0, Some(240.0), 320.0),
+        ("against a wall", vec![([0, 10, 10], [30, 10, 3], "join"), ([30, 0, 10], [5, 30, 8], "join")], [20, 10, 13], 14_100.0, None, 240.0),
+        ("block at the foot", vec![pad, ([16, 6, 10], [6, 4, 2], "join")], [20, 10, 13], 12_648.0, None, 160.0),
+        ("pocket", vec![([10, 10, 7], [20, 10, 3], "cut")], [20, 10, 10], 11_400.0, None, 160.0),
+    ] {
+        for overflow in ["keep_edges", "roll_past"] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 10}));
+            for (corner, size, operation) in &steps {
+                run(&mut s, "solid.box", json!({"corner": corner, "length": size[0], "width": size[1], "height": size[2], "operation": operation}));
+            }
+            assert!(rel(volume(&mut s), whole) < 1e-9, "{what}: {}", volume(&mut s));
+            run(&mut s, "solid.chamfer", json!({"edges": [edge], "distance": 4, "overflow": overflow}));
+            let asked = overflow == "keep_edges";
+            let taken = if asked { kept.unwrap_or(cut_past) } else { cut_past };
+            assert!(rel(volume(&mut s), whole - taken) < 1e-9, "{what} {overflow}: {}", volume(&mut s));
+            let bevel = s.doc.features.last().unwrap().id;
+            let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning, if asked && kept.is_none() { past } else { "" }, "{what} {overflow}");
         }
     }
 }

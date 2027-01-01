@@ -5930,6 +5930,121 @@ fn a_chamfer_keeping_a_low_step_s_foot_stops_at_a_notch() {
     }
 }
 
+/// The top edge of a pad 3 high on a plate 40 x 30 x 10, chamfered 4 (tangency-labs/solidcraft#46121).
+/// Asked to keep edges it ends on the pad's foot, which meets the feet of the pad's ends in inside
+/// corners: `4 * 3 / 2` of the section over the edge's length `L` goes, and the plate stays as it
+/// was. Where the pad's two ends lean out by `t` together for each step in from the edge, the length
+/// at `u` in is `L + t u`, which adds `t` times the integral of `(3 - 3 u / 4) u` over 0 to 4, `8 t`.
+/// What stands against an end of the pad, or on the plate near it, keeps all its material. Rolled
+/// past, the pad's chamfer takes `4 * 4 / 2` of the section, 1 deep into the plate, as before.
+#[test]
+fn a_chamfer_wider_than_a_pad_keeps_the_foot_it_stands_on() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    use solidcore_ops::{boolean::boolean, BooleanOp::Union};
+    all_fixes();
+    let rect =
+        |x: [f64; 2], y: [f64; 2]| vec![(x[0], y[0]), (x[1], y[0]), (x[1], y[1]), (x[0], y[1])];
+    let pad = || (rect([10., 30.], [10., 20.]), 13.);
+    // its ends lean out by half of what they go in from y = 10
+    let leaning = || (vec![(10., 10.), (30., 10.), (35., 20.), (5., 20.)], 13.);
+    let (keep, past) = (EdgeOverflow::KeepEdges, EdgeOverflow::RollPast);
+    for (what, steps, pick, overflow, taken) in [
+        ("a pad", vec![pad()], [20., 10.], keep, 120.),
+        ("a pad", vec![pad()], [20., 10.], past, 160.),
+        ("its short side", vec![pad()], [10., 15.], keep, 60.),
+        (
+            "a step that ends partway",
+            vec![(rect([0., 25.], [10., 20.]), 13.)],
+            [12.5, 10.],
+            keep,
+            150.,
+        ),
+        (
+            "ends that lean out",
+            vec![leaning()],
+            [20., 10.],
+            keep,
+            6. * 20. + 8.,
+        ),
+        (
+            "ends that lean one way",
+            vec![leaning()],
+            [7.5, 15.],
+            keep,
+            6. * det::sqrt(125.),
+        ),
+        (
+            "a lower step at its end",
+            vec![pad(), (rect([30., 36.], [10., 20.]), 11.)],
+            [20., 10.],
+            keep,
+            120.,
+        ),
+        (
+            "a taller block at its end",
+            vec![pad(), (rect([30., 35.], [12., 20.]), 18.)],
+            [20., 10.],
+            keep,
+            120.,
+        ),
+        (
+            "another pad 0.5 from its foot",
+            vec![pad(), (rect([10., 30.], [4., 9.5]), 13.)],
+            [20., 10.],
+            keep,
+            120.,
+        ),
+        (
+            "another pad 1 past its end",
+            vec![
+                (rect([2., 19.], [10., 20.]), 13.),
+                (rect([20., 38.], [10., 20.]), 13.),
+            ],
+            [10.5, 10.],
+            keep,
+            6. * 17.,
+        ),
+    ] {
+        let label = format!("{what} {overflow:?}");
+        let plate = make_box([0.; 3], [40., 30., 10.]).unwrap();
+        // each from inside the plate, so that no step's bottom lies on a face of it
+        let b = steps.iter().fold(plate, |b, (outline, top)| {
+            let step = prism_in([[0.; 3], [1., 0., 0.], [0., 1., 0.]], outline, 5., top - 5.);
+            boolean(b, step, Union).unwrap().unwrap()
+        });
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [pick[0], pick[1], 13.]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        let cut_past = chamfers_cut_past();
+        blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[4.],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - taken).abs() < 1e-9 * before,
+            "{label}: removed {got} vs {taken}"
+        );
+        assert_eq!(chamfers_cut_past(), cut_past, "{label}");
+        if what == "a pad" {
+            let under_the_foot = b.classify_point([20., 10.3, 9.6]).unwrap();
+            let kept = if overflow == keep { Inside } else { Outside };
+            assert_eq!(under_the_foot, kept, "{label}");
+        }
+    }
+}
+
 /// All the uprights of a prism of n sides, its corners on a circle of radius R, rounded so wide
 /// that the rounds meet across every side: each edge is in two strips. What is left is n arcs of
 /// radius r about points d = R - r / cos t from the middle (t = pi / n), each from its corner's
