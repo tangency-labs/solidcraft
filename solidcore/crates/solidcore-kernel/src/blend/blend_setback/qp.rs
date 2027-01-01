@@ -1034,6 +1034,58 @@ mod tests {
         }
     }
 
+    /// One unknown, `y = 1`, so row `i`'s slack is `1 - b_i`. The limit is `-tol`, and with
+    /// `rounding` a row's value is its slack plus `2 eps (1 + |b_i|)`.
+    #[test]
+    fn pick_takes_only_rows_whose_value_is_under_the_limit() {
+        let tol = 0.5;
+        // exactly at the limit; under it by its slack alone; holding; under it either way
+        let b = [1.5, 1.5 + f64::EPSILON, 0.0, 2.0, 1.75];
+        let cm = [1.0; 5];
+        let found = |of: &[usize], rounding: bool| {
+            let (mut worst, mut p, mut seen) = (-tol, b.len(), Vec::new());
+            pick(
+                &cm,
+                &b,
+                &[1.0],
+                1,
+                rounding,
+                of,
+                &mut worst,
+                &mut p,
+                |s, i| {
+                    seen.push((s, i));
+                },
+            )
+            .unwrap();
+            (p, worst, seen)
+        };
+        let value = |i: usize| violation(&cm, &b, &[1.0], i, 1).unwrap();
+        assert!(1.0 - b[1] < -tol && value(1) >= -tol);
+
+        // four rows abreast and one by one
+        for rows in [&[0, 1, 2, 3, 4][..], &[4, 0, 1], &[3, 2, 1, 0]] {
+            let taken = |rounding: bool| -> Vec<(f64, usize)> {
+                let values = rows
+                    .iter()
+                    .map(|&i| (if rounding { value(i) } else { 1.0 - b[i] }, i));
+                values.filter(|v| v.0 < -tol).collect()
+            };
+            for rounding in [false, true] {
+                let want = taken(rounding);
+                let least = want
+                    .iter()
+                    .copied()
+                    .reduce(|m, v| if v.0 < m.0 { v } else { m });
+                let (worst, p) = least.unwrap();
+                assert_eq!(found(rows, rounding), (p, worst, want));
+            }
+        }
+        // neither the row at the limit nor, with its bound, the one just under it
+        assert_eq!(found(&[0, 1, 2], true), (b.len(), -tol, vec![]));
+        assert_eq!(found(&[0, 1, 2], false).0, 1);
+    }
+
     #[test]
     fn native_scan_uses_the_existing_dot_product_rounding_bound() {
         let b = f64::from_bits(1.0_f64.to_bits() + 1);
