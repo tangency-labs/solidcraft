@@ -3,14 +3,18 @@
 //! Original Rust implementation. Parsing depth is limited to 24.
 
 mod bounds;
+mod fitting;
 mod geometry;
 mod parse;
+mod series;
 #[cfg(test)]
 mod tests;
 
 use super::{Jet, Scalar, det};
 pub use bounds::ValidationError;
+pub use fitting::{Fit, FitError};
 pub use geometry::{CurveFrame, Surface};
+pub use series::Taylor4;
 use parse::{Node, Op};
 
 const MAX_NODES: usize = 128;

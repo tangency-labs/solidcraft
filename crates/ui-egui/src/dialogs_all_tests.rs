@@ -3045,6 +3045,7 @@ form_case!(surface_revolve, "surface.revolve", ["Angle", "Direction"]);
 form_case!(surface_sweep, "surface.sweep", ["Orientation"]);
 form_case!(surface_loft, "surface.loft", ["Start continuity", "End continuity"]);
 form_case!(surface_patch, "surface.patch", ["Continuity"]);
+form_case!(surface_law_patch, "surface.law_patch", ["x(u, v) [mm]", "y(u, v) [mm]", "z(u, v) [mm]", "Parameter", "Value", "Minimum", "Maximum"]);
 form_case!(surface_unstitch, "surface.unstitch", []);
 form_case!(surface_reverse, "surface.reverse_normal", []);
 form_case!(surface_offset, "surface.offset", ["Distance"]);

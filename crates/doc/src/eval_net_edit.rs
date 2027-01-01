@@ -182,12 +182,70 @@ pub(crate) fn sheet_refused(why: NetSheetRefused) -> DocError {
     }
 }
 
+/// Recompile and check the current fit even on file load. The report is in the
+/// original coordinates before placing the sheet and building its topology.
+fn law_net(spec: &crate::LawPatchSpec, frame: &crate::Mat) -> Result<(NetData, Option<crate::LawFitReport>)> {
+    use cad_geom::law::runtime::{Error, FitError, Law, Parameter};
+    use crate::LawPatchSpec;
+
+    let (domain, parameters, source, tolerance) = match spec {
+        LawPatchSpec::GraphV1 { u, v, height, parameters } => ([*u, *v], parameters, ["u", "v", height.as_str()], None),
+        LawPatchSpec::XyzV1 { u, v, coordinates, tolerance_mm, parameters } => {
+            ([*u, *v], parameters, coordinates.each_ref().map(String::as_str), Some(*tolerance_mm))
+        }
+    };
+    if !crate::is_placement(frame) {
+        return Err(DocError::Invalid("Law Patch requires a rigid placement".into()));
+    }
+    if parameters.len() > 16 {
+        return Err(DocError::Invalid("Law Patch accepts at most 16 coefficients".into()));
+    }
+    let bindings: Vec<_> = parameters.iter().map(|p| Parameter { name: &p.name, value: p.value, bounds: p.bounds }).collect();
+    let law = Law::parse(source, domain, &bindings).map_err(|e| {
+        DocError::Invalid(match e {
+            Error::Domain(i) => format!("Law Patch requires increasing finite {} limits", if i == 0 { "u" } else { "v" }),
+            Error::Parameter(i) => format!("Check the name, value and bounds of Law Patch coefficient {}", i + 1),
+            Error::Expression { component, offset, reason } => {
+                let axis = match component { 0 => "x", 1 => "y", _ => "z" };
+                format!("Law Patch {axis} at byte {offset} ({reason:?})")
+            }
+            _ => format!("Invalid Law Patch ({e:?})"),
+        })
+    })?;
+    if tolerance.is_none() && !law.is_bicubic() {
+        return Err(DocError::Invalid("Law Patch requires a polynomial of degree at most three in each of u and v".into()));
+    }
+    let chart = law.surface().map_err(|e| DocError::Invalid(format!("Law Patch failed its range check ({e:?})")))?;
+    let place = |[x, y, z]: [f64; 3]| crate::apply_point(frame, Vec3::new(x, y, z));
+    let (control_points, knots, report) = if let Some(tolerance) = tolerance {
+        let fit = chart.fit(tolerance).map_err(|e| DocError::Invalid(match e {
+            FitError::Tolerance => "Law Patch requires a positive finite tolerance in mm".into(),
+            FitError::Projection => "Law Patch could not verify a regular one-to-one surface. Try a smaller domain.".into(),
+            FitError::Numeric => "Law Patch could not bound the fit on this domain".into(),
+            FitError::Accuracy(bound) => format!("Law Patch could only bound a span to {bound} mm at 32 spans per axis"),
+        }))?;
+        let knots = crate::NetKnots { u: fit.face.u_knots, v: fit.face.v_knots };
+        let points = fit.face.points.into_iter().map(|row| row.into_iter().map(place).collect()).collect();
+        (points, Some(knots), Some(crate::LawFitReport { spans: fit.spans, position_bound_mm: fit.position_bound }))
+    } else {
+        let net = cad_geom::law::hermite(&chart, domain).map_err(|e| DocError::Invalid(format!("Law Patch construction failed ({e:?})")))?;
+        (net.into_iter().map(|row| row.into_iter().map(place).collect()).collect(), None, None)
+    };
+    Ok((NetData { degree: NetCounts { u: 3, v: 3 }, knots, control_points, weights: None }, report))
+}
+
 /// `SurfaceFromNet`: a new sheet body of one face on the saved net's surface, its face named by
 /// its place (`face:0`) so its name holds when the net is edited. A refusal is the feature's
 /// error, with the kernel's stable code.
 pub(super) fn eval_from_net(f: &Feature, st: &mut ModelState) -> Result<()> {
-    let FeatureKind::SurfaceFromNet { net } = &f.kind else {
-        return Err(DocError::Invalid("Surface from Net: not a net".into()));
+    let generated;
+    let (net, fit) = match &f.kind {
+        FeatureKind::SurfaceFromNet { net } => (net.as_ref(), None),
+        FeatureKind::LawPatch { law, frame } => {
+            generated = law_net(law, frame)?;
+            (&generated.0, generated.1)
+        }
+        _ => return Err(DocError::Invalid("Surface from Net: not a net".into())),
     };
     // A saved net past the kernel's sizes is refused before it is copied for the kernel (a
     // design file is input like any other); the kernel checks the same sizes again.
@@ -207,7 +265,7 @@ pub(super) fn eval_from_net(f: &Feature, st: &mut ModelState) -> Result<()> {
     let traced = crate::lineage::Traced::made(body, Some(vec![vec!["face:0".to_owned()]]));
     let name = new_name(st, f, 0);
     st.bodies.push(ModelBody::traced_new(name, traced, f.id));
-    st.net_sheets.insert(f.id, sheet);
+    st.net_sheets.insert(f.id, (sheet, fit));
     Ok(())
 }
 

@@ -1139,6 +1139,79 @@ fn a_spline_too_large_to_show_is_already_a_spline() {
 
 // ---- surface.from_net ------------------------------------------------------------------------
 
+fn graph(a: f64) -> Value {
+    json!({"version":"graph.v1","u":[-1.0,2.0],"v":[2.0,6.0],"height":"A*u",
+           "parameters":[{"name":"A","value":a,"bounds":[0.0,1.0]}]})
+}
+
+#[test]
+fn law_patch_keeps_source_and_picks_through_edit_and_undo() {
+    let mut s = Session::default();
+    let made = run(&mut s, "surface.law_patch", json!({"law":graph(0.0),"name":"Tilt","body_name":"Roof"}));
+    let read = |s: &mut Session| run(s, "timeline.inspect", json!({"feature":"Tilt"}))["definition"].clone();
+    let saved = read(&mut s);
+    assert_eq!(saved["law"], graph(0.0));
+    assert!(saved.get("net").is_none());
+    let before = names(&mut s, "Roof");
+    assert_eq!(before.len(), 1);
+    assert!(!before[0].is_empty());
+    assert!((area(&s, "Roof") - 12.0).abs() < 1e-8);
+    let edit = |a| json!({"feature":made["feature"],"command":"surface.law_patch","params":{"law":graph(a),"body_name":"Roof"}});
+    assert!(s.execute("timeline.redefine", &edit(1.1)).is_err());
+    assert_eq!(read(&mut s), saved);
+    run(&mut s, "timeline.redefine", edit(1.0));
+    assert_eq!(read(&mut s)["law"], graph(1.0));
+    assert_eq!(names(&mut s, "Roof"), before);
+    // Tilting z = u lengthens the three-unit side by sqrt(2).
+    assert!((area(&s, "Roof") - 12.0 * std::f64::consts::SQRT_2).abs() < 1e-8);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(read(&mut s), saved);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(read(&mut s)["law"], graph(1.0));
+}
+
+#[test]
+fn law_patch_fits_three_coordinates_and_keeps_the_last_good_definition() {
+    let mut s = Session::default();
+    let mut law = json!({"version":"xyz.v1","u":[0.0,1.0],"v":[0.0,1.0],
+        "coordinates":["40*u+sin(v)","30*v+ln(1+u)","exp(-u)*cos(3*v)"],
+        "tolerance_mm":0.005,"parameters":[]});
+    let result = run(&mut s, "surface.law_patch", json!({"law":law,"name":"Panel","body_name":"Sheet"}));
+    assert!(result["spans"].as_u64().unwrap() > 1);
+    assert!(result["position_bound_mm"].as_f64().unwrap() <= 0.005);
+    assert_eq!(face_count(&s, "Sheet"), 1);
+    let saved = run(&mut s, "timeline.inspect", json!({"feature":"Panel"}))["definition"].clone();
+    assert_eq!(saved["law"], law);
+    for expr in ["ln(u)", "exp(1000*v)", "(u-0.5)*(u-0.5)"] {
+        law["coordinates"] = json!([expr, "v", "0"]);
+        let edit = json!({"feature":"Panel","command":"surface.law_patch","params":{"law":law}});
+        assert!(s.execute("timeline.redefine", &edit).is_err());
+        assert_eq!(run(&mut s, "timeline.inspect", json!({"feature":"Panel"}))["definition"], saved);
+    }
+}
+
+#[test]
+fn law_patch_rejects_invalid_or_unsupported_definitions_before_adding_a_feature() {
+    let mut s = Session::default();
+    for (key, value) in [
+        ("version", json!("graph.v2")),
+        ("u", json!([1,1])),
+        ("v", json!([2,-1])),
+        ("height", json!("u*v+")),
+        ("height", json!("u*u*u*u")),
+        ("height", json!("ln(u)")),
+        ("height", json!("B*v")),
+        ("parameters", json!([{"name":"A","value":1}])),
+        ("parameters", json!([{"name":"A","value":1,"bounds":[1,0]}])),
+        ("extra", json!(true)),
+    ] {
+        let mut law = graph(0.5);
+        law[key] = value;
+        assert!(s.execute("surface.law_patch", &json!({"law":law})).is_err(), "{law}");
+        assert!(s.doc.features.is_empty());
+    }
+}
+
 fn from_net_refused(s: &mut Session, p: Value) -> String {
     match s.execute("surface.from_net", &p) {
         Ok(r) => panic!("surface.from_net {p} was not refused: {r}"),

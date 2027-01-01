@@ -2588,7 +2588,12 @@ impl ModelState {
     /// What Surface from Net `feature` made in this evaluation: the face's degrees, counts and
     /// knots, whether it closes, its poles and creases.
     pub fn net_sheet_report(&self, feature: u64) -> Option<&kernel::nets::NetSheet> {
-        self.net_sheets.get(&feature)
+        self.net_sheets.get(&feature).map(|(sheet, _)| sheet)
+    }
+
+    /// Per-axis span count and maximum position bound in mm for a fitted law.
+    pub fn law_fit_report(&self, feature: u64) -> Option<crate::LawFitReport> {
+        self.net_sheets.get(&feature).and_then(|(_, report)| *report)
     }
 
     /// What dogbone `feature` relieved and skipped in this evaluation.
@@ -2832,7 +2837,7 @@ pub struct ModelState {
     /// edge's kind, for its result.
     pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
     /// What each Surface from Net made (by feature id), for its result.
-    pub(crate) net_sheets: BTreeMap<u64, kernel::nets::NetSheet>,
+    pub(crate) net_sheets: BTreeMap<u64, (kernel::nets::NetSheet, Option<crate::LawFitReport>)>,
     /// What each living hinge cut (by feature id), for its result.
     living_hinges: BTreeMap<u64, living_hinge::HingeReport>,
     /// What each Tab and Slot did (by feature id), for its result.
@@ -5317,13 +5322,13 @@ impl ModelState {
     fn net_sheets_bytes(&self) -> usize {
         self.net_sheets
             .values()
-            .map(|r| {
+            .map(|(r, _)| {
                 let knots = r.knots.iter().map(Vec::capacity).fold(0, usize::saturating_add);
                 knots
                     .saturating_mul(std::mem::size_of::<f64>())
                     .saturating_add(r.poles.capacity().saturating_mul(std::mem::size_of::<kernel::nets::BoxSide>()))
                     .saturating_add(r.creases.capacity().saturating_mul(std::mem::size_of::<kernel::nets::NetCrease>()))
-                    .saturating_add(std::mem::size_of::<kernel::nets::NetSheet>())
+                    .saturating_add(std::mem::size_of::<(kernel::nets::NetSheet, Option<crate::LawFitReport>)>())
                     .saturating_add(64)
             })
             .fold(0, usize::saturating_add)
@@ -44403,7 +44408,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning, sides),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
         FeatureKind::SurfaceConvertToNurbs { .. } => net_edit::convert(f, st, warning),
-        FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
+        FeatureKind::SurfaceFromNet { .. } | FeatureKind::LawPatch { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(vals, f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }

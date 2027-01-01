@@ -190,6 +190,8 @@ impl Walk for crate::document::NetContinuity {}
 // A given net is data, not expressions, references or picks; a frame change maps its points
 // (`FeatureKind::transform_geometry`).
 impl Walk for crate::document::SharedNet {}
+// Local law symbols are independent of design parameters.
+impl Walk for crate::document::LawPatchSpec {}
 // Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}

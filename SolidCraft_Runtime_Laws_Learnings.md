@@ -52,6 +52,24 @@ depth, instruction and parameter limits.
 
 ## Curves and patch faces
 
+- A parameter value of 2π is an ordinary coordinate on an open sheet.
+  The old seam rule belongs only to compiled periodic charts. A reversed
+  chart can still be a perfectly regular face.
+- An error estimate at grid nodes alone can miss every peak of a ripple.
+  The interval Taylor calculation now supplies first and fourth derivative
+  bounds to the production fitter. An independent test extracts the actual
+  stored knots and bounds a residual interpolant in the Bernstein basis.
+- An enclosure is one downstream use of a graph. It does not generalize
+  to all parametric sheets. Keep the open sheet as a first-class output.
+- The existing `surface.thicken` command accepts the fitted XYZ sheet.
+  A separate solid body leaves the source sheet present. Hide that sheet
+  to see just the thickened part. The one successful offset establishes
+  feasibility for that thickness on this example.
+- A useful counterexample to the height graph assumption is a vertical
+  strip with radius 15 + cos(6v). At a fixed u, v and π/3 − v can
+  give identical x and y at different heights. The y and z coordinates
+  still provide a one-to-one projection on the tested domain.
+
 - Setting the chord station to t² makes the NACA nose derivative finite.
   The area test integrates the equation independently of the sketch.
   The application demo passes 241 sampled stations to the existing
@@ -66,6 +84,90 @@ depth, instruction and parameter limits.
   to exercise a free sheet and a sewn solid. Use the kernel counts in
   `inspect.measure` for open sheets. The displayed summary counts and
   the kernel's edge and vertex counts can differ.
-- Procedural edits through this prototype need the accompanying source
-  definitions and evaluator. A native document feature must own those
-  definitions and bindings to support editing inside the UI.
+- The first prototype needed the accompanying source definitions and
+  evaluator for edits. A saved Law Patch can instead supply the original
+  inputs through `timeline.inspect`. Keep the equation in local coordinates
+  and move the generated control points with the component frame.
+- Hermite reconstruction has a useful limited guarantee. Every polynomial
+  of degree at most three separately in u and v belongs to the span of a
+  single bicubic patch. Four corner positions alone are insufficient.
+  Each corner also supplies both first derivatives and the mixed partial.
+  Retain independent volume and boundary checks after sewing.
+- A centred 10 mm square is a useful cut through the lid. Over the square
+  the two parabolic factors average 47/48 and 26/27 respectively. A cut
+  down to z = 8 removes `100*(2+A*(47/48)*(26/27))` mm³. Using the peak
+  height instead would overestimate the removed volume. Make the cutter
+  tall enough to clear the entire allowed range, including A = 5.
+- Rebuild the repository checker when updating the checkout. An older
+  binary reported a missing registration for a new crate even though
+  the current source already had it. The current checker passed.
+- The MIT-licensed Curve Generator README describes using a surface as
+  a cutting tool. The enclosure example uses that idea with the new
+  graph feature. It uses no plugin code, slice sketches or plugin runtime.
+  A graph extending beyond the footprint lets the kernel form the top
+  trim and preserves the analytic box walls or cylinder.
+- For `solid.split_body`, pass `tool_sheet="body"` and
+  `tool_body_features=[patch_id]`. A list of body names alone was
+  refused. `keep_name_at` keeps the base even when the upper piece is
+  larger. Removing the separate tool body later in the timeline leaves
+  its source feature editable.
+
+## Singular surfaces
+
+The ordinary XYZ command requires a regular, injective chart. A
+self-intersecting source does not define which side of a crossing to
+fill. These examples specify that choice in the generating section.
+Their equations are in `Source.json` beside the designs. Regenerate the
+control nets to change the source. The downstream SolidCraft features
+remain editable.
+
+### Figure-eight Klein bottle
+
+At azimuth u, rotate (sin v, sin 2v) by u/2 in the radial plane and
+translate by r. The two branches at v = 0 and π meet on a circle.
+After one revolution the section has made a half turn and the lobes
+exchange places. A continuous choice of normal over the entire source
+is impossible.
+
+The [generator](solidcore/crates/cad-geom/examples/klein_wall.rs)
+uses the runtime derivatives at u = 0 to offset the section by ±0.08 mm.
+On the upper right quarter, trim the outer offset at the vertical axis
+and the inner offset at the horizontal axis. Reflect the trimmed cubics
+to complete the boundary. This fills the crossing. Sectional thickness
+can differ from normal distance on the swept surface. The offset fit
+uses 24 cubic spans per quarter and has no certified distance bound.
+
+The fitted sections are monotone in their first coordinate within
+each quadrant. Convex hull subdivision separates the inner and outer
+curves. Positive radius gives each point a unique azimuth modulo the
+seam. The half-angle rational arc and its double angle give a degree-six
+sweep. The inner lobes make one connected passage. Opposite lobes
+cancel the first moment, so the volume is 2πr times section area.
+Three-point Gaussian quadrature integrates y dx exactly for the cubics,
+up to rounding. A second shell in the STL is expected for the cavity.
+
+### Roman surface
+
+Write a = sin u sin v, b = cos u sin v and c = cos v. Then
+(x, y, z) = (ac, ab, bc) and a² + b² + c² = 1. The supplied bounds
+give a, c ≥ 0. The signs of b select two lobes. In the yz plane set
+p = (y + z)/√2 and q = (y − z)/√2. The [generator](solidcore/crates/cad-geom/examples/roman_solid.rs)
+uses the following equivalent parametrization, reflecting the second
+lobe so that corresponding bridge points have equal q.
+
+```text
+x = cos(2φ) (1 + cos θ) / 4
+p = ±cos φ sin θ / 2
+q =  sin φ sin θ / 2
+−0.73 ≤ φ ≤ 0.73,   0.16 ≤ θ ≤ π − 0.16
+```
+
+Each meridian is an ellipse. At fixed radius ρ in the pq plane, its two
+branches enclose an x interval of length cos(2φ) √(1 − 4ρ²) / 2.
+Inside ρ = sin(0.16)/2 the bridge joins matching ends by straight
+lines parallel to p. Four planar patches cap the constant-φ cuts. The
+volume check integrates the x interval over both sectors and the
+bridge. The independent surface test recovers a = √(xy/z), b = y/a
+and c = x/a, then evaluates the original law at atan2(a,b), acos(c).
+The rational nets reproduce the retained curved faces exactly in real
+arithmetic. The caps and bridge are added material boundaries.

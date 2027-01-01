@@ -8,6 +8,30 @@ parameters regenerate editable CAD geometry without rebuilding the app.
 The two interfaces use the same validated commands and report the same
 errors, including the offending part of the expression.
 
+The primary goal is the mapping from user expressions to a regular
+surface. All three coordinates may depend on both variables. A height
+graph is a useful special case. A free sheet should also be usable
+without choosing any stock shape. After the geometry checks pass,
+investigate thickening a sheet into a solid, including how to reject
+offsets that fold or intersect.
+
+## First editable feature
+
+Create a **Law Patch** under Surface → Create or call
+`surface.law_patch` from Python. Start with a rectangular sheet whose
+height is a polynomial in its two coordinates. Save the design, close
+it and edit the height or a bounded coefficient without any companion
+files. When the sheet forms a lid, one edit must rebuild the stitched
+solid. Reject unsupported formulas and out-of-range values while
+preserving the last good model. This is the first part of examples 2
+and 3 below. The tracker records which checks have passed.
+
+For an independent XYZ patch, enter all three expressions, u and v
+limits, a position tolerance and any local coefficients. The equation
+text and these settings should survive save and reopen. A user should
+be able to edit just one coefficient without supplying the other inputs
+again or rebuilding the software.
+
 ## Acceptance examples
 
 1. Create a planar NACA 0012 profile from two curve laws, extrude it,
@@ -20,6 +44,15 @@ errors, including the offending part of the expression.
    it and export it. Changing the bulge must preserve valid references.
 4. Reproduce a modulated torus and sphere, then create new shapes by
    changing their radial laws. Keep the original compiled examples usable.
+5. Use the same height equation over a rectangular or circular footprint.
+   Keep the blank's base and sides, trim the roof to the footprint and
+   edit the equation after reopening. Show both a level circular rim
+   and a rim with alternating peaks and valleys.
+6. Show how to turn two specific self-intersecting surfaces into sound
+   solids. Keep the supplied domains. Identify every trim, bridge or
+   change of thickness explicitly. Provide a section of the Klein bottle
+   wall and a filled two-lobe Roman surface. These examples inform the
+   design of later tools for singular surfaces.
 
 For each example, test UI creation and Python editing, then reverse the
 roles. Check undo, redo, save, fresh-process reopen and failed-edit rollback.

@@ -13,6 +13,33 @@ fn check_jet(j: Jet, want: [f64; 6]) {
 }
 
 #[test]
+fn fitting_preserves_nonperiodic_end_at_tau_and_allows_reversed_charts() {
+    let law = Law::parse(["v", "u", "u*v"], [[0., TAU], [-1., 1.]], &[]).unwrap();
+    let s = law.surface().unwrap();
+    let f = s.fit(1e-7).unwrap();
+    assert_eq!(f.spans, 1);
+    assert_eq!(f.face.points[3][3], [1., TAU, TAU]);
+    assert!(f.position_bound < 1e-7);
+    for tolerance in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(matches!(s.fit(tolerance), Err(FitError::Tolerance)));
+    }
+}
+
+#[test]
+fn fitting_refuses_folds_and_unresolved_high_frequencies() {
+    let folded = Law::parse(["u*u", "v", "0"], [[-1., 1.]; 2], &[]).unwrap();
+    assert!(matches!(
+        folded.surface().unwrap().fit(0.005),
+        Err(FitError::Projection)
+    ));
+    let ripple = Law::parse(["u", "v", "sin(128*u)"], [[0., TAU], [0., 1.]], &[]).unwrap();
+    assert!(matches!(
+        ripple.surface().unwrap().fit(0.005),
+        Err(FitError::Accuracy(_))
+    ));
+}
+
+#[test]
 fn full_jets_and_mixed_derivatives() {
     let law = Law::parse(
         ["ln(1+u+2*v)", "exp(u+2*v)", "10+A*cos(7*u+2*v+phase)"],

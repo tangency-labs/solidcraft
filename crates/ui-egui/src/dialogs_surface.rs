@@ -26,10 +26,121 @@ use crate::selection::{
     point_value as pt,
 };
 
+/// Keep incomplete numbers as typed while editing. The command receives finite numbers
+/// in canonical mm, independent of the display units of the current document.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LawFields {
+    xyz: bool,
+    coordinates: [String; 3],
+    tolerance: String,
+    u: [String; 2],
+    v: [String; 2],
+    parameters: Vec<[String; 4]>,
+}
+
+impl LawFields {
+    fn lid() -> Self {
+        Self {
+            xyz: true,
+            coordinates: ["u".into(), "v".into(), "10+A*u*(40-u)*v*(30-v)*0.000011111111111111112".into()],
+            tolerance: "0.005".into(),
+            u: ["0".into(), "40".into()],
+            v: ["0".into(), "30".into()],
+            parameters: vec![["A".into(), "3".into(), "0".into(), "5".into()]],
+        }
+    }
+
+    fn restore(law: &solidcraft_engine::doc::LawPatchSpec) -> Self {
+        use solidcraft_engine::doc::LawPatchSpec;
+        let (u, v, parameters, coordinates, tolerance) = match law {
+            LawPatchSpec::GraphV1 { u, v, height, parameters } => (u, v, parameters, ["u".into(), "v".into(), height.clone()], None),
+            LawPatchSpec::XyzV1 { u, v, coordinates, parameters, tolerance_mm } => (u, v, parameters, coordinates.clone(), Some(*tolerance_mm)),
+        };
+        Self {
+            xyz: tolerance.is_some(),
+            coordinates,
+            tolerance: tolerance.unwrap_or(0.005).to_string(),
+            u: u.map(|x| x.to_string()),
+            v: v.map(|x| x.to_string()),
+            parameters: parameters.iter().map(|p| {
+                let [lo, hi] = p.bounds;
+                [p.name.clone(), p.value.to_string(), lo.to_string(), hi.to_string()]
+            }).collect(),
+        }
+    }
+
+    fn params(&self) -> Result<Value, String> {
+        let number = |s: &str| s.trim().parse::<f64>().ok().filter(|x| x.is_finite()).ok_or_else(|| tr!("law_patch.number").to_string());
+        let pair = |[lo, hi]: &[String; 2]| -> Result<_, String> { Ok([number(lo)?, number(hi)?]) };
+        let mut parameters = Vec::new();
+        for [name, value, lo, hi] in &self.parameters {
+            parameters.push(solidcraft_engine::doc::LawPatchParameter {
+                name: name.trim().to_owned(), value: number(value)?, bounds: [number(lo)?, number(hi)?],
+            });
+        }
+        use solidcraft_engine::doc::LawPatchSpec;
+        let (u, v) = (pair(&self.u)?, pair(&self.v)?);
+        let law = if self.xyz {
+            LawPatchSpec::XyzV1 { u, v, coordinates: self.coordinates.clone(), tolerance_mm: number(&self.tolerance)?, parameters }
+        } else {
+            LawPatchSpec::GraphV1 { u, v, height: self.coordinates[2].clone(), parameters }
+        };
+        Ok(json!({"law":law}))
+    }
+
+    fn rows(&mut self, host: &mut impl ToolBody) -> bool {
+        let mut enter = render(host, [Field::toggle("xyz", "law_patch.xyz", &mut self.xyz).with_help(tr!("law_patch.functions"))]);
+        let [x, y, z] = &mut self.coordinates;
+        if self.xyz {
+            enter |= render(host, [
+                Field::text("x", "x(u, v) [mm]", x, "u"),
+                Field::text("y", "y(u, v) [mm]", y, "v"),
+                Field::text("z", "z(u, v) [mm]", z, "sin(u)*cos(v)").with_help(tr!("law_patch.functions")),
+                Field::text("tolerance", &format!("{} [mm]", tr!("Tolerance")), &mut self.tolerance, "0.005"),
+            ]);
+        } else {
+            enter |= render(host, [Field::text("height", "z(u, v) [mm]", z, "10+A*u*v").with_help(tr!("law_patch.help"))]);
+        }
+        let unit = if self.xyz { "" } else { " [mm]" };
+        for (axis, [lo, hi]) in [("u", &mut self.u), ("v", &mut self.v)] {
+            enter |= render(host, [
+                Field::text(&format!("{axis}_min"), &format!("{axis} {}{unit}", tr!("Minimum")), lo, "0"),
+                Field::text(&format!("{axis}_max"), &format!("{axis} {}{unit}", tr!("Maximum")), hi, "1"),
+            ]);
+        }
+        let mut remove = None;
+        for (i, [name, value, lo, hi]) in self.parameters.iter_mut().enumerate() {
+            let mut clicked = false;
+            enter |= render(host, [
+                Field::text(&format!("name_{i}"), "Parameter", name, "A"),
+                Field::text(&format!("value_{i}"), "Value", value, "1"),
+                Field::text(&format!("min_{i}"), "Minimum", lo, "0"),
+                Field::text(&format!("max_{i}"), "Maximum", hi, "5"),
+                Field::action(&format!("remove_{i}"), tr!("law_patch.remove"), true, &mut clicked),
+            ]);
+            if clicked {
+                remove = Some(i);
+            }
+        }
+        if let Some(i) = remove {
+            self.parameters.remove(i);
+        }
+        let mut add = false;
+        render(host, [Field::action("add_parameter", tr!("ui.add_parameter"), self.parameters.len() < 16, &mut add)]);
+        if add {
+            self.parameters.push([String::new(), "1".into(), "0".into(), "5".into()]);
+        }
+        enter
+    }
+}
+
 crate::dialog_descriptor::dialog_descriptors! {
     /// A surface tool dialog's values.
     #[derive(Clone, Debug, PartialEq)]
     pub enum Surf {
+        LawPatch("surface.law_patch", "cmd.surface.law_patch", [], FeatureKind::LawPatch { law, .. }) {
+            fields: LawFields = LawFields::lid() => LawFields::restore(law),
+        } => json!({});
         Offset("surface.offset", "OFFSET SURFACE", [("Faces", FACES, true)],
             FeatureKind::SurfaceOffset { distance, chain, corners, tolerance, .. }) {
             distance: String = "2 mm".into() => distance.to_string(),
@@ -920,6 +1031,7 @@ pub(crate) fn rows(
 ) -> bool {
     let mut enter = false;
     match k {
+        Surf::LawPatch { fields } => enter |= fields.rows(host),
         Surf::Fair { strength, iterations, keep_edges, tolerance } => {
             enter |= render(host, [Field::numeric("strength", Numeric::Number("ui.fair_strength", strength, f64::MIN_POSITIVE..=1.0, 0.01, ""))]);
             enter |= render(host, [Field::numeric("iterations", Numeric::Unsigned("ui.fair_iterations", iterations, 1..=1000, 1.0, ""))]);
@@ -1818,6 +1930,7 @@ const KEPT_TOOL: &str = "_kept_tool";
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
+        Surf::LawPatch { fields } => ("surface.law_patch", fields.params()?),
         Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present, start, .. } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
@@ -3034,6 +3147,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (if matches!(kind, FeatureKind::Unstitch { .. }) { Surf::Unstitch } else { Surf::ReverseNormal }, vec![sels])
         }
+        FeatureKind::LawPatch { .. } => (Surf::simple_restore(kind)?, Vec::new()),
         FeatureKind::Stitch { bodies, body_features, form_seam: None, .. } => {
             (Surf::simple_restore(kind)?, vec![crate::dialogs::body_and_feature_sels(bodies, body_features)])
         }

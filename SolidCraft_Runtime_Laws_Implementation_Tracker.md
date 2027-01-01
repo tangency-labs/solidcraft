@@ -15,20 +15,144 @@ reusable findings in Learnings. Update these records with each increment.
 | C3 | Prototype passed | Sampled two branches, created a sketch and extruded it. Still need a certified sketch fit and editing of the original laws. |
 | C4–C5 | Planned | Camber, loft and sweep. |
 | P1 | Core tests passed | Checked the lid, zero Jacobian, orientation reversal and a nonperiodic endpoint at 2π. A bound for the lid before stitching was 3.574 × 10⁻¹² mm, rounded up. Integrated volume 13,600 mm³. |
-| P2 / P3 | Prototype passed | The sheet and stitched box were saved, reopened and measured. The box survived a Python edit, undo and redo. Its five flat faces are planar polynomial nets. Native plane neighbours, sheet trimming, sections, Boolean tests and general validity checks remain open. |
+| P2 / P3 | Sheet, stitching, pocket and trimmed tops passed | Tested flat net neighbours by sewing and native planes and cylinder by splitting stock. Independent sheet trimming, sections, gap rejection and general validity checks remain open. |
 | R3 | Optional | Symbolic comparison and bounded derivative display. |
 | R4–R5 | Planned | Fitted runtime torus, verification and exchange. |
-| R6 / P4 | Planned | Shared command, document, Python and UI workflows. |
+| R6 / P4a | Document and Python passed on changes to `a1a2c48747c` | Versioned polynomial graph in the Surface dialog and generated Python commands. |
+| P4b | Desktop and CLI built, native Python workflows passed | Independent XYZ expressions persist through edits, undo, redo, fresh reopen and downstream Thicken. Focused engine and dialog tests are running. |
+| Singular examples | Two solid constructions passed | Hollow Klein bottle and filled Roman surface. Both have sound native bodies, STEP and IGES round trips and manifold STL exports. |
 | R7 | Planned | Runtime spherical laws. |
 
-**Next increment** — Implement one persisted bounded graph feature through
-the shared command and document paths. Use the lid as the acceptance case.
-Preserve its face and edge identities, expose the same inputs in the
-existing UI and generated Python interface, and test invalid edits.
-The current script keeps the equations beside the designs. Opening a
-design by itself exposes the fitted geometry and normal timeline features.
+## Authoring a surface from three equations
 
-## Checkpoints
+The [Python command](examples/compiled-laws/runtime_surface.py) accepts
+expressions directly. The paths are set in the reproduction instructions
+below. Use the CLI and Python client built with XYZ support, and a fresh
+directory for each invocation. The native command needs no helper process.
+
+```powershell
+py -B examples/compiled-laws/runtime_surface.py "$work/xyz-next" --cli $cli --u 0 1 --v 0 1 --x '40*u+1.5*sin(6*v)' --y '30*v+2*ln(1+u)' --z '10+A*exp(-u)*cos(6*v)*sin(6*u)' --parameter A 3 0 5 --tolerance 0.005
+py -B examples/compiled-laws/runtime_surface.py "$work/xyz-replay" --cli $cli --source "$work/xyz-next/Surface.json"
+```
+
+The first example returned a 16 × 16 span fit with a position bound
+below 0.000672 mm for a 0.005 mm request. The open design has one
+face, four edges and four vertices. The first prototype stored source
+beside the design. The native command stores it in the design too.
+
+The upright panel below demonstrates a surface outside the XY height
+graph class. Its radius varies with v and its edges rise and fall with u.
+It reopened with the same topology and a bound below 0.001215 mm.
+
+```powershell
+py -B examples/compiled-laws/runtime_surface.py "$work/panel-next" --cli $cli --u -1 1 --v 0 1 --x '(15+cos(6*v))*cos(u)' --y '(15+cos(6*v))*sin(u)' --z '30*v+A*sin(4*u)' --parameter A 3 0 5 --tolerance 0.005
+```
+
+Native results live under `../law-d983-run/xyz-saved/` and `wall-native/`.
+The earlier net-only prototypes are in `xyz-checked/` and `xyz-wall/`.
+Replay from JSON reproduced the source and fit report byte for byte.
+The command rejected ln at zero, exponential overflow, an unknown
+identifier and an unresolved high-frequency sine before creating any
+output files. The CLI needs an existing allowed directory at startup.
+The script removes its own empty directory after a refused law.
+`xyz-final.log` records 1,342 passing library tests,
+one ignored timing benchmark and eight passing integration tests.
+`xyz-clippy.log` records the strict library, test and example check.
+The first example has an independent error check on every actual span.
+
+**Thicken smoke test.** On the first XYZ sheet, Surface → Create →
+Thicken with 0.5 mm and New Body produced one closed six-face solid,
+12 edges, eight vertices and 618.335795 mm³. A fresh reopen reproduced
+these results. See `xyz-saved/ThickPanel.sc` and `native-thicken.log`.
+After reopening the design, changing A from 3 to 1 changed the sheet
+area from 1,236.935043 to 1,204.700233 mm² and the solid volume to
+602.305347 mm³. The face and four edge names were stable. Setting A to
+6 failed without changing the model. Undo, redo and a second fresh
+reopen passed for both designs. See `xyz-edit.log`, `SurfaceEdited.sc`
+and `ThickPanelEdited.sc`.
+The original sheet stays in the model. Offset accuracy and the general
+case of intersecting side walls have yet to be checked.
+
+## Two self-intersecting examples
+
+Set the paths as in [Reproduce the Python demonstration](#reproduce-the-python-demonstration).
+Each run takes a new directory. The units are mm and radians.
+
+```powershell
+cargo +1.100.1 build --manifest-path solidcore/Cargo.toml --locked --release -p cad-geom --example klein_wall --example roman_solid
+cargo +1.100.1 test --manifest-path solidcore/Cargo.toml --locked --release -p cad-geom --example klein_wall --example roman_solid
+py -B examples/compiled-laws/klein_wall.py "$work/klein-next" --generator "$work/latitude/release/examples/klein_wall.exe" --cli $cli --audit
+py -B examples/compiled-laws/roman_solid.py "$work/roman-next" --generator "$work/latitude/release/examples/roman_solid.exe" --cli $cli --audit
+```
+
+| Result | Faces / edges / vertices | Shells | Volume in mm³ |
+|---|---|---|---|
+| [Klein wall](examples/compiled-laws/klein_wall.py) | 32 / 64 / 32 | 2 | 27.835793214 |
+| Three quarters of the wall | 26 / 56 / 32 | 1 | 20.876844910 |
+| [Filled Roman surface](examples/compiled-laws/roman_solid.py) | 12 / 22 / 12 | 1 | 0.085260838 |
+
+The Klein example uses a 0.16 mm wall measured in radial sections at
+r = 3 mm. The Boolean reports an intentional sealed cavity. The cutaway
+opens it. The Roman example uses the requested bounds with x ≥ 0,
+four retained rational patches, four bridge faces and four planar caps.
+The first trim gave four 0.04476 mm short-edge notes. Reducing the
+azimuth limit to 0.73 radians gave a sound result at the default threshold.
+All 324 tested surface points matched the given law within 10⁻¹² mm.
+
+Final results are under `../law-d983-run/klein-solid/` and `roman-solid/`.
+The earlier `klein-01/` run predates the switch to deterministic trig.
+The native bodies and fresh STEP and IGES imports all returned a complete
+`sound` verdict. Mesh checks passed with relative volume differences
+of 0.12% and 0.23% respectively. Both generators passed two tests each
+and strict Clippy. See the [construction details](SolidCraft_Runtime_Laws_Learnings.md#singular-surfaces).
+
+The native XYZ build also passed both existing Python audits. See
+`xyz-regression.log` for the stitched box, pocket and NACA extrusion and
+`native-enclosures.log` for the box, dome and wave. The complete message
+catalogs and command labels passed the localization check.
+
+## Second increment
+
+The document stores the equation, both domain intervals, local parameter
+values and bounds, and a component frame. The active build uses SolidCore
+and a freshly generated 0.79.0 client. The [Python demonstration](examples/compiled-laws/runtime_demo.py)
+reads the lid back through `timeline.inspect`. No equation file or helper
+executable is needed to edit an existing lid. The five neighbours and
+the sampled aerofoil still use the external evaluator during creation.
+
+| Check | Result |
+|---|---|
+| Lid | Fresh reopen preserved the definition. One face and four unique edge names survived the edit. |
+| Stitched box | A = 6 rejected, definition and volume unchanged. A = 3 → 1, undo and redo preserved six faces, twelve edges, eight vertices and one shell. |
+| Endpoint audits | A = 0 and A = 5 passed the complete lid audit, including pocket, undo, redo and exchange. Original volumes were 12,000 and 14,666.666667 mm³. |
+| Boolean cut through the lid | A centred 10 × 10 mm pocket down to z = 8 left 13,117.129630 mm³ at A = 3 and 12,239.043210 mm³ at A = 1. Eleven faces, 24 edges and 16 vertices in one closed shell throughout. |
+| Additional command checks | Ten malformed or unsupported inputs rejected. A tilted 3 × 4 mm graph gave 12 mm² at zero slope and 12√2 mm² at unit slope. An underside pocket removed 200 mm³. See `patch-extra.log`. |
+| Build and checks | CLI and Python generation passed. Current `xtask` passed lists, layers, mesh-decisions, ui-containers, app-geometry and i18n against the CLI. Existing unrelated warnings remain. |
+
+### Enclosure showcase
+
+The [Python command](examples/compiled-laws/runtime_enclosure.py) uses
+the same Law Patch on a native box or cylinder. All three designs passed
+save, fresh reopen, source comparison, A = 3 → 1, undo and redo. IGES
+and STEP imports preserved topology and volume. The largest relative
+STL volume error was 0.042% rounded up. Each mesh had one connected
+closed surface with consistently oriented triangle pairs.
+
+| Case | Faces | At 3 mm | At 1 mm |
+|---|---:|---:|---:|
+| Box | 6 | 3,000.320000 mm³ | 2,706.773333 mm³ |
+| Dome | 3 | 3,612.831552 mm³ | 3,298.672286 mm³ |
+| Wave | 3 | 3,377.212103 mm³ | 3,220.132470 mm³ |
+
+Saved examples are in `../law-d983-run/enclosures/` and the audit is
+in `../law-d983-run/enclosures.log`. With the client and CLI below,
+run the following in a new folder. Omit `--case Wave` for all three.
+
+```powershell
+py -B examples/compiled-laws/runtime_enclosure.py "$work/enclosures-next" --cli $cli --case Wave --amplitude 3 --audit
+```
+
+## First increment checkpoints
 
 - R1 used 413 formatted production lines including documentation. The
   parser and evaluator with Jet support stay under the 500-line review
@@ -57,7 +181,7 @@ $env:RUSTUP_HOME = "$work/rustup"
 $env:CARGO_TARGET_DIR = "$work/latitude"
 $env:CARGO_BUILD_JOBS = '1'
 $env:CARGO_INCREMENTAL = '0'
-$env:PYTHONPATH = "$work/client"
+$env:PYTHONPATH = "$work/xyz-client"
 $cli = "$work/appcheck/debug/solidcraft-cli.exe"
 $eval = "$work/latitude/release/examples/runtime_law.exe"
 cargo +1.100.1 build --manifest-path solidcore/Cargo.toml --locked --release -p cad-geom --example runtime_law
@@ -68,8 +192,9 @@ With `--case lid --bulge 2` the script builds just the sheet and box
 with a 2 mm central bulge. The supported amplitude is 0 through 5 mm.
 The [Python script](examples/compiled-laws/runtime_demo.py) generates
 the JSON examples used by the [Rust evaluator](solidcore/crates/cad-geom/examples/runtime_law.rs).
-The prototype JSON uses arrays for intervals and a list of named bindings.
-The command schema in the plan is still a proposal.
+The lid uses the [graph.v1 contract](SolidCraft_Runtime_Laws_Plan.md#p4a--one-editable-graph).
+The audit adds a rectangular cut through the curved lid, then edits the
+upstream equation coefficient and checks the rebuilt solid.
 
 | Model | Measured evidence |
 |---|---|

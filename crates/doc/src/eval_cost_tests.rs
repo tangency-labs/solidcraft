@@ -11446,7 +11446,7 @@ fn net_sheet_reports_are_counted_in_the_cache_budget() {
         edges: 4,
         vertices: 4,
     };
-    reported.net_sheets.insert(7, sheet);
+    reported.net_sheets.insert(7, (sheet, None));
     let at_least = 2 * 10_000 * std::mem::size_of::<f64>();
     assert!(reported.retained_bytes() >= plain.retained_bytes() + at_least);
     assert!(reported.added_bytes(&plain) >= at_least);
@@ -11601,7 +11601,7 @@ fn net_reports_are_charged_to_each_kept_undo_state() {
         edges: 4,
         vertices: 4,
     };
-    sheeted.net_sheets.insert(7, sheet);
+    sheeted.net_sheets.insert(7, (sheet, None));
     let knots_at_least = 2 * 10_000 * std::mem::size_of::<f64>();
     assert!(sheeted.container_bytes() >= plain.container_bytes() + knots_at_least);
     assert!(sheeted.clone().container_bytes() >= plain.container_bytes() + knots_at_least, "each state's copy of the map is its own");

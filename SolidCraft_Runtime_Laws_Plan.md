@@ -390,6 +390,141 @@ The polynomial is biquadratic. A bicubic Hermite patch can reproduce it.
 With a base at z = 0 the volume is `1200*(10 + 4*A/9)` mm³, exactly
 13,600 mm³ at A = 3. Check this before testing a non-polynomial lid.
 
+### P4a — one editable graph
+
+`surface.law_patch` takes a single versioned `law` in the active
+component's coordinates. This first version uses x = u and y = v
+in mm, so the projection onto the xy plane is one-to-one. Both ranges
+are mandatory, finite and strictly increasing. Each of at most 16 local
+coefficients has a name, value and inclusive bounds. Equal limits fix
+a coefficient. Keep these distinct from document parameters.
+
+```python
+law = dict(version="graph.v1", u=[0, 40], v=[0, 30],
+           height="10+A*u*(40-u)*v*(30-v)*0.000011111111111111112",
+           parameters=[dict(name="A", value=3, bounds=[0, 5])])
+d.cmd.surface.law_patch(law=law, name="PatchLid", body_name="Lid")
+saved = d.call("timeline.inspect", feature="PatchLid")["definition"]["law"]
+saved["parameters"][0]["value"] = 1
+d.cmd.timeline.redefine(feature="PatchLid", command="surface.law_patch",
+                        params=dict(law=saved, name="PatchLid", body_name="Lid"))
+```
+
+The coefficient on the product is 1/90,000 rounded to a decimal.
+This is the same lid as above in physical coordinates. Use only
+polynomials of degree at most three in each variable. Compile and
+validate the whole box again on rebuild. Generate one tensor cubic
+Hermite net, then use the existing kernel sheet builder. In exact
+arithmetic the polynomial lies in that space. Floating point evaluation
+and construction still round. No fit tolerance is exposed for this
+version. Keep the expression and placement in the design and regenerate
+the net each time. Exchange files carry the resulting geometry.
+
+### P4b — independent user equations
+
+Use three coordinate expressions and explicit finite u and v ranges.
+Validate every intermediate over the full allowed coefficient box.
+Fit at the current values and repeat the fit checks on each edit.
+Keep `graph.v1` compatible. The independent XYZ workflow uses the same
+`surface.law_patch` command in [Python](examples/compiled-laws/runtime_surface.py)
+and the UI. The saved feature owns the exact source, coefficient limits
+and tolerance. The script also writes a reusable `Surface.json` and
+`Fit.json` report. The [standalone evaluator](solidcore/crates/cad-geom/examples/runtime_law.rs)
+can exercise the mathematical implementation separately.
+
+```python
+law = dict(version="xyz.v1", u=[0, 1], v=[0, 1], tolerance_mm=0.005,
+           coordinates=["40*u+1.5*sin(6*v)", "30*v+2*ln(1+u)",
+                        "10+A*exp(-u)*cos(6*v)*sin(6*u)"],
+           parameters=[dict(name="A", value=3, bounds=[0, 5])])
+result = d.cmd.surface.law_patch(law=law, name="UserSurface", body_name="Sheet")
+print(result["spans"], result["position_bound_mm"])
+```
+
+1. Reuse the Hermite spline builder with open boundaries. Try equal span
+   counts of 1, 2, 4, 8, 16 and 32 along both axes. Keep double interior
+   knots for C¹ continuity. Never identify a parameter of 2π with zero
+   without a periodicity contract.
+2. On each span enclose both first derivatives of each source coordinate
+   and the corresponding derivative hulls of the actual stored spline.
+   In normalized coordinates require a fixed signed coordinate for which
+   the u derivative strictly exceeds the absolute v derivative throughout.
+   Require another with the roles reversed. Along any line between two
+   distinct parameters, the larger parameter change forces a strictly
+   monotone coordinate. This proves injectivity and regularity for both
+   surfaces. It can reject a valid surface whose projection changes.
+3. Extract the actual Bézier cells by inserting knots using interval
+   arithmetic. Compute an upper bound on the pointwise distance from
+   the equation using interval residuals at 16 nodes and fourth partial
+   remainders on the entire cell. Reject unresolved cells at the work
+   limit. Record the maximum accepted bound and span count in `Fit.json`.
+   This bound concerns the net before any kernel edits or exchange.
+4. Check the returned sheet for one face and four boundary edges after
+   saving and reopening. Test rapid oscillation, invalid logarithms,
+   a fold, orientation reversal and a nonperiodic endpoint at 2π.
+
+### Enclosures from a bounded graph
+
+Use the [enclosure example](examples/compiled-laws/runtime_enclosure.py)
+to try a new law in a fresh Python session with
+`enclose(doc, "cylinder", law)` or `enclose(doc, "box", law)`. It returns
+the editable roof feature ID. The same construction uses four ordinary
+timeline operations. Start with a box or cylinder, make a Law Patch
+larger than the footprint, use Split Body with the entire patch as the
+tool, then remove the upper piece and the separate tool sheet. Editing
+the patch drives both the roof and its intersection with the walls.
+
+For the demonstration, the blank is 18 mm tall with its base on z = 0.
+Use a 16 mm square or a radius 10 mm disk at the origin. Both graph
+coordinates run from −12 to 12 mm. The lower piece keeps the original
+name by following a point at (0, 0, 1). Both examples keep the graph
+strictly above that point and below the blank's top over the footprint
+for the entire amplitude range of 0 to 5 mm.
+
+| Case | Height in mm | Volume in mm³ |
+|---|---|---|
+| Box | 10 + A(1 − r²/100) | 256(10 + A(1 − 128/300)) |
+| Dome | 10 + A(1 − r²/100) | 100π(10 + A/2) |
+| Wave | 10 + A(1/2 − r²/200 + u(u² − 3v²)/1000) | 100π(10 + A/4) |
+
+Here r² = u² + v². On the circular boundary the wave becomes
+10 + A cos(3θ). The cubic integrates to zero over the disk. This tests a
+curved trim whose height varies around a single cylindrical wall.
+
+The Python example assumes a new document and uses separate timeline
+steps. For a future single native enclosure command, require a bounded
+height check over the actual footprint, unambiguous lower piece selection,
+and atomic rollback of every step on failure. Test a sheet too small
+for the blank, tangency at the base or top, and several disjoint cuts.
+
+Extend the first XYZ smoke test of the existing Thicken operation
+on an open XYZ sheet. Begin with a plane and a cylindrical strip with
+known offset volumes. Check both directions and symmetric thickening.
+Require valid side walls and explicit failure where the offset becomes
+singular or self-intersects.
+
+### Two special cases with singularities
+
+Keep the single-chart validity checks in place. A regular sheet has a
+well-defined normal everywhere. At a double line, the user must decide
+which volumes are material. Test two specific choices outside the generic
+Law Patch command. Generate geometry in SolidCore and assemble it using
+the same sheet, stitch, patch and Boolean commands available to users.
+
+1. For the figure-eight Klein bottle, merge the two crossing walls in
+   each radial plane. Sweep the outside and subtract the continuous
+   passage. Make a quarter cut to expose the junction and both openings.
+2. For the given half-domain Roman surface, trim the axial singularities
+   and join the two lobes. Keep the analytic surface on the retained
+   regions. Use a separate check against the original bounded expressions.
+
+For both solids, compare with an integral of the sections, check the
+kernel verdict and topology, reopen and reimport, and verify STL edge
+pairing, vertex links, shell count, Euler characteristic and signed volume.
+Keep source equations and construction settings beside these examples.
+The designs contain control nets and downstream features. Editing the
+equations in the timeline still requires a future multi-chart feature.
+
 ## Surface geometry acceptance
 
 For a torus with major radius R, require a proven positive margin on

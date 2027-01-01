@@ -20,7 +20,7 @@ pub struct SplineFace {
 // of its two adjacent controls for equal spans. The opposite derivative
 // offsets cancel there, so we can omit that endpoint in each direction.
 // This also recovers the mixed partial when both knots are inserted.
-fn axis(lo: f64, hi: f64, spans: u16) -> (Vec<f64>, Vec<(f64, f64)>) {
+fn axis(lo: f64, hi: f64, spans: u16, periodic: bool) -> (Vec<f64>, Vec<(f64, f64)>) {
     let mut knots = vec![0., 0.];
     let mut samples = Vec::new();
     let third = (hi - lo) / (3. * f64::from(spans));
@@ -28,7 +28,7 @@ fn axis(lo: f64, hi: f64, spans: u16) -> (Vec<f64>, Vec<(f64, f64)>) {
         let t = f64::from(i) / f64::from(spans);
         knots.extend([t, t]);
         let q = if i == spans { hi } else { lo + (hi - lo) * t };
-        let p = if q == TAU { 0. } else { q };
+        let p = if periodic && q == TAU { 0. } else { q };
         samples.push((p, if i == 0 { 0. } else { -third }));
         samples.push((p, if i == spans { 0. } else { third }));
     }
@@ -42,8 +42,18 @@ fn sector(
     [[a, b], [c, d]]: [[f64; 2]; 2],
     [nu, nv]: [u16; 2],
 ) -> Result<SplineFace, Error> {
-    let (u_knots, us) = axis(a, b, nu);
-    let (v_knots, vs) = axis(c, d, nv);
+    spline(&chart, corners, [[a, b], [c, d]], [nu, nv], true)
+}
+
+pub(super) fn spline(
+    chart: &impl Patch,
+    corners: [[i8; 3]; 4],
+    [[a, b], [c, d]]: [[f64; 2]; 2],
+    [nu, nv]: [u16; 2],
+    periodic: bool,
+) -> Result<SplineFace, Error> {
+    let (u_knots, us) = axis(a, b, nu, periodic);
+    let (v_knots, vs) = axis(c, d, nv, periodic);
     let mut points = Vec::with_capacity(us.len());
     for (u, du) in us {
         let mut row = Vec::with_capacity(vs.len());

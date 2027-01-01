@@ -4,119 +4,18 @@
 use cad_geom::{
     interval::Ivl as I,
     law::{
-        Chart, Error, Patch, Scalar, fit,
-        runtime::{Law, Reason, Value},
+        fit,
+        runtime::{Law, Taylor4 as Series},
+        Chart, Error, Patch,
     },
 };
-use std::{
-    array::from_fn,
-    ops::{Add, Mul, Sub},
-};
+use std::array::from_fn;
 
 const Z: I = I::new(0., 0.);
 const ONE: I = I::new(1., 1.);
 // Reserve a nanometre for canonicalization. The adapter snaps a
 // boundary control by at most 1e-7 mm. Positive basis weights sum to one.
 const TARGET: f64 = 0.004999;
-
-// Univariate Taylor coefficients f^(j)/j! over a parameter box.
-#[derive(Clone, Copy)]
-struct Series([I; 5]);
-
-impl From<f64> for Series {
-    fn from(x: f64) -> Self {
-        Self([x.into(), Z, Z, Z, Z])
-    }
-}
-impl Add for Series {
-    type Output = Self;
-    fn add(self, b: Self) -> Self {
-        Self(from_fn(|i| self.0[i] + b.0[i]))
-    }
-}
-impl Sub for Series {
-    type Output = Self;
-    fn sub(self, b: Self) -> Self {
-        Self(from_fn(|i| self.0[i] - b.0[i]))
-    }
-}
-impl Mul for Series {
-    type Output = Self;
-    fn mul(self, b: Self) -> Self {
-        Self(from_fn(|i| {
-            (0..=i).fold(Z, |s, j| s + self.0[j] * b.0[i - j])
-        }))
-    }
-}
-impl Series {
-    fn compose(mut self, f: [I; 5]) -> Self {
-        self.0[0] = Z;
-        f.into_iter().rev().fold(Self::from(0.), |mut acc, a| {
-            acc = acc * self;
-            acc.0[0] = a;
-            acc
-        })
-    }
-}
-impl Value for Series {
-    fn valid(self) -> bool {
-        self.0.into_iter().all(I::is_finite)
-    }
-    fn ln_value(self) -> Result<Self, Reason> {
-        let x = self.0[0];
-        let y = x.ln_value()?;
-        let a = ONE / x;
-        let b = a * a;
-        // f^(j) / j! for log at x.
-        Ok(self.compose([
-            y,
-            a,
-            (Z - b) / I::from(2.),
-            b * a / I::from(3.),
-            (Z - b * b) / I::from(4.),
-        ]))
-    }
-    fn exp_value(self) -> Result<Self, Reason> {
-        let y = self.0[0].exp_value()?;
-        Ok(self.compose([y, y, y / I::from(2.), y / I::from(6.), y / I::from(24.)]))
-    }
-}
-
-impl Scalar for Series {
-    fn trig(self) -> (Self, Self) {
-        let (s, c) = self.0[0].trig();
-        (
-            self.compose([
-                s,
-                c,
-                (Z - s) * I::from(0.5),
-                (Z - c) / I::from(6.),
-                s / I::from(24.),
-            ]),
-            self.compose([
-                c,
-                Z - s,
-                (Z - c) * I::from(0.5),
-                s / I::from(6.),
-                c / I::from(24.),
-            ]),
-        )
-    }
-    fn inv_root(self) -> Result<Self, Error> {
-        let x = self.0[0];
-        let a = x.inv_root()?;
-        let b = a / x;
-        let c = b / x;
-        let d = c / x;
-        Ok(self.compose([
-            a,
-            b * I::from(-0.5),
-            c * I::from(0.375),
-            d * I::from(-0.3125),
-            d / x * I::from(35. / 128.),
-        ]))
-    }
-}
 
 type Point = [I; 3];
 type Block = [[Point; 4]; 4];
@@ -155,6 +54,58 @@ fn runtime_chart_uses_the_same_hermite_fit_and_interval_checker() {
         hermite(&strip, strip.domain()).unwrap()[3][3],
         [end, 1., 0.]
     );
+}
+
+#[test]
+fn user_xyz_expressions_have_a_bound_on_every_actual_knot_span() {
+    use cad_geom::law::runtime::Parameter;
+    let law = Law::parse(
+        [
+            "40*u+1.5*sin(6*v)",
+            "30*v+2*ln(1+u)",
+            "10+A*exp(-u)*cos(6*v)*sin(6*u)",
+        ],
+        [[0., 1.]; 2],
+        &[Parameter {
+            name: "A",
+            value: 3.,
+            bounds: [0., 5.],
+        }],
+    )
+    .unwrap();
+    let chart = law.surface().unwrap();
+    let fit = chart.fit(0.005).unwrap();
+    let spans = usize::from(fit.spans);
+    assert!(spans > 1 && fit.position_bound <= 0.005);
+    let f = fit.face;
+    let rows: Vec<_> = f
+        .points
+        .iter()
+        .map(|row| {
+            let pts: Vec<_> = row.iter().map(|p| p.map(I::from)).collect();
+            extract(&f.v_knots, &pts)
+        })
+        .collect();
+    let cols: Vec<_> = (0..rows[0].len())
+        .map(|j| {
+            let col: Vec<_> = rows.iter().map(|r| r[j]).collect();
+            extract(&f.u_knots, &col)
+        })
+        .collect();
+    let axis = |k: &[f64], i: usize| [k[3 + 2 * i], k[4 + 2 * i]].map(I::from);
+    for i in 0..spans {
+        for j in 0..spans {
+            let net = from_fn(|a| from_fn(|b| cols[3 * j + b][3 * i + a]));
+            let cell = [axis(&f.u_knots, i), axis(&f.v_knots, j)];
+            let independent = bound(chart, cell, &net);
+            assert!(independent <= 0.005, "{i} {j} {independent}");
+            let midpoint = curve(net.map(|row| curve(row, I::from(0.5))), I::from(0.5));
+            let [u, v] = cell.map(|[a, b]| a.lo.midpoint(b.hi));
+            for (truth, fitted) in law.point([u, v]).unwrap().into_iter().zip(midpoint) {
+                assert!((I::from(truth) - fitted).mag() <= fit.position_bound);
+            }
+        }
+    }
 }
 
 #[test]
@@ -427,7 +378,7 @@ fn certify_fitted_positions() {
 
 #[test]
 fn aliased_tube_and_corrupt_controls_are_not_certified() {
-    use cad_geom::law::{Recipe, hermite};
+    use cad_geom::law::{hermite, Recipe};
     // Exactly one modulation period per span. Every corner sees the
     // maximum radius with zero modulation slope.
     let chart = Recipe::Torus {

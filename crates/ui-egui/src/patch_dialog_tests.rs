@@ -38,6 +38,49 @@ fn sent(h: &Harness) -> Value {
     crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap()[0].1["params"].clone()
 }
 
+#[test]
+fn law_patch_dialog_preserves_equation_and_every_bound_on_edit() {
+    let mut h = Harness::new();
+    let law = json!({
+        "version":"graph.v1", "u":[-2.5,4.5], "v":[1.1,8.2], "height":"base + k*u*v",
+        "parameters":[{"name":"base","value":3.0,"bounds":[3.0,3.0]},
+                      {"name":"k","value":0.03125,"bounds":[-0.05,0.08]}]
+    });
+    h.app.run("surface.law_patch", json!({"law":law,"name":"Roof","body_name":"Sheet"})).unwrap();
+    let before = shape(&mut h);
+    edit(&mut h, "Roof");
+    assert_eq!(sent(&h)["law"], law);
+    ok(&mut h);
+    assert_eq!(shape(&mut h), before);
+}
+
+#[test]
+fn law_patch_dialog_can_create_the_default_lid_without_picks() {
+    let mut h = Harness::new();
+    h.app.start("surface.law_patch");
+    h.frames(8);
+    ok(&mut h);
+    let (features, bodies) = shape(&mut h);
+    assert_eq!(bodies.len(), 1);
+    use solidcraft_engine::doc::LawPatchSpec;
+    let [FeatureKind::LawPatch { law: LawPatchSpec::XyzV1 { u, v, parameters, .. }, .. }] = features.as_slice() else { panic!("{features:?}") };
+    assert_eq!(*u, [0., 40.]);
+    assert_eq!(*v, [0., 30.]);
+    assert_eq!(parameters[0].value, 3.);
+}
+
+#[test]
+fn law_patch_dialog_round_trips_a_fitted_xyz_sheet() {
+    let mut h = Harness::new();
+    let law = json!({"version":"xyz.v1", "u":[0.0,1.0], "v":[0.0,1.0], "parameters":[],
+        "coordinates":["20*u+sin(v)", "15*v", "exp(-u)*ln(1+v)"], "tolerance_mm":0.01});
+    h.app.run("surface.law_patch", json!({"law":law,"name":"Panel","body_name":"Sheet"})).unwrap();
+    edit(&mut h, "Panel");
+    assert_eq!(sent(&h)["law"], law);
+    ok(&mut h);
+    assert_eq!(shape(&mut h).1.len(), 1);
+}
+
 /// `patch-loops-0.69.0.sc` was saved by the 0.69.0 release: a 3D sketch with a 40 mm square (loop 0, with the hole)
 /// and a 10 mm square in it (loop 1), and a patch on each: `Plate`, 40² − 10² mm², and `Plug`, 10² mm².
 fn plate_and_plug() -> Harness {

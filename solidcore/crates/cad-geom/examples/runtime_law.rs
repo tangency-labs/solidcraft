@@ -1,5 +1,5 @@
 //! Read a bounded curve or patch from standard input. Write a sampled
-//! curve or a single polynomial control net for the SolidCraft example.
+//! curve, a polynomial patch, or a checked multi-span surface net.
 
 use cad_geom::law::{
     hermite,
@@ -20,6 +20,13 @@ struct Binding {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Surface {
+        coordinates: [String; 3],
+        u: [f64; 2],
+        v: [f64; 2],
+        parameters: Vec<Binding>,
+        tolerance_mm: f64,
+    },
     Patch {
         coordinates: [String; 3],
         u: [f64; 2],
@@ -46,6 +53,29 @@ fn bindings(items: &[Binding]) -> Vec<Parameter<'_>> {
 
 fn evaluate(request: Request) -> Result<Value, String> {
     match request {
+        Request::Surface {
+            coordinates,
+            u,
+            v,
+            parameters,
+            tolerance_mm,
+        } => {
+            let law = Law::parse(
+                coordinates.each_ref().map(String::as_str),
+                [u, v],
+                &bindings(&parameters),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+            let chart = law.surface().map_err(|e| format!("{e:?}"))?;
+            let fit = chart
+                .fit(tolerance_mm)
+                .map_err(|e| format!("Surface fit refused ({e:?})"))?;
+            Ok(json!({
+                "position_bound_mm":fit.position_bound, "spans":fit.spans,
+                "net":{"control_points":fit.face.points, "degree":{"u":3,"v":3},
+                       "knots":{"u":fit.face.u_knots,"v":fit.face.v_knots}}
+            }))
+        }
         Request::Patch {
             coordinates,
             u,

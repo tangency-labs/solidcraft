@@ -1,0 +1,74 @@
+{
+  "ar": {
+    "cmd.surface.law_patch": "رقعة بمعادلة",
+    "feature_name.LawPatch": "رقعة بمعادلة",
+    "law_patch.functions": "استخدم sin وcos بالراديان وln وexp. عند إيقاف الخيار يصبح x = u وy = v ويجب أن يكون z كثيرة حدود.",
+    "law_patch.help": "استخدم كثيرة حدود من الدرجة الثالثة على الأكثر في كل من u وv. الأطوال بالمليمتر.",
+    "law_patch.number": "أدخل أعدادًا منتهية للقيم والحدود.",
+    "law_patch.remove": "إزالة المعامل",
+    "law_patch.xyz": "معادلات مستقلة لـ X وY وZ"
+  },
+  "de": {
+    "cmd.surface.law_patch": "Formelflächenstück",
+    "feature_name.LawPatch": "Formelflächenstück",
+    "law_patch.functions": "sin und cos im Bogenmaß sowie ln und exp verwenden. Ausgeschaltet gelten x = u und y = v und z muss ein Polynom sein.",
+    "law_patch.help": "Polynom bis Grad drei je Richtung u und v. Längen in mm.",
+    "law_patch.number": "Endliche Zahlen für Werte und Grenzen eingeben.",
+    "law_patch.remove": "Parameter entfernen",
+    "law_patch.xyz": "Unabhängige XYZ-Formeln"
+  },
+  "en": {
+    "cmd.surface.law_patch": "Law Patch",
+    "feature_name.LawPatch": "Law Patch",
+    "law_patch.functions": "Use sin and cos in radians, ln and exp. Turn off for x = u, y = v and polynomial height z.",
+    "law_patch.help": "Use a polynomial of degree at most three in each of u and v. Lengths are in mm.",
+    "law_patch.number": "Enter finite numbers for values and limits.",
+    "law_patch.remove": "Remove parameter",
+    "law_patch.xyz": "Independent XYZ equations"
+  },
+  "he": {
+    "cmd.surface.law_patch": "טלאי לפי נוסחה",
+    "feature_name.LawPatch": "טלאי לפי נוסחה",
+    "law_patch.functions": "אפשר להשתמש ב־sin וב־cos ברדיאנים, ב־ln וב־exp. בכיבוי האפשרות x = u ו־y = v והגובה z פולינומי.",
+    "law_patch.help": "יש להשתמש בפולינום עד מעלה שלישית בכל אחד מהמשתנים u ו־v. האורכים במ״מ.",
+    "law_patch.number": "יש להזין מספרים סופיים לערכים ולגבולות.",
+    "law_patch.remove": "הסרת פרמטר",
+    "law_patch.xyz": "משוואות XYZ נפרדות"
+  },
+  "ja": {
+    "cmd.surface.law_patch": "数式パッチ",
+    "feature_name.LawPatch": "数式パッチ",
+    "law_patch.functions": "sin と cos はラジアンです。ln と exp も使えます。オフにすると x = u、y = v となり、高さ z は多項式に限られます。",
+    "law_patch.help": "u と v のそれぞれについて 3 次以下の多項式を使用します。長さの単位は mm です。",
+    "law_patch.number": "値と上下限には有限の数値を入力してください。",
+    "law_patch.remove": "パラメーターを削除",
+    "law_patch.xyz": "XYZ を個別に指定"
+  },
+  "ko": {
+    "cmd.surface.law_patch": "수식 패치",
+    "feature_name.LawPatch": "수식 패치",
+    "law_patch.functions": "sin과 cos는 라디안으로 입력하며 ln과 exp도 쓸 수 있습니다. 끄면 x = u, y = v이고 높이 z는 다항식이어야 합니다.",
+    "law_patch.help": "u와 v 각각에 대해 3차 이하의 다항식을 사용하세요. 길이 단위는 mm입니다.",
+    "law_patch.number": "값과 한계에는 유한한 숫자를 입력하세요.",
+    "law_patch.remove": "매개변수 삭제",
+    "law_patch.xyz": "XYZ 개별 수식"
+  },
+  "vi": {
+    "cmd.surface.law_patch": "Mảnh mặt theo công thức",
+    "feature_name.LawPatch": "Mảnh mặt theo công thức",
+    "law_patch.functions": "Dùng sin và cos theo radian, ln và exp. Tắt để dùng x = u, y = v và độ cao z là đa thức.",
+    "law_patch.help": "Dùng đa thức bậc tối đa ba theo từng biến u và v. Độ dài tính bằng mm.",
+    "law_patch.number": "Nhập số hữu hạn cho giá trị và các giới hạn.",
+    "law_patch.remove": "Xóa tham số",
+    "law_patch.xyz": "Phương trình XYZ độc lập"
+  },
+  "zh": {
+    "cmd.surface.law_patch": "公式曲面片",
+    "feature_name.LawPatch": "公式曲面片",
+    "law_patch.functions": "sin 和 cos 使用弧度，也支持 ln 和 exp。关闭时 x = u，y = v，高度 z 必须是多项式。",
+    "law_patch.help": "使用关于 u 和 v 各自最高三次的多项式。长度单位为毫米。",
+    "law_patch.number": "请为数值和上下限输入有限数。",
+    "law_patch.remove": "移除参数",
+    "law_patch.xyz": "独立的 XYZ 方程"
+  }
+}

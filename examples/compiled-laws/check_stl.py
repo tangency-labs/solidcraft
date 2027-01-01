@@ -8,16 +8,16 @@ import sys
 from reference import reference
 
 
-def check(path, expected, euler):
+def check(path, expected, euler, *, shells=1):
     data = path.read_bytes()
     count, = struct.unpack_from("<I", data, 80)
     if len(data) != 84 + 50 * count:
         raise ValueError("record length")
     records = struct.iter_unpack("<12fH", memoryview(data)[84:])
-    return check_records(path, records, expected, euler)
+    return check_records(path, records, expected, euler, shells=shells)
 
 
-def check_records(path, records, expected, euler):
+def check_records(path, records, expected, euler, *, shells=1):
     edges, vertices, links = set(), {}, []
     volumes = []
     for row in records:
@@ -51,18 +51,23 @@ def check_records(path, records, expected, euler):
             current = link[current]
         if current != start or len(seen) != len(link):
             raise ValueError("non-manifold vertex")
-    stack, seen = [0], set()
-    while stack:
-        u = stack.pop()
-        if u not in seen:
-            seen.add(u)
-            stack.extend(links[u])
+    seen, components = set(), 0
+    for start in range(len(links)):
+        if start in seen:
+            continue
+        components += 1
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            if u not in seen:
+                seen.add(u)
+                stack.extend(links[u])
     count = len(volumes)
     chi = len(vertices) - len(edges)//2 + count
     volume = math.fsum(volumes)
-    if len(seen) != len(vertices) or chi != euler or abs(volume/expected-1) > 0.005:
-        raise ValueError((len(seen), len(vertices), chi, volume))
-    return dict(file=path.name, triangles=count, vertices=len(vertices), euler=chi,
+    if components != shells or chi != euler or abs(volume/expected-1) > 0.005:
+        raise ValueError((components, shells, chi, volume))
+    return dict(file=path.name, triangles=count, vertices=len(vertices), euler=chi, shells=components,
                 volume_mm3=volume, reference_mm3=expected,
                 relative_error=abs(volume/expected-1),
                 bounds_mm=[(min(axis), max(axis)) for axis in zip(*vertices)])
