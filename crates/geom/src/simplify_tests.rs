@@ -59,11 +59,16 @@ fn closed(l: &Level) -> bool {
 fn a_sphere_comes_down_to_each_target_within_its_error() {
     let (pos, tris) = sphere(50.0, 100);
     let full = tris.len();
-    let made = levels(&pos, &tris, &[full / 4, full / 16, full / 64]);
+    let targets = [full / 4, full / 16, full / 64];
+    let (made, again) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| levels(&pos, &tris, &targets));
+        let h2 = s.spawn(|| levels(&pos, &tris, &targets));
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     assert_eq!(made.len(), 3);
     let exact = 4.0 / 3.0 * std::f64::consts::PI * 50.0f64.det_powi(3);
     let mut last = 0.0;
-    for (l, target) in made.iter().zip([full / 4, full / 16, full / 64]) {
+    for (l, target) in made.iter().zip(targets) {
         assert!(l.triangles.len() <= target, "{} > {target}", l.triangles.len());
         assert!(closed(l), "closed and consistently wound");
         assert!(l.error >= last, "the error grows: {} after {last}", l.error);
@@ -79,7 +84,6 @@ fn a_sphere_comes_down_to_each_target_within_its_error() {
         assert!(l.error < 1.0, "error {}", l.error);
     }
     // The same mesh simplifies the same way.
-    let again = levels(&pos, &tris, &[full / 4, full / 16, full / 64]);
     assert!(made.iter().zip(&again).all(|(a, b)| a.triangles == b.triangles && a.positions == b.positions));
 }
 

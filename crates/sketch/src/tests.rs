@@ -2806,19 +2806,28 @@ fn a_tangency_of_two_splines_measures_few_of_their_segments() {
     let (a, b) = (spline(0.0), spline(80.0));
     sk.add_constraint(ConstraintKind::Tangent { a, b }, None).unwrap();
     // The ends already meet, so the tangency takes one of the 120 freedoms; the circle adds 3.
-    for dof in [119, 122] {
-        if dof == 122 {
-            sk.add_circle(v(0.0, 60.0), 3.0, None, None).unwrap();
+    let mut with_circle = sk.clone();
+    with_circle.add_circle(v(0.0, 60.0), 3.0, None, None).unwrap();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = [(119, sk), (122, with_circle)]
+            .into_iter()
+            .map(|(dof, mut sk)| {
+                s.spawn(move || {
+                    crate::curves::dist_work::take();
+                    let rep = solve(&mut sk);
+                    assert!(rep.ok(), "{rep:?}");
+                    assert_eq!(rep.dof, dof);
+                    let (measured, pairs) = crate::curves::dist_work::take();
+                    // One Jacobian alone evaluates the tangency's 601 samples over 200 times.
+                    assert!(pairs >= 200 * 601 * 600, "the tangency was not evaluated: {pairs}");
+                    assert!(measured * 8 <= pairs, "measured {measured} of {pairs} pairs");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        crate::curves::dist_work::take();
-        let rep = solve(&mut sk);
-        assert!(rep.ok(), "{rep:?}");
-        assert_eq!(rep.dof, dof);
-        let (measured, pairs) = crate::curves::dist_work::take();
-        // One Jacobian alone evaluates the tangency's 601 samples over 200 times.
-        assert!(pairs >= 200 * 601 * 600, "the tangency was not evaluated: {pairs}");
-        assert!(measured * 8 <= pairs, "measured {measured} of {pairs} pairs");
-    }
+    });
 }
 
 /// How far apart two curves run: the largest distance from a sample of either to the other.
@@ -4003,46 +4012,59 @@ fn pattern_checks_do_not_search_ids_per_reference() {
     let refused = || Err("invalid value: invalid sketch pattern instance".to_string());
     let unset = || Err("invalid value: invalid sketch pattern settings".to_string());
     let circle = |sk: &mut Sketch| sk.curves[0].kind = CurveKind::Circle { c: 0, r: 1.0 };
-    let cases = [
-        ("every reference found", sk.clone(), Ok(())),
-        ("an unknown curve", changed(&sk, |sk| sk.patterns[0].instances[0].curves[n / 2] = "c-1".into()), refused()),
-        ("an unknown point", changed(&sk, |sk| sk.patterns[0].instances[0].points[n / 2].1 = "q-1".into()), refused()),
-        ("a constraint that is no pattern relation", changed(&sk, |sk| sk.patterns[0].instances[0].constraints[n] = "k0".into()), refused()),
+    let specs: Vec<(&'static str, Box<dyn Fn(&mut Sketch) + Sync>, Result<(), String>)> = vec![
+        ("every reference found", Box::new(|_| {}), Ok(())),
+        ("an unknown curve", Box::new(move |sk| sk.patterns[0].instances[0].curves[n / 2] = "c-1".into()), refused()),
+        ("an unknown point", Box::new(move |sk| sk.patterns[0].instances[0].points[n / 2].1 = "q-1".into()), refused()),
+        ("a constraint that is no pattern relation", Box::new(move |sk| sk.patterns[0].instances[0].constraints[n] = "k0".into()), refused()),
         // An id two constraints share counts when either of them is a pattern relation.
-        ("an id a fix shares with the relation", changed(&sk, |sk| sk.constraints[0].id = "kz".into()), Ok(())),
+        ("an id a fix shares with the relation", Box::new(|sk| sk.constraints[0].id = "kz".into()), Ok(())),
         // The relations themselves are checked after the copies. The hostile file's pattern
         // radius between a line and itself is refused there.
         (
             "a pattern radius between a line and itself",
-            changed(&sk, |sk| sk.constraints[2 * n - 1].kind = ConstraintKind::PatternRadius { a: 0, b: 0 }),
+            Box::new(move |sk| sk.constraints[2 * n - 1].kind = ConstraintKind::PatternRadius { a: 0, b: 0 }),
             Err("invalid value: pattern radius needs two circles or ellipses".to_string()),
         ),
-        ("a centre on an unknown curve", changed(&sk, |sk| *centre(sk) = "c-1.start".into()), unset()),
-        ("a centre a line does not have", changed(&sk, |sk| *centre(sk) = format!("{last}.center")), unset()),
+        ("a centre on an unknown curve", Box::new(|sk| *centre(sk) = "c-1.start".into()), unset()),
+        (
+            "a centre a line does not have",
+            Box::new({
+                let last = last.clone();
+                move |sk| *centre(sk) = format!("{last}.center")
+            }),
+            unset(),
+        ),
         // A point id comes first, even one named like a curve's point.
         (
             "a point named like a centre a line does not have",
-            changed(&sk, |sk| {
-                sk.points[1].id = format!("{last}.center");
-                *centre(sk) = format!("{last}.center");
+            Box::new({
+                let last = last.clone();
+                move |sk| {
+                    sk.points[1].id = format!("{last}.center");
+                    *centre(sk) = format!("{last}.center");
+                }
             }),
             Ok(()),
         ),
-        ("the origin as a centre", changed(&sk, |sk| *centre(sk) = "origin".into()), Ok(())),
+        ("the origin as a centre", Box::new(|sk| *centre(sk) = "origin".into()), Ok(())),
         // Of two curves with one id, the first decides, as `curve_index` finds it. A circle has
         // no start point.
         (
             "a circle before the last curve with its id",
-            changed(&sk, |sk| {
-                circle(sk);
-                sk.curves[0].id.clone_from(&last);
+            Box::new({
+                let last = last.clone();
+                move |sk| {
+                    circle(sk);
+                    sk.curves[0].id.clone_from(&last);
+                }
             }),
             unset(),
         ),
-        ("a direction on an unknown curve", changed(&sk, |sk| *direction(sk) = Some("c-1".into())), unset()),
+        ("a direction on an unknown curve", Box::new(|sk| *direction(sk) = Some("c-1".into())), unset()),
         (
             "a direction that is no line",
-            changed(&sk, |sk| {
+            Box::new(move |sk| {
                 circle(sk);
                 let id = sk.curves[0].id.clone();
                 *direction(sk) = Some(id);
@@ -4050,12 +4072,26 @@ fn pattern_checks_do_not_search_ids_per_reference() {
             unset(),
         ),
     ];
-    let mut searches = Vec::new();
-    for (what, sk, expected) in cases {
-        ID_SEARCHES.with(|c| c.set(0));
-        assert_eq!(sk.validate_patterns().map_err(|e| e.to_string()), expected, "{what}");
-        searches.push((what, ID_SEARCHES.with(std::cell::Cell::get)));
-    }
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(specs.len()).max(1);
+    let searches: Vec<(&'static str, usize)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (idx_ref, specs_ref, sk_ref) = (&idx, &specs, &sk);
+                s.spawn(move || {
+                    let mut out = Vec::new();
+                    while let Some((what, mutate, expected)) = specs_ref.get(idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let case_sk = changed(sk_ref, |s| mutate(s));
+                        ID_SEARCHES.with(|c| c.set(0));
+                        assert_eq!(case_sk.validate_patterns().map_err(|e| e.to_string()), *expected, "{what}");
+                        out.push((*what, ID_SEARCHES.with(std::cell::Cell::get)));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
     // One walk of the constraints builds the set of pattern relations. Nothing else searches,
     // neither per reference nor per pattern.
     assert!(searches.iter().all(|(_, count)| *count <= 1), "id searches in one check of the patterns {searches:?}");
@@ -4562,46 +4598,62 @@ fn a_profile_group_of_three_hundred_points_is_constructed_dragged_and_moved() {
     let same_shape = |sk: &Sketch| spans(sk, &probe).iter().zip(&shape).all(|(a, b)| (a - b).abs() < 1e-9);
 
     // Placed: coincident on the sketch origin, the axis at 40°.
-    let mut placed = sk.clone();
-    placed.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
-    placed.add_constraint(ConstraintKind::LineAngle { l: axis, value: 40f64.to_radians() }, None).unwrap();
-    let mut plain = placed.clone();
-    crate::solver::lm_vars::take();
-    let t = Instant::now();
-    let rep = seeded(true, || solve(&mut placed));
-    let place_ms = t.elapsed().as_secs_f64() * 1e3;
-    let lm = crate::solver::lm_vars::take();
-    let t = Instant::now();
-    let without = seeded(false, || solve(&mut plain));
-    let plain_ms = t.elapsed().as_secs_f64() * 1e3;
-
-    // Free to move: a member held at the cursor for 20 drag frames.
-    let mut free = sk.clone();
-    assert!(solve(&mut free).ok());
+    let mut placed_base = sk.clone();
+    placed_base.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
+    placed_base.add_constraint(ConstraintKind::LineAngle { l: axis, value: 40f64.to_radians() }, None).unwrap();
+    let plain_base = placed_base.clone();
+    let free_base = sk.clone();
     let grip = pts[0];
-    let start = free.points[grip].pos;
-    let t = Instant::now();
-    for f in 1..=20 {
-        let before: Vec<Vec2> = free.points.iter().map(|p| p.pos).collect();
-        free.points[grip].pos = start + v(f as f64 * 0.5, f as f64 * 0.3);
-        let hold = Hold { points: vec![grip], radii: vec![] };
-        let frame = seeded(true, || solve_with(&mut free, &hold, Some(&before), Analysis::StatusOnly, Some(&mut Budget::frame())));
-        assert!(frame.ok(), "frame {f}: {frame:?}");
-    }
-    let drag_ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
+    let pts_ref = &pts;
+    let ((placed, rep, place_ms, lm), (plain, without, plain_ms), (free, start, drag_ms, moved, after_move, rep_moved, move_ms)) =
+        std::thread::scope(|s| {
+            let h1 = s.spawn(move || {
+                let mut placed = placed_base;
+                crate::solver::lm_vars::take();
+                let t = Instant::now();
+                let rep = seeded(true, || solve(&mut placed));
+                let place_ms = t.elapsed().as_secs_f64() * 1e3;
+                let lm = crate::solver::lm_vars::take();
+                (placed, rep, place_ms, lm)
+            });
+            let h2 = s.spawn(move || {
+                let mut plain = plain_base;
+                let t = Instant::now();
+                let without = seeded(false, || solve(&mut plain));
+                let plain_ms = t.elapsed().as_secs_f64() * 1e3;
+                (plain, without, plain_ms)
+            });
+            let h3 = s.spawn(move || {
+                // Free to move: a member held at the cursor for 20 drag frames.
+                let mut free = free_base;
+                assert!(solve(&mut free).ok());
+                let start = free.points[grip].pos;
+                let t = Instant::now();
+                for f in 1..=20 {
+                    let before: Vec<Vec2> = free.points.iter().map(|p| p.pos).collect();
+                    free.points[grip].pos = start + v(f as f64 * 0.5, f as f64 * 0.3);
+                    let hold = Hold { points: vec![grip], radii: vec![] };
+                    let frame = seeded(true, || solve_with(&mut free, &hold, Some(&before), Analysis::StatusOnly, Some(&mut Budget::frame())));
+                    assert!(frame.ok(), "frame {f}: {frame:?}");
+                }
+                let drag_ms = t.elapsed().as_secs_f64() * 1e3 / 20.0;
 
-    // Moved as Move moves a group: every point of it turned and shifted, then solved.
-    let mut moved = free.clone();
-    let (turn, shift) = (Vec2::from_angle(30f64.to_radians()), v(15.0, -4.0));
-    let group_points: Vec<usize> = pts.iter().copied().chain([o, line_pts_ids(&moved, axis).1]).collect();
-    for p in &group_points {
-        let q = moved.points[*p].pos;
-        moved.points[*p].pos = v(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x) + shift;
-    }
-    let after_move: Vec<Vec2> = moved.points.iter().map(|p| p.pos).collect();
-    let t = Instant::now();
-    let rep_moved = seeded(true, || solve(&mut moved));
-    let move_ms = t.elapsed().as_secs_f64() * 1e3;
+                // Moved as Move moves a group: every point of it turned and shifted, then solved.
+                let mut moved = free.clone();
+                let (turn, shift) = (Vec2::from_angle(30f64.to_radians()), v(15.0, -4.0));
+                let group_points: Vec<usize> = pts_ref.iter().copied().chain([o, line_pts_ids(&moved, axis).1]).collect();
+                for p in &group_points {
+                    let q = moved.points[*p].pos;
+                    moved.points[*p].pos = v(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x) + shift;
+                }
+                let after_move: Vec<Vec2> = moved.points.iter().map(|p| p.pos).collect();
+                let t = Instant::now();
+                let rep_moved = seeded(true, || solve(&mut moved));
+                let move_ms = t.elapsed().as_secs_f64() * 1e3;
+                (free, start, drag_ms, moved, after_move, rep_moved, move_ms)
+            });
+            (h1.join().unwrap(), h2.join().unwrap(), h3.join().unwrap())
+        });
     eprintln!(
         "300-point profile group: placed {place_ms:.1} ms ({lm} LM variables; without the seed {plain_ms:.1} ms), drag frame {drag_ms:.1} ms, move {move_ms:.1} ms"
     );
@@ -4625,81 +4677,109 @@ fn a_profile_group_of_three_hundred_points_is_constructed_dragged_and_moved() {
 /// moved group solves where it was put.
 #[test]
 fn an_unfixed_group_of_five_thousand_points_is_placed_dragged_and_moved() {
-    for (scale, freedoms) in [(GroupScale::Fixed, 3), (GroupScale::Free, 4)] {
-        let (sk, made, pts) = polyline_group_of(5000, scale);
-        let o = sk.point_index(&made.origin).unwrap();
-        let axis = sk.curve_index(&made.axis).unwrap();
-        let (_, x) = line_pts_ids(&sk, axis);
-        let l0 = sk.groups[0].length;
-        let probe: Vec<usize> = pts.iter().step_by(250).copied().collect();
-        let shape = spans(&sk, &probe);
-        // Every span `size` times what it was: the shape kept.
-        let shaped = |sk: &Sketch, size: f64| spans(sk, &probe).iter().zip(&shape).all(|(a, b)| (a - b * size).abs() < 1e-7 * b.max(1.0));
-        assert_eq!(crate::solver::left_out_points(&sk), pts, "every member is left out of the solve");
+    std::thread::scope(|outer| {
+        let handles: Vec<_> = [(GroupScale::Fixed, 3), (GroupScale::Free, 4)]
+            .into_iter()
+            .map(|(scale, freedoms)| {
+                outer.spawn(move || {
+                    let (sk, made, pts) = polyline_group_of(5000, scale);
+                    let o = sk.point_index(&made.origin).unwrap();
+                    let axis = sk.curve_index(&made.axis).unwrap();
+                    let (_, x) = line_pts_ids(&sk, axis);
+                    let l0 = sk.groups[0].length;
+                    let probe: Vec<usize> = pts.iter().step_by(250).copied().collect();
+                    let shape = spans(&sk, &probe);
+                    // Every span `size` times what it was: the shape kept.
+                    let shaped = |sk: &Sketch, size: f64| spans(sk, &probe).iter().zip(&shape).all(|(a, b)| (a - b * size).abs() < 1e-7 * b.max(1.0));
+                    assert_eq!(crate::solver::left_out_points(&sk), pts, "every member is left out of the solve");
 
-        let mut unplaced = sk.clone();
-        let rep = solve(&mut unplaced);
-        assert!(rep.ok() && rep.oversized.is_none(), "{scale:?}: {rep:?}");
-        assert_eq!(rep.dof, freedoms, "{scale:?}");
-        assert!(pts.iter().all(|p| !rep.point_determined[*p]), "{scale:?}: a group free to move determines no member");
-        assert!(unplaced.points.iter().zip(&sk.points).all(|(a, b)| a.pos.dist(b.pos) < 1e-9), "{scale:?}: a solved group stays put");
-
-        let mut placed = sk.clone();
-        placed.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
-        placed.add_constraint(ConstraintKind::LineAngle { l: axis, value: 40f64.to_radians() }, None).unwrap();
-        let grown = if scale == GroupScale::Free {
-            placed.add_constraint(ConstraintKind::Length { l: axis, value: 1.5 * l0 }, None).unwrap();
-            1.5
-        } else {
-            1.0
-        };
-        let rep = solve(&mut placed);
-        assert!(rep.ok() && rep.dof == 0, "{scale:?}: {rep:?}");
-        assert!(rep.point_determined.iter().all(|d| *d) && rep.curve_determined.iter().all(|d| *d), "{scale:?}");
-        assert!(placed.points[o].pos.dist(v(0.0, 0.0)) < 1e-12 && shaped(&placed, grown), "{scale:?}");
-        let (a, b) = (placed.points[o].pos, placed.points[x].pos);
-        assert!(((b - a).angle() - 40f64.to_radians()).abs() < 1e-12 && (a.dist(b) - grown * l0).abs() < 1e-9, "{scale:?}");
-        let frame = placed.frame_rows().remove(0);
-        let d = b - a;
-        for (p, [u, w]) in &frame.points {
-            assert!(placed.points[*p].pos.dist(a + d * *u + d.perp() * *w) < 1e-9, "{scale:?}: member {p} off its place");
+                    let (sk_ref, pts_ref, shaped_ref) = (&sk, &pts, &shaped);
+                    std::thread::scope(|s| {
+                        let h1 = s.spawn(move || {
+                            let mut unplaced = sk_ref.clone();
+                            let rep = solve(&mut unplaced);
+                            assert!(rep.ok() && rep.oversized.is_none(), "{scale:?}: {rep:?}");
+                            assert_eq!(rep.dof, freedoms, "{scale:?}");
+                            assert!(pts_ref.iter().all(|p| !rep.point_determined[*p]), "{scale:?}: a group free to move determines no member");
+                            assert!(
+                                unplaced.points.iter().zip(&sk_ref.points).all(|(a, b)| a.pos.dist(b.pos) < 1e-9),
+                                "{scale:?}: a solved group stays put"
+                            );
+                        });
+                        let h2 = s.spawn(move || {
+                            let mut placed = sk_ref.clone();
+                            placed.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
+                            placed.add_constraint(ConstraintKind::LineAngle { l: axis, value: 40f64.to_radians() }, None).unwrap();
+                            let grown = if scale == GroupScale::Free {
+                                placed.add_constraint(ConstraintKind::Length { l: axis, value: 1.5 * l0 }, None).unwrap();
+                                1.5
+                            } else {
+                                1.0
+                            };
+                            let rep = solve(&mut placed);
+                            assert!(rep.ok() && rep.dof == 0, "{scale:?}: {rep:?}");
+                            assert!(rep.point_determined.iter().all(|d| *d) && rep.curve_determined.iter().all(|d| *d), "{scale:?}");
+                            assert!(placed.points[o].pos.dist(v(0.0, 0.0)) < 1e-12 && shaped_ref(&placed, grown), "{scale:?}");
+                            let (a, b) = (placed.points[o].pos, placed.points[x].pos);
+                            assert!(((b - a).angle() - 40f64.to_radians()).abs() < 1e-12 && (a.dist(b) - grown * l0).abs() < 1e-9, "{scale:?}");
+                            let frame = placed.frame_rows().remove(0);
+                            let d = b - a;
+                            for (p, [u, w]) in &frame.points {
+                                assert!(placed.points[*p].pos.dist(a + d * *u + d.perp() * *w) < 1e-9, "{scale:?}: member {p} off its place");
+                            }
+                        });
+                        let h3 = s.spawn(move || {
+                            // A member held at the cursor, as a drag holds it, frame after frame.
+                            let mut dragged = sk_ref.clone();
+                            let grip = pts_ref[0];
+                            let start = dragged.points[grip].pos;
+                            for f in 1..=5 {
+                                let before: Vec<Vec2> = dragged.points.iter().map(|p| p.pos).collect();
+                                dragged.points[grip].pos = start + v(f as f64 * 2.0, f as f64 * -1.5);
+                                let hold = Hold { points: vec![grip], radii: vec![] };
+                                let frame = solve_with(&mut dragged, &hold, Some(&before), Analysis::StatusOnly, Some(&mut Budget::frame()));
+                                assert!(frame.ok(), "{scale:?} frame {f}: {frame:?}");
+                            }
+                            assert!(dragged.points[grip].pos.dist(start + v(10.0, -7.5)) < 1e-12, "{scale:?}");
+                            let size = dragged.points[o].pos.dist(dragged.points[x].pos) / l0;
+                            assert!(shaped_ref(&dragged, size), "{scale:?}: the drag moves the group whole");
+                            // A rigid group follows the member by moving (turning it about the member moves the rest
+                            // further); a free one by stretching too, as a drag of one point of it always did.
+                            if scale == GroupScale::Fixed {
+                                assert!((size - 1.0).abs() < 1e-9);
+                                let moved_by = dragged.points[pts_ref[2500]].pos - sk_ref.points[pts_ref[2500]].pos;
+                                assert!(moved_by.dist(v(10.0, -7.5)) < 1e-6, "{moved_by:?}");
+                            }
+                        });
+                        let h4 = s.spawn(move || {
+                            // Turned and shifted as Move moves a whole group, then solved.
+                            let mut moved = sk_ref.clone();
+                            let (turn, shift) = (Vec2::from_angle(30f64.to_radians()), v(15.0, -4.0));
+                            for p in pts_ref.iter().copied().chain([o, x]) {
+                                let q = moved.points[p].pos;
+                                moved.points[p].pos = v(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x) + shift;
+                            }
+                            let put: Vec<Vec2> = moved.points.iter().map(|p| p.pos).collect();
+                            let rep = solve(&mut moved);
+                            assert!(rep.ok() && rep.dof == freedoms, "{scale:?}: {rep:?}");
+                            assert!(
+                                moved.points.iter().zip(&put).all(|(a, b)| a.pos.dist(*b) < 1e-9),
+                                "{scale:?}: a moved group is solved where it was put"
+                            );
+                            assert!(shaped_ref(&moved, 1.0));
+                        });
+                        h1.join().unwrap();
+                        h2.join().unwrap();
+                        h3.join().unwrap();
+                        h4.join().unwrap();
+                    });
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-
-        // A member held at the cursor, as a drag holds it, frame after frame.
-        let mut dragged = sk.clone();
-        let grip = pts[0];
-        let start = dragged.points[grip].pos;
-        for f in 1..=5 {
-            let before: Vec<Vec2> = dragged.points.iter().map(|p| p.pos).collect();
-            dragged.points[grip].pos = start + v(f as f64 * 2.0, f as f64 * -1.5);
-            let hold = Hold { points: vec![grip], radii: vec![] };
-            let frame = solve_with(&mut dragged, &hold, Some(&before), Analysis::StatusOnly, Some(&mut Budget::frame()));
-            assert!(frame.ok(), "{scale:?} frame {f}: {frame:?}");
-        }
-        assert!(dragged.points[grip].pos.dist(start + v(10.0, -7.5)) < 1e-12, "{scale:?}");
-        let size = dragged.points[o].pos.dist(dragged.points[x].pos) / l0;
-        assert!(shaped(&dragged, size), "{scale:?}: the drag moves the group whole");
-        // A rigid group follows the member by moving (turning it about the member moves the rest
-        // further); a free one by stretching too, as a drag of one point of it always did.
-        if scale == GroupScale::Fixed {
-            assert!((size - 1.0).abs() < 1e-9);
-            let moved_by = dragged.points[pts[2500]].pos - sk.points[pts[2500]].pos;
-            assert!(moved_by.dist(v(10.0, -7.5)) < 1e-6, "{moved_by:?}");
-        }
-
-        // Turned and shifted as Move moves a whole group, then solved.
-        let mut moved = sk.clone();
-        let (turn, shift) = (Vec2::from_angle(30f64.to_radians()), v(15.0, -4.0));
-        for p in pts.iter().copied().chain([o, x]) {
-            let q = moved.points[p].pos;
-            moved.points[p].pos = v(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x) + shift;
-        }
-        let put: Vec<Vec2> = moved.points.iter().map(|p| p.pos).collect();
-        let rep = solve(&mut moved);
-        assert!(rep.ok() && rep.dof == freedoms, "{scale:?}: {rep:?}");
-        assert!(moved.points.iter().zip(&put).all(|(a, b)| a.pos.dist(*b) < 1e-9), "{scale:?}: a moved group is solved where it was put");
-        assert!(shaped(&moved, 1.0));
-    }
+    });
 }
 
 /// A group placed by its origin and an angle, with a horizontal on its axis too: the horizontal
@@ -4709,29 +4789,48 @@ fn an_unfixed_group_of_five_thousand_points_is_placed_dragged_and_moved() {
 /// rows as the solve.
 #[test]
 fn a_redundant_constraint_on_a_large_group_is_found_and_explained() {
-    for n in [100, 300] {
-        let (mut sk, made, _) = polyline_group(n);
-        let o = sk.point_index(&made.origin).unwrap();
-        let axis = sk.curve_index(&made.axis).unwrap();
-        sk.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
-        let angle = sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: 0.0 }, None).unwrap();
-        let level = sk.add_constraint(ConstraintKind::Horizontal { l: axis }, None).unwrap();
-        let (_, rep) = same_as_kept_in_where_checked(&sk);
-        assert!(rep.ok() && rep.dof == 0, "{n}: {rep:?}");
-        assert_eq!(rep.redundant, vec![level.clone()], "{n}");
-        let ci = sk.constraints.iter().position(|c| c.id == level).unwrap();
-        let by: Vec<String> = crate::determined_by(&sk, ci).iter().map(|k| sk.constraints[*k].id.clone()).collect();
-        assert_eq!(by, vec![angle.clone()], "{n}: the explanation names what the solve found");
-    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = [100, 300]
+            .into_iter()
+            .map(|n| {
+                s.spawn(move || {
+                    let (mut sk, made, _) = polyline_group(n);
+                    let o = sk.point_index(&made.origin).unwrap();
+                    let axis = sk.curve_index(&made.axis).unwrap();
+                    sk.add_constraint(ConstraintKind::Coincident { p: o, q: 0 }, None).unwrap();
+                    let angle = sk.add_constraint(ConstraintKind::LineAngle { l: axis, value: 0.0 }, None).unwrap();
+                    let level = sk.add_constraint(ConstraintKind::Horizontal { l: axis }, None).unwrap();
+                    let (_, rep) = same_as_kept_in_where_checked(&sk);
+                    assert!(rep.ok() && rep.dof == 0, "{n}: {rep:?}");
+                    assert_eq!(rep.redundant, vec![level.clone()], "{n}");
+                    let ci = sk.constraints.iter().position(|c| c.id == level).unwrap();
+                    let by: Vec<String> = crate::determined_by(&sk, ci).iter().map(|k| sk.constraints[*k].id.clone()).collect();
+                    assert_eq!(by, vec![angle.clone()], "{n}: the explanation names what the solve found");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// [`same_as_kept_in`], comparing what is redundant only where the solve that keeps the members
 /// checks it (its group within `MAX_REDUNDANCY_VARS`).
 fn same_as_kept_in_where_checked(sk: &Sketch) -> (Sketch, SolveReport) {
-    let mut out = sk.clone();
-    let rep = seeded(false, || solve(&mut out));
-    let mut kept = sk.clone();
-    let whole = crate::solver::carried_switch::without(|| seeded(false, || solve(&mut kept)));
+    let ((out, rep), (kept, whole)) = std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut out = sk.clone();
+            let rep = seeded(false, || solve(&mut out));
+            (out, rep)
+        });
+        let h2 = s.spawn(|| {
+            let mut kept = sk.clone();
+            let whole = crate::solver::carried_switch::without(|| seeded(false, || solve(&mut kept)));
+            (kept, whole)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
     assert_eq!((rep.status, rep.dof, &rep.point_determined), (whole.status, whole.dof, &whole.point_determined), "{rep:?}");
     let checked = !crate::solver::kept_in_skips_checks(sk, &Hold::default());
     if checked {

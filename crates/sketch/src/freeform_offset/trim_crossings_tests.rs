@@ -155,18 +155,44 @@ fn sweep_matches_the_full_scan_on_random_offsets() {
 /// zero-length segments, collinear runs.
 #[test]
 fn sweep_matches_the_full_scan_on_touching_and_degenerate_samples() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let raw = spline_raw(&[(0.0, 0.0), (10.0, 5.0), (20.0, -5.0), (30.0, 0.0)], false, 1.0).unwrap();
     let mut state = 0x2545_F491_4F6C_DD1D_u64;
-    for case in 0..300 {
-        let n = 2 + (rng(&mut state) % 120) as usize;
-        let side = 1 + rng(&mut state) % 8;
-        let us = linspace(&raw, n);
-        let pts: Vec<Vec2> = (0..n).map(|_| Vec2::new((rng(&mut state) % side) as f64, (rng(&mut state) % side) as f64)).collect();
-        let _ = parity(&raw, &us, &pts);
-        // Pairs of boxes whose edges meet exactly, on a staircase.
-        let stairs: Vec<Vec2> = (0..n).map(|i| Vec2::new((i / 8 * 8 + case % 3) as f64, (i % 8) as f64)).collect();
-        let _ = parity(&raw, &us, &stairs);
-    }
+    let cases: Vec<(Vec<f64>, Vec<Vec2>, Vec<Vec2>)> = (0..300)
+        .map(|case| {
+            let n = 2 + (rng(&mut state) % 120) as usize;
+            let side = 1 + rng(&mut state) % 8;
+            let us = linspace(&raw, n);
+            let pts: Vec<Vec2> = (0..n).map(|_| Vec2::new((rng(&mut state) % side) as f64, (rng(&mut state) % side) as f64)).collect();
+            // Pairs of boxes whose edges meet exactly, on a staircase.
+            let stairs: Vec<Vec2> = (0..n).map(|i| Vec2::new((i / 8 * 8 + case % 3) as f64, (i % 8) as f64)).collect();
+            (us, pts, stairs)
+        })
+        .collect();
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(cases.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let raw = &raw;
+            let cases = &cases;
+            handles.push(scope.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= cases.len() {
+                        break;
+                    }
+                    let (us, pts, stairs) = &cases[i];
+                    let _ = parity(raw, us, pts);
+                    let _ = parity(raw, us, stairs);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -235,6 +261,7 @@ fn closed(mut coords: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
 /// crossing budget, also past the pair budget, where both would fail.
 #[test]
 fn the_crossing_and_work_budgets_keep_their_precedence() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let mut state = 0x0123_4567_89AB_CDEF_u64;
     // Fit points, closed, distance, and whether the source must make an offset (a star must).
     let mut sources: Vec<(Vec<(f64, f64)>, bool, f64, bool)> = (0..30)
@@ -245,30 +272,63 @@ fn the_crossing_and_work_budgets_keep_their_precedence() {
         })
         .collect();
     sources.extend([(closed(star(149, 9)), true, 1.0, true), (closed(star(211, 15)), true, -1.0, true)]);
-    // Ok, crossing budget, pair budget, and crossing budget where the pair budget is exceeded too.
-    let mut outcomes = [0usize; 4];
+    let mut raws = Vec::new();
     for (coords, periodic, distance, required) in &sources {
-        let raw = match spline_raw(coords, *periodic, *distance) {
-            Ok(raw) => raw,
+        match spline_raw(coords, *periodic, *distance) {
+            Ok(raw) => raws.push(raw),
             Err(error) => {
                 assert!(!required, "{} fit points: {error:?}", coords.len());
-                continue;
             }
-        };
-        for boxes in [200, 1000, 2000, 2827, 2828, 3000, 4096] {
-            let us = linspace(&raw, boxes * 8 + 1);
-            let pts = samples_of(&raw, &us);
-            let (outcome, ..) = parity(&raw, &us, &pts);
-            match outcome {
-                Ok(_) => outcomes[0] += 1,
-                Err(message) if message.contains("too many times") => {
-                    outcomes[1] += 1;
-                    if boxes * (boxes + 1) / 2 > MAX_PAIR_WORK {
-                        outcomes[3] += 1;
+        }
+    }
+    let box_counts = [4096_usize, 3000, 2828, 2827, 2000, 1000, 200];
+    let mut jobs: Vec<(usize, usize)> = Vec::with_capacity(raws.len() * box_counts.len());
+    for boxes in box_counts {
+        for raw_idx in 0..raws.len() {
+            jobs.push((raw_idx, boxes));
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(jobs.len().max(1));
+    let partials: Vec<[usize; 4]> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next = &next;
+            let raws = &raws;
+            let jobs = &jobs;
+            handles.push(scope.spawn(move || {
+                let mut local = [0usize; 4];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    let (raw_idx, boxes) = jobs[i];
+                    let raw = &raws[raw_idx];
+                    let us = linspace(raw, boxes * 8 + 1);
+                    let pts = samples_of(raw, &us);
+                    let (outcome, ..) = parity(raw, &us, &pts);
+                    match outcome {
+                        Ok(_) => local[0] += 1,
+                        Err(message) if message.contains("too many times") => {
+                            local[1] += 1;
+                            if boxes * (boxes + 1) / 2 > MAX_PAIR_WORK {
+                                local[3] += 1;
+                            }
+                        }
+                        Err(_) => local[2] += 1,
                     }
                 }
-                Err(_) => outcomes[2] += 1,
-            }
+                local
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    // Ok, crossing budget, pair budget, and crossing budget where the pair budget is exceeded too.
+    let mut outcomes = [0usize; 4];
+    for p in partials {
+        for k in 0..4 {
+            outcomes[k] += p[k];
         }
     }
     eprintln!("ok / crossings budget / pairs budget / crossings past the pair budget: {outcomes:?}");
@@ -284,18 +344,44 @@ fn the_crossing_and_work_budgets_keep_their_precedence() {
 #[test]
 fn boxes_that_all_overlap_past_the_budget_fail_as_before() {
     let raw = spline_raw(&[(0.0, 0.0), (10.0, 5.0), (20.0, -5.0), (30.0, 0.0)], false, 1.0).unwrap();
-    for (boxes, fails) in [(2827, false), (5120, true)] {
-        let n = boxes * 8 + 1;
-        let us = linspace(&raw, n);
-        // A zigzag along one line: every box is [0, 10] x [0, 0], and collinear segments never cross.
-        let pts: Vec<Vec2> = (0..n).map(|i| Vec2::new((i % 2) as f64 * 10.0, 0.0)).collect();
-        let (outcome, old, new) = parity(&raw, &us, &pts);
-        assert_eq!(outcome.is_err(), fails, "{boxes} boxes");
-        if fails {
-            assert!(outcome.is_err_and(|message| message.contains("work limit")), "{boxes} boxes");
+    let cases = [(2827_usize, false), (5120, true)];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .iter()
+            .map(|&(boxes, fails)| {
+                let raw = &raw;
+                scope.spawn(move || {
+                    let n = boxes * 8 + 1;
+                    let us = linspace(raw, n);
+                    // A zigzag along one line: every box is [0, 10] x [0, 0], and collinear segments never cross.
+                    let pts: Vec<Vec2> = (0..n).map(|i| Vec2::new((i % 2) as f64 * 10.0, 0.0)).collect();
+                    let ((old, old_tests), (new, new_tests)) = std::thread::scope(|inner| {
+                        let h_old = inner.spawn(|| {
+                            OLD_BOX_TESTS.with(|c| c.set(0));
+                            let res = key(&old_crossings(raw, &us, &pts));
+                            (res, OLD_BOX_TESTS.with(|c| c.get()))
+                        });
+                        BOX_TESTS.with(|c| c.set(0));
+                        let new_res = key(&crossings(raw, &us, &pts));
+                        let new_tests = BOX_TESTS.with(|c| c.get());
+                        (h_old.join().unwrap(), (new_res, new_tests))
+                    });
+                    assert_eq!(old, new, "{} samples", pts.len());
+                    assert_eq!(old.is_err(), fails, "{boxes} boxes");
+                    if fails {
+                        assert!(old.is_err_and(|message| message.contains("work limit")), "{boxes} boxes");
+                    }
+                    assert!(
+                        new_tests <= MAX_PAIR_WORK && new_tests <= old_tests,
+                        "{boxes} boxes: {old_tests} box pairs tested before, {new_tests} after"
+                    );
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert!(new <= MAX_PAIR_WORK && new <= old, "{boxes} boxes: {old} box pairs tested before, {new} after");
-    }
+    });
 }
 
 #[test]

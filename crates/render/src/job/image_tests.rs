@@ -268,16 +268,21 @@ fn admission_rejects_projected_pixel_work_before_starting_a_job() {
     mesh.triangles = vec![[0, 1, 2]; 1024];
     mesh.tri_face = vec![0; 1024];
     let scene = scene(vec![body]);
-    let request = ImageRequest { width: 512, height: 512, ..request() };
-    let error = admit(&scene, &request).expect_err("preflight must reject the same pixel-work limit as the rasterizer");
-    assert_eq!(error.code, ErrorCode::LimitExceeded);
-    assert!(error.message.contains("pixel tests"));
-    let request = ImageRequest { width: 64, height: 64, ..request };
-    let admission = admit(&scene, &request).unwrap();
-    assert!(admission.projected_pixel_tests.unwrap() > 0);
-    assert!(admission.projected_pixel_tests.unwrap() <= MAX_PIXEL_TESTS);
-    let png = finish(ImageTask::new(scene, request, CancelToken::default()).unwrap());
-    assert_eq!(image::load_from_memory(&png).unwrap().width(), 64);
+    let big_req = ImageRequest { width: 512, height: 512, ..request() };
+    let small_req = ImageRequest { width: 64, height: 64, ..big_req.clone() };
+    std::thread::scope(|scope| {
+        let h_reject = scope.spawn(|| {
+            let error = admit(&scene, &big_req).expect_err("preflight must reject the same pixel-work limit as the rasterizer");
+            assert_eq!(error.code, ErrorCode::LimitExceeded);
+            assert!(error.message.contains("pixel tests"));
+        });
+        let admission = admit(&scene, &small_req).unwrap();
+        assert!(admission.projected_pixel_tests.unwrap() > 0);
+        assert!(admission.projected_pixel_tests.unwrap() <= MAX_PIXEL_TESTS);
+        let png = finish(ImageTask::new(scene.clone(), small_req, CancelToken::default()).unwrap());
+        assert_eq!(image::load_from_memory(&png).unwrap().width(), 64);
+        h_reject.join().unwrap();
+    });
 }
 
 #[test]
@@ -675,11 +680,6 @@ fn a_picture_is_admitted_under_its_own_pixel_work_cap() {
         roles: Vec::new(),
         background: None,
     };
-    assert!(admit_picture(&big(20_000), &small).unwrap().projected_pixel_tests.unwrap() > MAX_PIXEL_TESTS, "over a product image's cap");
-    // The raster holds it to the same figure: it prepares all of that and starts to paint.
-    let mut task = PictureTask::new(big(20_000), small.clone(), CancelToken::default()).unwrap();
-    while !matches!(task.step(16_384).unwrap(), PicturePoll::Pending(p) if matches!(p.phase, Phase::Running)) {}
-
     let sheet = OrthoFrame { shift: Vec2::new(594.0, 420.0), ..frame };
     let a0_grid = PixelGrid::new(0.0, 0.0, 1189.0, 841.0, 1200.0).unwrap();
     let a0 = PictureRequest {
@@ -687,31 +687,51 @@ fn a_picture_is_admitted_under_its_own_pixel_work_cap() {
         tiles: tiles(a0_grid.width, a0_grid.height, 28, 20),
         ..small.clone()
     };
-    // A larger picture gets no more: the figure bounds the time, whatever the sheet.
-    let error = admit_picture(&big(100), &a0).unwrap_err();
-    assert_eq!(error.code, ErrorCode::LimitExceeded);
-    assert!(error.message.contains("250000000 pixel tests"), "{}", error.message);
-    // A small part of that picture counts only what it draws.
     let part = PictureRequest { tiles: vec![PixelWindow { x0: 28_000, y0: 19_000, x1: 28_064, y1: 19_064 }], ..a0.clone() };
-    assert!(admit_picture(&big(100), &part).unwrap().projected_pixel_tests.unwrap() <= 100 * 12 * 64 * 64);
-    // Each tile looks at every triangle again, so tiles times triangles is held to its own cap, by name, at its edge.
-    // The triangles lie away from the corner tile, so they cost it no pixel tests: 2^28 tests of one unit each would
-    // be over the 250 M pixel cap and refused on that count instead.
     let mut many = one_triangle([[50.5, 25.5], [51.5, 25.5], [50.5, 26.5]]);
     let mesh = Arc::make_mut(&mut many.meshes[0].mesh);
     (mesh.triangles, mesh.tri_face) = (mesh.triangles.repeat(1 << 14), mesh.tri_face.repeat(1 << 14));
     let corner = PixelWindow { x0: 0, y0: 0, x1: 1, y1: 1 };
-    // 2^14 tiles of 2^14 triangles is the cap exactly.
-    assert!(admit_picture(&many, &PictureRequest { tiles: vec![corner; 1 << 14], ..small.clone() }).is_ok());
-    let error = admit_picture(&many, &PictureRequest { tiles: vec![corner; (1 << 14) + 1], ..small.clone() }).unwrap_err();
-    assert_eq!(error.code, ErrorCode::LimitExceeded);
-    assert!(error.message.contains(&format!("{MAX_PICTURE_TILE_VISITS} tile visits")), "{}", error.message);
 
-    let mut unseen = block("Unseen", [100; 3], Vec3::ZERO, Vec3::new(10.0, 2.0, 5.0));
-    unseen.opacity = 0.0;
-    let count = |request: &PictureRequest| admit_picture(&scene(vec![unseen.clone()]), request).unwrap().projected_pixel_tests.unwrap();
-    assert_eq!(count(&small), 0, "a painted body nothing can see draws nothing");
-    assert!(count(&PictureRequest { roles: vec![BodyRole::DepthOnly], ..small.clone() }) > 0, "a depth-only one hides what is behind it");
+    std::thread::scope(|scope| {
+        let h_big20k = scope.spawn(|| {
+            let big_20k = big(20_000);
+            assert!(admit_picture(&big_20k, &small).unwrap().projected_pixel_tests.unwrap() > MAX_PIXEL_TESTS, "over a product image's cap");
+            // The raster holds it to the same figure: it prepares all of that and starts to paint.
+            let mut task = PictureTask::new(big_20k, small.clone(), CancelToken::default()).unwrap();
+            while !matches!(task.step(16_384).unwrap(), PicturePoll::Pending(p) if matches!(p.phase, Phase::Running)) {}
+        });
+        let h_a0 = scope.spawn(|| {
+            let big_100 = big(100);
+            // A larger picture gets no more: the figure bounds the time, whatever the sheet.
+            let error = admit_picture(&big_100, &a0).unwrap_err();
+            assert_eq!(error.code, ErrorCode::LimitExceeded);
+            assert!(error.message.contains("250000000 pixel tests"), "{}", error.message);
+            // A small part of that picture counts only what it draws.
+            assert!(admit_picture(&big_100, &part).unwrap().projected_pixel_tests.unwrap() <= 100 * 12 * 64 * 64);
+        });
+        let h_many_ok = scope.spawn(|| {
+            // 2^14 tiles of 2^14 triangles is the cap exactly.
+            assert!(admit_picture(&many, &PictureRequest { tiles: vec![corner; 1 << 14], ..small.clone() }).is_ok());
+        });
+        let h_many_err = scope.spawn(|| {
+            let error = admit_picture(&many, &PictureRequest { tiles: vec![corner; (1 << 14) + 1], ..small.clone() }).unwrap_err();
+            assert_eq!(error.code, ErrorCode::LimitExceeded);
+            assert!(error.message.contains(&format!("{MAX_PICTURE_TILE_VISITS} tile visits")), "{}", error.message);
+        });
+
+        let mut unseen = block("Unseen", [100; 3], Vec3::ZERO, Vec3::new(10.0, 2.0, 5.0));
+        unseen.opacity = 0.0;
+        let unseen_scene = scene(vec![unseen]);
+        let count = |request: &PictureRequest| admit_picture(&unseen_scene, request).unwrap().projected_pixel_tests.unwrap();
+        assert_eq!(count(&small), 0, "a painted body nothing can see draws nothing");
+        assert!(count(&PictureRequest { roles: vec![BodyRole::DepthOnly], ..small.clone() }) > 0, "a depth-only one hides what is behind it");
+
+        h_big20k.join().unwrap();
+        h_a0.join().unwrap();
+        h_many_ok.join().unwrap();
+        h_many_err.join().unwrap();
+    });
 }
 
 /// One triangle at paper `corners`, in [`front_view`].

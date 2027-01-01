@@ -23,22 +23,25 @@ fn bezier(points: &[Vec2]) -> Seg2 {
 /// nearest (where the curve crosses itself, another branch's sample may be the nearest), found by
 /// thirds. `closest_param` starts from 64 samples even in parameter, which miss where a lopsided
 /// conic (a weight near 0, or far above 1) spends little of its parameter.
-fn distance(seg: &Seg2, q: Vec2, enough: f64) -> f64 {
+fn distance(seg: &Seg2, q: Vec2, enough: f64, cache: &mut Option<Vec<f64>>) -> f64 {
     let d = |t: f64| seg.point_at(t).dist(q);
     let near = d(seg.closest_param(q));
     if near <= enough {
         return near;
     }
-    let (mut samples, mut todo) = (vec![1.0], vec![(0.0, 1.0)]);
-    while let Some((t0, t1)) = todo.pop() {
-        let mid = (t0 + t1) / 2.0;
-        if seg.point_at(t0).dist(seg.point_at(t1)) > 0.1 && t1 - t0 > 1e-12 {
-            todo.extend([(mid, t1), (t0, mid)]);
-        } else {
-            samples.push(t0);
+    let samples = cache.get_or_insert_with(|| {
+        let (mut samples, mut todo) = (vec![1.0], vec![(0.0, 1.0)]);
+        while let Some((t0, t1)) = todo.pop() {
+            let mid = (t0 + t1) / 2.0;
+            if seg.point_at(t0).dist(seg.point_at(t1)) > 0.1 && t1 - t0 > 1e-12 {
+                todo.extend([(mid, t1), (t0, mid)]);
+            } else {
+                samples.push(t0);
+            }
         }
-    }
-    samples.sort_by(f64::total_cmp);
+        samples.sort_by(f64::total_cmp);
+        samples
+    });
     let nearest = samples.iter().map(|t| d(*t)).fold(f64::INFINITY, f64::min);
     let refined = (0..samples.len()).filter(|k| d(samples[*k]) <= nearest + 0.1).map(|k| {
         let (mut lo, mut hi) = (samples[k.saturating_sub(1)], samples[(k + 1).min(samples.len() - 1)]);
@@ -58,21 +61,26 @@ fn distance(seg: &Seg2, q: Vec2, enough: f64) -> f64 {
 /// The pieces join end to start from the curve's start to its end, and points along each, `samples`
 /// to a piece, are within the bound reported of the curve (a little over, for where the closest point
 /// is found), which is within `error`.
-fn within_by(seg: &Seg2, error: f64, samples: u32) {
-    let (pieces, bound) = cubic_pieces(seg, error).unwrap();
+fn within_pieces(seg: &Seg2, pieces: &[Seg2], bound: f64, error: f64, samples: u32) {
     assert!(bound <= error, "{seg:?}: bound {bound} over {error}");
     assert_eq!(pieces.first().unwrap().start(), seg.start());
     assert_eq!(pieces.last().unwrap().end(), seg.end());
     for pair in pieces.windows(2) {
         assert_eq!(pair[0].end(), pair[1].start());
     }
-    for piece in &pieces {
+    let mut cache = None;
+    for piece in pieces {
         assert!(matches!(piece, Seg2::Cubic { .. }));
         for i in 0..=samples {
-            let off = distance(seg, piece.point_at(f64::from(i) / f64::from(samples)), bound);
+            let off = distance(seg, piece.point_at(f64::from(i) / f64::from(samples)), bound, &mut cache);
             assert!(off <= bound * 1.001 + 1e-9, "{seg:?}: {off} from the curve, bound {bound}, asked {error}");
         }
     }
+}
+
+fn within_by(seg: &Seg2, error: f64, samples: u32) {
+    let (pieces, bound) = cubic_pieces(seg, error).unwrap();
+    within_pieces(seg, &pieces, bound, error, samples);
 }
 
 /// A parabola raised to a cubic is exact: one piece, bound 0 to rounding.
@@ -111,13 +119,30 @@ fn a_circular_conic_keeps_within_the_error_of_the_circle() {
 /// degree-4 curve that is a cubic raised, which is one piece.
 #[test]
 fn conics_and_higher_beziers_keep_within_the_error() {
-    for w in [1e-6, 0.1, 0.5, 0.9, 1.5, 2.0, 10.0, 1e3] {
-        within(&Seg2::Conic { a: p(0.0, 0.0), apex: p(30.0, 40.0), b: p(60.0, -5.0), w }, 1e-4);
-    }
+    let mut segs: Vec<Seg2> = [1e-6, 0.1, 0.5, 0.9, 1.5, 2.0, 10.0, 1e3]
+        .into_iter()
+        .map(|w| Seg2::Conic { a: p(0.0, 0.0), apex: p(30.0, 40.0), b: p(60.0, -5.0), w })
+        .collect();
     let wavy: Vec<Vec2> = (0..10).map(|i| p(f64::from(i) * 10.0, if i % 2 == 0 { 0.0 } else { 25.0 })).collect();
     for degree in 4..=9 {
-        within(&bezier(&wavy[..=degree]), 1e-4);
+        segs.push(bezier(&wavy[..=degree]));
     }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(segs.len()).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    while let Some(seg) = segs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        within(seg, 1e-4);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
     // The cubic (0,0) (10,30) (30,30) (40,0) raised to degree 4.
     let raised = bezier(&[p(0.0, 0.0), p(7.5, 22.5), p(20.0, 30.0), p(32.5, 22.5), p(40.0, 0.0)]);
     let (pieces, bound) = cubic_pieces(&raised, 1e-9).unwrap();
@@ -182,20 +207,38 @@ fn fuzz_random_curves_keep_within_the_error() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
-    for case in 0..120 {
-        let mut point = || p(next() * 400.0, next() * 300.0);
-        let seg = if case % 2 == 0 {
-            let (a, apex, b) = (point(), point(), point());
-            Seg2::Conic { a, apex, b, w: 10f64.det_powf(next() * 6.0 - 3.0) }
-        } else {
-            let degree = 4 + (case / 2) % 6;
-            bezier(&(0..=degree).map(|_| point()).collect::<Vec<_>>())
-        };
-        match cubic_pieces(&seg, 1e-3) {
-            Ok(_) => {
-                within_by(&seg, 1e-3, 8);
-            }
-            Err(e) => assert!(e.0.contains("4096"), "{case}: {e}"),
+    let cases: Vec<(usize, Seg2)> = (0..120)
+        .map(|case| {
+            let mut point = || p(next() * 400.0, next() * 300.0);
+            let seg = if case % 2 == 0 {
+                let (a, apex, b) = (point(), point(), point());
+                Seg2::Conic { a, apex, b, w: 10f64.det_powf(next() * 6.0 - 3.0) }
+            } else {
+                let degree = 4 + (case / 2) % 6;
+                bezier(&(0..=degree).map(|_| point()).collect::<Vec<_>>())
+            };
+            (case, seg)
+        })
+        .collect();
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    while let Some(&(case, ref seg)) = cases.get(idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        match cubic_pieces(seg, 1e-3) {
+                            Ok((pieces, bound)) => {
+                                within_pieces(seg, &pieces, bound, 1e-3, 8);
+                            }
+                            Err(e) => assert!(e.0.contains("4096"), "{case}: {e}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }

@@ -300,10 +300,41 @@ mod tests {
             let at = cad_values::Vec3::new;
             Plane { origin: Plane::XY.origin, x: at(c, s, 0.0), y: at(-s * flat, c * flat, up) }
         };
-        for turn in [0.0, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0] {
-            for tilt in [0.0, 30.0, 54.735_610_317_245_35, 90.0] {
-                assert_eq!(bodies(&cut, 3.0, &turned(turn, tilt)).unwrap(), Some(1), "turned {turn}, leaning {tilt}");
+        let turns = [0.0_f64, 15.0, 30.0, 45.0, 60.0, 75.0, 90.0, 135.0];
+        let tilts = [0.0_f64, 30.0, 54.735_610_317_245_35, 90.0];
+        let mut angles = Vec::with_capacity(turns.len() * tilts.len());
+        for turn in turns {
+            for tilt in tilts {
+                angles.push((turn, tilt));
             }
         }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism().map_or(1, |w| w.get()).min(angles.len());
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next = &next;
+                let angles = &angles;
+                let cut = &cut;
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(16 * 1024 * 1024)
+                        .spawn_scoped(scope, move || {
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= angles.len() {
+                                    break;
+                                }
+                                let (turn, tilt) = angles[i];
+                                assert_eq!(bodies(cut, 3.0, &turned(turn, tilt)).unwrap(), Some(1), "turned {turn}, leaning {tilt}");
+                            }
+                        })
+                        .unwrap(),
+                );
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
     }
 }

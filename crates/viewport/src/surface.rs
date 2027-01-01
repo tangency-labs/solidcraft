@@ -430,40 +430,71 @@ mod tests {
 
     #[test]
     fn compensated_rough_metal_white_furnace_is_reciprocal_and_nearly_lossless() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let white = Vec3::new(1.0, 1.0, 1.0);
+        const MU: usize = 256;
+        const AZIMUTH: usize = 512;
+        let grid_mu: Vec<(f64, f64)> = (0..MU)
+            .map(|i| {
+                let mu = (i as f64 + 0.5) / MU as f64;
+                (mu, (1.0 - mu * mu).sqrt())
+            })
+            .collect();
+        let grid_phi: Vec<(f64, f64)> = (0..AZIMUTH)
+            .map(|j| {
+                let phi = 2.0 * PI * (j as f64 + 0.5) / AZIMUTH as f64;
+                (phi.cos(), phi.sin())
+            })
+            .collect();
+        let mut cases = Vec::with_capacity(16);
         for roughness in [0.45, 0.6, 0.8, 1.0] {
-            let legacy = OpaqueSurface::new(white, 1.0, roughness, 1.5).unwrap();
-            let compensated = legacy.with_metal_energy_compensation(true);
             for mu_view in [0.03_f64, 0.18, 0.5, 1.0] {
-                let view = Vec3::new((1.0 - mu_view * mu_view).sqrt(), 0.0, mu_view);
-                let light = Vec3::new(0.0, 0.6, 0.8);
-                let f = compensated.brdf(Vec3::Z, view, light).unwrap();
-                assert!((f - compensated.brdf(Vec3::Z, light, view).unwrap()).len() < 1e-12);
-                // Independent uniform midpoint quadrature of the complete BRDF.
-                // The fit integrates azimuth analytically and uses Gauss–Legendre nodes.
-                let (mut uncorrected, mut corrected) = (0.0, 0.0);
-                const MU: usize = 256;
-                const AZIMUTH: usize = 512;
-                for i in 0..MU {
-                    let mu = (i as f64 + 0.5) / MU as f64;
-                    let radius = (1.0 - mu * mu).sqrt();
-                    for j in 0..AZIMUTH {
-                        let phi = 2.0 * PI * (j as f64 + 0.5) / AZIMUTH as f64;
-                        let l = Vec3::new(radius * phi.cos(), radius * phi.sin(), mu);
-                        uncorrected += legacy.brdf(Vec3::Z, view, l).unwrap().x * mu;
-                        corrected += compensated.brdf(Vec3::Z, view, l).unwrap().x * mu;
-                    }
-                }
-                let measure = 2.0 * PI / (MU * AZIMUTH) as f64;
-                let legacy_energy = uncorrected * measure;
-                let energy = corrected * measure;
-                assert!((0.989..=1.001).contains(&energy), "roughness {roughness}, view {mu_view}: {energy}");
-                assert!(energy > legacy_energy);
-                if roughness == 1.0 && mu_view == 1.0 {
-                    assert!((legacy_energy - (1.0 - 2.0_f64.ln())).abs() < 1e-6);
-                }
+                cases.push((roughness, mu_view));
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let cases = &cases;
+                let grid_mu = &grid_mu;
+                let grid_phi = &grid_phi;
+                let next = &next;
+                scope.spawn(move || {
+                    let measure = 2.0 * PI / (MU * AZIMUTH) as f64;
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(roughness, mu_view)) = cases.get(idx) else {
+                            break;
+                        };
+                        let legacy = OpaqueSurface::new(white, 1.0, roughness, 1.5).unwrap();
+                        let compensated = legacy.with_metal_energy_compensation(true);
+                        let view = Vec3::new((1.0 - mu_view * mu_view).sqrt(), 0.0, mu_view);
+                        let light = Vec3::new(0.0, 0.6, 0.8);
+                        let f = compensated.brdf(Vec3::Z, view, light).unwrap();
+                        assert!((f - compensated.brdf(Vec3::Z, light, view).unwrap()).len() < 1e-12);
+                        // Independent uniform midpoint quadrature of the complete BRDF.
+                        // The fit integrates azimuth analytically and uses Gauss–Legendre nodes.
+                        let (mut uncorrected, mut corrected) = (0.0, 0.0);
+                        for &(mu, radius) in grid_mu {
+                            for &(cos_phi, sin_phi) in grid_phi {
+                                let l = Vec3::new(radius * cos_phi, radius * sin_phi, mu);
+                                uncorrected += legacy.brdf(Vec3::Z, view, l).unwrap().x * mu;
+                                corrected += compensated.brdf(Vec3::Z, view, l).unwrap().x * mu;
+                            }
+                        }
+                        let legacy_energy = uncorrected * measure;
+                        let energy = corrected * measure;
+                        assert!((0.989..=1.001).contains(&energy), "roughness {roughness}, view {mu_view}: {energy}");
+                        assert!(energy > legacy_energy);
+                        if roughness == 1.0 && mu_view == 1.0 {
+                            assert!((legacy_energy - (1.0 - 2.0_f64.ln())).abs() < 1e-6);
+                        }
+                    }
+                });
+            }
+        });
         let copper = surface(1.0, 1.0, 1.5);
         let gain =
             copper.with_metal_energy_compensation(true).brdf(Vec3::Z, Vec3::Z, Vec3::Z).unwrap() - copper.brdf(Vec3::Z, Vec3::Z, Vec3::Z).unwrap();
@@ -475,32 +506,64 @@ mod tests {
 
     #[test]
     fn deterministic_hemisphere_reflectance_does_not_create_energy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         // Midpoint quadrature of f * cos(theta) d(omega), not a universal proof.
         // Roughness >= .25 resolves the lobe on this grid; narrower lobes are not
         // certified by this quadrature. Analytic and finite-input tests are separate.
         const MU: usize = 256;
         const PHI: usize = 256;
+        let grid_mu: Vec<(f64, f64)> = (0..MU)
+            .map(|i| {
+                let mu = (i as f64 + 0.5) / MU as f64;
+                (mu, (1.0 - mu * mu).sqrt())
+            })
+            .collect();
+        let grid_phi: Vec<(f64, f64)> = (0..PHI)
+            .map(|j| {
+                let phi = 2.0 * PI * (j as f64 + 0.5) / PHI as f64;
+                (phi.cos(), phi.sin())
+            })
+            .collect();
+        let mut cases = Vec::with_capacity(54);
         for metallic in [0.0, 0.5, 1.0] {
             for roughness in [0.25, 0.5, 1.0] {
                 for ior in [1.0, 1.5, 3.0] {
                     for cosine in [0.2_f64, 1.0] {
-                        let s = OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, roughness, ior).unwrap();
-                        let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-                        let mut energy = Vec3::ZERO;
-                        for i in 0..MU {
-                            let mu = (i as f64 + 0.5) / MU as f64;
-                            let radius = (1.0 - mu * mu).sqrt();
-                            for j in 0..PHI {
-                                let phi = 2.0 * PI * (j as f64 + 0.5) / PHI as f64;
-                                energy += s.brdf(Vec3::Z, v, Vec3::new(radius * phi.cos(), radius * phi.sin(), mu)).unwrap() * mu;
-                            }
-                        }
-                        energy = energy * (2.0 * PI / (MU * PHI) as f64);
-                        assert!(energy.is_finite() && energy.x <= 1.025, "m={metallic}, r={roughness}, ior={ior}, nv={cosine}: {energy:?}");
+                        cases.push((metallic, roughness, ior, cosine));
                     }
                 }
             }
         }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let cases = &cases;
+                let grid_mu = &grid_mu;
+                let grid_phi = &grid_phi;
+                let next = &next;
+                scope.spawn(move || {
+                    let scale = 2.0 * PI / (MU * PHI) as f64;
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(metallic, roughness, ior, cosine)) = cases.get(idx) else {
+                            break;
+                        };
+                        let s = OpaqueSurface::new(Vec3::new(1.0, 1.0, 1.0), metallic, roughness, ior).unwrap();
+                        let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                        let mut energy = Vec3::ZERO;
+                        for &(mu, radius) in grid_mu {
+                            for &(cos_phi, sin_phi) in grid_phi {
+                                energy += s.brdf(Vec3::Z, v, Vec3::new(radius * cos_phi, radius * sin_phi, mu)).unwrap() * mu;
+                            }
+                        }
+                        energy = energy * scale;
+                        assert!(energy.is_finite() && energy.x <= 1.025, "m={metallic}, r={roughness}, ior={ior}, nv={cosine}: {energy:?}");
+                    }
+                });
+            }
+        });
     }
 
     #[test]

@@ -502,13 +502,34 @@ fn tally(family: Family, lo: f64, hi: f64, on: bool) -> (usize, usize) {
 }
 
 fn table(on: bool) -> Vec<(&'static str, f64, f64, usize, usize)> {
-    let mut out = Vec::new();
-    for (name, family) in families() {
-        for (lo, hi) in [(0.8, 1.25), (0.5, 2.0), (0.3, 3.0)] {
-            let (failed, broke) = tally(family, lo, hi, on);
-            eprintln!("seed {} {name:<24} {lo}–{hi}×: {failed} failed, {broke}/{EDITS} lost a side", if on { "on " } else { "off" });
-            out.push((name, lo, hi, failed, broke));
+    let jobs: Vec<(&'static str, Family, f64, f64)> = families()
+        .into_iter()
+        .flat_map(|(name, family)| [(0.8, 1.25), (0.5, 2.0), (0.3, 3.0)].into_iter().map(move |(lo, hi)| (name, family, lo, hi)))
+        .collect();
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<(&'static str, f64, f64, usize, usize)>>> = (0..jobs.len()).map(|_| std::sync::Mutex::new(None)).collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(jobs.len()).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (idx_ref, jobs_ref, slots_ref) = (&idx, &jobs, &slots);
+                s.spawn(move || {
+                    loop {
+                        let i = idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(name, family, lo, hi)) = jobs_ref.get(i) else { break };
+                        let (failed, broke) = tally(family, lo, hi, on);
+                        *slots_ref[i].lock().unwrap() = Some((name, lo, hi, failed, broke));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
+    });
+    let out: Vec<_> = slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect();
+    for &(name, lo, hi, failed, broke) in &out {
+        eprintln!("seed {} {name:<24} {lo}–{hi}×: {failed} failed, {broke}/{EDITS} lost a side", if on { "on " } else { "off" });
     }
     out
 }
@@ -547,12 +568,26 @@ fn solved_members_stay_put() {
 #[test]
 fn seed_differential_on_every_family() {
     let mut rnd = Lcg(5);
-    for (_, family) in families() {
-        for case in sample(&mut rnd, family, 0.5, 2.0, 15) {
-            let mut sk = edited(&case);
-            solve(&mut sk);
+    let cases: Vec<Sketch> =
+        families().into_iter().flat_map(|(_, family)| sample(&mut rnd, family, 0.5, 2.0, 15).into_iter().map(|c| edited(&c))).collect();
+    let idx = std::sync::atomic::AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 8);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let (idx_ref, cases_ref) = (&idx, &cases);
+                s.spawn(move || {
+                    while let Some(sk) = cases_ref.get(idx_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                        let mut sk = sk.clone();
+                        solve(&mut sk);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-    }
+    });
 }
 
 /// Every point of every family is placed by the seed (not left to LM), so edits solve in

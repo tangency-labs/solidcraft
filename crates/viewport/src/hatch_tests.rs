@@ -198,12 +198,33 @@ fn random_shapes(rng: &mut Rng, count: usize, span: f64) -> Vec<Vec<Seg>> {
 
 #[test]
 fn random_cuts_give_the_same_neighbours_and_hatches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-    for round in 0..300 {
-        let count = 1 + rng.below(14);
-        let shapes = random_shapes(&mut rng, count, [10.0, 1000.0, 1e6][round % 3]);
-        same(&shapes, if round % 2 == 0 { Vec3::Z } else { Vec3::new(1.0, 2.0, 3.0) });
-    }
+    let cases: Vec<(Vec<Vec<Seg>>, Vec3)> = (0..300)
+        .map(|round| {
+            let count = 1 + rng.below(14);
+            let shapes = random_shapes(&mut rng, count, [10.0, 1000.0, 1e6][round % 3]);
+            let normal = if round % 2 == 0 { Vec3::Z } else { Vec3::new(1.0, 2.0, 3.0) };
+            (shapes, normal)
+        })
+        .collect();
+
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((shapes, normal)) = cases.get(idx) else {
+                        break;
+                    };
+                    same(shapes, *normal);
+                }
+            });
+        }
+    });
 }
 
 #[test]

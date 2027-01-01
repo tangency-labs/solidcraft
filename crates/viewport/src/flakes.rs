@@ -435,74 +435,123 @@ mod tests {
     /// Each lobe is integrated with its own samples, as the path tracer draws them.
     #[test]
     fn a_flake_does_not_create_energy_and_its_density_matches_the_sampler() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         const COUNT: u32 = 1 << 14;
-        let mut maximum = 0.0_f64;
+        const GRID: u32 = 384;
+
+        let samples: Vec<(f64, f64, f64, f64, f64)> = (0..COUNT)
+            .map(|i| {
+                let x = (f64::from(i) + 0.5) / f64::from(COUNT);
+                let y = f64::from(i.reverse_bits()) / 4_294_967_296.0;
+                let phi = 2.0 * PI * y;
+                let rx = x.sqrt();
+                (x, y, rx * phi.cos(), rx * phi.sin(), (1.0 - x).sqrt())
+            })
+            .collect();
+        let grid_mu: Vec<(f64, f64)> = (0..GRID)
+            .map(|i| {
+                let mu = (f64::from(i) + 0.5) / f64::from(GRID);
+                (mu, (1.0 - mu * mu).sqrt())
+            })
+            .collect();
+        let grid_phi: Vec<(f64, f64)> = (0..GRID)
+            .map(|j| {
+                let phi = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(GRID);
+                (phi.cos(), phi.sin())
+            })
+            .collect();
+
+        let mut cases = Vec::with_capacity(3 * 3 * 2 * 4);
         for tilt in [0.0_f64, 0.3, MAX_FLAKE_TILT] {
             for turn in [0.0_f64, 2.0, 4.0] {
-                let m = Vec3::new(tilt.sin() * turn.cos(), tilt.sin() * turn.sin(), tilt.cos());
                 for weight in [0.0, 1.0] {
                     for cosine in [0.05_f64, 0.2, 0.6, 1.0] {
-                        let s = painted(m, 0.0).with_clear_coat(ClearCoat::new(weight, 0.3, 1.5).unwrap());
-                        let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
-                        let (mut energy, mut above) = (0.0, 0.0);
-                        for (component, probability) in lobe_probabilities(s).into_iter().enumerate() {
-                            // A lobe that is never chosen draws nothing.
-                            if probability == 0.0 {
-                                continue;
-                            }
-                            for i in 0..COUNT {
-                                let x = (f64::from(i) + 0.5) / f64::from(COUNT);
-                                let y = f64::from(i.reverse_bits()) / 4_294_967_296.0;
-                                // The base lobes turn with the flake; the coat keeps the surface normal.
-                                let about = if component == 2 { Vec3::Z } else { m };
-                                let roughness = 0.3_f64;
-                                if about.dot(v) <= 0.0 {
-                                    continue;
-                                }
-                                let l = if component == 0 {
-                                    let tangent =
-                                        unit_direction(if about.z.abs() < 0.9 { Vec3::Z.cross(about) } else { Vec3::X.cross(about) }).unwrap();
-                                    let phi = 2.0 * PI * y;
-                                    tangent * (x.sqrt() * phi.cos()) + about.cross(tangent) * (x.sqrt() * phi.sin()) + about * (1.0 - x).sqrt()
-                                } else {
-                                    let h = visible_normal(v, about, roughness * roughness, [x, y]).unwrap();
-                                    h * (2.0 * v.dot(h)) - v
-                                };
-                                if l.z <= 0.0 {
-                                    continue;
-                                }
-                                above += probability / f64::from(COUNT);
-                                let pdf = surface_pdf(s, Vec3::Z, v, l).unwrap();
-                                assert!(pdf > 0.0, "a drawn direction has no density: tilt {tilt}, component {component}");
-                                energy += probability * s.brdf(Vec3::Z, v, l).unwrap().x * l.z / pdf / f64::from(COUNT);
-                            }
-                        }
-                        maximum = maximum.max(energy);
-                        assert!(energy.is_finite() && energy <= 1.003, "tilt={tilt} turn={turn} coat={weight} nv={cosine}: {energy}");
-                        // The density integrates to the share of samples that land above the surface.
-                        // The grid resolves these lobes from a cosine of 0.2 up, as the coat's own test.
-                        if cosine < 0.2 {
-                            continue;
-                        }
-                        let mut integrated = 0.0;
-                        const GRID: u32 = 384;
-                        for i in 0..GRID {
-                            let mu = (f64::from(i) + 0.5) / f64::from(GRID);
-                            let r = (1.0 - mu * mu).sqrt();
-                            for j in 0..GRID {
-                                let phi = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(GRID);
-                                integrated += surface_pdf(s, Vec3::Z, v, Vec3::new(r * phi.cos(), r * phi.sin(), mu)).unwrap();
-                            }
-                        }
-                        integrated *= 2.0 * PI / f64::from(GRID * GRID);
-                        assert!(
-                            (above - integrated).abs() < 0.01,
-                            "tilt={tilt} turn={turn} coat={weight} nv={cosine}: drew {above}, density {integrated}"
-                        );
+                        cases.push((tilt, turn, weight, cosine));
                     }
                 }
             }
         }
+
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(cases.len().max(1));
+        let next = AtomicUsize::new(0);
+        let maximum = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let cases = &cases;
+                    let samples = &samples;
+                    let grid_mu = &grid_mu;
+                    let grid_phi = &grid_phi;
+                    let next = &next;
+                    scope.spawn(move || {
+                        let mut local_max = 0.0_f64;
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(tilt, turn, weight, cosine)) = cases.get(idx) else {
+                                break;
+                            };
+                            let m = Vec3::new(tilt.sin() * turn.cos(), tilt.sin() * turn.sin(), tilt.cos());
+                            let s = painted(m, 0.0).with_clear_coat(ClearCoat::new(weight, 0.3, 1.5).unwrap());
+                            let v = Vec3::new((1.0 - cosine * cosine).sqrt(), 0.0, cosine);
+                            let (mut energy, mut above) = (0.0, 0.0);
+                            for (component, probability) in lobe_probabilities(s).into_iter().enumerate() {
+                                // A lobe that is never chosen draws nothing.
+                                if probability == 0.0 {
+                                    continue;
+                                }
+                                // The base lobes turn with the flake; the coat keeps the surface normal.
+                                let about = if component == 2 { Vec3::Z } else { m };
+                                if about.dot(v) <= 0.0 {
+                                    continue;
+                                }
+                                let roughness = 0.3_f64;
+                                let tangent = if component == 0 {
+                                    unit_direction(if about.z.abs() < 0.9 { Vec3::Z.cross(about) } else { Vec3::X.cross(about) }).unwrap()
+                                } else {
+                                    Vec3::ZERO
+                                };
+                                let bitangent = if component == 0 { about.cross(tangent) } else { Vec3::ZERO };
+                                for &(x, y, dx, dy, dz) in samples {
+                                    let l = if component == 0 {
+                                        tangent * dx + bitangent * dy + about * dz
+                                    } else {
+                                        let h = visible_normal(v, about, roughness * roughness, [x, y]).unwrap();
+                                        h * (2.0 * v.dot(h)) - v
+                                    };
+                                    if l.z <= 0.0 {
+                                        continue;
+                                    }
+                                    above += probability / f64::from(COUNT);
+                                    let pdf = surface_pdf(s, Vec3::Z, v, l).unwrap();
+                                    assert!(pdf > 0.0, "a drawn direction has no density: tilt {tilt}, component {component}");
+                                    energy += probability * s.brdf(Vec3::Z, v, l).unwrap().x * l.z / pdf / f64::from(COUNT);
+                                }
+                            }
+                            local_max = local_max.max(energy);
+                            assert!(energy.is_finite() && energy <= 1.003, "tilt={tilt} turn={turn} coat={weight} nv={cosine}: {energy}");
+                            // The density integrates to the share of samples that land above the surface.
+                            // The grid resolves these lobes from a cosine of 0.2 up, as the coat's own test.
+                            if cosine < 0.2 {
+                                continue;
+                            }
+                            let mut integrated = 0.0;
+                            for &(mu, r) in grid_mu {
+                                for &(cos_phi, sin_phi) in grid_phi {
+                                    integrated += surface_pdf(s, Vec3::Z, v, Vec3::new(r * cos_phi, r * sin_phi, mu)).unwrap();
+                                }
+                            }
+                            integrated *= 2.0 * PI / f64::from(GRID * GRID);
+                            assert!(
+                                (above - integrated).abs() < 0.01,
+                                "tilt={tilt} turn={turn} coat={weight} nv={cosine}: drew {above}, density {integrated}"
+                            );
+                        }
+                        local_max
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).fold(0.0_f64, f64::max)
+        });
         eprintln!("maximum flake furnace reflectance: {maximum}");
     }
 }

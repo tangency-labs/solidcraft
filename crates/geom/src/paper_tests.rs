@@ -477,18 +477,39 @@ fn text_past_the_grids_pieces_is_refused() {
     };
     run.angle = 0.0;
     let fit = grid::MAX_GRID_PIECES / walked;
-    assert_eq!(on_grid(&run, fit, vec![]), Ok(1), "{fit} glyphs make {} pieces", fit * walked);
     // An open stroke of `n` lines is `n` pieces; a square fill, three (its closing side left).
     let lines = |n: usize| stroke((0..n).map(|i| line(p(i as f64 * 0.1, 5.0), p((i + 1) as f64 * 0.1, 5.0))).collect(), false, 0.35);
     let square = || fill(rectangle(p(1.0, 1.0), p(2.0, 2.0)), vec![]);
     let rest = grid::MAX_GRID_PIECES - fit * walked;
-    assert_eq!(on_grid(&run, fit, vec![lines(rest)]), Ok(2));
-    assert_eq!(on_grid(&run, fit, vec![lines(rest - 3), square()]), Ok(3));
-    for past in [vec![], vec![lines(rest + 1)], vec![lines(rest - 2), square()]] {
-        let glyphs = if past.is_empty() { fit + 1 } else { fit };
-        let e = on_grid(&run, glyphs, past).unwrap_err();
-        assert!(e.to_string().contains("on another sheet"), "{e}");
-    }
+    let cases = vec![
+        (fit, vec![], Some(1usize)),
+        (fit, vec![lines(rest)], Some(2)),
+        (fit, vec![lines(rest - 3), square()], Some(3)),
+        (fit + 1, vec![], None),
+        (fit, vec![lines(rest + 1)], None),
+        (fit, vec![lines(rest - 2), square()], None),
+    ];
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cases
+            .into_iter()
+            .map(|(glyphs, with, expect_ok)| {
+                let run_ref = &run;
+                let on_grid_ref = &on_grid;
+                s.spawn(move || {
+                    let res = on_grid_ref(run_ref, glyphs, with);
+                    if let Some(expected) = expect_ok {
+                        assert_eq!(res, Ok(expected), "{glyphs} glyphs make {} pieces", glyphs * walked);
+                    } else {
+                        let e = res.unwrap_err();
+                        assert!(e.to_string().contains("on another sheet"), "{e}");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Slivers are measured in the grid's own steps: a 5 mm piece goes straight on to the next on a
@@ -542,16 +563,38 @@ fn slivers_and_radii_are_in_the_grids_own_steps() {
     let to_line = |q: Vec2, a: Vec2, b: Vec2| q.dist(a + (b - a) * ((q - a).dot(b - a) / (b - a).dot(b - a)).clamp(0.0, 1.0));
     let mm = |q: GridPoint| Vec2::new(q.x as f64, q.y as f64) * 1e-6;
     let mut at = walked.start;
-    for piece in &walked.pieces {
-        let Piece::Cubic { c1, c2, to } = *piece else { panic!("a cubic") };
-        let cubic = Seg2::Cubic { p0: mm(at), p1: mm(c1), p2: mm(c2), p3: mm(to) };
-        for k in 0..=100 {
-            let q = cubic.point_at(f64::from(k) / 100.0);
-            let off = truth.windows(2).map(|ab| to_line(q, ab[0], ab[1])).fold(f64::INFINITY, f64::min);
-            assert!(off <= error * 1.2, "{off} mm from the ellipse");
+    let cubics: Vec<Seg2> = walked
+        .pieces
+        .iter()
+        .map(|piece| {
+            let Piece::Cubic { c1, c2, to } = *piece else { panic!("a cubic") };
+            let cubic = Seg2::Cubic { p0: mm(at), p1: mm(c1), p2: mm(c2), p3: mm(to) };
+            at = to;
+            cubic
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(cubics.len()).max(1);
+    let chunk = cubics.len().div_ceil(workers);
+    let truth_ref = &truth;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = cubics
+            .chunks(chunk)
+            .map(|slice| {
+                s.spawn(move || {
+                    for cubic in slice {
+                        for k in 0..=100 {
+                            let q = cubic.point_at(f64::from(k) / 100.0);
+                            let off = truth_ref.windows(2).map(|ab| to_line(q, ab[0], ab[1])).fold(f64::INFINITY, f64::min);
+                            assert!(off <= error * 1.2, "{off} mm from the ellipse");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        at = to;
-    }
+    });
 }
 
 fn picture(x0: f64, y0: f64, x1: f64, y1: f64, opacity: f64) -> Item {
