@@ -7929,7 +7929,7 @@ fn move_face_carries_an_offset_flank_until_the_flat_beside_it_closes() {
                 assert!((got - want).abs() < 2e-7 * want, "{rise}: {got} for {want}");
             } else {
                 let error = moved.unwrap_err().to_string();
-                assert!(error.contains("the flat beside it would close on the way"), "{rise}: {error}");
+                assert!(error.contains("the flat of the thread beside it would close on the way"), "{rise}: {error}");
                 assert_eq!(exact_volume(&s, "Rod"), offset, "{rise}");
             }
         }

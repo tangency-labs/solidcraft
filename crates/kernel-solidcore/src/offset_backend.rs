@@ -172,7 +172,7 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             if op == "transform face" =>
         {
             KernelError::Invalid(format!(
-                "{op}: the face can't be moved this far along its thread, as the flat beside it would close on the way; a shorter distance may work"
+                "{op}: the face can't be moved this far, as the flat of the thread beside it would close on the way; a shorter move may work"
             ))
         }
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: why @ solidcore_ops::OffsetRefusal::SectionOrderLost { .. }, .. }) => {

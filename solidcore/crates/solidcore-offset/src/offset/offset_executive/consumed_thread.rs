@@ -361,6 +361,7 @@ fn corner(th: &Thread, flank: &FlankLine, other: &FlankLine, t: f64) -> Result<O
                 rate: Ivl::from(0.0),
             },
             radial: th.radial,
+            slide: None,
             cancel: None,
         };
         // an inset that is not isolated on the cylinder is no corner proved; the groove's side

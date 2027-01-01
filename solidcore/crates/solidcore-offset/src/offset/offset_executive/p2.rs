@@ -6431,7 +6431,7 @@ pub fn local_operation_moved(
             Ok(true) => return Ok(()),
             // (a flank carried past the one beside it is refused here: the general way took up to two
             // minutes to refuse it, solidcraft#42106)
-            Err(e) if e.is_cancelled() || crate::offset::screw_reach::closes_a_flat(&e) => {
+            Err(e) if e.is_cancelled() || screw_reach::closes_a_flat(&e) => {
                 return Err(e);
             }
             Ok(false) | Err(_) => {}
