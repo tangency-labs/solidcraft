@@ -3503,9 +3503,20 @@ pub(crate) struct NarrowSide {
 }
 
 /// The face of `w` narrower than `reach` whose far side is one straight concave edge parallel
-/// to `w`'s spanning it ([`far_side`], read by `read`), and the floor across it. `None` where no
-/// face, or both, are, or the far side is convex.
+/// to `w`'s spanning it ([`far_side`]), and the floor across it. `None` where no face, or both,
+/// are, or the far side is convex.
 fn straight_narrow_side(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<Option<NarrowSide>> {
+    narrow_side_read_by(straight_wedge, k, b, w, reach, tolerance)
+}
+
+/// [`straight_narrow_side`], the far side's wedge read by `read`.
+fn narrow_side_read_by(
     read: ReadWedge,
     k: &Kernel,
     b: &mut Brep,
@@ -3573,7 +3584,7 @@ fn past_narrow_side(
     keep_edges: bool,
     tolerance: f64,
 ) -> Result<Option<RunOut>> {
-    let Some(ns) = straight_narrow_side(straight_wedge, k, b, w, round.reach, tolerance)? else {
+    let Some(ns) = straight_narrow_side(k, b, w, round.reach, tolerance)? else {
         return Ok(None);
     };
     let Some((p, contact)) = round_past_side(w, round, r, keep_edges, &ns, tolerance) else {
@@ -3887,10 +3898,10 @@ fn chamfer_keeping_far_edge(
     d: f64,
     tolerance: f64,
 ) -> Result<Option<RunOut>> {
-    let mut side = straight_narrow_side(straight_wedge, k, b, w, d, tolerance)?;
+    let mut side = straight_narrow_side(k, b, w, d, tolerance)?;
     let runs_through = side.is_some();
     if !runs_through {
-        side = straight_narrow_side(flat_wedge, k, b, w, d, tolerance)?;
+        side = narrow_side_read_by(flat_wedge, k, b, w, d, tolerance)?;
     }
     let Some(ns) = side else {
         return Ok(None);
