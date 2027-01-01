@@ -6906,3 +6906,121 @@ fn stop_at_contact_keeps_the_expression_of_a_move_left_pending() {
     stands_at(&h, 5.0);
     assert!(h.app.session.pending_moves.contains_key(&slider));
 }
+
+#[test]
+fn pivot_hover_matches_the_pick_without_changing_the_move() {
+    use coordinates::*;
+    let (mut h, part) = part_harness();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    set(&mut h.app, &mut d, WORLD, CUSTOM);
+    d.extra.insert("move_handles".into(), json!(1));
+    h.app.viewport.mouse = Some(egui::pos2(300., 200.));
+    h.app.dialog = Some(d.clone());
+    let before = d.extra.clone();
+    let bottom = crate::dialogs::face_sel(&h.app.session, Vec3::new(4., 7., 0.)).unwrap();
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10., 0., 0.)).unwrap();
+    for (pick, center, axis) in [(bottom, Vec3::new(10., 10., 0.), -Vec3::Z), (edge, Vec3::X * 10., Vec3::X)] {
+        h.app.viewport.hover = crate::viewport::sel_hit(&h.app, &pick);
+        let frame = hover_pivot(&h.app, &d).unwrap();
+        assert!(apply_point(&frame, Vec3::ZERO).dist(center) < 1e-7);
+        let z = apply_vector(&frame, Vec3::Z);
+        if axis == Vec3::X {
+            assert!(z.x.abs() > 1. - 1e-8);
+        } else {
+            assert!(z.dist(axis) < 1e-8);
+        }
+        let mut clicked = d.clone();
+        clicked.pick(&h.app.session, pick);
+        set(&mut h.app, &mut clicked, WORLD, CUSTOM);
+        let shown = super::triad(&h.app, &clicked).unwrap();
+        assert!(shown.center.dist(center) < 1e-7);
+        assert!(shown.frame[2].dist(z) < 1e-8);
+    }
+    assert_eq!(d.extra, before);
+    assert!(items(&d, 1).is_empty());
+    assert!(waiting(&d));
+    h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: "Peg".into(), point: Vec3::ZERO });
+    assert!(hover_pivot(&h.app, &d).is_none());
+    h.app.viewport.hover = crate::viewport::sel_hit(&h.app, &crate::dialogs::face_sel(&h.app.session, Vec3::new(4., 7., 0.)).unwrap());
+    d.active = 0;
+    assert!(hover_pivot(&h.app, &d).is_none());
+    d.active = 1;
+    h.app.viewport.hover = None;
+    assert!(hover_pivot(&h.app, &d).is_none());
+}
+
+#[test]
+fn pivot_hover_on_a_partial_cylinder_uses_its_axis_not_the_wall_normal() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[60,0,0],"axis":[0,1,0],"radius":6,"height":20,"operation":"new","body_name":"Pin"})).unwrap();
+    h.app.run("solid.box", json!({"corner":[60,-1,-8],"length":9,"width":22,"height":16,"targets":["Pin"],"operation":"cut"})).unwrap();
+    h.app.start("solid.move");
+    let mut d = h.app.dialog.take().unwrap();
+    d.inputs[0].items = vec![body("Block")];
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::CUSTOM);
+    h.app.viewport.mouse = Some(egui::pos2(300., 200.));
+    h.app.dialog = Some(d.clone());
+    for point in [Vec3::new(55.2, 2., -3.6), Vec3::new(56.4, 2., 4.8)] {
+        let wall = crate::dialogs::face_sel(&h.app.session, point).unwrap();
+        h.app.viewport.hover = crate::viewport::sel_hit(&h.app, &wall);
+        let frame = coordinates::hover_pivot(&h.app, &d).unwrap();
+        assert!(apply_point(&frame, Vec3::ZERO).dist(Vec3::new(60., 0., 0.)) < 1e-7);
+        assert!(apply_vector(&frame, Vec3::Z).dist(-Vec3::Y) < 1e-7);
+    }
+}
+
+#[test]
+fn pivot_hover_matches_the_clicked_edge_after_two_moves() {
+    let (mut h, part) = part_harness();
+    use crate::viewport::{self, Hit};
+    use coordinates::*;
+    let app = &mut h.app;
+    open_on_occurrence(app, vec![part], false);
+    let mut d = app.dialog.take().unwrap();
+    d.extra.insert("chain".into(), json!(rigid(Vec3::X * 100., Vec3::ZERO, Vec3::Z, 0.)));
+    set(app, &mut d, WORLD, ORIGIN_PIVOT);
+    *d.primary().unwrap().2 = "107 mm".into();
+    set(app, &mut d, WORLD, CUSTOM);
+    assert!(waiting(&d));
+    let before = d.extra.clone();
+    app.dialog = Some(d);
+    app.viewport.mouse = Some(egui::pos2(300., 200.));
+    let Sel::Edge { body, index, .. } = crate::dialogs::edge_sel(&app.session, Vec3::X * 10.).unwrap() else { panic!("box edge") };
+    let hit = Hit::Edge { body, index, mid: Vec3::X * 117., point: Vec3::X * 126. };
+    app.viewport.hover = Some(hit.clone());
+    let d = app.dialog.as_ref().unwrap();
+    let preview = hover_pivot(app, d).unwrap();
+    assert_eq!(d.extra, before);
+    assert!(items(d, 1).is_empty());
+    assert!((apply_point(&preview, Vec3::ZERO) - Vec3::X * 127.).len() < 1e-8);
+    assert!((preview[2][0].abs() - 1.).abs() < 1e-8);
+
+    let (_, sel) = viewport::candidate(app, std::slice::from_ref(&hit)).unwrap();
+    viewport::dialog_pick(app, &hit, sel);
+    let mut d = app.dialog.take().unwrap();
+    set(app, &mut d, WORLD, CUSTOM);
+    d.extra.insert("move_handles".into(), json!(1));
+    let accepted = coordinates::triad(app, &d).unwrap();
+    assert!((accepted.center - apply_point(&preview, Vec3::ZERO)).len() < 1e-8);
+    assert_eq!(accepted.frame, [Vec3::X, Vec3::Y, Vec3::Z].map(|v| apply_vector(&preview, v)));
+}
+
+#[test]
+fn pivot_hover_uses_the_local_normal_on_a_sphere() {
+    let (mut h, part) = part_harness();
+    h.app.run("solid.sphere", json!({"radius":10,"center":[60,0,0],"operation":"new","body_name":"Ball"})).unwrap();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let mut d = h.app.dialog.take().unwrap();
+    coordinates::set(&mut h.app, &mut d, coordinates::WORLD, coordinates::CUSTOM);
+    h.app.dialog = Some(d.clone());
+    h.app.viewport.mouse = Some(egui::pos2(300., 200.));
+    let point = Vec3::new(66., 8., 0.);
+    let face = crate::dialogs::face_sel(&h.app.session, point).unwrap();
+    h.app.viewport.hover = crate::viewport::sel_hit(&h.app, &face);
+    let preview = coordinates::hover_pivot(&h.app, &d).unwrap();
+    assert!(apply_point(&preview, Vec3::ZERO).dist(point) < 1e-6);
+    assert!(apply_vector(&preview, Vec3::Z).dist(Vec3::new(0.6, 0.8, 0.)) < 1e-6);
+    assert_eq!(coordinates::picked_frame(&h.app, &d, &face), Some(preview));
+}

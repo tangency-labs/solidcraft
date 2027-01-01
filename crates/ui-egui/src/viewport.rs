@@ -11222,7 +11222,7 @@ pub fn candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
 
 /// [`candidate`] for the pointer passing over `hits`, asked at every frame: it works out no face
 /// names ([`For::Hover`]).
-fn hover_candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
+pub(crate) fn hover_candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
     candidate_with_profile_behind(app, hits, For::Hover).0
 }
 

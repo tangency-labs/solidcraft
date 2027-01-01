@@ -733,6 +733,41 @@ fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Pa
     app.quick_measure.labels = labels;
 }
 
+/// The picked frame is already in world space. Keep this out of the live triad's hit test.
+fn paint_pivot_axes(app: &SolveApp, painter: &egui::Painter, proj: &Proj, frame: &solidcraft_engine::doc::Mat) {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+
+    let at = apply_point(frame, Vec3::ZERO);
+    let clip = painter.clip_rect().intersect(proj.rect);
+    let Some(c) = proj.to_screen(at).filter(|p| clip.contains(*p) && !crate::shell::covered(app, *p)) else { return };
+    let Some(mm) = crate::gizmo::mm_per_px(proj, at) else { return };
+    let painter = painter.with_clip_rect(clip);
+    let t = Tokens::get();
+    let len = mm * crate::gizmo::LEN_PX * 0.3;
+    let tip = |axis, length: f64| proj.to_screen(at + apply_vector(frame, axis) * length).filter(|p| p.is_finite());
+    let Some(z) = tip(Vec3::Z, len * 1.4) else { return };
+    for (axis, ink) in [(Vec3::X, t.axis_x), (Vec3::Y, t.axis_y)] {
+        if let Some(end) = tip(axis, len) {
+            arrow(&painter, c, end, ink);
+        }
+    }
+    if c.distance(z) >= 8.0 {
+        arrow_wide(&painter, c, z, t.axis_z, 3.0);
+        painter.circle(c, 3.5, t.panel, Stroke::new(1.5, t.text));
+    } else {
+        // Seen end on, a dot points towards the viewer and a cross away.
+        let stroke = Stroke::new(2.0, t.axis_z);
+        painter.circle(c, 6.0, t.panel, stroke);
+        if apply_vector(frame, Vec3::Z).dot(proj.ray(c).1) < 0.0 {
+            painter.circle_filled(c, 2.0, t.axis_z);
+        } else {
+            for d in [vec2(4.0, 4.0), vec2(4.0, -4.0)] {
+                painter.line_segment([c - d, c + d], stroke);
+            }
+        }
+    }
+}
+
 /// Draw the manipulator and the value box (called by the viewport after the model is drawn).
 pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
     let _tool_window = ToolWindow::enter(app);
@@ -749,6 +784,20 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
+    if let Some(d) = app.dialog.as_ref()
+        && matches!(d.kind, Kind::Move { .. })
+        && d.active == 1
+        && TOOL_WINDOW.get()
+        && !crate::dialogs_move::dragging(app)
+        && ui.ctx().dragged_id().is_none()
+        && !ui.input(|i| i.pointer.any_down())
+        && ui.rect_contains_pointer(proj.rect.intersect(painter.clip_rect()))
+        && let Some(pos) = ui.input(|i| i.pointer.hover_pos())
+        && !crate::shell::covered(app, pos)
+        && let Some(frame) = crate::dialogs_move::coordinates::hover_pivot(app, d)
+    {
+        paint_pivot_axes(app, painter, proj, &frame);
+    }
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -5685,6 +5734,32 @@ pub(crate) fn arrow_wide(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn pivot_hover_draws_local_z_at_the_snap_only_in_view() {
+        let h = crate::scenario::Harness::new();
+        let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let cam = solidcraft_viewport::Camera { fov: 0.6, distance: 100.0, ..Default::default() }.looking_from(Vec3::Z);
+        let proj = Proj { cam, vp: cam.view_proj(4.0 / 3.0, 100.0), rect, bounds: None };
+        let ctx = egui::Context::default();
+        let preview = |at: Vec3| {
+            let [x, y, z, _] = cad_geom::affine::IDENTITY;
+            let frame = [y, z, x, [at.x, at.y, at.z, 1.0]];
+            let out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+                paint_pivot_axes(&h.app, ui.painter(), &proj, &frame);
+            });
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke } if stroke.color == Tokens::get().axis_z && stroke.width == 3.0 => Some(*points),
+                _ => None,
+            })
+        };
+        let at = Vec3::X * 5.0;
+        let [start, end] = preview(at).unwrap();
+        assert_eq!(Some(start), proj.to_screen(at));
+        assert!((end - start).dot(proj.to_screen(at + Vec3::X).unwrap() - start) > 0.0);
+        assert!(preview(Vec3::X * 1000.0).is_none());
+        assert!(preview(cam.eye() + cam.back()).is_none());
+    }
 
     #[test]
     fn a_new_handle_takes_only_an_unclaimed_press_on_its_own_layer() {

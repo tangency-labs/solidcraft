@@ -3,6 +3,7 @@
 //! A change of reference re-expresses the current preview, never the geometry.
 use super::*;
 use crate::selection::{AXES, OCCURRENCES, PLANES};
+use crate::selection_mode::For;
 use cad_geom::affine::{self, IDENTITY};
 use cad_geom::polyline::{polyline_fraction_at, polyline_point_at};
 
@@ -66,9 +67,30 @@ fn parent_frame(app: &SolveApp, sel: &Sel) -> Option<Mat> {
     if path.is_empty() { Some(IDENTITY) } else { Some(app.session.occurrence_placement(&path).ok()?.world) }
 }
 
+/// Ask while the live dialog is still available to the viewport picker and from_shown.
+/// The preview never writes a selection or changes the displayed placement.
+pub(crate) fn hover_pivot(app: &SolveApp, d: &Dialog) -> Option<Mat> {
+    if d.active != 1 || !pick_active(d) || !pivot_input(d) || d.list_hover.is_some() {
+        return None;
+    }
+    app.viewport.mouse?;
+    let hit = app.viewport.hover.as_ref()?;
+    let (_, sel) = crate::viewport::hover_candidate(app, std::slice::from_ref(hit))?;
+    let pick = from_shown(app, sel);
+    let mut frame = resolve_frame(app, d, &pick, For::Hover)?;
+    // Match triad: earlier steps are already in the source frame. The current
+    // motion places the pivot, while Pivot axes keep the source directions.
+    frame[3] = affine::then(&frame, &motion(app, d).ok()?).ok()?[3];
+    Some(frame)
+}
+
 /// Resolve the same occurrence the user picked. A bare vertex has no direction.
 /// A straight edge supplies its tangent even when used at one of its ends.
 pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat> {
+    resolve_frame(app, d, pick, For::Click)
+}
+
+fn resolve_frame(app: &SolveApp, d: &Dialog, pick: &Sel, asked: For) -> Option<Mat> {
     let s = &app.session;
     // A reference on the moving part follows completed steps, including when
     // the Browser names its origin or a nested placement instead of a body.
@@ -128,17 +150,36 @@ pub(super) fn picked_frame(app: &SolveApp, d: &Dialog, pick: &Sel) -> Option<Mat
                 joints::frame_of(origin, line.direction, Some(Vec3::X))?
             }
         }
-        Sel::Face { .. } => {
-            let snap = crate::dialogs_assembly::picked_snap(app, pick)?;
-            joints::frame_of(snap.at, snap.z, Some(Vec3::X))?
+        Sel::Face { body, index, point } => {
+            // Round walls choose the end nearest the hit in the original body's frame.
+            let at = match carried {
+                Some(c) => apply_point(&mat_inverse(&c)?, *point),
+                None => *point,
+            };
+            let face = Sel::Face { body: body.clone(), index: *index, point: at };
+            if let Some(snap) = crate::dialogs_assembly::picked_snap(app, &face) {
+                joints::frame_of(snap.at, snap.z, Some(Vec3::X))?
+            } else {
+                // A curved face without an axial snap supplies its exact local normal.
+                let world = crate::open_meshing::session_world(s);
+                let geo = &world.body(body)?.body;
+                let on = geo.point_lies_on_face(*index, at, geo.size() * 1e-3 + 1e-6).ok()??;
+                let normal = geo.face_normal_at(*index, on).ok()??;
+                joints::frame_of(on, normal, Some(Vec3::X))?
+            }
         }
         Sel::Vertex { point, .. } => {
             // The point already includes earlier steps. A face marker can
             // also supply a direction, which is still in the design frame.
-            let normal = d.inputs.iter().skip(1).flat_map(|i| &i.from_face).find(|(sel, ..)| sel == pick).and_then(|(_, _, from)| from.normal);
+            let normal = match asked {
+                For::Hover => Some(crate::dialogs_assembly::face_point_source(app, true, pick)?.1.normal?),
+                For::Click => d.inputs.iter().skip(1).flat_map(|i| &i.from_face).find(|(sel, ..)| sel == pick).and_then(|(_, _, from)| from.normal),
+            };
             let z = normal.map_or(Vec3::Z, |n| carried.map_or(n, |c| apply_vector(&c, n)));
             return joints::frame_of(*point, z, Some(Vec3::X));
         }
+        // A bare point keeps its marker without suggesting a direction.
+        _ if asked == For::Hover => return None,
         _ => return joints::frame_of(sel_point(app, d, Some(pick))?, Vec3::Z, Some(Vec3::X)),
     };
     if let Some(c) = carried {
