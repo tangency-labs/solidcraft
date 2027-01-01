@@ -1895,11 +1895,12 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// The solid `wall` describes, run on by `travel`, and `thickness` across, half to each side.
-    /// With `draft` (pull, angle) its two long sides lean about the plane through the middle of the
-    /// wall's line, square to the pull, as [`HeldKernel::draft`] leans faces. The start may be oblique
-    /// to the travel. Leaning sides may meet before the far end: they close the wall in an edge, and
-    /// it has no `Far` face. Sides that already meet on the start are an error. Held by this kernel,
-    /// without a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
+    /// With `draft` (pull, angle) its two long sides lean about the plane `DirectedWall::draft_plane`
+    /// gives: square to the pull, through the middle of the wall's line or through the point the wall
+    /// has its thickness at, as [`HeldKernel::draft`] leans faces. The start may be oblique to the
+    /// travel. Leaning sides may meet before the far end: they close the wall in an edge, and it has
+    /// no `Far` face. Sides that already meet on the start are an error. Held by this kernel, without
+    /// a history: [`HeldWall`] says what each face is. `None`: the router runs solidcore's.
     fn straight_wall(
         &self,
         _wall: &cad_geom::plane_geom::DirectedWall,

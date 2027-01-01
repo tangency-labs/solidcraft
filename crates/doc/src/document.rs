@@ -97,6 +97,23 @@ impl RibEndMode {
     }
 }
 
+/// Where a drafted wall has the thickness it is given.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum RibThicknessAt {
+    /// Where it is drawn.
+    #[default]
+    Sketch,
+    /// On the flat face of the part it stands on.
+    Support,
+}
+
+impl RibThicknessAt {
+    fn is_sketch(&self) -> bool {
+        *self == Self::Sketch
+    }
+}
+
 /// An ordered set of planes and the piece to retain in a body trim.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrim {
@@ -447,6 +464,29 @@ pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
 }
 
 impl ProfileSel {
+    /// How many profiles this names one by one, a curve loop or a boundary each; `None` for a rule
+    /// over the whole sketch, and for picks by index or point, whose list changes with the sketch.
+    pub(crate) fn pick_count(&self) -> Option<usize> {
+        match self {
+            Self::Curves { loops, .. } => Some(loops.len()),
+            Self::SidedCurves { loops } => Some(loops.len()),
+            Self::WholeBoundaries { profiles } => Some(profiles.len()),
+            Self::Mixed { picks } => Some(picks.len()),
+            _ => None,
+        }
+    }
+
+    /// Whether this names the profiles `first` names, in the same places, and perhaps more after them.
+    pub(crate) fn starts_with(&self, first: &Self) -> bool {
+        match (self, first) {
+            (Self::Curves { loops, .. }, Self::Curves { loops: first, .. }) => loops.starts_with(first),
+            (Self::SidedCurves { loops }, Self::SidedCurves { loops: first }) => loops.starts_with(first),
+            (Self::WholeBoundaries { profiles }, Self::WholeBoundaries { profiles: first }) => profiles.starts_with(first),
+            (Self::Mixed { picks }, Self::Mixed { picks: first }) => picks.starts_with(first),
+            _ => self == first,
+        }
+    }
+
     /// Whether this is the default pick, with or without its twice-covered regions.
     pub fn is_drawn_material(&self) -> bool {
         matches!(self, Self::DrawnMaterial | Self::DrawnMaterialFilled)
@@ -3312,6 +3352,10 @@ pub enum FeatureKind {
         /// The draft pull direction. By default the pull points back from the part toward the sketch.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pull: Option<Dir>,
+        /// Where the drafted wall has its `thickness`. Ribs saved before this option have it at the
+        /// sketch (#36517).
+        #[serde(default, skip_serializing_if = "RibThicknessAt::is_sketch")]
+        thickness_at: RibThicknessAt,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
@@ -8297,6 +8341,13 @@ pub struct Feature {
     /// one after another too, see `eval::joined_name_places`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pattern_names_by_place: bool,
+    /// Each body of this Extrude, Patch or Extract Faces has the name slot of the pick it comes from,
+    /// and a pick that makes no body leaves its slot empty (`pick_slots`, #42077), so the later
+    /// bodies keep their names. The session sets it once every pick makes a body of its own: named by
+    /// pick or counted, the bodies then have the same names. Without it (saved before then, or a pick
+    /// that makes no body of its own since the start) the bodies are counted as they come out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub names_by_pick: bool,
     /// The grids a Pattern or Mirror of features laid its copies out in, in the order they added
     /// places (#39109). A copy's number, which names its faces and edges (`F2:side@F4.3`), is
     /// the one its place got first, so a pick on it stays there when a count changes. Each grid
@@ -8520,6 +8571,7 @@ impl Feature {
     /// joint for its plates and each member's packers (`joint_plate::evaluate`). A Mirror of bodies keeps slot `i` for
     /// body `i`'s copy, and a body it leaves out (its feature suppressed) leaves its slot empty. A copied Frame Member
     /// keeps one for each piece crossings may cut its lines into, empty for a tube that passes one whole.
+    /// With `names_by_pick`, a pick that makes no body leaves its slot empty.
     pub fn body_name_slots_left_out(&self, count: usize, left_out: &[usize]) -> Vec<usize> {
         let skip: std::collections::HashSet<u64> = match &self.kind {
             FeatureKind::Import { skip, .. } => skip.iter().copied().collect(),
@@ -8527,6 +8579,7 @@ impl Feature {
             | FeatureKind::FrameJointPlate { .. }
             | FeatureKind::FrameMember { .. }
             | FeatureKind::Mirror { combine: false, .. } => left_out.iter().map(|s| *s as u64).collect(),
+            _ if self.names_by_pick => left_out.iter().map(|s| *s as u64).collect(),
             _ => Default::default(),
         };
         (0..count.saturating_add(skip.len())).filter(|k| !skip.contains(&(*k as u64))).take(count).collect()
@@ -8558,7 +8611,7 @@ impl Feature {
         // An Endplate Connector keeps the names of trailing ends it skips for now; its redefine
         // drops removed ends' names.
         let keeps_all = matches!(self.kind, FeatureKind::Import { .. } | FeatureKind::FrameEndPlate { .. } | FeatureKind::FrameJointPlate { .. })
-            || (matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::FrameMember { .. }) && !left_out.is_empty());
+            || ((matches!(self.kind, FeatureKind::Mirror { .. } | FeatureKind::FrameMember { .. }) || self.names_by_pick) && !left_out.is_empty());
         let len = if keeps_all { len.max(self.body_names.len()) } else { len };
         self.body_names.resize(len, String::new());
         for (slot, name) in slots.iter().zip(made) {
@@ -12122,6 +12175,7 @@ impl Document {
             complex_unit_factors: reads_step,
             pattern_names_in_order: false,
             pattern_names_by_place: false,
+            names_by_pick: false,
             copy_places: Vec::new(),
             inactive_pattern_pieces: None,
             made_component: None,
