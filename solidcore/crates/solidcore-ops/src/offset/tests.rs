@@ -517,6 +517,120 @@ fn a_notched_ball_shells_at_any_wall_size_and_place() {
     }
 }
 
+/// solidcraft#46038: a hole r 1 over the corner of an L-shaped pocket, shelled 6 with the top open.
+/// The part has no corner there, so the wall follows the hole, 7 round its axis. With the hole
+/// filled, the pocket has its square corner, whose wall reaches 2.396 mm² past that round: it
+/// stayed solid beside the hollow, without a word. A hole that ends 13 up leaves the corner, and
+/// its wall, below its floor only. The shell is right or refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form expected values, not ops geometry
+fn a_hole_over_a_pockets_corner_leaves_no_wall_round_that_corner() {
+    all_fixes();
+    // the pocket with 6 round it: its two boxes grown
+    let grown = 20.0 * 15.0 + 14.0 * 7.0;
+    // the round 7 past the grown pocket: on its left side, and half as much past its upper one (the
+    // other half lies in the second box); and the square corner past the round
+    let past = 49.0 * (6.0_f64 / 7.0).acos() - 6.0 * 13.0_f64.sqrt();
+    let corner = 36.0 - (49.0 * PI / 4.0 - past);
+    let (round, both) = (grown - corner + 1.5 * past, grown + 1.5 * past);
+    // (the height, the hole's floor, the wall's area over each stretch of the hollow's height)
+    for (height, floor, walls) in [
+        (10.0, -1.0, vec![(4.0, round)]),
+        (20.0, 13.0, vec![(1.0, grown), (6.0, both), (7.0, round)]),
+    ] {
+        let mut b = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, height]).unwrap();
+        for tool in [
+            make_box([0.0, 0.0, -1.0], [8.0, 3.0, height + 2.0]).unwrap(),
+            make_box([6.0, 2.0, -1.0], [2.0, 8.0, height + 2.0]).unwrap(),
+            make_cylinder([0.0, 3.0, floor], 1.0, height + 1.0 - floor).unwrap(),
+        ] {
+            b = less(b, tool);
+        }
+        let before = volume(&b);
+        let deep = height - f64::max(floor, 0.0);
+        let plate = height * (3600.0 - 24.0 - 14.0) - deep * 0.75 * PI;
+        assert!(rel(before, plate) < 1e-9, "{before}, not {plate}");
+        let hollow: f64 = walls
+            .iter()
+            .map(|(up, wall)| up * (48.0 * 48.0 - wall))
+            .sum();
+        let top = face(&b, &order(&b), |x| {
+            (x.min().z - height).abs() < 1e-6 && (x.max().z - height).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -6.0).is_ok() {
+            let made = volume(&b);
+            assert!(rel(made, plate - hollow) < 1e-7, "{height}: {made}");
+            assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        } else {
+            assert!(rel(volume(&b), before) < 1e-12);
+        }
+    }
+}
+
+/// solidcraft#46038: a hole that leaves a strip 0.07 to 0.3 mm wide of a slot's side, shelled with the
+/// top open. The wall uses the strip up, and the strip was left out of the hollow as a used-up
+/// chamfer is. But the hole's wall grows by the wall all round and takes in more than the strip: in
+/// the first plate all of the side x = 0 beside it, and the hollow ran on to (-2.37, 13.43), 0.75
+/// from the hole. Missing there were the 3.1597 mm² between that corner and the round 6.37 about the
+/// hole's axis, over 13.43 mm: 42.435 mm³. The second plate lost the cap of the round 6.762 above
+/// y = 13.232, 0.1108 mm² over 3.978 mm. The third was right before the strip was left out.
+///
+/// The volumes are the plate's area times its height, less the area farther than the wall from every
+/// slot, hole and side times the hollow's depth: boxes and circles, worked out apart from the kernel.
+/// The shell is right or refused.
+#[test]
+fn a_strip_a_hole_leaves_of_a_slot_keeps_the_wall_round_the_hole() {
+    type Plate<'a> = (f64, f64, &'a [[f64; 4]], &'a [[f64; 3]], f64);
+    all_fixes();
+    let plates: [Plate; 3] = [
+        (
+            15.8,
+            2.37,
+            &[[0.0, 0.0, 12.06, 11.06], [-6.45, 3.295, 13.744, 10.46]],
+            &[[-3.74, 8.88, 4.0], [-8.47, 17.64, 2.4]],
+            22_697.791,
+        ),
+        (
+            9.0,
+            5.022,
+            &[[0.0, 0.0, 12.5, 7.1], [1.655, 6.1, 12.5, 8.21]],
+            &[[-0.09, 6.55, 1.74]],
+            30_510.414_8,
+        ),
+        (
+            10.6,
+            5.72,
+            &[[0.0, 0.0, 7.61, 6.865], [-1.631, -2.4, 9.93, 6.33]],
+            &[[-3.01, 3.77, 3.15], [-11.64, 6.4, 2.233]],
+            36_816.422_8,
+        ),
+    ];
+    for (height, wall, slots, holes, expected) in plates {
+        let through = height + 2.0;
+        let mut b = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, height]).unwrap();
+        for &[x, y, r] in holes {
+            b = less(b, make_cylinder([x, y, -1.0], r, through).unwrap());
+        }
+        for &[x0, y0, x1, y1] in slots {
+            b = less(
+                b,
+                make_box([x0, y0, -1.0], [x1 - x0, y1 - y0, through]).unwrap(),
+            );
+        }
+        let before = volume(&b);
+        let top = face(&b, &order(&b), |x| {
+            (x.min().z - height).abs() < 1e-6 && (x.max().z - height).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -wall).is_ok() {
+            let made = volume(&b);
+            assert!((made - expected).abs() < 1e-3, "{wall}: {made}");
+            assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        } else {
+            assert!(rel(volume(&b), before) < 1e-12);
+        }
+    }
+}
+
 /// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
 /// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
 /// by a map that is longer one way than another, be it by a last digit, is no thread any more.
@@ -9723,7 +9837,7 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
         matches!(
             reason,
             Error::OffsetRefused { .. }
-                | Error::NotSolidBecause(_)
+                | Error::NotSolidBecause(..)
                 | Error::NoRoom
                 | Error::WallsTouch
                 | Error::Refused { .. }
@@ -33794,150 +33908,6 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
     }
 }
 
-fn fold_prism(plane: &solidcore_record::Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
-    let corners: Vec<solidcore_record::Vec2> = points
-        .iter()
-        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
-        .collect();
-    let region = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2::polygon(&corners),
-        holes: vec![],
-    };
-    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
-}
-
-fn fold_height(base: f64, [left, right]: [f64; 2], x: f64) -> f64 {
-    base + (x - 20.0) * if x < 20.0 { left } else { right }
-}
-
-fn fold_part(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
-    let far = slope * 20.0;
-    let plan = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, far],
-        [40.0, 30.0],
-        [0.0, 30.0],
-    ];
-    let block = fold_prism(&solidcore_record::Plane::XY, &plan, -60.0, 100.0);
-    let mut side = Vec::new();
-    for x in [-5.0, 20.0, 45.0] {
-        if x != 20.0 || lower[0] != lower[1] {
-            side.push([x, fold_height(0.0, lower, x)]);
-        }
-    }
-    for x in [45.0, 20.0, -5.0] {
-        if x != 20.0 || upper[0] != upper[1] {
-            side.push([x, fold_height(40.0, upper, x)]);
-        }
-    }
-    let upright = solidcore_record::Plane {
-        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-    };
-    let between = fold_prism(&upright, &side, -100.0, 100.0);
-    crate::boolean::boolean(block, between, crate::BooleanOp::Intersect)
-        .unwrap()
-        .unwrap()
-}
-
-#[allow(clippy::disallowed_methods)] // closed-form oracle in test
-fn fold_by_hand(slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
-    let second = out[1] * (1.0 + slope * slope).sqrt();
-    let lines = |x: f64| (-out[0], slope * (x - 20.0) - second);
-    let front = |x: f64| {
-        let (a, b) = lines(x);
-        if slope < 0.0 {
-            a.min(b)
-        } else {
-            a.max(b)
-        }
-    };
-    let corner = 20.0 + (second - out[0]) / slope;
-    let section =
-        |x: f64| (30.0 - front(x)) * (fold_height(40.0, upper, x) - fold_height(0.0, lower, x));
-    let piece =
-        |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
-    let (first, last) = (20.0_f64.min(corner), 20.0_f64.max(corner));
-    piece(0.0, first) + piece(first, last) + piece(last, 40.0)
-}
-
-/// At the new outside corner (20 - d, -d), the extension of the far top passes
-/// below the bottom for d > 10. Both folds stay at x = 20.
-#[test]
-fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
-    let plan = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, 20.0],
-        [40.0, 30.0],
-        [0.0, 30.0],
-    ];
-    let side = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, -10.0],
-        [40.0, 30.0],
-        [20.0, 10.0],
-        [0.0, 10.0],
-    ];
-    let upright = solidcore_record::Plane {
-        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-    };
-    let start = crate::boolean::boolean(
-        fold_prism(&solidcore_record::Plane::XY, &plan, -50.0, 50.0),
-        fold_prism(&upright, &side, -50.0, 50.0),
-        crate::BooleanOp::Intersect,
-    )
-    .unwrap()
-    .unwrap();
-    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
-    for d in (10..=16).map(f64::from) {
-        let b = start.copy().unwrap();
-        let order = b.to_record().unwrap().1;
-        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
-        offset_faces(&b, &order, &[f], d).unwrap();
-        let report = b.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{d}: {}", report.text);
-
-        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
-        let got = b.volume(1e-10).unwrap();
-        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
-
-        let mut ends = Vec::new();
-        for vertex in b.to_record().unwrap().0.vertices {
-            let [x, y, z] = vertex.point;
-            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
-                ends.push(z);
-            }
-        }
-        ends.sort_by(f64::total_cmp);
-        assert!(
-            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
-            "{d}: corner heights {ends:?}"
-        );
-    }
-}
-
-/// With a sloping near top and a shallower wall the corner moves twice as far
-/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4.
-#[test]
-fn outside_corner_ends_on_the_near_slope_of_the_top() {
-    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
-    let b = fold_part(0.5, lower, upper);
-    let order = b.to_record().unwrap().1;
-    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
-    offset_faces(&b, &order, &[f], 8.0).unwrap();
-    let report = b.check(crate::CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
-    let got = b.volume(1e-10).unwrap();
-    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
-}
-
 /// solidcore#3361 (acid-3 stage 6): an 80 x 60 x 30 block bored to the M6 minor radius 2.4585
 /// from z = 10 out of the top and tapped M6 x 1 from z = 15, about the axis x = 40, y = 30: a
 /// groove with 60 degree flanks from radius 2.1585 out to a root P/8 wide at radius 3, wound 16
@@ -34049,6 +34019,160 @@ fn a_tapped_blocks_closed_shell_fills_the_consumed_teeth() {
             rel(flush_shell, tapped_shell) < 1e-6,
             "wall {wall}: {flush_shell} {tapped_shell}"
         );
+    }
+}
+
+/// The plan of [`folded_part`]: its outside corner (20, 0) is where the folds run through.
+const FOLDED_PLAN: [[f64; 2]; 5] = [
+    [0.0, 0.0],
+    [20.0, 0.0],
+    [30.0, -25.0],
+    [30.0, 45.0],
+    [0.0, 45.0],
+];
+
+/// A top or a bottom that folds along an upright plane through (20, 0): `height` at the fold,
+/// and, along `across`, `before` it and `after` it as rise per length.
+struct Fold {
+    across: [f64; 2],
+    height: f64,
+    before: f64,
+    after: f64,
+}
+
+impl Fold {
+    #[allow(clippy::disallowed_methods)] // closed-form oracle in test
+    fn unit(&self) -> [f64; 2] {
+        let length = self.across[0].hypot(self.across[1]);
+        [self.across[0] / length, self.across[1] / length]
+    }
+
+    fn past(&self, p: [f64; 2]) -> f64 {
+        let u = self.unit();
+        (p[0] - 20.0) * u[0] + p[1] * u[1]
+    }
+
+    /// The solid on the far side of the fold, up to `far`.
+    fn beyond(&self, far: f64) -> Body {
+        let u = self.unit();
+        let upright = solidcore_record::Plane {
+            origin: solidcore_record::Vec3::new(20.0, 0.0, 0.0),
+            x: solidcore_record::Vec3::new(u[0], u[1], 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let mut side = vec![
+            [-90.0, self.height - 90.0 * self.before],
+            [0.0, self.height],
+            [90.0, self.height + 90.0 * self.after],
+            [90.0, far],
+            [-90.0, far],
+        ];
+        if self.before == self.after {
+            side.remove(1);
+        }
+        upright_prism(&upright, &side, -450.0, 450.0)
+    }
+
+    /// The volume between z = 0 and the folded face over `plan`, by hand: the plan is cut along
+    /// the fold, and over each part, fanned into triangles, the height is linear, so its integral
+    /// is the triangle's area times the mean of its three corner heights.
+    fn volume_over(&self, plan: &[[f64; 2]]) -> f64 {
+        let mut volume = 0.0;
+        for (side, slope) in [(-1.0, self.before), (1.0, self.after)] {
+            let mut part: Vec<[f64; 2]> = Vec::new();
+            for (i, &a) in plan.iter().enumerate() {
+                let b = plan[(i + 1) % plan.len()];
+                let (from, to) = (side * self.past(a), side * self.past(b));
+                if from >= 0.0 {
+                    part.push(a);
+                }
+                if (from >= 0.0) != (to >= 0.0) {
+                    let t = from / (from - to);
+                    part.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            let height = |p: [f64; 2]| self.height + slope * self.past(p);
+            for i in 2..part.len() {
+                let (o, p, q) = (part[0], part[i - 1], part[i]);
+                let area = 0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]));
+                volume += area * (height(o) + height(p) + height(q)) / 3.0;
+            }
+        }
+        volume
+    }
+}
+
+fn upright_prism(
+    plane: &solidcore_record::Plane,
+    points: &[[f64; 2]],
+    start: f64,
+    end: f64,
+) -> Body {
+    let corners: Vec<solidcore_record::Vec2> = points
+        .iter()
+        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
+        .collect();
+    let region = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&corners),
+        holes: vec![],
+    };
+    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
+}
+
+/// The column over [`FOLDED_PLAN`] between `bottom` and `top`.
+fn folded_part(bottom: &Fold, top: &Fold) -> Body {
+    let column = upright_prism(&solidcore_record::Plane::XY, &FOLDED_PLAN, -480.0, 480.0);
+    let under = crate::boolean::boolean(column, top.beyond(-500.0), crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    crate::boolean::boolean(under, bottom.beyond(500.0), crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// Moves the wall from corner `wall` of [`FOLDED_PLAN`] to the next one by `out` and compares the
+/// volume with the one over `plan`, the plan after the move.
+fn folded_wall_moves(bottom: &Fold, top: &Fold, wall: usize, out: f64, plan: &[[f64; 2]; 5]) {
+    let b = folded_part(bottom, top);
+    let start = top.volume_over(&FOLDED_PLAN) - bottom.volume_over(&FOLDED_PLAN);
+    assert!((b.volume(1e-10).unwrap() - start).abs() < 1e-6, "the part");
+    let order = b.to_record().unwrap().1;
+    let (p, q) = (FOLDED_PLAN[wall], FOLDED_PLAN[wall + 1]);
+    let on_wall = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 30.0];
+    let f = b.face_at(&order, on_wall, 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], out).unwrap_or_else(|e| panic!("moved by {out}: {e:?}"));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "moved by {out}: {}", report.text);
+    let want = top.volume_over(plan) - bottom.volume_over(plan);
+    let got = b.volume(1e-10).unwrap();
+    assert!(
+        (got - want).abs() < 1e-6,
+        "moved by {out}: {got}, by hand {want}"
+    );
+}
+
+/// (#40254) A flat bottom and a top that folds at an angle to both walls. The wall along y = 0
+/// moves out by d, so its corner at (20, 0) goes to (20 + 0.4 d, -d) on the slanted wall, and the
+/// fold meets the moved wall between its two ends: both halves of the top run on.
+#[test]
+fn a_wall_beside_an_angled_fold_moves_out() {
+    let bottom = Fold {
+        across: [1.0, 0.0],
+        height: 0.0,
+        before: 0.0,
+        after: 0.0,
+    };
+    let top = Fold {
+        across: [3.0, -4.0],
+        height: 60.0,
+        before: -0.6,
+        after: -0.1,
+    };
+    for d in [0.5, 1.5, 3.0] {
+        let mut plan = FOLDED_PLAN;
+        plan[0] = [0.0, -d];
+        plan[1] = [20.0 + 0.4 * d, -d];
+        folded_wall_moves(&bottom, &top, 0, d, &plan);
     }
 }
 

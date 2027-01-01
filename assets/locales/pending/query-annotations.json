@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.annotation.query": "Query Annotations"
+  },
+  "ar": {
+    "cmd.annotation.query": "الاستعلام عن التعليقات"
+  },
+  "de": {
+    "cmd.annotation.query": "Anmerkungen abfragen"
+  },
+  "he": {
+    "cmd.annotation.query": "שאילתת הערות"
+  },
+  "ja": {
+    "cmd.annotation.query": "注記の照会"
+  },
+  "ko": {
+    "cmd.annotation.query": "주석 조회"
+  },
+  "vi": {
+    "cmd.annotation.query": "Truy vấn chú thích"
+  },
+  "zh": {
+    "cmd.annotation.query": "查询标注"
+  }
+}
