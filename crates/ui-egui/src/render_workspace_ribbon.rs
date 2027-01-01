@@ -234,7 +234,7 @@ pub(super) fn submit_explicit_final(app: &mut SolveApp, params: serde_json::Valu
     submit_final(app, "render.start", params)
 }
 
-fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
+pub(super) fn submit_final(app: &mut SolveApp, action: &str, params: serde_json::Value) -> Result<(), String> {
     let pending = PendingFinal {
         action: action.into(),
         params,
@@ -299,10 +299,21 @@ pub(super) fn submit_deferred(app: &mut SolveApp, pending: PendingFinal) -> Resu
             follow_started(app, &reply)?;
         }
         "render.result.regrade" => {
+            let source = if pending.params.get("style").is_some() {
+                let captured = serde_json::from_value(pending.params["job"].clone())
+                    .map_err(|e| tr!("render.error_regrade_identity", error = &e.to_string()))?;
+                if Some(captured) != app.render_workspace.view.completed || !studio::master_matches_view(app) {
+                    return Err(tr!(app, "render.style_fresh").into());
+                }
+                Some(captured)
+            } else {
+                None
+            };
             let reply = app.run(id, pending.params)?;
             let job =
                 serde_json::from_value(reply["job"].clone()).map_err(|error| tr!("render.error_regrade_identity", error = &error.to_string()))?;
             app.render_workspace.view.job = Some(job);
+            app.render_workspace.view.style_pair = source.map(|source| [source, job]);
         }
 
         _ => return Err(tr!("render.error_job_action").into()),

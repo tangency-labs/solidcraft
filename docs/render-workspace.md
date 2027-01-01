@@ -75,7 +75,7 @@ Dragging the divider cannot navigate either camera. Copy, export and regrade use
 the compared result on the right (or the left when the right is Live). That selection
 remains stable while new results arrive; evicting a source ends its comparison.
 
-The `render.batch` command snapshots one row per saved shot in name order
+By default, `render.batch` snapshots one row per saved shot in name order
 (up to 32). It returns `{"queued":n}` and submits one job at a time through
 `render.start`. It refuses an empty shot list, an active render or queue, or stale
 geometry. It does not edit the design or history.
@@ -88,10 +88,15 @@ geometry. It does not edit the design or history.
   It cannot take a shared `request`. Every shot needs a saved GPU path
   job. A missing job, a different method, enabled `denoise` or a supplied
   `clamp_indirect` stops the batch before enqueue and identifies the shot.
+- With `style_outputs`, supply one to eight ordered rows so all variants fit in the
+  retained list. Each row selects a saved CPU ray tracing or Penumbra shot and
+  an image style. It supplies width and height and can override
+  `transparent_background` and `linear_exr`. Shot names may repeat. The label
+  includes the row number, shot, style and size. The list is checked before
+  starting work. Use it alone, without `request` or `saved_settings`.
 
 Admission and resource checks still run per job. A later failure stops the queue
-without removing prior completed results. Neither mode repeats a saved shot
-with different overrides in the same queue.
+without removing prior completed results.
 
 `render.status {}` advances an explicitly started queue and returns
 `{queue:{running,waiting,job,shot,error}}`; a status call with a job also includes
@@ -100,6 +105,49 @@ that queue metadata. The UI ticks advance queues in active and background tabs.
 explicit job ID retains the single-job cancellation API. Opening a stage, editor
 or queue readout never starts a batch. The Shots strip reports running and waiting
 counts, and completed shots enter the same retained-result list.
+
+### Image styles
+
+Open **Output → Effects → Image styles** on a saved shot. Save its looks,
+photographic effects and finishing under a new name. Duplicate a style to
+branch off a variation. A local copy can be edited independently. Linking
+shares subsequent finishing edits across linked shots in a single undo step.
+Detach before making a local change, including a neutral reset. The camera,
+lights, stage, materials, exposure, tone map and background stay with each shot.
+
+Bloom uses output pixels. Scaling with width saves the ratio of radius to
+the shot's width. Each output rounds that ratio to the nearest pixel with a
+minimum of one. A radius over 64 px is refused. Transparent PNG preserves
+coverage. Raw linear EXR retains the original RGBA samples. Active bloom,
+lens effects and camera backdrops need opaque output. An RGBA master alone
+does not supply visible CAD edges for a technical outline.
+
+Select a result with a linear master captured at the current camera and size.
+**Compare with selected result** creates another presentation of those samples
+and opens a split. Use Fit or Actual size to inspect the two sides. Select
+another style to compare against the right side. Moving the camera or changing
+the size requires a fresh render. Regrading skips guide-based denoising.
+
+Use `render.settings.get {}` to list styles and links. These example parameters
+for `render.settings.set` save the adjustments from an existing shot.
+
+```json
+{"name":"Catalog","set":{},"style":{"action":"save","name":"Warm","relative_bloom":true}}
+```
+
+With the same shot and an empty patch, use `{"action":"duplicate","source":"Warm","name":"Launch"}`,
+`{"action":"apply","name":"Warm","linked":true}`, `{"action":"detach"}` or
+`{"action":"remove","name":"Launch"}` in the `style` field. Omit `linked` for
+a local copy. To compare, pass `style` by name alongside `presentation` to
+`render.result.regrade` and use the two retained indices in `render.compare`.
+To queue two sizes without editing Catalog, pass the following to `render.batch`.
+
+```json
+{"style_outputs":[
+  {"shot":"Catalog","style":"Warm","width":1024,"height":768},
+  {"shot":"Catalog","style":"Launch","width":2048,"height":1536}
+]}
+```
 
 ## Stage bar and docks
 

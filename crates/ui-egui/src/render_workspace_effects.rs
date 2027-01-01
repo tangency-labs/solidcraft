@@ -1,13 +1,20 @@
 //! Shared-kit layered weathering and photographic presentation editors.
 //! Output presentation edits patch the saved job; legacy master controls retain their draft.
 use super::{ImageMethod, materials, setups, studio};
+use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
+use serde_json::json;
+use solidcraft_engine::render::job::finishing::Finishing;
 use solidcraft_engine::render::job::looks::{LookKind, LookLayer};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct View {
     pub selected_aging: usize,
     pub selected_look: usize,
+    style_name: String,
+    selected_style: String,
+    relative_bloom: bool,
+    rows: Vec<serde_json::Value>,
     pub(super) targets: Vec<materials::Target>,
     pub(super) search: String,
 }
@@ -82,8 +89,171 @@ pub(super) fn presentation_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     ui.add_enabled_ui(enabled, |ui| presentation_editor(app, ui));
 }
+
+/// Copy only the finishing stack. The receiving shot owns its display transform and output.
+fn image_adjustments(app: &SolveApp, ui: &mut egui::Ui, finish: &mut Finishing) {
+    let menu = ui_kit::dropdown_menu(ui, "render_adjustments", tr!(app, "render.adjustments_menu"), |ui| {
+        note(app, ui, "render.adjustments_help");
+        if ui_kit::list_picker(ui, "adjustments-reset", tr!(app, "render.adjustments_reset"), false).clicked() {
+            *finish = Finishing::default();
+            ui.close();
+        }
+        let mut candidate = super::ribbon::presentation(app);
+        for (name, shot) in &app.session.doc.render.setups {
+            if name == &app.render_workspace.view.name {
+                continue;
+            }
+            let Some(source) = shot.finishing() else { continue };
+            candidate.finishing = source;
+            let label = tr!(app, "render.adjustments_copy", name = name.as_str());
+            let allowed = candidate.validate();
+            let item = ui.add_enabled_ui(allowed.is_ok(), |ui| ui_kit::list_picker(ui, &format!("adjustments-copy-{name}"), &label, false)).inner;
+            if let Err(error) = allowed {
+                if candidate.transparent_background {
+                    item.backing_on_disabled_hover_text(tr!(app, "render.adjustments_opaque"));
+                } else {
+                    item.backing_on_disabled_hover_text(error.to_string());
+                }
+            } else if item.backing_on_hover_text(label).clicked() {
+                *finish = candidate.finishing;
+                ui.close();
+            }
+        }
+    });
+    crate::scenario::publish_target("render:adjustments", menu.rect);
+}
+
+fn style_controls(app: &mut SolveApp, ui: &mut egui::Ui, editor: &mut View) {
+    let shot = app.render_workspace.view.name.clone();
+    let settings = app.session.doc.render.clone();
+    let saved = settings.setups.contains_key(&shot);
+    let mut edit = None;
+    let button = |ui: &mut egui::Ui, label: &str, enabled| ui_kit::button(ui, label, ui_kit::Button::Enabled(enabled)).clicked();
+    note(app, ui, "render.style_scope");
+    if let Some(name) = settings.style_links.get(&shot) {
+        ui_kit::text(ui, &tr!("render.style_linked", name = name.as_str()), ui_kit::Text::Inline);
+        if button(ui, tr!(app, "render.style_detach"), true) {
+            edit = Some(json!({"action":"detach"}));
+        }
+    }
+    ui_kit::text_field(ui, &mut editor.style_name, tr!(app, "render.style_name"));
+    ui_kit::checkbox(ui, tr!(app, "render.style_relative"), &mut editor.relative_bloom);
+    let name = editor.style_name.trim().to_owned();
+    let new = !name.is_empty() && !settings.styles.contains_key(&name);
+    if !saved {
+        note(app, ui, "render.style_save_shot");
+    }
+    if button(ui, tr!(app, "render.style_save"), new && saved) {
+        edit = Some(json!({"action":"save","name":name,"relative_bloom":editor.relative_bloom}));
+    }
+    if !settings.styles.is_empty() {
+        let label = if editor.selected_style.is_empty() { tr!(app, "render.style_pick").to_owned() } else { editor.selected_style.clone() };
+        ui_kit::dropdown_menu(ui, "render_style_pick", &label, |ui| {
+            for (index, key) in settings.styles.keys().enumerate() {
+                if ui_kit::list_picker(ui, &format!("style-{index}"), key, key == &editor.selected_style).clicked() {
+                    editor.selected_style.clone_from(key);
+                    ui.close();
+                }
+            }
+        });
+    }
+    let selected = editor.selected_style.clone();
+    if let Some(style) = settings.styles.get(&selected) {
+        if let Some(bloom) = style.finishing.bloom {
+            let px = bloom.radius.to_string();
+            let label = if let Some(width) = style.reference_width {
+                tr!("render.style_fraction", px = &px, width = &width.to_string())
+            } else {
+                tr!("render.style_pixels", px = &px)
+            };
+            ui_kit::text(ui, &label, ui_kit::Text::Inline);
+        }
+        let view = &app.render_workspace.view;
+        let (width, height) = (view.draft.width, view.draft.height);
+        let mut candidate = super::ribbon::presentation(app);
+        let valid = style.at_width(width).map_err(|e| e.to_string()).and_then(|finish| {
+            candidate.finishing = finish;
+            candidate.validate().map_err(|e| e.to_string())
+        });
+        if let Err(error) = &valid {
+            ui_kit::text(ui, error, ui_kit::Text::Error("render.adjustments_opaque"));
+        }
+        for (link, key) in [(false, "render.style_local"), (true, "render.style_link")] {
+            if button(ui, app.tr_by_id(key), saved && valid.is_ok()) {
+                edit = Some(json!({"action":"apply","name":selected,"linked":link}));
+            }
+        }
+        if button(ui, tr!(app, "render.style_duplicate"), saved && new) {
+            edit = Some(json!({"action":"duplicate","source":selected,"name":name}));
+        }
+        if button(ui, tr!(app, "render.style_remove"), saved && !settings.style_links.values().any(|link| link == &selected)) {
+            edit = Some(json!({"action":"remove","name":selected}));
+        }
+        let matches = studio::master_matches_view(app);
+        let status = if !matches {
+            "render.style_fresh"
+        } else if view.studio.denoise {
+            "render.style_pass"
+        } else {
+            "render.style_reuse"
+        };
+        note(app, ui, status);
+        note(app, ui, "render.style_alpha");
+        let ready = matches && !super::ribbon::busy(app);
+        if button(ui, tr!(app, "render.style_compare"), ready && valid.is_ok()) {
+            let params = json!({"job":view.completed,"style":selected,"presentation":candidate});
+            let result = super::ribbon::submit_final(app, "render.result.regrade", params);
+            failure(app, result);
+        }
+        let row =
+            tr!("render.style_queue", shot = shot.as_str(), style = selected.as_str(), width = &width.to_string(), height = &height.to_string());
+        if button(ui, &row, saved && valid.is_ok() && editor.rows.len() < 8) {
+            editor
+                .rows
+                .push(json!({"shot":shot,"style":selected,"width":width,"height":height,"transparent_background":candidate.transparent_background}));
+        }
+    }
+    if !editor.rows.is_empty() {
+        for row in &editor.rows {
+            let label = format!("{} · {} · {} × {}", row["shot"], row["style"], row["width"], row["height"]);
+            ui_kit::text(ui, &label, ui_kit::Text::Inline);
+        }
+        if button(ui, tr!(app, "render.style_clear"), true) {
+            editor.rows.clear();
+        } else if button(ui, tr!(app, "render.style_run"), !super::ribbon::busy(app)) {
+            let result = super::ribbon::submit_final(app, "render.batch", json!({"style_outputs":editor.rows}));
+            failure(app, result);
+        }
+    }
+    if let Some(operation) = edit {
+        let action = operation["action"].as_str().unwrap_or_default();
+        match app.run("render.settings.set", json!({"name":shot,"set":{},"style":operation})) {
+            Ok(_) => match action {
+                "save" | "duplicate" => {
+                    editor.selected_style = name;
+                    editor.style_name.clear();
+                }
+                "remove" => editor.selected_style.clear(),
+                "apply" => {
+                    // Preserve in-progress camera, lighting and material edits.
+                    if let Some(setup) = app.session.doc.render.setups.get(&shot)
+                        && let Some(finish) = setup.finishing()
+                    {
+                        app.render_workspace.view.studio.finishing = finish;
+                    }
+                }
+                _ => {}
+            },
+            Err(error) => app.set_status(error, true),
+        }
+    }
+}
+
 fn presentation_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
     let presentation_before = super::ribbon::presentation(app);
+    let before = presentation_before.finishing;
+    let mut finish = before;
+    image_adjustments(app, ui, &mut finish);
     let title = tr!(app, "render.children.tone").to_string();
     ui_kit::section(ui, "render_effects_tone", &title, true, |ui| {
         let mut selected = usize::from(app.render_workspace.view.studio.tone_map == solidcraft_engine::render::job::ToneMap::AcesFitted);
@@ -107,8 +277,8 @@ fn presentation_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
         super::quality::denoise_controls(app, ui);
     });
     let mut editor = std::mem::take(&mut app.render_workspace.view.inspector.effects);
-    let before = app.render_workspace.view.studio.finishing;
-    let mut finish = before;
+    let title = tr!(app, "render.style_title").to_string();
+    ui_kit::section(ui, "render_styles", &title, false, |ui| style_controls(app, ui, &mut editor));
     let title = tr!(app, "render.children.looks").to_string();
     ui_kit::section(ui, "render_creative_looks", &title, true, |ui| {
         let add = ui_kit::dropdown_menu(ui, "render_look_add", tr!(app, "render.look_add"), |ui| {

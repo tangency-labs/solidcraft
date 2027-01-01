@@ -10272,6 +10272,69 @@ fn cpu_gradient_backdrop_and_retained_master_controls_preserve_the_cpu_method() 
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn shot_adjustments_keep_the_selected_cpu_master_byte_identical() {
+    use solidcraft_engine::render::job::Phase;
+    let Some(mut h) = live_cpu_fixture() else { return };
+    h.app.render_workspace.view.live_paused = true;
+    h.call("ui.resize", json!({"width":1280,"height":720}));
+    let warm = json!({"method":"gpu_path","options":{"finishing":{"rgb_gain":[1.2,0.9,0.8]}}});
+    let cpu = json!({"method":"cpu_raytrace","options":{"output":{"linear_exr":true}}});
+    h.app.run("render.settings.set", json!({"name":"Warm","set":{"job":warm}})).unwrap();
+    h.app.run("render.settings.set", json!({"name":"Catalog","set":{"camera":h.app.cam,"width":8,"height":8,"job":cpu}})).unwrap();
+    h.app.render_workspace.view.name = "Catalog".into();
+    setups::load(&mut h.app);
+    h.app.run("view.render_stage", json!({"stage":"output"})).unwrap();
+    h.frames(3);
+    let request = image_params(&h.app).unwrap();
+    let started = h.app.run("render.start", request).unwrap();
+    let job = serde_json::from_value(started["job"].clone()).unwrap();
+    let handle = h.app.session.render_job_handle(job).unwrap();
+    assert_eq!(handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap().progress.phase, Phase::Completed);
+    h.frames(3);
+    let master = handle.frame().unwrap().unwrap().linear_exr().unwrap().to_vec();
+    assert_eq!(h.app.render_workspace.view.completed, Some(job));
+    h.app.start("render.effects.describe");
+    h.frames(24);
+    for (action, gain) in [("copy-Warm", [1.2, 0.9, 0.8]), ("reset", [1.0; 3])] {
+        h.step(&json!({"click":{"handle":"render:adjustments"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":format!("dialog:list:adjustments-{action}")}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.render_workspace.view.studio.finishing.rgb_gain, gain);
+        assert_eq!(h.app.render_workspace.view.completed, Some(job));
+        assert_eq!(handle.frame().unwrap().unwrap().linear_exr().unwrap(), master);
+    }
+    h.app.run("render.settings.set", json!({"name":"Warm","set":{},"style":{"action":"save","name":"Launch"}})).unwrap();
+    assert!(studio::master_matches_view(&h.app));
+    let presentation = ribbon::presentation(&h.app);
+    ribbon::submit_final(&mut h.app, "render.result.regrade", json!({"job":job,"style":"Launch","presentation":presentation})).unwrap();
+    h.frames(3);
+    let derived = h.app.render_workspace.view.job.unwrap();
+    assert_ne!(derived, job);
+    let frame = h.app.session.render_job_handle(derived).unwrap();
+    assert_eq!(frame.wait_timeout(std::time::Duration::from_secs(10)).unwrap().progress.phase, Phase::Completed);
+    h.frames(4);
+    assert_eq!(h.app.session.render_comparison(), Some([Some(job), Some(derived)]));
+    assert_eq!(frame.frame().unwrap().unwrap().linear_exr().unwrap(), master);
+    assert!(output_name(&h.app, derived, "png").contains("Launch"));
+    for (view, scale) in [("actual", ResultScale::Actual), ("fit", ResultScale::Fit)] {
+        h.app.run("render.result.view", json!({"view":view})).unwrap();
+        assert_eq!(h.app.render_workspace.view.result_scale, scale);
+        assert!(comparison_active(&h.app));
+    }
+    h.app.cam.yaw += 0.1;
+    assert!(!studio::master_matches_view(&h.app));
+    // The retained result can still be regraded on its own. Comparing a style to
+    // the current shot requires the same camera and output size.
+    assert!(ribbon::action_ready(&h.app, "render.result.regrade").is_ok());
+    let selected = h.app.render_workspace.view.completed.unwrap();
+    let stale = json!({"job":selected,"style":"Launch","presentation":presentation});
+    assert!(ribbon::submit_final(&mut h.app, "render.result.regrade", stale).is_err());
+    assert_eq!(h.app.render_workspace.view.completed, Some(selected));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn native_cpu_output_ui_capture_keeps_common_effects_and_exports_its_actual_raw_master() {
     use solidcraft_engine::render::job::{JobId, Phase};
     let Some(mut h) = live_cpu_fixture() else { return };

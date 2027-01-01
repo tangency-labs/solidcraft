@@ -319,6 +319,7 @@ impl Jobs {
         &mut self,
         source_id: JobId,
         presentation: solidcraft_render::job::presentation::Presentation,
+        style: Option<String>,
     ) -> Result<JobStatus, JobError> {
         if self.batch_job.is_some() || self.native_batch.is_some() {
             return Err(JobError::new(ErrorCode::QueueFull, "cancel the shot queue before regrading"));
@@ -343,7 +344,7 @@ impl Jobs {
         let status = handle.status()?;
         self.serial = serial;
         self.generation = generation;
-        let shot = self.completed.iter().find(|result| result.handle.id() == source_id).and_then(|result| result.info.shot.clone());
+        let shot = style.or_else(|| self.completed.iter().find(|result| result.handle.id() == source_id).and_then(|result| result.info.shot.clone()));
         self.live.push(LiveJob { handle, shot });
         Ok(status)
     }

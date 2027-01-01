@@ -468,6 +468,7 @@ pub struct ViewState {
     /// Only a UI Render action that opened the viewer may automatically return to live.
     auto_result_job: Option<AutoResultJob>,
     compare: Option<compare::View>,
+    style_pair: Option<[solidcraft_engine::render::job::JobId; 2]>,
     transparent: bool,
     method: ImageMethod,
     raytrace: RaytraceOptions,
@@ -599,6 +600,7 @@ impl Default for ViewState {
             follow_job: true,
             auto_result_job: None,
             compare: None,
+            style_pair: None,
             transparent: false,
             method: ImageMethod::Raster,
             raytrace: RaytraceOptions::default(),
@@ -2426,6 +2428,7 @@ fn cache_render_images(app: &mut SolveApp, ctx: &egui::Context) {
     });
     cache_preview_image(app, ctx);
     sync_results(app);
+    compare::finish_style_pair(app);
     cache_completed_image(app, ctx);
     cache_denoise_mask(app, ctx);
     // Checkpoint updates and preview→final/cancel transitions preserve shared pan/zoom.
@@ -3200,9 +3203,19 @@ fn preview_error(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, error:
 }
 
 /// Keep the selected image and overwrite consent fixed while the upstream picker holds model input.
+fn output_name(app: &SolveApp, job: solidcraft_engine::render::job::JobId, extension: &str) -> String {
+    let named = app.render_workspace.view.retained.iter().find(|result| result.frame.job == job).and_then(|result| result.shot.as_deref());
+    let Some(label) = named.filter(|label| app.session.doc.render.styles.keys().any(|key| *label == key || label.contains(&format!("-{key}-"))))
+    else {
+        return format!("render.{extension}");
+    };
+    let safe: String = label.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    format!("{safe}-{}.{extension}", job.serial)
+}
+
 fn export_image(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, overwrite: bool) {
     let origin = app.session.doc.clone();
-    app.pick_save("render.png", &["png"], move |app, path| {
+    app.pick_save(&output_name(app, job, "png"), &["png"], move |app, path| {
         let Some(path) = path else { return };
         if !Arc::ptr_eq(&origin, &app.session.doc) {
             app.set_status(tr!("render.error_export_document"), true);
@@ -3215,7 +3228,7 @@ fn export_image(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, 
 /// Captures format and completed identity before the asynchronous picker opens.
 fn export_linear_image(app: &mut SolveApp, job: solidcraft_engine::render::job::JobId, overwrite: bool) {
     let origin = app.session.doc.clone();
-    app.pick_save("render.exr", &["exr"], move |app, path| {
+    app.pick_save(&output_name(app, job, "exr"), &["exr"], move |app, path| {
         let Some(path) = path else {
             return;
         };

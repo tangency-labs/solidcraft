@@ -513,6 +513,16 @@ pub(super) fn format_choices(app: &mut SolveApp, ui: &mut egui::Ui) -> egui::Res
     .response
 }
 
+pub(super) fn master_matches_view(app: &SolveApp) -> bool {
+    let view = &app.render_workspace.view;
+    view.completed.and_then(|job| app.session.render_job_handle(job).ok()).and_then(|handle| handle.status().ok()).is_some_and(|status| {
+        status.linear_master.is_some()
+            && status.request.camera == app.cam
+            && status.request.width == view.draft.width
+            && status.request.height == view.draft.height
+    })
+}
+
 pub(super) fn linear_export_available(app: &SolveApp) -> bool {
     app.render_workspace
         .view

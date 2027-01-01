@@ -6,9 +6,10 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde_json::Value;
 // For the test modules below, which take it with `use super::*`.
+use crate::schema::render_settings::StyleEdit;
 #[cfg(test)]
 use serde_json::json;
-use solidcraft_doc::render_settings::{RenderSettings, RenderSetup};
+use solidcraft_doc::render_settings::{ImageStyle, RenderSettings, RenderSetup};
 
 use super::CommandSpec;
 use crate::params::bad;
@@ -134,7 +135,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("render.result.regrade", "Regrade Linear Master", crate::checked!("render.result.regrade", jobs::regrade)).icon("render_image").noundo().doc_only()
         .contract(&crate::schema::TypedContract::<crate::schema::render_jobs::RegradeParams>::new())
         .output(crate::schema::output_schema_for::<crate::schema::render_jobs::JobState>)
-        .params("job?: exact completed JobId (default selected result); presentation: {exposure_ev?,tone_map?,finishing?,backdrop?,background?,transparent_background?}. Queues cancellable nondestructive PNG presentation from that retained native FLOAT32 master, not from PNG. Captured geometry/camera/lighting and source EXR remain unchanged; no path tracing, denoising, external EXR import or automatic file writes. Returns a distinct job with source identity and original-master digest. Existing frame retention and export rules still apply."),
+        .params("job?: exact completed JobId (default selected result); style?: named style replacing the finishing stack at the master width; presentation: {exposure_ev?,tone_map?,finishing?,backdrop?,background?,transparent_background?}. Queues cancellable nondestructive PNG presentation from that retained native FLOAT32 master, not from PNG. Captured geometry/camera/lighting and source EXR remain unchanged; no path tracing, denoising, external EXR import or automatic file writes. Returns a distinct job with source identity and original-master digest. Existing frame retention and export rules still apply."),
     CommandSpec::new("render.camera.set", "Set Render Camera", crate::checked!("render.camera.set", set_camera)).icon("camera").noundo().doc_only()
         .contract(&crate::schema::TypedContract::<crate::schema::render_camera::SetParams>::new())
         .output(crate::schema::output_schema_for::<crate::schema::render_camera::CameraSet>)
@@ -276,11 +277,11 @@ CommandSpec::new("render.backends", "Render Backends", crate::checked!("render.b
 CommandSpec::new("render.settings.get", "Render Settings", crate::checked!("render.settings.get", get_settings)).icon("settings").noundo().doc_only()
     .contract(&crate::schema::TypedContract::<crate::schema::render_settings::GetParams>::new())
     .output(crate::schema::output_schema_for::<RenderSettingsGot>)
-    .params("name?: saved setup. Without name returns {setups, defaults}; with name returns {name, setup}. Does not evaluate the model or apply a camera. See docs/render-settings.md"),
+    .params("name?: saved setup. Without name returns {setups, defaults, styles?, style_links?}; with name returns {name, setup}. Does not evaluate the model or apply a camera. See docs/render-settings.md"),
 CommandSpec::new("render.settings.set", "Save Render Settings", crate::checked!("render.settings.set", set_settings)).icon("settings").doc_only()
     .contract(&crate::schema::TypedContract::<crate::schema::render_settings::SetParams>::new())
     .output(crate::schema::output_schema_for::<RenderSettingsSaved>)
-    .params("name: setup name, set: object of fields to replace (backend, mode, camera, width, height, format, exposure_ev, environment_rotation, environment_intensity, background, job, surfaces, optics, coats, stage). job?: typed active raster/cpu_raytrace/gpu_path configuration with optional validated embedded HDR reference; omitted preserves, null clears, object replaces the complete job. Creates from defaults and saves without a host, validates atomically, one undo step; identical edits are no-ops. See docs/render-settings.md"),
+    .params("name: setup name, set: object of fields to replace (backend, mode, camera, width, height, format, exposure_ev, environment_rotation, environment_intensity, background, job, surfaces, optics, coats, stage). job?: typed active raster/cpu_raytrace/gpu_path configuration with optional validated embedded HDR reference; omitted preserves, null clears, object replaces the complete job. style?: {action:save,name,relative_bloom?}, {action:duplicate,source,name}, {action:apply,name,linked?}, {action:detach} or {action:remove,name}. Linked finishing edits update all linked shots. Creates from defaults and saves without a host, validates atomically, one undo step; identical edits are no-ops. See docs/render-settings.md"),
 CommandSpec::new("render.scene", "Inspect Render Scene", crate::checked!("render.scene", scene)).noundo().at("RENDER", "SCENE").icon("render_scene")
     .contract(&crate::schema::TypedContract::<crate::schema::render_info::NoParams>::new())
     .output(crate::schema::output_schema_for::<crate::schema::render_info::RenderSceneInfo>)
@@ -419,7 +420,22 @@ fn get_settings(s: &mut Session, params: &Value) -> Result<Value> {
     let info = match request.name {
         None => {
             let setups = s.doc.render.setups.iter().map(|(name, setup)| Ok((name.clone(), setup_fields(cmd, setup)?))).collect::<Result<_>>()?;
-            RenderSettingsInfo::All { setups, defaults: setup_fields(cmd, &RenderSetup::default())? }
+            let styles = s
+                .doc
+                .render
+                .styles
+                .iter()
+                .map(|(name, style)| {
+                    let fields = serde_json::to_value(style).map_err(|e| bad(cmd, e.to_string()))?;
+                    Ok((name.clone(), fields.as_object().cloned().ok_or_else(|| bad(cmd, "invalid image style"))?))
+                })
+                .collect::<Result<_>>()?;
+            RenderSettingsInfo::All {
+                styles,
+                style_links: s.doc.render.style_links.clone(),
+                setups,
+                defaults: setup_fields(cmd, &RenderSetup::default())?,
+            }
         }
         Some(name) => {
             RenderSettings::validate_name(&name).map_err(|e| bad(cmd, e.to_string()))?;
@@ -443,18 +459,91 @@ fn setup_fields(cmd: &str, setup: &RenderSetup) -> Result<SetupFields> {
 struct SetSettings {
     name: String,
     set: Value,
+    style: Option<StyleEdit>,
+}
+
+fn edit_style(settings: &mut RenderSettings, shot: &str, setup: &mut RenderSetup, edit: Option<StyleEdit>) -> Result<()> {
+    let cmd = "render.settings.set";
+    let invalid = |e: solidcraft_doc::DocError| bad(cmd, e.to_string());
+    let unknown = || bad(cmd, "unknown image style");
+    let capture = |relative: bool| -> Result<ImageStyle> {
+        Ok(ImageStyle {
+            finishing: setup.finishing().ok_or_else(|| bad(cmd, "save ray tracing or GPU path settings first"))?,
+            reference_width: relative.then_some(setup.width),
+        })
+    };
+    match edit {
+        Some(StyleEdit::Save { name, relative_bloom }) => {
+            if settings.styles.insert(name, capture(relative_bloom)?).is_some() {
+                return Err(bad(cmd, "style name already in use"));
+            }
+        }
+        Some(StyleEdit::Duplicate { source, name }) => {
+            let copy = *settings.styles.get(&source).ok_or_else(unknown)?;
+            if settings.styles.insert(name, copy).is_some() {
+                return Err(bad(cmd, "style name already in use"));
+            }
+        }
+        Some(StyleEdit::Remove { name }) => {
+            if settings.style_links.values().any(|link| link == &name) {
+                return Err(bad(cmd, "detach linked shots before removing a style"));
+            }
+            settings.styles.remove(&name).ok_or_else(unknown)?;
+        }
+        Some(StyleEdit::Apply { name, linked }) => {
+            setup.apply_style(*settings.styles.get(&name).ok_or_else(unknown)?).map_err(invalid)?;
+            settings.style_links.remove(shot);
+            if linked {
+                settings.style_links.insert(shot.to_owned(), name);
+            }
+            return Ok(());
+        }
+        Some(StyleEdit::Detach) => {
+            settings.style_links.remove(shot);
+        }
+        None => {}
+    }
+    let Some(link) = settings.style_links.get(shot) else { return Ok(()) };
+    let style = settings.styles.get_mut(link).ok_or_else(unknown)?;
+    let previous = settings.setups.get(shot).ok_or_else(|| bad(cmd, "unknown linked shot"))?;
+    if setup.finishing() == previous.finishing() {
+        if setup.width != previous.width {
+            setup.apply_style(*style).map_err(invalid)?;
+        }
+    } else {
+        let mut next = capture(style.reference_width.is_some())?;
+        // Editing color must not quantize the reference radius at a smaller shot size.
+        if let (Some(old), Some(new), Some(base)) = (previous.finishing().and_then(|f| f.bloom), &mut next.finishing.bloom, style.finishing.bloom)
+            && old.radius == new.radius
+        {
+            new.radius = base.radius;
+            next.reference_width = style.reference_width;
+        }
+        setup.apply_style(next).map_err(invalid)?;
+        *style = next;
+        for (name, other) in &mut settings.setups {
+            if name != shot && settings.style_links.get(name) == Some(link) {
+                other.apply_style(next).map_err(invalid)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn set_settings(s: &mut Session, params: &Value) -> Result<Value> {
     let cmd = "render.settings.set";
     let request: SetSettings = serde_json::from_value(params.clone()).map_err(|e| bad(cmd, e.to_string()))?;
-    let setup = patched_settings(s, &request.name, &request.set, cmd)?;
+    let mut setup = patched_settings(s, &request.name, &request.set, cmd)?;
+    let mut settings = (*s.doc.render).clone();
+    if request.style.is_some() && !settings.setups.contains_key(&request.name) && setup.finishing().is_none() {
+        return Err(bad(cmd, "save the shot before editing styles"));
+    }
+    edit_style(&mut settings, &request.name, &mut setup, request.style)?;
     let reply = RenderSettingsSaved { name: request.name.clone(), setup: setup_fields(cmd, &setup)?, param_warnings: Vec::new() };
-    if s.doc.render.setups.get(&request.name) == Some(&setup) {
+    settings.setups.insert(request.name, setup);
+    if settings == *s.doc.render {
         return typed_reply(cmd, reply);
     }
-    let mut settings = (*s.doc.render).clone();
-    settings.setups.insert(request.name, setup);
     settings.validate().map_err(|e| bad(cmd, e.to_string()))?;
     s.doc_mut().render = Arc::new(settings);
     typed_reply(cmd, reply)

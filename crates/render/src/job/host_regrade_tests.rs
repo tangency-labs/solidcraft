@@ -29,7 +29,18 @@ impl ImageExecutor for FixtureExecutor {
     }
     fn begin(&self, _: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
         self.0.fetch_add(1, Ordering::Relaxed);
-        let pixels: Vec<_> = (0..request.width * request.height).map(|i| if i % 3 == 0 { [4.0, 0.5, 0.125, 0.5] } else { [0.0; 4] }).collect();
+        // White edge, dark surface with a narrow highlight, emissive display,
+        // fractional coverage and empty background in one linear frame.
+        let pixels: Vec<_> = (0..request.width * request.height)
+            .map(|i| match i % request.width {
+                0 => [1.0, 1.0, 1.0, 1.0],
+                1..=4 | 6 => [0.02, 0.02, 0.03, 1.0],
+                5 => [0.8, 0.9, 1.0, 1.0],
+                7..=10 => [6.0, 4.0, 2.0, 1.0],
+                11 => [4.0, 0.5, 0.125, 0.5],
+                _ => [0.0; 4],
+            })
+            .collect();
         let settings = Presentation { background: request.background, ..Default::default() };
         let mut rgba = vec![0; pixels.len() * 4];
         settings.display(request.width, request.height)?.encode(&pixels, &mut rgba, &cancel)?;
@@ -167,6 +178,31 @@ fn regrade_is_exact_nondestructive_geometry_free_and_flattens_repeated_master_ow
     assert!(host.admitted_bytes() > frame.png().len() as u64, "raw source and origin metadata leases remain live");
     drop(frame);
     assert_eq!(host.admitted_bytes(), 0);
+}
+
+#[test]
+fn image_style_reapplication_starts_from_the_same_linear_samples() {
+    let (host, source, begins, mut warm) = fixture(true);
+    let frame = source.frame().unwrap().unwrap();
+    let raw = frame.linear_exr().unwrap().to_vec();
+    warm.finishing.rgb_gain = [1.25, 1.0, 0.75];
+    let first = host.submit_regrade(identity(2), &source, warm).unwrap();
+    finish(&host, &first);
+    let again = host.submit_regrade(identity(3), &first, warm).unwrap();
+    finish(&host, &again);
+    let once = first.frame().unwrap().unwrap();
+    let twice = again.frame().unwrap().unwrap();
+    assert_ne!(once.png(), frame.png());
+    assert_eq!(twice.png(), once.png());
+    warm.transparent_background = true;
+    let alpha = host.submit_regrade(identity(4), &again, warm).unwrap();
+    finish(&host, &alpha);
+    let alpha = alpha.frame().unwrap().unwrap();
+    assert_ne!(alpha.png(), once.png());
+    for result in [frame, once, twice, alpha] {
+        assert_eq!(result.linear_exr().unwrap(), raw);
+    }
+    assert_eq!(begins.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -53,6 +53,32 @@ pub(super) fn apply(app: &mut SolveApp, reply: &serde_json::Value) -> Result<(),
     Ok(())
 }
 
+/// Resolve indices only after collection. The bounded result list can shift
+/// while the derivative is being computed.
+pub(super) fn finish_style_pair(app: &mut SolveApp) {
+    let view = &mut app.render_workspace.view;
+    let Some([source, target]) = view.style_pair else { return };
+    let index = |id| view.retained.iter().position(|result| result.frame.job == id);
+    if view.job != Some(target) || index(source).is_none() {
+        view.style_pair = None;
+        return;
+    }
+    if let (Some(left), Some(right)) = (index(source), index(target)) {
+        view.style_pair = None;
+        if let Err(error) = app.run("render.compare", json!({"left":left,"right":right})) {
+            app.set_status(error, true);
+        }
+    } else if app
+        .session
+        .render_job_handle(target)
+        .ok()
+        .and_then(|h| h.status().ok())
+        .is_none_or(|s| matches!(s.progress.phase, solidcraft_engine::render::job::Phase::Cancelled | solidcraft_engine::render::job::Phase::Failed))
+    {
+        view.style_pair = None;
+    }
+}
+
 pub(super) fn start_default(app: &mut SolveApp) -> Result<(), String> {
     sync_results(app);
     if app.render_workspace.view.compare.is_some() {

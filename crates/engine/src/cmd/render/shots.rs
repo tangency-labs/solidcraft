@@ -26,6 +26,7 @@ fn change(s: &mut Session, params: &Value, operation: ShotOperation) -> Result<V
         if input.new_name.is_some() {
             return Err(bad(command, "remove does not accept a destination name"));
         }
+        settings.style_links.remove(&input.name);
         settings.setups.remove(&input.name);
         None
     } else {
@@ -35,7 +36,11 @@ fn change(s: &mut Session, params: &Value, operation: ShotOperation) -> Result<V
             return Err(bad(command, "destination already exists; saved shots are never overwritten"));
         }
         settings.setups.insert(destination.clone(), source);
+        if let Some(style) = settings.style_links.get(&input.name).cloned() {
+            settings.style_links.insert(destination.clone(), style);
+        }
         if operation == ShotOperation::Rename {
+            settings.style_links.remove(&input.name);
             settings.setups.remove(&input.name);
         }
         Some(destination)

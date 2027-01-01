@@ -7,7 +7,7 @@ use crate::schema::{
     TypedContract, output_schema_for,
     render_ui::{
         BatchParams, BatchResult, CheckReport, CloseResultParams, CompareDivider, CompareParams, CompareSide, OutputSize, RESULT_VIEW_FORMS,
-        ResultIndex, ResultViewName, ResultViewParams, ResultViewResult,
+        ResultIndex, ResultViewName, ResultViewParams, ResultViewResult, StyleOutput,
     },
 };
 use crate::{Result, Session, params::bad};
@@ -128,7 +128,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("render_image").noundo().doc_only().at("RENDER", "BATCH")
         .enabled(|s| s.render_batch_ready())
         .contract(&BATCH).output(output_schema_for::<BatchResult>)
-        .params("request?: render.start parameters, shared across all saved shots except camera. Alternatively saved_settings:true requires a saved GPU path job for each shot on Penumbra without a shared request. Default: first saved setup in name order. Captures up to 32 shot cameras and queues sequentially through render.start; returns {queued:n}. Refuses active renders, no shots or stale geometry. render.status (also with {}) and the UI tick advance the queue; Cancel on the active job drops waiting shots. No design/history/revision change."),
+        .params("request?: render.start parameters, shared across all saved shots except camera. style_outputs?: 1..8 ordered {shot,style,width,height,transparent_background?,linear_exr?} rows instead, each using its saved camera and job. Alternatively saved_settings:true requires a saved GPU path job for each shot on Penumbra without a shared request. Default: first saved setup in name order. Captures up to 32 shot cameras and queues sequentially through render.start; returns {queued:n}. Refuses active renders, no shots or stale geometry. render.status (also with {}) and the UI tick advance the queue; Cancel on the active job drops waiting shots. No design/history/revision change."),
 ];
 
 fn copy_check(_: &mut Session, params: &Value) -> Result<Value> {
@@ -177,16 +177,76 @@ fn divider(_: &mut Session, params: &Value) -> Result<Value> {
     Ok(json!({"position":input.position.clamp(0.05,0.95)}))
 }
 
+pub(crate) struct BatchEntry {
+    pub label: String,
+    pub camera: solidcraft_viewport::Camera,
+    output: Option<StyleOutput>,
+}
+
+pub(crate) fn batch_entries(s: &Session, params: &Value) -> Result<Vec<BatchEntry>> {
+    let bad_row = |why: &str| bad("render.batch", why);
+    let Some(rows) = params.get("style_outputs").filter(|v| !v.is_null()) else {
+        return Ok(s.doc.render.setups.iter().map(|(name, setup)| BatchEntry { label: name.clone(), camera: setup.camera, output: None }).collect());
+    };
+    let rows = rows.as_array().filter(|v| (1..=8).contains(&v.len())).ok_or_else(|| bad_row("expected 1..8 style outputs"))?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let output: StyleOutput = serde_json::from_value(row.clone()).map_err(|e| bad_row(&e.to_string()))?;
+            let setup = s.doc.render.setups.get(&output.shot).ok_or_else(|| bad_row("unknown saved shot"))?;
+            if !s.doc.render.styles.contains_key(&output.style) {
+                return Err(bad_row("unknown image style"));
+            }
+            let label = format!("{:02}-{}-{}-{}x{}", index + 1, output.shot, output.style, output.width, output.height);
+            solidcraft_doc::render_settings::RenderSettings::validate_name(&label)
+                .map_err(|_| bad_row("shorten the shot or style name for batch output"))?;
+            Ok(BatchEntry { label, camera: setup.camera, output: Some(output) })
+        })
+        .collect()
+}
+
 /// Make only one transient saved request at a time, in the same order as
 /// the camera rows. Both native passes use the same immutable document.
 pub(crate) fn saved_batch_rows<'a>(
     s: &'a Session,
+    entries: &'a [BatchEntry],
     cancel: &'a solidcraft_render::job::CancelToken,
 ) -> impl ExactSizeIterator<Item = Result<Value>> + 'a {
-    s.doc.render.setups.iter().map(move |(name, setup)| {
+    use solidcraft_doc::render_settings::RenderJob;
+    entries.iter().map(move |entry| {
+        let name = &entry.label;
         cancel.check().map_err(crate::render_jobs::job_error)?;
         let refusal = |why: &str| bad("render.batch", format!("shot {name}: {why}"));
-        let Some(solidcraft_doc::render_settings::RenderJob::GpuPath { options, .. }) = &setup.job else {
+        let key = entry.output.as_ref().map_or(name, |row| &row.shot);
+        let source = s.doc.render.setups.get(key).ok_or_else(|| refusal("unknown saved shot"))?;
+        let mut variant;
+        let setup = if let Some(row) = &entry.output {
+            variant = source.clone();
+            variant.width = row.width;
+            variant.height = row.height;
+            match &mut variant.job {
+                Some(RenderJob::GpuPath { options, transparent_background }) => {
+                    *transparent_background = row.transparent_background.unwrap_or(*transparent_background);
+                    options.linear_exr = row.linear_exr.unwrap_or(options.linear_exr);
+                }
+                Some(RenderJob::CpuRaytrace { options, transparent_background }) => {
+                    *transparent_background = row.transparent_background.unwrap_or(*transparent_background);
+                    if let Some(raw) = row.linear_exr {
+                        options.output.get_or_insert_with(Default::default).linear_exr = raw;
+                    }
+                }
+                _ => return Err(refusal("save ray tracing or GPU path settings first")),
+            }
+            let style = s.doc.render.styles.get(&row.style).ok_or_else(|| refusal("unknown image style"))?;
+            variant.apply_style(*style).map_err(|why| refusal(&why.to_string()))?;
+            if matches!(variant.job, Some(RenderJob::CpuRaytrace { .. })) {
+                return Ok(json!({"settings":variant}));
+            }
+            &variant
+        } else {
+            source
+        };
+        let Some(RenderJob::GpuPath { options, .. }) = &setup.job else {
             return Err(refusal("save GPU path settings before rendering this batch"));
         };
         setup.validate().map_err(|why| refusal(&why.to_string()))?;
@@ -211,6 +271,12 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
     }
     for name in s.doc.render.setups.keys() {
         solidcraft_doc::render_settings::RenderSettings::validate_name(name).map_err(|error| bad("render.batch", error.to_string()))?;
+    }
+    if input.style_outputs.is_some() {
+        if input.saved_settings || input.request.is_some() {
+            return Err(bad("render.batch", "style outputs cannot share a request or saved_settings"));
+        }
+        return Ok(None);
     }
     if input.saved_settings {
         if input.request.is_some() {
@@ -246,20 +312,18 @@ pub(crate) fn shared_batch_request(s: &Session, params: &Value) -> Result<Option
 }
 
 fn batch(s: &mut Session, params: &Value) -> Result<Value> {
+    let entries = batch_entries(s, params)?;
     let requests = match shared_batch_request(s, params)? {
         Some(common) => {
             let shared = std::sync::Arc::new(common);
             vec![shared; s.doc.render.setups.len()]
         }
-        None => saved_batch_rows(s, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
+        None => saved_batch_rows(s, &entries, &Default::default()).map(|row| row.map(std::sync::Arc::new)).collect::<Result<Vec<_>>>()?,
     };
-    let shots = s
-        .doc
-        .render
-        .setups
-        .iter()
+    let shots = entries
+        .into_iter()
         .zip(requests)
-        .map(|((name, shot), request)| crate::render_jobs::BatchShot { name: name.clone(), camera: shot.camera, request })
+        .map(|(entry, request)| crate::render_jobs::BatchShot { name: entry.label, camera: entry.camera, request })
         .collect();
     let queued = s.start_render_batch(shots)?;
     Ok(json!({"queued":queued}))
@@ -589,6 +653,41 @@ fn batch_fixture(count: usize) -> Session {
 
 #[cfg(test)]
 #[test]
+fn image_style_batch_scales_each_saved_variant_before_admitting_any_row() {
+    let mut s = batch_fixture(1);
+    let cmd = "render.settings.set";
+    s.execute(
+        cmd,
+        &json!({"name":"Shot 00","set":{"width":128,"height":64,"job":{"method":"gpu_path","options":{
+        "samples":2,"finishing":{"bloom":{"strength":0.2,"radius":3}}}}},"style":{"action":"save","name":"Glow","relative_bloom":true}}),
+    )
+    .unwrap();
+    let row = |width| json!({"shot":"Shot 00","style":"Glow","width":width,"height":64,"linear_exr":true});
+    let mut input = json!({"style_outputs":[row(128),row(256)]});
+    let original = s.doc.clone();
+    let entries = batch_entries(&s, &input).unwrap();
+    assert_eq!(entries[1].label, "02-Shot 00-Glow-256x64");
+    let token = solidcraft_render::job::CancelToken::default();
+    let rows = saved_batch_rows(&s, &entries, &token).collect::<Result<Vec<_>>>().unwrap();
+    for (index, width) in [128, 256].into_iter().enumerate() {
+        let setup = &rows[index]["settings"];
+        assert_eq!(setup["width"], width);
+        assert_eq!(setup["job"]["options"]["finishing"]["bloom"]["radius"], 3 * (index + 1));
+        assert_eq!(setup["job"]["options"]["linear_exr"], true);
+        assert_eq!(setup["camera"], json!(original.render.setups["Shot 00"].camera));
+    }
+    input["style_outputs"][1]["transparent_background"] = json!(true);
+    let err = s.execute("render.batch", &input).unwrap_err();
+    assert!(err.to_string().contains("opaque"), "{err}");
+    assert!(s.render_queue_state().job.is_none());
+    assert_eq!(s.doc.render, original.render);
+    for invalid in [json!({"style_outputs":[]}), json!({"style_outputs":[row(0)]}), json!({"style_outputs":[row(128)],"request":{}})] {
+        assert!(s.execute("render.batch", &invalid).is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     use crate::render_preparation::batch_payload;
     let mut s = batch_fixture(2);
@@ -605,8 +704,9 @@ fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     assert_eq!(common, Some(json!({"settings":original.render.setups["Shot 00"]})));
     assert_eq!(common, shared_batch_request(&s, &json!({"saved_settings":false})).unwrap());
     assert!(shared_batch_request(&s, &json!({"saved_settings":true})).unwrap().is_none());
-    let (first, counts) = batch_payload::count_rows(saved_batch_rows(&s, &token), &token).unwrap();
-    let arena = batch_payload::Payload::from_rows(saved_batch_rows(&s, &token), counts, &token).unwrap();
+    let entries = batch_entries(&s, &json!({})).unwrap();
+    let (first, counts) = batch_payload::count_rows(saved_batch_rows(&s, &entries, &token), &token).unwrap();
+    let arena = batch_payload::Payload::from_rows(saved_batch_rows(&s, &entries, &token), counts, &token).unwrap();
     assert_eq!(first, arena.shot(0, &token).unwrap());
     assert_eq!(arena.heap_bytes().unwrap(), counts.bytes().unwrap());
     s.execute("render.settings.set", &json!({"name":"Shot 01","set":{"width":128}})).unwrap();
@@ -616,7 +716,7 @@ fn render_results_batch_saved_settings_keep_each_funded_snapshot() {
     assert!(arena.shot(2, &token).is_err());
     token.cancel();
     assert!(arena.shot(1, &token).is_err());
-    assert!(batch_payload::count_rows(saved_batch_rows(&s, &token), &token).is_err());
+    assert!(batch_payload::count_rows(saved_batch_rows(&s, &entries, &token), &token).is_err());
 }
 
 #[cfg(test)]
