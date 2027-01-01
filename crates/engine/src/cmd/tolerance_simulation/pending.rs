@@ -8,7 +8,7 @@ use solidcraft_feature_tolerance::study::simulation::Progress;
 use solidcraft_feature_tolerance::study::simulation::Run;
 
 use super::{CMD, EngineError, Plan, Result, Session, Simulation, Study, TrialCounts, Value, bad, batch_counts, simulation_error};
-use crate::schema::tolerance_simulation::SimulationProgress;
+use crate::schema::tolerance_simulation::{SimulationProgress, ToleranceSimulationParams};
 
 pub(super) struct Request<'a> {
     pub definition: &'a Value,
@@ -37,25 +37,38 @@ pub(super) enum Step {
     Progress(SimulationProgress),
 }
 
-/// A stale poll cannot consume somebody else's run. Once taken, a changed or invalid input drops it.
-pub(super) fn take(s: &mut Session, resume: Option<u32>, cancel: bool) -> Result<Option<Box<Pending>>> {
-    match resume {
-        Some(token) if s.tolerance_run.as_ref().is_some_and(|job| job.token == token) => Ok(s.tolerance_run.take()),
-        Some(_) => Err(bad(CMD, "no matching run in this session: use the latest resume token or start again")),
-        None if cancel => Err(bad(CMD, "cancel requires a resume token")),
-        None if s.tolerance_run.is_some() => Err(bad(CMD, "resume or cancel the unfinished simulation first")),
-        None => Ok(None),
+/// Check the requested mode before consuming a cursor. An invalid poll can be corrected
+/// with the same token. Changed study inputs still invalidate the run.
+pub(super) fn take(s: &mut Session, options: &ToleranceSimulationParams) -> Result<Option<Box<Pending>>> {
+    if options.progress && (options.batch.is_some() || options.resume.is_some() || options.cancel) {
+        return Err(bad(CMD, "use progress only to start a run without batch, resume or cancel"));
+    }
+    if options.cancel && (options.resume.is_none() || options.batch.is_some()) {
+        return Err(bad(CMD, "cancel requires a resume token without batch"));
+    }
+    if options.batch.is_some_and(|n| !(1..=1024).contains(&n)) {
+        return Err(bad(CMD, "batch must be 1 to 1024"));
+    }
+    match (options.resume, s.tolerance_run.as_deref()) {
+        (Some(token), Some(job)) if job.token == token => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if options.batch.is_some() && matches!(job.work, Work::Background(_)) {
+                return Err(bad(CMD, "a background run chooses its own batches"));
+            }
+            Ok(s.tolerance_run.take())
+        }
+        (Some(_), _) => Err(bad(CMD, "no matching run in this session: use the latest resume token or start again")),
+        (None, Some(_)) => Err(bad(CMD, "resume or cancel the unfinished simulation first")),
+        (None, None) => Ok(None),
     }
 }
 
 impl Request<'_> {
-    pub(super) fn advance(self, s: &mut Session, previous: Option<Box<Pending>>, batch: Option<usize>, cancel: bool) -> Result<Step> {
+    pub(super) fn advance(self, s: &mut Session, previous: Option<Box<Pending>>, options: &ToleranceSimulationParams) -> Result<Step> {
         if progress::cancelled() {
             return Err(EngineError::Cancelled(CMD.into()));
         }
-        if batch.is_some_and(|n| !(1..=1024).contains(&n)) {
-            return Err(bad(CMD, "batch must be 1 to 1024"));
-        }
+        let (batch, cancel) = (options.batch, options.cancel);
         let mut job = if let Some(job) = previous {
             if job.definition != *self.definition || job.plan != self.plan || job.targets != self.targets || job.work.study() != self.study {
                 return Err(bad(CMD, "simulation input changed: start again"));
@@ -63,7 +76,7 @@ impl Request<'_> {
             job
         } else {
             let run = Run::new(self.study, &self.plan).map_err(simulation_error)?;
-            if batch.is_none() && !crate::on_window_thread() && !cfg!(target_arch = "wasm32") {
+            if batch.is_none() && !options.progress {
                 return synchronous(run, self.plan).map(Step::Done);
             }
             let work = Work::start(run, batch.is_some())?;
@@ -87,10 +100,7 @@ impl Request<'_> {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Work::Background(mut worker) => {
-                if batch.is_some() {
-                    return Err(bad(CMD, "a background run chooses its own batches"));
-                }
-                // Always hand the window a cursor before collecting a result, even for tiny studies.
+                // Always hand the caller a cursor before collecting a result, even for tiny studies.
                 if job.token != 0
                     && !cancel
                     && let Some(result) = worker.finished()?

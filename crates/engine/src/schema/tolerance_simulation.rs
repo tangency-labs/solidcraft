@@ -24,6 +24,10 @@ pub struct ToleranceSimulationParams {
     #[serde(default)]
     #[schemars(range(min = 0.8, max = 0.999_999))]
     pub confidence: Option<f64>,
+    /// By default one call returns the complete report on every platform. Set `progress` to true
+    /// only at startup to use a native worker or cooperative web calls. Omit `batch` on this start.
+    #[serde(default)]
+    pub progress: bool,
     /// Start a cooperative run or change its next slice. At most this many attempts per call.
     #[serde(default)]
     #[schemars(range(min = 1, max = 1024))]
@@ -31,7 +35,7 @@ pub struct ToleranceSimulationParams {
     /// Continue the last running reply in this session. Repeat its definition, trials, seed and confidence.
     #[serde(default)]
     pub resume: Option<u32>,
-    /// Discard the indicated run and report its progress without a verdict.
+    /// Discard a run with `resume` and report its progress without a verdict. Omit `batch` and `progress`.
     #[serde(default)]
     pub cancel: bool,
 }

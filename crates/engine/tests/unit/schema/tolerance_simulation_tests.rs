@@ -22,7 +22,10 @@ fn request() -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceSimulationParams>(), &["batch", "cancel", "confidence", "definition", "resume", "seed", "trials"]);
+    assert_keys(
+        input_schema_for::<ToleranceSimulationParams>(),
+        &["batch", "cancel", "confidence", "definition", "progress", "resume", "seed", "trials"],
+    );
 }
 
 #[test]
@@ -38,6 +41,8 @@ fn tolerance_simulation_replies_with_its_schema() {
     for p in [request(), judged] {
         let r = session_at(ParamCheck::Strict).execute("tolerance.study.simulate", &p).unwrap();
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+        assert_eq!(r["status"], "complete");
+        assert!(r.get("resume").is_none());
         for counts in [&r["assembly"], &r["measures"][0]["counts"]] {
             assert_eq!(counts["attempts"], 100);
             assert_eq!(counts["solved"], 100);
@@ -57,17 +62,24 @@ fn tolerance_simulation_replies_with_its_schema() {
 fn running_and_cancelled_replies_also_match_the_contract() {
     let schema = output_schema_for::<ToleranceSimulationReply>();
     let root = schema.as_value();
-    let mut p = request();
-    p["batch"] = json!(5);
-    let mut s = session_at(ParamCheck::Strict);
-    let running = s.execute("tolerance.study.simulate", &p).unwrap();
-    assert!(conforms(root, root, &running), "{running}");
-    assert_eq!(running["status"], "running");
-    p["resume"] = running["resume"].clone();
-    p["cancel"] = json!(true);
-    let cancelled = s.execute("tolerance.study.simulate", &p).unwrap();
-    assert!(conforms(root, root, &cancelled), "{cancelled}");
-    assert_eq!(cancelled["status"], "cancelled");
-    assert_eq!(cancelled["cancelled"], 95);
-    assert!(cancelled.get("assembly").is_none());
+    for (option, value) in [("batch", json!(5)), ("progress", json!(true))] {
+        let mut p = request();
+        p[option] = value;
+        let mut s = session_at(ParamCheck::Strict);
+        let running = s.execute("tolerance.study.simulate", &p).unwrap();
+        assert!(conforms(root, root, &running), "{running}");
+        assert_eq!(running["status"], "running");
+        assert!(running["resume"].is_u64());
+        p.as_object_mut().unwrap().remove(option);
+        p["resume"] = running["resume"].clone();
+        p["cancel"] = json!(true);
+        let cancelled = s.execute("tolerance.study.simulate", &p).unwrap();
+        assert!(conforms(root, root, &cancelled), "{cancelled}");
+        assert_eq!(cancelled["status"], "cancelled");
+        if option == "batch" {
+            assert_eq!(cancelled["cancelled"], 95);
+        }
+        assert_eq!(cancelled["completed"].as_u64().unwrap() + cancelled["cancelled"].as_u64().unwrap(), 100);
+        assert!(cancelled.get("assembly").is_none());
+    }
 }

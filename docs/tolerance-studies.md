@@ -234,20 +234,27 @@ numbers in variable order, shared effects, unit, seed, generator, trial budget, 
 and reduction order. `trials` is the requested budget. Each `attempted` build is counted in
 `completed` once its outcome is classified, including an unsolved outcome.
 
-1. For a cooperative run, send the same request with `"batch": 100`. A call advances up to that
-   many attempts. Work per call is also capped for expensive studies. The browser always runs
-   cooperatively. Return to the event loop between calls.
-2. While `status` is `running`, repeat the request in the same session with the latest `resume`
-   token. You can change `batch` between 1 and 1024. Each reply reports the new batch and
-   cumulative outcomes. After sampling, each cooperative call reduces one measure. Wait for
-   `complete` even when all attempts have been counted.
-3. To stop, send the next continuation with `"cancel": true`. The `cancelled` reply counts
-   discarded attempts and gives no verdict. A stop from the host still returns a cancellation
-   error. Closing the session drops the run. There is no on-disk checkpoint.
+By default a single call returns the complete report, including on the desktop window and
+the web. A stop from the host returns a cancellation error without a report.
 
-With no batch size, a desktop window starts a worker. Poll with the same inputs and the latest
-token. Other native callers wait for a complete report and can watch progress. Each session
-holds at most one pending run. Changing the definition, resolved inputs, trial budget, seed or
+To receive intermediate results, choose one start option.
+
+- `"progress": true` starts a background worker on native platforms. On the web it advances a
+  cooperative slice on each call.
+- `"batch": 100` advances up to 100 attempts per cooperative call on any platform. The work per
+  call is also capped for expensive studies.
+
+While `status` is `running`, repeat the study inputs with the latest `resume` token in the same
+session. Omit `progress` when resuming. Only cooperative runs accept a new `batch` size from
+1 to 1024. Return to the event loop between calls. Each reply reports new and cumulative
+outcomes. After sampling, each cooperative call reduces one measure. Wait for `complete`
+even when all attempts have been counted.
+
+To discard an unfinished run, send the same inputs with `resume` and `"cancel": true`.
+Omit both start options. The `cancelled` reply counts discarded attempts and gives no verdict.
+Closing the session drops the run. There is no on-disk checkpoint.
+
+Each session holds at most one pending run. Changing the definition, resolved inputs, trial budget, seed or
 confidence on continuation invalidates it. A token can only advance its own run once.
 
 The final `convergence` entries are cumulative assembly counts at up to 16 fixed checkpoints.

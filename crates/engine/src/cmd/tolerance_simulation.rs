@@ -40,7 +40,9 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceSimulationReply>)
 .params(
-    "definition: as tolerance.study.evaluate takes it; a variable the measures use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.8..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. batch?: 1..=1024 for cooperative calls. On the window or web expect a running reply. Repeat the inputs with resume: token to continue, cancel?: true to discard. Cancelled: no verdict. \
+    "definition: as tolerance.study.evaluate takes it; a variable the measures use cannot be limits_only. trials?: 1..=500000 (default 10000), seed?: integer (default 42), confidence?: 0.8..=0.999999 (default 0.95). The same seed gives the same counts, in any order of the variables. One call returns the complete report by default. A host stop returns a cancellation error. \
+     To receive progress, start with either progress?: true (native worker or cooperative web calls) or batch?: 1..=1024 (cooperative on any platform). \
+     Repeat the inputs with resume: latest token, omitting progress. Only cooperative continuations may set batch. To discard without a verdict, use resume with cancel: true and omit batch. \
      → status: running|cancelled, trials, attempted, completed, cancelled, cumulative, batch, measures_reduced, measures_requested, resume?; or status: complete, name?, trials, attempted, completed, cancelled, seed, generator, solver_revision, unit, reduction_order, draw_numbers, shared_effects, convergence, uncertainty, confidence, assembly: counts, measures: [{id, name, required: {lower?, upper?}, counts, below, above, value_count, values?: {mean, std_dev, min, max, p01, p05, p50, p95, p99}}], processes, in mm. \
      counts: {attempts, solved, failed, good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, good_percent_of_solved?, failed_ppm_min, failed_ppm_max, confidence, failed_ppm_at_least, failed_ppm_at_most, one_sided, upper_one_sided_ppm, two_sided_lower_ppm, two_sided_upper_ppm}. \
      Overall rates and failure limits use attempts. good_percent_of_solved uses solved. Each measure's statistics use value_count.",
@@ -93,18 +95,17 @@ fn values(values: &Values) -> SimulationValues {
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let ToleranceSimulationParams { definition, trials, seed, confidence, batch, resume, cancel } =
-        serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let mut plan = Plan::new(seed.unwrap_or(DEFAULT_SEED));
-    plan.trials = trials.unwrap_or(plan.trials);
-    plan.confidence = confidence.unwrap_or(plan.confidence);
+    let options: ToleranceSimulationParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
+    let mut plan = Plan::new(options.seed.unwrap_or(DEFAULT_SEED));
+    plan.trials = options.trials.unwrap_or(plan.trials);
+    plan.confidence = options.confidence.unwrap_or(plan.confidence);
 
-    let previous = pending::take(s, resume, cancel)?;
-    let (study, targets) = read(&definition, &mut Lengths::of(s))?;
+    let previous = pending::take(s, &options)?;
+    let (study, targets) = read(&options.definition, &mut Lengths::of(s))?;
     let request = pending::Request { definition: p.get("definition").ok_or_else(|| bad(CMD, "missing definition"))?, study: &study, targets, plan };
-    let result = match request.advance(s, previous, batch, cancel)? {
+    let result = match request.advance(s, previous, &options)? {
         pending::Step::Done(result) => {
-            let report = reply(&definition, &study, &plan, &result)
+            let report = reply(&options.definition, &study, &plan, &result)
                 .ok_or_else(|| EngineError::Internal(CMD.to_string(), "a run without counts".to_string()))?;
             ToleranceSimulationReply::Complete(Box::new(report))
         }

@@ -225,6 +225,8 @@ fn cancelling_releases_the_run_and_cannot_report_a_pass() {
     assert!(s.execute(CMD, &p).is_err(), "a replayed token must not consume another batch");
     p["resume"] = next["resume"].clone();
     p["cancel"] = json!(true);
+    assert!(s.execute(CMD, &p).is_err(), "cancel cannot also request another batch");
+    p.as_object_mut().unwrap().remove("batch");
     let cancelled = s.execute(CMD, &p).unwrap();
     assert_eq!(cancelled["status"], "cancelled");
     assert_eq!(cancelled["completed"], 14);
@@ -285,17 +287,61 @@ fn a_numerically_unsolved_measure_supplies_no_value_or_conditional_yield() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
+fn the_window_keeps_the_one_call_report_and_host_cancellation() {
+    let p = gap(json!({"lower": "0 mm", "upper": "1 mm"}));
+    let expected = run(&p);
+    std::thread::spawn(move || {
+        solidcraft_engine::mark_window_thread();
+        let mut s = crate::session();
+        let result = s.execute(CMD, &p).unwrap();
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["completed"], 10_000);
+        assert!(result.get("resume").is_none());
+        assert_eq!(result, expected);
+
+        let stop = Arc::new(Progress::default());
+        stop.cancel();
+        assert!(matches!(watch(stop, || s.execute(CMD, &p)), Err(EngineError::Cancelled(_))));
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn conflicting_start_options_do_not_create_a_run() {
+    let mut s = crate::session();
+    let mut p = gap(json!(null));
+    p["progress"] = json!(true);
+    p["batch"] = json!(1);
+    assert!(s.execute(CMD, &p).is_err());
+    p.as_object_mut().unwrap().remove("batch");
+    p["cancel"] = json!(true);
+    assert!(s.execute(CMD, &p).is_err());
+    p["progress"] = json!(false);
+    assert!(s.execute(CMD, &p).is_err());
+    p["cancel"] = json!(false);
+    assert_eq!(s.execute(CMD, &p).unwrap()["status"], "complete");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
 fn the_window_can_cancel_a_background_run_even_if_sampling_has_finished() {
     std::thread::spawn(|| {
         solidcraft_engine::mark_window_thread();
         let mut s = crate::session();
         let mut p = gap(json!({"lower": "-10 mm"}));
         p["trials"] = json!(1);
+        p["progress"] = json!(true);
         let r = s.execute(CMD, &p).unwrap();
         assert_eq!(r["status"], "running");
         assert!(r.get("assembly").is_none());
         p["resume"] = r["resume"].clone();
+        assert!(s.execute(CMD, &p).is_err(), "progress is a start option");
+        p.as_object_mut().unwrap().remove("progress");
         assert!(crate::session().execute(CMD, &p).is_err());
+        p["batch"] = json!(1);
+        assert!(s.execute(CMD, &p).is_err(), "a worker cannot switch to cooperative mode");
+        p.as_object_mut().unwrap().remove("batch");
         p["cancel"] = json!(true);
         let end = s.execute(CMD, &p).unwrap();
         assert_eq!(end["status"], "cancelled");
