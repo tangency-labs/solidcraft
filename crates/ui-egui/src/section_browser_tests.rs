@@ -1970,28 +1970,77 @@ fn a_dialog_whose_plane_gave_way_to_another_cut_keeps_the_saved_planes() {
 }
 
 /// The same with the section shown again beside the other cut: its planes come back under other numbers,
-/// and the one the dialog had is now the section's other plane. Save took that one out.
+/// and the one the dialog had is now the section's other plane. Save took that one out. It moves the plane
+/// the dialog was opened on, under its new number; where that one is taken off show, the saved section
+/// stays as it is and the dialog's plane is a section of its own.
 #[test]
 fn a_dialog_whose_plane_came_back_under_another_number_keeps_the_saved_planes() {
-    let mut h = harness();
-    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
-    h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Other"})).unwrap();
-    h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
-    h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
-    h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
-    let before = planes_of(&h, "Pair");
-    crate::dialogs::edit_section_plane(&mut h.app, Some(2));
-    h.frames(3);
-    for (name, shown) in [("Pair", false), ("Other", true), ("Pair", true)] {
-        crate::browser::set_saved_section_shown(&mut h.app, name, shown);
+    for removed in [false, true] {
+        let mut h = harness();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"YZ","at":15,"save":"Other"})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XY","at":10})).unwrap();
+        h.app.run("inspect.section", json!({"plane":"XZ","at":10,"add":true})).unwrap();
+        h.app.run("inspect.section.save", json!({"name":"Pair"})).unwrap();
+        let (before, other) = (planes_of(&h, "Pair"), planes_of(&h, "Other"));
+        crate::dialogs::edit_section_plane(&mut h.app, Some(2));
         h.frames(3);
+        for (name, shown) in [("Pair", false), ("Other", true), ("Pair", true)] {
+            crate::browser::set_saved_section_shown(&mut h.app, name, shown);
+            h.frames(3);
+        }
+        let cut = |h: &Harness, id: u64| h.app.session.section.iter().find(|c| c.id == id).map(|c| (c.origin, c.normal));
+        assert_eq!(cut(&h, 2), Some((before[0].origin, before[0].normal)), "number 2 is Pair's first plane now");
+        assert_eq!(cut(&h, 3), Some((before[1].origin, before[1].normal)), "and number 3 the one in the dialog");
+        if removed {
+            h.app.run("inspect.section", json!({"remove":3})).unwrap();
+            h.frames(3);
+        }
+        set_offset(&mut h, "4 mm");
+        h.frames(2);
+        // The arrow and the rings stand on the dialog's plane, 4 mm from XZ, not on the other.
+        let (at, normal) = crate::dialogs::section_shown(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!((at.y.abs() - 4.0).abs() < 1e-9 && normal.y.abs() > 0.999, "removed {removed}: {at:?} {normal:?}");
+        ok(&mut h);
+        let after = planes_of(&h, "Pair");
+        assert_eq!(planes_of(&h, "Other"), other, "removed {removed}");
+        if removed {
+            assert_eq!(after, before);
+            assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
+        } else {
+            assert_eq!(after[0], before[0], "the other plane stays");
+            assert!((after[1].origin.y.abs() - 4.0).abs() < 1e-9 && (after[1].normal - before[1].normal).len() < 1e-9, "{after:?}");
+            assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2)]);
+        }
+        assert_eq!(h.app.session.section.len(), 3, "nothing else left the view, removed {removed}");
     }
-    let second = h.app.session.section.iter().find(|c| c.id == 2).unwrap();
-    assert_eq!((second.origin, second.normal), (before[0].origin, before[0].normal), "number 2 is Pair's first plane now");
+}
+
+/// The dialog's plane gone from view and its number another cut's, where six cuts are on show, as many as
+/// a section takes: Save says so, and nothing is saved or lost. With one cut less it saves.
+#[test]
+fn a_dialog_whose_plane_gave_way_says_when_there_is_no_room_for_it() {
+    let mut h = saved_section_open(2, true);
+    let before = planes_of(&h, "Pair");
+    crate::browser::set_saved_section_shown(&mut h.app, "Pair", false);
+    for at in [5, 10, 15, 20, 25, 30] {
+        h.app.run("inspect.section", json!({"plane":"YZ","at":at,"add":true})).unwrap();
+    }
+    h.frames(3);
+    let cuts = h.app.session.section.clone();
+    assert_eq!(cuts.len(), 6);
     set_offset(&mut h, "4 mm");
+    h.frames(2);
+    h.step(&json!({"widget":"Save"})).unwrap();
+    h.frames(3);
+    let said = h.app.dialog.as_ref().expect("the dialog stays open").error.clone().unwrap_or_default();
+    assert!(said.contains("at most 6 planes") && said.contains("remove one first"), "{said:?}");
+    assert_eq!((planes_of(&h, "Pair"), h.app.session.doc.saved_sections.len()), (before.clone(), 1));
+    assert_eq!(h.app.session.section, cuts);
+    h.app.run("inspect.section", json!({"remove":6})).unwrap();
     ok(&mut h);
     assert_eq!(planes_of(&h, "Pair"), before);
-    assert_eq!(saved_names(&h), [("Other".to_string(), 1), ("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
+    assert_eq!(saved_names(&h), [("Pair".to_string(), 2), ("Section 1".to_string(), 1)]);
 }
 
 /// A section with a hidden plane picked in the dialog's list, and saved as it is: the plane stays hidden.

@@ -140,15 +140,50 @@ pub(super) fn on_show(s: &Session, id: u64) -> bool {
 
 /// The plane Save moves, of the one the dialog edits: none where that left with its saved section
 /// (#46082). Undo can bring both back, so the dialog keeps them. A plane only taken off show is still
-/// the one meant, and the command says that it isn't there.
-pub(super) fn edited(s: &Session, d: &Dialog, edit: Option<u64>) -> Option<u64> {
-    edit.filter(|id| on_show(s, *id) || !d.extra.contains_key("saved") || saved_now(s, d).is_some())
+/// the one meant, and the command says that it isn't there. Taken off show and shown again, it can have
+/// another number: then that one is meant.
+fn edited(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Option<u64> {
+    let s = &app.session;
+    let edit = edit.filter(|id| on_show(s, *id) || !d.extra.contains_key("saved") || saved_now(s, d).is_some())?;
+    let now = d.extra.get("edited_plane").and_then(serde_json::Value::as_u64).zip(saved_now(s, d)).and_then(|(own, saved)| {
+        let shown = s.section.iter().chain(&s.section_hidden).map(|c| c.id);
+        std::iter::once(edit).chain(shown).find(|id| super::saved_plane_of(app, &saved.name, *id) == Some(own))
+    });
+    Some(now.unwrap_or(edit))
+}
+
+/// What Save does with the dialog's plane.
+pub(super) struct Target {
+    /// The plane on show that it moves; none where it adds one.
+    pub replace: Option<u64>,
+    /// The plane of the saved section it is kept in place of, where that section has others.
+    pub over: Option<u64>,
+    /// It becomes a saved section of its own, though the dialog is on one: another cut took the number of
+    /// the plane edited, and the saved section would lose planes (#46082).
+    pub apart: bool,
+}
+
+pub(super) fn target(app: &SolveApp, d: &Dialog, edit: Option<u64>) -> Target {
+    use serde_json::Value;
+    let s = &app.session;
+    let replace = edited(app, d, edit);
+    let saved = saved_now(s, d);
+    let over = match replace {
+        Some(id) => saved.and_then(|saved| super::saved_plane_of(app, &saved.name, id)),
+        None => saved.and(d.extra.get("saved_plane")).and_then(Value::as_u64),
+    };
+    let own = d.extra.get("edited_plane").and_then(Value::as_u64).filter(|_| replace.is_some());
+    let other = over.is_none() || own.is_some_and(|own| over != Some(own));
+    if other && would_drop_planes(s, d, replace) {
+        return Target { replace: None, over: None, apart: true };
+    }
+    Target { replace, over, apart: false }
 }
 
 /// Whether saving the plane `edit` of the section on show (none: a new one), which is none of the saved
 /// section's own, would put it in place of that section's several planes (#46082). A box is saved as a
 /// plane on purpose. A plane that is not on show is left to the command, which says so.
-pub(super) fn would_drop_planes(s: &Session, d: &Dialog, edit: Option<u64>) -> bool {
+fn would_drop_planes(s: &Session, d: &Dialog, edit: Option<u64>) -> bool {
     edit.is_none_or(|id| on_show(s, id))
         && saved_now(s, d).is_some_and(|saved| saved.planes.len() > 1 && super::section_box::of_saved(&saved.planes).is_none())
 }

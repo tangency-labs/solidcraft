@@ -12249,11 +12249,11 @@ pub(crate) fn run_dialog(app: &mut SolveApp, d: &Dialog) -> Result<(), String> {
     if section_box::by_plane(&d.kind)
         && let Kind::Section { offset, flip, hatch, edit, rx, ry, placement, .. } = &d.kind
     {
-        // The plane made: the one edited, else the one the command says it made (an added plane
-        // takes the lowest free id, so it need not be the last).
+        // The plane made or moved: the one the command says (an added plane takes the lowest free id, so
+        // it need not be the last, and the one edited can have got another number).
         let replied =
             replies.iter().rev().find(|(cmd, _)| cmd == "inspect.section").and_then(|(_, r)| r.pointer("/section/id")).and_then(Value::as_u64);
-        let made = match edit.filter(|id| section::on_show(&app.session, *id)).or(replied) {
+        let made = match replied.or_else(|| edit.filter(|id| section::on_show(&app.session, *id))) {
             Some(id) => app.session.section.iter().find(|c| c.id == id),
             None => app.session.section.last(),
         }
@@ -12556,7 +12556,7 @@ pub(crate) fn section_shown(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> 
     let Kind::Section { edit, .. } = &d.kind else { return None };
     let preview = crate::viewport::section_preview(app, d);
     let before = |id: u64| app.session.section.iter().chain(&app.session.section_hidden).any(|c| c.id == id);
-    let c = match section::edited(&app.session, d, *edit) {
+    let c = match section::target(app, d, *edit).replace {
         Some(id) => preview.iter().find(|c| c.id == id),
         None => preview.iter().find(|c| !before(c.id)),
     }?;
@@ -14777,23 +14777,15 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 p["slice"] = json!(length("Thickness", thickness)?);
                 p["flip"] = json!(false);
             }
-            let edit = section::edited(s, d, *edit);
+            let target = section::target(app, d, *edit);
             // A saved section of several planes keeps the others.
-            let over = match edit {
-                Some(id) => saved_plane_of(app, &name, id),
-                None => section::saved_now(s, d).and(d.extra.get("saved_plane")).and_then(Value::as_u64),
-            };
-            if let Some(over) = over {
+            if let Some(over) = target.over {
                 p["save_plane"] = json!(over);
             }
-            // Not the saved section's plane that the dialog was opened on: another cut took its place on show.
-            let own = d.extra.get("edited_plane").and_then(Value::as_u64).filter(|_| edit.is_some());
-            let other = over.is_none() || own.is_some_and(|own| over != Some(own));
-            match edit {
-                _ if other && section::would_drop_planes(s, d, edit) => {
-                    p["add"] = json!(true);
-                    p["save"] = json!(next_section_name(s));
-                }
+            if target.apart {
+                p["save"] = json!(next_section_name(s));
+            }
+            match target.replace {
                 Some(id) => p["replace"] = json!(id),
                 None => p["add"] = json!(true),
             }
