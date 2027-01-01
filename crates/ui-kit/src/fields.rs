@@ -3420,6 +3420,11 @@ impl NumberText {
         let number = parse_number(text).map(|number| number / self.scale);
         number.or_else(|| self.length.as_ref().and_then(|(host, _)| host.parse_length_mm(text, self.scale)))
     }
+
+    /// Whether the unit at the end of `text` may still go on, as `20 m` does to `20 mm`.
+    fn unit_may_go_on(&self, text: &str) -> bool {
+        self.length.as_ref().is_some_and(|(host, _)| super::value_focus::pending_unit(host.as_ref(), text))
+    }
 }
 
 /// Bounded integer or decimal preference with its original drag step and unit suffix.
@@ -3429,7 +3434,8 @@ pub fn number_field<T: egui::emath::Numeric>(ui: &mut Ui, value: &mut T, range: 
 }
 
 /// [`number_field`] for a length the caller keeps in millimetres, shown and typed in `unit`. A
-/// length typed with a unit ("10 mm", "0.5 in") keeps its own. `range` and `speed` are in
+/// length typed with a unit ("10 mm", "0.5 in") keeps its own. A unit that may still go on ("20 m"
+/// on the way to "20 mm") is taken when the field is left. `range` and `speed` are in
 /// millimetres. In millimetres it looks as [`number_field`] with the suffix " mm" does.
 pub fn number_length_field(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, speed: f64, unit: LengthUnit) -> Response {
     bounded_number_field(ui, value, range, speed, NumberUnit::Length(unit), true, false)
@@ -3518,7 +3524,13 @@ fn bounded_number_field<T: egui::emath::Numeric>(
             plain.format(value, decimals)
         }
     };
-    let mut response = super::add_number(ui, widget, format, move |typed| read.read(typed));
+    let typing = ui.ctx().clone();
+    let parse = move |typed: &str| {
+        // A light is saved at every key, so `20 mm` must not be 20 m on the way (#46405). egui reads
+        // the text once more when the field has lost the keyboard: a unit that ends there is taken then.
+        if read.unit_may_go_on(typed) && typing.memory(|memory| memory.has_focus(id)) { None } else { read.read(typed) }
+    };
+    let mut response = super::add_number(ui, widget, format, parse);
     // The click selected as many characters as the rounded text has. From now on the field shows
     // every digit, so select those (#46405).
     if compact && !editing && response.clicked() {

@@ -8804,6 +8804,55 @@ fn a_lights_lengths_follow_the_designs_unit() {
     }
 }
 
+/// #46405: a light is saved at every key, and `20 mm` typed a key at a time is `20 m` on the way.
+/// That is never saved, nor an undo step. `20 m` is taken when the field is left.
+#[test]
+fn a_unit_being_typed_does_not_move_a_light() {
+    use solidcraft_engine::schema::render_lights::Geometry;
+    let mut h = render_lights_fixture();
+    h.call("ui.resize", json!({"width":1440,"height":3000}));
+    h.app.run("document.units", json!({"units":"mm"})).unwrap();
+    setups::load(&mut h.app);
+    light::edit(&mut h.app, "render.lights.add", None, Some(json!({"kind":"point"}))).unwrap();
+    light::edit(&mut h.app, "render.lights.set", Some("point:0"), Some(json!({"position_mm":[10,0,0]}))).unwrap();
+    h.frames(3);
+    // The light's position in every undo step that has it, then in the design.
+    let positions = |h: &Harness| -> Vec<[f64; 3]> {
+        let designs = h.app.session.undo.iter().map(|step| &step.doc).chain([&h.app.session.doc]);
+        designs
+            .filter_map(|doc| doc.render.setups.get("Studio"))
+            .flat_map(|setup| solidcraft_engine::render_lights::inspect(setup).unwrap())
+            .filter_map(|light| match light.geometry {
+                Geometry::Point { position_mm, .. } => Some(position_mm),
+                _ => None,
+            })
+            .collect()
+    };
+    let type_keys = |h: &mut Harness, axis: usize, keys: &[&str]| {
+        h.step(&json!({"click":{"handle":format!("render:light:position_mm:{axis}")}})).unwrap();
+        for key in keys {
+            h.step(&json!({"text":key})).unwrap();
+            h.frames(2);
+            let seen = positions(h);
+            assert!(seen.iter().all(|position| position[axis] != 20000.0), "{key:?}: {seen:?}");
+        }
+    };
+    type_keys(&mut h, 0, &["2", "0", " ", "m", "m"]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let seen = positions(&h);
+    assert!(seen.iter().all(|position| position[0] != 20000.0), "{seen:?}");
+    assert_eq!(seen.last(), Some(&[20.0, 0.0, 0.0]));
+    type_keys(&mut h, 1, &["2", "0", " ", "m"]);
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    assert_eq!(positions(&h).last(), Some(&[20.0, 20000.0, 0.0]), "Enter");
+    type_keys(&mut h, 2, &["2", "0", " ", "m"]);
+    h.step(&json!({"click":{"handle":"render:light:position_mm:0"}})).unwrap();
+    h.frames(3);
+    assert_eq!(positions(&h).last(), Some(&[20.0, 20000.0, 20000.0]), "a click on another field");
+}
+
 /// A frame of one editor alone.
 fn editor_frame(h: &mut Harness, events: Vec<egui::Event>, editor: fn(&mut SolveApp, &mut egui::Ui)) -> Vec<egui::epaint::ClippedShape> {
     crate::scenario::clear_handles();
