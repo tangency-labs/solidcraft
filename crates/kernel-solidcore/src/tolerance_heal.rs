@@ -899,7 +899,7 @@ fn pcurve_ends(c: &Curve2) -> Option<[[f64; 2]; 2]> {
 /// (u, v) it ends a period from where it starts, as only a face with no seam edge has one. Read
 /// from the record alone, so it costs an ordinary body next to nothing.
 fn winds_round_a_spline(body: &Body) -> bool {
-    body.record().faces.iter().any(|f| {
+    body.kernel_record().faces.iter().any(|f| {
         if !matches!(f.parameters(), Surface::Spline { .. } | Surface::RationalSpline { .. }) {
             return false;
         }
