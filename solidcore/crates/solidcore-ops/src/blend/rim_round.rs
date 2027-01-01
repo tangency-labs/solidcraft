@@ -3,7 +3,8 @@
 //! the wall's end, which the blend executives refuse as larger than its faces allow. The kernel
 //! decides where the rim is one, and lays out the ring the whole rim is chamfered on
 //! ([`solidcore::blend::rim_round`]); this builds the ring, chamfers it, and takes off the part
-//! what the chamfer took off the ring.
+//! what the chamfer took off the ring. Where two axial slices split a boss's rim, the tool is
+//! trimmed to leave the unpicked arc sharp.
 
 use solidcore::blend::rim_round::{plan, On, RimRound, Room};
 use solidcore::geom::attribute::{Attribute, Behavior};
@@ -100,9 +101,24 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
         InTurn::Yes,
         None,
     )?;
-    let Some(taken) = boolean(ring, left, BooleanOp::Subtract)? else {
+    let Some(mut taken) = boolean(ring, left, BooleanOp::Subtract)? else {
         return Ok(None);
     };
+    if let Some([start, end]) = rim.unpicked_cuts(on_plane) {
+        let a = make_box([0.0; 3], start.size)?;
+        a.transform(&start.frame)?;
+        let z = make_box([0.0; 3], end.size)?;
+        z.transform(&end.frame)?;
+        let Some(reserved) = boolean(a, z, BooleanOp::Intersect)? else {
+            return Ok(None);
+        };
+        let Some(selected) = boolean(taken, reserved, BooleanOp::Subtract)? else {
+            return Ok(None);
+        };
+        taken = selected;
+    } else if rim.has_unpicked() {
+        return Ok(None);
+    }
     let marked = with_body("rim_round", &taken, |k, b| {
         let mut marked = false;
         for f in b.face_list().to_vec() {
@@ -127,9 +143,10 @@ fn taken(rim: &RimRound, on: [f64; 2]) -> Result<Option<Body>> {
 /// under [`RimChamfers::Never`] in the last of the room, where nothing is built.
 /// [`RimChamfer::Left`], `body` untouched too, where that is not the chamfer asked for: there is
 /// no plan; the rim is too sharp somewhere to hold both distances ([`RimRound::held_all_round`]);
-/// the boss is too thin for the whole rim's, not for these edges'; the ring's chamfer takes two separate pieces off
-/// the part, or none; the part has material standing past an end of the rim, which the chamfer
-/// would run in under ([`RimRound::turned_over`]); the part comes apart, or a hollow in it opens.
+/// the boss is too thin for the whole rim's, not for these edges'; the ring's chamfer takes nothing
+/// off the part, or takes separate pieces without a reserved arc; the chamfer runs in under
+/// material that stands past the rim's end ([`RimRound::turned_over`]); the part comes apart or a
+/// hollow in it opens.
 ///
 /// # Errors
 /// The kernel's errors from the reads, the ring and the booleans; the refusals of the ring's
@@ -190,14 +207,19 @@ pub(super) fn chamfer_round_the_rim(
             }
             Sizes::Sides { .. } => return Ok(Ok(None)),
         };
-        if !rim.held_all_round(on) {
+        if !rim.held_all_round(on) || (rim.has_unpicked() && !matches!(sizes, Sizes::Equal(_))) {
+            return Ok(Ok(None));
+        }
+        let room = rim.room(on);
+        // The clipped construction uses the full rim's chamfer as a tool. Its ends are
+        // meaningful while that tool can be made, and are not a size limit on a part of the rim.
+        if rim.has_unpicked() && (room == Room::Folds || asked == RimChamfers::Asked) {
             return Ok(Ok(None));
         }
         if asked == RimChamfers::Asked {
             super::RIM_SCALES.with(|c| c.set(rim.widest_scales(on)));
             return Ok(Ok(None));
         }
-        let room = rim.room(on);
         // In the last of the room it fits, and is refused only where it cannot be made: that names
         // no reason.
         let why = (room == Room::Folds).then_some(RoomReason::OffsetFolds);
@@ -208,7 +230,7 @@ pub(super) fn chamfer_round_the_rim(
             Sizes::Sides { .. } => (FitKind::Scale, None),
         };
         let folds = match rim.blunt {
-            Some(e) if room != Room::Clear => Some(Error::TooLarge {
+            Some(e) if room != Room::Clear && !rim.has_unpicked() => Some(Error::TooLarge {
                 size: size.map_or(0.0, |[_, round]| round),
                 kind,
                 at: edge_point(k, b, e)?,
@@ -277,9 +299,14 @@ fn less(
     taken: Body,
     (expect, contract, turned_over): (Expect, Contract, usize),
 ) -> Result<Option<(Body, Vec<usize>)>> {
-    match boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? {
-        Some(within) if solids_and_shells(&within)?.0 == 1 => {}
-        _ => return Ok(None),
+    let pieces = match boolean(part.copy()?, taken.copy()?, BooleanOp::Intersect)? {
+        Some(within) => solids_and_shells(&within)?.0,
+        None => 0,
+    };
+    // A flat can separate chips even when only one run is chamfered. For a tool clipped to
+    // one run, the rim left on the part identifies that run's cut below.
+    if pieces == 0 || (pieces != 1 && !rim.has_unpicked()) {
+        return Ok(None);
     }
     let whole = solids_and_shells(&part)?;
     let Some(out) = boolean(part, taken, BooleanOp::Subtract)? else {
@@ -289,7 +316,7 @@ fn less(
         return Ok(None);
     }
     let made = with_body("rim_round", &out, |k, b| {
-        if rim.turned_over(k, b)? != turned_over {
+        if rim.turned_over(k, b)? != turned_over || !rim.kept_unpicked(k, b)? {
             return Ok(Ok(None));
         }
         if let Err(e) = done(k, b, expect, contract)? {

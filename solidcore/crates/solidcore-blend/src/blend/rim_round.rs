@@ -17,6 +17,8 @@
 //!
 //! Deviations: none. No recursion.
 
+use std::collections::BTreeMap;
+
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::error::Result;
 use crate::kernel::Kernel;
@@ -26,7 +28,7 @@ use crate::query::api_queries::edge_closest_point;
 use crate::query::brep::evaluate_surface_normal;
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::topology::face::p2::{outer_faceuse, surface};
-use crate::topology::{edge, Brep, EdgeId, FaceId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// The most two unit directions may differ by to be taken as one.
 const SAME_DIRECTION: f64 = 1e-9;
@@ -54,6 +56,8 @@ pub struct RimRound {
     /// and the wall is widest. That place bounds the whole rim's chamfer ([`RimRound::room`]); one
     /// of pieces that stop short of it can be larger. `None` for a hole's rim, which has no bound.
     pub blunt: Option<EdgeId>,
+    /// The ends of a short, unpicked arc on the same rim, in positive order about the axis.
+    unpicked: Option<[Point3; 2]>,
 }
 
 /// How much of a boss's room a chamfer all round its rim takes ([`RimRound::room`]).
@@ -86,6 +90,35 @@ pub struct Ring {
     pub above: [f64; 3],
     /// The box's frame, a row-vector matrix: x, y, the plane's normal, the box's corner.
     pub frame: [[f64; 4]; 4],
+}
+
+/// A box with its lower face on a section through the rim, reaching into the unpicked side.
+pub struct RimEndCut {
+    /// Dimensions measured from the corner of the box.
+    pub size: [f64; 3],
+    /// The box's frame, a row-vector matrix: across, along the axis, into the cut, and corner.
+    pub frame: [[f64; 4]; 4],
+}
+
+/// The ends of an open rim run. A seam between pieces has incidence two in the run.
+fn run_ends(b: &Brep, edges: &[EdgeId]) -> Result<Option<[VertexId; 2]>> {
+    let mut incidences = BTreeMap::<VertexId, usize>::new();
+    for &e in edges {
+        let ends = edge::vertices(b, e, None)?;
+        let [Some(a), Some(z)] = ends.as_slice() else {
+            return Ok(None);
+        };
+        *incidences.entry(*a).or_default() += 1;
+        *incidences.entry(*z).or_default() += 1;
+    }
+    if incidences.values().any(|&count| count > 2) {
+        return Ok(None);
+    }
+    let ends: Vec<_> = incidences
+        .into_iter()
+        .filter_map(|(v, count)| (count == 1).then_some(v))
+        .collect();
+    Ok(ends.try_into().ok())
 }
 
 /// A flat or cylindrical face, with its outward side.
@@ -140,7 +173,8 @@ fn side(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Side>> {
 
 /// The whole rim's chamfer for the edges `picked` of `b`: the rim between a flat face and a
 /// cylinder that every one of them is a convex piece of. `None` where they lie on no such rim or on
-/// two, where they go all round it, or where another edge of `b` lies on it, which stays sharp.
+/// two, or where they go all round it. When two axial slices split a boss's rim, the short
+/// unpicked arc can be reserved by two sections of the chamfer through its ends.
 ///
 /// # Errors
 /// The kernel's errors reading the edges and their faces.
@@ -174,12 +208,24 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
         seam: Vec3::ZERO,
         zone: b.tolerance(),
         blunt: None,
+        unpicked: None,
     };
+    let mut unpicked = Vec::new();
     for e in b.edge_list().to_vec() {
         let held = rim.holds(k, b, e)?;
-        if held != picked.contains(&e) || (held && is_concave_edge(k, b, e)?) {
+        let selected = picked.contains(&e);
+        if (selected && !held) || (held && is_concave_edge(k, b, e)?) {
             return Ok(None);
         }
+        if held && !selected {
+            unpicked.push(e);
+        }
+    }
+    if !unpicked.is_empty() {
+        let Some(ends) = rim.unpicked_run(k, b, picked, &unpicked)? else {
+            return Ok(None);
+        };
+        rim.unpicked = Some(ends);
     }
     let Some(seam) = rim.bare(k, b, picked)? else {
         return Ok(None);
@@ -192,6 +238,127 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<RimRou
 }
 
 impl RimRound {
+    /// Two planar slices along a boss's axis, each meeting one end of both runs.
+    /// The unpicked run is an open arc of less than a half turn in the axial projection.
+    fn unpicked_run(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        picked: &[EdgeId],
+        unpicked: &[EdgeId],
+    ) -> Result<Option<[Point3; 2]>> {
+        if self.hole || self.axis.cross(self.normal).length() <= SAME_DIRECTION {
+            return Ok(None);
+        }
+        let (Some(a), Some(z)) = (run_ends(b, picked)?, run_ends(b, unpicked)?) else {
+            return Ok(None);
+        };
+        let mut cuts = Vec::new();
+        for v in a.into_iter().chain(z) {
+            let mut cut = None;
+            for f in vertex::faces(b, v)? {
+                let Some(Side::Plane(_, normal)) = side(k, b, f)? else {
+                    continue;
+                };
+                if normal.dot(self.axis).abs() <= SAME_DIRECTION && cut.replace(f).is_some() {
+                    return Ok(None);
+                }
+            }
+            let Some(cut) = cut else { return Ok(None) };
+            cuts.push(cut);
+        }
+        let [fa, fb, fc, fd] = cuts.as_slice() else {
+            return Ok(None);
+        };
+        if fa == fb || ![(*fc, *fd), (*fd, *fc)].contains(&(*fa, *fb)) {
+            return Ok(None);
+        }
+        self.short_arc(k, b, unpicked, z)
+    }
+
+    /// Order the endpoints in the positive direction of the short arc on the circular
+    /// projection. An interior point distinguishes it from the complementary long arc.
+    fn short_arc(
+        &self,
+        k: &Kernel,
+        b: &Brep,
+        edges: &[EdgeId],
+        [start, end]: [VertexId; 2],
+    ) -> Result<Option<[Point3; 2]>> {
+        let mut a = vertex::point(b, start)?;
+        let mut z = vertex::point(b, end)?;
+        let turn = |a: Point3, z: Point3| self.axis.dot((a - self.centre).cross(z - self.centre));
+        if turn(a, z) < 0.0 {
+            std::mem::swap(&mut a, &mut z);
+        }
+        let Some(&first) = edges.first() else {
+            return Ok(None);
+        };
+        let Some(curve) = edge::evaluation_curve(b, first)? else {
+            return Ok(None);
+        };
+        let inside = curve.evaluate_point(k, edge::interval(b, first)?.evaluate(0.5))?;
+        let tolerance = self.radius * self.zone;
+        Ok((turn(a, inside) > tolerance && turn(inside, z) > tolerance).then_some([a, z]))
+    }
+
+    /// Whether this continuation must leave an unpicked arc sharp.
+    #[must_use]
+    pub fn has_unpicked(&self) -> bool {
+        self.unpicked.is_some()
+    }
+
+    /// The part of the uncut ring to reserve is between two sections. Each section contains
+    /// the vertical through an unpicked end and the chord of the ball tangent to the wall and
+    /// the slanted plane there. The direction of that chord is the difference of the normals.
+    #[must_use]
+    pub fn unpicked_cuts(&self, distance: f64) -> Option<[RimEndCut; 2]> {
+        let [start, end] = self.unpicked?;
+        let up = self.axis.dot(self.normal);
+        let span = 8.0 * (self.radius + distance) / up;
+        let cut = |p: Point3, direction: f64| {
+            let radial = p - self.centre;
+            let radial = (radial - self.axis * radial.dot(self.axis)) / self.radius;
+            let x = (radial - self.normal + self.axis * up).unitize().ok()? * direction;
+            let y = self.axis * -1.0;
+            let normal = x.cross(y);
+            let origin = p - (x + y) * span;
+            Some(RimEndCut {
+                size: [2.0 * span, 2.0 * span, span],
+                frame: [
+                    [x.x, x.y, x.z, 0.0],
+                    [y.x, y.y, y.z, 0.0],
+                    [normal.x, normal.y, normal.z, 0.0],
+                    [origin.x, origin.y, origin.z, 1.0],
+                ],
+            })
+        };
+        Some([cut(start, 1.0)?, cut(end, -1.0)?])
+    }
+
+    /// Check that the only rim left is the same open, unpicked arc with the two original ends.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the remaining rim and its ends.
+    pub fn kept_unpicked(&self, k: &Kernel, b: &Brep) -> Result<bool> {
+        let Some([start, end]) = self.unpicked else {
+            return Ok(true);
+        };
+        let mut left = Vec::new();
+        for &edge in b.edge_list() {
+            if self.holds(k, b, edge)? {
+                left.push(edge);
+            }
+        }
+        let Some(ends) = run_ends(b, &left)? else {
+            return Ok(false);
+        };
+        let Some([a, z]) = self.short_arc(k, b, &left, ends)? else {
+            return Ok(false);
+        };
+        Ok(a.distance(start) <= self.zone && z.distance(end) <= self.zone)
+    }
+
     /// Which of the rim's surfaces face `f` of `b` lies on, and whether its material is on the
     /// rim's side of it.
     ///
