@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use cad_geom::det::DetMath;
 use egui::{Color32, Galley, Pos2, Rect, Sense, Shape as Drawn, Stroke, Vec2, pos2, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::schema::edit::{MAX_MARK_TEXT, MAX_MARK_WIDTH, MAX_MARKS, MarkKind, MarkupMark, MarkupResult};
@@ -505,7 +506,7 @@ fn work(mark: &MarkupMark, size: Vec2, scale: f32) -> f64 {
     if mark.kind == MarkKind::Text {
         // Its letters, and eight times around them for the edge.
         let letters = mark.text.as_ref().map_or(0, |text| text.chars().count()) as f64;
-        return 2.0 * LOOK * f64::from(picture.area()) + 9.0 * letters * f64::from(text_size(mark) * scale).powi(2);
+        return 2.0 * LOOK * f64::from(picture.area()) + 9.0 * letters * f64::from(text_size(mark) * scale).det_powi(2);
     }
     let near = (line_width(mark) * 0.5 + EDGE) * scale + 1.0;
     let lines = lines(mark, picture, scale);

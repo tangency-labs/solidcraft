@@ -72,7 +72,7 @@ fn a_picture_carries_each_mark_where_it_was_drawn_and_nothing_else() {
 
     // A wide line is as wide as it says, and a light one has a dark edge.
     let wide = MarkupMark { width: Some(20.0), ..mark(MarkKind::Line, &[[0.1, 0.5], [0.9, 0.5]]) };
-    let band = picture(&[wide.clone()]);
+    let band = picture(std::slice::from_ref(&wide));
     assert_eq!((at(&band, 100, 41), at(&band, 100, 58), at(&band, 100, 37)), (ink, ink, grey));
     let mut light = grey.repeat((w * h) as usize);
     paint(&mut light, w, h, 1.0, &[Arc::new(MarkupMark { color: Some("#ffffff".into()), ..wide })], &ctx);
