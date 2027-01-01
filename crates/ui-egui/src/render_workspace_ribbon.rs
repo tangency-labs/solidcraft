@@ -109,9 +109,6 @@ pub(super) fn action_ready(app: &SolveApp, id: &str) -> Result<(), String> {
             if !studio::linear_export_available(app) {
                 return Err(tr!(app, "render.linear_unavailable").into());
             }
-            if !super::studio::master_matches_view(app) {
-                return Err(tr!(app, "render.style_fresh").into());
-            }
             presentation(app).validate().map_err(|error| error.to_string())
         }
         "render.cancel" if !busy(app) => Err(tr!(app, "render.ribbon_no_active_job").into()),

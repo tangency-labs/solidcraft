@@ -10324,7 +10324,13 @@ fn shot_adjustments_keep_the_selected_cpu_master_byte_identical() {
     }
     h.app.cam.yaw += 0.1;
     assert!(!studio::master_matches_view(&h.app));
-    assert!(ribbon::action_ready(&h.app, "render.result.regrade").is_err());
+    // The retained result can still be regraded on its own. Comparing a style to
+    // the current shot requires the same camera and output size.
+    assert!(ribbon::action_ready(&h.app, "render.result.regrade").is_ok());
+    let selected = h.app.render_workspace.view.completed.unwrap();
+    let stale = json!({"job":selected,"style":"Launch","presentation":presentation});
+    assert!(ribbon::submit_final(&mut h.app, "render.result.regrade", stale).is_err());
+    assert_eq!(h.app.render_workspace.view.completed, Some(selected));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

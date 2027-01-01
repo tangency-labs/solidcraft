@@ -368,15 +368,6 @@ pub(super) fn regrade_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     retain_controls(app, ui);
 }
 pub(super) fn regrade_action(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let status = if !master_matches_view(app) {
-        "render.style_fresh"
-    } else if app.render_workspace.view.studio.denoise {
-        "render.style_pass"
-    } else {
-        "render.style_reuse"
-    };
-    super::effects::note(app, ui, status);
-    super::effects::note(app, ui, "render.style_alpha");
     let regrade = ui_kit::button(
         ui,
         tr!(app, "render.regrade_action"),

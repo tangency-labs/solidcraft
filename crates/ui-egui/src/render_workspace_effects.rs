@@ -15,7 +15,6 @@ pub(super) struct View {
     selected_style: String,
     relative_bloom: bool,
     rows: Vec<serde_json::Value>,
-    last_bloom: Option<solidcraft_engine::render::job::bloom::Bloom>,
     pub(super) targets: Vec<materials::Target>,
     pub(super) search: String,
 }
@@ -190,7 +189,17 @@ fn style_controls(app: &mut SolveApp, ui: &mut egui::Ui, editor: &mut View) {
         if button(ui, tr!(app, "render.style_remove"), saved && !settings.style_links.values().any(|link| link == &selected)) {
             edit = Some(json!({"action":"remove","name":selected}));
         }
-        let ready = studio::master_matches_view(app) && !super::ribbon::busy(app);
+        let matches = studio::master_matches_view(app);
+        let status = if !matches {
+            "render.style_fresh"
+        } else if view.studio.denoise {
+            "render.style_pass"
+        } else {
+            "render.style_reuse"
+        };
+        note(app, ui, status);
+        note(app, ui, "render.style_alpha");
+        let ready = matches && !super::ribbon::busy(app);
         if button(ui, tr!(app, "render.style_compare"), ready && valid.is_ok()) {
             let params = json!({"job":view.completed,"style":selected,"presentation":candidate});
             let result = super::ribbon::submit_final(app, "render.result.regrade", params);
@@ -366,8 +375,7 @@ fn presentation_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
         slider(app, ui, "render.post_contrast", &mut finish.contrast, 0.25..=4.0, 0.01, "");
         slider(app, ui, "render.post_saturation", &mut finish.saturation, 0.0..=2.0, 0.01, "");
         slider(app, ui, "render.post_vignette", &mut finish.vignette, 0.0..=1.0, 0.01, "");
-        let mut bloom =
-            finish.bloom.or(editor.last_bloom).unwrap_or(solidcraft_engine::render::job::bloom::Bloom { strength: 0.15, ..Default::default() });
+        let mut bloom = finish.bloom.unwrap_or(solidcraft_engine::render::job::bloom::Bloom { strength: 0.15, ..Default::default() });
         let mut enabled = finish.bloom.is_some();
         let response = ui_kit::checkbox(ui, tr!(app, "render.children.bloom"), &mut enabled);
         crate::scenario::publish_target("render:bloom-enable", response.rect);
@@ -380,7 +388,6 @@ fn presentation_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
             let response = ui_kit::row(ui, tr!(app, "render.children.radius"), |ui| ui_kit::number_field(ui, &mut bloom.radius, 1..=64, 1.0, " px"));
             crate::scenario::publish_target("render.bloom_radius", response.rect);
         });
-        editor.last_bloom = Some(bloom);
         finish.bloom = enabled.then_some(bloom);
         if app.render_workspace.view.transparent && enabled {
             note(app, ui, "render.bloom_opaque");
@@ -393,7 +400,6 @@ fn presentation_editor(app: &mut SolveApp, ui: &mut egui::Ui) {
             finish.saturation = 1.0;
             finish.vignette = 0.0;
             finish.bloom = None;
-            editor.last_bloom = None;
         }
     });
     if before != finish {
