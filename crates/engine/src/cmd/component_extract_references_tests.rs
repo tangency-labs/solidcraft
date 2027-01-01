@@ -279,6 +279,38 @@ fn what_is_kept_on_a_piece_of_a_body_goes_to_the_body_of_that_piece() {
     }
 }
 
+/// Two bodies of a part touch at a corner: what is projected from the corner of the one stays on that one, behind a
+/// link and out of it.
+#[test]
+fn a_vertex_two_bodies_share_stays_on_its_own_body() {
+    let dir = crate::tests::Folder::new("extract-references-corner");
+    let mut s = Session::default();
+    let unit = run(&mut s, "component.create", json!({"name": "Unit", "grounded": false}))["component"].as_u64().unwrap();
+    for (name, corner) in [("One", [0, 0, 0]), ("Two", [10, 10, 0])] {
+        let p = json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new", "body_name": name});
+        run(&mut s, "solid.box", p);
+    }
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let flat = plane(&mut s, unit, "Flat", json!({"plane": "XY"}));
+    let refs = json!([{"vertex": [10, 10, 10], "body": "One"}, {"vertex": [10, 10, 10], "body": "Two"}]);
+    run(&mut s, "sketch.project", json!({"sketch": flat, "refs": refs}));
+    let check = |s: &Session, case: &str| {
+        let state = s.model.state();
+        let links = &s.doc.annotations.plane(flat).unwrap().sketch.links;
+        assert_eq!(links.len(), 2, "{case}");
+        for (link, body) in links.iter().zip(["One", "Two"]) {
+            assert_eq!(link.source.bodies(), [body], "{case}");
+            projected_where_it_was(state.body(body).unwrap(), link, [10.0, 10.0, 10.0]);
+        }
+    };
+    check(&s, "before");
+    run(&mut s, "component.extract", json!({"component": unit, "path": dir.path("unit.sc")}));
+    check(&s, "extracted");
+    let out = run(&mut s, "component.break_link", json!({"component": unit}));
+    assert_eq!(out["history"], true, "{out}");
+    check(&s, "link broken");
+}
+
 /// In a design from before moves between components were features, a body can have an offset of its own. One that moves
 /// nothing keeps what is on the body, like any other; one that moves it is refused, and nothing is lost.
 #[test]

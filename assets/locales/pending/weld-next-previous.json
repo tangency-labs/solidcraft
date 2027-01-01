@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.weld.next": "Next Weld",
+    "cmd.weld.previous": "Previous Weld",
+    "ui.weld.step": "{weld}: {place} of {count}"
+  },
+  "ar": {
+    "cmd.weld.next": "اللحام التالي",
+    "cmd.weld.previous": "اللحام السابق",
+    "ui.weld.step": "{weld}: {place} من {count}"
+  },
+  "he": {
+    "cmd.weld.next": "הריתוך הבא",
+    "cmd.weld.previous": "הריתוך הקודם",
+    "ui.weld.step": "{weld}: {place} מתוך {count}"
+  },
+  "ja": {
+    "cmd.weld.next": "次の溶接",
+    "cmd.weld.previous": "前の溶接",
+    "ui.weld.step": "{weld}: {place} / {count}"
+  },
+  "vi": {
+    "cmd.weld.next": "Mối hàn tiếp theo",
+    "cmd.weld.previous": "Mối hàn trước",
+    "ui.weld.step": "{weld}: {place} trên {count}"
+  },
+  "zh": {
+    "cmd.weld.next": "下一条焊缝",
+    "cmd.weld.previous": "上一条焊缝",
+    "ui.weld.step": "{weld}：第 {place} 条，共 {count} 条"
+  },
+  "de": {
+    "cmd.weld.next": "Nächste Schweißnaht",
+    "cmd.weld.previous": "Vorherige Schweißnaht",
+    "ui.weld.step": "{weld}: {place} von {count}"
+  },
+  "ko": {
+    "cmd.weld.next": "다음 용접",
+    "cmd.weld.previous": "이전 용접",
+    "ui.weld.step": "{weld}: {place} / {count}"
+  }
+}

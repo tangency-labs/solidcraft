@@ -640,6 +640,39 @@ impl S3 {
         }
     }
 
+    /// Where the sight line along `d` through `p`, a point of the outline just past its `cusp`, meets
+    /// the sheet that comes back in front of it: near the cusp that is twice as far on the cusp's
+    /// other side. `None` where the search from there finds nothing in front of `p`.
+    pub fn sheet_in_front(&self, cusp: Vec3, p: Vec3, d: Vec3) -> Option<[f64; 2]> {
+        let at = self.inverse(cusp, None)?;
+        let q = self.inverse(p, Some(at))?;
+        let mut uv = [3. * at[0] - 2. * q[0], 3. * at[1] - 2. * q[1]];
+        let depth = (p - cusp).dot(d);
+        let ep = perp(d);
+        let eq = d.cross(ep);
+        for _ in 0..22 {
+            let off = self.point(uv) - p;
+            let (f, g) = (off.dot(ep), off.dot(eq));
+            let (su, sv) = self.partials(uv);
+            let (a, b, c, e) = (su.dot(ep), sv.dot(ep), su.dot(eq), sv.dot(eq));
+            let det = a * e - b * c;
+            let step = [(f * e - g * b) / det, (g * a - f * c) / det];
+            uv = [uv[0] - step[0], uv[1] - step[1]];
+            if !(uv[0].is_finite() && uv[1].is_finite()) {
+                return None;
+            }
+            // On the sight line, and nearer the viewer than the cusp.
+            if f.abs() + g.abs() <= 1e-3 * depth {
+                let within = (0..2).all(|k| {
+                    let (x, [lo, hi]) = (super::vec::at(uv, k), super::vec::at(self.domain(), k));
+                    super::vec::at(self.periods(), k).is_some() || (x >= lo && x <= hi)
+                });
+                return (within && off.dot(d) < -depth).then_some(uv);
+            }
+        }
+        None
+    }
+
     /// Which analytic surface this is, checked at sample points to `tol` relative to its size.
     pub fn analytic(&self, tol: f64) -> Analytic {
         match self {
@@ -1575,7 +1608,27 @@ impl Rev {
             if fp <= 1e-300 {
                 break;
             }
-            let next = super::vec::clamp_to(s - f / fp, self.dom[0], self.dom[1]);
+            // A closed profile's two ends are one point: a step past one goes on from the other.
+            // Held there instead, the points just short of the end are never reached from it. But
+            // where the profile has a corner there, that point can be the nearest: the step is
+            // held where going on leads no nearer.
+            let step = s - f / fp;
+            let held = super::vec::clamp_to(step, self.dom[0], self.dom[1]);
+            let span = self.dom[1] - self.dom[0];
+            let next = if self.closed && held != step && step.is_finite() && span > 0. {
+                let on = self.dom[0] + (step - self.dom[0]).rem_euclid(span);
+                let far = |s: f64| {
+                    let p = self.rh(s);
+                    det::powi(p[0] - q[0], 2) + det::powi(p[1] - q[1], 2)
+                };
+                if far(on) < far(held) {
+                    on
+                } else {
+                    held
+                }
+            } else {
+                held
+            };
             if (next - s).abs() <= 1e-15 * (1. + s.abs()) {
                 s = next;
                 break;

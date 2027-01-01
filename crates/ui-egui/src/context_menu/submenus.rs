@@ -1,9 +1,10 @@
 //! The menu of a face, an edge or a body as it is shown: the everyday rows, then the rest in five
 //! submenus whose names and order are the same in all three (#32469). [`super::items`] says what
 //! the menu offers; this only says where each row stands, so no row is lost here: one without a
-//! place keeps its own at the top, above the submenus.
+//! place keeps its own at the top, above the submenus. A weld's menu has one submenu instead, which takes
+//! the rows without a place.
 
-use super::Item;
+use super::{Item, Target};
 use crate::tr;
 
 /// Row ids in the order they are shown, a separator between the blocks.
@@ -26,8 +27,8 @@ const TOP: Blocks = &[
 const END: Blocks = &[&["ui.show", "ui.hide", "body.visual_style", "ui.delete"]];
 
 const SELECT: Blocks = &[
-    &["select.set", "select.same_look", "select.same_surface"],
-    &["select.boundary", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
+    &["select.set", "select.same_look", "select.same_surface", "select.components"],
+    &["select.boundary", "select.tangent_faces", "select.region", "ui.tangentChain", "select.edge_loop", "select.parallel_edges"],
     &["select.invert", "ui.clear"],
     &["named_selection.save"],
 ];
@@ -75,6 +76,11 @@ fn append(list: &mut Vec<Item>, block: Vec<Item>) {
     list.extend(block);
 }
 
+/// The Select submenu of a placement's menu, which keeps its other rows in its own groups.
+pub(super) fn select(children: Vec<Item>) -> Item {
+    Item::submenu("ui.menu.select", tr!("ui.select"), "select", children)
+}
+
 /// `rows`, a face's, an edge's or a body's, with the submenus.
 pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
     let mut menu = take(&mut rows, TOP);
@@ -101,9 +107,57 @@ pub(super) fn arrange(mut rows: Vec<Item>) -> Vec<Item> {
     menu
 }
 
+/// A weld's rows above its submenu, Delete last. Every other one, a new one too, stands in the submenu.
+const WELD_TOP: &[&str] = &[
+    "ui.selectOther",
+    "ui.weldEdit",
+    "weld.suppress",
+    "browser.visibility",
+    // (Add Symbol)
+    "weld.symbol.delete",
+    "ui.groupSelected",
+    "ui.weldToBodies",
+    "ui.weldDelete",
+];
+
+/// The same for a weld's symbol.
+const SYMBOL_TOP: &[&str] = &["weld.suppress", "weld.symbol.visibility", "ui.groupSelected", "weld.symbol.delete"];
+
+/// The rows of a weld, its symbol or their folders in the Browser, with one submenu: above Delete, or last where there is
+/// none. Any other folder's `rows` stay as they are.
+pub(super) fn arrange_welds(rows: Vec<Item>, target: &Target) -> Vec<Item> {
+    let (id, label, delete) = match target {
+        Target::Weld { .. } => ("ui.menu.weld", tr!("ui.weld.title"), "ui.weldDelete"),
+        Target::WeldSymbol { .. } => ("ui.menu.weld", tr!("ui.weld.title"), "weld.symbol.delete"),
+        Target::Folder { folder, .. } if folder == "welds" => ("ui.menu.welds", tr!("ui.welds"), ""),
+        Target::Folder { folder, .. } if folder == "weld_symbols" => ("ui.menu.weld_symbols", tr!("ui.annotations_welds"), ""),
+        _ => return rows,
+    };
+    let stays = |row: &Item| match target {
+        Target::Weld { .. } => WELD_TOP.contains(&row.id.as_str()),
+        Target::WeldSymbol { .. } => SYMBOL_TOP.contains(&row.id.as_str()),
+        // (Group by Type and Size names no way of its own, `by`)
+        _ if row.id == "ui.weldsByKind" => row.params.as_ref().is_none_or(|p| p.get("by").is_none()),
+        _ => ["ui.newGroup", "ui.weldToBodies"].contains(&row.id.as_str()),
+    };
+    let (mut menu, mut children, mut end) = (Vec::new(), Vec::new(), Vec::new());
+    for block in rows.split(Item::is_sep) {
+        let (top, rest): (Vec<Item>, Vec<Item>) = block.iter().cloned().partition(stays);
+        let (last, top): (Vec<Item>, Vec<Item>) = top.into_iter().partition(|row| row.id == delete);
+        append(&mut menu, top);
+        append(&mut children, rest);
+        append(&mut end, last);
+    }
+    if !children.is_empty() {
+        append(&mut menu, vec![Item::submenu(id, label, "weld", children)]);
+    }
+    append(&mut menu, end);
+    menu
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::{Target, act, entries, items, shown};
+    use super::super::{act, entries, items, shown};
     use super::*;
     use crate::scenario::Harness;
     use serde_json::json;
@@ -246,6 +300,52 @@ mod tests {
         let flat = items(&h.app, &target);
         assert!(flat.iter().any(|row| row.id == "select.same_look"));
         assert_eq!(shown(&h.app, &target), flat);
+    }
+
+    /// A weld's menu, its symbol's and their folders' keep the rows they had before the weld builder at the top. The others
+    /// are one submenu away, and none is lost.
+    #[test]
+    fn weld_menus_keep_new_rows_in_one_submenu() {
+        let mut h = Harness::new();
+        let id = crate::dialogs_weld::tests::tee_weld(&mut h.app, 0);
+        crate::dialogs_weld::tests::tee_weld(&mut h.app, 1);
+        let folder = |name: &str| Target::Folder { component: 0, folder: name.into(), scope: "c0".into() };
+        type Ids = &'static [&'static str];
+        let menus: [(Target, Ids, Ids); 4] = [
+            (
+                Target::Weld { id },
+                &["ui.weldEdit", "weld.suppress", "browser.visibility", "ui.groupSelected", "ui.weldToBodies", "ui.menu.weld", "ui.weldDelete"],
+                &["ui.weldLike", "weld.next", "weld.previous", "weld.symbol.visibility", "ui.isolate", "ui.group.weld_review", "ui.rename"],
+            ),
+            (
+                Target::WeldSymbol { id },
+                &["weld.suppress", "weld.symbol.visibility", "ui.groupSelected", "ui.menu.weld", "weld.symbol.delete"],
+                &["browser.visibility", "ui.rename"],
+            ),
+            (
+                folder("welds"),
+                &["ui.newGroup", "ui.weldsByKind", "ui.weldToBodies", "ui.menu.welds"],
+                &["ui.weldsByKind", "ui.weldsByStatus", crate::weld_import::COMMAND, "ui.group.execution_class", "weld.renumber"],
+            ),
+            (folder("weld_symbols"), &["ui.newGroup", "ui.weldsByKind", "ui.menu.weld_symbols"], &["ui.weldsByKind"]),
+        ];
+        for (target, first, inside) in menus {
+            let menu = shown(&h.app, &target);
+            assert_eq!(top(&menu), first, "{target:?}");
+            let submenu = menu.iter().find(|row| row.id.starts_with("ui.menu.")).unwrap();
+            for row in inside {
+                assert!(top(&submenu.children).contains(row), "{target:?}: {row}");
+            }
+            for list in [&menu, &submenu.children] {
+                assert!(!list.first().is_some_and(Item::is_sep) && !list.last().is_some_and(Item::is_sep), "{target:?}: no separator at an end");
+                assert!(!list.windows(2).any(|two| two[0].is_sep() && two[1].is_sep()), "{target:?}: no two separators together");
+            }
+            let mut reached: Vec<Item> = menu.iter().filter(|row| row.id != submenu.id).cloned().collect();
+            reached.extend(submenu.children.iter().cloned());
+            assert_eq!(rows(&reached), rows(&items(&h.app, &target)), "{target:?}: the same rows");
+        }
+        let bodies = folder("bodies");
+        assert_eq!(shown(&h.app, &bodies), items(&h.app, &bodies), "another folder's menu stays");
     }
 
     /// A row that has no place in the lists above stays in reach at the top.

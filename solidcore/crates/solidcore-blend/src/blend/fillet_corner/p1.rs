@@ -215,6 +215,7 @@ const OP_TANGENTIAL: &str = "blend::fillet_corner::p1::check_tangential_edgeuse"
 const OP_CONCAVITY: &str = "blend::fillet_corner::p1::check_face_complimentary_corner_concavity";
 const OP_REVOLUTION: &str = "blend::fillet_corner::p1::create_srf_of_revolution";
 const OP_PLANAR: &str = "blend::fillet_corner::p1::create_planar_surface";
+const OP_CONE_OVER_CURVE: &str = "blend::fillet_corner::p1::create_cone_over_curve";
 
 /// The angle limit of `sm_CheckFaceComplimentaryCornerConcavity` ("Here we test against
 /// 2 degrees").
@@ -593,6 +594,81 @@ pub fn create_planar_surface(k: &Kernel, plane_pnts: &[Point3], tol_3d: f64) -> 
             },
         )),
     }
+}
+
+/// Not upstream (SolidCraft #42911): the cone with its apex at `apex` over `directrix`, the
+/// surface swept by the lines from `apex` to the points of `directrix`, for the corner of two
+/// chamfers of opposite convexity whose edge left sharp is no line. That edge's curve,
+/// continued past the corner's vertex to the convex chamfer's rail, is the directrix, and the
+/// rails' crossing is the apex: each line from it to the curve's end runs along the chamfer
+/// there, and the curve itself stays on the face beside it. Over a line it is the plane through
+/// the line and the apex, the face [`create_planar_surface`] makes there.
+///
+/// The surface is the rational B-spline linear from the apex row to the curve's control points.
+/// It faces as the plane through `plane_pnts` does (three points, the corner's in the order
+/// that sets its normal, `(p1 - p0) x (p2 - p0)`), compared at the middle of the directrix.
+///
+/// # Errors
+///
+/// [`CornerPatchMiss::CurveNotBSpline`] for a directrix that is not a B-spline, a line or a
+/// conic; `InvalidInput` for other than three points; those of the ruled surface.
+pub fn create_cone_over_curve(
+    k: &Kernel,
+    apex: Point3,
+    directrix: &Curve,
+    plane_pnts: &[Point3],
+) -> Result<Surface> {
+    use crate::nurbs::srf_basic::Direction as NurbDirection;
+    use crate::nurbs::srf_common::ruled_srf;
+
+    let [p0, p1, p2] = plane_pnts else {
+        return Err(SolidError::invalid_input(
+            OP_CONE_OVER_CURVE,
+            "a cone corner takes three points",
+        ));
+    };
+    let mut base = match directrix.kind() {
+        CurveKind::BSpline(c) => c.copy(),
+        CurveKind::Ellipse(c) => c.base().copy(),
+        CurveKind::Hyperbola(c) => c.base().copy(),
+        CurveKind::Parabola(c) => c.base().copy(),
+        CurveKind::Line(c) => c.base_with_nurb()?.into_owned(),
+        _ => {
+            return Err(patch_miss(
+                OP_CONE_OVER_CURVE,
+                CornerPatchMiss::CurveNotBSpline {
+                    kind: directrix.kind().name(),
+                },
+            ))
+        }
+    };
+    // (a conic's B-spline may not have built its NURB yet)
+    base.make_nurb()?;
+    let mut curve = base.nurb_ref()?.clone();
+    let mut point = BSplineCurve::create_degenerate_curve(3, apex)?
+        .nurb_ref()?
+        .clone();
+
+    // S(u, v) = (1 - v) apex + v C(u) faces S_u x S_v = v C'(u) x (C(u) - apex); built linear
+    // in u instead, it faces the other way
+    let interval = directrix.natural_interval();
+    let mid = interval.mid();
+    let at = directrix.evaluate(k, mid, 1, false, false)?;
+    let (Some(&c), Some(&d)) = (at.first(), at.get(1)) else {
+        return Err(SolidError::invalid_input(
+            OP_CONE_OVER_CURVE,
+            "the directrix gave no tangent",
+        ));
+    };
+    let facing = d.cross(c - apex);
+    let wanted = (*p1 - *p0).cross(*p2 - *p0);
+    let direction = if facing.dot(wanted) >= 0.0 {
+        NurbDirection::V
+    } else {
+        NurbDirection::U
+    };
+    let surface = ruled_srf(&mut point, &mut curve, direction)?;
+    Ok(Surface::from(BSplineSurface::from_nurb(surface, false)))
 }
 
 /// `sm_GetFilletRadius`: the radius and angle span (radians) of the circular arc
@@ -3126,9 +3202,11 @@ impl FilletCorner {
     /// ([`FilletCorner::seam_cap`]). The corner's edges run head to tail round the cap (the
     /// rib's two pieces through S, then the side edges); the loop is cut along the seam's
     /// line from S to W, where the seam meets the side edge running through it (that edge
-    /// split at W's drop): the part with the rib's piece on the end face lies on
+    /// split at W's drop; at an End on a ridge W is the vertex the two side edges share, and
+    /// neither is split): the part with the rib's piece on the end face lies on
     /// `end_surface`, the other on `wall_surface`. The seam's line is the segment S W
-    /// (both on the line through W parallel to the axis, the seam's own line). Each face is
+    /// (both on the line through W parallel to the axis, the seam's own line, or on the line
+    /// the ridge's two end faces share). Each face is
     /// made and oriented as [`FilletCorner::make_face_brep`] makes a one-surface face, its
     /// loop in the cap's sense; each keeps its definition (`keep_end_definition`) on its own
     /// boundary.
@@ -3218,13 +3296,21 @@ impl FilletCorner {
             }
             Ok(c)
         };
-        // the side edge through W, and W's parameter on it
+        // the side edge that ends at W (a ridge's: W is the corner's vertex), or the one W is
+        // inside, cut there into its head and tail
         let mut cut = None;
         for (i, &e) in loop_edges.iter().enumerate() {
             if env.pseudo.fillet_edge(e)?.edge_type == FilletEdgeType::FilletXSideFace {
                 continue;
             }
             let c = curve_of(e)?;
+            if let Some(w) = cap.seam_vertex {
+                if edge::end_vertex(env.pseudo.brep(), e)? == Some(w) {
+                    cut = Some((i, c, None));
+                    break;
+                }
+                continue;
+            }
             let ivl = c.natural_interval();
             // a seam that meets the cap at an edge's end splits it between two edges (below): its
             // drop there can round to inside the edge and cut a piece of no length off it
@@ -3249,7 +3335,19 @@ impl FilletCorner {
                 && d.parameter > ivl.min()
                 && d.parameter < ivl.max();
             if inside {
-                cut = Some((i, c, d.parameter));
+                let mut head = c.copy(env.k)?;
+                head.trim(
+                    env.k,
+                    &mut Extent1d::from_min_max(ivl.min(), d.parameter),
+                    TrimMode::Notify,
+                )?;
+                let mut tail = c;
+                tail.trim(
+                    env.k,
+                    &mut Extent1d::from_min_max(d.parameter, ivl.max()),
+                    TrimMode::Notify,
+                )?;
+                cut = Some((i, head, Some(tail)));
                 break;
             }
         }
@@ -3265,37 +3363,14 @@ impl FilletCorner {
                     continue;
                 };
                 if env.pseudo.vertex_point(end)?.distance(cap.seam_point) <= tol {
-                    let c = curve_of(e)?;
-                    let t_end = c.natural_interval().max();
-                    cut = Some((i, c, t_end));
+                    cut = Some((i, curve_of(e)?, None));
                     break;
                 }
             }
         }
         // the seam does not meet the cap's side edges
-        let (cut_at, cut_curve, t_w) =
+        let (cut_at, head, tail) =
             cut.ok_or_else(|| patch_miss(OP, CornerPatchMiss::SeamPointOffSideEdges))?;
-        let ivl = cut_curve.natural_interval();
-        let at_end = t_w >= ivl.max();
-        let mut head = cut_curve.copy(env.k)?;
-        if !at_end {
-            head.trim(
-                env.k,
-                &mut Extent1d::from_min_max(ivl.min(), t_w),
-                TrimMode::Notify,
-            )?;
-        }
-        let tail = if at_end {
-            None
-        } else {
-            let mut tail = cut_curve;
-            tail.trim(
-                env.k,
-                &mut Extent1d::from_min_max(t_w, ivl.max()),
-                TrimMode::Notify,
-            )?;
-            Some(tail)
-        };
         let s_point = env.pseudo.vertex_point(cap.split_vertex)?;
         let w_point = head.evaluate_point(env.k, head.natural_interval().max())?;
         // first part: S, the edges up to the cut, the head, then W back to S; second: S to W,

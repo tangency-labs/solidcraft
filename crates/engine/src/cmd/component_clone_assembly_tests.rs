@@ -47,6 +47,28 @@ fn secondary_construction_axis_clone_remaps_the_feature_identity() {
     assert!(origin(&source, &BTreeMap::from([(1, 101)]), &BTreeMap::new(), &BTreeMap::new(), &doc).is_none());
 }
 
+#[test]
+fn round_axis_clone_remaps_face_and_qualified_body() {
+    use solidcraft_doc::{construct::GeoRef, joints::AxisRef};
+
+    let source = JointOrigin::new(
+        1,
+        Snap::Axis {
+            axis: Box::new(AxisRef::geo(GeoRef::Face { at: Vec3::ZERO, name: Some("F10:side".into()), body: Some("SourceBody".into()) })),
+            pick: None,
+            x: None,
+        },
+    );
+    let doc = Document::default();
+    let occurrences = BTreeMap::from([(1, 101)]);
+    let features = BTreeMap::from([(10, 110)]);
+    let bodies = BTreeMap::from([("SourceBody".into(), "CopiedBody".into())]);
+    let copied = origin(&source, &occurrences, &features, &bodies, &doc).unwrap();
+    let Snap::Axis { axis, .. } = copied.snap else { panic!("expected axis") };
+    assert_eq!(*axis, AxisRef::geo(GeoRef::Face { at: Vec3::ZERO, name: Some("F110:side".into()), body: Some("CopiedBody".into()) }));
+    assert!(origin(&source, &occurrences, &features, &BTreeMap::new(), &doc).is_none());
+}
+
 fn joint(id: u64, a: u64, b: u64) -> Joint {
     Joint {
         id,
@@ -661,6 +683,92 @@ fn an_edge_origin_is_copied_onto_the_copys_edges() {
             if e == "F11:top|F11:side" && f == "F11:top" && c == "F11:top|F110:end"),
         "{copied:?}"
     );
+}
+
+#[test]
+fn an_origin_on_a_construction_plane_or_axis_needs_the_copys_own() {
+    use solidcraft_doc::PlaneRef;
+    use solidcraft_doc::construct::{DatumItem, DatumRef, GeoRef};
+    let plane = |plane: PlaneRef| Snap::Plane { plane: Box::new(plane), pick: None, x: None };
+    let above = |feature: u64| PlaneRef::Construction { feature: feature.into(), placement: None };
+    let flipped = |feature: u64| PlaneRef::Flipped { base: Box::new(above(feature)), about_y: false };
+    let on = |axis: AxisRef| Snap::Axis { axis: Box::new(axis), pick: None, x: None };
+    let axis = |feature: u64| on(AxisRef::construction(feature));
+    let geo_axis = |feature: u64| on(AxisRef::geo(GeoRef::Axis { feature: feature.into() }));
+    let line = |sketch: u64| on(AxisRef::geo(GeoRef::SketchCurve { sketch, curve: "l1".into() }));
+    let (occurrences, doc) = (BTreeMap::from([(1, 101)]), Document { occurrences: vec![occurrence(101)], ..Document::default() });
+    for (old, new) in [
+        (plane(above(17)), plane(above(117))),
+        (plane(flipped(17)), plane(flipped(117))),
+        (axis(17), axis(117)),
+        (geo_axis(17), geo_axis(117)),
+        (line(17), line(117)),
+    ] {
+        let source = JointOrigin::new(1, old);
+        let copied = origin(&source, &occurrences, &BTreeMap::from([(17, 117)]), &BTreeMap::new(), &doc);
+        assert_eq!(copied, Some(JointOrigin::new(101, new)));
+        assert_eq!(origin(&source, &occurrences, &BTreeMap::new(), &BTreeMap::new(), &doc), None, "its plane or axis was not copied");
+    }
+    let datum = |occurrence: u64| on(AxisRef::geo(GeoRef::Datum { datum: DatumRef { path: vec![occurrence], item: DatumItem::Z } }));
+    let copied = origin(&JointOrigin::new(1, datum(1)), &occurrences, &BTreeMap::new(), &BTreeMap::new(), &doc);
+    assert_eq!(copied, Some(JointOrigin::new(101, datum(101))));
+}
+
+/// Paste New puts joint origins, and the joints inside a copied subassembly, on the copy's own
+/// construction planes and axes, and each follows its own when it is moved (#45437).
+#[test]
+fn pasted_joint_origins_and_joints_are_on_the_copys_own_planes_and_axes() {
+    use serde_json::Value;
+    use solidcraft_derive::json;
+    fn run(s: &mut crate::Session, command: &str, params: Value) -> Value {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"))
+    }
+    /// Where a named joint origin is on its part.
+    fn place(s: &crate::Session, name: &str) -> [f64; 3] {
+        let named = s.doc.assembly.origins.iter().find(|o| o.name == name).unwrap_or_else(|| panic!("no origin {name}"));
+        let frame = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &named.origin).unwrap_or_else(|e| panic!("{name}: {e}"));
+        [frame[3][0], frame[3][1], frame[3][2]]
+    }
+    let mut s = crate::Session::default();
+    let unit = run(&mut s, "component.create", json!({"name":"Unit"}))["component"].as_u64().unwrap();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"PartBox"}));
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":25,"name":"Above"}));
+    run(&mut s, "construct.axis.two_points", json!({"a":{"point":[3,4,0]},"b":{"point":[3,4,10]},"name":"Spin"}));
+    run(&mut s, "component.activate", json!({"component":unit}));
+    let arm = run(&mut s, "component.create", json!({"name":"Arm"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"ArmBox"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "joint.origin", json!({"name":"Mount","occurrence":part,"plane":"Above"}));
+    run(&mut s, "joint.origin", json!({"name":"Pivot","occurrence":part,"axis":"Spin"}));
+    let hinge = json!({"type":"revolute","name":"Hinge","a":{"occurrence":part,"axis":"Spin"},"b":{"occurrence":arm,"point":[0,0,0]}});
+    run(&mut s, "joint.create", hinge);
+    let level = json!({"type":"parallel","name":"Level","a":{"occurrence":part,"plane":"Above"},"b":{"occurrence":arm,"point":[0,0,0]}});
+    run(&mut s, "joint.create", level);
+
+    let pasted = run(&mut s, "component.paste_new", json!({"component":unit,"translate":[40,0,0]}));
+    assert_eq!(pasted["notices"], json!([]));
+    for name in ["Mount", "Mount (2)"] {
+        assert_eq!(place(&s, name), [0.0, 0.0, 25.0], "{name}");
+    }
+    for name in ["Pivot", "Pivot (2)"] {
+        assert_eq!(place(&s, name)[..2], [3.0, 4.0], "{name}");
+    }
+    for name in ["Hinge (2)", "Level (2)"] {
+        let joint = s.doc.assembly.joints.iter().find(|j| j.name == name).unwrap();
+        solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &joint.a).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    let lid = run(&mut s, "component.create", json!({"name":"Lid"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"LidBox"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    run(&mut s, "joint.create", json!({"type":"rigid","name":"On the copy","a":"Mount (2)","b":{"occurrence":lid,"point":[0,0,0]}}));
+
+    // Moving the copy's plane leaves the original's origin where it was.
+    let copied = s.doc.features.iter().rfind(|f| f.name.starts_with("Above")).unwrap();
+    assert_ne!(copied.name, "Above");
+    let offset = copied.param_names[0].clone();
+    run(&mut s, "parameters.change", json!({"name":offset,"expression":"40"}));
+    assert_eq!((place(&s, "Mount"), place(&s, "Mount (2)")), ([0.0, 0.0, 25.0], [0.0, 0.0, 40.0]));
 }
 
 /// Gear sizes and motion study expressions pasted into another design read the parameters that come

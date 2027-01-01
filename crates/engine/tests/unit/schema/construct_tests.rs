@@ -3,9 +3,9 @@ use solidcraft_derive::json;
 
 use super::{
     AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    PlaneAlongPathParams, PlaneAxisPointParams, PlaneBestFitParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams,
+    PlaneThreePointsParams, PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -29,12 +29,16 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<PlaneAxisPointParams>(), &["attachment", "axis", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlaneTwoEdgesParams>(), &["a", "attachment", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<PlaneThreePointsParams>(), &["a", "attachment", "b", "c", "name", "participants", "reverse"]);
+    assert_keys(input_schema_for::<PlaneBestFitParams>(), &["attachment", "name", "participants", "points", "reverse"]);
     assert_keys(
         input_schema_for::<PlaneTangentParams>(),
         &["angle", "at", "attachment", "face", "name", "participants", "point", "reference", "reverse"],
     );
-    assert_keys(input_schema_for::<PlaneAlongPathParams>(), &["attachment", "chain", "name", "orientation", "participants", "path", "reverse", "t"]);
-    assert_keys(input_schema_for::<PlaneSquareToLineParams>(), &["attachment", "line", "name", "participants", "point", "reverse"]);
+    assert_keys(
+        input_schema_for::<PlaneAlongPathParams>(),
+        &["attachment", "chain", "distance", "name", "orientation", "participants", "path", "reverse", "t"],
+    );
+    assert_keys(input_schema_for::<PlaneSquareToLineParams>(), &["attachment", "distance", "line", "name", "participants", "point", "reverse"]);
     assert_keys(input_schema_for::<PlanePerpendicularParams>(), &["attachment", "line", "name", "participants", "plane", "reverse"]);
 }
 
@@ -132,6 +136,8 @@ fn construction_features_reply_with_feature_result() {
         run("construct.plane.tangent", json!({"face": {"face": [30, 5, 5]}, "at": [30, 6, 5], "participants": ["Body1"]})),
         run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}})),
         run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}, "t": 0.25, "chain": true})),
+        run("construct.plane.along_path", json!({"path": {"edge": [5, 0, 0]}, "t": 0, "distance": "2 mm"})),
+        run("construct.plane.square_to_line", json!({"line": {"edge": [5, 0, 0]}, "point": {"vertex": [10, 10, 0]}, "distance": -3})),
         run("construct.plane.along_path", json!({"path": {"edge": [35, 0, 10]}, "orientation": "along"})),
         run("construct.plane.perpendicular", json!({"plane": "XY", "line": {"edge": [5, 0, 0]}})),
         // The offset and at-angle planes' contracts are in schema/features.rs; they run here
