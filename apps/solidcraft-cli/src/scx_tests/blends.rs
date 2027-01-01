@@ -279,8 +279,9 @@ fn a_chamfer_wider_than_a_steps_floor_cuts_under_the_wall() {
 }
 
 /// Asked to keep edges, a wide chamfer ends at the foot of a wall that stands along the whole floor: 4 by 7
-/// by 20 halved is gone. Beside a block that leaves part of the floor open it cuts on under the block, asked
-/// either way: 7 by 7 by 20 halved.
+/// by 20 halved is gone. Beside a block that leaves part of the floor open it runs its full width, asked either
+/// way, and the material under the block stays: 7 by 7 by 20 halved, less 3 by 3 by 6 halved. Solidcore refuses
+/// that where the block stands at an end of the floor (<https://github.com/tangency-labs/solidcraft/issues/46258>).
 #[test]
 fn a_wide_chamfer_keeps_to_the_foot_of_a_whole_wall_only() {
     let on_floor = |a: Vec3, b: Vec3| move || boolean(&box_solid(Vec3::ZERO, v(20.0, 20.0, 10.0))?, &box_solid(a, b)?, BoolOp::Union);
@@ -309,10 +310,9 @@ fn a_wide_chamfer_keeps_to_the_foot_of_a_whole_wall_only() {
     for (a, b, block) in [(v(4.0, 7.0, 10.0), v(20.0, 13.0, 20.0), 960.0), (v(4.0, 0.0, 10.0), v(10.0, 6.0, 20.0), 360.0)] {
         for how in [FilletOverflow::KeepEdges, FilletOverflow::RollPast] {
             let run = || cut(&on_floor(a, b)()?.expect("one body"), edge, how);
-            for (whose, made) in [("scx", by_scx(run)), ("solidcore", WorkKernel::solidcore().run(run))] {
-                let made = volume(&made.unwrap());
-                assert!((made - (4000.0 + block - 490.0)).abs() < 1e-6, "{whose} {how:?}: {made}");
-            }
+            assert!(WorkKernel::solidcore().run(run).is_err(), "{how:?}");
+            let made = volume(&by_scx(run).unwrap());
+            assert!((made - (4000.0 + block - 490.0 + 27.0)).abs() < 1e-6, "{how:?}: {made}");
         }
     }
 }
@@ -325,10 +325,9 @@ fn by_scx_of_solidcores(blend: impl FnOnce() -> solidcraft_kernel::Result<Body>)
 }
 
 /// A chamfer of 7 on a plate 20 by 20 by 10 (490 taken off it) that reaches what stands on the plate, 4 behind
-/// the edge and more. It cuts on under flat walls and a cone, while the wall of a round boss grows down to it,
-/// and a lip along the whole plate stops it where edges are kept. Both kernels do so, for two distances too.
-/// Where it reaches a block and a round boss at once, a half round boss at the plate's rim, or ends right at a
-/// corner, it can't be told, and scx refuses.
+/// the edge and more. It cuts on only under a step's straight wall, which stops it where edges are kept, and
+/// keeps the material under anything else, for two distances too. solidcore does the same, or refuses. A cone,
+/// and a step whose foot the chamfer just reaches behind a boss, scx refuses.
 #[test]
 fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Vec2};
@@ -346,6 +345,7 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     const BLOCK: Part = || on_plate(box_solid(v(4.0, 7.0, 10.0), v(10.0, 13.0, 20.0)));
     const ROUND: Part = || on_plate(cylinder(v(10.0, 10.0, 9.0), Vec3::Z, 6.0, 11.0));
     const CONE: Part = || on_plate(upright(Loop2::circle(Vec2::new(10.0, 10.0), 6.0), -0.3));
+    const SMALL_CONE: Part = || on_plate(upright(Loop2::circle(Vec2::new(3.8, 10.0), 1.7), 0.26));
     const LIP: Part = || on_plate(box_solid(v(4.0, 0.0, 10.0), v(6.0, 20.0, 11.0)));
     const STEP: Part = || on_plate(box_solid(v(4.0, 0.0, 10.0), v(20.0, 20.0, 20.0)));
     // A wall 4 behind the edge at its middle, on a circle of radius 30, along the whole plate; and a half round boss.
@@ -356,6 +356,12 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
         let block = on_plate(box_solid(v(4.0, 3.0, 10.0), v(10.0, 7.0, 20.0)))?;
         Ok(boolean(&block, &cylinder(v(8.0, 14.0, 9.0), Vec3::Z, 3.0, 11.0)?, BoolOp::Union)?.expect("one body"))
     };
+    fn boss_before_step(at: f64) -> solidcraft_kernel::Result<Body> {
+        let step = on_plate(box_solid(v(at, 0.0, 10.0), v(20.0, 20.0, 20.0)))?;
+        Ok(boolean(&step, &cylinder(v(3.5, 10.0, 9.0), Vec3::Z, 1.5, 11.0)?, BoolOp::Union)?.expect("one body"))
+    }
+    const BEFORE_STEP: Part = || boss_before_step(6.0);
+    const AT_STEP: Part = || boss_before_step(7.0);
     const CORNER: Part = || {
         let six = [(4.0, 10.0), (7.0, 5.0), (13.0, 5.0), (16.0, 10.0), (13.0, 15.0), (7.0, 15.0)].map(|(x, y)| Vec2::new(x, y));
         on_plate(upright(Loop2::polygon(&six), 0.0))
@@ -370,32 +376,50 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
         }
     };
     let volume = |b: &Body| measure_mass(b).unwrap().volume;
-    // What it takes off: 490 for equal distances and 35 times the second for two, less what a round boss keeps
-    // of it, and with a lip 4 behind only 4 by 7.
-    let boss: f64 = (0..100_000)
-        .map(|i| {
-            let x = 4.0 + 3.0 * (f64::from(i) + 0.5) / 100_000.0;
-            (7.0 - x) * 2.0 * (36.0 - (x - 10.0).powi(2)).sqrt() * 3.0 / 100_000.0
-        })
-        .sum();
+    // What it takes off: 490 for equal distances and 35 times the second for two, less what is kept under what
+    // stands there. With a lip or a step 4 behind and edges kept only 4 by 7.
+    let under = |width: &dyn Fn(f64) -> f64| -> f64 {
+        (0..100_000)
+            .map(|i| {
+                let x = 4.0 + 3.0 * (f64::from(i) + 0.5) / 100_000.0;
+                (7.0 - x) * width(x) * 3.0 / 100_000.0
+            })
+            .sum()
+    };
+    let boss = under(&|x| 2.0 * (36.0 - (x - 10.0).powi(2)).sqrt());
+    let small = under(&|x| 2.0 * (9.0 - (x - 8.0).powi(2)).max(0.0).sqrt());
+    let corner = under(&|x| (x - 4.0) * 10.0 / 3.0);
+    let curved = under(&|x| 2.0 * (900.0 - (34.0 - x).powi(2)).sqrt().min(10.0));
+    let (block, narrow) = (27.0, 18.0);
+    // The boss of radius 1.5 is wholly over the cut: its area times the height of the cut at its axis.
+    let pin = std::f64::consts::PI * 2.25;
+    // And whether solidcore builds it too. It refuses two distances there
+    // (<https://github.com/tangency-labs/solidcraft/issues/46258>).
     let off = [
-        ("block", BLOCK, keep, None, 490.0),
-        ("block", BLOCK, past, None, 490.0),
-        ("block, two distances", BLOCK, keep, Some(8.0), 560.0),
-        ("round", ROUND, keep, None, 490.0 - boss),
-        ("round", ROUND, past, None, 490.0 - boss),
-        ("cone", CONE, keep, None, 490.0),
-        ("lip", LIP, keep, None, 280.0),
-        ("step", STEP, keep, None, 280.0),
-        ("step", STEP, past, None, 490.0),
-        ("step, two distances", STEP, keep, Some(8.0), 560.0),
-        ("curved wall", CURVED, past, None, 490.0),
+        ("block", BLOCK, keep, None, 490.0 - block, true),
+        ("block", BLOCK, past, None, 490.0 - block, true),
+        ("block, two distances", BLOCK, keep, Some(8.0), 560.0 - block * 8.0 / 7.0, false),
+        ("round", ROUND, keep, None, 490.0 - boss, true),
+        ("round", ROUND, past, None, 490.0 - boss, true),
+        ("block and round", BOTH, keep, None, 490.0 - narrow - small, true),
+        ("corner", CORNER, past, None, 490.0 - corner, true),
+        ("half round at the rim", AT_THE_RIM, keep, None, 490.0 - boss / 2.0, false),
+        ("curved wall", CURVED, keep, None, 490.0 - curved, false),
+        ("curved wall", CURVED, past, None, 490.0 - curved, false),
+        ("lip", LIP, keep, None, 280.0, true),
+        ("step", STEP, keep, None, 280.0, true),
+        ("step", STEP, past, None, 490.0, true),
+        ("boss before a step", BEFORE_STEP, keep, None, 420.0 - pin * (7.0 - 3.5 * 7.0 / 6.0), false),
+        ("boss before a step", BEFORE_STEP, past, None, 490.0 - pin * 3.5, false),
+        ("step, two distances", STEP, keep, Some(8.0), 560.0, true),
     ];
     // The parts are solidcore's, as scx makes no cone by a draft yet.
-    for (what, part, how, other, off) in off {
+    for (what, part, how, other, off, both) in off {
         let part = WorkKernel::solidcore().run(part).unwrap();
-        let own = WorkKernel::solidcore().run(|| run(&part, how, other)).unwrap();
-        for (whose, made) in [("scx", by_scx_of_solidcores(|| run(&part, how, other))), ("solidcore", own)] {
+        let own = WorkKernel::solidcore().run(|| run(&part, how, other));
+        assert_eq!(own.is_ok(), both, "{what} {how:?}");
+        for (whose, made) in [("scx", Some(by_scx_of_solidcores(|| run(&part, how, other)))), ("solidcore", own.ok())] {
+            let Some(made) = made else { continue };
             let taken = volume(&part) - volume(&made);
             assert!((taken - off).abs() < 1e-4, "{whose} {what} {how:?}: {taken} for {off}");
             assert!(made.validity().is_empty(), "{whose} {what} {how:?}: {:?}", made.validity());
@@ -405,18 +429,23 @@ fn a_wide_chamfer_does_at_each_wall_what_solidcore_does() {
     let part = WorkKernel::solidcore().run(PIERCED).unwrap();
     let (made, own) = (by_scx_of_solidcores(|| run(&part, past, None)), WorkKernel::solidcore().run(|| run(&part, past, None)).unwrap());
     assert!((volume(&made) - volume(&own)).abs() < 1e-4, "{} {}", volume(&made), volume(&own));
-    for part in [BOTH, CORNER, AT_THE_RIM] {
+    // A cone's wall would run on down. Behind a boss, a step whose foot the chamfer just reaches is refused too;
+    // solidcore builds that.
+    // Under a small cone scx grows a column that it doesn't name.
+    let (under, column) = ("reaches under something that stands on the face", "gets a new wall down to the blend");
+    for (what, part, why) in [("cone", CONE, under), ("small cone", SMALL_CONE, column), ("step at the chamfer's end", AT_STEP, under)] {
         let part = WorkKernel::solidcore().run(part).unwrap();
         for how in [keep, past] {
             let made = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || run(&part, how, None)));
-            let e = made.unwrap_err().to_string();
-            assert!(e.contains("can't be told"), "{how:?}: {e}");
+            let e = made.expect_err(what).to_string();
+            assert!(e.contains(why), "{what} {how:?}: {e}");
         }
     }
 }
 
 /// A rib, a lying rod and a boss that a side wall holds too, with their whole foot inside the blend: scx would
-/// leave them hanging from the wall, so they are refused. A rib that the chamfer ends under is built.
+/// leave them hanging from the wall, so they are refused. Under a deeper rib that the chamfer ends below it
+/// keeps the material.
 #[test]
 fn a_blend_that_would_leave_something_hanging_from_a_wall_is_refused() {
     let walled = |what: solidcraft_kernel::Result<Body>| {
@@ -437,21 +466,20 @@ fn a_blend_that_would_leave_something_hanging_from_a_wall_is_refused() {
             let sides = || chamfer_sides(part, &edge, 7.0, ChamferSide::Distance(8.0), false);
             for made in [ask(&|| chamfer(part, &edge, 7.0)), ask(&sides), ask(&|| fillet(part, &edge, 7.0))] {
                 let e = made.unwrap_err().to_string();
-                assert!(e.contains("would leave the rest of it hanging"), "{i} {how:?}: {e}");
+                assert!(e.contains("reaches under something that stands on the face"), "{i} {how:?}: {e}");
             }
         }
         let part = WorkKernel::solidcore().run(|| walled(rib(9.0))).unwrap();
         let made = ask(&|| chamfer(&part, &edge, 7.0)).unwrap();
         let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
-        assert!((taken - 490.0).abs() < 1e-4, "{how:?}: {taken}");
+        assert!((taken - (490.0 - 48.0)).abs() < 1e-4, "{how:?}: {taken}");
     }
 }
 
-/// With edges kept, a chamfer wider than the shoulder of a stepped shaft ends at the thinner part's foot, but
-/// on a shaft cut in half along its axis it cuts on under it, as on solidcore.
+/// With edges kept, a chamfer wider than the shoulder of a stepped shaft ends at the thinner part's foot. On a
+/// shaft cut in half along its axis both kernels refuse that.
 #[test]
 fn a_wide_chamfer_on_a_shoulder_goes_by_whether_it_runs_all_round() {
-    use std::f64::consts::PI;
     let shaft = || {
         let thin = cylinder(v(0.0, 0.0, 7.0), Vec3::Z, 6.0, 9.0)?;
         boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 8.0)?, &thin, BoolOp::Union)
@@ -461,16 +489,18 @@ fn a_wide_chamfer_on_a_shoulder_goes_by_whether_it_runs_all_round() {
         let _how = fillet_overflow_scope(FilletOverflow::KeepEdges);
         chamfer(part, &[v(0.0, 10.0, 8.0)], 5.0)
     };
-    // Turned about the axis: a triangle of 5 by 5, and one of 4 by 5 where the chamfer ends at the foot.
-    let whole = PI * 2.0 * 10.0 * (10.0 - 4.0 / 3.0);
-    for (part, off) in [(WorkKernel::solidcore().run(shaft), whole), (WorkKernel::solidcore().run(half), PI * 12.5 * (10.0 - 5.0 / 3.0))] {
-        let part = part.unwrap().expect("one body");
-        for (whose, made) in [("scx", by_scx_of_solidcores(|| run(&part))), ("solidcore", WorkKernel::solidcore().run(|| run(&part)).unwrap())] {
-            let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
-            assert!((taken - off).abs() < 1e-4, "{whose}: {taken} for {off}");
-            assert!(made.validity().is_empty(), "{whose}: {:?}", made.validity());
-        }
+    let part = WorkKernel::solidcore().run(shaft).unwrap().expect("one body");
+    // A triangle of 4 by 5 turned about the axis.
+    let off = std::f64::consts::PI * 2.0 * 10.0 * (10.0 - 4.0 / 3.0);
+    for (whose, made) in [("scx", by_scx_of_solidcores(|| run(&part))), ("solidcore", WorkKernel::solidcore().run(|| run(&part)).unwrap())] {
+        let taken = measure_mass(&part).unwrap().volume - measure_mass(&made).unwrap().volume;
+        assert!((taken - off).abs() < 1e-4, "{whose}: {taken} for {off}");
+        assert!(made.validity().is_empty(), "{whose}: {:?}", made.validity());
     }
+    let part = WorkKernel::solidcore().run(half).unwrap().expect("one body");
+    assert!(WorkKernel::solidcore().run(|| run(&part)).is_err());
+    let e = asked::with_fallback(Fallback::Refuse, || asked::with(Arc::new(ScxKernel), || run(&part))).unwrap_err().to_string();
+    assert!(e.contains("reaches under something that stands on the face"), "{e}");
 }
 
 /// A small chamfer on a hole's rim in a slanted wall reaches no wall, so nothing has to be told apart and it is

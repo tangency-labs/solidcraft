@@ -1,9 +1,10 @@
-//! What a chamfer wider than the floor it runs on does at the walls that stand there, as solidcore has it.
+//! What a chamfer wider than the floor it runs on does at what stands there, as solidcore has it since
+//! <https://github.com/tangency-labs/solidcraft/pull/43601>.
 //!
 //! scx builds it both ways: ending at a wall's foot, a boss's wall then growing down to the chamfer
-//! ([`WallFoot::Stop`]), or cutting on under the wall ([`WallFoot::CutUnder`]). solidcore has no such choice.
-//! It was measured on blocks, bosses, lips and steps, with [`right_of`] as the outcome. Where the walls are
-//! none of those measured, nothing is chosen.
+//! ([`WallFoot::Stop`]), or cutting on under the wall ([`WallFoot::CutUnder`]). Either can leave the underside of
+//! something that stands on the floor bare over the cut. solidcore does that only under a straight wall along
+//! the whole floor, a step's; of anything else it keeps the material underneath.
 
 use std::collections::BTreeSet;
 
@@ -28,67 +29,24 @@ pub(super) struct Asked {
 }
 
 /// Which of `stopped` and `under`, two chamfers of the edges of `asks` on `body` that differ in shape, is the
-/// one solidcore makes. `None` where it can't be told.
+/// one solidcore makes. `None` where neither is.
 ///
 /// - Of one edge alone at one distance, with its edges kept, it ends at the foot of a wall that stands along
-///   the whole floor, where that foot is straight or closed. Under half a shaft's shoulder it cuts on.
-/// - Otherwise it cuts on under flat walls, a cone and a lying rod, and under
-///   any wall along the whole floor.
-/// - The wall of a round boss in the middle of the floor grows down to it. Solidcore refuses one that stands at
-///   the floor's rim, so that isn't chosen here either.
+///   the whole floor, where that foot is straight or closed.
+/// - Otherwise it cuts on under a straight wall that stands along the whole floor, and keeps the material
+///   under anything else. scx does one or the other for the whole chamfer, so where it reaches both, neither
+///   is right.
 pub(super) fn right_of(body: &Brep, asks: &[BlendAsk], asked: Asked, stopped: &Blended, under: &Blended) -> Option<WallFoot> {
     let picks = picks(asks);
-    let ends_at = |&(at, foot): &(EdgeId, EdgeId)| picks.contains(&at) && straight_or_closed(body, foot);
-    if asked.keeps && !asked.two_sizes && picks.len() == 1 && feet(stopped).difference(&feet(under)).any(ends_at) {
+    let gone_past = feet(under);
+    let ends_at: Vec<EdgeId> = feet(stopped).difference(&gone_past).filter(|(at, _)| picks.contains(at)).map(|&(_, foot)| foot).collect();
+    if asked.keeps && !asked.two_sizes && picks.len() == 1 && ends_at.iter().any(|&foot| straight_or_closed(body, foot)) {
         return Some(WallFoot::Stop);
     }
-    let ends = made_corners(under);
-    let (stopped, under) = (Places::of(&stopped.done.body), Places::of(&under.done.body));
-    let kept = |e: EdgeId| places(body, e).is_some_and(|p| stopped.has(&p) && under.has(&p));
-    let beside_picks: BTreeSet<VertexId> = picks.iter().filter_map(|&e| body.edge(e)).flat_map(|e| e.ends()).collect();
-    let (mut flat, mut round) = (false, false);
-    for face in body.faces() {
-        let floor = face.uses().any(|u| picks.contains(&u.edge().id()));
-        let alone = face.loops().len() == 1;
-        for ring in face.loops() {
-            let edges: Vec<EdgeId> = ring.uses().map(|u| u.edge().id()).collect();
-            let outline = alone || ring.record().is_outer(face.surface())?;
-            if edges.iter().any(|e| picks.contains(e)) && !outline {
-                return None;
-            }
-            if outline {
-                // Of a round wall at a rim nothing is known from solidcore, but where it runs along the whole floor.
-                let along = |e: EdgeId| floor && from_side_to_side(body, e, &edges, &beside_picks);
-                if edges.iter().any(|&e| !kept(e) && !along(e) && stands_round(body, face, e)) {
-                    return None;
-                }
-                // A floor's outline always changes at the picked edge. Farther on, it does where a wall stands.
-                let far = |e: EdgeId| !body.edge(e).is_some_and(|e| e.ends().into_iter().any(|v| beside_picks.contains(&v)));
-                flat |= floor && edges.iter().any(|&e| far(e) && !kept(e));
-            } else if !edges.iter().all(|&e| kept(e)) {
-                if !floor {
-                    return None;
-                }
-                match walls(body, face, &edges)? {
-                    // A hole's wall goes down from the floor, and the chamfer cuts into it either way.
-                    Walls::Down => {}
-                    Walls::Round => round = true,
-                    Walls::Flat => {
-                        // Where the chamfer ends right at a corner of the walls, solidcore goes by either.
-                        let corners = edges.iter().filter_map(|&e| places(body, e)).flat_map(|[a, b, _]| [a, b]);
-                        if corners.into_iter().any(|c| ends.iter().any(|&p| super::near(c, p))) {
-                            return None;
-                        }
-                        flat = true;
-                    }
-                }
-            }
-        }
-    }
-    match (flat, round) {
-        (true, true) => None,
-        (false, true) => Some(WallFoot::Stop),
-        (_, false) => Some(WallFoot::CutUnder),
+    match undersides(body, asks, under) {
+        Undersides { others: false, .. } => Some(WallFoot::CutUnder),
+        Undersides { whole_walls: true, .. } => None,
+        _ => (ends_at.is_empty() && !undersides(body, asks, stopped).others).then_some(WallFoot::Stop),
     }
 }
 
@@ -118,26 +76,69 @@ fn straight_or_closed(body: &Brep, e: EdgeId) -> bool {
     })
 }
 
-/// Whether `made`, a round or a chamfer of the edges of `asks` on `body`, took the whole foot of something that stands on
-/// the floor and is held elsewhere too, and left the rest of it hanging over the cut: its underside is bare, and
-/// the blend doesn't end in it. scx does that with either [`WallFoot`], without a warning.
-pub(super) fn leaves_hanging(body: &Brep, asks: &[BlendAsk], made: &Blended) -> bool {
+/// What a round or a chamfer reached under, of what stands on the floor.
+pub(super) struct Undersides {
+    /// A straight wall along the whole floor, its underside left bare.
+    whole_walls: bool,
+    /// Anything else left bare, which scx doesn't warn of; or a cone. scx carries a cone's own wall on down to
+    /// the blend, where solidcore keeps a straight column under its foot.
+    pub(super) others: bool,
+}
+
+/// What `made`, a round or a chamfer of the edges of `asks` on `body`, reached under.
+pub(super) fn undersides(body: &Brep, asks: &[BlendAsk], made: &Blended) -> Undersides {
     let picks = picks(asks);
     let after = &made.done.body;
-    let (Some(region), before) = (body.bounding_box(), Places::of(body)) else { return false };
-    let up = |body: &Brep, f: Face<'_>| outward_normal(body, f.id(), Point2::new(0.0, 0.0)).ok().flatten();
-    let is_flat = |f: &Face<'_>| matches!(f.surface(), Surface::Plane(_));
-    let cut: BTreeSet<EdgeId> = made.made.iter().filter_map(|m| after.face(m.face())).flat_map(|f| f.uses()).map(|u| u.edge().id()).collect();
-    body.faces().filter(|f| is_flat(f) && f.uses().any(|u| picks.contains(&u.edge().id()))).any(|floor| {
-        let rim = Places(floor.uses().filter_map(|u| places(body, u.edge().id())).collect());
-        after.faces().filter(is_flat).any(|f| {
-            let at = |e: EdgeId, all: &Places| places(after, e).is_some_and(|p| all.has(&p));
-            same_surface(floor.surface(), f.surface(), &region, body.resolution())
-                && matches!((up(body, floor), up(after, f)), (Some(a), Some(b)) if a.dot(b) < 0.0)
-                && f.uses().any(|u| at(u.edge().id(), &rim))
-                && !f.uses().any(|u| cut.contains(&u.edge().id()) && !at(u.edge().id(), &before))
-        })
-    })
+    let mut found = Undersides { whole_walls: false, others: false };
+    let Some(region) = body.bounding_box() else { return found };
+    let out = |of: &Brep, f: Face<'_>| outward_normal(of, f.id(), Point2::new(0.0, 0.0)).ok().flatten();
+    let edges = |of: &Brep, f: Face<'_>| Places(f.uses().filter_map(|u| places(of, u.edge().id())).collect());
+    let floors: Vec<Face<'_>> = body.faces().filter(|f| is_flat(f) && f.uses().any(|u| picks.contains(&u.edge().id()))).collect();
+    let beside_picks: BTreeSet<VertexId> = picks.iter().filter_map(|&e| body.edge(e)).flat_map(|e| e.ends()).collect();
+    let walls: Vec<_> = floors.iter().flat_map(|&f| whole_straight_walls(body, f, &picks, &beside_picks)).filter_map(|e| places(body, e)).collect();
+    let left = Places(after.edges().filter_map(|e| places(after, e.id())).collect());
+    for &floor in &floors {
+        // The faces of a body on the floor's plane that look the other way.
+        let other_way = |of: &Brep| {
+            let turned = |f: &Face<'_>| matches!((out(body, floor), out(of, *f)), (Some(a), Some(b)) if a.dot(b) < 0.0);
+            let on_it = |f: &Face<'_>| is_flat(f) && same_surface(floor.surface(), f.surface(), &region, body.resolution());
+            of.faces().filter(|f| on_it(f) && turned(f)).map(|f| edges(of, f)).collect::<Vec<Places>>()
+        };
+        let before = other_way(body);
+        for bare in other_way(after).iter().filter(|bare| !before.iter().any(|b| b.same(bare))) {
+            if walls.iter().any(|wall| bare.has(wall)) {
+                found.whole_walls = true;
+            } else {
+                found.others = true;
+            }
+        }
+        found.others |=
+            floor.uses().map(|u| u.edge().id()).any(|e| stands_as_a_cone(body, floor, e) && places(body, e).is_some_and(|p| !left.has(&p)));
+    }
+    found
+}
+
+/// Whether a cone stands on `floor` along `e`, or may.
+fn stands_as_a_cone(body: &Brep, floor: Face<'_>, e: EdgeId) -> bool {
+    let mut others = body.edge(e).into_iter().flat_map(|e| e.fins()).filter(|fin| fin.face != floor.id()).filter_map(|fin| body.face(fin.face));
+    others.any(|wall| matches!(wall.surface(), Surface::Cone(_)))
+        && !matches!(convex_mid(body, e, SMOOTH), Ok(Convexity::Convex | Convexity::Tangent))
+}
+
+fn is_flat(f: &Face<'_>) -> bool {
+    matches!(f.surface(), Surface::Plane(_))
+}
+
+/// The straight edges that run from one side of `floor` to the other, but for the picked ones.
+fn whole_straight_walls(body: &Brep, floor: Face<'_>, picks: &BTreeSet<EdgeId>, beside_picks: &BTreeSet<VertexId>) -> Vec<EdgeId> {
+    let rings = floor.loops().map(|ring| ring.uses().map(|u| u.edge()).collect::<Vec<_>>());
+    let mut found = Vec::new();
+    for ring in rings {
+        let ids: Vec<EdgeId> = ring.iter().map(|e| e.id()).collect();
+        let whole = ring.iter().filter(|e| matches!(e.shape(), EdgeShape::Curve { curve: Curve::Line(_), .. }) && !picks.contains(&e.id()));
+        found.extend(whole.map(|e| e.id()).filter(|&e| from_side_to_side(body, e, &ids, beside_picks)));
+    }
+    found
 }
 
 fn picks(asks: &[BlendAsk]) -> BTreeSet<EdgeId> {
@@ -153,23 +154,6 @@ fn feet(made: &Blended) -> BTreeSet<(EdgeId, EdgeId)> {
     made.done.report.warnings.iter().filter_map(at).collect()
 }
 
-enum Walls {
-    /// Of a hole or a pocket.
-    Down,
-    /// Flat, a cone's or a lying rod's: cut under.
-    Flat,
-    /// A round rod's or a ball's: grows down to the chamfer.
-    Round,
-}
-
-/// Whether a wall that is neither flat nor a cone stands on the flat face `floor` along `e`, or may.
-fn stands_round(body: &Brep, floor: Face<'_>, e: EdgeId) -> bool {
-    let mut others = body.edge(e).into_iter().flat_map(|e| e.fins()).filter(|fin| fin.face != floor.id()).filter_map(|fin| body.face(fin.face));
-    matches!(floor.surface(), Surface::Plane(_))
-        && others.any(|wall| !matches!(wall.surface(), Surface::Plane(_) | Surface::Cone(_)))
-        && !matches!(convex_mid(body, e, SMOOTH), Ok(Convexity::Convex | Convexity::Tangent))
-}
-
 /// Whether edge `e` of the floor's `outline` runs from one of its sides to the other: each of its ends is on an
 /// edge that comes from a corner of a picked edge, and not both on the same one.
 fn from_side_to_side(body: &Brep, e: EdgeId, outline: &[EdgeId], corners: &BTreeSet<VertexId>) -> bool {
@@ -178,44 +162,6 @@ fn from_side_to_side(body: &Brep, e: EdgeId, outline: &[EdgeId], corners: &BTree
         outline.iter().copied().find(|&s| s != e && ends(s).is_some_and(|at| at.contains(&v) && at.iter().any(|c| corners.contains(c))))
     };
     ends(e).is_some_and(|[a, b]| matches!((side(a), side(b)), (Some(a), Some(b)) if a != b))
-}
-
-/// The corners of the faces a blend made.
-fn made_corners(made: &Blended) -> Vec<Point3> {
-    let body = &made.done.body;
-    let faces = made.made.iter().filter_map(|m| body.face(m.face()));
-    faces.flat_map(|f| f.uses()).flat_map(|u| u.edge().ends()).filter_map(|v| body.vertex(v)).map(|v| v.point()).collect()
-}
-
-/// The walls along `ring`, a loop inside the flat face `floor`, where they all go down from it, or all stand on
-/// it and are of one kind.
-fn walls(body: &Brep, floor: Face<'_>, ring: &[EdgeId]) -> Option<Walls> {
-    if !matches!(floor.surface(), Surface::Plane(_)) {
-        return None;
-    }
-    let (mut down, mut flat, mut round) = (false, false, false);
-    for &e in ring {
-        if matches!(convex_mid(body, e, SMOOTH).ok()?, Convexity::Convex) {
-            down = true;
-            continue;
-        }
-        let edge = body.edge(e)?;
-        let EdgeShape::Curve { curve, .. } = edge.shape() else { return None };
-        for wall in edge.fins().map(|fin| fin.face).filter(|&f| f != floor.id()) {
-            match (curve, body.face(wall)?.surface()) {
-                (Curve::Line(_), Surface::Plane(_)) => flat = true,
-                (Curve::Line(_), Surface::Cylinder(_)) | (Curve::Circle(_), Surface::Cone(_)) => flat = true,
-                (_, Surface::Cylinder(_) | Surface::Sphere(_)) => round = true,
-                _ => return None,
-            }
-        }
-    }
-    match (down, flat, round) {
-        (true, false, false) => Some(Walls::Down),
-        (false, true, false) => Some(Walls::Flat),
-        (false, false, true) => Some(Walls::Round),
-        _ => None,
-    }
 }
 
 /// The ends and the middle of edge `e`.
@@ -228,8 +174,9 @@ fn places(body: &Brep, e: EdgeId) -> Option<[Point3; 3]> {
 struct Places(Vec<[Point3; 3]>);
 
 impl Places {
-    fn of(body: &Brep) -> Places {
-        Places(body.edges().filter_map(|e| places(body, e.id())).collect())
+    /// Whether the edges are the same as `other`'s.
+    fn same(&self, other: &Places) -> bool {
+        self.0.len() == other.0.len() && self.0.iter().all(|p| other.has(p))
     }
 
     /// Whether an edge runs as `p` does, either way round.

@@ -316,8 +316,7 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
             (Ok(stopped), Ok(under)) if same_shape(&stopped.done.body, &under.done.body) => Some(WallFoot::Stop),
             (Ok(stopped), Ok(under)) => walls::right_of(body.brep(), asks, asked, stopped, under),
             (Ok(stopped), Err(_)) => walls::takes_the_floor(body.brep(), asks, asked, stopped).then_some(WallFoot::Stop),
-            // Nothing tells what the chamfer reached, so only a body where nothing stands on a face is cut under.
-            (Err(_), Ok(_)) => body.brep().faces().all(|f| f.loops().len() < 2).then_some(WallFoot::CutUnder),
+            (Err(_), Ok(under)) => (!walls::undersides(body.brep(), asks, under).others).then_some(WallFoot::CutUnder),
             (Err(_), Err(_)) => return Ok(stopped),
         };
         match right {
@@ -326,7 +325,7 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
             _ if stopped.is_err() => Ok(stopped),
             _ => Err(not_asked(
                 what,
-                "the chamfer is wider than the face beside its edge, and it can't be told whether it is to cut on under what stands behind",
+                "the chamfer reaches under something that stands on the face beside its edge, and comes out neither way as solidcore has it",
             )),
         }
     };
@@ -345,10 +344,10 @@ fn blend(what: &'static str, body: &ScxBody, asks: &[BlendAsk], opts: &BlendOpti
     if let Some(e) = refusal::at_another_size(body, &blended.done.report.warnings) {
         return Err(e);
     }
-    if walls::leaves_hanging(body.brep(), asks, &blended) {
+    if walls::undersides(body.brep(), asks, &blended).others {
         let name = if what == FILLET { "round" } else { what };
-        let why = format!("the {name} takes the whole foot of something on the face beside its edge, and would leave the rest of it hanging");
-        return Err(not_asked(what, &why));
+        let why = format!("the {name} reaches under something that stands on the face beside its edge, and wouldn't keep the material there");
+        return Err(not_asked(what, why));
     }
     let taken: BTreeSet<EdgeId> = blended
         .done
@@ -452,7 +451,7 @@ impl Made {
 /// shares an edge with ([`still_along`]).
 ///
 /// # Errors
-/// More than one face it can be, or none of several: the blend is refused, with the place.
+/// More than one face it can be, or none: the blend is refused, with the place where there is one.
 fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Result<BTreeMap<FaceId, usize>, BackendError> {
     let faces = &changes.faces;
     let unnamed = |f: FaceId| faces.origins(f).is_some_and(|from| from.iter().all(|o| matches!(o, Origin::Free)));
@@ -468,12 +467,16 @@ fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Resul
         let there: Vec<FaceId> =
             body.brep().faces().filter(|old| same_surface(old.surface(), face.surface(), &over, doc.resolution())).map(|old| old.id()).collect();
         let old = if let [one] = there[..] {
-            Some(one)
+            one
         } else {
             let went: Vec<FaceId> = there.into_iter().filter(|f| gone.contains(f)).collect();
             match went[..] {
-                [] => None,
-                [one] => Some(one),
+                // Under a cone that stands on the floor scx may grow a round column down to the blend.
+                [] => {
+                    let why = "something that stands on the face beside the edge gets a new wall down to the blend, and scx doesn't say of what";
+                    return Err(not_asked(what, why));
+                }
+                [one] => one,
                 _ => {
                     let along = still_along(what, body.brep(), &went, made, face.id())?;
                     let [one] = along[..] else {
@@ -482,14 +485,12 @@ fn put_back(what: &str, body: &ScxBody, made: &Brep, changes: &Changes) -> Resul
                         let at = went.iter().map(|&f| warned::face(body, f)).collect();
                         return Err(BackendError::Located { error: Box::new(error), at });
                     };
-                    Some(one)
+                    one
                 }
             }
         };
-        if let Some(old) = old {
-            let number = usize::try_from(body.ids().face(old)?).map_err(|_| fault(what, "a body with too many faces to number"))?;
-            was.insert(face.id(), number);
-        }
+        let number = usize::try_from(body.ids().face(old)?).map_err(|_| fault(what, "a body with too many faces to number"))?;
+        was.insert(face.id(), number);
     }
     Ok(was)
 }
