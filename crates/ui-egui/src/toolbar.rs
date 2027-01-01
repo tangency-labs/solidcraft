@@ -1070,9 +1070,47 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+    sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
+}
+
+/// Whether `key` begins a two-key shortcut that works here: over the model (`shown`), or on a
+/// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
+/// sheet by itself does so at once.
+fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
+}
+
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+    if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
+        return false;
+    }
+    if let Some(tool) = sheet_tool(app, sheet, both) {
+        app.start(tool);
+        return true;
+    }
+    match crate::keymap::command_for(app, both) {
+        Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
+        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
+        None if !shown => return false,
+        _ => crate::keymap::press(app, both, false),
+    }
+    true
+}
+
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -3707,7 +3745,18 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
     // closed the dialog.
     let waiting = crate::sketch_text::waiting(app);
+    crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
+    // An Escape that closed something else ends the wait for a second key too.
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
+        crate::keymap::take_first(app);
+    }
     if let Some(tool) = held
         && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
@@ -3997,6 +4046,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
@@ -4009,6 +4060,29 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 ran.push(index);
             }
             continue;
+        }
+        let name = crate::keymap::key_name(k, mods);
+        // The second key of a two-key shortcut (#12190). Escape only ends the wait; a key that
+        // completes no shortcut ends it too, and then does what it does alone.
+        if let Some(first) = crate::keymap::waiting_first(app) {
+            if crate::keymap::is_modifier(k) {
+                continue;
+            }
+            let both = format!("{first} {name}");
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
+                crate::keymap::take_first(app);
+            }
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+                if k == Key::Escape {
+                    app.esc_handled = true;
+                    app.escape_owner = Some(crate::EscapeOwner::Overlay);
+                }
+                app.last_escape = None;
+                ran.push(index);
+                consumed.push(index);
+                continue;
+            }
         }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
@@ -4066,6 +4140,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // The Browser, drawn later in the frame, has the keyboard and takes this key.
         if crate::browser::takes_key(app, ctx, k) {
+            continue;
+        }
+        if !repeat && begins_two_keys(app, shown, drawing_history, &name) {
+            crate::keymap::wait_for_second(app, name, ctx.input(|i| i.time));
+            ran.push(index);
+            consumed.push(index);
             continue;
         }
         if shown
@@ -4361,6 +4441,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);

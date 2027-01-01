@@ -239,6 +239,7 @@ pub(crate) mod mesh_lod;
 pub(crate) mod mesh_refusal;
 pub mod mesh_units;
 pub mod messages;
+pub(crate) mod mirror_edges;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
 pub(crate) mod model_notes;
@@ -7525,6 +7526,7 @@ impl SolveApp {
             issue_report::show(self, ui.ctx());
         }
         if !self.home.open {
+            keymap::show_first(self, ui.ctx());
             agent_cursor::paint(self, ui.ctx());
         }
         if self.file_picker_busy() {
