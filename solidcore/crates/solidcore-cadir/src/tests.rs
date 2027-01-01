@@ -2501,7 +2501,38 @@ fn a_region_its_counts_refuse_is_not_read_again_without_faces() {
 /// The part of a ball of radius 12 mm about the origin above z = -2 mm, written into a model whose
 /// top vertex is then moved by `off` and states `own` for itself. The model states 1e-6 mm.
 fn dome(off: [f64; 3], own: Option<f64>) -> CadIr {
-    use cadmpeg_ir::units::FinitePoint3;
+    let mut ir = CadIr::empty();
+    write_dome(&mut ir, "test:dome", 0.0, None);
+    ir.finalize();
+    let point = point_at_height(&ir, 12.0);
+    move_point(&mut ir, &point, [off[0], off[1], 12.0 + off[2]]);
+    state_tolerance(&mut ir, &point, own);
+    ir
+}
+
+/// The point of `ir` at height `z`, by id.
+fn point_at_height(ir: &CadIr, z: f64) -> cadmpeg_ir::ids::PointId {
+    let mut points = ir.geometry.points.iter();
+    let at = |p: &&cadmpeg_ir::topology::Point| (p.position().get().z - z).abs() < 1e-9;
+    points.find(at).unwrap().id.clone()
+}
+
+fn move_point(ir: &mut CadIr, id: &cadmpeg_ir::ids::PointId, [x, y, z]: [f64; 3]) {
+    let to = cadmpeg_ir::units::FinitePoint3::new(Point3::new(x, y, z)).unwrap();
+    let mut points = ir.geometry.points.iter_mut();
+    points.find(|p| p.id == *id).unwrap().set_position(to);
+}
+
+/// The vertices at point `id` state `own` for themselves.
+fn state_tolerance(ir: &mut CadIr, id: &cadmpeg_ir::ids::PointId, own: Option<f64>) {
+    for v in (ir.geometry.vertices.iter_mut()).filter(|v| v.point == *id) {
+        v.tolerance = own.map(|t| cadmpeg_ir::scalar::PositiveLength::new(t).unwrap());
+    }
+}
+
+/// Write the dome of [`dome`], raised by `lift`, its vertices in their places, into `ir`. With
+/// `split` its seam has a vertex that far (mm, along the ball) before the pole.
+fn write_dome(ir: &mut CadIr, id: &str, lift: f64, split: Option<f64>) {
     use solidcore_record::brep::{Curve, Frame, Surface};
     let (r, rim) = (12.0, 140.0_f64.sqrt());
     let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
@@ -2511,30 +2542,47 @@ fn dome(off: [f64; 3], own: Option<f64>) -> CadIr {
         y_axis,
     };
     let mut asm = Assembly::new(1e-6, None);
-    let top = asm.add_vertex([0.0, 0.0, r]).unwrap();
-    let low = asm.add_vertex([rim, 0.0, -2.0]).unwrap();
+    let top = asm.add_vertex([0.0, 0.0, lift + r]).unwrap();
+    let low = asm.add_vertex([rim, 0.0, lift - 2.0]).unwrap();
     let circle = Curve::Circle {
-        frame: frame([0.0, 0.0, -2.0], x, y),
+        frame: frame([0.0, 0.0, lift - 2.0], x, y),
         radius: rim,
     };
     let (circle, _) = asm
         .add_edge(1, circle, [0.0, 2.0 * PI], [low, low])
         .unwrap();
     let meridian = Curve::Circle {
-        frame: frame([0.0; 3], x, z),
+        frame: frame([0.0, 0.0, lift], x, z),
         radius: r,
     };
-    let (seam, _) = asm
-        .add_edge(2, meridian, [det::atan2(-2.0, rim), FRAC_PI_2], [low, top])
-        .unwrap();
+    let mut up = vec![(low, det::atan2(-2.0, rim))];
+    if let Some(before) = split {
+        let angle = FRAC_PI_2 - before / r;
+        let at = [r * det::cos(angle), 0.0, lift + r * det::sin(angle)];
+        up.push((asm.add_vertex(at).unwrap(), angle));
+    }
+    up.push((top, FRAC_PI_2));
+    let mut around = vec![(circle, true)];
+    for (e, ends) in up.windows(2).enumerate() {
+        let (a, b) = (ends[0], ends[1]);
+        let (seam, _) = asm
+            .add_edge(2 + e as u64, meridian.clone(), [a.1, b.1], [a.0, b.0])
+            .unwrap();
+        around.push((seam, true));
+    }
+    around.extend(
+        (around[1..].iter().rev())
+            .map(|(e, _)| (*e, false))
+            .collect::<Vec<_>>(),
+    );
     let ball = Surface::Sphere {
-        frame: frame([0.0; 3], x, y),
+        frame: frame([0.0, 0.0, lift], x, y),
         radius: r,
     };
-    let around = Bound::Edges(vec![(circle, true), (seam, true), (seam, false)]);
+    let around = Bound::Edges(around);
     asm.add_face(1, ball, vec![around], Some(0), true).unwrap();
     let plane = Surface::Plane {
-        origin: [0.0, 0.0, -2.0],
+        origin: [0.0, 0.0, lift - 2.0],
         u_axis: y,
         v_axis: x,
     };
@@ -2548,20 +2596,7 @@ fn dome(off: [f64; 3], own: Option<f64>) -> CadIr {
             Kind::Solid,
         )
         .unwrap();
-    let mut ir = CadIr::empty();
-    write_body(&mut ir.geometry, &solid.brep, "test:dome", None).unwrap();
-    ir.finalize();
-    let at = |p: &cadmpeg_ir::topology::Point| p.position().get();
-    let point = (ir.geometry.points.iter_mut())
-        .find(|p| (at(p).z - r).abs() < 1e-9)
-        .unwrap();
-    let moved = Point3::new(off[0], off[1], r + off[2]);
-    point.set_position(FinitePoint3::new(moved).unwrap());
-    let id = point.id.clone();
-    for v in ir.geometry.vertices.iter_mut().filter(|v| v.point == id) {
-        v.tolerance = own.map(|t| cadmpeg_ir::scalar::PositiveLength::new(t).unwrap());
-    }
-    ir
+    write_body(&mut ir.geometry, &solid.brep, id, None).unwrap();
 }
 
 /// The highest point of a model's vertices.
@@ -2632,5 +2667,60 @@ fn a_vertex_farther_from_a_pole_than_its_own_tolerance_stays_off_it() {
             });
             assert!(!whole, "{off:?} {own:?}: taken with no word");
         }
+    }
+}
+
+/// tangency-labs/solidcraft#46169: the top vertices of two domes, 0.002 mm one above the other, are
+/// at one point between their poles, each within its own tolerance of its own. Put on either pole
+/// the point would be farther from the other than that vertex states, so it stays. Where both balls
+/// have one pole, it goes there.
+#[test]
+fn a_point_of_two_vertices_goes_only_to_a_pole_both_stand_for() {
+    for (lift, goes) in [(-2e-3, false), (2e-3, false), (0.0, true)] {
+        let mut ir = CadIr::empty();
+        write_dome(&mut ir, "test:one", 0.0, None);
+        let shared = point_at_height(&ir, 12.0);
+        write_dome(&mut ir, "test:two", lift, None);
+        let mut points = ir.geometry.points.iter();
+        let other = points
+            .rfind(|p| (p.position().get().z - 12.0 - lift).abs() < 1e-9)
+            .map(|p| p.id.clone())
+            .unwrap();
+        for v in (ir.geometry.vertices.iter_mut()).filter(|v| v.point == other) {
+            v.point = shared.clone();
+        }
+        ir.geometry.points.retain(|p| p.id != other);
+        ir.finalize();
+        let at = [0.0, 0.0, 12.0 + if goes { 1e-3 } else { 0.5 * lift }];
+        move_point(&mut ir, &shared, at);
+        state_tolerance(&mut ir, &shared, Some(1e-3));
+        seat_vertices_on_poles(&mut ir);
+        let to = if goes { [0.0, 0.0, 12.0] } else { at };
+        assert_eq!(top_of(&ir), to, "{lift}");
+    }
+}
+
+/// #46169: a dome's seam has a vertex 0.0012 mm before the pole and one at the pole, to the
+/// rounding of its coordinates, that states no tolerance. The first one's tolerance reaches the pole, but there the edge
+/// between them would have no length, so it stays.
+#[test]
+fn a_vertex_beside_one_at_the_pole_stays_off_it() {
+    for rounding in [0.0, 1e-13, -1e-13] {
+        let mut ir = CadIr::empty();
+        write_dome(&mut ir, "test:dome", 0.0, Some(1.2e-3));
+        ir.finalize();
+        let (top, angle) = (point_at_height(&ir, 12.0), 1.2e-3 / 12.0);
+        let beside = (ir.geometry.points.iter())
+            .find(|p| (p.position().get().x - 12.0 * det::sin(angle)).abs() < 1e-9)
+            .map(|p| (p.id.clone(), p.position().get()))
+            .unwrap();
+        assert_ne!(beside.0, top);
+        move_point(&mut ir, &top, [rounding, 0.0, 12.0]);
+        state_tolerance(&mut ir, &top, None);
+        state_tolerance(&mut ir, &beside.0, Some(2e-3));
+        seat_vertices_on_poles(&mut ir);
+        let mut points = ir.geometry.points.iter();
+        let after = points.find(|p| p.id == beside.0).unwrap();
+        assert_eq!(after.position().get(), beside.1, "{rounding}");
     }
 }

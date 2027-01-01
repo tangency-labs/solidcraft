@@ -17949,3 +17949,71 @@ fn a_point_beside_a_cones_apex_within_the_stated_accuracy_is_the_apex() {
         }
     }
 }
+
+/// #46165: a dome whose seam has a vertex 0.0012 mm before the pole and another on it, in a file
+/// that states 0.005 mm. Both would be the pole, and the edge between them without length, so the
+/// first stays where it is and the dome is the closed body of its formula.
+#[test]
+fn a_vertex_beside_one_on_the_pole_stays_off_it() {
+    let (r, x, z, before) = (12.0, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], 1.2e-3);
+    let rim_radius = (r * r - DOME_FLAT * DOME_FLAT).sqrt();
+    let beside = [r * det::sin(before / r), 0.0, r * det::cos(before / r)];
+    let mut w = W::default();
+    let (vt, vb, vr) = (w.vertex([0.0, 0.0, r]), w.vertex(beside), w.vertex([rim_radius, 0.0, DOME_FLAT]));
+    let circle = w.circle([0.0, 0.0, DOME_FLAT], z, x, rim_radius);
+    let rim = w.add(format!("EDGE_CURVE('',#{vr},#{vr},#{circle},.T.)"));
+    let meridian = w.circle([0.0; 3], [0.0, -1.0, 0.0], x, r);
+    let long = w.add(format!("EDGE_CURVE('',#{vr},#{vb},#{meridian},.T.)"));
+    let short = w.add(format!("EDGE_CURVE('',#{vb},#{vt},#{meridian},.T.)"));
+    let around = [w.oe(rim, true), w.oe(long, true), w.oe(short, true), w.oe(short, false), w.oe(long, false)];
+    let bound = w.bound(&around, true, true);
+    let place = w.axis([0.0; 3], z, x);
+    let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+    let round = w.face(&[bound], ball, true);
+    let back = w.oe(rim, false);
+    let bound = w.bound(&[back], true, true);
+    let plane = w.plane([0.0, 0.0, DOME_FLAT], [0.0, 0.0, -1.0], x);
+    let flat = w.face(&[bound], plane, true);
+    let s = one_solid(&solid_of(w, &[round, flat], 0.005));
+    let at = |v: V| s.brep.vertices.iter().any(|x| len3(sub3(x.point, v)) < 1e-9);
+    assert!(at(beside) && at([0.0, 0.0, r]), "{:?}", s.brep.vertices);
+    let (volume, check) = volume_and_check(&s);
+    assert!(!s.sheet && check.is_valid(), "{:?} {check}", s.notes);
+    assert!((volume - DOME_VOLUME).abs() < 1e-6, "{volume}, by formula {DOME_VOLUME}");
+}
+
+/// A ball in two halves, each with its seam to its own pole, that meet at one vertex of the rim. The
+/// seams are drawn up to 0.0045 mm round from it, in a file that states 0.005 mm. On either seam the
+/// vertex could be 0.009 mm off the other, so where they end apart it stays where it is, as it does
+/// where one of them ends at it; where both end at one point it goes there. The ball is whole each
+/// time: 4 pi r^3 / 3.
+#[test]
+fn a_vertex_where_two_seams_end_apart_stays_between_them() {
+    let (r, z) = (12.0, [0.0, 0.0, 1.0]);
+    for off in [5e-4, 2e-3, 4.5e-3] {
+        for (upper, lower) in [(off, -off), (off, 0.0), (off, off)] {
+            let mut w = W::default();
+            let (top, low, side) = (w.vertex([0.0, 0.0, r]), w.vertex([0.0, 0.0, -r]), w.vertex([r, 0.0, 0.0]));
+            let circle = w.circle([0.0; 3], z, [1.0, 0.0, 0.0], r);
+            let rim = w.add(format!("EDGE_CURVE('',#{side},#{side},#{circle},.T.)"));
+            let turned = [(top, 1.0, upper / r), (low, -1.0, lower / r)];
+            let halves = turned.map(|(pole, up, angle)| {
+                let x = [det::cos(angle), det::sin(angle), 0.0];
+                let meridian = w.circle([0.0; 3], [up * x[1], -up * x[0], 0.0], x, r);
+                let seam = w.add(format!("EDGE_CURVE('',#{side},#{pole},#{meridian},.T.)"));
+                let around = [w.oe(rim, up > 0.0), w.oe(seam, true), w.oe(seam, false)];
+                let bound = w.bound(&around, true, true);
+                let place = w.axis([0.0; 3], z, [1.0, 0.0, 0.0]);
+                let ball = w.add(format!("SPHERICAL_SURFACE('',#{place},{})", real(r)));
+                w.face(&[bound], ball, true)
+            });
+            let s = one_solid(&solid_of(w, &halves, 0.005));
+            assert!(!s.sheet && s.brep.faces.len() == 2, "{upper} {lower}: {:?}", s.notes);
+            let to = if upper == lower { [r * det::cos(off / r), r * det::sin(off / r), 0.0] } else { [r, 0.0, 0.0] };
+            assert!(s.brep.vertices.iter().any(|v| len3(sub3(v.point, to)) < 1e-9), "{upper} {lower}: {:?}", s.brep.vertices);
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - 4.0 * PI * r * r * r / 3.0).abs() < 1e-6, "{upper} {lower}: {volume}");
+            assert!(check.is_valid(), "{upper} {lower}: {check}");
+        }
+    }
+}

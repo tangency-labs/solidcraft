@@ -77,7 +77,9 @@ impl Assembly<'_> {
 
     fn seat_on_poles(&mut self) -> R<usize> {
         let seats = self.pole_seats()?;
-        if seats.is_empty() {
+        // One on its pole already has nowhere to go: it is there for its neighbours to ask about.
+        let beside: Vec<(u32, &Seat)> = seats.iter().filter(|(_, s)| s.gap > ROUNDING).map(|(v, s)| (*v, s)).collect();
+        if beside.is_empty() {
             return Ok(0);
         }
         let mut at: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
@@ -90,13 +92,14 @@ impl Assembly<'_> {
         }
         let off = self.off_a_face(&seats)?;
         let mut moved = 0;
-        for (v, seat) in &seats {
-            moved += usize::from(self.seat(*v, seat, at.get(v).map_or(&[], Vec::as_slice), &seats, off.contains(v))?);
+        for (v, seat) in beside {
+            moved += usize::from(self.seat(v, seat, at.get(&v).map_or(&[], Vec::as_slice), &seats, off.contains(&v))?);
         }
         Ok(moved)
     }
 
-    /// The vertices within their accuracy of a pole of a face they bound, each with the nearest.
+    /// The vertices within their accuracy of a pole of a face they bound, those on one already
+    /// included, each with the nearest.
     fn pole_seats(&self) -> R<BTreeMap<u32, Seat>> {
         let mut seats: BTreeMap<u32, Seat> = BTreeMap::new();
         for face in &self.faces {
@@ -128,14 +131,17 @@ impl Assembly<'_> {
                 }
             }
         }
-        seats.retain(|_, s| s.gap > ROUNDING);
         Ok(seats)
     }
 
     /// Put the vertex at the other end of each edge that a face uses both ways to one of its poles
     /// (the face's seam) at the end of the edge's curve, where it lies within its accuracy of it.
+    /// One where two seams end apart (two halves of a ball, their seams drawn a little round from
+    /// each other) stays where it is, on one of them or between them: put on the one it could be
+    /// farther off the other than that.
     fn seat_on_pole_seams(&mut self) -> R<usize> {
         let mut ends: BTreeMap<u32, (Vec3, f64)> = BTreeMap::new();
+        let mut torn: BTreeSet<u32> = BTreeSet::new();
         for face in &self.faces {
             let Some(ax) = axis(&face.surface) else { continue };
             let pole = |p: Vec3| ax.poles.iter().flatten().any(|q| q.dist(p) <= ROUNDING);
@@ -154,12 +160,13 @@ impl Assembly<'_> {
                     let curve = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
                     let Some(end) = curve.point(t) else { continue };
                     let gap = end.dist(self.vertex_at(v)?);
-                    if gap > ROUNDING && gap <= self.vertex_accuracy(v) {
-                        ends.entry(v).or_insert((end, gap));
+                    if gap <= self.vertex_accuracy(v) && ends.entry(v).or_insert((end, gap)).0.dist(end) > ROUNDING {
+                        torn.insert(v);
                     }
                 }
             }
         }
+        ends.retain(|v, (_, gap)| *gap > ROUNDING && !torn.contains(v));
         if ends.is_empty() {
             return Ok(0);
         }

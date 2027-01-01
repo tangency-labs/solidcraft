@@ -11,6 +11,10 @@ use solidcore_step::assembly::pole_stood_for;
 
 use crate::{Model, geometry};
 
+/// The distance (mm) within which a point is at a pole, and two faces' poles are one: the rounding
+/// of a written coordinate, not an offset.
+const ROUNDING: f64 = 1e-9;
+
 /// The vertices of `ir` that stand for a pole of a sphere, cone or revolution they bound
 /// by the tolerance stated for the vertex alone ([`pole_stood_for`]), their points moved onto it:
 /// for a writer whose format states one accuracy for the whole part and has no place for a
@@ -18,7 +22,7 @@ use crate::{Model, geometry};
 /// such a file held a point farther from the pole than all it stated.
 ///
 /// A vertex stays where an edge would be left without length, its other end beside the same pole,
-/// and where its point is also another vertex's that does not stand for the pole.
+/// and where its point is also another vertex's that does not stand for the same pole.
 pub fn seat_vertices_on_poles(ir: &mut CadIr) {
     let moved = seats(ir);
     for point in &mut ir.geometry.points {
@@ -48,7 +52,7 @@ fn seats(ir: &CadIr) -> BTreeMap<String, FinitePoint3> {
             let Some((at, own)) = at(&model, v) else {
                 continue;
             };
-            let Some(pole) = pole_stood_for(&surface, at, 0.0, own) else {
+            let Some(pole) = pole_stood_for(&surface, at, ROUNDING, own) else {
                 continue;
             };
             let gap = distance(at, pole);
@@ -63,32 +67,38 @@ fn seats(ir: &CadIr) -> BTreeMap<String, FinitePoint3> {
         if let [a, b] = ends.as_slice()
             && a != b
             && let (Some((_, p)), Some((_, q))) = (seats.get(a), seats.get(b))
-            && at(&model, a).is_some_and(|(_, own)| distance(*p, *q) <= own)
+            && let (Some((_, own)), Some((_, other))) = (at(&model, a), at(&model, b))
+            && distance(*p, *q) <= own.max(other).max(ROUNDING)
         {
             stay.extend([a, b]);
         }
     }
-    let mut moved: BTreeMap<String, FinitePoint3> = BTreeMap::new();
+    let mut moved: BTreeMap<&str, [f64; 3]> = BTreeMap::new();
     let mut kept: HashSet<&str> = HashSet::new();
     for vertex in &ir.geometry.vertices {
         let id = vertex.id.as_str();
         let pole = seats
             .get(id)
-            .filter(|_| !stay.contains(id))
-            .and_then(|(_, [x, y, z])| FinitePoint3::new(Point3::new(*x, *y, *z)));
+            .filter(|(gap, _)| *gap > ROUNDING && !stay.contains(id))
+            .map(|(_, pole)| *pole);
         match pole {
             Some(pole) => {
-                moved
-                    .entry(vertex.point.as_str().to_string())
-                    .or_insert(pole);
+                let point = vertex.point.as_str();
+                if distance(*moved.entry(point).or_insert(pole), pole) > ROUNDING {
+                    kept.insert(point);
+                }
             }
             None => {
                 kept.insert(vertex.point.as_str());
             }
         }
     }
-    moved.retain(|point, _| !kept.contains(point.as_str()));
+    let moved = moved.into_iter().filter(|(point, _)| !kept.contains(point));
     moved
+        .filter_map(|(point, [x, y, z])| {
+            Some((point.to_string(), FinitePoint3::new(Point3::new(x, y, z))?))
+        })
+        .collect()
 }
 
 /// The vertices that bound `face`.
