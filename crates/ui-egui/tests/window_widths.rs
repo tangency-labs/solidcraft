@@ -201,18 +201,8 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
     // GnuPG can leave a background process holding the test's output open (#25939).
     let specs: Vec<_> = solidcraft_engine::command_specs().into_iter().filter(|spec| spec.id != "file.gpg_keys").collect();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(specs.len()).clamp(1, 8);
-    let bad: Vec<String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, || check_command_dialog_worker(&specs, &next, slack))
-                    .unwrap()
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
-    });
+    let bad: Vec<String> =
+        crate::support::run_workers(specs.len(), || check_command_dialog_worker(&specs, &next, slack)).into_iter().flatten().collect();
     assert!(bad.is_empty(), "windows too wide or too narrow:\n{}", bad.join("\n"));
 }
 

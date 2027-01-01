@@ -293,9 +293,9 @@ fn test_user_settings_are_isolated_from_the_user_and_other_cases() {
         i32.const 128 i32.load if unreachable end
         i32.const 132 i32.load if unreachable end";
     let codes = [write.to_string(), format!("{read_empty} {write}")];
-    let cases = [(false, 0usize), (false, 1), (true, 0), (true, 1)];
-    crate::cli_support::run_parallel(cases.len(), |idx| {
-        let (importer, code_idx) = cases[idx];
+    let kinds = [false, true];
+    crate::cli_support::run_parallel(kinds.len(), |idx| {
+        let importer = kinds[idx];
         let scratch = Scratch::new();
         let settings = scratch.0.join("user-settings");
         let data = settings.join("plugin-user-data");
@@ -312,20 +312,22 @@ fn test_user_settings_are_isolated_from_the_user_and_other_cases() {
             include_str!("../../../crates/craft-plugin-wasm/src/user_storage_fixture.wat")
         };
         let case = if importer { json!({"entry":"convert", "file":"bracket.smp"}) } else { json!({"entry":"make"}) };
-        let component = wat::parse_str(fixture.replace("__CODE__", &codes[code_idx])).unwrap();
-        let path = package(&scratch.0, &manifest, &component, &[("first", case.clone()), ("second", case)]);
-        if importer {
-            let design = solidcraft_engine::io::write_design(&solidcraft_engine::doc::Document::new("Bracket")).unwrap();
-            std::fs::write(Path::new(&path).join("tests/bracket.smp"), design).unwrap();
+        for code in &codes {
+            let component = wat::parse_str(fixture.replace("__CODE__", code)).unwrap();
+            let path = package(&scratch.0, &manifest, &component, &[("first", case.clone()), ("second", case.clone())]);
+            if importer {
+                let design = solidcraft_engine::io::write_design(&solidcraft_engine::doc::Document::new("Bracket")).unwrap();
+                std::fs::write(Path::new(&path).join("tests/bracket.smp"), design).unwrap();
+            }
+            // A successful write must not replace the same plugin's saved personal settings.
+            // Requiring an empty store also proves that each case and run starts independently.
+            let output =
+                crate::cli_support::command().args(["plugin", "test", &path, "--json"]).env("SOLIDCRAFT_SETTINGS_DIR", &settings).output().unwrap();
+            assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!((report["passed"].as_u64(), report["failed"].as_u64()), (Some(2), Some(0)), "{report}");
+            assert_eq!(std::fs::read(&record).unwrap(), saved);
         }
-        // A successful write must not replace the same plugin's saved personal settings.
-        // Requiring an empty store also proves that each case and run starts independently.
-        let output =
-            crate::cli_support::command().args(["plugin", "test", &path, "--json"]).env("SOLIDCRAFT_SETTINGS_DIR", &settings).output().unwrap();
-        assert!(output.status.success(), "{}\n{}{}", output.status, text(&output.stdout), text(&output.stderr));
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!((report["passed"].as_u64(), report["failed"].as_u64()), (Some(2), Some(0)), "{report}");
-        assert_eq!(std::fs::read(&record).unwrap(), saved);
     });
 }
 

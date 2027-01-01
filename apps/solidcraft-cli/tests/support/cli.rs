@@ -91,28 +91,66 @@ pub fn session_opened_at(
     solidcraft_engine_app::session_opened_at(doc, saved, path)
 }
 
-/// Runs `0..count` across a bounded worker pool and returns results in index order.
+/// Runs `0..count` across a bounded worker pool that honors `RUST_TEST_THREADS` (sharing extra
+/// worker slots across concurrent invocations in the same test binary) and returns results in
+/// index order.
 pub fn run_parallel<T: Send>(count: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).min(8).min(count).max(1);
+    static ACTIVE_EXTRA: AtomicUsize = AtomicUsize::new(0);
+    struct ExtraGuard(usize);
+    impl Drop for ExtraGuard {
+        fn drop(&mut self) {
+            if self.0 > 0 {
+                ACTIVE_EXTRA.fetch_sub(self.0, Ordering::AcqRel);
+            }
+        }
+    }
+
+    if count <= 1 {
+        return (0..count).map(f).collect();
+    }
+    let budget = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()))
+        .clamp(1, 8);
+    let max_extra_total = budget.saturating_sub(1);
+    let want_extra = count.saturating_sub(1).min(max_extra_total);
+    let mut granted = 0usize;
+    if want_extra > 0 {
+        let _ = ACTIVE_EXTRA.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let avail = max_extra_total.saturating_sub(cur);
+            let take = want_extra.min(avail);
+            granted = take;
+            Some(cur + take)
+        });
+    }
+    let _guard = ExtraGuard(granted);
+    if granted == 0 {
+        return (0..count).map(f).collect();
+    }
     let next = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<T>>> = (0..count).map(|_| Mutex::new(None)).collect();
+    let run_loop = || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= count {
+            break;
+        }
+        *slots[i].lock().unwrap() = Some(f(i));
+    };
     std::thread::scope(|scope| {
-        for _ in 0..workers {
-            std::thread::Builder::new()
-                .stack_size(8 * 1024 * 1024)
-                .spawn_scoped(scope, || {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= count {
-                            break;
-                        }
-                        *slots[i].lock().unwrap() = Some(f(i));
-                    }
-                })
-                .expect("spawn worker thread");
+        let mut handles = Vec::with_capacity(granted);
+        for _ in 0..granted {
+            handles.push(std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, run_loop).expect("spawn worker thread"));
+        }
+        run_loop();
+        for handle in handles {
+            if let Err(panic) = handle.join() {
+                std::panic::resume_unwind(panic);
+            }
         }
     });
     slots.into_iter().map(|s| s.into_inner().unwrap().unwrap()).collect()

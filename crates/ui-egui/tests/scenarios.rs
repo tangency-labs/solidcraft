@@ -20,13 +20,66 @@ fn segment_weight(steps: &[Value]) -> usize {
         .sum()
 }
 
-/// Run independent scenario segments across a bounded worker pool, each in its own fresh
-/// `Harness` (the widget registry is thread-local). Segments are scheduled heaviest-first (LPT)
-/// to minimize tail latency across cores.
+static ACTIVE_EXTRA_SCENARIO_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ScenarioWorkersGuard(usize);
+
+impl Drop for ScenarioWorkersGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            ACTIVE_EXTRA_SCENARIO_WORKERS.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+fn acquire_extra_workers(want_extra: usize) -> ScenarioWorkersGuard {
+    use std::sync::atomic::Ordering;
+    if want_extra == 0 {
+        return ScenarioWorkersGuard(0);
+    }
+    let budget = std::env::var("RUST_TEST_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(1);
+    let max_extra_total = budget.saturating_sub(1);
+    let want = want_extra.min(max_extra_total);
+    let mut granted = 0usize;
+    if want > 0 {
+        let _ = ACTIVE_EXTRA_SCENARIO_WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            let avail = max_extra_total.saturating_sub(cur);
+            let take = want.min(avail);
+            granted = take;
+            Some(cur + take)
+        });
+    }
+    ScenarioWorkersGuard(granted)
+}
+
+fn run_pair<A: Send, B>(a: impl FnOnce() -> A + Send, b: impl FnOnce() -> B) -> (A, B) {
+    let guard = acquire_extra_workers(1);
+    if guard.0 == 0 {
+        return (a(), b());
+    }
+    std::thread::scope(|scope| {
+        let handle = scope.spawn(a);
+        let b_res = b();
+        let a_res = match handle.join() {
+            Ok(v) => v,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        (a_res, b_res)
+    })
+}
+
+/// Run independent scenario segments across a bounded worker pool honoring `RUST_TEST_THREADS`,
+/// each in its own fresh `Harness` (the widget registry is thread-local). Segments are scheduled
+/// heaviest-first (LPT) to minimize tail latency across cores.
 fn run_segments_parallel(name: &str, mut segments: Vec<Vec<Value>>) {
     segments.sort_by_key(|seg| std::cmp::Reverse(segment_weight(seg)));
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(segments.len());
-    if workers <= 1 {
+    let guard = acquire_extra_workers(segments.len().saturating_sub(1));
+    if guard.0 == 0 {
         for seg in segments {
             let mut h = Harness::new();
             if let Err(e) = h.run(&Value::Array(seg)) {
@@ -36,23 +89,17 @@ fn run_segments_parallel(name: &str, mut segments: Vec<Vec<Value>>) {
         return;
     }
     let next = std::sync::atomic::AtomicUsize::new(0);
+    let run_loop = || loop {
+        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Some(seg) = segments.get(idx) else { break };
+        let mut h = Harness::new();
+        if let Err(e) = h.run(&Value::Array(seg.clone())) {
+            panic!("{name} (segment {idx}): {e}");
+        }
+    };
     std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                let segments = &segments;
-                let next = &next;
-                scope.spawn(move || {
-                    loop {
-                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let Some(seg) = segments.get(idx) else { break };
-                        let mut h = Harness::new();
-                        if let Err(e) = h.run(&Value::Array(seg.clone())) {
-                            panic!("{name} (segment {idx}): {e}");
-                        }
-                    }
-                })
-            })
-            .collect();
+        let handles: Vec<_> = (0..guard.0).map(|_| scope.spawn(run_loop)).collect();
+        run_loop();
         for h in handles {
             if let Err(panic) = h.join() {
                 std::panic::resume_unwind(panic);
@@ -219,19 +266,20 @@ fn run_s46_preferences_fixed_size(arr: &[Value]) -> bool {
     let Some(cancel_idx) = light_steps.iter().rposition(|s| s.get("widget").and_then(Value::as_str) == Some("Cancel")) else {
         return false;
     };
-    let (w_dark, w_light) = std::thread::scope(|scope| {
-        let light_h = scope.spawn(|| {
+    let (w_light, w_dark) = run_pair(
+        || {
             let mut h = Harness::new();
             h.run(&Value::Array(light_steps[..cancel_idx].to_vec())).unwrap_or_else(|e| panic!("s46_preferences_fixed_size (light): {e}"));
             let w = solidcraft_ui_egui::scenario::rect_of("prefs:window").expect("light prefs:window rect").width();
             h.run(&Value::Array(light_steps[cancel_idx..].to_vec())).unwrap_or_else(|e| panic!("s46_preferences_fixed_size (light close): {e}"));
             w
-        });
-        let mut h = Harness::new();
-        h.run(&Value::Array(dark_steps.to_vec())).unwrap_or_else(|e| panic!("s46_preferences_fixed_size (dark): {e}"));
-        let w_dark = solidcraft_ui_egui::scenario::rect_of("prefs:window").expect("dark prefs:window rect").width();
-        (w_dark, light_h.join().unwrap())
-    });
+        },
+        || {
+            let mut h = Harness::new();
+            h.run(&Value::Array(dark_steps.to_vec())).unwrap_or_else(|e| panic!("s46_preferences_fixed_size (dark): {e}"));
+            solidcraft_ui_egui::scenario::rect_of("prefs:window").expect("dark prefs:window rect").width()
+        },
+    );
     assert!((w_dark - w_light).abs() <= 0.5, "s46_preferences_fixed_size: dark width {w_dark} != light width {w_light}");
     true
 }
@@ -469,49 +517,38 @@ fn two_distance_fillet_applies_both_fields_and_flips_the_faces() {
 #[test]
 fn angle_dimension_both_interactive_workflows() {
     use serde_json::json;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = [false, true]
-            .into_iter()
-            .map(|preselect| {
-                scope.spawn(move || {
-                    let mut h = Harness::new();
-                    h.run(&json!([
-                        {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
-                        {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,0],[40,0]]}}},
-                        {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,0],[30,30]]}}},
-                        {"call":"ui.view","params":{"view":"top"}}
-                    ]))
-                    .unwrap();
-                    // Pick the lines away from MID snaps so this remains an angular workflow.
-                    let picks = json!([
-                        {"click":{"sketch":[10,0]}},
-                        {"click":{"sketch":[10,10]},"shift":true}
-                    ]);
-                    if preselect {
-                        h.run(&picks).unwrap();
-                        h.run(&json!([{ "key":"D" }])).unwrap();
-                    } else {
-                        h.run(&json!([{ "key":"D" }])).unwrap();
-                        h.run(&picks).unwrap();
-                    }
-                    h.run(&json!([
-                        {"click":{"sketch":[20,8]}},
-                        {"text":"45"}, {"key":"Enter"},
-                        // Inspect reports an angle parameter in degrees: the 45 typed is π/4 rad.
-                        {"expect":{"errors":0,"param":{"d1":45.0}}}
-                    ]))
-                    .unwrap();
-                    let sk = &h.app.session.model.state().sketches[0].sketch;
-                    assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Angle { .. })));
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Err(panic) = h.join() {
-                std::panic::resume_unwind(panic);
-            }
+    let run_case = |preselect: bool| {
+        let mut h = Harness::new();
+        h.run(&json!([
+            {"call":"engine.execute","params":{"command":"sketch.create","params":{"plane":"XY"}}},
+            {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,0],[40,0]]}}},
+            {"call":"engine.execute","params":{"command":"sketch.line","params":{"points":[[0,0],[30,30]]}}},
+            {"call":"ui.view","params":{"view":"top"}}
+        ]))
+        .unwrap();
+        // Pick the lines away from MID snaps so this remains an angular workflow.
+        let picks = json!([
+            {"click":{"sketch":[10,0]}},
+            {"click":{"sketch":[10,10]},"shift":true}
+        ]);
+        if preselect {
+            h.run(&picks).unwrap();
+            h.run(&json!([{ "key":"D" }])).unwrap();
+        } else {
+            h.run(&json!([{ "key":"D" }])).unwrap();
+            h.run(&picks).unwrap();
         }
-    });
+        h.run(&json!([
+            {"click":{"sketch":[20,8]}},
+            {"text":"45"}, {"key":"Enter"},
+            // Inspect reports an angle parameter in degrees: the 45 typed is π/4 rad.
+            {"expect":{"errors":0,"param":{"d1":45.0}}}
+        ]))
+        .unwrap();
+        let sk = &h.app.session.model.state().sketches[0].sketch;
+        assert!(sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_engine::sketch::ConstraintKind::Angle { .. })));
+    };
+    run_pair(|| run_case(false), || run_case(true));
 }
 
 /// The conic tool still places a curve in three clicks (start, end, apex), the way it always
@@ -720,64 +757,51 @@ fn sketch_finish_plugin(h: &Harness, fail_after: bool) -> String {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn approved_plugin_sketch_finish_restores_saved_camera_only_after_success() {
     use serde_json::json;
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = [false, true]
-            .into_iter()
-            .map(|fail_after| {
-                scope.spawn(move || {
-                    let mut h = Harness::new();
-                    h.app.home.open = false;
-                    h.app.preferences.sketch_exit_view = solidcraft_ui_egui::prefs::SketchExitView::Previous;
-                    h.call("ui.view", json!({"view":"iso"}));
-                    h.settle();
-                    let before_sketch = h.app.cam;
-                    h.step(&json!({"start":"sketch.create"})).unwrap();
-                    h.step(&json!({"click":{"plane":"XY"}})).unwrap();
-                    h.settle();
-                    h.app.run("sketch.line", json!({"points":[[0,0],[30,10]]})).unwrap();
-                    h.app.start("sketch.line");
-                    assert!(h.app.tool.is_some());
-                    assert!(h.app.pre_sketch_cam.is_some());
-                    let open = h.app.session.active_sketch;
-                    let saved_view = h.app.pre_sketch_cam;
-                    let saved_component = h.app.pre_sketch_component.clone();
-                    let tool = h.app.tool.as_ref().unwrap().cmd;
-                    let camera = h.app.cam;
-                    let before = h.app.session.doc.to_json();
-                    let history = (h.app.session.undo.len(), h.app.session.redo.len());
-                    let path = sketch_finish_plugin(&h, fail_after);
-                    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
-                    // call_queued enters offload_control; call() executes the direct
-                    // handler and does not exercise the accepted plugin worker result.
-                    let (reply, _) = h.call_queued(
-                        "engine.execute",
-                        json!({"command":"plugin.run","params":{"path":path,"approval":inspected["approval"],"entry":"make"}}),
-                    );
-                    assert_eq!(reply["ok"], !fail_after, "trap {fail_after}: {reply}");
-                    if fail_after {
-                        assert_eq!(h.app.session.active_sketch, open);
-                        assert_eq!(h.app.pre_sketch_cam, saved_view);
-                        assert_eq!(h.app.pre_sketch_component, saved_component);
-                        assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(tool));
-                        assert_eq!(h.app.cam, camera);
-                        assert_eq!(h.app.session.doc.to_json(), before);
-                        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
-                    } else {
-                        assert_eq!(h.app.session.active_sketch, None);
-                        assert!(h.app.tool.is_none());
-                        assert!(h.app.pre_sketch_cam.is_none());
-                        assert!(h.app.pre_sketch_component.is_none());
-                        assert_eq!(h.app.cam, before_sketch, "restore the view saved on interactive entry");
-                    }
-                })
-            })
-            .collect();
-        for h in handles {
-            if let Err(panic) = h.join() {
-                std::panic::resume_unwind(panic);
-            }
+    let run_case = |fail_after: bool| {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.sketch_exit_view = solidcraft_ui_egui::prefs::SketchExitView::Previous;
+        h.call("ui.view", json!({"view":"iso"}));
+        h.settle();
+        let before_sketch = h.app.cam;
+        h.step(&json!({"start":"sketch.create"})).unwrap();
+        h.step(&json!({"click":{"plane":"XY"}})).unwrap();
+        h.settle();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,10]]})).unwrap();
+        h.app.start("sketch.line");
+        assert!(h.app.tool.is_some());
+        assert!(h.app.pre_sketch_cam.is_some());
+        let open = h.app.session.active_sketch;
+        let saved_view = h.app.pre_sketch_cam;
+        let saved_component = h.app.pre_sketch_component.clone();
+        let tool = h.app.tool.as_ref().unwrap().cmd;
+        let camera = h.app.cam;
+        let before = h.app.session.doc.to_json();
+        let history = (h.app.session.undo.len(), h.app.session.redo.len());
+        let path = sketch_finish_plugin(&h, fail_after);
+        let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+        // call_queued enters offload_control; call() executes the direct
+        // handler and does not exercise the accepted plugin worker result.
+        let (reply, _) =
+            h.call_queued("engine.execute", json!({"command":"plugin.run","params":{"path":path,"approval":inspected["approval"],"entry":"make"}}));
+        assert_eq!(reply["ok"], !fail_after, "trap {fail_after}: {reply}");
+        if fail_after {
+            assert_eq!(h.app.session.active_sketch, open);
+            assert_eq!(h.app.pre_sketch_cam, saved_view);
+            assert_eq!(h.app.pre_sketch_component, saved_component);
+            assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), Some(tool));
+            assert_eq!(h.app.cam, camera);
+            assert_eq!(h.app.session.doc.to_json(), before);
+            assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+        } else {
+            assert_eq!(h.app.session.active_sketch, None);
+            assert!(h.app.tool.is_none());
+            assert!(h.app.pre_sketch_cam.is_none());
+            assert!(h.app.pre_sketch_component.is_none());
+            assert_eq!(h.app.cam, before_sketch, "restore the view saved on interactive entry");
         }
-    });
+    };
+    run_pair(|| run_case(false), || run_case(true));
 }
 
 /// A loft that builds but has no canvas handles says so in its dialog, and why. The reason is the
@@ -870,8 +894,8 @@ fn the_tspline_cage_is_picked_and_moved_by_points_lines_squares_and_boxes() {
         h.step(&json!({"expect": {"dialog": "TsplineEdit", "hidden_handles": ["move_z"], "errors": 0}})).unwrap();
     };
 
-    std::thread::scope(|scope| {
-        let part_b = scope.spawn(|| {
+    run_pair(
+        || {
             let (mut h, cage, shown, around) = setup();
             click(&mut h, "tspline:line:0", json!({}));
             assert_eq!(lift(&mut h), ends(&cage["lines"][0]));
@@ -884,22 +908,21 @@ fn the_tspline_cage_is_picked_and_moved_by_points_lines_squares_and_boxes() {
             let mut all: Vec<usize> = shown.iter().map(|(k, _)| *k).collect();
             all.sort_unstable();
             assert_eq!(lift(&mut h), all);
-        });
-        let (mut h, _cage, shown, around) = setup();
-        // Two points far apart, so the triad on one, or between both, covers neither.
-        let (left, _) = *shown.iter().min_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
-        let (right, _) = *shown.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
-        click(&mut h, &format!("tspline:point:{left}"), json!({}));
-        assert_eq!(lift(&mut h), [left]);
-        click(&mut h, &format!("tspline:point:{right}"), json!({"shift": true}));
-        assert_eq!(lift(&mut h), both(left, right));
-        click(&mut h, &format!("tspline:point:{left}"), json!({"ctrl": true}));
-        assert_eq!(lift(&mut h), [right]);
-        click(&mut h, &format!("tspline:point:{left}"), json!({}));
-        assert_eq!(lift(&mut h), [left], "a plain click replaces the picks");
-        clear(&mut h, around);
-        if let Err(panic) = part_b.join() {
-            std::panic::resume_unwind(panic);
-        }
-    });
+        },
+        || {
+            let (mut h, _cage, shown, around) = setup();
+            // Two points far apart, so the triad on one, or between both, covers neither.
+            let (left, _) = *shown.iter().min_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
+            let (right, _) = *shown.iter().max_by(|a, b| a.1.x.total_cmp(&b.1.x)).unwrap();
+            click(&mut h, &format!("tspline:point:{left}"), json!({}));
+            assert_eq!(lift(&mut h), [left]);
+            click(&mut h, &format!("tspline:point:{right}"), json!({"shift": true}));
+            assert_eq!(lift(&mut h), both(left, right));
+            click(&mut h, &format!("tspline:point:{left}"), json!({"ctrl": true}));
+            assert_eq!(lift(&mut h), [right]);
+            click(&mut h, &format!("tspline:point:{left}"), json!({}));
+            assert_eq!(lift(&mut h), [left], "a plain click replaces the picks");
+            clear(&mut h, around);
+        },
+    );
 }

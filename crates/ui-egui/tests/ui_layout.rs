@@ -119,137 +119,122 @@ fn every_dialog_opens_at_the_right_within_its_width_limits() {
     let seen = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(Vec::<String>::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(specs.len()).clamp(1, 8);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(
-                std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, || {
-                        let mut h = harness();
-                        let mut clean_rev = h.app.session.revision;
-                        let mut clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
-                        let run_check = |h: &mut Harness, spec_id: &str| -> (bool, Vec<String>) {
-                            h.app.start(spec_id);
-                            let opened = h.app.dialog.is_some()
-                                || h.app.params.is_some()
-                                || h.app.design_properties.is_some()
-                                || h.app.sketch_report.is_some()
-                                || h.app.design_report.is_some()
-                                || h.app.bom.is_some()
-                                || h.app.menu.props.is_some()
-                                || h.app.prefs_window.shell.open
-                                || h.app.keymap.open
-                                || h.app.help.about
-                                || h.app.ui.palette_open
-                                || h.app.tool.is_some()
-                                || h.app.session.active_sketch.is_some()
-                                || spec_id == "material.properties.validate";
-                            h.frames(if opened { 4 } else { 1 });
-                            if !opened && h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle)) {
-                                h.frames(3);
-                            }
-                            let mut errs = Vec::new();
-                            let had_dialog = h.app.dialog.is_some();
-                            if had_dialog {
-                                // Wide cards use the kit's bounded table/timeline width. A motion study with no key
-                                // yet has no table and is a card wide (#31525).
-                                let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
-                                let limits = if matches!(spec_id, "config.table" | "config.configure") {
-                                    let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
-                                    json!({"min":width - 4.0,"max":width + 2.0})
-                                } else if w > 400.0 {
-                                    json!({"min":480,"max":562})
-                                } else {
-                                    json!({"min":260,"max":382})
-                                };
-                                if let Err(e) = check(h, &json!({ "dialog_docked": limits })) {
-                                    errs.push(format!("{spec_id}: {e}"));
-                                }
-                            }
-                            if let Err(e) = check(h, &json!({"windows_fit": {"max_width": 900}})) {
-                                errs.push(format!("{spec_id}: {e}"));
-                            }
-                            (had_dialog, errs)
-                        };
-                        loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(spec) = specs.get(idx) else { break };
-                            let (mut had_dialog, mut local_bad) = run_check(&mut h, spec.id);
-                            if !local_bad.is_empty() {
-                                // Re-verify on a fresh harness so leftover palette/panel state from
-                                // an earlier command cannot cause a false failure, while any real
-                                // layout failure still fails identically.
-                                h = harness();
-                                clean_rev = h.app.session.revision;
-                                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
-                                (had_dialog, local_bad) = run_check(&mut h, spec.id);
-                            }
-                            if had_dialog {
-                                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            }
-                            if !local_bad.is_empty() {
-                                bad.lock().unwrap().extend(local_bad);
-                            }
-                            let had_overlay = had_dialog
-                                || h.app.params.is_some()
-                                || h.app.design_properties.is_some()
-                                || h.app.sketch_report.is_some()
-                                || h.app.design_report.is_some()
-                                || h.app.bom.is_some()
-                                || h.app.menu.props.is_some()
-                                || h.app.tool.is_some()
-                                || h.app.session.active_sketch.is_some()
-                                || h.app.prefs_window.shell.open
-                                || h.app.keymap.open
-                                || h.app.help.about
-                                || h.app.ui.palette_open
-                                || spec.id == "material.properties.validate";
-                            h.app.dialog = None;
-                            h.app.params = None;
-                            h.app.design_properties = None;
-                            h.app.sketch_report = None;
-                            h.app.design_report = None;
-                            h.app.bom = None;
-                            h.app.menu.props = None;
-                            if spec.id == "material.properties.validate" {
-                                let _ = h.step(&json!({"click":{"handle":"dialog:close"}}));
-                            }
-                            h.app.tool = None;
-                            h.app.prefs_window.shell.open = false;
-                            h.app.keymap.open = false;
-                            h.app.help.about = false;
-                            h.app.ui.palette_open = false;
-                            if h.app.session.active_sketch.is_some() {
-                                h.app.finish_sketch();
-                            }
-                            if had_overlay {
-                                h.frames(1);
-                                h.ctx.memory_mut(|m| m.reset_areas());
-                            }
-                            let has_leftover_window =
-                                h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle));
-                            let cur_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
-                            if h.app.session.revision != clean_rev
-                                || solidcraft_ui_egui::workspace::current_workspace(&h.app) != "design"
-                                || h.app.home.open
-                                || h.app.agent_chat.open
-                                || cur_sections != clean_sections
-                                || rect_of("sketch_palette:options").is_some()
-                                || has_leftover_window
-                            {
-                                h = harness();
-                                clean_rev = h.app.session.revision;
-                                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
-                            }
-                        }
-                    })
-                    .unwrap(),
-            );
-        }
-        for handle in handles {
-            handle.join().unwrap();
+    crate::support::run_workers(specs.len(), || {
+        let mut h = harness();
+        let mut clean_rev = h.app.session.revision;
+        let mut clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+        let run_check = |h: &mut Harness, spec_id: &str| -> (bool, Vec<String>) {
+            h.app.start(spec_id);
+            let opened = h.app.dialog.is_some()
+                || h.app.params.is_some()
+                || h.app.design_properties.is_some()
+                || h.app.sketch_report.is_some()
+                || h.app.design_report.is_some()
+                || h.app.bom.is_some()
+                || h.app.menu.props.is_some()
+                || h.app.prefs_window.shell.open
+                || h.app.keymap.open
+                || h.app.help.about
+                || h.app.ui.palette_open
+                || h.app.tool.is_some()
+                || h.app.session.active_sketch.is_some()
+                || spec_id == "material.properties.validate";
+            h.frames(if opened { 4 } else { 1 });
+            if !opened && h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle)) {
+                h.frames(3);
+            }
+            let mut errs = Vec::new();
+            let had_dialog = h.app.dialog.is_some();
+            if had_dialog {
+                // Wide cards use the kit's bounded table/timeline width. A motion study with no key
+                // yet has no table and is a card wide (#31525).
+                let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
+                let limits = if matches!(spec_id, "config.table" | "config.configure") {
+                    let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
+                    json!({"min":width - 4.0,"max":width + 2.0})
+                } else if w > 400.0 {
+                    json!({"min":480,"max":562})
+                } else {
+                    json!({"min":260,"max":382})
+                };
+                if let Err(e) = check(h, &json!({ "dialog_docked": limits })) {
+                    errs.push(format!("{spec_id}: {e}"));
+                }
+            }
+            if let Err(e) = check(h, &json!({"windows_fit": {"max_width": 900}})) {
+                errs.push(format!("{spec_id}: {e}"));
+            }
+            (had_dialog, errs)
+        };
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(spec) = specs.get(idx) else { break };
+            let (mut had_dialog, mut local_bad) = run_check(&mut h, spec.id);
+            if !local_bad.is_empty() {
+                // Re-verify on a fresh harness so leftover palette/panel state from
+                // an earlier command cannot cause a false failure, while any real
+                // layout failure still fails identically.
+                h = harness();
+                clean_rev = h.app.session.revision;
+                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+                (had_dialog, local_bad) = run_check(&mut h, spec.id);
+            }
+            if had_dialog {
+                seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            if !local_bad.is_empty() {
+                bad.lock().unwrap().extend(local_bad);
+            }
+            let had_overlay = had_dialog
+                || h.app.params.is_some()
+                || h.app.design_properties.is_some()
+                || h.app.sketch_report.is_some()
+                || h.app.design_report.is_some()
+                || h.app.bom.is_some()
+                || h.app.menu.props.is_some()
+                || h.app.tool.is_some()
+                || h.app.session.active_sketch.is_some()
+                || h.app.prefs_window.shell.open
+                || h.app.keymap.open
+                || h.app.help.about
+                || h.app.ui.palette_open
+                || spec.id == "material.properties.validate";
+            h.app.dialog = None;
+            h.app.params = None;
+            h.app.design_properties = None;
+            h.app.sketch_report = None;
+            h.app.design_report = None;
+            h.app.bom = None;
+            h.app.menu.props = None;
+            if spec.id == "material.properties.validate" {
+                let _ = h.step(&json!({"click":{"handle":"dialog:close"}}));
+            }
+            h.app.tool = None;
+            h.app.prefs_window.shell.open = false;
+            h.app.keymap.open = false;
+            h.app.help.about = false;
+            h.app.ui.palette_open = false;
+            if h.app.session.active_sketch.is_some() {
+                h.app.finish_sketch();
+            }
+            if had_overlay {
+                h.frames(1);
+                h.ctx.memory_mut(|m| m.reset_areas());
+            }
+            let has_leftover_window = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().any(|l| l.order == egui::Order::Middle));
+            let cur_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+            if h.app.session.revision != clean_rev
+                || solidcraft_ui_egui::workspace::current_workspace(&h.app) != "design"
+                || h.app.home.open
+                || h.app.agent_chat.open
+                || cur_sections != clean_sections
+                || rect_of("sketch_palette:options").is_some()
+                || has_leftover_window
+            {
+                h = harness();
+                clean_rev = h.app.session.revision;
+                clean_sections = h.app.universal_panel_frame().map_or(0, |f| f.layout.sections.len());
+            }
         }
     });
     let seen = seen.load(std::sync::atomic::Ordering::Relaxed);
@@ -428,11 +413,7 @@ fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
         h.frames(2);
         assert!(rect_of("drawing:margins:edit").is_none(), "a borderless sheet has no margins to edit");
     };
-    std::thread::scope(|scope| {
-        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || run_size(960, 640)).unwrap();
-        run_size(1280, 720);
-        h.join().unwrap();
-    });
+    crate::support::run_pair(|| run_size(960, 640), || run_size(1280, 720));
 }
 
 /// Windows that are not command dialogs: each fits on screen.
@@ -548,11 +529,7 @@ fn docked_ribbon_geometry_and_search() {
         h.step(&json!({"click":{"handle":"ribbon:workspace"}})).unwrap();
         assert!(h.app.viewport.context_menu.is_some());
     };
-    std::thread::scope(|scope| {
-        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || run_theme("dark")).unwrap();
-        run_theme("light");
-        h.join().unwrap();
-    });
+    crate::support::run_pair(|| run_theme("dark"), || run_theme("light"));
 }
 
 #[test]
@@ -590,11 +567,7 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
 /// Pick the rectangle of a real image, move the placement on paper, then delete and undo it.
 #[test]
 fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
-    std::thread::scope(|scope| {
-        let h = std::thread::Builder::new().stack_size(8 * 1024 * 1024).spawn_scoped(scope, || placed_sheet_image_interactions(960, 640)).unwrap();
-        placed_sheet_image_interactions(1280, 720);
-        h.join().unwrap();
-    });
+    crate::support::run_pair(|| placed_sheet_image_interactions(960, 640), || placed_sheet_image_interactions(1280, 720));
 }
 
 fn placed_sheet_image_interactions(width: u32, height: u32) {

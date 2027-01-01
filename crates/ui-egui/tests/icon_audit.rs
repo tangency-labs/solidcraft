@@ -32,15 +32,19 @@ fn flush_part_evidence() {
             return;
         }
         let slot = EVIDENCE.get_or_init(|| Mutex::new(None));
-        let mut guard = slot.lock().unwrap();
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/icon-audit");
-            std::fs::create_dir_all(&dir).unwrap();
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("surfaces.txt")).unwrap();
-            *guard = Some(BufWriter::with_capacity(256 * 1024, file));
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("surfaces.txt")) {
+                *guard = Some(BufWriter::with_capacity(256 * 1024, file));
+            }
         }
         if let Some(writer) = guard.as_mut() {
-            writer.write_all(buf.as_bytes()).unwrap();
+            let _ = writer.write_all(buf.as_bytes());
+            if std::thread::panicking() {
+                let _ = writer.flush();
+            }
         }
         buf.clear();
     });
@@ -49,10 +53,16 @@ fn flush_part_evidence() {
 fn finish_evidence() {
     flush_part_evidence();
     if let Some(slot) = EVIDENCE.get()
-        && let Some(writer) = slot.lock().unwrap().as_mut()
+        && let Some(writer) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
     {
-        writer.flush().unwrap();
+        let _ = writer.flush();
     }
+}
+
+/// Adopt a cached `Session` while keeping the destination harness's isolated plugin state.
+fn adopt_session(h: &mut Harness, mut session: Session) {
+    std::mem::swap(&mut session.plugin_state, &mut h.app.session.plugin_state);
+    h.app.session = session;
 }
 
 /// A harness whose feature windows don't choose their operation (`auto_operation`): this test
@@ -579,7 +589,7 @@ fn sample_harness() -> Harness {
     });
     h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
-    h.app.session = cached_sample_session();
+    adopt_session(&mut h, cached_sample_session());
     h.frames(3);
     h
 }
@@ -595,7 +605,7 @@ fn later_sample_harness() -> Harness {
     });
     h.app.preferences.navigation.radial_context_menu = true;
     assert_eq!(h.call("ui.icon_audit", json!({"reset":true}))["ok"], true);
-    h.app.session = cached_later_sample_session();
+    adopt_session(&mut h, cached_later_sample_session());
     h.app.fit_view();
     h.frames(3);
     h
@@ -617,23 +627,37 @@ fn run_parts(parts: Vec<(&'static str, Part)>) -> BTreeMap<String, bool> {
                     .stack_size(64 << 20)
                     .spawn_scoped(scope, || {
                         loop {
-                            let Some((label, part)) = queue.lock().unwrap().pop_front() else { break };
+                            let Some((label, part)) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else { break };
+                            struct FlushOnDrop;
+                            impl Drop for FlushOnDrop {
+                                fn drop(&mut self) {
+                                    flush_part_evidence();
+                                }
+                            }
+                            let _flush = FlushOnDrop;
                             let t0 = std::time::Instant::now();
                             let got = part();
-                            flush_part_evidence();
+                            drop(_flush);
                             if profile {
                                 eprintln!("icon-audit part {label}: {:.3}s", t0.elapsed().as_secs_f64());
                             }
-                            requested.lock().unwrap().extend(got);
+                            requested.lock().unwrap_or_else(|e| e.into_inner()).extend(got);
                         }
                     })
                     .unwrap()
             })
             .collect();
+        let mut first_panic = None;
         for worker in workers {
-            if let Err(panic) = worker.join() {
-                std::panic::resume_unwind(panic);
+            if let Err(panic) = worker.join()
+                && first_panic.is_none()
+            {
+                first_panic = Some(panic);
             }
+        }
+        if let Some(panic) = first_panic {
+            finish_evidence();
+            std::panic::resume_unwind(panic);
         }
     });
     requested.into_inner().unwrap()
@@ -1019,7 +1043,7 @@ fn sample_chrome_part(name: &'static str) -> BTreeMap<String, bool> {
     if let Some(session) = cached_named_sample_session(name) {
         let mut sample_h = harness();
         sample_h.app.home.open = false;
-        sample_h.app.session = session;
+        adopt_session(&mut sample_h, session);
         sample_h.frames(3);
         ribbon(&mut sample_h, &mut requested);
         let joints = sample_h.app.session.doc.assembly.joints.iter().map(|j| j.id).collect::<Vec<_>>();
@@ -1046,7 +1070,7 @@ fn sample_part(name: &'static str, part: usize) -> BTreeMap<String, bool> {
     if let Some(session) = cached_named_sample_session(name) {
         let mut sample_h = harness();
         sample_h.app.home.open = false;
-        sample_h.app.session = session;
+        adopt_session(&mut sample_h, session);
         sample_h.frames(3);
         panels(&mut sample_h, &mut requested, part, PANEL_PARTS);
         collect(&mut sample_h, name, &mut requested);
@@ -1081,7 +1105,7 @@ fn cached_geometry_session() -> Session {
 fn geometry_harness() -> Harness {
     let mut geometry = harness();
     geometry.app.home.open = false;
-    geometry.app.session = cached_geometry_session();
+    adopt_session(&mut geometry, cached_geometry_session());
     geometry.frames(3);
     geometry
 }

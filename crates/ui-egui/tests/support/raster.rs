@@ -95,10 +95,10 @@ fn sample_bilinear(tex_pixels: &[Color32], tw: usize, th: usize, tw_f: f32, th_f
 }
 
 #[inline]
-fn scanline_span(len: u32, w0: f32, dw0: f32, w1: f32, dw1: f32, w2: f32, dw2: f32) -> Option<(u32, u32)> {
+fn scanline_span_x(left: u32, right: u32, w0: f32, dw0: f32, w1: f32, dw1: f32, w2: f32, dw2: f32) -> Option<(u32, u32)> {
     const EPS: f32 = -1e-5;
     let mut xs = 0.0_f32;
-    let mut xe = (len - 1) as f32;
+    let mut xe = f32::INFINITY;
     for (v0, dv) in [(w0, dw0), (w1, dw1), (w2, dw2)] {
         if dv > 1e-12 {
             xs = xs.max((EPS - v0) / dv);
@@ -108,13 +108,16 @@ fn scanline_span(len: u32, w0: f32, dw0: f32, w1: f32, dw1: f32, w2: f32, dw2: f
             return None;
         }
     }
-    let ix0 = xs.ceil() as i32;
-    let ix1 = xe.floor() as i32;
+    if xs > xe {
+        return None;
+    }
+    let ix0 = xs.ceil().max(left as f32);
+    let ix1 = xe.floor().min((right - 1) as f32);
     if ix0 > ix1 {
         return None;
     }
-    let start = (ix0.max(0) as u32).min(len);
-    let end = ((ix1 + 1).max(0) as u32).min(len);
+    let start = ix0 as u32;
+    let end = (ix1 as u32) + 1;
     (start < end).then_some((start, end))
 }
 
@@ -211,18 +214,14 @@ fn raster_sub(
             if left >= right || top >= bottom {
                 continue;
             }
-            let len = right - left;
             let inv_area = 1.0 / area;
             let dw0_dx = (b.pos.y - c.pos.y) * inv_area;
             let dw1_dx = (c.pos.y - a.pos.y) * inv_area;
             let dw2_dx = (a.pos.y - b.pos.y) * inv_area;
-            let dw0_dy = (c.pos.x - b.pos.x) * inv_area;
-            let dw1_dy = (a.pos.x - c.pos.x) * inv_area;
-            let dw2_dy = (b.pos.x - a.pos.x) * inv_area;
-            let p0 = pos2(left as f32 + 0.5, top as f32 + 0.5);
-            let mut row_w0 = cross(b.pos - p0, c.pos - p0) * inv_area;
-            let mut row_w1 = cross(c.pos - p0, a.pos - p0) * inv_area;
-            let mut row_w2 = cross(a.pos - p0, b.pos - p0) * inv_area;
+            let weights_at = |x: f32, y: f32| {
+                let p = pos2(x, y);
+                (cross(b.pos - p, c.pos - p) * inv_area, cross(c.pos - p, a.pos - p) * inv_area, cross(a.pos - p, b.pos - p) * inv_area)
+            };
 
             let same_color = a.color == b.color && b.color == c.color;
             let same_uv = a.uv == b.uv && b.uv == c.uv;
@@ -243,22 +242,21 @@ fn raster_sub(
                         [s0.clamp(0.0, 255.0) as u8, s1.clamp(0.0, 255.0) as u8, s2.clamp(0.0, 255.0) as u8, 255]
                     };
                     for y in top..bottom {
-                        if let Some((xs, xe)) = scanline_span(len, row_w0, dw0_dx, row_w1, dw1_dx, row_w2, dw2_dx) {
-                            let row_base = ((y - oy) as usize * out_w as usize + (left - ox + xs) as usize) * 4;
+                        let (rw0, rw1, rw2) = weights_at(0.5, y as f32 + 0.5);
+                        if let Some((xs, xe)) = scanline_span_x(left, right, rw0, dw0_dx, rw1, dw1_dx, rw2, dw2_dx) {
+                            let row_base = ((y - oy) as usize * out_w as usize + (xs - ox) as usize) * 4;
                             let span = &mut pixels[row_base..row_base + (xe - xs) as usize * 4];
                             for px in span.as_chunks_mut::<4>().0 {
                                 px.copy_from_slice(&fill);
                             }
                         }
-                        row_w0 += dw0_dy;
-                        row_w1 += dw1_dy;
-                        row_w2 += dw2_dy;
                     }
                 } else {
                     let inv_a = 1.0 - sa;
                     for y in top..bottom {
-                        if let Some((xs, xe)) = scanline_span(len, row_w0, dw0_dx, row_w1, dw1_dx, row_w2, dw2_dx) {
-                            let row_base = ((y - oy) as usize * out_w as usize + (left - ox + xs) as usize) * 4;
+                        let (rw0, rw1, rw2) = weights_at(0.5, y as f32 + 0.5);
+                        if let Some((xs, xe)) = scanline_span_x(left, right, rw0, dw0_dx, rw1, dw1_dx, rw2, dw2_dx) {
+                            let row_base = ((y - oy) as usize * out_w as usize + (xs - ox) as usize) * 4;
                             let span = &mut pixels[row_base..row_base + (xe - xs) as usize * 4];
                             for px in span.as_chunks_mut::<4>().0 {
                                 px[0] = (s0 + px[0] as f32 * inv_a).clamp(0.0, 255.0) as u8;
@@ -266,9 +264,6 @@ fn raster_sub(
                                 px[2] = (s2 + px[2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                             }
                         }
-                        row_w0 += dw0_dy;
-                        row_w1 += dw1_dy;
-                        row_w2 += dw2_dy;
                     }
                 }
             } else if same_color {
@@ -282,24 +277,34 @@ fn raster_sub(
                 let ca = col_arr[3] as f32 / 255.0;
                 let du_dx = a.uv.x * dw0_dx + b.uv.x * dw1_dx + c.uv.x * dw2_dx;
                 let dv_dx = a.uv.y * dw0_dx + b.uv.y * dw1_dx + c.uv.y * dw2_dx;
-                let white_axis_1to1 = col_arr == [255, 255, 255, 255] && dv_dx.abs() < 1e-6 && (du_dx * tw_f - 1.0).abs() < 1e-3;
+                let white_axis_1to1 = col_arr == [255, 255, 255, 255] && dv_dx == 0.0 && du_dx * tw_f == 1.0;
                 for y in top..bottom {
-                    if let Some((xs, xe)) = scanline_span(len, row_w0, dw0_dx, row_w1, dw1_dx, row_w2, dw2_dx) {
-                        let xsf = xs as f32;
-                        let w0 = row_w0 + dw0_dx * xsf;
-                        let w1 = row_w1 + dw1_dx * xsf;
-                        let w2 = row_w2 + dw2_dx * xsf;
-                        let mut u = a.uv.x * w0 + b.uv.x * w1 + c.uv.x * w2;
-                        let mut v = a.uv.y * w0 + b.uv.y * w1 + c.uv.y * w2;
-                        let row_base = ((y - oy) as usize * out_w as usize + (left - ox + xs) as usize) * 4;
+                    let yf = y as f32 + 0.5;
+                    let (rw0, rw1, rw2) = weights_at(0.5, yf);
+                    if let Some((xs, xe)) = scanline_span_x(left, right, rw0, dw0_dx, rw1, dw1_dx, rw2, dw2_dx) {
+                        let row_base = ((y - oy) as usize * out_w as usize + (xs - ox) as usize) * 4;
                         let span = &mut pixels[row_base..row_base + (xe - xs) as usize * 4];
                         if white_axis_1to1 {
-                            let tx0 = (u * tw_f - 0.5).clamp(0.0, tw_f - 1.0);
-                            let ty = (v * th_f - 0.5).clamp(0.0, th_f - 1.0);
-                            let ix0 = tx0.round() as usize;
-                            let iy = ty.round() as usize;
+                            let (w0, w1, w2) = weights_at(xs as f32 + 0.5, yf);
+                            let u0 = a.uv.x * w0 + b.uv.x * w1 + c.uv.x * w2;
+                            let v0 = a.uv.y * w0 + b.uv.y * w1 + c.uv.y * w2;
+                            let tx0 = (u0 * tw_f - 0.5).clamp(0.0, tw_f - 1.0);
+                            let ty0 = (v0 * th_f - 0.5).clamp(0.0, th_f - 1.0);
+                            let (ew0, ew1, ew2) = weights_at((xe - 1) as f32 + 0.5, yf);
+                            let u_end = a.uv.x * ew0 + b.uv.x * ew1 + c.uv.x * ew2;
+                            let v_end = a.uv.y * ew0 + b.uv.y * ew1 + c.uv.y * ew2;
+                            let tx_end = (u_end * tw_f - 0.5).clamp(0.0, tw_f - 1.0);
+                            let ty_end = (v_end * th_f - 0.5).clamp(0.0, th_f - 1.0);
+                            let ix0 = tx0.floor() as usize;
+                            let iy = ty0.floor() as usize;
                             let n_px = (xe - xs) as usize;
-                            if (tx0 - ix0 as f32).abs() < 1e-2 && (ty - iy as f32).abs() < 1e-2 && ix0 + n_px <= tw && iy < th {
+                            if tx0.fract() == 0.0
+                                && ty0.fract() == 0.0
+                                && tx_end == (ix0 + n_px - 1) as f32
+                                && ty_end == iy as f32
+                                && ix0 + n_px <= tw
+                                && iy < th
+                            {
                                 let src = &tex_pixels[iy * tw + ix0..iy * tw + ix0 + n_px];
                                 for (px, c) in span.as_chunks_mut::<4>().0.iter_mut().zip(src) {
                                     let s = c.to_array();
@@ -314,13 +319,13 @@ fn raster_sub(
                                         px[2] = (s[2] as f32 + px[2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                                     }
                                 }
-                                row_w0 += dw0_dy;
-                                row_w1 += dw1_dy;
-                                row_w2 += dw2_dy;
                                 continue;
                             }
                         }
-                        for px in span.as_chunks_mut::<4>().0 {
+                        for (k, px) in span.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let (w0, w1, w2) = weights_at((xs + k as u32) as f32 + 0.5, yf);
+                            let u = a.uv.x * w0 + b.uv.x * w1 + c.uv.x * w2;
+                            let v = a.uv.y * w0 + b.uv.y * w1 + c.uv.y * w2;
                             let tex = sample_bilinear(tex_pixels, tw, th, tw_f, th_f, u, v);
                             let sa = tex[3] * ca;
                             if sa > 0.0 || tex[0] > 0.0 || tex[1] > 0.0 || tex[2] > 0.0 {
@@ -329,27 +334,21 @@ fn raster_sub(
                                 px[1] = (tex[1] * c1 + px[1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                                 px[2] = (tex[2] * c2 + px[2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                             }
-                            u += du_dx;
-                            v += dv_dx;
                         }
                     }
-                    row_w0 += dw0_dy;
-                    row_w1 += dw1_dy;
-                    row_w2 += dw2_dy;
                 }
             } else {
                 let ca = a.color.to_array().map(f32::from);
                 let cb = b.color.to_array().map(f32::from);
                 let cc = c.color.to_array().map(f32::from);
                 for y in top..bottom {
-                    if let Some((xs, xe)) = scanline_span(len, row_w0, dw0_dx, row_w1, dw1_dx, row_w2, dw2_dx) {
-                        let xsf = xs as f32;
-                        let mut w0 = row_w0 + dw0_dx * xsf;
-                        let mut w1 = row_w1 + dw1_dx * xsf;
-                        let mut w2 = row_w2 + dw2_dx * xsf;
-                        let row_base = ((y - oy) as usize * out_w as usize + (left - ox + xs) as usize) * 4;
+                    let yf = y as f32 + 0.5;
+                    let (rw0, rw1, rw2) = weights_at(0.5, yf);
+                    if let Some((xs, xe)) = scanline_span_x(left, right, rw0, dw0_dx, rw1, dw1_dx, rw2, dw2_dx) {
+                        let row_base = ((y - oy) as usize * out_w as usize + (xs - ox) as usize) * 4;
                         let span = &mut pixels[row_base..row_base + (xe - xs) as usize * 4];
-                        for px in span.as_chunks_mut::<4>().0 {
+                        for (k, px) in span.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            let (w0, w1, w2) = weights_at((xs + k as u32) as f32 + 0.5, yf);
                             let u = a.uv.x * w0 + b.uv.x * w1 + c.uv.x * w2;
                             let v = a.uv.y * w0 + b.uv.y * w1 + c.uv.y * w2;
                             let tex = sample_bilinear(tex_pixels, tw, th, tw_f, th_f, u, v);
@@ -358,14 +357,8 @@ fn raster_sub(
                             px[0] = (tex[0] * (ca[0] * w0 + cb[0] * w1 + cc[0] * w2) + px[0] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                             px[1] = (tex[1] * (ca[1] * w0 + cb[1] * w1 + cc[1] * w2) + px[1] as f32 * inv_a).clamp(0.0, 255.0) as u8;
                             px[2] = (tex[2] * (ca[2] * w0 + cb[2] * w1 + cc[2] * w2) + px[2] as f32 * inv_a).clamp(0.0, 255.0) as u8;
-                            w0 += dw0_dx;
-                            w1 += dw1_dx;
-                            w2 += dw2_dx;
                         }
                     }
-                    row_w0 += dw0_dy;
-                    row_w1 += dw1_dy;
-                    row_w2 += dw2_dy;
                 }
             }
         }
