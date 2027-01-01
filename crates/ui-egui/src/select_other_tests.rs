@@ -1636,6 +1636,21 @@ fn grouped_section_rows_keep_rim_numbers_and_point_coordinates() {
     for kind in ["Axis", "Center", "Point on edge"] {
         assert!(labels.iter().any(|label| label.starts_with(kind)), "{labels:?}");
     }
+
+    // The list shows a real minus sign on a coordinate, a reply has the `-` that programs read
+    // (#40332). A body's name in the same label keeps its own sign.
+    let at = cad_values::Vec3::new(6.0, -8.0, 25.0);
+    let rows = &mut h.app.viewport.select_other.popup.as_mut().unwrap().rows;
+    let i = rows.iter().position(|row| matches!(row.sel, Sel::Vertex { .. })).unwrap();
+    rows[i].sel = Sel::Vertex { body: "Rib −5".into(), point: at };
+    rows[i].label = crate::dialogs::section::point_text("Rib −5", at, "Center");
+    rows[i].short_label = crate::dialogs::section::point_text("", at, "Center");
+    assert_eq!(rows[i].label, "Rib −5 · Center · (6.00, −8.00, 25.00) mm");
+    let reply = h.call("ui.selectOther", json!({}))["result"]["rows"][i].clone();
+    assert_eq!(reply["label"], "Rib −5 · Center · (6.00, -8.00, 25.00) mm");
+    assert_eq!(reply["short_label"], "Center · (6.00, -8.00, 25.00) mm");
+    let picked = h.call("ui.selectOther", json!({"pick": i}));
+    assert_eq!(picked["result"]["picked"], "Rib −5 · Center · (6.00, -8.00, 25.00) mm", "{picked}");
 }
 
 #[test]

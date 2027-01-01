@@ -294,7 +294,13 @@ fn crashed_log_lines(report: &Value) -> Option<Vec<String>> {
     let start = run.get("start")?.as_str()?;
     let lines = crate::log_file::run_tail_in(crate::log_file::dir()?, pid, start, LOG_LINES, LOG_BYTES)?;
     let home = super::home_text();
-    Some(lines.iter().map(|l| clean(l, home.as_deref(), 2000)).collect())
+    Some(lines.iter().map(|l| log_line(l, home.as_deref())).collect())
+}
+
+/// A line of the log on disk, or a message, as a report carries it. A message has the window's `−`
+/// on its numbers, and so has the log of a run before the log was written with `-` (#40332).
+pub(super) fn log_line(line: &str, home: Option<&str>) -> String {
+    solidcraft_display_units::unshown(&clean(line, home, 2000)).into_owned()
 }
 
 /// `s` as a report carries it: at most `limit` bytes, the home folder as `~`.
@@ -312,13 +318,13 @@ pub fn log_lines(app: &SolveApp) -> Vec<String> {
     let home = super::home_text();
     let file = crate::log_file::tail(LOG_LINES, LOG_BYTES);
     if !file.is_empty() {
-        return file.iter().map(|l| clean(l, home.as_deref(), 2000)).collect();
+        return file.iter().map(|l| log_line(l, home.as_deref())).collect();
     }
     let clean = |s: &str| clean(s, home.as_deref(), 2000);
     let mut lines: Vec<String> = app.session.log.iter().flat_map(|l| l.lines().map(clean).collect::<Vec<_>>()).collect();
     for m in app.messages.iter() {
         let level = if m.error { "error" } else { "info" };
-        lines.push(format!("[{level}] {}", clean(&m.text)));
+        lines.push(format!("[{level}] {}", log_line(&m.text, home.as_deref())));
     }
     let n = lines.len();
     lines.drain(..n.saturating_sub(LOG_LINES));

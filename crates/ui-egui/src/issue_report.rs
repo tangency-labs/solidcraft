@@ -1891,6 +1891,13 @@ mod tests {
         }
         assert!(draft.body.contains("2 min ago error: \"message number 10\"\n"), "{}", draft.body);
         assert!(draft.body.contains("2 min ago info: \"message number 11\" (×2)\n"), "{}", draft.body);
+        // The ticket's log is made of the messages where there is no log on disk, as here.
+        let log = ticket::log_lines(&app);
+        assert_eq!(log.last().map(String::as_str), Some("[error] offset -5 mm in /tmp/Rib −5.step"), "{log:?}");
+        // A line that an earlier version wrote to the log still has the window's minus sign.
+        let old = "2026-12-01T10:00:00Z WARN  [solidcraft_ui_egui::messages] offset −5.00 mm in /home/sample/Rib −5.step";
+        let read = "2026-12-01T10:00:00Z WARN  [solidcraft_ui_egui::messages] offset -5.00 mm in ~/Rib −5.step";
+        assert_eq!(ticket::log_line(old, Some("/home/sample")), read);
         // The number has the engine's `-`, and the file keeps its name (#40332).
         assert!(draft.body.contains("error: \"offset -5 mm in /tmp/Rib −5.step\"\n"), "{}", draft.body);
         let latest = draft.body.find("Latest modeling operation").unwrap();

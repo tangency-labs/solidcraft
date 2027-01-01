@@ -1065,6 +1065,18 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
     }
 }
 
+/// A row's text for a reply: the coordinates at the end of a point's label have the `-` that
+/// programs read, where the list shows `−`. The names before them stay as they are.
+fn reply_text(row: &Row, text: &str) -> String {
+    if let Sel::Vertex { point, .. } = &row.sel {
+        let coords = crate::snap_wake::label(*point);
+        if let Some(names) = text.strip_suffix(coords.as_str()) {
+            return format!("{names}{}", solidcraft_display_units::unshown(&coords));
+        }
+    }
+    text.to_owned()
+}
+
 /// The open list as JSON (for `ui.selectOther`).
 pub fn describe(app: &SolveApp) -> Value {
     match &app.viewport.select_other.popup {
@@ -1086,8 +1098,9 @@ pub fn describe(app: &SolveApp) -> Value {
                         let selectable = occurrence_path.is_some() && !p.dialog;
                         Some(json!({ "key": key, "name": name, "depth": depth, "count": count, "collapsed": collapsed, "selectable": selectable }))
                     }
-                    DisplayRow::Item { label, depth, toggle: Some((key, collapsed, count)), .. } => {
-                        Some(json!({ "key": key, "name": label, "depth": depth, "count": count, "collapsed": collapsed, "selectable": true }))
+                    DisplayRow::Item { row_idx, label, depth, toggle: Some((key, collapsed, count)), .. } => {
+                        let name = p.rows.get(*row_idx).map_or_else(|| label.clone(), |row| reply_text(row, label));
+                        Some(json!({ "key": key, "name": name, "depth": depth, "count": count, "collapsed": collapsed, "selectable": true }))
                     }
                     DisplayRow::Item { .. } => None,
                 })
@@ -1104,8 +1117,8 @@ pub fn describe(app: &SolveApp) -> Value {
                 "visible_rows": visible_rows,
                 "groups": groups,
                 "rows": p.rows.iter().map(|r| json!({
-                    "label": r.label,
-                    "short_label": r.short_label,
+                    "label": reply_text(r, &r.label),
+                    "short_label": reply_text(r, &r.short_label),
                     "icon": r.icon,
                     "category": r.category.key(),
                     "sel": r.sel,
@@ -1172,7 +1185,7 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
         // Control channel: `add` enables both add and toggle (legacy API).
         let add = p.get("add").and_then(Value::as_bool).unwrap_or(false);
         let row = choose(app, i as usize, add, add)?;
-        return Ok(json!({ "picked": row.label, "sel": row.sel, "selection": app.session.selection }));
+        return Ok(json!({ "picked": reply_text(&row, &row.label), "sel": row.sel, "selection": app.session.selection }));
     }
     Ok(describe(app))
 }
