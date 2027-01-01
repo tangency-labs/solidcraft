@@ -19361,7 +19361,7 @@ fn a_chamfer_that_keeps_a_step_s_foot_stops_at_a_bracket_in_front_of_it() {
     };
     for (what, sizes, want) in [
         ("keep edges, 4", json!({"distance": 4, "overflow": "keep_edges"}), 13_053.0),
-        ("keep edges, 3.01", json!({"distance": 3.01, "overflow": "keep_edges"}), 13_108.6875),
+        ("keep edges, 3.01", json!({"distance": 3.01, "overflow": "keep_edges"}), 13_108.687_5),
         ("keep edges, as wide as the side", json!({"distance": 3, "overflow": "keep_edges"}), 13_109.25),
         ("two distances", json!({"distance": 4, "distance2": 3}), 13_053.0),
     ] {
