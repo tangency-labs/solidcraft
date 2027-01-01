@@ -530,7 +530,7 @@ fn refuse_an_unusable_measurement_preview() {
         p["measurement_preview"][field] = json!(value);
         assert!(!refusal(&p).is_empty(), "{field} {value}");
     }
-    for csv in ["d\n".to_owned() + &"1\n".repeat(4097), "d\n".to_owned() + &"1".repeat(262144)] {
+    for csv in [format!("d\n{}", "1\n".repeat(4097)), format!("d\n{}", "1".repeat(262144))] {
         assert!(!refusal(&with_readings(&csv)).is_empty());
     }
 }
