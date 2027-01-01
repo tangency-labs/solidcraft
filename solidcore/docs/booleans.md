@@ -695,6 +695,17 @@ incidences are decided once need it [8, 9]. This holds for a sheet too: the loos
 face, not on its boundary (`solidcore-ops` `split/tests.rs`,
 `a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair`).
 
+The face can also lie in the other plane all over, as far as the sectors can tell: no corner of it is
+proved farther from that plane than twice the coincidence tolerance, where the steps off an edge aim
+(§4.2). A tower stands on a slab whose top has one corner 1.5e-5 up, and a plane cuts between the top
+and that corner. The line then parts the raised face where it goes from under the plane to over it.
+Left out, the whole face had one class, and the intersection with the block under the plane was
+refused ("every region of it is void"). Kept, a join of the same body with the block over the plane is
+refused. So there the line stays, as it did before the rule, and only a boolean that fails is done
+again without it, with the lines beside an edge both bodies have (`OwnFace::MayLieIn`,
+`ContactReadings::without_lines_beside`; `split/tests.rs`,
+`a_faceted_body_splits_between_its_flat_top_and_a_raised_corner`).
+
 **A crossing narrower than the tolerance.** Where narrow facets of a wall fan out from a corner, a
 plane that cuts the wall close to that corner crosses each of them over a short way: 2.9e-7 and
 2.3e-7 on two facets half a millimetre wide at their foot, 24 below, cut 1.3e-5 under the corner, at

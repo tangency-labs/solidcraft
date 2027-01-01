@@ -1564,7 +1564,9 @@ fn precomputed_vertex(
 
 /// A rolled cap crosses the common seam of its old and new supports. For a planar
 /// end and a straight seam the crossing is a line/plane event, including a crossing
-/// in the interior of the seam (there need not be a target vertex there).
+/// in the interior of the seam (there need not be a target vertex there). Any other seam
+/// (#17221: the circle where a round post runs into the round of its top edge) crosses the
+/// end's plane where the exact curve does.
 fn rolled_cap_split(
     k: &Kernel,
     target: &mut Brep,
@@ -1607,6 +1609,10 @@ fn rolled_cap_split(
     )?;
     let at = target.vertex(vertex)?.point;
     let mut nearest: Option<(Point3, f64)> = None;
+    // The nearest crossing of a bent seam: a circle crosses the plane again on its far side. It
+    // runs across the cap, not along it, so the cap is split there whichever surfaces it parts,
+    // two bands of one cylinder too.
+    let mut bent: Option<(Point3, f64)> = None;
     for seam in crate::topology::face::p4::edges(target, old, None, false, None)? {
         if !edge::faces(target, seam, None)?.contains(&rolled) {
             continue;
@@ -1625,6 +1631,16 @@ fn rolled_cap_split(
             continue;
         };
         let Some((origin, direction)) = curve.is_line(k, 3, tol)? else {
+            let run = edge::interval(target, seam)?;
+            for t in
+                crate::intersect::api_intersectors::curve_plane_parameters(k, curve, &run, p, n)?
+            {
+                let point = curve.evaluate_point(k, t)?;
+                let distance = point.distance(at);
+                if distance > tol && bent.is_none_or(|(_, d)| distance < d) {
+                    bent = Some((point, distance));
+                }
+            }
             continue;
         };
         let denominator = n.dot(direction);
@@ -1656,6 +1672,13 @@ fn rolled_cap_split(
         let distance = point.distance(at);
         if distance > tol && nearest.is_none_or(|(_, d)| distance < d) {
             nearest = Some((point, distance));
+        }
+    }
+    if let Some((point, distance)) = bent {
+        if nearest.is_none_or(|(_, d)| distance < d)
+            && !cap_boundary_vertex_exists(target, rolled, end_face, point, tol)?
+        {
+            nearest = bent;
         }
     }
     Ok(nearest.map(|(point, _)| (point, old, rolled)))

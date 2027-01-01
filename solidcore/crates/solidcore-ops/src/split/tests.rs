@@ -1441,6 +1441,90 @@ fn a_faceted_body_splits_beside_a_foot_that_turns_by_a_hair() {
     }
 }
 
+/// The body of `slab_and_turned_foot` cut between its flat top, z = 0, and the slab's raised corner,
+/// `up` above it, by the blocks under and over the plane z = `cut`, as the app's Split Body does
+/// (tangency-labs/solidcraft#45203, a converted mesh with a tower). The flat top and the raised
+/// corner both lie in the plane within the tolerance. The plane crosses the two raised faces in two
+/// lines from side to side of the slab, which meet on the edge between the faces.
+///
+/// The tower's foot has the area 54.96, so 54.96 (5 - `cut`) of it is over the plane. Each raised
+/// facet falls from `up` at the corner to 0 on its far edge, so the wedge under the facets, which
+/// holds 140.07 `up` / 3, has (1 - `cut` / `up`)^3 of that over the plane. What lies between the plane
+/// and the faces within the tolerance of it can go to either part: no more than the slab's top,
+/// 400, times the height of the corner. The part below is the slab: the bottom, four sides, the flat
+/// top, the two raised faces and the cap, with the slab's 8 corners and the foot's 5, and the slab's
+/// 12 edges, the foot's 5 and the 3 from the slab's corners to the foot. The part above is the
+/// tower, a five-sided prism.
+#[test]
+fn a_faceted_body_splits_between_its_flat_top_and_a_raised_corner() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    for (up, share) in [(1e-5, 0.4), (1.48e-5, 0.4), (2e-5, 0.25), (2e-5, 0.4)] {
+        let case = format!("{up:e} up, cut at {share} of it");
+        let (points, triangles) = slab_and_turned_foot(up);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        assert_eq!(made.kind, crate::mesh_fit::ReconstructionKind::Faceted);
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let cut = share * up;
+        let left = 1.0 - share;
+        let over = 54.96 * (5.0 - cut) + 140.07 * up / 3.0 * left * left * left;
+        let whole = 4000.0 + 274.8 + 140.07 * up / 3.0;
+        for (side, from, holds, counts) in [
+            ("below", cut - 50.0, whole - over, [9, 20, 13]),
+            ("above", cut, over, [7, 15, 10]),
+        ] {
+            let block = make_box([-50.0, -50.0, from], [100.0, 100.0, 50.0]).unwrap();
+            let part = boolean(body.copy().unwrap(), block, BooleanOp::Intersect)
+                .unwrap_or_else(|e| panic!("{case}, {side}: {e}"))
+                .unwrap_or_else(|| panic!("{case}, {side}: nothing left"));
+            valid(side, &part);
+            let got = volume(&part);
+            assert!(
+                (got - holds).abs() < 400.0 * up,
+                "{case}, {side}: {got} for {holds}"
+            );
+            assert_eq!(part.solid_count().unwrap(), 1, "{case}, {side}");
+            assert_eq!(part.counts().unwrap(), counts, "{case}, {side}");
+        }
+    }
+}
+
+/// The body of `a_faceted_body_splits_between_its_flat_top_and_a_raised_corner` joined with the
+/// block over the plane, as the app joins them, with its second try: the join is refused with the
+/// two lines across the raised faces, and builds without them. The join holds the block, 500000, and
+/// the part under the plane, by the closed form there. Its tower is in the block, and the two meet
+/// along the slab's top alone, so it is one solid. How the wedge in the joint, thinner than the
+/// tolerance, is parted into faces is not asserted.
+#[test]
+fn a_faceted_body_joins_a_block_between_its_flat_top_and_a_raised_corner() {
+    use crate::boolean::{boolean, BooleanOp};
+    rig_fixes();
+    for (up, share) in [(1e-5, 0.4), (1.48e-5, 0.4), (1.48e-5, 0.5), (1.48e-5, 0.6)] {
+        let case = format!("{up:e} up, joined at {share} of it");
+        let (points, triangles) = slab_and_turned_foot(up);
+        let made = crate::mesh_fit::reconstruct_mesh(&points, &triangles, 0.05).unwrap();
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        let cut = share * up;
+        let left = 1.0 - share;
+        let block = make_box([-50.0, -50.0, cut], [100.0, 100.0, 50.0]).unwrap();
+        let joined = crate::session::settling_splits(
+            || boolean(body.copy()?, block.copy()?, BooleanOp::Union),
+            Result::is_ok,
+            |_| true,
+        )
+        .unwrap_or_else(|e| panic!("{case}: {e}"))
+        .expect("a join holds both");
+        valid(&case, &joined);
+        let under = 4000.0 + 54.96 * cut + 140.07 * up / 3.0 * (1.0 - left * left * left);
+        let got = volume(&joined);
+        assert!(
+            (got - 500_000.0 - under).abs() < 400.0 * up + 1e-12 * got,
+            "{case}: {got} for {under} under the block"
+        );
+        assert_eq!(joined.solid_count().unwrap(), 1, "{case}");
+    }
+}
+
 /// A square frustum as a triangle mesh: its top, 10 x 10, at z = `up`, its bottom, 12 x 12, at
 /// z = -`down`, with the bottom's corner (6, 6) cut off along the points `cut`. The wall facets to
 /// the edges between those points fan out from the top's corner (5, 5).

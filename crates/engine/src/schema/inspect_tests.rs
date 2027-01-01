@@ -4,11 +4,11 @@ use solidcraft_derive::json;
 use solidcraft_geom::Vec3Geom;
 
 use super::{
-    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsResult, ColoredComponentsParams, ColoredComponentsResult, CommandEntry,
-    CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
-    DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
-    MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
-    ValueAtParams, ValueAtResult,
+    BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsReply, ClassifyPointsResult, ColoredComponentsParams,
+    ColoredComponentsResult, CommandEntry, CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult,
+    DocumentInspectParams, DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams,
+    MaterialListResult, MeasureParams, MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult,
+    SketchInspectParams, SketchInspected, ValueAtParams, ValueAtResult,
 };
 use crate::Session;
 use crate::schema::check_body::{CheckBodyParams, CheckBodyResult};
@@ -19,7 +19,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
     assert_keys(input_schema_for::<BodyListParams>(), &["at", "body"]);
-    assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
+    assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "classes_only", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
     assert_keys(
         input_schema_for::<ValueAtParams>(),
@@ -1694,6 +1694,64 @@ fn classify_points_handles_hollow_tube_boundary_grid_and_tolerance_band() {
     assert!(s.execute(id, &json!({"body": "Tube", "points": [[1002.5, 372.5, 119.0]], "face": [1000.0, 372.5, 119.0]})).is_err());
 }
 
+/// Below a blind hole (#44841). Plate 40 x 40 x 20 with a pocket 20 x 20 x 4 from below; a drill of
+/// 10 mm goes 12 mm deep from the top at the centre. Its cylinder ends at z = 20 - 12 = 8, and a
+/// 118 degree point goes 5 / tan(59 degrees) further, to a tip with no single normal. The classes alone
+/// name it as on the boundary, whatever is asked with it and in which order. A flat bottom has a
+/// normal, straight up out of the material, and its full reply stays as it was.
+#[cfg(feature = "solidcore")]
+#[test]
+fn classify_points_names_a_drill_tip_without_a_normal() {
+    let id = "inspect.classify_points";
+    let tip = 8.0 - 5.0 / 59f64.to_radians().det_tan();
+    for (hole, z) in [(json!({"type":"drilled", "tip_angle":"118 deg"}), tip), (json!({}), 8.0)] {
+        let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":40, "width":40, "height":20, "body_name":"Plate"}));
+        run(&mut s, "solid.box", json!({"corner":[10,10,0], "length":20, "width":20, "height":4, "operation":"cut", "targets":["Plate"]}));
+        let mut hole = hole;
+        for (key, value) in [("position", json!([20, 20, 20])), ("diameter", json!(10)), ("depth", json!(12))] {
+            hole[key] = value;
+        }
+        run(&mut s, "solid.hole", hole);
+        let before = s.design_token();
+        let mut classes = |points: &[f64]| {
+            let points: Vec<_> = points.iter().map(|z| json!([20, 20, z])).collect();
+            let r = run(&mut s, id, json!({"body":"Plate", "points":points, "classes_only":true}));
+            matches::<ClassifyPointsReply>(id, &r, false);
+            assert_eq!(r["classes_only"], true);
+            r["results"].clone()
+        };
+        let (inside, on, outside) = (json!({"class":"inside"}), json!({"class":"on"}), json!({"class":"outside"}));
+        assert_eq!(classes(&[z - 1e-3, z, z + 1e-3]), json!([inside, on, outside]));
+        assert_eq!(classes(&[z + 1e-3, z, z - 1e-3]), json!([outside, on, inside]));
+        for (z, class) in [(z - 1e-3, &inside), (z, &on), (z + 1e-3, &outside)] {
+            assert_eq!(classes(&[z]), json!([class]));
+        }
+        let full = s.execute(id, &json!({"body":"Plate", "points":[[20, 20, z]]}));
+        if z < 8.0 {
+            let refused = full.unwrap_err().to_string();
+            assert!(refused.contains("no single outward normal"), "{refused}");
+        } else {
+            let r = full.unwrap();
+            matches::<ClassifyPointsReply>(id, &r, false);
+            assert_eq!(r["results"][0]["class"], "on");
+            assert!(r["results"][0]["face"].is_string() && r.get("classes_only").is_none(), "{r}");
+            let normal = crate::params::vec3(&r["results"][0]["normal"]).unwrap();
+            assert!((normal - cad_values::Vec3::Z).len() < 1e-12, "{r}");
+        }
+        assert_eq!(s.design_token(), before);
+    }
+}
+
+/// A class that cannot be decided is a word of its own, never "outside".
+#[test]
+fn an_undecided_point_class_has_its_own_name() {
+    use solidcraft_kernel::points::PointLocation;
+    let name = |location| serde_json::to_value(super::PointClassName::from(location)).unwrap();
+    let all = [PointLocation::Inside, PointLocation::Outside, PointLocation::On, PointLocation::Undecided];
+    assert_eq!(all.map(name), ["inside", "outside", "on", "undecided"]);
+}
+
 #[test]
 fn classify_points_refuses_hostile_inputs_in_every_check_mode() {
     let schema = input_schema_for::<ClassifyPointsParams>();
@@ -1710,6 +1768,9 @@ fn classify_points_refuses_hostile_inputs_in_every_check_mode() {
         json!({"body":"Block", "points":[[0,0,0]], "face":null}),
         json!({"body":"Block", "points":[[0,0,0]], "face":{}}),
         json!({"body":"Block", "points":[[0,0,0]], "face":"missing"}),
+        json!({"body":"Block", "points":[[0,0,0]], "classes_only":"yes"}),
+        json!({"body":"Block", "points":[[0,0,0]], "classes_only":null}),
+        json!({"body":"Block", "points":[[0,2,5]], "classes_only":true, "face":[0,2,5]}),
     ];
     for mode in ParamCheck::ALL {
         let mut s = Session { param_check: mode, ..Session::default() };

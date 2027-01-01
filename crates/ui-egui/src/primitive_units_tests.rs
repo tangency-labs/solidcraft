@@ -2197,8 +2197,8 @@ fn ok_keeps_the_values_a_saved_design_has_with_a_thousands_separator() {
     }
 }
 
-/// "Last used" keeps the size of a distance typed without a unit: 2 in an inch design is 2 in,
-/// not the preference's own 2 mm.
+/// "Last used" keeps the size of a distance typed without a unit: 0.3 in an inch design is 0.3 in,
+/// not the preference's own 0.3 mm, nor 7.619999999999999 mm.
 #[test]
 fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
     let mut h = design("in");
@@ -2212,11 +2212,11 @@ fn last_used_extrude_distance_typed_without_a_unit_keeps_the_designs_unit() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
     if let Kind::Extrude { distance, .. } = &mut d.kind {
-        *distance = "2".into();
+        *distance = "0.3".into();
     }
     h.frames(3);
     ok(&mut h);
-    assert_eq!(h.app.preferences.extrude_last_distance, "50.8 mm");
+    assert_eq!(h.app.preferences.extrude_last_distance, "0.3 in");
 }
 
 /// The radius a new Fillet starts at, with no preference set, keeps its size in a design with
@@ -2238,6 +2238,70 @@ fn the_last_fillet_radius_typed_without_a_unit_keeps_its_size_in_an_inch_design(
     let next = crate::dialogs::Dialog::for_command(&h.app, "solid.fillet").unwrap();
     let Kind::Fillet { radius, .. } = &next.kind else { panic!("a fillet dialog") };
     assert_eq!(radius, "3 mm");
+}
+
+/// The dialogs whose lengths only a remembered value carries to another design's unit (Dome,
+/// Perforate, End Cap, Helix, Offset Curve, Frame Member, Section, Path Flange, Cell Grid, Tab and
+/// Slot and a Flange's further bends).
+#[test]
+fn remembered_dome_perforate_frame_and_curve_lengths_keep_their_size() {
+    use crate::dialogs::Dialog;
+    use crate::dialogs_sheet::Sm;
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::doc::expr::Kind as K;
+    fn lengths(kind: &mut Kind) -> Vec<&mut String> {
+        match kind {
+            Kind::Dome { height, .. } => vec![height],
+            Kind::Sheet(Sm::Perforate { diameter, pitch, margin, .. }) => vec![diameter, pitch, margin],
+            Kind::Section { thickness, .. } => vec![thickness],
+            Kind::Sheet(Sm::Path { radius }) => vec![radius],
+            Kind::Sheet(Sm::Flange { then, .. }) => {
+                if then.is_empty() {
+                    then.push((String::new(), String::new(), false));
+                }
+                then.iter_mut().map(|bend| &mut bend.1).collect()
+            }
+            Kind::CellGrid(c) => vec![&mut c.corner_radius],
+            Kind::TabSlot(t) => vec![&mut t.thickness_clearance, &mut t.width_jitter],
+            Kind::EndCap(c) => vec![&mut c.thickness, &mut c.offset, &mut c.chamfer],
+            Kind::Surface(Surf::Helix(o)) => vec![&mut o.pitch],
+            Kind::Surface(Surf::OffsetCurve(o)) => vec![&mut o.distance, &mut o.tolerance],
+            Kind::Frame(m) => {
+                let [a, b] = &mut m.offset;
+                let size = m.dims.get_mut(m.kind).and_then(|values| values.first_mut()).expect("a profile dimension");
+                vec![a, b, &mut m.gap, size]
+            }
+            other => panic!("unexpected dialog {other:?}"),
+        }
+    }
+    let commands = [
+        "solid.dome",
+        "sheet.perforate",
+        "frame.end_cap",
+        "sketch.helix",
+        "surface.offset_curve",
+        "frame.member",
+        "inspect.section",
+        "sheet.path_flange",
+        "sheet.flange",
+        "solid.cell_grid",
+        "solid.tab_slot",
+    ];
+    let mut h = design("mm");
+    h.app.preferences.remember_dialog_values = true;
+    for id in commands {
+        let mut d = Dialog::for_command(&h.app, id).unwrap();
+        lengths(&mut d.kind).into_iter().for_each(|text| *text = "3".into());
+        crate::dialogs::remember(&mut h.app, &d);
+    }
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    for id in commands {
+        let mut next = Dialog::for_command(&h.app, id).unwrap();
+        for text in lengths(&mut next.kind) {
+            let mm = crate::length_input::eval(&h.app.session.doc, text, K::Length).unwrap();
+            assert!((mm - 3.0).abs() < 1e-6, "{id}: {text} is {mm} mm");
+        }
+    }
 }
 
 /// Remember command dialog values: a length typed without a unit comes back as the same length
