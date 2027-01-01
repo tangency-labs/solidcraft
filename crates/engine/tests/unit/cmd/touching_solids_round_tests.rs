@@ -567,6 +567,7 @@ fn a_taper_on_both_of_two_touching_solids_names_the_smaller_end() {
 /// A box at the front and one at the back of a plate, and a mirror of the blend at the front moved
 /// before that blend in the timeline, where it has only the pick to go by: it blends the plate and the
 /// box there all the same, as it does after the blend.
+/// A design saved by an older version can hold them in that order; today the move has to be allowed.
 #[test]
 fn a_mirror_before_its_blend_blends_both_solids_too() {
     // the plate's two edges of 40 mm and the foot of each box, 30 mm
@@ -584,7 +585,7 @@ fn a_mirror_before_its_blend_blends_both_solids_too() {
             run(&mut s, command, p);
             run(&mut s, "solid.mirror", json!({"features": ["Blend"], "plane": {"origin": [0, 15, 0], "normal": [0, 1, 0]}, "name": "Copy"}));
             assert_volume(&mut s, 30_000.0 - off, &format!("{command}, order {order}"));
-            run(&mut s, "timeline.reorder", json!({"feature": "Copy", "before": "Blend"}));
+            run(&mut s, "timeline.reorder", json!({"feature": "Copy", "before": "Blend", "allow_errors": true}));
             assert_volume(&mut s, 30_000.0 - off, &format!("{command}, order {order}, the mirror first"));
         }
     }
