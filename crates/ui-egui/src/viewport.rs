@@ -8727,6 +8727,10 @@ thread_local! {
     static EDGE_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// No sketch curve farther from the pointer than this is picked: it takes one within 6, or 8 in the
+/// sketch being edited, and one more allows for rounding.
+const CURVE_PICK_REACH: f32 = 9.0;
+
 #[derive(Default)]
 struct PickOptions<'a> {
     other_sketch_points: bool,
@@ -8743,6 +8747,9 @@ struct PickOptions<'a> {
     tool: Option<&'a crate::tools::Tool>,
     #[cfg(test)]
     linear_bodies: bool,
+    /// Measure every sketch curve, however far from the pointer.
+    #[cfg(test)]
+    linear_curves: bool,
 }
 
 impl PickOptions<'_> {
@@ -8750,6 +8757,17 @@ impl PickOptions<'_> {
         #[cfg(test)]
         {
             !self.linear_bodies
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    fn skip_far_curves(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.linear_curves
         }
         #[cfg(not(test))]
         {
@@ -8783,6 +8801,7 @@ fn scoped_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>)
 
 fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -> Option<Vec<Hit>> {
     let use_tree = options.use_body_tree();
+    let skip_far = options.skip_far_curves();
     let other_sketch_points = options.other_sketch_points;
     let all = options.all;
     let include_midpoints = options.include_midpoints;
@@ -9092,9 +9111,14 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let (selected_splines, _) =
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
+        let boxes = crate::sketch_display::curve_boxes(app, sid, &shown, &ss.plane, proj);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
             if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
+                continue;
+            }
+            // A selected handle is drawn longer than its curve, so its box is not that of its curve.
+            if skip_far && !selected_handle && boxes.get(i).is_some_and(|b| !b.expand(CURVE_PICK_REACH).contains(pos)) {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -21999,6 +22023,135 @@ mod tests {
             }
         }
         assert!(saw_face && saw_edge && saw_vertex, "probes must exercise faces ({saw_face}), edges ({saw_edge}), and vertices ({saw_vertex})");
+    }
+
+    /// A sketch of every kind of curve in a part that is moved, and one standing on XZ across it.
+    fn mixed_sketches() -> (SolveApp, u64) {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &json!({"name": "Part", "grounded": false})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Flat"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[-30, -20], [0, -20], [0, -5]]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start": [-30, 0], "end": [-10, 0], "through": [-20, 9]})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [20, 0], "radius": 8})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center": [20, 0], "major": [32, 0], "minor": [20, 5]})).unwrap();
+        s.execute("sketch.spline.fit_point", &json!({"points": [[-30, 20], [-15, 28], [0, 17], [15, 26]]})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[-5, 10], [5, 20], [15, 5], [25, 18]], "degree": 3})).unwrap();
+        s.execute("sketch.point", &json!({"point": [8, -12]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let part = s.doc.occurrences[0].id;
+        s.execute("occurrence.move", &json!({"occurrence": part, "translate": [7, -3, 5]})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XZ", "name": "Standing"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [-25, -10], "p1": [25, 15]})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[-25, -10], [25, 15]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        (SolveApp::new(s, crate::Services::default()), part)
+    }
+
+    /// Picks at many places, near every sketch curve and point and between them, with the far ones
+    /// skipped and with each one measured: the same hits in the same order. Returns the kinds met.
+    fn same_sketch_picks(app: &SolveApp, rect: Rect, step: &str) -> std::collections::BTreeSet<&'static str> {
+        let proj = projection(app, rect);
+        let st = interaction_state(app);
+        let mut probes: Vec<Pos2> =
+            (0..12).flat_map(|x| (0..9).map(move |y| rect.min + vec2(rect.width() * x as f32 / 11.0, rect.height() * y as f32 / 8.0))).collect();
+        for ss in &st.sketches {
+            for i in 0..ss.sketch.curves.len() {
+                let path = crate::sketch_display::curve_sample(app, ss.feature, i, &ss.plane, &proj);
+                let drawn: Vec<Pos2> = path.parts.iter().flatten().filter_map(|at| proj.to_screen(*at)).collect();
+                // Along it, and straight out from its outermost places, each side of the reach of a pick.
+                probes.extend(drawn.iter().step_by(drawn.len().div_ceil(4).max(1)));
+                for out in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0)] {
+                    if let Some(edge) = drawn.iter().max_by(|a, b| a.to_vec2().dot(out).total_cmp(&b.to_vec2().dot(out))) {
+                        probes.extend([5.9, 6.1, 7.9, 8.1].map(|away| *edge + out * away));
+                    }
+                }
+            }
+            probes.extend(ss.sketch.points.iter().filter_map(|p| proj.to_screen(ss.plane.to_world(p.pos))));
+        }
+        probes.retain(|at| rect.expand(20.0).contains(*at));
+        let mut met = std::collections::BTreeSet::new();
+        for all in [false, true] {
+            for &pos in &probes {
+                let picked =
+                    |linear_curves| pick_hits(app, &proj, pos, PickOptions { all, include_midpoints: true, linear_curves, ..PickOptions::default() });
+                let hits = picked(false);
+                assert_eq!(hits, picked(true), "{step}, all={all}, at {pos:?}");
+                met.extend(hits.iter().flatten().filter_map(|hit| match hit {
+                    Hit::SketchCurve { straight: true, .. } => Some("line"),
+                    Hit::SketchCurve { .. } => Some("curve"),
+                    Hit::SketchPoint { .. } => Some("point"),
+                    _ => None,
+                }));
+            }
+        }
+        met
+    }
+
+    /// #45914: skipping the sketch curves far from the pointer changes no pick, in any view, and
+    /// where they lie is found again after each thing that moves them on the screen.
+    #[test]
+    fn skipping_far_sketch_curves_changes_no_pick() {
+        let (mut app, part) = mixed_sketches();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let all_kinds = std::collections::BTreeSet::from(["curve", "line", "point"]);
+        for perspective in [true, false] {
+            app.ui.perspective = perspective;
+            app.preferences.perspective_fov = 60_f64.to_radians();
+            app.fit_view();
+            assert_eq!(projection(&app, rect).cam.fov > 0.0, perspective);
+            let view = format!("perspective={perspective}");
+            assert_eq!(same_sketch_picks(&app, rect, &view), all_kinds, "{view}");
+            app.cam.yaw += 0.7;
+            app.cam.pitch = 0.2;
+            assert_eq!(same_sketch_picks(&app, rect, &format!("{view}, turned")), all_kinds);
+            assert_eq!(same_sketch_picks(&app, Rect::from_min_size(pos2(40., 30.), vec2(500., 700.)), &format!("{view}, resized")), all_kinds);
+            app.viewport.physical_scale = 2.0;
+            same_sketch_picks(&app, rect, &format!("{view}, scaled"));
+            app.viewport.physical_scale = 1.0;
+        }
+        // The eye among the curves: some lie behind it, some cross its plane.
+        app.ui.perspective = true;
+        (app.cam.target, app.cam.distance, app.cam.yaw, app.cam.pitch) = (Vec3::new(5.0, 0.0, 4.0), 12.0, 0.4, 0.15);
+        let proj = projection(&app, rect);
+        let st = interaction_state(&app);
+        assert!(st.sketches.iter().any(|ss| ss.sketch.points.iter().any(|p| proj.to_screen(ss.plane.to_world(p.pos)).is_none())), "some lie behind");
+        same_sketch_picks(&app, rect, "close up");
+
+        app.fit_view();
+        same_sketch_picks(&app, rect, "before the design changes");
+        app.run("occurrence.move", json!({"occurrence": part, "translate": [0, 15, 0]})).unwrap();
+        assert_eq!(same_sketch_picks(&app, rect, "part moved"), all_kinds);
+        app.run("sketch.edit", json!({"sketch": "Standing"})).unwrap();
+        app.run("sketch.circle.center", json!({"center": [0, 20], "radius": 6})).unwrap();
+        assert!(same_sketch_picks(&app, rect, "sketch edited").contains("curve"));
+        app.run("sketch.finish", json!({})).unwrap();
+        app.run("edit.undo", json!({})).unwrap();
+        same_sketch_picks(&app, rect, "undone");
+    }
+
+    /// #45914: in a still view, moving the pointer looks up only the curves near it.
+    #[test]
+    fn a_moving_pointer_looks_up_only_the_sketch_curves_near_it() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        for i in 0..12 {
+            s.execute("sketch.line", &json!({"points": [[0, 20 * i], [200, 20 * i]]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.cam = Camera { target: Vec3::new(100.0, 100.0, 0.0), yaw: 0.0, pitch: std::f64::consts::FRAC_PI_2, ..app.cam };
+        app.ui.perspective = false;
+        app.fit_view();
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(1600., 1600.)));
+        let line = |i: usize| proj.to_screen(Vec3::new(90.0, 20.0 * i as f64, 0.0)).unwrap();
+        assert!(line(0).distance(line(1)) > 2.0 * CURVE_PICK_REACH, "the lines are well apart");
+        for i in [1, 5, 10] {
+            let before = crate::sketch_display::CURVES_LOOKED_UP.with(std::cell::Cell::get);
+            let hits = pick_hits(&app, &proj, line(i), PickOptions::default()).unwrap();
+            assert!(hits.iter().any(|hit| matches!(hit, Hit::SketchCurve { .. })), "line {i}: {hits:?}");
+            assert_eq!(crate::sketch_display::CURVES_LOOKED_UP.with(std::cell::Cell::get) - before, 1, "line {i}");
+        }
     }
 
     /// The model under a wheel notch: a small core and a block beside it, between a huge roof and
