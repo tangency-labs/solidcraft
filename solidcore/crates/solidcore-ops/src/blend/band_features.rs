@@ -17,11 +17,20 @@
 //! An island on a face the round's faces run on into smoothly, as far as its band reaches, is
 //! watched too: the round rolls on over that face ([`islands_rolled_onto`], solidcraft#38739).
 //!
+//! A hole that opens on two or more faces the rounds roll on (a bore right through a rib with both
+//! sides rounded) is no island, and is watched the same way, by a probe beside its wall
+//! ([`passages_in_band`]).
+//!
 //! A round of concave edges watches a solid boss by more probes round its far face's own rim, on
 //! it and a little inside, since it can cover the middle of a short boss and not its far side
 //! (solidcraft#36825). Such a round only adds material, so where one of those reads outside
 //! afterwards, the body as it was is joined to the rounded one, which gives the piece back
 //! (solidcraft#38335). The joined body is held to the blend's own result contract.
+//!
+//! Solid bosses in a concave round are kept by the kernel from the first construction: their
+//! own sides and caps trim the round, rather than walls swept down from their footprints as
+//! under a convex round. The cap matters when only the far side of a short pin stands out.
+//! Watching for a loss afterwards cannot construct that boundary (solidcraft#38756).
 //!
 //! A boss with a hole in its top is watched under a round of a concave edge by the hole too, and by
 //! the round over its top: a round that fills the hole, or stays open over the whole boss, is made
@@ -32,13 +41,15 @@
 //!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
-//! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
+//! when an island reaches into a band. A solid boss in a concave round takes the kept-feature
+//! construction; other rounds are watched as before.
 
 use std::cell::Cell;
 
 use solidcore::blend::band_islands::{
     chamfer_band_width, chord_radius, holds_more, islands_in_band, islands_in_widths,
-    islands_rolled_onto, islands_rolled_onto_widths, left_open, may_roll_onto_islands, BandIsland,
+    islands_rolled_onto, islands_rolled_onto_widths, left_open, may_roll_onto_islands,
+    passages_in_band, BandIsland,
 };
 use solidcore::blend::fillet_executive::session::with_features_kept_in_fills;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
@@ -431,8 +442,9 @@ pub(super) fn chamfer_sides_over(
 /// when no island reaches into a band (or for a non-concave chamfer), for the caller to blend as before.
 ///
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
-/// a boss's in its material; an island whose probe reads otherwise is not watched), the round
-/// is made as before on a copy (`normal`, given the copy and its order), and the probes are
+/// a boss's in its material; an island whose probe reads otherwise is not watched). A concave
+/// round over a solid boss is constructed with its sides and cap kept. Otherwise the round
+/// is made as before on a copy (`normal`, given the copy and its order). The probes are
 /// classified again. An island whose first probe is read on the other side was lost: the round is
 /// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
 /// piece, seen by its other probes (or any unbored boss lost by a concave chamfer, solidcraft#43467),
@@ -521,6 +533,12 @@ pub(super) fn round_over(
             }
             let mut found = islands_in_band(k, b, &picked)?;
             found.extend(islands_rolled_onto(k, b, &picked, &found)?);
+            match passages_in_band(k, b, &picked) {
+                Ok(passages) => found.extend(passages),
+                Err(e) if e.is_cancelled() => return Err(e),
+                // the islands are watched all the same
+                Err(_) => {}
+            }
             found
         };
         Ok((!found.is_empty()).then_some((found, all_concave)))
@@ -542,7 +560,21 @@ pub(super) fn round_over(
     if seen != searched {
         return Err(Error::ChangedMeanwhile);
     }
-    let mut made = normal(&plain, &plain_order)?;
+    // A concave round adds material over a boss. Intersect it with the boss's actual boundary,
+    // including its cap, before merging: carrying the footprint down to the round is the
+    // convex construction and leaves an opening where the pin should stand. Choose the
+    // construction from the input, even when the old merge happened to keep a probe inside.
+    let mut made = if all_concave
+        && !chamfer_fill
+        && watch
+            .probes
+            .iter()
+            .any(|w| w.kind == BandFeatureKind::Boss && !w.bored)
+    {
+        with_features_kept_in_fills(|| normal(&plain, &plain_order))?
+    } else {
+        normal(&plain, &plain_order)?
+    };
     let plain = resolve_lost(
         body,
         &order,
@@ -757,7 +789,8 @@ thread_local! {
 
 #[cfg(test)]
 mod tests {
-    use solidcore::blend::band_islands::islands_in_band;
+    use solidcore::blend::band_islands::{islands_in_band, passages_in_band};
+    use solidcore::kernel::CancelToken;
 
     use super::{round_over, AFTER_SEARCH_COPY};
     use crate::blend::{Blend, BlendOptions, Blended};
@@ -863,5 +896,41 @@ mod tests {
                 "{inner} to {outer}"
             );
         }
+    }
+
+    /// The search for holes through a rib, given ever more fuel: stopped, or the hole found, and
+    /// never an answer without it.
+    #[test]
+    fn a_stopped_search_never_says_a_rib_has_no_hole_through_it() {
+        let join = |a, b, op| crate::boolean::boolean(a, b, op).unwrap().unwrap();
+        let block = |at, size| crate::make_box(at, size).unwrap();
+        let rib = join(
+            block([0.0, 0.0, -3.0], [20.0, 24.0, 3.0]),
+            block([0.0, 10.0, 0.0], [20.0, 4.0, 9.0]),
+            BooleanOp::Union,
+        );
+        let hole = block([9.5, 5.0, 1.0], [1.0, 14.0, 1.0]);
+        let b = join(rib, hole, BooleanOp::Subtract);
+        let feet = crate::pick::edges(&b, &[[3.0, 10.0, 0.0], [3.0, 14.0, 0.0]], 1e-6)
+            .unwrap()
+            .unwrap();
+        let order = b.own_order();
+        let picked = [(order.edges[feet[0]], 4.0), (order.edges[feet[1]], 4.0)];
+        let (stopped, found) = crate::session::with_body("test", &b, |k, kb| {
+            let mut stopped = 0;
+            loop {
+                k.set_cancel_token(CancelToken::with_fuel(stopped));
+                let read = passages_in_band(k, kb, &picked);
+                k.clear_cancel_token();
+                match read {
+                    Err(e) if e.is_cancelled() => stopped += 1,
+                    read => return Ok(Some((stopped, read?.len()))),
+                }
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert!(stopped > 0, "the search polls");
+        assert_eq!(found, 1, "after {stopped} stops");
     }
 }
