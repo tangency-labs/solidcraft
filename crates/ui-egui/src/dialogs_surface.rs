@@ -2639,6 +2639,19 @@ pub(crate) fn shown_frame(s: &solidcraft_engine::Session, name: &str, frame: &Ma
     found.map_or(*frame, |(.., m)| *m)
 }
 
+/// Whether the design shows bodies `a` and `b` (each by its shown or its own name) in one placement,
+/// so that a direction kept with the one says the same on the other. Yes where either is not found.
+pub(crate) fn placed_alike(s: &solidcraft_engine::Session, a: &str, b: &str) -> bool {
+    let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let frame = |name: &str| {
+        let found = frames.iter().find(|(world, ..)| world == name).or_else(|| frames.iter().find(|(_, source, ..)| source == name));
+        found.map(|(.., m)| *m)
+    };
+    // Turned alike is enough: a direction does not change where its body is only moved.
+    let turned = |m: Mat| m.into_iter().take(3).flatten();
+    frame(a).zip(frame(b)).is_none_or(|(a, b)| turned(a).zip(turned(b)).all(|(x, y)| (x - y).abs() <= 1e-9))
+}
+
 /// The frame body `name`'s own points are kept in, to where it is shown (with moves not captured
 /// yet, as `frame` has them); `frame` (the feature's component's) when no body has that name.
 fn body_frame(s: &solidcraft_engine::Session, name: &str, frame: &Mat) -> Mat {

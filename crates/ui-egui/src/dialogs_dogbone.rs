@@ -22,6 +22,8 @@ use solidcraft_engine::{
 /// Keys of the dialog's `extra` for the stored picks Edit Feature could not bring back (`[x,y,z]`
 /// points) and the body they stand on; they go to the command with the picked ones.
 const KEPT_EDGES: &str = "kept_edges";
+/// The body the kept `along` was shown on (never sent to the command).
+const SHOWN_ON: &str = "shown_on";
 const KEPT_FACES: &str = "kept_faces";
 const KEPT_BODY: &str = "kept_body";
 
@@ -158,7 +160,14 @@ pub fn commands(app: &SolveApp, c: &Dogbone, inputs: &[SelInput], extra: &Map<St
         if style == DogboneStyle::TBone {
             args.insert("side".into(), json!(if c.side == 1 { DogboneSide::Shorter } else { DogboneSide::Longer }.id()));
         }
-        for (k, v) in extra.iter().filter(|(k, _)| ![KEPT_EDGES, KEPT_FACES, KEPT_BODY].contains(&k.as_str())) {
+        // The bit's axis as it was shown on one body says nothing about a body turned otherwise: there
+        // the command works it out from the picks.
+        let turned = match (extra.get(SHOWN_ON).and_then(Value::as_str), bodies.first()) {
+            (Some(on), Some(body)) => !crate::dialogs_surface::placed_alike(&app.session, on, body),
+            _ => false,
+        };
+        let own = [KEPT_EDGES, KEPT_FACES, KEPT_BODY, SHOWN_ON];
+        for (k, v) in extra.iter().filter(|(k, _)| !own.contains(&k.as_str()) && !(turned && *k == "along")) {
             args.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -211,11 +220,11 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     // What is kept as stored is in the frame of the body, and the command takes it where the design
     // shows the body picked (#46137).
     let on = match items.first() {
-        Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => Some(body.as_str()),
-        _ => only,
+        Some(Sel::Edge { body, .. } | Sel::Face { body, .. }) => Some(body.clone()),
+        _ => only.map(str::to_string),
     };
     let own = crate::dialogs::feature_frame(s, f.component);
-    let frame = on.map_or(own, |body| crate::dialogs_surface::shown_frame(s, body, &own));
+    let frame = on.as_ref().map_or(own, |body| crate::dialogs_surface::shown_frame(s, body, &own));
     let shown_points = |points: Vec<Vec3>| Value::Array(points.into_iter().map(|p| point_value(apply_point(&frame, p))).collect());
     if let Some(input) = inputs.first_mut() {
         input.items = items;
@@ -224,6 +233,9 @@ pub fn for_feature(app: &SolveApp, f: &Feature) -> Option<(Kind, Vec<SelInput>, 
     let mut extra = Map::new();
     if let Some(a) = along {
         extra.insert("along".into(), point_value(apply_vector(&frame, a.0)));
+        if let Some(on) = on {
+            extra.insert(SHOWN_ON.into(), json!(on));
+        }
     }
     if !kept_edges.is_empty() || !kept_faces.is_empty() {
         extra.insert(KEPT_EDGES.into(), shown_points(kept_edges));
