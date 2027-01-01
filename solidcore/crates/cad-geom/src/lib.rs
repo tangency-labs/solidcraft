@@ -20,6 +20,7 @@
 
 pub mod aabb2;
 pub mod about_line;
+pub mod across;
 pub mod affine;
 pub mod analytic;
 pub mod annotation;

@@ -1880,9 +1880,15 @@ impl Session {
     /// [`Session::body_visible`]).
     #[inline]
     pub fn display_opacity(&self, name: &str) -> f64 {
-        let set = if self.visibility.opacity.is_empty() { 1.0 } else { self.display_opacity_set(name) };
         // The body a Scan Deviation measures to: see-through, so that the scan shows under it.
-        set * self.scan_deviation_opacity(name)
+        self.chosen_opacity(name) * self.scan_deviation_opacity(name)
+    }
+
+    /// [`Session::display_opacity`] as the user set it, without what an analysis makes see-through
+    /// while it is on.
+    #[inline]
+    pub(crate) fn chosen_opacity(&self, name: &str) -> f64 {
+        if self.visibility.opacity.is_empty() { 1.0 } else { self.display_opacity_set(name) }
     }
 
     fn display_opacity_set(&self, name: &str) -> f64 {

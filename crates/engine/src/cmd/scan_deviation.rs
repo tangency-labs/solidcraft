@@ -9,6 +9,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use cad_geom::across::Across;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::ModelBody;
@@ -73,9 +74,10 @@ struct BodyPoint {
 
 struct ToScan {
     distance: f64,
-    /// The scan's nearest point, and how far that lies from the body.
+    /// The scan's nearest point.
     closest: Vec3,
-    back: f64,
+    /// Whether that was scanned off this part of the body ([`measure_reverse`]).
+    opposite: bool,
 }
 
 /// The distances from a body to a scan, before the tolerance says which count.
@@ -83,12 +85,14 @@ pub(super) struct Reverse {
     spacing: f64,
     points: Vec<BodyPoint>,
     unsampled: Vec<usize>,
-    /// What rounding alone may put between a point and a scan that lies on it.
-    slack: f64,
 }
 
 /// Measure from the faces `faces` of `body` (all without a list) to the triangles of the scan; `done`
 /// is told how many of [`REVERSE_POINTS`] are. Stops with the work over this thread.
+///
+/// A point counts as scanned only where the scan's nearest point faces it ([`Across::opposite`]) and
+/// no face of the body lies between the two: over a thin plate the scan of its top is about as near
+/// to its bottom, which nothing was scanned of.
 pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: Option<&[usize]>, done: &dyn Fn(usize)) -> Result<Reverse> {
     let count = body.face_count();
     let wanted: Vec<bool> = faces.map_or_else(|| vec![true; count], |list| (0..count).map(|f| list.contains(&f)).collect());
@@ -100,7 +104,9 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
         return Err(bad(cmd, "the area of the body's faces could not be measured"));
     }
     let spacing = (area / REVERSE_POINTS as f64).sqrt();
-    let mut out = Reverse { spacing, points: Vec::new(), unsampled: Vec::new(), slack: body.tolerance().max(1e-6) };
+    let mut out = Reverse { spacing, points: Vec::new(), unsampled: Vec::new() };
+    // What rounding alone may put between a point and a scan that lies on it.
+    let slack = body.tolerance().max(1e-6);
     let mut next = Some(AreaPlace::default());
     while let Some(from) = next {
         let made = body.area_samples(spacing, REVERSE_READ, AreaPart { from, about: REVERSE_READ }).map_err(|e| stopped_or(cmd, e))?;
@@ -119,11 +125,21 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
     let tree = TriangleTree::new(&scan);
     // Its way back is to the whole body: a scan of another part of it is not opposite.
     let every: Vec<usize> = (0..count).collect();
-    let measure = |p: Vec3| {
+    let measure = |p: Vec3, normal: Option<Vec3>| {
         let (distance, triangle) = tree.nearest(p)?;
         let closest = cad_geom::simplify::closest_on_indexed(p, &scan.positions, scan.triangle_indices(), triangle as usize)?;
-        let back = solidcraft_kernel::point_closest(closest, body, Members::Faces(&every)).ok()??.distance;
-        (distance.is_finite() && back.is_finite()).then_some(ToScan { distance, closest, back })
+        let back = solidcraft_kernel::point_closest(closest, body, Members::Faces(&every)).ok()??;
+        if !(distance.is_finite() && back.distance.is_finite()) {
+            return None;
+        }
+        let across = Across { point: p, normal, other: closest, back: back.to };
+        let mut opposite = across.opposite(LEAN, slack);
+        // No face lies nearer to the scan's point than `back`, so none is between without a rest.
+        if opposite && distance > back.distance + slack {
+            let (from, along) = across.sight()?;
+            opposite = body.face_hits_by_ray(from.into(), along.into()).ok()?.iter().all(|hit| hit.distance >= distance - slack);
+        }
+        Some(ToScan { distance, closest, opposite })
     };
     // About as many points as asked for: the share of them, not their number.
     let (total, mut solved) = (out.points.len().max(1), 0);
@@ -131,8 +147,10 @@ pub(super) fn measure_reverse(cmd: &str, scan: &ModelBody, body: &Body, faces: O
         if super::caller_cancelled() {
             return Err(EngineError::Cancelled(cmd.into()));
         }
-        let at: Vec<Vec3> = chunk.iter().map(|p| p.point).collect();
-        let found = solidcraft_kernel::map_on_threads(&at, THREADS, |p| measure(*p));
+        let at: Vec<(usize, Vec3)> = chunk.iter().map(|p| (p.face, p.point)).collect();
+        let normals = body.face_normals_at(&at).map_err(|e| stopped_or(cmd, e))?;
+        let at: Vec<(Vec3, Option<Vec3>)> = at.into_iter().map(|(_, p)| p).zip(normals).collect();
+        let found = solidcraft_kernel::map_on_threads(&at, THREADS, |(p, normal)| measure(*p, *normal));
         chunk.iter_mut().zip(found).for_each(|(p, found)| p.to_scan = found.flatten());
         solved += chunk.len();
         done(solved.saturating_mul(REVERSE_POINTS) / total);
@@ -160,10 +178,10 @@ impl Reverse {
                 failed += 1;
                 continue;
             };
-            // The scan's nearest point lies nearer to another part of the body, or this one is
-            // past the scan's rim: nothing was scanned here. The tolerance has no say in it, or a wide
-            // one would count what was not scanned as within it.
-            if found.distance > found.back * LEAN + self.slack {
+            // The scan's nearest point belongs to another part of the body, or this one is past the
+            // scan's rim: nothing was scanned here. The tolerance has no say in it, or a wide one
+            // would count what was not scanned as within it.
+            if !found.opposite {
                 not_scanned += 1;
                 bare += p.area;
                 continue;
@@ -399,6 +417,16 @@ impl ScanMapView {
 
     pub(crate) fn show(&mut self, ask: Option<ScanAsk>) {
         self.ask = ask;
+    }
+
+    /// Show what `from`, the view of another session of this design, shows, with its measurement.
+    pub(crate) fn adopt(&mut self, from: &ScanMapView) {
+        self.ask = from.ask.clone();
+        let Some(ask) = &self.ask else { return };
+        let made = from.lock().maps.iter().rev().find(|m| *m.asked == *ask.what).cloned();
+        if let Some(map) = made {
+            self.keep(map);
+        }
     }
 }
 
@@ -661,6 +689,14 @@ impl Session {
     /// nothing to measure or no thread to measure on (the browser, which measures here).
     #[must_use]
     pub fn start_scan_deviation_job(&self) -> Option<ScanDeviationJob> {
+        self.start_scan_deviation_job_after(|| {})
+    }
+
+    /// [`Session::start_scan_deviation_job`], the worker calling `ready` before it measures: what a
+    /// test holds it with.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn start_scan_deviation_job_after(&self, ready: impl FnOnce() + Send + 'static) -> Option<ScanDeviationJob> {
         let ask = self.scan_ask()?;
         if !matches!(self.scan_deviation_standing(), Some(ScanStanding::Measuring)) {
             return None;
@@ -668,7 +704,11 @@ impl Session {
         let st = self.world_state().ok()?;
         let of = self.scan_stands(&ask.what).ok()?;
         let total = points_of(&st, &ask.what);
-        ScanDeviationJob::start(st, ask.clone(), of, total, self.scan_map.clone())
+        let what = ask.what.clone();
+        ScanDeviationJob::start(ask.clone(), of, total, self.scan_map.clone(), move |done| {
+            ready();
+            measure(&st, &what, done)
+        })
     }
 }
 
@@ -683,12 +723,30 @@ pub struct ScanDeviationJob {
     done: Arc<AtomicUsize>,
     total: usize,
     finished: Arc<AtomicBool>,
-    /// Stopped by hand, not because nothing wants it any more.
-    by_hand: Arc<AtomicBool>,
+    end: Arc<Mutex<End>>,
+}
+
+/// How a job ends: stopped or with its outcome kept, whichever comes first.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum End {
+    #[default]
+    Open,
+    /// Stopped, by hand or because nothing wants it any more.
+    Stopped {
+        by_hand: bool,
+    },
+    Kept,
 }
 
 impl ScanDeviationJob {
-    fn start(st: Arc<solidcraft_doc::ModelState>, ask: ScanAsk, of: [Stand; 2], total: usize, view: ScanMapView) -> Option<ScanDeviationJob> {
+    /// Run `measuring`, which is told where to count the points it has done.
+    fn start(
+        ask: ScanAsk,
+        of: [Stand; 2],
+        total: usize,
+        view: ScanMapView,
+        measuring: impl FnOnce(&dyn Fn(usize)) -> Result<ScanMap> + Send + 'static,
+    ) -> Option<ScanDeviationJob> {
         let job = ScanDeviationJob {
             progress: Arc::new(Progress::default()),
             ask: ask.clone(),
@@ -696,20 +754,26 @@ impl ScanDeviationJob {
             done: Arc::default(),
             total,
             finished: Arc::default(),
-            by_hand: Arc::default(),
+            end: Arc::default(),
         };
-        let (progress, done, finished, by_hand) = (job.progress.clone(), job.done.clone(), job.finished.clone(), job.by_hand.clone());
+        let (progress, done, finished, end) = (job.progress.clone(), job.done.clone(), job.finished.clone(), job.end.clone());
         let work = move || {
             let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                solidcraft_doc::progress::watch_nested(Some(progress), || measure(&st, &ask.what, &|n| done.store(n, Ordering::Relaxed)))
+                solidcraft_doc::progress::watch_nested(Some(progress), || measuring(&|n| done.store(n, Ordering::Relaxed)))
             }));
-            match made {
-                Ok(Ok(map)) => view.keep(Arc::new(map)),
-                Ok(Err(EngineError::Cancelled(_))) if by_hand.load(Ordering::Acquire) => view.end(ask.serial, of, Ended::Stopped),
-                Ok(Err(EngineError::Cancelled(_))) => {}
-                Ok(Err(e)) => view.end(ask.serial, of, Ended::Failed(e.to_string())),
-                Err(_) => view.end(ask.serial, of, Ended::Failed(format!("{COMMAND}: the measuring failed"))),
+            // Held while the outcome is kept: a stop comes before it, and nothing is kept, or after.
+            let mut end = end.lock().unwrap_or_else(PoisonError::into_inner);
+            match (*end, made) {
+                (End::Stopped { by_hand: true }, _) => view.end(ask.serial, of, Ended::Stopped),
+                (End::Stopped { .. }, _) | (_, Ok(Err(EngineError::Cancelled(_)))) => {}
+                (_, Ok(Ok(map))) => view.keep(Arc::new(map)),
+                (_, Ok(Err(e))) => view.end(ask.serial, of, Ended::Failed(e.to_string())),
+                (_, Err(_)) => view.end(ask.serial, of, Ended::Failed(format!("{COMMAND}: the measuring failed"))),
             }
+            if *end == End::Open {
+                *end = End::Kept;
+            }
+            drop(end);
             finished.store(true, Ordering::Release);
         };
         if cfg!(target_arch = "wasm32") {
@@ -738,11 +802,17 @@ impl ScanDeviationJob {
         self.finished.load(Ordering::Acquire)
     }
 
-    /// Stop at the kernel's next check. Stopped `by_hand`, the map is not measured until it is asked
-    /// for again.
-    pub fn cancel(&self, by_hand: bool) {
-        self.by_hand.fetch_or(by_hand, Ordering::Release);
+    /// Stop at the kernel's next check; `false` when it is too late, the outcome being kept already.
+    /// Stopped `by_hand`, the map is not measured until it is asked for again.
+    pub fn cancel(&self, by_hand: bool) -> bool {
+        let mut end = self.end.lock().unwrap_or_else(PoisonError::into_inner);
+        *end = match *end {
+            End::Kept => return false,
+            End::Open => End::Stopped { by_hand },
+            End::Stopped { by_hand: before } => End::Stopped { by_hand: before || by_hand },
+        };
         self.progress.cancel();
+        true
     }
 }
 

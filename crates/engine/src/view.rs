@@ -1787,6 +1787,10 @@ fn build_scene(
             .flatten()
             .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
         let scan = if preview.is_some() { None } else { s.scan_deviation_on(&body.name) };
+        if scan.is_some() {
+            // Measured just now, maybe: the colours end where this map's distances do.
+            sc.analysis = s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis });
+        }
         let (drawn_mesh, values) = match (thickness, scan) {
             (Some(m), _) => (Arc::clone(&m.mesh), Some(m.values.clone())),
             (None, Some(m)) => (Arc::clone(&m.mesh), Some(m.values.clone())),

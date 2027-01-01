@@ -154,6 +154,99 @@ fn the_way_back_leaves_out_what_was_not_scanned() {
     assert_eq!(command["reverse"], *back);
 }
 
+/// A plate 20 x 10 mm and `height` thick, its base centred at the origin, and a scan of its whole
+/// top at the height `at`.
+fn plate_and_scan(height: f64, at: f64) -> Session {
+    let mut s = box_and_scan(&format!("v -10 -5 {at}\nv 10 -5 {at}\nv 10 5 {at}\nv -10 5 {at}\nf 1 2 3\nf 1 3 4\n"));
+    s.execute("solid.remove", &json!({"bodies": ["Box"]})).unwrap();
+    s.execute("solid.box", &json!({"length": 20, "width": 10, "height": height, "corner": [-10, -5, 0], "operation": "new", "body_name": "Box"}))
+        .unwrap();
+    s
+}
+
+/// The heights and the area of what the way back counts as scanned, and the largest distance.
+fn scanned(s: &mut Session) -> (Vec<f64>, f64, f64) {
+    let r = show(s, json!({"reverse": true})).unwrap();
+    let back = &r["measured"]["reverse"];
+    assert_eq!(back["failed"], 0, "{back}");
+    let map = s.scan_deviation_kept().unwrap();
+    let on = map.reverse.as_ref().unwrap().points.iter().filter(|p| p.to_scan.as_ref().is_some_and(|t| t.opposite));
+    let mut heights: Vec<f64> = on.filter(|p| p.area > 0.0).map(|p| (p.point.z * 1e6).round() / 1e6).collect();
+    heights.sort_by(f64::total_cmp);
+    heights.dedup();
+    (heights, back["scanned_area_mm2"].as_f64().unwrap(), back["max_abs_mm"].as_f64().unwrap())
+}
+
+/// #36509: a scan of a thin plate's top says nothing of its bottom and walls, though it is about as
+/// near to them: 5 mm above a plate 0.4 mm thick, the bottom is 5.4 mm away. The top's own
+/// distance, however large, is told.
+#[test]
+fn the_far_side_of_a_thin_plate_is_not_scanned() {
+    for (height, at) in [(0.4, 5.4), (0.4, 0.5), (0.4, 0.4), (0.4, 0.25), (0.4, 0.21), (5.0, 65.0)] {
+        let (heights, area, largest) = scanned(&mut plate_and_scan(height, at));
+        assert_eq!(heights, [height], "scanned {at}");
+        // A scan `deep` in the plate lies nearer to a wall than to the top along the top's rim: as far
+        // in as the wall is more than a tenth nearer. The points are 0.15 mm apart, so the rim of
+        // 60 mm can take half a row more or less.
+        let deep = (height - at).max(0.0);
+        let rim = 2.0 * deep / 1.1;
+        let (expected, off) = ((20.0 - rim) * (10.0 - rim), if deep > 0.0 { 4.5 } else { 1.0 });
+        assert!((area - expected).abs() < off, "the top's {expected} mm2: {area} (scanned {at})");
+        assert!((largest - (at - height).abs()).abs() < 1e-6, "{largest} (scanned {at})");
+    }
+    // As deep as half the plate the scan is of one side or the other, never of both. Its rim lies on
+    // the walls there.
+    let (heights, ..) = scanned(&mut plate_and_scan(0.4, 0.2));
+    assert!(heights.contains(&0.4) != heights.contains(&0.0), "{heights:?}");
+}
+
+/// #36509: nor is the floor of a slot scanned through the lid over it: 12 mm above the lid it is
+/// 12.8 mm away, and faces the scan.
+#[test]
+fn a_face_behind_another_one_is_not_scanned() {
+    let mut s = plate_and_scan(1.2, 13.2);
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 0.4, "corner": [-5, -5, 0.4], "operation": "cut", "targets": ["Box"]}))
+        .unwrap();
+    assert_eq!(s.world_state().unwrap().body("Box").unwrap().body.face_count(), 10, "slotted");
+    let (heights, area, largest) = scanned(&mut s);
+    assert_eq!(heights, [1.2]);
+    assert!((area - 200.0).abs() < 1.0 && (largest - 12.0).abs() < 1e-6, "{area} {largest}");
+}
+
+/// #36509: See Through on the body measured to sets its own opacity while a map makes it
+/// see-through, and takes it away again.
+#[test]
+fn see_through_is_the_users_while_a_map_is_on() {
+    let mut s = box_and_scan(TRIANGLE);
+    show(&mut s, json!({})).unwrap();
+    let p = json!({"bodies": ["Box"]});
+    s.execute("browser.see_through", &p).unwrap();
+    assert_eq!(s.visibility.opacity.body("Box"), 40);
+    show(&mut s, json!({"clear": true})).unwrap();
+    assert!(close(s.display_opacity("Box"), 0.4), "still see-through once the map is off");
+    show(&mut s, json!({})).unwrap();
+    s.execute("browser.see_through", &p).unwrap();
+    show(&mut s, json!({"clear": true})).unwrap();
+    assert!(close(s.display_opacity("Box"), 1.0));
+}
+
+/// #36509: a picture drawn right after a body moved ends its colours where the distances measured
+/// for it do. The box 1 mm higher: 1.25 mm is the largest.
+#[test]
+fn a_picture_fits_the_colours_to_what_it_shows() {
+    let mut s = box_and_scan(TRIANGLE);
+    show(&mut s, json!({})).unwrap();
+    s.execute("solid.move", &json!({"bodies": ["Box"], "translate": [0, 0, 1]})).unwrap();
+    let cam = crate::view::home_camera(&s).unwrap();
+    let end = |s: &Session| match crate::view::scene(s, &cam).unwrap().analysis.unwrap().mode {
+        solidcraft_viewport::AnalysisMode::Deviation { end, .. } => end,
+        other => panic!("{other:?}"),
+    };
+    let first = end(&s);
+    assert!((first - 1.25).abs() < 1e-6, "{first}");
+    assert_eq!(first, end(&s), "the same a second time");
+}
+
 /// #36509: a vertex left out by the sampling, and one that could not be measured, are told apart
 /// from each other and from a measured one.
 #[test]
@@ -251,4 +344,43 @@ fn a_stopped_measuring_leaves_no_result() {
     // Undone while it measures: the job measures bodies that are gone.
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(!job.wanted(&s));
+}
+
+/// #36509: a stop that arrives when all is measured and nothing kept yet still wins; one after that
+/// says it is too late, and the map stays.
+#[test]
+fn a_stop_and_the_result_exclude_one_another() {
+    let mut s = box_and_scan(TRIANGLE);
+    show(&mut s, json!({})).unwrap();
+    s.execute("solid.move", &json!({"bodies": ["Box"], "translate": [0, 0, 1]})).unwrap();
+    for stop in [true, false] {
+        let ask = s.scan_ask().unwrap().clone();
+        let (measured, wait) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (st, what) = (s.world_state().unwrap(), ask.what.clone());
+        let of = s.scan_stands(&what).unwrap();
+        let job = super::ScanDeviationJob::start(ask, of, 3, s.scan_map.clone(), move |done| {
+            let map = super::measure(&st, &what, done);
+            measured.send(()).unwrap();
+            let _ = held.recv();
+            map
+        })
+        .unwrap();
+        wait.recv().unwrap();
+        if stop {
+            assert!(job.cancel(true));
+        }
+        drop(release);
+        while !job.finished() {
+            std::thread::yield_now();
+        }
+        assert_eq!(s.scan_deviation_kept().is_some(), !stop);
+        assert_eq!(matches!(s.scan_deviation_standing(), Some(ScanStanding::Stopped)), stop);
+        assert_eq!(job.cancel(true), stop, "too late once it is kept");
+        show(&mut s, json!({})).unwrap();
+        if stop {
+            s.execute("solid.move", &json!({"bodies": ["Box"], "translate": [0, 0, 1]})).unwrap();
+        }
+    }
+    assert!(s.scan_deviation_kept().is_some());
 }

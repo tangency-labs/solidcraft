@@ -2475,6 +2475,34 @@ mod native {
         assert_eq!(s.execute("inspect.analysis", &json!({})).unwrap()["active"], "inspect.draft");
     }
 
+    /// A Scan Deviation a run turned on comes with its measurement: the window measures nothing again.
+    #[test]
+    fn plugin_scan_deviation_brings_its_measurement() {
+        let f = Fixture::new("call $box");
+        let id = "inspect.scan_deviation";
+        let mut manifest = manifest();
+        manifest["runtime"]["commands"] = json!([id]);
+        std::fs::write(f.0.join("sample/plugin.json"), manifest.to_string()).unwrap();
+        // Forward the entry's JSON argument to the command and return its reply.
+        let source = component_template().replace("\"file.export\"", &format!("\"{id}\"")).replace(
+            "      call $box\n      call $box\n",
+            &format!("      i32.const 2048 i32.const {} local.get 2 local.get 3 i32.const 0 call $run\n", id.len()),
+        );
+        std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+        let scan = f.0.join("scan.obj");
+        std::fs::write(&scan, "v 0 0 4.75\nv 1 0 5\nv 0 1 5.25\nf 1 2 3\n").unwrap();
+
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":20,"width":10,"height":5,"corner":[-10,-5,0],"body_name":"Block"})).unwrap();
+        s.execute("file.insert_mesh", &json!({"path":scan,"units":"mm"})).unwrap();
+        let mesh = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        let approval = s.execute("plugin.inspect", &json!({"path":f.path()})).unwrap()["approval"].clone();
+        let params = json!({"mesh":mesh,"body":"Block","tolerance":0.1});
+        s.execute("plugin.run", &json!({"path":f.path(),"approval":approval,"entry":"make","params":params})).unwrap();
+        assert!(s.analysis.is_some(), "the map is on");
+        assert!(s.scan_deviation_kept().is_some() && s.start_scan_deviation_job().is_none(), "and measured");
+    }
+
     /// The same for a run that also changes the design, which is accepted on another path.
     #[test]
     fn plugin_surface_analysis_stays_on_after_a_run_that_adds_a_body() {

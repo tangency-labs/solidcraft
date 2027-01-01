@@ -2235,7 +2235,7 @@ fn see_through(s: &mut Session, p: &Value) -> Result<Value> {
     if bodies.is_empty() && paths.is_empty() {
         return Err(bad(cmd, "select a body or component to make see-through"));
     }
-    let (clear_bodies, opaque_bodies): (Vec<_>, Vec<_>) = bodies.into_iter().partition(|b| s.display_opacity(b) < 1.0);
+    let (clear_bodies, opaque_bodies): (Vec<_>, Vec<_>) = bodies.into_iter().partition(|b| s.chosen_opacity(b) < 1.0);
     let (clear_paths, opaque_paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| s.visibility.opacity.placement_factor(p) < 1.0);
     if !opaque_bodies.is_empty() || !opaque_paths.is_empty() {
         return set_opacity(s, cmd, SEE_THROUGH, &opaque_bodies, &opaque_paths);

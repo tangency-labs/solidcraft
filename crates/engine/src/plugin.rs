@@ -536,7 +536,7 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
     let analysis = computed.analysis;
     let limits = computed.thickness_limits.clone();
-    let scan = computed.scan_ask().cloned();
+    let scan = computed.scan_ask().is_some().then(|| computed.scan_map.clone());
     if changed_by(live, &computed) {
         live.accept_computed(computed)?;
         adopt_analysis(live, analysis, limits, scan);
@@ -563,7 +563,7 @@ fn adopt_analysis(
     live: &mut Session,
     analysis: Option<crate::SurfaceAnalysis>,
     limits: [Option<String>; 3],
-    scan: Option<crate::cmd::scan_deviation::ScanAsk>,
+    scan: Option<crate::cmd::scan_deviation::ScanMapView>,
 ) {
     let Some(analysis) = analysis else { return };
     live.analysis = Some(analysis);
@@ -571,8 +571,9 @@ fn adopt_analysis(
         // The limits' expressions go with their values, so they follow the parameters.
         live.thickness_limits = limits;
     }
-    if scan.is_some() {
-        live.scan_map.show(scan);
+    if let Some(scan) = scan {
+        // With what the run measured: the same map is not measured twice.
+        live.scan_map.adopt(&scan);
     }
     live.analyses_off(Some(analysis.command()));
     live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));

@@ -167,7 +167,10 @@ order can differ from the file's. The result gives `mesh` and `mesh_vertices` in
   `reverse`, and changes none of the scan's own numbers. A point of the body with no scan opposite
   counts in `not_scanned` and `not_scanned_area_mm2` alone, never as a distance: a gap in the scan
   is not missing material. A point has the scan opposite when the scan's nearest point to it lies
-  as far from the body's surface, to within a tenth; past the scan's rim it does not.
+  as far from the body's surface, to within a tenth, straight off the point's own face and with no
+  other face of the body between. Past the scan's rim it does not, nor on the far side of a thin wall.
+  A scan that lies more than half a wall deep in it is nearer to the wall's other side, and is read
+  as a scan of that side, in both directions.
 - **Filters and visibility** are ignored by default. For a cloud, set `shown_only: true`
   to apply visibility and up to four point filters before sampling. This uses the placed
   points, regardless of camera position or occlusion. A hidden cloud, or one in a hidden Point

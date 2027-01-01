@@ -210,8 +210,9 @@ pub struct ReversePoint {
 /// How far a body lies from a scan mesh, measured from points on its exact faces to the scan's
 /// triangles, without a sign. A point the scan has nothing opposite counts as not scanned, never as
 /// a distance. A point is scanned when the scan's nearest point to it lies about as far from the
-/// body's surface, to within a tenth: past the scan's rim it does not. The statistics cover the scanned points,
-/// each weighted by the area it stands for, and are `null` when there is none.
+/// body's surface, to within a tenth, straight off the face the point is on and with no other face
+/// between: past the scan's rim it does not, nor on the far side of a thin wall. The statistics cover
+/// the scanned points, each weighted by the area it stands for, and are `null` when there is none.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct ReverseDeviation {
     /// How far apart the points on the faces are (mm).
