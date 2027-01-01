@@ -2331,6 +2331,8 @@ impl Dialog {
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
         let distinct_bodies = s.all_bodies_selected();
+        // Fields that only a pick of their own fills.
+        let named = |i: &SelInput| i.label == targets::TARGETS || i.label == crate::dialogs_rebuild_timeline::EARLIER;
         for sel in &preselection {
             if !matches!(d.kind, Kind::Section { .. } | Kind::OffsetPlane { .. } | Kind::Construct { .. }) && is_wire_point(s, sel) {
                 continue;
@@ -2428,7 +2430,7 @@ impl Dialog {
             };
             if let Some(b) = as_body
                 && let Some(inp) =
-                    d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != targets::TARGETS && (i.multi || i.items.is_empty()))
+                    d.inputs.iter_mut().find(|i| takes_only_bodies(i) && !named(i) && (i.multi || i.items.is_empty()))
             {
                 if !inp.items.contains(&b) {
                     inp.items.push(b);
@@ -2439,7 +2441,7 @@ impl Dialog {
             // placement still starts component Move before this dialog is built.
             if let Sel::Occurrence { path } = sel
                 && let Some(inp) =
-                    d.inputs.iter_mut().find(|i| takes_only_bodies(i) && i.label != targets::TARGETS && (i.multi || i.items.is_empty()))
+                    d.inputs.iter_mut().find(|i| takes_only_bodies(i) && !named(i) && (i.multi || i.items.is_empty()))
             {
                 if let Ok(names) = s.occurrence_bodies(path, true) {
                     let whole = names.clone();
@@ -2507,6 +2509,7 @@ impl Dialog {
             };
             let takes = |i: &SelInput| {
                 fits(i.accept, sel)
+                    && i.label != crate::dialogs_rebuild_timeline::EARLIER
                     && (as_clicked.is_none() || (finished_sketch_pick(s, i.accept, selected).is_some() && (!curves_only || i.accept & CURVES != 0)))
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))

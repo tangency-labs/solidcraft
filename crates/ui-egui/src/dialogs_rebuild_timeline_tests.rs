@@ -568,6 +568,11 @@ fn rebuild_as_timeline_offers_a_pattern_for_holes_in_rows() {
     h.frames(3);
     opened(&mut h, &body);
     assert!(form(&h).ready(&h.app), "{:?}", titles(&h));
+    // The two are a list where the panel is too narrow for both.
+    if h.widget("As a pattern").is_none() {
+        h.step(&json!({"widget": "Each placed"})).unwrap();
+        h.frames(2);
+    }
     h.step(&json!({"widget": "As a pattern"})).unwrap();
     h.frames(1);
     read_through(&mut h);

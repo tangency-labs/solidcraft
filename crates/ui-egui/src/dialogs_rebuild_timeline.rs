@@ -37,6 +37,8 @@ use crate::viewport::Proj;
 mod steps;
 
 const COMMAND: &str = "import.rebuild_timeline";
+/// The field of the body whose features are kept.
+pub(crate) const EARLIER: &str = "Earlier body";
 /// The ways the new sketch and feature can go: a design of their own, or this one.
 const HERE: usize = 1;
 
@@ -230,7 +232,7 @@ pub(crate) fn start(s: &Session) -> Dialog {
         body.items = vec![Sel::Body { name: name.clone() }];
     }
     let axis = SelInput::new("Axis", AXES | EDGES | FACES, true).tip("rebuild_timeline.axis_help");
-    let onto = SelInput::new("Earlier body", BODIES, true).tip("rebuild_timeline.onto_help");
+    let onto = SelInput::new(EARLIER, BODIES, true).tip("rebuild_timeline.onto_help");
     Dialog::new(Kind::RebuildTimeline(Box::default()), vec![body, axis, onto])
 }
 
