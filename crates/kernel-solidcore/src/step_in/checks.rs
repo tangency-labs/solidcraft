@@ -108,6 +108,11 @@ const REBUILD_FACES: &str =
     "; its edges lie too far off their faces: in the program that made the file, rebuild the faces there so that they meet, then export it again";
 
 impl Outcome {
+    /// A check that ended in a panic.
+    fn failed_in_the_kernel() -> Outcome {
+        Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())
+    }
+
     /// Why the part needs repair, worded for the warning; `None` when it passes or was stopped.
     /// The advice on edges too far off their faces comes from the check's own verdict, never from
     /// the gaps the reader notes (#37379).
@@ -401,6 +406,13 @@ fn settled_as(
     Settled { issues: Arc::new(issues), stopped, heals }
 }
 
+/// What a run of `jobs` that failed in the kernel outside any one check found: no part is known to
+/// be sound, so each is said as one its check could not run on (#46277).
+fn gave_up(jobs: &[Job]) -> Settled {
+    let outcomes: Vec<Outcome> = jobs.iter().map(|_| Outcome::failed_in_the_kernel()).collect();
+    settled_as(jobs, &outcomes, HashMap::new(), None, false)
+}
+
 /// Check `jobs` on up to `workers` threads, under the validation mode `scope`, under `over` too
 /// when given, and under the run's own token; then say what they found.
 fn run(
@@ -416,7 +428,7 @@ fn run(
     drop(HOLD_OPEN.read().unwrap_or_else(PoisonError::into_inner));
     shared.begin(ImportCheckStage::Checking, jobs.len());
     // Whatever happens here, a waiter is woken: a panic outside the per-check guard ends the run
-    // as stopped (its list incomplete) instead of leaving `wait` blocked.
+    // saying so of every part ([`gave_up`]) instead of leaving `wait` blocked.
     let settled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         solidcraft_smlib::stop::scoped(over, || {
             own.within(|| {
@@ -428,7 +440,7 @@ fn run(
                             outcome
                         })
                         .into_iter()
-                        .map(|o| o.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())))
+                        .map(|o| o.unwrap_or_else(Outcome::failed_in_the_kernel))
                         .collect::<Vec<_>>()
                     };
                     let ahead = Ahead::default();
@@ -462,7 +474,7 @@ fn run(
             })
         })
     }));
-    let mut settled = settled.unwrap_or_else(|_| Settled { issues: Arc::default(), stopped: true, heals: None });
+    let mut settled = settled.unwrap_or_else(|_| gave_up(jobs));
     // A Cancel can arrive after the last check returned but before this settlement: the run is
     // stopped, and nothing it found is kept.
     if shared.stop.is_stopped() {
@@ -550,8 +562,7 @@ impl Deferred {
                     // As `run`'s `map_on_threads` checks it: guarded, under the caller's scopes.
                     Some(job) => {
                         let outcome = crate::par::map_on_threads(std::slice::from_ref(job), 1, check).pop().flatten();
-                        self.outcomes
-                            .push(outcome.unwrap_or_else(|| Outcome::CouldNotRun("SMLib's check could not run: it failed in the kernel".into())));
+                        self.outcomes.push(outcome.unwrap_or_else(Outcome::failed_in_the_kernel));
                         shared.item_finished();
                     }
                     // Every job checked: what `settle` does next, a part at a time.
@@ -748,8 +759,8 @@ impl Shared {
 
     /// Run the deferred checks a part at a time while `more` says so (one part at least), as
     /// [`run`] runs them: under the caller's token given when they started, the run's own, and the
-    /// validation mode and rigor they started under, a panic ending the run as stopped. Whether
-    /// they have ended (also when none were deferred).
+    /// validation mode and rigor they started under, a panic ending the run as one that gave up
+    /// ([`gave_up`]). Whether they have ended (also when none were deferred).
     fn run_deferred(&self, more: &mut dyn FnMut() -> bool) -> bool {
         let taken = self.deferred.lock().unwrap_or_else(PoisonError::into_inner).take();
         let Some(mut deferred) = taken else { return true };
@@ -769,7 +780,7 @@ impl Shared {
                 *self.deferred.lock().unwrap_or_else(PoisonError::into_inner) = Some(deferred);
                 return false;
             }
-            Err(_) => Settled { issues: Arc::default(), stopped: true, heals: None },
+            Err(_) => gave_up(&deferred.jobs),
         };
         // As in `run`: a Cancel after the last part is a stopped run, nothing it found kept.
         if self.stop.is_stopped() {

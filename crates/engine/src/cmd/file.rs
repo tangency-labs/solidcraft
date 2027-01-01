@@ -1900,6 +1900,12 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
+/// Warning added there when the check itself was cancelled (the operations panel's Cancel, maybe
+/// another window's): it says nothing of the parts, so the reply does not pass them as sound
+/// (#46277).
+const IMPORT_CHECK_CANCELLED: &str =
+    "SMLib's check of the imported parts was cancelled, so none that needs repair is named; the parts are checked when the import is next evaluated";
+
 #[cfg(test)]
 thread_local! {
     static IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
@@ -1947,7 +1953,8 @@ pub(super) fn import_check_timeout_warning(timeout: std::time::Duration) -> Stri
 ///
 /// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
 /// evaluation progress watch): on a stop it returns the import without the check's warnings, with
-/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running. It is unlimited by default;
+/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running. Where the check itself was
+/// cancelled, it says that ([`IMPORT_CHECK_CANCELLED`]). It is unlimited by default;
 /// a caller with a deadline ([`Session::import_check_wait_limit`], set by the window's file loader)
 /// bounds it (#35921), all of the waits of one import together.
 ///
@@ -1982,20 +1989,22 @@ fn add_feature_check_warnings(
             late = deadline.filter(|(started, limit)| started.elapsed() >= *limit).map(|(_, limit)| limit);
             late.is_some()
         });
-        match wait {
-            solidcraft_kernel::ImportCheckWait::Finished(_) => {}
+        let note = match wait {
+            solidcraft_kernel::ImportCheckWait::Finished(_) => None,
             // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
-            solidcraft_kernel::ImportCheckWait::Cancelled => return,
+            solidcraft_kernel::ImportCheckWait::Cancelled => Some(IMPORT_CHECK_CANCELLED.to_string()),
             solidcraft_kernel::ImportCheckWait::Stopped => {
                 let stopped = stop.is_stopped() || solidcraft_doc::progress::cancelled() || solidcraft_kernel::watch::cancelled();
-                let note = late.filter(|_| !stopped).map_or_else(|| IMPORT_CHECK_WAIT_STOPPED.to_string(), import_check_timeout_warning);
-                if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
-                    && !warnings.iter().any(|w| *w == note)
-                {
-                    warnings.push(Value::from(note));
-                }
-                return;
+                Some(late.filter(|_| !stopped).map_or_else(|| IMPORT_CHECK_WAIT_STOPPED.to_string(), import_check_timeout_warning))
             }
+        };
+        if let Some(note) = note {
+            if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut)
+                && !warnings.iter().any(|w| *w == note)
+            {
+                warnings.push(Value::from(note));
+            }
+            return;
         }
         s.settle_import_checks();
         let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
@@ -2021,20 +2030,30 @@ fn add_feature_check_warnings(
 /// is placed by the refresh that ends the open. A check that evaluation starts is waited for too, as
 /// [`add_import_check_warnings`] does.
 pub(super) fn settle_opened_imports(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> bool {
+    opened_imports_note(opened, stop) != Some(IMPORT_CHECK_WAIT_STOPPED)
+}
+
+/// [`settle_opened_imports`], with what the open's reply says of a check it does not answer with:
+/// one left running, or one that was cancelled.
+fn opened_imports_note(opened: &mut Session, stop: &solidcraft_kernel::Stop) -> Option<&'static str> {
+    let mut cancelled = false;
     loop {
         let running: Vec<_> = opened.model.running_import_checks().map(|(_, checks)| checks).collect();
         let ended = running.iter().all(|checks| {
             let end = checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled());
+            cancelled |= matches!(end, solidcraft_kernel::ImportCheckWait::Cancelled);
             !matches!(end, solidcraft_kernel::ImportCheckWait::Stopped)
         });
         if !ended {
-            return false;
+            return Some(IMPORT_CHECK_WAIT_STOPPED);
         }
         if opened.model.settle_import_checks() {
+            // An import whose check was cancelled is checked again here.
+            cancelled = false;
             opened.model.evaluate_shared(&opened.doc);
         }
         if !opened.model.checking_imports() {
-            return true;
+            return cancelled.then_some(IMPORT_CHECK_CANCELLED);
         }
     }
 }
@@ -3143,8 +3162,10 @@ fn place_design(s: &mut Session, mut opened: Session, file: ReadDesign, path: &s
     // leave the file's model uncompared: the design was evaluated here.
     let kept_taken = kept_current && opened.model.recomputed == 0;
     // As for a STEP file above, before the design is replaced, kept or compared.
-    if s.answers_import_checks() && !settle_opened_imports(&mut opened, &s.stop_token()) {
-        linked.push(IMPORT_CHECK_WAIT_STOPPED.to_string());
+    if s.answers_import_checks()
+        && let Some(note) = opened_imports_note(&mut opened, &s.stop_token())
+    {
+        linked.push(note.to_string());
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
@@ -14086,6 +14107,38 @@ Shape { geometry Box { size 2 2 2 } }",
             let volume = solidcraft_kernel::measure_mass(&s.model.state().bodies[0].body).unwrap().volume;
             assert!((volume - 8707.0).abs() < 0.55, "{volume}");
         }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// A check of an import's parts that was cancelled while a command waited for it says nothing of
+    /// them: the reply of `file.insert_step` and of `doc.open` says so, rather than pass them as
+    /// sound (#46277).
+    #[test]
+    fn a_reply_says_that_the_check_of_the_imported_parts_was_cancelled() {
+        use solidcraft_kernel::{ExportBody, api::record::Vec3, box_solid, step_export_bodies};
+        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap();
+        let step = step_export_bodies(&[ExportBody { name: "Block".into(), body: &block, color: None }], &Default::default()).unwrap();
+        let mut doc = Document::new("Holder");
+        let id = doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let note = "SMLib's check of the imported parts was cancelled, so none that needs repair is named; the parts are checked when the import is next evaluated";
+        let cancelled = || {
+            let mut s = Session::opened(doc.clone(), None);
+            s.settle_import_checks();
+            let end = s.model.running_import_check_for_tests(id);
+            assert!(s.model.cancel_import_check(id), "the check runs");
+            end(Vec::new());
+            s
+        };
+        let mut s = cancelled();
+        let stop = s.stop_token();
+        let mut inserted = json!({"feature": id, "warnings": []});
+        add_import_check_warnings(&mut s, &stop, &mut inserted);
+        assert_eq!(inserted["warnings"], json!([note]));
+
+        let mut s = cancelled();
+        let stop = s.stop_token();
+        assert_eq!(opened_imports_note(&mut s, &stop), Some(note));
+        assert!(!s.model.checking_imports());
     }
 
     #[cfg(feature = "solidcore")]

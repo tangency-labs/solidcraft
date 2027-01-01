@@ -12212,6 +12212,30 @@ fn a_waiter_stopped_by_its_own_token_leaves_the_deferred_checks() {
     assert_eq!(checks.wait().as_deref(), Some(&want), "a waiter runs the rest");
 }
 
+/// A run of the checks that fails in the kernel outside any one check has checked nothing: it says
+/// so of every part, never that they are sound (#46277).
+#[test]
+fn checks_that_fail_as_a_whole_say_so_of_every_part() {
+    let part = box_solid(Vec3::ZERO, Vec3::new(4.0, 5.0, 6.0)).unwrap();
+    let stretch: M4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let _defer = DeferredHere::on();
+    let (jobs, heals) = part_jobs(&part, &[IDENTITY, stretch]);
+    let whats: Vec<String> = jobs.iter().map(|j| j.what.clone()).collect();
+    assert_eq!(whats.len(), 2);
+    let checks = ImportChecks::start(jobs, heals, 2, None);
+    let mut asked = 0;
+    let end = checks.wait_until(|| {
+        asked += 1;
+        assert!(asked < 2, "a failure between two parts' checks (made by the test)");
+        false
+    });
+    let ImportCheckWait::Finished(issues) = end else { panic!("{end:?}") };
+    let said: Vec<(IssueKind, &str)> = issues.iter().map(|i| (i.kind, i.detail.as_str())).collect();
+    let why = "needs repair before it can be modelled: SMLib's check could not run: it failed in the kernel";
+    let want: Vec<String> = whats.iter().map(|what| format!("{what}: {why}")).collect();
+    assert_eq!(said, want.iter().map(|w| (IssueKind::NeedsRepair, w.as_str())).collect::<Vec<_>>());
+}
+
 /// The wall's faces lack trims and one corner of it lies off its edges. A measure makes the trims
 /// on the form every use of the body shares, and raises tolerances over that gap with them, so a
 /// check of that form passes. The part's check finds what it finds of a part nothing was asked of:
