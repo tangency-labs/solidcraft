@@ -1217,7 +1217,8 @@ impl WeldSettings {
 
     /// `tail`, this weld's symbol's, in its items, to draw them below one another
     /// ([`Weld::draw_tail_lines`]): what its `/` separate (ISO 2553:2019 4.8). What was typed in one
-    /// box stays whole where it has a `/` of its own.
+    /// box stays whole where it has a `/` of its own. The boxes' words stand in the order [`Self::symbol_tail`] gives them, so that
+    /// a procedure named `WPS/WPS` does not take the filler `WPS` before it.
     pub fn tail_items(&self, tail: &str) -> Vec<String> {
         let wps = self.wps.as_deref().map(procedure_words);
         // (a symbol saved before W220 names "WPS 12/3" as "WPS WPS 12/3")
@@ -1226,13 +1227,16 @@ impl WeldSettings {
         // (a thread's name has a `/` of its own: 1/4-20 UNC)
         let part = self.part_words();
         let counted = self.part_counted().map(|(_, counted)| counted);
-        let typed = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert, &wps, &doubled, &self.tail_text];
-        let typed: Vec<&str> = typed.into_iter().flatten().map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
-        let (mut items, mut rest) = (Vec::new(), tail.trim_start());
+        let before = [&self.process, &counted, &part, &self.quality, &self.position, &self.filler, &insert];
+        let typed = before.into_iter().enumerate().chain([(7, &wps), (7, &doubled), (8, &self.tail_text)]);
+        let typed: Vec<(usize, &str)> = typed.filter_map(|(k, t)| Some((k, t.as_deref()?.trim()))).filter(|(_, t)| !t.is_empty()).collect();
+        let (mut items, mut rest, mut from) = (Vec::new(), tail.trim_start(), 0);
         while !rest.is_empty() {
-            let ends = |t: &&&str| rest.strip_prefix(**t).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with('/'));
-            let whole = typed.iter().filter(ends).map(|t| t.len()).max();
-            let (item, after) = rest.split_at(whole.or_else(|| rest.find('/')).unwrap_or(rest.len()));
+            let ends = |t: &str| rest.strip_prefix(t).map(str::trim_start).is_some_and(|after| after.is_empty() || after.starts_with('/'));
+            // (of the two forms of a procedure the longer one)
+            let whole = typed.iter().filter(|(k, t)| *k >= from && ends(t)).min_by_key(|(k, t)| (*k, std::cmp::Reverse(t.len())));
+            from = whole.map_or(from, |(k, _)| k + 1);
+            let (item, after) = rest.split_at(whole.map(|(_, t)| t.len()).or_else(|| rest.find('/')).unwrap_or(rest.len()));
             if !item.trim().is_empty() {
                 items.push(item.trim().to_owned());
             }

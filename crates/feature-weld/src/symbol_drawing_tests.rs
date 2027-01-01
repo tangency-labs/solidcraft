@@ -581,6 +581,22 @@ fn a_procedure_with_wps_in_its_name_is_named_once_in_the_tail_w220() {
         let saved = format!("WPS {}", name.trim());
         assert_eq!(s.tail_items(&format!("135/{saved}/grind")), ["135", &saved, "grind"], "{name}");
     }
+    // a filler named as the procedure starts keeps its own item, also in a symbol saved before this
+    for (wps, saved) in [("WPS/WPS", "WPS WPS/WPS"), ("WPS/017", "WPS WPS/017"), ("WPS", "WPS WPS")] {
+        let s = crate::weld::WeldSettings {
+            weld_type: "fillet".into(),
+            size: [("a".to_owned(), 3.0)].into(),
+            process: Some("135".into()),
+            filler: Some("WPS".into()),
+            wps: Some(wps.into()),
+            tail_text: Some("grind".into()),
+            ..Default::default()
+        };
+        let tail = s.symbol().unwrap().tail.unwrap();
+        assert_eq!(tail, format!("135/WPS/{wps}/grind"));
+        assert_eq!(s.tail_items(&tail), ["135", "WPS", wps, "grind"]);
+        assert_eq!(s.tail_items(&format!("135/WPS/{saved}/grind")), ["135", "WPS", saved, "grind"]);
+    }
     let unnamed = crate::weld::WeldSettings {
         weld_type: "fillet".into(),
         size: [("a".to_owned(), 3.0)].into(),
