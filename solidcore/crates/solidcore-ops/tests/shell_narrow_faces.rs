@@ -35,10 +35,12 @@ mod solidcraft_fixes;
 use solidcore::math::det;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::sweep::{extrude, loft, revolve, Curve, DraftCorner};
+use solidcore_ops::sweep::{extrude, DraftCorner};
+use solidcore_ops::sweep::{loft, revolve, Curve};
+use solidcore_ops::{blend, Blend, Corners};
 use solidcore_ops::{
-    blend, make_box, make_cone, make_cylinder, make_sphere, session, shell, Blend, Body, BooleanOp,
-    CheckLevel, Contract, Corners, Error, OffsetRefusal, Order, PointClass,
+    make_box, make_cone, make_cylinder, make_sphere, session, shell, Body, BooleanOp, CheckLevel,
+    Contract, Error, OffsetRefusal, Order, PointClass,
 };
 use solidcore_record::brep::Brep as Record;
 use std::f64::consts::{PI, TAU};

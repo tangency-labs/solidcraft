@@ -14,12 +14,14 @@
 //!
 //! Bounds: no recursion; each edge is tried once.
 
+use super::cancel::privately;
 use crate::error::{EntityRef, Result};
 use crate::geom::object::ObjectRef;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::{CPoint, NOW};
+use crate::surface::procedural_blend::BlendRef;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p10::subdivide_face_at_knots;
 use crate::topology::brep::{p1 as bp1, p2 as bp2, p3 as bp3, p4, p5};
@@ -61,12 +63,18 @@ pub fn has_carried_rounds(k: &mut Kernel, b: &Brep, open: &[FaceId]) -> Result<b
 }
 
 /// Makes each round of `source` and its carried-on part one face, faces of `open` left alone.
-/// Whether any became one. `source` keeps the faces that do not.
+/// Whether any became one. `source` keeps the faces that do not. No application sees the edits:
+/// `source` is a private copy, and a trial may be dropped.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and of the copies; a cancellation.
 pub(super) fn join(k: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
+    privately(k, |k| join_each(k, source, open))
+}
+
+/// [`join`], with the edits seen.
+fn join_each(k: &mut Kernel, source: &mut Brep, open: &[FaceId]) -> Result<bool> {
     part_between_ends(k, source, open)?;
     let mut joined = false;
     for f in carried_on(source, open)? {
@@ -145,11 +153,14 @@ fn part_between_ends(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<()
 }
 
 /// The rounds of `b` not in `open` that are no cylinder: those a ball swept along a curved face.
+/// Only exact ones, whose net is the round itself: the joined face has no definition but its net,
+/// and its offset is taken from that. A net that only comes near its round is left alone.
 fn carried_on(b: &mut Brep, open: &[FaceId]) -> Result<Vec<FaceId>> {
     let mut carried = Vec::new();
     for f in bp1::faces(b, None)? {
         let round = b.face(f)?.surface.as_ref().is_some_and(|s| {
-            s.procedural_blend().is_some() && !matches!(s.kind(), SurfaceKind::Cone(_))
+            matches!(s.procedural_blend(), Some(BlendRef::Exact { .. }))
+                && !matches!(s.kind(), SurfaceKind::Cone(_))
         });
         if round && !open.contains(&f) {
             carried.push(f);

@@ -1880,7 +1880,8 @@ circle by at most a thousandth of its size, and by no more than takes them a ten
 off the cylinder. A cylinder carried on at both its ends is first parted along a circle halfway, and
 each half is joined at its own end. The join is made only where
 
-- the swept face has the definition of a round and its neighbour is a cylinder,
+- the swept face is an exact round (its net is the round itself, so the joined face's offset is
+  still the offset of S and not of an approximation) and its neighbour is a cylinder,
 - a face meets both of them in an edge that is not smooth, along which a corner can pass the circle
   (beside a face that both run smoothly into, the corner already lies past it),
 - the net starts on that circle, within the body's tolerance, and every other corner of the
