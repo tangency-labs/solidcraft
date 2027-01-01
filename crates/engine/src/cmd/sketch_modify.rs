@@ -1051,13 +1051,14 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
             warnings = on_lines.follow(doc, whole.as_ref(), sk, &cuts);
         }
         follow_cut(doc, watch, sk);
-        if model_edit {
-            doc.prune_model_params();
-        }
         Ok(out.released(released))
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
+    if model_edit {
+        // The edit has stored the sketch: only now are the parameters of its lost dimensions unused.
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = match &out {
         TrimOutcome::Trimmed { trimmed, .. } => source_of(s, p, cmd, trimmed),
@@ -1880,15 +1881,15 @@ fn trim_path_reply(s: &mut Session, p: &Value) -> Result<TrimPathResult> {
         }
         follow_cut(doc, watch, sk);
         followed = cuts;
-        if model_edit {
-            #[cfg(test)]
-            trim_path_counts::prune();
-            doc.prune_model_params();
-        }
         Ok(trims)
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &followed)?;
+    }
+    if model_edit {
+        #[cfg(test)]
+        trim_path_counts::prune();
+        s.doc_mut().prune_model_params_without_users();
     }
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
     Ok(TrimPathResult {
@@ -2128,9 +2129,6 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 cuts.push((cut, pieces));
             }
             follow_cut(doc, watch, sk);
-            if model_edit {
-                doc.prune_model_params();
-            }
             return Ok(r["curves"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default());
         }
         // Its new ends would follow the source curves as trim's and extend's would: a broken
@@ -2267,6 +2265,9 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if let Some(sketch) = sketch {
         super::sketch_project::follow_split_links(s, sketch, &cuts)?;
+    }
+    if model_edit {
+        s.doc_mut().prune_model_params_without_users();
     }
     let follows = out.iter().find_map(|id| source_of(s, p, cmd, id));
     let released_patterns = released_patterns(s, p, cmd, &patterns)?;
@@ -5008,6 +5009,7 @@ fn lead_in_corner(
     }
     let (ta, tb, _, kept) = cut_corner(sk, la, lb, c, fa, fb, start, start, true, cmd)?;
     let round = sk.add_lead_in(c, ta, tb, reach)?;
+    keep_guide_corner(sk, round, [la, lb]);
     let holds = |k: &ConstraintKind| matches!(k, ConstraintKind::PointOnCurve { p, c: on } if *p == c && (*on == la || *on == lb));
     let cons = sk.constraints.iter().filter(|k| holds(&k.kind)).map(|k| k.id.clone()).collect();
     Ok((round, cons, kept))

@@ -16,7 +16,8 @@
 //! volume within 1e-6 (relative) of the first read.
 //!
 //! The merge queue runs this test, and so does a pull request that touches STEP code or one of
-//! these files (`step_export_paths` in `.github/workflows/ci.yml`).
+//! these files, or the kernel's curve and surface evaluation together with a crate the job tests
+//! (`step_export_paths` in `.github/workflows/ci.yml`).
 //!
 //! `STEP_EXPORT_BYTES_PRINT=1` prints the table instead of checking it.
 
@@ -218,6 +219,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// a point at a pole and one boundary for each hole, where one boundary ran along the seam. The first
 /// moves with the `DIRECTION` lines above as well.
 ///
+/// `tiny_rounds_stepped_bar.step` differs only on line #8, the uncertainty (#40245):
+/// 0.0015307337294608824 -> 0.0015307337294600618, by hand r sqrt(2 - sqrt(2)) / 4 =
+/// 0.00153073372946036. It is the finer tolerance the file is read at, a quarter of its shortest
+/// edge, now measured on the whole body where it was measured on the face that enclosed no area.
 /// Four `tests/step-regressions` exports move with #36256, which proves an imported edge's gap from
 /// its trim by the composed bound where it was bisected. Measured as the exports' text with and
 /// without it, only line #8, the uncertainty (the widest tolerance, set from that gap), differs:
@@ -344,11 +349,12 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/stepped_block_lens.step", "08aa62c922b171d2"),
     ("tests/step-regressions/stepped_block_plain.step", "444a346a276a2a3d"),
     ("tests/step-regressions/stepped_block_wide_lens.step", "f9629621b8dd20cc"),
+    ("tests/step-regressions/strip_past_its_patch.step", "beac7ed3905fb62f"),
     ("tests/step-regressions/swept_tube_last_wall.step", "859cd35314121f80"),
     ("tests/step-regressions/thin_plate_spline_round.step", "3ef3d510dd105771"),
     ("tests/step-regressions/thread_crest_band.step", "2e476b36b89a477d"),
     ("tests/step-regressions/tiny_rounds_coarse_tolerance.step", "9bcf972684b247cc"),
-    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "24875908e23e31b1"),
+    ("tests/step-regressions/tiny_rounds_stepped_bar.step", "561ea49a9b32b5aa"),
     ("tests/step-regressions/torus_patch_and_rest.step", "5e60327182b61bc7"),
     ("tests/step-regressions/torus_patch_and_rest_revolved.step", "6193a62e16430f82"),
     ("tests/step-regressions/torus_ring_flat_one_loop.step", "0edcf9f6c0c414bd"),

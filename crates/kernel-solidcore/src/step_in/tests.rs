@@ -3519,6 +3519,31 @@ fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
     assert!(said.contains("SmBrep::Test #59 Tolerance") && !said.contains("meets its faces"), "{said}");
 }
 
+/// The note on a loose edge from a file stands where a step chooses among results
+/// (`crate::validation::Candidate`), however often one is judged, and where the part is an open sheet.
+#[test]
+fn a_loose_edge_is_named_when_a_choice_is_refused_and_on_an_imported_sheet() {
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
+    let edge = [Vec3::new(10.0, 0.0, 10.0)];
+    let note = "the edge at (10.000, 0.000, 10.000) meets its faces only to within ";
+    let made = crate::validation::Candidate::of(|| fillet(&part, &edge, 1.0)).unwrap();
+    for _ in 0..2 {
+        let said = made.passes().unwrap_err().to_string();
+        assert!(said.contains("SmBrep::Test #59 Tolerance"), "{said}");
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+    // The block without its floor, its faces still the file's: that fillet does not build.
+    let rec = part.record();
+    let low = |e: &solidcore_record::brep::Edge| e.vertices.iter().all(|&v| rec.vertices[v as usize].point[2] < 1.0);
+    let floor = (0..rec.faces.len()).find(|&f| rec.edges.iter().filter(|e| e.uses.iter().any(|u| u.face as usize == f)).all(low)).unwrap();
+    let mut sources = part.face_sources().unwrap().to_vec();
+    sources.remove(floor);
+    let sheet = crate::remove_faces(&part, &[floor]).unwrap().with_face_sources(Some(std::sync::Arc::new(sources)));
+    assert!(sheet.is_surface());
+    let said = fillet(&sheet, &edge, 1.0).unwrap_err().to_string();
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+}
+
 /// A tetrahedron whose spline face's control net steps back 0.5 µm along each of its sides
 /// (tests/step-regressions/net_steps_back_within_tolerance.step): the steps are taken out when it
 /// is read, so SMLib's check takes the part. As written the check failed it on "Bad NonMonotonic
@@ -8511,8 +8536,9 @@ fn faces_smaller_than_a_coarse_tolerance_read() {
 
 /// `tiny_rounds_stepped_bar` (tests/step-regressions): a stepped bar 1 mm deep with two of its
 /// edges rounded 0.008 mm through 45 degrees, in a file stating 0.01 mm. The round's arcs are
-/// 0.0061 mm long, and at the stated tolerance a round's loop encloses no (u, v) area, so the bar
-/// came in as open surfaces. It is read again at a quarter of that arc, as one closed solid with
+/// 0.0061 mm long, shorter than the stated tolerance, which put both ends of a round on one quarter
+/// line of its cylinder, where its loop encloses no (u, v) area, so the bar came in as open
+/// surfaces. It is read again at a quarter of that arc, as one closed solid with
 /// all 11 faces and the profile's area times the depth: 8 + 3.5 u - u^2 with sharp corners, where
 /// u = r (sqrt 2 - 1) is the height of the middle step, less r^2 (tan(pi / 8) - pi / 8) for each
 /// round.
@@ -8523,7 +8549,7 @@ fn a_round_with_no_area_at_the_stated_tolerance_is_read_finer() {
     let body = &imp.bodies[0];
     assert!(body.closed, "{:?}", imp.warnings);
     assert_eq!(body.body.face_count(), 11);
-    let note = "the file states a tolerance of 0.01 mm, but at it a face with edges as short as 6.123e-3 mm encloses no area: read at 1.531e-3 mm";
+    let note = "the file states a tolerance of 0.01 mm, but the part has edges as short as 6.123e-3 mm: read at 1.531e-3 mm";
     assert!(imp.warnings.iter().any(|w| w.ends_with(note)), "{:?}", imp.warnings);
     assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     let r = 0.008;
@@ -8687,6 +8713,23 @@ fn a_tube_whose_closed_patch_is_shorter_than_its_face_keeps_its_wall() {
     assert_eq!(m.faces, 3);
     let volume = 1000.0 / 3.0 * 10.01;
     assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
+/// `strip_past_its_patch` (tests/step-regressions): a planar degree-1 spline patch 1 mm wide
+/// and 0.4 µm long, in a file stating 10 nm, under a rectangular face that starts 0.12 µm before
+/// the patch does: 30 % of its span, past what a patch is continued by. Asking whether the face's
+/// corners there are at a pole was refused ("OffRangeBeyondReach"), by the pcurve builder and
+/// then by the record check, and the face was left out (#43650). They are no pole, and the face
+/// reads with its area, 1 mm × (0.4 µm + 0.12 µm).
+#[test]
+fn a_strip_that_starts_past_its_patch_keeps_its_face() {
+    let text = include_str!("../../../../tests/step-regressions/strip_past_its_patch.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 1);
+    assert!(rel(m.area, 5.2e-4) < 1e-6, "area {}", m.area);
 }
 
 /// `block_bore_rim_edge_without_curve` (tests/step-regressions): a 30 x 30 x 10 block with a bore

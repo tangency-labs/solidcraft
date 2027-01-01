@@ -59,7 +59,8 @@ fn opener(path: &str) -> Result<std::process::Command, String> {
 
 /// Opens the folder of `path` in the system's file manager, with the file selected on macOS and
 /// Windows. A relative path is taken from the working directory; a file that is gone still opens
-/// its folder.
+/// its folder. A folder is opened itself, or on macOS selected in the one it is in where its name
+/// has an ending.
 pub fn show_in_folder(path: &str) {
     let path = path.to_string();
     // On a thread: looking for the file can wait on a slow drive, and the file manager's opener is
@@ -93,6 +94,9 @@ fn folder_command(path: &str) -> std::process::Command {
     let mut command = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
     if select {
         command.arg("-R");
+    } else if cfg!(target_os = "macos") {
+        // In Finder, whatever opens such a folder by default.
+        command.args(["-a", "Finder"]);
     }
     command.arg(shown);
     command
@@ -100,12 +104,24 @@ fn folder_command(path: &str) -> std::process::Command {
 
 /// What the file manager is given for `path`, in full, and whether it selects it: the file itself
 /// where the file manager can select one that is there, else its folder. `xdg-open` can't select.
+/// A folder is given as it is, and on macOS selected where its name has an ending.
 fn shown_in_folder(path: &str) -> (std::path::PathBuf, bool) {
     let file = std::path::absolute(path).unwrap_or_else(|_| path.into());
     if cfg!(any(target_os = "windows", target_os = "macos")) && file.is_file() {
         return (file, true);
     }
-    (file.parent().map(std::path::Path::to_path_buf).unwrap_or(file), false)
+    let folder = if file.is_dir() { file } else { file.parent().map(std::path::Path::to_path_buf).unwrap_or(file) };
+    if cfg!(target_os = "macos") && has_an_ending(&folder) {
+        // Without a slash at its end, so that a link is selected and not what it leads to.
+        return (folder.components().collect(), true);
+    }
+    (folder, false)
+}
+
+/// Whether the name of `folder`, or of the folder it is a link to, has an ending.
+fn has_an_ending(folder: &std::path::Path) -> bool {
+    let ending = |p: &std::path::Path| p.extension().is_some_and(|e| !e.is_empty());
+    ending(folder) || std::fs::canonicalize(folder).is_ok_and(|real| ending(&real))
 }
 
 #[cfg(test)]
@@ -116,8 +132,19 @@ mod tests {
     }
 
     fn opens_folder(folder: &std::path::Path) -> Vec<String> {
-        let folder = folder.display();
-        vec![if cfg!(target_os = "windows") { format!("\"{folder}\"") } else { folder.to_string() }]
+        let folder = folder.display().to_string();
+        if cfg!(target_os = "windows") {
+            vec![format!("\"{folder}\"")]
+        } else if cfg!(target_os = "macos") {
+            vec!["-a".to_string(), "Finder".to_string(), folder]
+        } else {
+            vec![folder]
+        }
+    }
+
+    /// A folder whose name has an ending is selected in its parent folder on macOS.
+    fn shows_folder_with_ending(folder: &std::path::Path) -> Vec<String> {
+        if cfg!(target_os = "macos") { vec!["-R".to_string(), folder.display().to_string()] } else { opens_folder(folder) }
     }
 
     #[test]
@@ -139,6 +166,49 @@ mod tests {
         };
         assert_eq!(there, selected);
         assert_eq!(gone, opens_folder(&folder));
+    }
+
+    /// #44883: a folder is opened itself, not the one it is in. One whose name has an ending is
+    /// selected in its parent folder on macOS.
+    #[test]
+    fn show_in_folder_opens_a_folder_itself() {
+        let base = std::env::temp_dir().join(format!("solidcraft open, a=folder {}", std::process::id()));
+        let app = base.join("Parts.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let [there, named_app, gone] = [&base, &app, &app.join("gone.sc")].map(|p| arguments(&p.to_string_lossy()));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(there, opens_folder(&base));
+        assert_eq!(named_app, shows_folder_with_ending(&app));
+        assert_eq!(gone, shows_folder_with_ending(&app));
+    }
+
+    #[test]
+    fn a_folder_with_an_ending_is_told_by_its_name() {
+        let has_an_ending = |p: &str| super::has_an_ending(std::path::Path::new(p));
+        for named in ["/no-such/Parts.app", "/no-such/Parts.app/", "/no-such/PARTS.APP", "/no-such/Parts.v2", "/no-such/a.b.App//"] {
+            assert!(has_an_ending(named), "{named}");
+        }
+        for other in ["/no-such/Parts", "/no-such/Partsapp", "/no-such/Parts.app/Screws", "/no-such/.parts", "/no-such/Parts.", "/"] {
+            assert!(!has_an_ending(other), "{other}");
+        }
+    }
+
+    /// A link to such a folder is selected itself, also given with a slash at its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_folder_with_an_ending_is_shown_as_one() {
+        let base = std::env::temp_dir().join(format!("solidcraft link to a folder {}", std::process::id()));
+        let (app, link) = (base.join("Parts.app"), base.join("Library"));
+        std::fs::create_dir_all(&app).unwrap();
+        std::os::unix::fs::symlink(&app, &link).unwrap();
+        let has_an_ending = super::has_an_ending(&link);
+        let [plain, slash] = ["", "/"].map(|end| arguments(&format!("{}{end}", link.display())));
+        std::fs::remove_dir_all(&base).unwrap();
+        assert!(has_an_ending);
+        assert_eq!(plain, shows_folder_with_ending(&link));
+        if cfg!(target_os = "macos") {
+            assert_eq!(slash, plain);
+        }
     }
 
     #[test]
