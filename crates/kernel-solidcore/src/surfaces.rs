@@ -4476,7 +4476,7 @@ pub fn loft_sheet_square_ends(
     let lofted = sheet_rows(&matched, all_closed, reversed, &[], crate::RailFit::default(), homogeneous_spacing)?;
     // The rows run as the sections were matched: last section first when `reversed`.
     let [a, b] = ends;
-    let (r, sources) = imp::lofted_with_ends(&lofted, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
+    let (r, sources) = imp::lofted_with_ends(&lofted.curves, if reversed { [b, a] } else { [a, b] }, homogeneous_spacing)?;
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
@@ -4684,9 +4684,9 @@ fn sheet_rows(
     rails: &[Vec<Vec3>],
     fit: crate::RailFit,
     homogeneous_spacing: bool,
-) -> Result<Vec<Vec<solidcraft_geom::bspline::CurveN<4>>>> {
-    let lofted = crate::loft_rails::railed(matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
-    let curves: usize = lofted.iter().map(Vec::len).sum();
+) -> Result<crate::loft_rails::RailedRows> {
+    let lofted = crate::loft_rails::railed_with_contacts(matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
+    let curves: usize = lofted.curves.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(invalid(format!(
             "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
@@ -4733,11 +4733,18 @@ fn lofted_sheet(
     let lofted = sheet_rows(&matched, all_closed, reversed, rails, fit, shape.homogeneous_spacing)?;
     let ring = all_closed && in_one_plane(&matched);
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, loft_shape::leaves(shape, reversed)?, reversed, shape.homogeneous_spacing)?;
+    let leaves = loft_shape::leaves(shape, reversed)?;
+    let skin = if lofted.contacts.is_empty() {
+        imp::lofted(&lofted.curves, leaves, reversed, shape.homogeneous_spacing)
+    } else {
+        imp::lofted_contacts(&lofted, leaves, shape.homogeneous_spacing)
+    };
     if ring {
+        let (r, sources) = skin?;
         return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    // (a skin refused for its walls is named by its sections too)
+    lofted.refuse_crossed(skin.and_then(|(r, sources)| named_sheet(r, sources, &matched, all_closed, faced)), true)
 }
 
 /// Whether the matched closed sections all lie in one plane, a 3D section's its mean plane.
@@ -4861,17 +4868,17 @@ fn lofted_sheet_space(
         let skin = crate::smlib_sweeps::skin_sections(&matched)?;
         return all_new(Body::from_record(crate::smlib_sweeps::railed_skin(&skin, rails, fit, false, homogeneous_spacing)?)?, &[]);
     }
-    let mut lofted = crate::loft_rails::railed(&matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
+    let mut lofted = crate::loft_rails::railed_with_contacts(&matched, all_closed, reversed, rails, fit, homogeneous_spacing)?;
     let ring = all_closed && in_one_plane(&matched);
     let flat = ring && all_flat(sections)?;
     // Loops flat to FLAT_LOOP are taken as flat, as a solid loft takes them: their curves are moved
     // onto the one plane, so the ring is flat and [`flat_ring`] can tell a fold by its area.
     if let Some(plane) = matched.first().and_then(|s| s.plane).filter(|_| flat) {
-        for curve in lofted.iter_mut().flatten() {
+        for curve in lofted.curves.iter_mut().flatten() {
             cad_geom::space_section::onto_plane(&mut curve.ctrl, &plane);
         }
     }
-    let curves: usize = lofted.iter().map(Vec::len).sum();
+    let curves: usize = lofted.curves.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
         return Err(KernelError::TooLarge(format!(
             "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
@@ -4883,13 +4890,18 @@ fn lofted_sheet_space(
     // its kind instead: a caller blends those, and designs keep that blend (#32055).
     if rails.is_empty()
         && !all_closed
-        && let Some((section, curve, column)) = imp::strip_without_area(&lofted)?
+        && let Some((section, curve, column)) = imp::strip_without_area(&lofted.curves)?
     {
         return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     // The rows run as the sections were matched: last section first when `reversed`.
-    let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], reversed, homogeneous_spacing)?;
+    let skin = if lofted.contacts.is_empty() {
+        imp::lofted(&lofted.curves, [Default::default(); 2], reversed, homogeneous_spacing)
+    } else {
+        imp::lofted_contacts(&lofted, [Default::default(); 2], homogeneous_spacing)
+    };
     if flat {
+        let (r, sources) = skin?;
         return flat_ring(named_sheet(r, sources, &matched, all_closed, false)?, &matched, faced);
     }
     if ring {
@@ -4897,6 +4909,7 @@ fn lofted_sheet_space(
         // band that may run up and down, through itself only where its pairing folds. What is looked
         // for is an edge of one face through another; faces that cross clear of every edge, or a
         // face through itself, are not found.
+        let (r, sources) = skin?;
         let band = named_sheet(r, sources, &matched, all_closed, faced)?;
         let crossed = crate::watch::under_stop(|| crate::validity::sheet_crossing(&band));
         // (a stop comes back as the check's own error, in words)
@@ -4909,7 +4922,8 @@ fn lofted_sheet_space(
             Err(why) => Err(failed(format!("surface loft: the sheet could not be checked for passing through itself: {why}"))),
         };
     }
-    named_sheet(r, sources, &matched, all_closed, faced)
+    // (a skin refused for its walls is named by its sections too)
+    lofted.refuse_crossed(skin.and_then(|(r, sources)| named_sheet(r, sources, &matched, all_closed, faced)), true)
 }
 
 /// Whether every closed section is flat: a planar one is, a 3D one where it lies within
@@ -7323,16 +7337,25 @@ mod imp {
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
     /// row and arrives at its last, with no end condition (#16528): solidcore's frames
     /// (`solidcore_ops::sweep::loft_sheet_end_frames`) at the middle of each end row's first curve,
-    /// in the order of the rows.
-    pub(super) fn lofted_end_frames(
-        sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>],
-        homogeneous_spacing: bool,
-    ) -> Result<[crate::LoftEndFrame; 2]> {
-        let (curves, degree) = sheet_skin(sections);
-        let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
-        let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing)
-            .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
-        Ok(frames.map(loft_shape::end_frame))
+    /// in the order of the rows. A sheet split at contact rows ([`lofted_contacts`]) leaves each
+    /// end as its piece there does; the speed is that piece's, brought from its share of the
+    /// loft's length to the whole.
+    pub(super) fn lofted_end_frames(rows: &crate::loft_rails::RailedRows, homogeneous_spacing: bool) -> Result<[crate::LoftEndFrame; 2]> {
+        let frames = |sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]| -> Result<[crate::LoftEndFrame; 2]> {
+            let (curves, degree) = sheet_skin(sections);
+            let middle = solidcore_ops::sweep::LoftEndAt { curve: 0, fraction: 0.5 };
+            let frames = solidcore_ops::sweep::loft_sheet_end_frames(&curves, degree, [middle; 2], homogeneous_spacing)
+                .map_err(|e| failed(format!("surface loft end frames: {e}")))?;
+            Ok(frames.map(loft_shape::end_frame))
+        };
+        let (Some(&first), Some(&last)) = (rows.contacts.first(), rows.contacts.last()) else { return frames(&rows.curves) };
+        let lost = || failed("surface loft end frames: a contact row");
+        let along = |row: usize| rows.along.get(row).copied().filter(|v| *v > 0.0 && *v < 1.0).ok_or_else(lost);
+        let [mut start, _] = frames(rows.curves.get(..=first).ok_or_else(lost)?)?;
+        let [_, mut end] = frames(rows.curves.get(last..).ok_or_else(lost)?)?;
+        start.speed /= along(first)?;
+        end.speed /= 1.0 - along(last)?;
+        Ok([start, end])
     }
 
     /// A path segment's length (an arc's exactly; a free-form one's by its spans' own lengths).
@@ -7401,11 +7424,7 @@ mod imp {
                 e => failed(format!("surface loft: {e}")),
             })?;
         let (r, _) = body.to_record().map_err(|e| failed(format!("surface loft: {e}")))?;
-        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
-        if !check.is_valid() {
-            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
-        }
-        Ok((r, sources))
+        Ok((sound_sheet(r)?, sources))
     }
 
     pub(super) fn lofted(
@@ -7426,6 +7445,33 @@ mod imp {
             )),
             made => made,
         }
+    }
+
+    /// The shared contact-piece skin for the whole-height bounded turn, and the curves each of its
+    /// faces is skinned from as [`lofted`] gives them: by their columns, on every piece. SMLib's own
+    /// check accepts it, as [`lofted`]'s sheet.
+    pub(super) fn lofted_contacts(
+        stations: &crate::loft_rails::RailedRows,
+        leaves: [solidcore_ops::sweep::LoftLeave; 2],
+        homogeneous_spacing: bool,
+    ) -> Result<(Brep, Option<Vec<Vec<usize>>>)> {
+        let rows: Vec<Vec<_>> = stations.curves.iter().map(|row| row.iter().map(crate::loft_rails::loft_curve).collect()).collect();
+        let how =
+            solidcore_ops::sweep::railed::RailLoft { cap: false, homogeneous_spacing, ..solidcore_ops::sweep::railed::RailLoft::relative(1e-4) };
+        let ops = |e| crate::body::ops_failure("surface loft", e);
+        let (skin, columns) =
+            crate::watch::under_stop(|| solidcore_ops::sweep::railed::skin_rail_stations(&rows, &stations.contacts, &how, leaves)).map_err(ops)?;
+        let (record, _) = skin.to_record().map_err(ops)?;
+        Ok((sound_sheet(record)?, columns))
+    }
+
+    /// The record `r` of a surface loft's sheet, refused where SMLib's own check finds it unsound.
+    fn sound_sheet(r: Brep) -> Result<Brep> {
+        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
+        if !check.is_valid() {
+            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
+        }
+        Ok(r)
     }
 
     /// Whether every strip of the sheet [`lofted`] skins through its rows `sections` has no area
@@ -7452,11 +7498,7 @@ mod imp {
         let (body, sources) = crate::watch::under_stop(|| solidcore_ops::sweep::loft_sheet_leaving(&curves, degree, leaves, homogeneous_spacing))
             .map_err(|e| crate::loft_shape::leave_refused(&e, reversed).unwrap_or_else(|| ops(e)))?;
         let (r, _) = body.to_record().map_err(ops)?;
-        let check = SmBrep::from_record(&r, true).and_then(|b| b.check(CheckLevel::All)).map_err(sm("surface loft"))?;
-        if !check.is_valid() {
-            return Err(failed(format!("SMLib surface loft: SMLib's check refuses the result: {check}")));
-        }
-        Ok((r, sources))
+        Ok((sound_sheet(r)?, sources))
     }
 }
 
