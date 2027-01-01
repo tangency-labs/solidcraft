@@ -32,11 +32,63 @@ pub struct SheetImage {
     rgba: Vec<u8>,
 }
 
-/// Which texels along one side a pixel of the grid covers: the first, then how much of each, in
-/// texels. Empty when it covers none.
+/// The texels a pixel covers on one axis. Only the two ends can have fractional weights.
+/// Sum in texel order once per span: using just the difference of the ends can change alpha rounding.
 struct Span {
-    first: usize,
-    weights: Vec<f64>,
+    texels: std::ops::Range<usize>,
+    head: f64,
+    tail: f64,
+    total: f64,
+}
+
+impl Span {
+    fn weights(&self) -> impl Iterator<Item = f64> {
+        self.texels.clone().map(|i| {
+            if i == self.texels.start {
+                self.head
+            } else if i + 1 == self.texels.end {
+                self.tail
+            } else {
+                1.0
+            }
+        })
+    }
+}
+
+// One shared set of transfer values, independent of the image and its placement.
+struct Colours {
+    linear: [f64; 256],
+    alpha: [f64; 256],
+    codes: [u8; STEPS],
+    edges: [f64; 256],
+}
+
+// One bin is narrower than even the closest two sRGB half-code boundaries
+// (1 / (255 * 12.92) in the linear segment). Include a guard on both sides.
+const STEPS: usize = 4096;
+const GUARD: f64 = 1e-9;
+static COLOURS: std::sync::LazyLock<Colours> = std::sync::LazyLock::new(|| {
+    let edges = std::array::from_fn(|i| if i == 255 { 2.0 } else { solidcraft_color::srgb::decode((i as f64 + 0.5) / 255.0) });
+    let mut code = 0u8;
+    let codes = std::array::from_fn(|i| {
+        let low = i as f64 / STEPS as f64;
+        if edges[usize::from(code)] + GUARD < low {
+            code = code.saturating_add(1);
+        }
+        code
+    });
+    Colours { linear: std::array::from_fn(|i| decode8(i as u8)), alpha: std::array::from_fn(|i| i as f64 / 255.0), codes, edges }
+});
+
+impl Colours {
+    // Each bin has at most one boundary to check. The original transfer function
+    // decides ties and near ties, including those close to the bin's left edge.
+    fn encode(&self, value: f64) -> u8 {
+        let i = usize::from((value * STEPS as f64) as u16);
+        let Some(&code) = self.codes.get(i) else { return encode8(value) };
+        let edge = self.edges[usize::from(code)];
+        if (value - edge).abs() <= GUARD { encode8(value) } else { code.saturating_add(u8::from(value > edge)) }
+    }
 }
 
 impl SheetImage {
@@ -86,45 +138,164 @@ impl SheetImage {
                 span(a - rect.min.x, b - rect.min.x, size.x, self.width)
             })
             .collect();
-        // Rows run top-down in both the grid and the image.
-        let rows: Vec<Span> = (window.y0..window.y1)
-            .map(|r| {
-                let (low, high) = grid.row(r);
-                span(rect.max.y - high, rect.max.y - low, size.y, self.height)
-            })
-            .collect();
-        let linear: Vec<f64> = (0..=255).map(decode8).collect();
-        let mut out = Vec::with_capacity(columns.len() * rows.len() * 4);
-        for row in &rows {
-            for column in &columns {
-                out.extend(self.average(column, row, &linear));
+        let mut out = Vec::with_capacity(columns.len() * (window.y1 - window.y0) as usize * 4);
+        // Rows run top-down in both the grid and the image. Keep only this row's span.
+        // Short mixed footprints can be accumulated directly in one pass.
+        let small = columns.iter().all(|c| matches!(c.texels.len(), 2..=4));
+        let mut previous: Option<Span> = None;
+        let row_bytes = columns.len() * 4;
+        // Do not scan an entire off-screen row for a small crop.
+        let full_width = columns.first().is_some_and(|c| c.texels.start == 0 && c.total > 0.0)
+            && columns.last().is_some_and(|c| c.texels.end == self.width as usize);
+        for r in window.y0..window.y1 {
+            let (low, high) = grid.row(r);
+            let row = span(rect.max.y - high, rect.max.y - low, size.y, self.height);
+            // Repeated source strips (e.g. hatching) need filtering only once. The
+            // horizontal map is fixed within this call. Compare the vertical weights
+            // and every source byte, including the final fractional row.
+            let repeated = previous.as_ref().is_some_and(|last| full_width && self.same_strip(last, &row));
+
+            if repeated {
+                out.extend_from_within(out.len() - row_bytes..);
+            } else if small && matches!(row.texels.len(), 2..=4) && self.varied(&columns, &row) {
+                self.filter_strip(&columns, &row, &mut out);
+            } else {
+                for column in &columns {
+                    out.extend_from_slice(&self.average(column, &row));
+                }
             }
+            previous = Some(row);
         }
         Ok(out)
     }
 
+    fn varied(&self, columns: &[Span], row: &Span) -> bool {
+        let pixels = self.rgba.as_chunks::<4>().0;
+        let start = row.texels.start * self.width as usize;
+        // A short probe decides only which implementation to run. A flat or
+        // sparsely inked strip can still benefit from the solid-colour shortcut.
+        let mut changes = 0;
+        let mut count = 0;
+        for column in columns.iter().step_by(columns.len().div_ceil(32).max(1)) {
+            let key = start + column.texels.start;
+            count += 1;
+            if let Some([left, right]) = pixels.get(key..key + 2) {
+                changes += usize::from(left != right && (left[3] != 0 || right[3] != 0));
+            }
+        }
+        changes > count / 2
+    }
+
+    /// Avoid testing an entire mixed footprint for a constant colour and then
+    /// reading it again. Only the end weights can differ from one. Process each
+    /// source row in the original order, including the alpha multiplication before
+    /// the area weight. A different grouping could round the alpha differently.
+    fn filter_strip(&self, columns: &[Span], row: &Span, out: &mut Vec<u8>) {
+        let colours = &*COLOURS;
+        let pixels = self.rgba.as_chunks::<4>().0;
+        let width = self.width as usize;
+        let start = row.texels.start * width;
+        let strip = pixels.get(start..row.texels.end * width).unwrap_or_default();
+        for col in columns {
+            let mut sum = [0.0; 4];
+            let mut add = |[r, g, b, a]: [u8; 4], w: f64| {
+                let alpha = colours.alpha[usize::from(a)];
+                let linear = |c: u8| colours.linear[usize::from(c)] * alpha;
+                let channels = [linear(r), linear(g), linear(b), alpha];
+                for i in 0..4 {
+                    sum[i] += channels[i] * w;
+                }
+            };
+            for (line, wy) in strip.chunks_exact(width).zip(row.weights()) {
+                match line.get(col.texels.clone()).unwrap_or_default() {
+                    [a, b] => {
+                        add(*a, col.head * wy);
+                        add(*b, col.tail * wy);
+                    }
+                    [a, b, c] => {
+                        add(*a, col.head * wy);
+                        add(*b, wy);
+                        add(*c, col.tail * wy);
+                    }
+                    [a, b, c, d] => {
+                        add(*a, col.head * wy);
+                        add(*b, wy);
+                        add(*c, wy);
+                        add(*d, col.tail * wy);
+                    }
+                    other => {
+                        for (&pixel, wx) in other.iter().zip(col.weights()) {
+                            add(pixel, wx * wy);
+                        }
+                    }
+                }
+            }
+            let total = col.total * row.total;
+            let colour = |s: f64| colours.encode(s / sum[3]);
+            let result =
+                if sum[3] <= 0.0 { [0; 4] } else { [colour(sum[0]), colour(sum[1]), colour(sum[2]), (sum[3] / total * 255.0).round() as u8] };
+            out.extend_from_slice(&result);
+        }
+    }
+
+    fn same_strip(&self, a: &Span, b: &Span) -> bool {
+        if a.texels.len() != b.texels.len() || a.head != b.head || a.tail != b.tail {
+            return false;
+        }
+        let stride = self.width as usize * 4;
+        let strip = |s: &Span| self.rgba.get(s.texels.start * stride..s.texels.end * stride);
+        strip(a).is_some_and(|bytes| Some(bytes) == strip(b))
+    }
+
     /// The premultiplied, linear-light average of the texels `column` and `row` cover.
-    fn average(&self, column: &Span, row: &Span, linear: &[f64]) -> [u8; 4] {
-        let total = column.weights.iter().sum::<f64>() * row.weights.iter().sum::<f64>();
+    fn average(&self, column: &Span, row: &Span) -> [u8; 4] {
+        let total = column.total * row.total;
         if total <= 0.0 {
             return [0; 4];
         }
-        let mut sum = [0.0; 4];
-        for (y, wy) in (row.first..).zip(&row.weights) {
-            for (x, wx) in (column.first..).zip(&column.weights) {
-                let at = (y * self.width as usize + x) * 4;
-                let Some(&[r, g, b, a]) = self.rgba.get(at..at + 4) else { continue };
-                let (alpha, w) = (f64::from(a) / 255.0, wx * wy);
-                for (s, c) in sum.iter_mut().zip([r, g, b]) {
-                    *s += linear.get(usize::from(c)).copied().unwrap_or(0.0) * alpha * w;
+        let pixels = self.rgba.as_chunks::<4>().0;
+        let strip = |y: usize| {
+            let start = y * self.width as usize;
+            pixels.get(start + column.texels.start..start + column.texels.end).unwrap_or_default()
+        };
+        // Flat areas of a drawing need no colour conversion. Check every covered texel,
+        // including both fractional edges. Invisible paint contributes no hidden RGB.
+        if let Some(&first) = strip(row.texels.start).first() {
+            if first[3] == 0 {
+                if row.texels.clone().all(|y| strip(y).iter().all(|p| p[3] == 0)) {
+                    return [0; 4];
                 }
-                sum[3] += alpha * w;
+            } else if row.texels.clone().all(|y| strip(y).iter().all(|p| *p == first)) {
+                return first;
+            }
+        }
+        let colours = &*COLOURS;
+        let mut sum = [0.0; 4];
+        for (y, wy) in row.texels.clone().zip(row.weights()) {
+            for (&[r, g, b, a], wx) in strip(y).iter().zip(column.weights()) {
+                if a == 0 {
+                    continue;
+                }
+                let w = wx * wy;
+                // Paper white contributes precisely the coverage to all four sums.
+                if [r, g, b, a] == [255; 4] {
+                    for s in &mut sum {
+                        *s += w;
+                    }
+                    continue;
+                }
+                let alpha = colours.alpha[usize::from(a)];
+                // Keep the original order of both the products and the additions.
+                let [red, green, blue] = [r, g, b].map(|c| colours.linear[usize::from(c)]);
+                for (s, channel) in sum.iter_mut().zip([red, green, blue, 1.0]) {
+                    *s += channel * alpha * w;
+                }
             }
         }
         if sum[3] <= 0.0 {
             return [0; 4];
         }
-        let colour = |s: f64| encode8(s / sum[3]);
+        let colour = |s: f64| colours.encode(s / sum[3]);
         [colour(sum[0]), colour(sum[1]), colour(sum[2]), (sum[3] / total * 255.0).round() as u8]
     }
 }
@@ -135,9 +306,12 @@ fn span(a: f64, b: f64, side: f64, texels: u32) -> Span {
     let n = f64::from(texels);
     let (a, b) = ((a / side * n).clamp(0.0, n), (b / side * n).clamp(0.0, n));
     if b - a <= 1e-9 {
-        return Span { first: 0, weights: Vec::new() };
+        return Span { texels: 0..0, head: 0.0, tail: 0.0, total: 0.0 };
     }
-    let (first, last) = (a.floor() as usize, b.ceil() as usize);
-    let weights = (first..last).map(|t| b.min(t as f64 + 1.0) - a.max(t as f64)).collect();
-    Span { first, weights }
+    let (first, end) = (a.floor() as usize, b.ceil() as usize);
+    let head = b.min(first as f64 + 1.0) - a;
+    let tail = b - (end as f64 - 1.0);
+    let mut span = Span { texels: first..end, head, tail, total: 0.0 };
+    span.total = span.weights().sum();
+    span
 }
