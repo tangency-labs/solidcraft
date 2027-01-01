@@ -6,6 +6,8 @@
 //! All fitting, residual, projection, orthonormal frame, and rigid matrix math lives in
 //! `solidcraft_feature_mesh_fit::scan_frame` and is invoked through `solidcraft_feature_mesh_fit::ops::scan_align`.
 
+use std::collections::HashMap;
+
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::joints::AxisRef;
@@ -14,6 +16,7 @@ use solidcraft_feature_mesh_fit::ops::scan_align::{DEFAULT_TOL, DirectionInput, 
 use solidcraft_geom::PlaneGeom;
 
 use super::CommandSpec;
+use super::point_cloud_deviation::{Samples, shown_points};
 use crate::params::{bad, direction3, vec3};
 use crate::schema::scan_align::{ScanAlignParams, ScanAlignResult, ScanFrameInfo, ScanOriginInfo, ScanPlaneFitInfo};
 use crate::schema::{TypedContract, output_schema_for};
@@ -40,9 +43,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
      origin: [x,y,z] | \"origin\" | {points: [[x,y,z], ...]} (the average of the points; points spread evenly round a hole or ring give its middle) (projected onto primary plane); \
      target?: \"world\" (default) | XY|XZ|YZ | construction plane name | {origin, x_axis, z_axis}; \
      flip_normal?: bool; flip_direction?: bool; tolerance?: mm (default 1e-6); \
+     shown_only?: bool (cloud only, default false: points in plane and origin that the cloud's filters or visibility hide are left out); \
      preview?: bool (compute fit residuals and transform without modifying the document); \
      capture?: bool (occurrences, default true); move_grounded?: bool (occurrences, default false) \
-     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, world_transform, world_matrix, determinant, orthogonality_error",
+     → preview, target_kind, moved_names, plane (rms_residual_mm, max_abs_residual_mm, is_planar), origin (raw_origin, projected_origin, off_plane_distance_mm), source_frame, target_frame, world_transform, world_matrix, determinant, orthogonality_error, left_out?, left_out_by? (with shown_only)",
 )];
 
 fn opt_bool(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
@@ -267,7 +271,7 @@ fn matrix_rows_4x4(m: &Mat) -> Vec<f64> {
 /// occurrence id of another target path (for example `[A]` and `[B, c]` where `A` and `B` share a
 /// component defining child `c`). Updating both `A` and `c` would double-transform `A`'s copy of `c`.
 fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec<u64>], cmd: &str) -> Result<()> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
     let terminals: Vec<u64> = paths.iter().filter_map(|p| p.last().copied()).collect();
     // An overlap needs two terminals; skip the index for a single target.
     if terminals.len() < 2 {
@@ -317,8 +321,89 @@ fn reject_shared_definition_overlap(doc: &solidcraft_doc::Document, paths: &[Vec
     Ok(())
 }
 
+/// What `shown_only` left out of a call: its parameters without the points the view hides, how many
+/// those were, and the properties of the filters that hide them.
+struct Shown {
+    params: Value,
+    left_out: usize,
+    left_out_by: Vec<String>,
+}
+
+/// With `shown_only`, the call without the points of its cloud that the view hides (stray points
+/// behind a filter). A given point is one of the cloud's when it has its coordinates; any other
+/// point stays. A single point the frame needs (an end of the direction, the origin) cannot be left
+/// out, so a hidden one is refused. The word `"origin"` names the design's origin, not a point of
+/// the cloud, so it is never left out; `[0, 0, 0]` may be a pick and is looked up as any point is.
+fn without_hidden(s: &Session, p: &Value, cmd: &str) -> Result<Option<Shown>> {
+    if !opt_bool(p, "shown_only", false, cmd)? {
+        return Ok(None);
+    }
+    if p.get("cloud").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "`shown_only` needs a point cloud"));
+    }
+    let cloud = s.doc.point_clouds.get(super::point_cloud::find(s, p, cmd)?).ok_or_else(|| bad(cmd, "no point cloud"))?;
+    let count = cloud.len();
+    let (eligible, selected, left_out_by) = shown_points(s, &Samples::Cloud(cloud), count, true, cmd)?;
+    let mut shown = Shown { params: p.clone(), left_out: 0, left_out_by };
+    if eligible == count {
+        return Ok(Some(shown));
+    }
+    let key = |q: Vec3| [q.x + 0.0, q.y + 0.0, q.z + 0.0].map(f64::to_bits);
+    let given = |v: &Value| vec3(v).map(key);
+    const LISTS: [&str; 2] = ["/plane/points", "/origin/points"];
+    const SINGLE: [&str; 3] = ["/direction/from", "/direction/to", "/origin"];
+    let lists = LISTS.iter().filter_map(|at| p.pointer(at)?.as_array()).flatten();
+    // Of the given points, those that are points of the cloud, and whether the view shows one there.
+    let mut of_cloud: HashMap<[u64; 3], Option<bool>> =
+        lists.chain(SINGLE.iter().filter_map(|at| p.pointer(at))).filter_map(given).map(|k| (k, None)).collect();
+    let watch = solidcraft_kernel::watch::current();
+    for i in 0..count {
+        if i % 4096 == 0 && watch.as_ref().is_some_and(|w| w.cancelled()) {
+            return Err(EngineError::Cancelled(cmd.into()));
+        }
+        if let Some(seen) = cloud.world_point(i).and_then(|q| of_cloud.get_mut(&key(q))) {
+            let drawn = selected.get(i / 64).is_some_and(|bits| bits >> (i % 64) & 1 == 1);
+            *seen = Some(drawn || *seen == Some(true));
+        }
+    }
+    let hidden = |v: &Value| given(v).and_then(|k| of_cloud.get(&k).copied().flatten()) == Some(false);
+    for at in SINGLE {
+        if p.pointer(at).is_some_and(hidden) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` is a hidden point of the cloud: pick a shown one, or leave `shown_only` off",
+                    at.trim_start_matches('/').replace('/', ".")
+                ),
+            ));
+        }
+    }
+    for (at, least) in LISTS.into_iter().zip([3, 1]) {
+        let Some(points) = shown.params.pointer_mut(at).and_then(Value::as_array_mut) else { continue };
+        let before = points.len();
+        points.retain(|v| !hidden(v));
+        let left_out = before - points.len();
+        if left_out > 0 && points.len() < least {
+            let name = at.trim_start_matches('/').replace('/', ".");
+            return Err(bad(cmd, format!("only {} of the {before} points in `{name}` are shown, and it needs {least}", points.len())));
+        }
+        shown.left_out += left_out;
+    }
+    Ok(Some(shown))
+}
+
 fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<(AlignPlan, ScanAlignResult)> {
     let cmd = "scan.align";
+    let shown = without_hidden(s, p, cmd)?;
+    let p = shown.as_ref().map_or(p, |shown| &shown.params);
+    let (plan, mut result) = plan_given(s, p, preview_override, cmd)?;
+    if let Some(shown) = shown {
+        (result.left_out, result.left_out_by) = (Some(shown.left_out), Some(shown.left_out_by));
+    }
+    Ok((plan, result))
+}
+
+fn plan_given(s: &Session, p: &Value, preview_override: Option<bool>, cmd: &str) -> Result<(AlignPlan, ScanAlignResult)> {
     let has_cloud = p.get("cloud").is_some_and(|v| !v.is_null());
     let has_occ = ["occurrence", "occurrences", "path", "paths"].into_iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()));
     if has_cloud && has_occ {
@@ -400,6 +485,8 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
             composed_matrix: Some(composed_rows),
             determinant: sol.determinant,
             orthogonality_error: sol.orthogonality_error,
+            left_out: None,
+            left_out_by: None,
             param_warnings: Vec::new(),
         };
         return Ok((AlignPlan::Cloud { idx, composed }, result));
@@ -480,6 +567,8 @@ fn plan_align(s: &Session, p: &Value, preview_override: Option<bool>) -> Result<
         composed_matrix: None,
         determinant: sol.determinant,
         orthogonality_error: sol.orthogonality_error,
+        left_out: None,
+        left_out_by: None,
         param_warnings: Vec::new(),
     };
     Ok((AlignPlan::Occurrences { updates, capture, world_move }, result))
@@ -590,6 +679,71 @@ mod tests {
             max_points: None,
         });
         id
+    }
+
+    #[test]
+    fn shown_only_keeps_a_stray_point_behind_a_filter_out_of_the_plane_and_the_origin() {
+        let mut s = Session::default();
+        // Four corners of a 30 × 20 mm face, the middle of an edge, and a reflection 9 mm over it.
+        let at = [[0., 0., 0.], [30., 0., 0.], [30., 20., 0.], [0., 20., 0.], [15., 0., 0.], [15., 10., 9.]];
+        let id = add_synthetic_cloud(&mut s, &at.map(|[x, y, z]| Vec3::new(x, y, z)));
+        let params = |shown_only: Value| {
+            json!({"cloud": id, "plane": {"points": at}, "direction": {"from": at[0], "to": at[1]},
+                "origin": {"points": [at[4], at[5]]}, "preview": true, "shown_only": shown_only})
+        };
+        let filter = |s: &mut Session, z: f64| {
+            run(s, "pointcloud.edit", json!({"cloud": id, "filters": [{"property": "z", "range": [0, z]}]}));
+        };
+        filter(&mut s, 1.0);
+        // As before unless it is asked for: the hidden point is one of the six, and nothing is said.
+        for given in [Value::Null, json!(false)] {
+            let r = run(&mut s, "scan.align", params(given));
+            assert_eq!(r["plane"]["sample_count"], 6);
+            assert!(r["plane"]["rms_residual_mm"].as_f64().unwrap() > 1.0 && r.get("left_out").is_none() && r.get("left_out_by").is_none(), "{r}");
+        }
+        let r = run(&mut s, "scan.align", params(json!(true)));
+        assert_eq!((&r["left_out"], &r["left_out_by"]), (&json!(2), &json!(["z"])), "{r}");
+        assert_eq!((&r["plane"]["sample_count"], &r["plane"]["is_planar"]), (&json!(5), &json!(true)));
+        assert_eq!(r["origin"]["raw_origin"], json!([15.0, 0.0, 0.0]));
+        // A point that is not the cloud's stays, and a wide filter leaves nothing out.
+        let mut other = params(json!(true));
+        other["plane"]["points"][5] = json!([15.0, 10.0, 8.5]);
+        let r = run(&mut s, "scan.align", other);
+        assert_eq!((&r["left_out"], &r["plane"]["sample_count"]), (&json!(1), &json!(6)));
+        filter(&mut s, 10.0);
+        let r = run(&mut s, "scan.align", params(json!(true)));
+        assert_eq!((&r["left_out"], &r["plane"]["sample_count"]), (&json!(0), &json!(6)));
+
+        // A hidden point the frame cannot do without is refused.
+        filter(&mut s, 1.0);
+        let refused = |s: &mut Session, change: fn(&mut Value)| {
+            let mut p = params(json!(true));
+            change(&mut p);
+            s.execute("scan.align", &p).unwrap_err().to_string()
+        };
+        assert!(refused(&mut s, |p| p["origin"] = json!([15.0, 10.0, 9.0])).contains("`origin` is a hidden point"));
+        assert!(refused(&mut s, |p| p["direction"]["to"] = json!([15.0, 10.0, 9.0])).contains("`direction.to` is a hidden point"));
+        assert!(refused(&mut s, |p| p["shown_only"] = json!("yes")).contains("boolean"));
+        assert!(refused(&mut s, |p| p["cloud"] = Value::Null).contains("needs a point cloud"));
+        run(&mut s, "pointcloud.edit", json!({"cloud": id, "visible": false}));
+        assert!(refused(&mut s, |_| ()).contains("hidden point"));
+        assert!(refused(&mut s, |p| p["direction"] = json!("X")).contains("only 0 of the 6 points in `plane.points` are shown"));
+    }
+
+    /// A pick arrives as its coordinates, so a hidden point at the design's origin is refused there
+    /// too; the word names the design's origin, whatever the cloud has in that place.
+    #[test]
+    fn shown_only_takes_the_designs_origin_by_name_and_refuses_a_hidden_pick_there() {
+        let mut s = Session::default();
+        let at = [[0., 0., 0.], [30., 0., 5.], [30., 20., 5.], [0., 20., 5.]];
+        let id = add_synthetic_cloud(&mut s, &at.map(|[x, y, z]| Vec3::new(x, y, z)));
+        run(&mut s, "pointcloud.edit", json!({"cloud": id, "filters": [{"property": "z", "range": [1, 9]}]}));
+        let ask = |origin: Value| json!({"cloud": id, "plane": {"points": &at[1..]}, "direction": {"from": at[3], "to": at[2]}, "origin": origin, "preview": true, "shown_only": true});
+        for named in [json!("origin"), json!({"points": ["origin"]})] {
+            let r = run(&mut s, "scan.align", ask(named));
+            assert_eq!((&r["origin"]["raw_origin"], &r["left_out"]), (&json!([0.0, 0.0, 0.0]), &json!(0)));
+        }
+        assert!(s.execute("scan.align", &ask(json!([0, 0, 0]))).unwrap_err().to_string().contains("`origin` is a hidden point"));
     }
 
     #[test]

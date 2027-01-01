@@ -678,7 +678,7 @@ pub(crate) fn read_e57_cloud(bytes: &[u8], max_points: usize) -> Result<PlyCloud
     }
     if intensity {
         let integer = scans.iter().zip(&roles).all(|(s, r)| r.intensity.and_then(|i| s.fields.get(i)).is_some_and(Field::integer));
-        let column = Column { name: "intensity".into(), on: On::Point, integer, values: Floats(intensities.into()) };
+        let column = Column { name: "intensity".into(), on: On::Point, integer, neighbours: None, values: Floats(intensities.into()) };
         out.complex = Complex { columns: vec![column], ..Complex::default() };
     }
     Ok(out)

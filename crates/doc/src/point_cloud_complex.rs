@@ -52,6 +52,10 @@ pub struct Column {
     /// Whole numbers (labels, counts): coloured by a palette rather than a ramp.
     #[serde(default)]
     pub integer: bool,
+    /// Worked out from the points by `pointcloud.spacing`, over this many nearest neighbours of
+    /// each, and worked out again when the file is read again. None for a property of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbours: Option<u32>,
     pub values: Floats,
 }
 
@@ -321,8 +325,8 @@ mod tests {
             segments: Indices(vec![0, 1, 1, 2].into()),
             triangles: Indices(vec![0, 1, 2].into()),
             columns: vec![
-                Column { name: "t".into(), on: On::Point, integer: false, values: Floats(vec![0.0, 0.5, 1.0].into()) },
-                Column { name: "role".into(), on: On::Segment, integer: true, values: Floats(vec![0.0, 4.0].into()) },
+                Column { name: "t".into(), on: On::Point, integer: false, neighbours: None, values: Floats(vec![0.0, 0.5, 1.0].into()) },
+                Column { name: "role".into(), on: On::Segment, integer: true, neighbours: None, values: Floats(vec![0.0, 4.0].into()) },
             ],
             names: Vec::new(),
         };

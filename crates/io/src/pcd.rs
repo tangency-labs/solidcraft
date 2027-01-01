@@ -466,7 +466,7 @@ fn read_pcd_cloud_limited(bytes: &[u8], max_points: usize, limit: u64) -> Result
     let columns = others
         .iter()
         .zip(columns)
-        .map(|(f, values)| Column { name: f.name.clone(), on: On::Point, integer: f.num.integer(), values: Floats(values.into()) })
+        .map(|(f, values)| Column { name: f.name.clone(), on: On::Point, integer: f.num.integer(), neighbours: None, values: Floats(values.into()) })
         .collect();
     out.complex = Complex { columns, ..Complex::default() };
     Ok(out)

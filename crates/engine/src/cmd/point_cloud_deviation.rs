@@ -79,7 +79,7 @@ fn flag(cmd: &str, p: &Value, key: &str) -> Result<Option<bool>> {
 
 /// Borrow the mesh body's own vertices, so shared corners count once and the result's indices
 /// address the placed mesh directly. No display tessellation or temporary cloud is involved.
-enum Samples<'a> {
+pub(super) enum Samples<'a> {
     Cloud(&'a solidcraft_doc::point_cloud::PointCloud),
     Mesh { name: &'a str, vertices: &'a [Vec3] },
 }
@@ -172,7 +172,7 @@ enum Outcome {
 }
 
 /// How many rows qualify, their bit mask if filtered, and what filters were applied.
-fn shown_points(s: &Session, samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str) -> Result<(usize, Vec<u64>, Vec<String>)> {
+pub(super) fn shown_points(s: &Session, samples: &Samples<'_>, count: usize, shown_only: bool, cmd: &str) -> Result<(usize, Vec<u64>, Vec<String>)> {
     let mut left_out_by = Vec::new();
     let mut eligible = count;
     let mut selected = Vec::new();
@@ -730,6 +730,14 @@ mod tests {
         assert_eq!(shown["left_out"], 6);
         assert_eq!(shown["measured"], 3202);
         assert!(close(f(&shown, "rms_mm"), 0.0));
+        // The same by how far the points lie from their neighbours (#39298).
+        let found = s.execute("pointcloud.spacing", &json!({"cloud":"scan"})).unwrap();
+        let filter = json!([{"property":"Spacing","range":[0,found["suggested_limit_mm"]]}]);
+        s.execute("pointcloud.edit", &json!({"cloud":"scan","filters":filter})).unwrap();
+        let shown = s.execute(cmd, &json!({"cloud":"scan","body":"Box","shown_only":true})).unwrap();
+        assert_eq!((&shown["left_out"], &shown["left_out_by"]), (&json!(6), &json!(["Spacing"])));
+        assert!(close(f(&shown, "rms_mm"), 0.0) && close(f(&shown, "max_abs_mm"), 0.0));
+        assert_eq!(s.execute(cmd, &json!({"cloud":"scan","body":"Box"})).unwrap()["rms_mm"], all["rms_mm"]);
     }
 
     #[test]

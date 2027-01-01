@@ -7,7 +7,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_doc::ids::ObjectId;
-use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE};
+use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, NEIGHBOURS, POINT_SIZE};
 
 use super::check::whole;
 use super::component::{MatrixParam, MatrixTolerance, refusal};
@@ -364,7 +364,8 @@ impl JsonSchema for CloudFilters {
 
 /// Read a point cloud's file again from where it was inserted. The points, colours, segments,
 /// triangles and properties are replaced; the name, placement, units, point size and colouring
-/// are kept, and so are the filters on properties the file still has. The file is read under the
+/// are kept, and so are the filters on properties the file still has. The property `Spacing` of
+/// `pointcloud.spacing` is worked out again and its filter keeps its limit. The file is read under the
 /// limit the cloud was inserted with, so a file that grew is thinned only past that limit.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -387,6 +388,79 @@ pub struct PointCloudReloadResult {
     pub triangles: usize,
     /// What could not be read from the file, or was thinned out of it.
     pub warnings: Vec<String>,
+}
+
+/// Work out how far each point of a cloud lies from its nearest neighbours, to find stray points: a
+/// reflection of the scanner, dust or the table around the scanned part. The cloud gets a new
+/// property (the mean distance of a point to its nearest neighbours, in mm), and is coloured by it.
+/// `property` in the result is its name: `Spacing`, or `Spacing (2)` where the file has a `Spacing`.
+/// Nothing is hidden or deleted: to hide the stray points, give `pointcloud.edit` a filter on that
+/// `property` from 0 to `suggested_limit_mm`; removing the filter shows them again.
+/// `pointcloud.deviation` and `scan.align` leave the hidden points out with `shown_only`.
+///
+/// Many stray points close together are not found (hide those by `x`, `y` or `z`), nor are ones
+/// very close to the surface. An area scanned more coarsely than the rest looks like stray points.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct PointCloudSpacingParams {
+    /// The point cloud, by id or name.
+    pub cloud: IdOrName,
+    /// How many nearest neighbours of each point the distance is averaged over. Default: 8.
+    #[serde(default)]
+    pub neighbours: Option<CloudNeighbours>,
+}
+
+/// How many nearest neighbours a point's spacing is taken over.
+#[derive(Clone, Copy, Debug)]
+pub struct CloudNeighbours(pub u32);
+
+impl<'de> Deserialize<'de> for CloudNeighbours {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (least, most) = (NEIGHBOURS.start(), NEIGHBOURS.end());
+        match Value::deserialize(d)?.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| NEIGHBOURS.contains(n)) {
+            Some(n) => Ok(CloudNeighbours(n)),
+            None => Err(D::Error::custom(format!("must be a whole number from {least} to {most}"))),
+        }
+    }
+}
+
+impl JsonSchema for CloudNeighbours {
+    fn schema_name() -> Cow<'static, str> {
+        "CloudNeighbours".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({ "type": "integer", "minimum": NEIGHBOURS.start(), "maximum": NEIGHBOURS.end() })
+    }
+}
+
+/// What `pointcloud.spacing` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PointCloudSpacingResult {
+    /// The cloud's id.
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
+    /// The name of the new property: `Spacing`, or `Spacing (2)` where the file has a `Spacing`.
+    pub property: String,
+    /// How many neighbours it was taken over.
+    pub neighbours: u32,
+    /// The median spacing (mm).
+    pub median_mm: f64,
+    /// The spacing (mm) past which points stand apart from the scanned surface: in the middle, by
+    /// ratio, of the first gap above twice the median where the next spacing is at least 1.5 times
+    /// larger. Null when there is no such gap: nothing stands out.
+    pub suggested_limit_mm: Option<f64>,
+    /// How many points the cloud has.
+    pub points: usize,
+    /// How many of them lie above the suggested limit: what a filter there would hide. Null
+    /// without one.
+    pub above_limit: Option<usize>,
+    /// What to look at before hiding anything: nothing stands out, or the limit would hide more
+    /// than 5 % of the cloud.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
 }
 
 /// Delete a point cloud. Its file is left where it is; only the design forgets the cloud.

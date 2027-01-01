@@ -31,7 +31,7 @@ fn cloud(points: &[[f32; 3]], segments: &[u32], triangles: &[u32], columns: Vec<
 }
 
 fn column(name: &str, on: On, integer: bool, values: &[f32]) -> Column {
-    Column { name: name.into(), on, integer, values: Floats(values.to_vec().into()) }
+    Column { name: name.into(), on, integer, neighbours: None, values: Floats(values.to_vec().into()) }
 }
 
 fn range(property: &str, range: [f64; 2]) -> Filter {

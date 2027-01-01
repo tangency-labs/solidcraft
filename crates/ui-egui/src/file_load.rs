@@ -84,13 +84,23 @@ pub enum Kind {
     UpdateLinks,
     /// Read a point cloud's file again (`pointcloud.reload`, with the request's `cloud`).
     ReloadCloud,
+    /// Work out the spacing of a point cloud's points (`pointcloud.spacing`): it reads no file, but
+    /// takes seconds on a large scan, and lands on the design as a reload does.
+    CloudSpacing,
 }
+
+/// The progress stage of [`Kind::CloudSpacing`], as `pointcloud.spacing` reports it.
+const SPACING_STAGE: &str = "spacing";
 
 impl Kind {
     /// An export: it runs on a copy of the design, never adopts the worker's session, and once it has
     /// published its file it is finished, whatever a late Cancel says.
     fn exports(&self) -> bool {
         matches!(self, Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. })
+    }
+    /// Its command takes no `path`: it works on what the design has.
+    fn names_no_file(&self) -> bool {
+        matches!(self, Kind::ReloadCloud | Kind::CloudSpacing | Kind::UpdateLinks)
     }
 }
 
@@ -246,7 +256,7 @@ impl Request {
     }
     /// It reads files the active design already names, and changes that design in place.
     fn reads_again(&self) -> bool {
-        matches!(self.kind, Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration)
+        matches!(self.kind, Kind::UpdateLinks | Kind::ReloadCloud | Kind::CloudSpacing | Kind::ChangeConfiguration)
     }
     pub(crate) fn configuration_is_current(&self, app: &SolveApp) -> bool {
         self.configuration_document
@@ -302,6 +312,7 @@ impl Request {
             Kind::Export { command, .. } => (command, self.params()),
             Kind::UpdateLinks => ("component.update_links", Value::Object(self.options.clone())),
             Kind::ReloadCloud => ("pointcloud.reload", Value::Object(self.options.clone())),
+            Kind::CloudSpacing => ("pointcloud.spacing", Value::Object(self.options.clone())),
         }
     }
     fn answer(&self, r: Result<Value, String>) {
@@ -1220,7 +1231,7 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                 say_export(app, &request, &r, has_pmi);
                 r
             }
-            Kind::UpdateLinks | Kind::ReloadCloud | Kind::ChangeConfiguration => {
+            Kind::UpdateLinks | Kind::ReloadCloud | Kind::CloudSpacing | Kind::ChangeConfiguration => {
                 let (command, params) = request.command();
                 let result = solidcraft_engine::io::vfs::allowing_hosts(&allowed_hosts(request.host_sources()), || app.run(command, params));
                 if request.kind == Kind::ChangeConfiguration
@@ -1232,6 +1243,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
                     && let Ok(result) = &result
                 {
                     say_update_problems(app, result);
+                }
+                if request.kind == Kind::CloudSpacing
+                    && let Ok(result) = &result
+                {
+                    crate::browser::spacing_found(app, result, request.reply.is_none());
                 }
                 result
             }
@@ -1480,12 +1496,13 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         "drawing.export" => Kind::ExportSheet,
         "component.update_links" => Kind::UpdateLinks,
         "pointcloud.reload" => Kind::ReloadCloud,
+        "pointcloud.spacing" => Kind::CloudSpacing,
         _ => return Some(req),
     };
     let params = req.params.get("params");
     let path = match params.and_then(|p| p.get("path")).and_then(Value::as_str) {
         Some(path) => path,
-        None if kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks => "",
+        None if kind.exports() || kind.names_no_file() => "",
         None => return Some(req),
     };
     // This never reaches `control::handle`, so the request's own `param_check` is taken here. The
@@ -1517,7 +1534,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     // Everything but the path, as given: taking only `up` and `names` dropped an import's
     // `matrix` and `name`, so it landed at the origin with nothing said (#4676).
     let mut options = params.and_then(Value::as_object).cloned().unwrap_or_default();
-    if !(kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks) {
+    if !(kind.exports() || kind.names_no_file()) {
         options.remove("path");
         options.retain(|_, v| !v.is_null());
     }
@@ -3327,7 +3344,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     app.finish_command(id, &r);
                     crate::open_meshing::resume_if_cold(app, true);
                     // The reload is its own undo step: the open card folds only what comes after it.
-                    if request.kind == Kind::ReloadCloud
+                    if matches!(request.kind, Kind::ReloadCloud | Kind::CloudSpacing)
                         && let Some(panel) = app.tree.cloud_panel.as_mut()
                     {
                         panel.start = crate::undo_merge::GestureStart::of(&app.session.undo);
@@ -3344,6 +3361,10 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if request.kind == Kind::UpdateLinks {
                         if let Ok(result) = &r {
                             say_update_problems(app, result);
+                        }
+                    } else if request.kind == Kind::CloudSpacing {
+                        if let Ok(result) = &r {
+                            crate::browser::spacing_found(app, result, request.reply.is_none());
                         }
                     } else if let Some(f) = r.as_ref().ok().and_then(|v| v["failed"].as_array()).and_then(|f| f.first()) {
                         let (name, why) = (f["name"].as_str().unwrap_or_default(), f["error"].as_str().unwrap_or_default());
@@ -3737,7 +3758,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Some((name, i, n)) => tr!("file_load.link_item", name = &name, done = &(i + 1).min(n).to_string(), total = &n.to_string()),
             None => app.session.doc.name.clone(),
         },
-        Kind::ReloadCloud => app.session.doc.name.clone(),
+        Kind::ReloadCloud | Kind::CloudSpacing => app.session.doc.name.clone(),
         _ => std::path::Path::new(&r.request.path).file_name().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
     };
     let phase = r.phase.load(Ordering::Relaxed);
@@ -3798,6 +3819,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::UpdateLinks => "file_load.updating_links",
             Kind::ChangeConfiguration => "insert_design.changing_configuration",
             Kind::ReloadCloud => "file_load.reloading_cloud",
+            Kind::CloudSpacing => "file_load.finding_strays",
         })
     };
     let icon = match r.request.kind {
@@ -3807,6 +3829,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Kind::ExportDxf | Kind::ExportMesh | Kind::ExportSheet | Kind::Export { .. } => "export",
         Kind::UpdateLinks | Kind::ChangeConfiguration => "update",
         Kind::ReloadCloud => "import",
+        Kind::CloudSpacing => "inspect",
     };
     let (closed, action) = ui_kit::Window::new(card_id, icon, title)
         .cards(((cover.width() - 16.0) / solidcraft_theme::Tokens::get().form_card_width).clamp(0.5, 1.3))
@@ -3859,6 +3882,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         (_, work) if r.request.kind == Kind::ExportSheet => sheet_progress_text(work),
                         (_, Some(("mesh_export", done, total))) => {
                             tr!("file_load.converting", done = &(done + 1).min(total).to_string(), total = &total.to_string())
+                        }
+                        (0, work) if r.request.kind == Kind::CloudSpacing => {
+                            let percent = work.filter(|(stage, _, _)| *stage == SPACING_STAGE).map_or(0, |(_, d, t)| d * 100 / t.max(1));
+                            tr!("file_load.spacing_percent", percent = &percent.to_string()).to_string()
                         }
                         (_, Some(("reading", d, t))) => tr!("file_load.reading_percent", percent = &(d * 100 / t.max(1)).to_string()),
                         (_, Some((_, d, t))) => tr!("file_load.converting", done = &(d + 1).to_string(), total = &t.to_string()),

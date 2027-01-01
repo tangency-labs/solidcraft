@@ -435,6 +435,54 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Find Stray Points (#39298) runs beside the window with a card that says so: Cancel leaves the
+/// cloud as it was, and an agent's `pointcloud.spacing` goes the same way and gets the answer.
+#[test]
+fn finding_stray_points_runs_off_the_window_thread_and_cancels() {
+    let dir = scratch("stray-points");
+    let path = dir.join("scan.xyz");
+    let grid: String = (0..400).map(|i| format!("{} {} 0\n", i % 20, i / 20)).collect();
+    std::fs::write(&path, grid + "10 10 40\n").unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.file_operations_wait = true;
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
+    let design = h.app.session.doc.clone();
+    let until_idle = |h: &mut crate::scenario::Harness| {
+        let began = std::time::Instant::now();
+        while !h.app.file_load.idle() {
+            assert!(began.elapsed() < std::time::Duration::from_secs(120), "the search went on");
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(3);
+    };
+    let (started_tx, started) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    h.app.file_load.worker_gate = Some((started_tx, release_rx));
+    crate::browser::find_strays(&mut h.app, id);
+    h.frames(1);
+    let worker = started.recv_timeout(std::time::Duration::from_secs(60)).expect("the worker started");
+    assert_ne!(worker, std::thread::current().id());
+    h.frames(3);
+    assert!(h.widget("Finding stray points").is_some(), "the card says what runs");
+    assert!(h.widget("Comparing each point with its neighbors… 0%").is_some(), "it reads no file");
+    h.app.file_load.cancel();
+    drop(release);
+    until_idle(&mut h);
+    assert!(std::sync::Arc::ptr_eq(&h.app.session.doc, &design), "a cancelled search changes nothing");
+    assert!(h.app.tree.cloud_panel.is_none());
+
+    // An agent's call lands on the same design and answers with what it found; no card opens for it.
+    let (request, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": "pointcloud.spacing", "params": {"cloud": id}}));
+    assert!(crate::file_load::control(&mut h.app, request).is_none(), "it does not run on the window thread");
+    until_idle(&mut h);
+    let answer = reply.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!((&answer["ok"], &answer["result"]["above_limit"]), (&json!(true), &json!(1)), "{answer}");
+    assert!(h.app.session.doc.point_clouds[0].spacing().is_some() && h.app.tree.cloud_panel.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A request's own `param_check` (#9184) holds on a command the file loader runs, which never
 /// reaches `control::handle`: a word that is no level is refused, `strict` refuses a broken call
 /// before the file is read, `warn` reads it and says what it found, and every reply says the level.

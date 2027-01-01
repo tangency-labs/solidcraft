@@ -9,6 +9,7 @@ use solidcraft_doc::point_cloud::{
 };
 
 use super::CommandSpec;
+use super::point_cloud_spacing::spacings;
 use crate::params::{bad, bool_, str_};
 use crate::schema::point_cloud::{
     PointCloudDeleteParams, PointCloudDeleteResult, PointCloudEditParams, PointCloudEditResult, PointCloudFilter, PointCloudFilterKeeps,
@@ -40,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&RELOAD_CONTRACT)
         .output(output_schema_for::<PointCloudReloadResult>)
-        .params("cloud: id or name (its file is read again from where it was inserted; name, placement, units, up axis, colouring and the filters on properties it still has are kept; read under the limit it was inserted with, so a file that grew is thinned only past that limit) → cloud, points, segments, triangles, warnings"),
+        .params("cloud: id or name (its file is read again from where it was inserted; name, placement, units, up axis, colouring and the filters on properties it still has are kept, the property Spacing of pointcloud.spacing is worked out again and its filter keeps its limit; read under the limit it was inserted with, so a file that grew is thinned only past that limit) → cloud, points, segments, triangles, warnings"),
     CommandSpec::new("pointcloud.delete", "Delete Point Cloud", crate::checked!("pointcloud.delete", delete))
         .icon("delete")
         .contract(&DELETE_CONTRACT)
@@ -347,6 +348,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         if f != 1.0 {
             c.origin = c.origin * f;
             c.points = Points::new(c.points.values().iter().map(|v| (f64::from(*v) * f) as f32).collect());
+            c.scale_spacing(f);
         }
         c.units = unit.into();
     }
@@ -416,8 +418,19 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     c.points = Points::new(read.points.into());
     c.colors = Colors(read.colors.into());
     c.source_points = read.source_points;
+    let spacing = c.spacing().map(|(s, neighbours)| (s.name.clone(), neighbours));
     c.complex = read.complex;
     c.set_up(up);
+    // The spacing is not the file's: it is worked out again for the points as they are now. A
+    // cloud left with too few points for it loses it, as it does a property the file lost.
+    if let Some((name, neighbours)) = spacing {
+        if c.len() > neighbours as usize {
+            let values = spacings(&c.points, neighbours, cmd)?;
+            c.set_spacing(values, neighbours, Some(&name));
+        } else {
+            c.drop_spacing(&name);
+        }
+    }
     // What the file no longer has is no longer coloured or filtered by.
     let names: Vec<String> = c.property_names().map(str::to_string).collect();
     c.filters.retain(|f| names.contains(&f.property) && !picks_from_no_names(&c.complex, f));
@@ -1126,6 +1139,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A 1 mm grid of points on the faces of a 40 × 24 × 10 mm box (#39298).
+    fn plate() -> Vec<[f32; 3]> {
+        let mut points = Vec::new();
+        for (x, y, z) in (0..=40).flat_map(|x| (0..=24).flat_map(move |y| (0..=10).map(move |z| (x, y, z)))) {
+            if [0, 40].contains(&x) || [0, 24].contains(&y) || [0, 10].contains(&z) {
+                points.push([x as f32, y as f32, z as f32]);
+            }
+        }
+        points
+    }
+    const STRAYS: [[f32; 3]; 6] = [[20., 12., 36.], [-15., 12., 5.], [55., 10., 8.], [20., -12., 4.], [30., 40., 12.], [10., 5., -9.]];
+
+    #[test]
+    fn the_spacing_finds_the_six_strays_around_a_plate_and_a_reload_finds_them_again() {
+        let d = dir("spacing");
+        let mut points = plate();
+        points.extend(STRAYS);
+        let path = ply(&d, "plate6.ply", &points, false);
+        let mut s = Session::default();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+        let inserted = s.doc.point_clouds.clone();
+        let r = s.execute("pointcloud.spacing", &json!({"cloud": "plate6", "neighbours": 8})).unwrap();
+        assert_eq!((r["cloud"].as_u64(), r["property"].as_str(), r["neighbours"].as_u64()), (Some(id), Some("Spacing"), Some(8)));
+        assert_eq!((r["points"].as_u64(), r["above_limit"].as_u64(), r.get("warnings")), (Some(3208), Some(6), None), "{r}");
+        // Half of 1 mm and √2 mm; and between the plate's corners and the nearest stray.
+        let near = |key: &str, mm: f64| r[key].as_f64().is_some_and(|v| (v - mm).abs() < 1e-3);
+        assert!(near("median_mm", 1.2071) && near("suggested_limit_mm", 3.5700), "{r}");
+        let limit = r["suggested_limit_mm"].as_f64().unwrap();
+        // The cloud is coloured by it and hides nothing; one undo step takes it back.
+        let c = &s.doc.point_clouds[0];
+        assert_eq!((c.color_by, c.color_property.as_deref(), c.filters.len(), c.len()), (ColorBy::Property, Some("Spacing"), 0, 3208));
+        let listed = s.execute("pointcloud.list", &json!({})).unwrap();
+        assert!(listed["clouds"][0]["properties"].as_array().unwrap().iter().any(|p| p["name"] == "Spacing"), "{listed}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.point_clouds, inserted);
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("pointcloud.edit", &json!({"cloud": id, "filters": [{"property": "Spacing", "range": [0, limit]}]})).unwrap();
+        let hidden = |s: &Session| {
+            let c = &s.doc.point_clouds[0];
+            c.len() - c.shown_count(&c.filters)
+        };
+        assert_eq!(hidden(&s), 6);
+
+        // Saved and opened, the same six are hidden.
+        let file = d.join("plate.scdesign").to_string_lossy().to_string();
+        s.execute("file.save_as", &json!({"path": file})).unwrap();
+        let mut opened = Session::default();
+        opened.execute("doc.open", &json!({"path": file})).unwrap();
+        assert_eq!(opened.doc.point_clouds[0].spacing().map(|(c, n)| (c.name.as_str(), n)), Some(("Spacing", 8)));
+        assert_eq!((opened.doc.point_clouds[0].complex.clone(), hidden(&opened)), (s.doc.point_clouds[0].complex.clone(), 6));
+
+        // The file read again has two strays more: they are found, and the limit is the same.
+        points.extend([[20., 12., -30.], [-30., -30., 5.]]);
+        ply(&d, "plate6.ply", &points, false);
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        let c = &s.doc.point_clouds[0];
+        assert_eq!((c.len(), c.filters[0].range(), c.color_property.as_deref()), (3210, Some([0.0, limit]), Some("Spacing")));
+        assert_eq!(hidden(&s), 8);
+        // In another unit the same points are hidden.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "units": "cm"})).unwrap();
+        assert_eq!((hidden(&s), s.doc.point_clouds[0].filters[0].range()), (8, Some([0.0, limit * 10.0])));
+        // Without the filter every point is back.
+        s.execute("pointcloud.edit", &json!({"cloud": id, "filters": null})).unwrap();
+        assert_eq!(hidden(&s), 0);
+        // A file with too few points for it has no spacing.
+        ply(&d, "plate6.ply", &points[..5], false);
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        let c = &s.doc.point_clouds[0];
+        assert_eq!((c.len(), c.spacing().is_none(), c.color_by), (5, true, ColorBy::File));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_reload_with_too_few_points_does_not_filter_the_files_own_spacing() {
+        let d = dir("spacing-few");
+        let mut s = Session::default();
+        let path = ply(&d, "few.ply", &plate(), false);
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].clone();
+        s.execute("pointcloud.spacing", &json!({"cloud": id})).unwrap();
+        let filters = json!([{"property": "Spacing", "range": [0, 3]}, {"property": "z", "range": [0, 50]}]);
+        s.execute("pointcloud.edit", &json!({"cloud": id, "filters": filters})).unwrap();
+        // Two points now, and the scanner's own Spacing: another number by the same name.
+        std::fs::write(
+            &path,
+            "ply\nformat ascii 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nproperty float Spacing\nend_header\n0 0 0 7\n1 0 0 9\n",
+        )
+        .unwrap();
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        let c = &s.doc.point_clouds[0];
+        assert!(c.spacing().is_none() && c.property_names().any(|n| n == "Spacing"));
+        assert_eq!(c.filters.iter().map(|f| f.property.as_str()).collect::<Vec<_>>(), ["z"]);
+        assert_eq!((c.shown_count(&c.filters), c.color_by, c.color_property.as_deref()), (2, ColorBy::File, None));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn no_limit_is_suggested_without_strays_and_a_coarse_area_is_pointed_out() {
+        let d = dir("spacing-limits");
+        let mut s = Session::default();
+        let mut spacing = |name: &str, points: &[[f32; 3]]| {
+            let path = ply(&d, &format!("{name}.ply"), points, false);
+            s.execute("pointcloud.insert", &json!({"path": path})).unwrap();
+            s.execute("pointcloud.spacing", &json!({"cloud": name})).unwrap()
+        };
+        let faces: Vec<_> = (0..5000).map(|i| [(i % 50) as f32, (i / 50 % 50) as f32, (i / 2500) as f32 * 0.5]).collect();
+        for (name, points) in [("grid", plate()), ("faces", faces)] {
+            let r = spacing(name, &points);
+            assert!(r["suggested_limit_mm"].is_null() && r["above_limit"].is_null(), "{name}: {r}");
+            assert_eq!(r["warnings"], json!(["Nothing stands out. Set the limit yourself."]), "{name}");
+        }
+        // Half of the area 4 times coarser: 500 of 8,285 points.
+        let mut half: Vec<_> = (0..173 * 45).map(|i| [(i % 173) as f32, (i / 173) as f32, 0.0]).collect();
+        half.extend((0..500).map(|i| [(i % 25) as f32 * 4.0, 48.0 + (i / 25) as f32 * 4.0, 0.0]));
+        let r = spacing("half", &half);
+        assert_eq!((r["points"].as_u64(), r["above_limit"].as_u64()), (Some(8285), Some(500)), "{r}");
+        assert_eq!(r["warnings"], json!(["500 of 8,285 points would be hidden. Is one area scanned more coarsely?"]));
+        assert!(s.doc.point_clouds.iter().all(|c| c.filters.is_empty()), "nothing is hidden before it is asked for");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn the_search_for_neighbours_stops_when_cancelled_and_says_how_far_it_is() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct After(usize, AtomicUsize);
+        impl solidcraft_kernel::watch::Watch for After {
+            fn cancelled(&self) -> bool {
+                self.1.load(Ordering::Relaxed) >= self.0
+            }
+            fn progress(&self, stage: &'static str, done: usize, total: usize) {
+                assert_eq!(stage, "spacing");
+                assert!(done >= 1 && done <= total);
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let d = dir("spacing-cancel");
+        let points: Vec<_> = (0..40_000).map(|i| [(i % 200) as f32, (i / 200) as f32, 0.0]).collect();
+        let path = ply(&d, "wide.ply", &points, false);
+        let mut s = Session::default();
+        s.execute("pointcloud.insert", &json!({"path": path})).unwrap();
+        let before = s.doc.point_clouds.clone();
+        for steps in [0, 1] {
+            let watch = std::sync::Arc::new(After(steps, AtomicUsize::new(0)));
+            let r = solidcraft_kernel::watch::watching(watch, || s.execute("pointcloud.spacing", &json!({"cloud": "wide"})));
+            assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
+            assert_eq!(s.doc.point_clouds, before);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn hostile_point_cloud_params_never_panic() {
         let d = dir("hostile");
@@ -1181,6 +1343,20 @@ mod tests {
         for p in [json!({}), json!({"cloud": 999}), json!({"cloud": [1]})] {
             assert!(s.execute("pointcloud.reload", &p).is_err(), "{p}");
         }
+        // Nor a spacing over a number of neighbours it cannot be taken over, or over more than there are.
+        for p in [
+            json!({}),
+            json!({"cloud": 999}),
+            json!({"cloud": id}),
+            json!({"cloud": id, "neighbours": 2}),
+            json!({"cloud": id, "neighbours": 51}),
+            json!({"cloud": id, "neighbours": -8}),
+            json!({"cloud": id, "neighbours": 1e30}),
+            json!({"cloud": id, "neighbours": "all"}),
+        ] {
+            assert!(s.execute("pointcloud.spacing", &p).is_err(), "{p}");
+        }
+        assert!(s.doc.point_clouds[0].spacing().is_none());
         // A cloud from a design saved before it remembered its file, or naming a file not a scan.
         let source = s.doc.point_clouds[0].source.clone();
         for hostile in ["", bad.to_str().unwrap(), d.to_str().unwrap()] {

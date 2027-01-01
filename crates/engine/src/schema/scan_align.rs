@@ -70,6 +70,12 @@ pub struct ScanAlignParams {
     /// For occurrence targets: allow aligning grounded occurrences. Default: `false`.
     #[serde(default)]
     pub move_grounded: Option<bool>,
+    /// For a point cloud: `true` leaves the points in `plane` and `origin` out that are points of
+    /// the cloud and hidden, by its filters (stray points) or its visibility. A point counts as one
+    /// of the cloud's when it has its exact coordinates, so `[0, 0, 0]` may be one; `"origin"` always
+    /// means the design's origin. Default: `false`, every given point counts.
+    #[serde(default)]
+    pub shown_only: Option<bool>,
 }
 
 /// Primary plane fit and unsigned residual statistics (in mm).
@@ -160,6 +166,12 @@ pub struct ScanAlignResult {
     pub determinant: f64,
     /// Maximum absolute entry of `RᵀR − I`.
     pub orthogonality_error: f64,
+    /// With `shown_only`: how many of the given points were hidden and left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<usize>,
+    /// With `shown_only`: the properties the cloud is filtered by, or `visibility` when it is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out_by: Option<Vec<String>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
