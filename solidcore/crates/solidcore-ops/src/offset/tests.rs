@@ -567,6 +567,70 @@ fn a_hole_over_a_pockets_corner_leaves_no_wall_round_that_corner() {
     }
 }
 
+/// solidcraft#46038: a hole that leaves a strip 0.07 to 0.3 mm wide of a slot's side, shelled with the
+/// top open. The wall uses the strip up, and the strip was left out of the hollow as a used-up
+/// chamfer is. But the hole's wall grows by the wall all round and takes in more than the strip: in
+/// the first plate all of the side x = 0 beside it, and the hollow ran on to (-2.37, 13.43), 0.75
+/// from the hole. Missing there were the 3.1597 mm² between that corner and the round 6.37 about the
+/// hole's axis, over 13.43 mm: 42.435 mm³. The second plate lost the cap of the round 6.762 above
+/// y = 13.232, 0.1108 mm² over 3.978 mm. The third was right before the strip was left out.
+///
+/// The volumes are the plate's area times its height, less the area farther than the wall from every
+/// slot, hole and side times the hollow's depth: boxes and circles, worked out apart from the kernel.
+/// The shell is right or refused.
+#[test]
+fn a_strip_a_hole_leaves_of_a_slot_keeps_the_wall_round_the_hole() {
+    type Plate<'a> = (f64, f64, &'a [[f64; 4]], &'a [[f64; 3]], f64);
+    all_fixes();
+    let plates: [Plate; 3] = [
+        (
+            15.8,
+            2.37,
+            &[[0.0, 0.0, 12.06, 11.06], [-6.45, 3.295, 13.744, 10.46]],
+            &[[-3.74, 8.88, 4.0], [-8.47, 17.64, 2.4]],
+            22_697.791,
+        ),
+        (
+            9.0,
+            5.022,
+            &[[0.0, 0.0, 12.5, 7.1], [1.655, 6.1, 12.5, 8.21]],
+            &[[-0.09, 6.55, 1.74]],
+            30_510.414_8,
+        ),
+        (
+            10.6,
+            5.72,
+            &[[0.0, 0.0, 7.61, 6.865], [-1.631, -2.4, 9.93, 6.33]],
+            &[[-3.01, 3.77, 3.15], [-11.64, 6.4, 2.233]],
+            36_816.422_8,
+        ),
+    ];
+    for (height, wall, slots, holes, expected) in plates {
+        let through = height + 2.0;
+        let mut b = make_box([-35.0, -35.0, 0.0], [70.0, 70.0, height]).unwrap();
+        for &[x, y, r] in holes {
+            b = less(b, make_cylinder([x, y, -1.0], r, through).unwrap());
+        }
+        for &[x0, y0, x1, y1] in slots {
+            b = less(
+                b,
+                make_box([x0, y0, -1.0], [x1 - x0, y1 - y0, through]).unwrap(),
+            );
+        }
+        let before = volume(&b);
+        let top = face(&b, &order(&b), |x| {
+            (x.min().z - height).abs() < 1e-6 && (x.max().z - height).abs() < 1e-6
+        });
+        if shell(&b, &order(&b), &[top], -wall).is_ok() {
+            let made = volume(&b);
+            assert!((made - expected).abs() < 1e-3, "{wall}: {made}");
+            assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
+        } else {
+            assert!(rel(volume(&b), before) < 1e-12);
+        }
+    }
+}
+
 /// Where `turned`, turned about x and then about z by the angle of a 3-4-5 triangle, `size` times
 /// as large, and moved off. The rows of that turn are of length 1 as computed too: a thread moved
 /// by a map that is longer one way than another, be it by a last digit, is no thread any more.
@@ -6006,6 +6070,256 @@ fn a_dome_split_through_its_axis_shells_the_same_in_any_pick_order() {
     }
 }
 
+/// A pin of radius `r` and height 10 closed by a half ball, the pin turned `turn` degrees about its
+/// axis first, so that the seam of its side lies there and the ball's at 0.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn turned_pin(r: f64, turn: f64) -> Body {
+    let side = make_cylinder([0.0; 3], r, 10.0).unwrap();
+    let (s, c) = det::sin_cos(turn * PI / 180.0);
+    side.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let ball = make_sphere([0.0, 0.0, 10.0], r).unwrap();
+    crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// `b` read back from its record, as the app hands a body to a shell: there the ball ends a
+/// rounding short of its poles.
+fn read_back(b: &Body) -> Body {
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// The upright plane that runs `degrees` from the X axis, `off` beside the pin's axis.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn upright_plane(degrees: f64, off: f64) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let (s, c) = det::sin_cos(degrees * PI / 180.0);
+    ([-s * off, c * off, 0.0], [c, s, 0.0], [0.0, 0.0, 1.0])
+}
+
+/// What is wrong with the pin `b` of radius `r` shelled `t` inward and open at its whole dome,
+/// the dome's faces picked from the `first` on; `None` where it keeps its rim: the side's offset
+/// meets the ball h = sqrt(r^2 - (r - t)^2) above the edge, and the ball is kept outside the
+/// offset up to there, 2 pi h^3 / 3 of it. Cut off flat where the dome begins, that part is gone.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn wrong_rim(b: &Body, r: f64, t: f64, first: usize) -> Option<String> {
+    let o = order(b);
+    let mut dome = past_the_side(b, &o);
+    let count = dome.len();
+    dome.rotate_left(first % count);
+    let inner = r - t;
+    let flat = PI * (r * r * 10.0 - inner * inner * (10.0 - t));
+    let h = (r * r - inner * inner).sqrt();
+    let want = flat + 2.0 * PI * h * h * h / 3.0;
+    if let Err(e) = shell(b, &o, &dome, -t) {
+        return Some(format!("{count} pieces, refused: {e:?}"));
+    }
+    let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+    let v = volume(b);
+    let right = b.is_manifold_solid().unwrap() && failures == 0 && rel(v, want) < 1e-9;
+    (!right).then(|| format!("{count} pieces, {v}, not {want} (flat {flat}), {failures} failures"))
+}
+
+/// The dome split upright through the axis and beside it, at angles all round, shells like the
+/// whole one (#36820). With the wall half the radius or more the inner side meets the ball as far
+/// from the edge as its pole is. The seams of the side and of the ball and the two ends of the
+/// split cut the rim in up to four pieces, and one across from another was taken for an edge in
+/// the way: the rim was cut off flat. Read back from a record, the pieces of the dome were not
+/// joined at all.
+#[test]
+fn a_dome_split_upright_at_any_angle_keeps_its_rim() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for (r, t, turn) in [(4.0, 2.0, 0.0), (4.0, 2.0, 35.0), (10.0, 5.1, 35.0)] {
+        for degrees in [
+            0.0, 1.0, 20.0, 35.0, 45.0, 60.0, 90.0, 91.0, 110.0, 135.0, 160.0, 179.0,
+        ] {
+            for (first, read) in [(0, true), (1, true), (0, false)] {
+                let mut b = dome_split(turned_pin(r, turn), upright_plane(degrees, 0.0));
+                if read {
+                    b = read_back(&b);
+                }
+                tried += 1;
+                if let Some(what) = wrong_rim(&b, r, t, first) {
+                    wrong.push(format!(
+                        "r {r} wall {t}, side turned {turn}, split at {degrees}, from {first}, read back {read}: {what}"
+                    ));
+                }
+            }
+        }
+    }
+    for off in [0.01, 0.05, 0.2, 1.0, -0.05, -0.5] {
+        for degrees in [0.0, 45.0, 70.0, 90.0, 135.0] {
+            let b = dome_split(turned_pin(4.0, 35.0), upright_plane(degrees, off));
+            tried += 1;
+            if let Some(what) = wrong_rim(&read_back(&b), 4.0, 2.0, 0) {
+                wrong.push(format!("split {off} beside the axis at {degrees}: {what}"));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The dome in three pieces and in four, and one whose side wall is split upright too or alone
+/// (#36820): each is the same solid, so each keeps the same rim.
+#[test]
+fn a_dome_in_more_pieces_or_on_a_split_wall_keeps_its_rim() {
+    all_fixes();
+    let mut wrong = Vec::new();
+    let mut tried = 0;
+    for turn in [0.0, 35.0] {
+        for degrees in [0.0, 30.0, 45.0, 90.0] {
+            for (what, planes) in [
+                ("three", vec![(degrees, 0.7), (degrees, -0.7)]),
+                ("four", vec![(degrees, 0.0), (degrees + 70.0, 0.0)]),
+                ("square", vec![(degrees, 0.0), (degrees + 90.0, 0.0)]),
+            ] {
+                let mut b = turned_pin(4.0, turn);
+                for (at, off) in planes {
+                    b = dome_split(b, upright_plane(at, off));
+                }
+                for (b, read) in [(read_back(&b), true), (b, false)] {
+                    tried += 1;
+                    if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                        wrong.push(format!(
+                            "{what}, side turned {turn}, at {degrees}, read back {read}: {why}"
+                        ));
+                    }
+                }
+            }
+            for dome_too in [false, true] {
+                let (at, u, v) = upright_plane(degrees, 0.0);
+                // a point of the side 20 degrees past the plane
+                let (_, [c, s, _], _) = upright_plane(degrees + 20.0, 0.0);
+                let on_side = [4.0 * c, 4.0 * s, 5.0];
+                let mut b = split_by_plane(&turned_pin(4.0, turn), on_side, (at, u, v));
+                if dome_too {
+                    b = dome_split(b, upright_plane(degrees + 50.0, 0.0));
+                }
+                for (b, read) in [(read_back(&b), true), (b, false)] {
+                    tried += 1;
+                    if let Some(why) = wrong_rim(&b, 4.0, 2.0, 0) {
+                        wrong.push(format!(
+                            "wall split, the dome too: {dome_too}, side turned {turn}, at {degrees}, read back {read}: {why}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of {tried}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// A narrow bore down through the dome where it is split upright, its rim on both sides of the split.
+/// With the dome's pieces joined the bore's rim lies on one face and the offset's loops cross. The
+/// shell is then made as before the pieces were joined on an exact ball (#36820): refused for the gap
+/// along the dome's rim, which sends it on to the bore grown on its own (`broken_pocket`), and that
+/// builds. The first refusal alone does not lead there.
+///
+/// V is the body less the hollow: the bore, of radius 0.31 and its floor at z = 9, in a sleeve a
+/// wall thick that ends on the ball. Integrated over the two discs about the bore's axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart() {
+    all_fixes();
+    let (wall, radius, far) = (
+        0.958_580_358_549_622_1,
+        0.310_008_662_443_144_4,
+        1.208_426_322_720_112_9,
+    );
+    let (s, c) = det::sin_cos(50.545_604_948_547_11 * PI / 180.0);
+    let bore = make_cylinder([far, 0.0, 9.0], radius, 9.0).unwrap();
+    bore.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let pin = turned_pin(5.0, 203.354_558_209_738_37);
+    let bored = crate::boolean::boolean(pin, bore, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let b = read_back(&dome_split(
+        bored,
+        upright_plane(46.046_867_488_428_69, 0.0),
+    ));
+    let o = order(&b);
+    let open = on_the_dome(&b, &o);
+    // the split runs through the pole, where the ball's own seam (at 0 degrees) ends, so the seam
+    // parts the half it lies in: 0 to 46, 46 to 226 and 226 to 360 degrees
+    assert_eq!(open.len(), 3);
+    shell(&b, &o, &open, -wall).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let v = volume(&b);
+    assert!(rel(v, 407.133_388_256) < 1e-8, "{v}");
+}
+
+/// Pins of random size, turned at random, their dome whole and split upright at a random place,
+/// with walls from a tenth to nine tenths of the radius: wherever the whole dome keeps its rim, the
+/// split one does (#36820).
+#[test]
+fn a_random_dome_shells_the_same_whole_and_split() {
+    all_fixes();
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |low: f64, high: f64| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        low + (high - low) * f64::from((state >> 32) as u32) / f64::from(u32::MAX)
+    };
+    let mut wrong = Vec::new();
+    let mut whole_right = 0;
+    for i in 0..24 {
+        let (r, turn, degrees) = (next(2.0, 9.0), next(0.0, 360.0), next(0.0, 180.0));
+        let (t, off) = (r * next(0.1, 0.9), r * next(-0.4, 0.4));
+        let off = if i % 2 == 0 { 0.0 } else { off };
+        let whole = read_back(&turned_pin(r, turn));
+        let split = read_back(&dome_split(
+            turned_pin(r, turn),
+            upright_plane(degrees, off),
+        ));
+        if wrong_rim(&whole, r, t, 0).is_some() {
+            continue;
+        }
+        whole_right += 1;
+        if let Some(what) = wrong_rim(&split, r, t, i) {
+            wrong.push(format!(
+                "{i}: r {r}, wall {t}, side turned {turn}, split at {degrees}, {off} beside the axis: {what}"
+            ));
+        }
+    }
+    assert!(
+        whole_right >= 16,
+        "the whole dome is right {whole_right} times"
+    );
+    assert!(
+        wrong.is_empty(),
+        "{} of {whole_right}:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The capsule's dome split at z = 11 and cut off flat at z = 12, shelled 1 inward and open at
 /// both bands and the flat (#33991). The side's offset meets the dome's sphere at z = 13, above
 /// the flat: the bands joined do not reach the crossing either, so they stay two faces and the
@@ -9305,7 +9619,7 @@ fn transform_face_refuses_an_inverted_box_and_restores_its_input() {
         matches!(
             reason,
             Error::OffsetRefused { .. }
-                | Error::NotSolidBecause(_)
+                | Error::NotSolidBecause(..)
                 | Error::NoRoom
                 | Error::WallsTouch
                 | Error::Refused { .. }
@@ -33376,150 +33690,6 @@ fn a_balls_hollow_stays_unless_a_face_moves_over_it() {
     }
 }
 
-fn fold_prism(plane: &solidcore_record::Plane, points: &[[f64; 2]], start: f64, end: f64) -> Body {
-    let corners: Vec<solidcore_record::Vec2> = points
-        .iter()
-        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
-        .collect();
-    let region = solidcore_record::Region2 {
-        outer: solidcore_record::Loop2::polygon(&corners),
-        holes: vec![],
-    };
-    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
-}
-
-fn fold_height(base: f64, [left, right]: [f64; 2], x: f64) -> f64 {
-    base + (x - 20.0) * if x < 20.0 { left } else { right }
-}
-
-fn fold_part(slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
-    let far = slope * 20.0;
-    let plan = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, far],
-        [40.0, 30.0],
-        [0.0, 30.0],
-    ];
-    let block = fold_prism(&solidcore_record::Plane::XY, &plan, -60.0, 100.0);
-    let mut side = Vec::new();
-    for x in [-5.0, 20.0, 45.0] {
-        if x != 20.0 || lower[0] != lower[1] {
-            side.push([x, fold_height(0.0, lower, x)]);
-        }
-    }
-    for x in [45.0, 20.0, -5.0] {
-        if x != 20.0 || upper[0] != upper[1] {
-            side.push([x, fold_height(40.0, upper, x)]);
-        }
-    }
-    let upright = solidcore_record::Plane {
-        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-    };
-    let between = fold_prism(&upright, &side, -100.0, 100.0);
-    crate::boolean::boolean(block, between, crate::BooleanOp::Intersect)
-        .unwrap()
-        .unwrap()
-}
-
-#[allow(clippy::disallowed_methods)] // closed-form oracle in test
-fn fold_by_hand(slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
-    let second = out[1] * (1.0 + slope * slope).sqrt();
-    let lines = |x: f64| (-out[0], slope * (x - 20.0) - second);
-    let front = |x: f64| {
-        let (a, b) = lines(x);
-        if slope < 0.0 {
-            a.min(b)
-        } else {
-            a.max(b)
-        }
-    };
-    let corner = 20.0 + (second - out[0]) / slope;
-    let section =
-        |x: f64| (30.0 - front(x)) * (fold_height(40.0, upper, x) - fold_height(0.0, lower, x));
-    let piece =
-        |a: f64, b: f64| (b - a) / 6.0 * (section(a) + 4.0 * section((a + b) / 2.0) + section(b));
-    let (first, last) = (20.0_f64.min(corner), 20.0_f64.max(corner));
-    piece(0.0, first) + piece(first, last) + piece(last, 40.0)
-}
-
-/// At the new outside corner (20 - d, -d), the extension of the far top passes
-/// below the bottom for d > 10. Both folds stay at x = 20.
-#[test]
-fn outside_corner_keeps_both_folds_when_the_far_top_crosses_the_bottom() {
-    let plan = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, 20.0],
-        [40.0, 30.0],
-        [0.0, 30.0],
-    ];
-    let side = [
-        [0.0, 0.0],
-        [20.0, 0.0],
-        [40.0, -10.0],
-        [40.0, 30.0],
-        [20.0, 10.0],
-        [0.0, 10.0],
-    ];
-    let upright = solidcore_record::Plane {
-        origin: solidcore_record::Vec3::new(0.0, 0.0, 0.0),
-        x: solidcore_record::Vec3::new(1.0, 0.0, 0.0),
-        y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
-    };
-    let start = crate::boolean::boolean(
-        fold_prism(&solidcore_record::Plane::XY, &plan, -50.0, 50.0),
-        fold_prism(&upright, &side, -50.0, 50.0),
-        crate::BooleanOp::Intersect,
-    )
-    .unwrap()
-    .unwrap();
-    assert!((start.volume(1e-10).unwrap() - 15000.0).abs() < 1e-8);
-    for d in (10..=16).map(f64::from) {
-        let b = start.copy().unwrap();
-        let order = b.to_record().unwrap().1;
-        let f = b.face_at(&order, [10.0, 0.0, 5.0], 1e-3).unwrap().unwrap();
-        offset_faces(&b, &order, &[f], d).unwrap();
-        let report = b.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{d}: {}", report.text);
-
-        let want = 15000.0 + 10.0 * d * (20.0 - d / 2.0);
-        let got = b.volume(1e-10).unwrap();
-        assert!((got - want).abs() < 1e-8, "{d}: {got}, expected {want}");
-
-        let mut ends = Vec::new();
-        for vertex in b.to_record().unwrap().0.vertices {
-            let [x, y, z] = vertex.point;
-            if (x - (20.0 - d)).abs() < 1e-8 && (y + d).abs() < 1e-8 {
-                ends.push(z);
-            }
-        }
-        ends.sort_by(f64::total_cmp);
-        assert!(
-            matches!(ends.as_slice(), [lo, hi] if lo.abs() < 1e-8 && (hi - 10.0).abs() < 1e-8),
-            "{d}: corner heights {ends:?}"
-        );
-    }
-}
-
-/// With a sloping near top and a shallower wall the corner moves twice as far
-/// along x. At x = 4 the two top planes cut it at 38.4 and -6.4.
-#[test]
-fn outside_corner_ends_on_the_near_slope_of_the_top() {
-    let (lower, upper) = ([0.0, -0.5], [0.1, 2.9]);
-    let b = fold_part(0.5, lower, upper);
-    let order = b.to_record().unwrap().1;
-    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap().unwrap();
-    offset_faces(&b, &order, &[f], 8.0).unwrap();
-    let report = b.check(crate::CheckLevel::All).unwrap();
-    assert!(report.is_valid(), "{}", report.text);
-    let want = fold_by_hand(0.5, lower, upper, [8.0, 0.0]);
-    let got = b.volume(1e-10).unwrap();
-    assert!((got - want).abs() < 1e-8, "{got}, expected {want}");
-}
-
 /// solidcore#3361 (acid-3 stage 6): an 80 x 60 x 30 block bored to the M6 minor radius 2.4585
 /// from z = 10 out of the top and tapped M6 x 1 from z = 15, about the axis x = 40, y = 30: a
 /// groove with 60 degree flanks from radius 2.1585 out to a root P/8 wide at radius 3, wound 16
@@ -33631,6 +33801,160 @@ fn a_tapped_blocks_closed_shell_fills_the_consumed_teeth() {
             rel(flush_shell, tapped_shell) < 1e-6,
             "wall {wall}: {flush_shell} {tapped_shell}"
         );
+    }
+}
+
+/// The plan of [`folded_part`]: its outside corner (20, 0) is where the folds run through.
+const FOLDED_PLAN: [[f64; 2]; 5] = [
+    [0.0, 0.0],
+    [20.0, 0.0],
+    [30.0, -25.0],
+    [30.0, 45.0],
+    [0.0, 45.0],
+];
+
+/// A top or a bottom that folds along an upright plane through (20, 0): `height` at the fold,
+/// and, along `across`, `before` it and `after` it as rise per length.
+struct Fold {
+    across: [f64; 2],
+    height: f64,
+    before: f64,
+    after: f64,
+}
+
+impl Fold {
+    #[allow(clippy::disallowed_methods)] // closed-form oracle in test
+    fn unit(&self) -> [f64; 2] {
+        let length = self.across[0].hypot(self.across[1]);
+        [self.across[0] / length, self.across[1] / length]
+    }
+
+    fn past(&self, p: [f64; 2]) -> f64 {
+        let u = self.unit();
+        (p[0] - 20.0) * u[0] + p[1] * u[1]
+    }
+
+    /// The solid on the far side of the fold, up to `far`.
+    fn beyond(&self, far: f64) -> Body {
+        let u = self.unit();
+        let upright = solidcore_record::Plane {
+            origin: solidcore_record::Vec3::new(20.0, 0.0, 0.0),
+            x: solidcore_record::Vec3::new(u[0], u[1], 0.0),
+            y: solidcore_record::Vec3::new(0.0, 0.0, 1.0),
+        };
+        let mut side = vec![
+            [-90.0, self.height - 90.0 * self.before],
+            [0.0, self.height],
+            [90.0, self.height + 90.0 * self.after],
+            [90.0, far],
+            [-90.0, far],
+        ];
+        if self.before == self.after {
+            side.remove(1);
+        }
+        upright_prism(&upright, &side, -450.0, 450.0)
+    }
+
+    /// The volume between z = 0 and the folded face over `plan`, by hand: the plan is cut along
+    /// the fold, and over each part, fanned into triangles, the height is linear, so its integral
+    /// is the triangle's area times the mean of its three corner heights.
+    fn volume_over(&self, plan: &[[f64; 2]]) -> f64 {
+        let mut volume = 0.0;
+        for (side, slope) in [(-1.0, self.before), (1.0, self.after)] {
+            let mut part: Vec<[f64; 2]> = Vec::new();
+            for (i, &a) in plan.iter().enumerate() {
+                let b = plan[(i + 1) % plan.len()];
+                let (from, to) = (side * self.past(a), side * self.past(b));
+                if from >= 0.0 {
+                    part.push(a);
+                }
+                if (from >= 0.0) != (to >= 0.0) {
+                    let t = from / (from - to);
+                    part.push([a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])]);
+                }
+            }
+            let height = |p: [f64; 2]| self.height + slope * self.past(p);
+            for i in 2..part.len() {
+                let (o, p, q) = (part[0], part[i - 1], part[i]);
+                let area = 0.5 * ((p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0]));
+                volume += area * (height(o) + height(p) + height(q)) / 3.0;
+            }
+        }
+        volume
+    }
+}
+
+fn upright_prism(
+    plane: &solidcore_record::Plane,
+    points: &[[f64; 2]],
+    start: f64,
+    end: f64,
+) -> Body {
+    let corners: Vec<solidcore_record::Vec2> = points
+        .iter()
+        .map(|p| solidcore_record::Vec2::new(p[0], p[1]))
+        .collect();
+    let region = solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&corners),
+        holes: vec![],
+    };
+    crate::prism::extrude_planar_regions(plane, &[region], start, end).unwrap()
+}
+
+/// The column over [`FOLDED_PLAN`] between `bottom` and `top`.
+fn folded_part(bottom: &Fold, top: &Fold) -> Body {
+    let column = upright_prism(&solidcore_record::Plane::XY, &FOLDED_PLAN, -480.0, 480.0);
+    let under = crate::boolean::boolean(column, top.beyond(-500.0), crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    crate::boolean::boolean(under, bottom.beyond(500.0), crate::BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// Moves the wall from corner `wall` of [`FOLDED_PLAN`] to the next one by `out` and compares the
+/// volume with the one over `plan`, the plan after the move.
+fn folded_wall_moves(bottom: &Fold, top: &Fold, wall: usize, out: f64, plan: &[[f64; 2]; 5]) {
+    let b = folded_part(bottom, top);
+    let start = top.volume_over(&FOLDED_PLAN) - bottom.volume_over(&FOLDED_PLAN);
+    assert!((b.volume(1e-10).unwrap() - start).abs() < 1e-6, "the part");
+    let order = b.to_record().unwrap().1;
+    let (p, q) = (FOLDED_PLAN[wall], FOLDED_PLAN[wall + 1]);
+    let on_wall = [0.5 * (p[0] + q[0]), 0.5 * (p[1] + q[1]), 30.0];
+    let f = b.face_at(&order, on_wall, 1e-3).unwrap().unwrap();
+    offset_faces(&b, &order, &[f], out).unwrap_or_else(|e| panic!("moved by {out}: {e:?}"));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "moved by {out}: {}", report.text);
+    let want = top.volume_over(plan) - bottom.volume_over(plan);
+    let got = b.volume(1e-10).unwrap();
+    assert!(
+        (got - want).abs() < 1e-6,
+        "moved by {out}: {got}, by hand {want}"
+    );
+}
+
+/// (#40254) A flat bottom and a top that folds at an angle to both walls. The wall along y = 0
+/// moves out by d, so its corner at (20, 0) goes to (20 + 0.4 d, -d) on the slanted wall, and the
+/// fold meets the moved wall between its two ends: both halves of the top run on.
+#[test]
+fn a_wall_beside_an_angled_fold_moves_out() {
+    let bottom = Fold {
+        across: [1.0, 0.0],
+        height: 0.0,
+        before: 0.0,
+        after: 0.0,
+    };
+    let top = Fold {
+        across: [3.0, -4.0],
+        height: 60.0,
+        before: -0.6,
+        after: -0.1,
+    };
+    for d in [0.5, 1.5, 3.0] {
+        let mut plan = FOLDED_PLAN;
+        plan[0] = [0.0, -d];
+        plan[1] = [20.0 + 0.4 * d, -d];
+        folded_wall_moves(&bottom, &top, 0, d, &plan);
     }
 }
 

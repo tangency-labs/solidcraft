@@ -52,7 +52,7 @@
 
 use std::collections::BTreeSet;
 
-use super::opening_sides::{cut_off_at_both_ends, InsetOf};
+use super::opening_sides::{cut_off_at_both_ends, one_surface, InsetOf};
 use super::{
     along_line, edge_nurbs, edge_pieces, euclidean, exact_class, interval_maximum, mean_value,
     plan_of, plane_trace, point_and_tangent, quadric, roots, round_up, sqrt, Di, Dv, Exact,
@@ -67,7 +67,7 @@ use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::p2 as face2;
-use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
 
@@ -173,14 +173,18 @@ enum Strip {
 ///   be mated to a surface whose face ends before the crossing; where the second face is open
 ///   too and on the same surface, the two are joined before, `open_splits`);
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
-///   flat faces): its other end must be clear, unless it is another piece of `e` that a seam
-///   splits off it, with the same wall beyond. An edge on that wall that does not meet `e`
-///   (the rim past a notch) is still in the way.
+///   flat faces): its other end must be clear, unless it has the same wall beyond;
+/// - another piece of the tangent edge ([`rim_pieces`]) bounds the strip of its own piece only,
+///   whether it meets `e` or not: a whole rim in four pieces (the seams of the wall and of the
+///   open face, and a split's two ends) has one across from each that does not. In a rim that a
+///   notch breaks, a piece that does not meet `e` is still in the way, and so is any where the
+///   kernel does not take such rims whole ([`crate::kernel::WholeRims`]).
 ///
 /// [`Strip::Cut`] where an edge has no box, so the edge is bridged. An edge that is not clear
 /// but has a face beyond it is [`Strip::Near`] with that face: where it is a wall whose inset
 /// cuts the crossing off, the edge is no hindrance ([`super::opening_sides`]).
 fn holds(
+    k: &Kernel,
     b: &Brep,
     open_use: EdgeuseId,
     e: EdgeId,
@@ -194,6 +198,10 @@ fn holds(
     let wall = match eu::radial(b, open_use)? {
         Some(r) if r != open_use => eu::face(b, r)?,
         _ => None,
+    };
+    let rim = match wall {
+        Some(wall) if k.whole_rims.taken() => rim_pieces(k, b, faceuse, e, face, wall)?,
+        _ => BTreeSet::new(),
     };
     let mut near = BTreeSet::new();
     let (e0, e1) = edge::start_end_vertices(b, e)?;
@@ -235,10 +243,15 @@ fn holds(
                 clear_of_it = box_gap(&of_g, &of_e) > clear;
             }
             if !clear_of_it {
-                // another piece of the tangent edge itself, which a seam splits off it: it meets
-                // `e` at a vertex, with the same wall beyond, so it is no edge in the way. One on
-                // the wall elsewhere, past a notch, still is.
-                if beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1)) {
+                // another piece of the tangent edge itself is no edge in the way: one that meets
+                // `e` with the same wall beyond, or one of a rim that goes all the way round.
+                // One on the wall elsewhere, past a notch, still is.
+                let meets = beyond.is_some() && beyond == wall && (on_e(ends.0) || on_e(ends.1));
+                if meets {
+                    continue;
+                }
+                if rim.contains(&g) {
+                    k.whole_rims.note();
                     continue;
                 }
                 match beyond {
@@ -253,6 +266,72 @@ fn holds(
     } else {
         Strip::Near(near)
     })
+}
+
+/// The pieces of the rim that the edge `e` between the open face `face`, of face use `faceuse`,
+/// and the wall `wall` is one of, where that rim goes all the way round: the edges between `face`
+/// and that wall, or another face on the wall's surface, that `e` leads to from vertex to vertex.
+/// Every edge at each of those vertices lies between those faces, as where a seam or a split of
+/// the wall or the open face cuts the rim. None where another face comes in at one of them (a
+/// notch, a flat, the next open face): the rim ends there, and the pieces past it would be
+/// reached the long way round.
+///
+/// Bounds: no recursion; each round takes an edge of the face or is the last.
+///
+/// # Errors
+///
+/// Those of the topology and of the surfaces' comparison.
+fn rim_pieces(
+    k: &Kernel,
+    b: &Brep,
+    faceuse: FaceuseId,
+    e: EdgeId,
+    face: FaceId,
+    wall: FaceId,
+) -> Result<BTreeSet<EdgeId>> {
+    let mut walls = BTreeSet::from([wall]);
+    let mut beside = Vec::new();
+    for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
+        for u in loopuse::edgeuses(b, lu, None, None)? {
+            let Some(g) = eu::edge(b, u)? else {
+                continue;
+            };
+            let beyond = match eu::radial(b, u)? {
+                Some(r) if r != u => eu::face(b, r)?,
+                _ => None,
+            };
+            let Some(beyond) = beyond.filter(|&f| f != face) else {
+                continue;
+            };
+            if walls.contains(&beyond) || one_surface(k, b, beyond, wall)? {
+                walls.insert(beyond);
+                beside.push(g);
+            }
+        }
+    }
+    let mut pieces = BTreeSet::from([e]);
+    let mut reached = vec![e];
+    while let Some(from) = reached.pop() {
+        let (start, end) = edge::start_end_vertices(b, from)?;
+        for v in [start, end].into_iter().flatten() {
+            let at = vertex::edges(b, v, None)?;
+            let mut leads_on = true;
+            for &x in &at {
+                leads_on &= edge::faces(b, x, None)?
+                    .iter()
+                    .all(|f| *f == face || walls.contains(f));
+            }
+            if !leads_on {
+                return Ok(BTreeSet::new());
+            }
+            for x in at {
+                if beside.contains(&x) && pieces.insert(x) {
+                    reached.push(x);
+                }
+            }
+        }
+    }
+    Ok(pieces)
 }
 
 /// One piece of the edge ([`opening_crossing`]): the line `trace` gives through each of its
@@ -603,7 +682,7 @@ pub(in crate::offset) fn opening_crossing(
         Some((reach, false, true)) if reach.is_finite() => reach,
         _ => return Ok(None),
     };
-    let held = match holds(b, open_use, e, face, reach, tolerance)? {
+    let held = match holds(k, b, open_use, e, face, reach, tolerance)? {
         Strip::Clear => Held::Clear,
         Strip::Near(near) if cut_off_at_both_ends(k, b, open_use, moved, &near, inset)? => {
             Held::CutOff

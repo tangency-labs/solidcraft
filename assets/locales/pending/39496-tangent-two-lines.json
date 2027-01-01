@@ -1,0 +1,26 @@
+{
+  "en": {
+    "sketch.error.tangent_two_lines": "Tangent needs at least one circle, arc or other curve. For a circle that touches both lines use {circle}, for a rounded corner use {fillet}."
+  },
+  "ar": {
+    "sketch.error.tangent_two_lines": "يلزم وجود دائرة أو قوس أو منحنٍ آخر واحد على الأقل. لرسم دائرة تمس الخطين استخدم «{circle}»، ولتقويس الزاوية استخدم «{fillet}»."
+  },
+  "de": {
+    "sketch.error.tangent_two_lines": "Tangential braucht mindestens einen Kreis, Bogen oder eine andere Kurve. Für einen Kreis, der beide Linien berührt, nehmen Sie „{circle}“, für eine abgerundete Ecke „{fillet}“."
+  },
+  "he": {
+    "sketch.error.tangent_two_lines": "נדרשים לפחות מעגל, קשת או עקומה אחרת. למעגל שנוגע בשני הישרים השתמשו ב״{circle}״, ולעיגול הפינה השתמשו ב״{fillet}״."
+  },
+  "ja": {
+    "sketch.error.tangent_two_lines": "正接には、円、円弧、またはその他の曲線が少なくとも1つ必要です。両方の直線に接する円には「{circle}」、角の丸めには「{fillet}」を使います。"
+  },
+  "ko": {
+    "sketch.error.tangent_two_lines": "접선에는 원, 호 또는 다른 곡선이 하나 이상 필요합니다. 두 선에 접하는 원은 \"{circle}\", 둥근 코너는 \"{fillet}\"을(를) 사용하세요."
+  },
+  "vi": {
+    "sketch.error.tangent_two_lines": "Tiếp tuyến cần ít nhất một đường tròn, cung hoặc đường cong khác. Để vẽ đường tròn tiếp xúc cả hai đường thẳng, dùng \"{circle}\"; để bo tròn góc, dùng \"{fillet}\"."
+  },
+  "zh": {
+    "sketch.error.tangent_two_lines": "相切至少需要一个圆、圆弧或其他曲线。要绘制与两条直线都相切的圆，请使用“{circle}”；要倒圆拐角，请使用“{fillet}”。"
+  }
+}

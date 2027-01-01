@@ -71,7 +71,7 @@ use crate::session::{
 use crate::{Error, OpenLoop, Order, PointLocation, Result};
 
 mod sliver;
-mod touching;
+pub(crate) mod touching;
 
 pub use touching::kept_so_far;
 
@@ -2469,7 +2469,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                             // the certified cusp heal refits such a curve within half its edge's
                             // tolerance, raising none, and the result is kept only if it then passes
                             if !cusps_healed(k, &mut r)? || validity_failure(k, &mut r)?.is_some() {
-                                return Ok(Done::Refused(Error::NotSolidBecause(test)));
+                                return Ok(Done::Refused(Error::NotSolidBecause(test, None)));
                             }
                         }
                     }
