@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::{
     Sel,
     geom::prelude::*,
-    schema::surface_analysis::ZebraPattern,
+    schema::{section::SectionReference, surface_analysis::ZebraPattern},
     status_details::ContinuityDetail,
     status_items::{StatusItem, StatusSetting},
 };
@@ -450,11 +450,15 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 params["replace"] = json!(plane.id);
                 // A saved section keeps the plane where the edit leaves it; a slice stays one.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    if let Some(over) = crate::dialogs::saved_plane_of(app, &name, plane.id) {
+                        params["save_plane"] = json!(over);
+                    }
                     params["save"] = json!(name);
                 }
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
                     params["slice"] = json!(t);
                 }
+                keep_following(app, plane.id, None, &mut params);
             }
             Some(params)
         }
@@ -479,11 +483,17 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
                 // A saved section keeps the plane where the edit leaves it; a slice stays one,
                 // its thickness as edited.
                 if let Some(name) = crate::dialogs::saved_section_of(app, plane) {
+                    if let Some(over) = crate::dialogs::saved_plane_of(app, &name, plane.id) {
+                        params["save_plane"] = json!(over);
+                    }
                     params["save"] = json!(name);
                 }
                 if let Some(t) = app.session.section_slices.get(&plane.id) {
                     params["slice"] = json!(if id == "thickness" { scalar(value)?.max(0.0) } else { *t });
                 }
+                // Distance and Plane move the cut; the other fields leave it where it is.
+                let flipped = (id == "flip").then(|| check(value)).flatten().is_some_and(|on| on != flip);
+                keep_following(app, plane.id, (!matches!(id, "offset" | "plane")).then_some(flipped), &mut params);
             }
             Some(params)
         }
@@ -500,6 +510,28 @@ pub(crate) fn edit_params(app: &SolveApp, effect: &StatusItem, id: &str, value: 
         StatusSetting::Environment | StatusSetting::Isolate { .. } | StatusSetting::ControlNet { .. } => None,
     }
 }
+/// A saved section's plane that follows a face or a construction plane goes on following it:
+/// saving without `follow` would fix the cut in world space. `stays` says the edit leaves the
+/// plane where it is, so the offset stays as typed (and follows its parameters), and whether it
+/// turns over. A plane the card moved is taken where `params` puts it.
+fn keep_following(app: &SolveApp, id: u64, stays: Option<bool>, params: &mut Value) {
+    let Some(&(saved, plane)) = app.session.section_sources.get(&id) else { return };
+    let Some(attached) = app.session.saved_section_plane(saved, plane).and_then(|p| p.attachment.as_ref()) else { return };
+    let pick = SectionReference::Saved { saved, plane };
+    params["follow"] = json!(pick);
+    // With the support gone the command refuses, as the Section Analysis dialog does.
+    let Some(flipped) = stays else { return };
+    let Some((_, frame)) = app.session.section_support(&pick) else { return };
+    let Some((base, pivot)) = attached.placed(&frame) else { return };
+    params["plane"] = json!({"origin": base.origin, "normal": base.normal()});
+    params["x_direction"] = json!(base.x);
+    params["offset"] = json!(attached.offset);
+    params["flip"] = json!(attached.flip != flipped);
+    if let Some(pivot) = pivot {
+        params["pivot"] = json!(pivot);
+    }
+}
+
 fn scalar(value: &DetailValue) -> Option<f64> {
     match value {
         DetailValue::Number { value, .. } | DetailValue::Length { value, .. } | DetailValue::Slider { value, .. } | DetailValue::Angle(value) => {
@@ -659,6 +691,9 @@ pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::
     if let Some(legend) = crate::surface_types_view::legend(app) {
         descriptions.push(("surface_types:legend", legend));
     }
+    if let Some(legend) = crate::weld_check_view::legend(app) {
+        descriptions.push((crate::weld_check_view::LEGEND, legend));
+    }
     if !app.preferences.viewport_analysis_status {
         descriptions.push(("analysis:legend", legacy_description(app)));
     }
@@ -701,6 +736,16 @@ pub(crate) fn legacy_legends(app: &SolveApp, ui: &mut egui::Ui, viewport: egui::
     placed
 }
 
+/// Keep that the button of `row` of legend `id` was pressed, for [`clicked_row`].
+pub(crate) fn keep_click(ctx: &egui::Context, id: &str, row: String) {
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(format!("{id}:clicked")), row));
+}
+
+/// The row of legend `id` whose button was pressed this frame, told once.
+pub(crate) fn clicked_row(ctx: &egui::Context, id: &str) -> Option<String> {
+    ctx.data_mut(|data| data.remove_temp::<String>(egui::Id::unique(format!("{id}:clicked"))))
+}
+
 fn legacy_legend(_app: &SolveApp, ui: &mut egui::Ui, free: egui::Rect, id: &str, description: &Details) -> Option<egui::Rect> {
     if description.key.is_empty() {
         return None;
@@ -716,7 +761,11 @@ fn legacy_legend(_app: &SolveApp, ui: &mut egui::Ui, free: egui::Rect, id: &str,
         .show(ui.ctx(), |ui| {
             let frame = container.frame(ui.ctx(), t.overlay, crate::frame::Side::Left).inner_margin(t.space_8);
             container.show_frame(ui, frame, free, |ui| {
-                crate::ui_kit::details(ui, id, description, free.height() * 0.6, None);
+                for event in crate::ui_kit::details(ui, id, description, free.height() * 0.6, None) {
+                    if let DetailEvent::Target(row) | DetailEvent::Action(row) = event {
+                        keep_click(ui.ctx(), id, row);
+                    }
+                }
             });
         });
     crate::scenario::publish_target(id, result.response.rect);
