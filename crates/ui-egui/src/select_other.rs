@@ -94,6 +94,7 @@ impl Category {
             | Sel::SketchCurve { .. }
             | Sel::ExternalSketchCurve { .. }
             | Sel::SketchConstraint { .. }
+            | Sel::SketchPattern { .. }
             | Sel::Profile { .. } => Category::Sketch,
             Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => Category::Faces,
             Sel::Edge { .. } | Sel::CutEdge { .. } => Category::Edges,
@@ -517,10 +518,8 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         _ => true,
     });
     let mut found = crate::viewport::candidates(app, &hits);
-    let section = app
-        .dialog
-        .as_ref()
-        .is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }) && crate::dialogs::section::takes_picks(&app.session, d));
+    let section =
+        app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind) && crate::dialogs::section::takes_picks(&app.session, d));
     if section {
         // A partly cut rim's centre can lie in the half the section removes.
         let cut = crate::viewport::section_planes(app);
@@ -680,7 +679,7 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
     let kind = match s {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
-        Sel::SketchConstraint { .. } => 2,
+        Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => 2,
         Sel::Vertex { .. } | Sel::CutVertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
         Sel::Edge { .. } | Sel::CutEdge { .. } => 4,
         Sel::Face { .. } | Sel::CutFace { .. } | Sel::Feature { .. } => 5,
@@ -780,6 +779,7 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         }
         Sel::ExternalSketchCurve { sketch, id } => format!("{} · {}", in_sketch(*sketch, &|sk| curve_label(sk, id)), sketch_name(app, *sketch)),
         Sel::SketchConstraint { id } => format!("Constraint {id}"),
+        Sel::SketchPattern { id } => crate::sketch_pattern_tree::active_label(&app.session, id),
         Sel::Vertex { body, .. } => format!("Vertex · {body}"),
         Sel::PointCloudPoint { cloud, index, .. } => {
             let name = app.session.doc.point_clouds.iter().find(|c| c.id == *cloud).map(|c| c.name.as_str()).unwrap_or("Point Cloud");
@@ -829,6 +829,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         Sel::SketchCurve { id, .. } => curve(app.session.active_sketch, id),
         Sel::ExternalSketchCurve { sketch, id } => curve(Some(*sketch), id),
         Sel::SketchConstraint { .. } => "dimension",
+        Sel::SketchPattern { .. } => "sketch_rect_pattern",
         Sel::Edge { .. } | Sel::CutEdge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::CutFace { .. } => "section",
@@ -953,7 +954,7 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
         Sel::Vertex { body, .. } | Sel::Edge { body, .. } | Sel::Face { body, .. } | Sel::Body { name: body } => body_hierarchy(app, body),
         Sel::CutFace { body, .. } | Sel::CutEdge { body, .. } | Sel::CutVertex { body, .. } => body_hierarchy(app, body),
         Sel::Occurrence { path } => occurrence_chain(app, path),
-        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } => {
+        Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchCurve { .. } | Sel::SketchConstraint { .. } | Sel::SketchPattern { .. } => {
             let Some(sid) = app.session.active_sketch else { return Vec::new() };
             let comp = app.session.doc.feature(sid).map(|f| f.component).unwrap_or(0);
             let mut segs = component_chain(app, comp);
@@ -1121,7 +1122,7 @@ fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
         {
             d.prepare_add_pick(&app.session, &row.sel);
         }
-        crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
+        crate::viewport::dialog_pick_with_add(app, &row.hit, row.sel.clone(), add);
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
         crate::brush_3d::remember_pick(app, &row.hit);
@@ -1472,7 +1473,7 @@ pub(crate) fn hovered_profile(app: &SolveApp) -> Option<(u64, usize)> {
 /// While the list is open, the hovered row is what the viewport lights up.
 pub fn hover_override(app: &mut SolveApp) {
     let Some(popup) = active_popup(app) else { return };
-    let section = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::Section { .. }));
+    let section = app.dialog.as_ref().is_some_and(|d| crate::dialogs::section_box::by_plane(&d.kind));
     app.viewport.hover =
         popup.hovered.and_then(|i| popup.rows.get(i)).filter(|row| !matches!(row.sel, Sel::Body { .. } | Sel::Occurrence { .. })).map(|row| {
             match (&row.hit, &row.sel) {
