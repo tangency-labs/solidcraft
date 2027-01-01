@@ -179,7 +179,12 @@ pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
             }
         })
         .collect();
-    Some(parts.join(solidcraft_ui_text::tr_by_id("forms.selection.separator")))
+    let selected = parts.join(solidcraft_ui_text::tr_by_id("forms.selection.separator"));
+    // Of one face, the general tolerance that holds for it (#36553).
+    Some(match crate::model_general_tolerance::status(app) {
+        Some(held) => format!("{selected} · {held}"),
+        None => selected,
+    })
 }
 
 fn component(app: &SolveApp, id: u64) -> Option<&str> {

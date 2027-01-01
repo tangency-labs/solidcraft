@@ -50,6 +50,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
                 crate::model_gdt::annotate_on(app, plane);
             }
         }
+        "ui.generalTolerance" => {
+            let plane = id_of(p, "plane");
+            let of_plane = plane.and_then(|id| app.session.doc.annotations.plane(id)).map(|plane| plane.component);
+            let dimension =
+                plane.zip(p.get("dimension").and_then(|d| d.as_str())).map(|(plane, id)| Sel::SketchConstraint { id: format!("{plane}:{id}") });
+            if let Some(component) = of_plane.or_else(|| id_of(p, "component")) {
+                crate::model_general_tolerance::open(app, component, dimension);
+            }
+        }
         "ui.deleteAnnotationPlane" => {
             if let Some(plane) = id_of(p, "plane")
                 && let Err(why) = app.run("annotation.plane.delete", json!({ "plane": plane }))

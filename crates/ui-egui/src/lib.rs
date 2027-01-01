@@ -241,6 +241,7 @@ pub mod mesh_units;
 pub mod messages;
 pub(crate) mod model_annotations;
 pub(crate) mod model_gdt;
+pub(crate) mod model_general_tolerance;
 pub(crate) mod model_notes;
 pub(crate) mod model_weld_symbols;
 pub(crate) mod motion;

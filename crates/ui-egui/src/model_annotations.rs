@@ -715,6 +715,10 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
     })
     .collect();
     items.push(Item::sep());
+    items.push(
+        Item::action("ui.generalTolerance", tr!("ui.general_tolerance.open"), "drawing_gdt").with(serde_json::json!({ "component": component })),
+    );
+    items.push(Item::sep());
     items.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(serde_json::json!({"key": folder_key(component)})));
     items
 }
@@ -738,7 +742,8 @@ pub(crate) fn browser_rows(
     let notes = notes_on(app, component, None);
     // Weld symbols are the root's: welds belong to the design.
     let welds = if component == 0 { crate::model_weld_symbols::worked(app) } else { std::sync::Arc::default() };
-    if (planes.is_empty() && notes.is_empty() && welds.is_empty()) || app.tree.search.on() {
+    let general = app.session.doc.annotations.general_of(component).is_some();
+    if (planes.is_empty() && notes.is_empty() && welds.is_empty() && !general) || app.tree.search.on() {
         return None;
     }
     let key = folder_key(component);
@@ -759,6 +764,21 @@ pub(crate) fn browser_rows(
     }
     if !open {
         return menu;
+    }
+    if general {
+        let r = node_row(
+            rows,
+            Spec { key: &format!("{key}/general"), ..Default::default() },
+            Row { depth: depth + 1, icon: "drawing_gdt", label: tr!("ui.general_tolerance.title"), name: true, ..Default::default() },
+        );
+        // Its folder's menu has it too.
+        menu = r
+            .secondary
+            .map(|p| (p, crate::context_menu::Target::Folder { component, folder: "annotations".into(), scope: format!("c{component}") }))
+            .or(menu);
+        if r.double {
+            crate::model_general_tolerance::open(app, component, None);
+        }
     }
     // Marks come from every annotation, shown or not: a hidden plane's lost frame still reads lost.
     let worked = worked(app);

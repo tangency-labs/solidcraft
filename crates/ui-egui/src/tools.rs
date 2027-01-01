@@ -32,6 +32,19 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
             reason: "takes measured points from a program and saves their flatness check",
         })
     },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.general.clear",
+            reason: "takes a component's general tolerance away; its window does that when it is left empty",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "annotation.general.inspect",
+            reason: "reads which tolerance holds for each dimension and changes nothing",
+        })
+    },
+    crate::model_general_tolerance::registration,
     || Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive { command: "assembly.clash_review.list", reason: "lists records" }),
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {

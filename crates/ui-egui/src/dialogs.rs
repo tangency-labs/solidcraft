@@ -868,6 +868,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             Note(crate::model_notes::Draft),
             /// Datum Feature and Feature Control Frame on the model (`model_gdt`).
             ModelGdt(Box<crate::model_gdt::Tool>),
+            GeneralTolerance(Box<crate::model_general_tolerance::Form>),
             /// Edit Text: a sketch text's content and placement (`sketch_text`).
             Text(Box<crate::sketch_text::Tx>),
             TextMove(crate::sketch_text_move::TextMove),
@@ -2325,6 +2326,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
                     .or_else(|| crate::model_gdt::start(app, id))
+                    .or_else(|| crate::model_general_tolerance::start(app, id))
                     .or_else(|| crate::sketch_text::start(app, id))
                     .or_else(|| crate::sketch_text_move::start(app, id))
                     .or_else(|| crate::sketch_modify_ui::start(app, id))?;
@@ -6092,6 +6094,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::TsplineEdit(_) => "ui.tspline.edit_title",
         Kind::Note(_) => "ui.note_title",
         Kind::ModelGdt(k) => k.title(),
+        Kind::GeneralTolerance(_) => "ui.general_tolerance.title",
         Kind::Generator(_) => "ui.generator.title",
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
@@ -15186,6 +15189,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
         Kind::Note(k) => return crate::model_notes::commands(app, k, &d.inputs),
         Kind::ModelGdt(k) => return crate::model_gdt::commands(app, k, &d.inputs),
+        Kind::GeneralTolerance(k) => return crate::model_general_tolerance::commands(app, k, &d.inputs),
     };
     let mut params = params;
     d.kind.fill_simple_params(&mut params);

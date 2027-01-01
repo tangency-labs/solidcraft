@@ -303,7 +303,7 @@ fn standard(app: &SolveApp, component: u64) -> Standard {
 }
 
 /// The component body `body` belongs to now.
-fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
+pub(crate) fn body_component(app: &SolveApp, body: &str) -> Option<u64> {
     let state = app.session.model.state();
     state.body(body).map(|b| app.session.doc.model_body_component(b))
 }
@@ -323,15 +323,19 @@ fn picked_dimension(inputs: &[SelInput]) -> Option<(u64, &str)> {
 /// Whether dimension `id` of annotation plane `plane` is picked in the open tool's Feature: the view
 /// draws it as picked.
 pub(crate) fn dimension_picked(app: &SolveApp, plane: u64, id: &str) -> bool {
-    app.dialog.as_ref().is_some_and(|d| matches!(d.kind, DialogKind::ModelGdt(_)) && picked_dimension(&d.inputs) == Some((plane, id)))
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(d.kind, DialogKind::ModelGdt(_) | DialogKind::GeneralTolerance(_)) && picked_dimension(&d.inputs) == Some((plane, id))
+    })
 }
 
 /// The annotation plane's dimension under `p` of window `window`, in the view being drawn, that a click
 /// there picks into the open tool's Feature: its plane, its id and where its value is.
 pub(crate) fn dimension_at(app: &SolveApp, window: egui::ViewportId, p: Pos2) -> Option<(u64, String, egui::Rect)> {
     let d = app.dialog.as_ref()?;
-    let DialogKind::ModelGdt(k) = &d.kind else { return None };
-    let takes = !k.placing(&d.inputs) && d.active_input().is_some_and(|i| i.accept & selection::DIMENSIONS != 0);
+    let takes = match &d.kind {
+        DialogKind::ModelGdt(k) => !k.placing(&d.inputs) && d.active_input().is_some_and(|i| i.accept & selection::DIMENSIONS != 0),
+        _ => crate::model_general_tolerance::takes_dimension(d),
+    };
     if takes { crate::dim_view::plane_dimension_in(window, app.viewport.tile, p) } else { None }
 }
 
@@ -872,6 +876,14 @@ pub(crate) fn run(app: &mut SolveApp, k: &Tool, inputs: &[SelInput]) -> Result<(
 pub(crate) fn click(app: &mut SolveApp, window: egui::ViewportId, proj: &Proj, p: Pos2, double: bool) -> bool {
     match app.dialog.as_ref() {
         Some(d) => {
+            if crate::model_general_tolerance::takes_dimension(d) {
+                let Some((plane, id, _)) = dimension_at(app, window, p) else { return false };
+                if let Some(mut d) = app.dialog.take() {
+                    d.pick(&app.session, Sel::SketchConstraint { id: format!("{plane}:{id}") });
+                    app.dialog = Some(d);
+                }
+                return true;
+            }
             let DialogKind::ModelGdt(k) = &d.kind else { return false };
             if !k.placing(&d.inputs) {
                 if double && k.what == What::Gdt {

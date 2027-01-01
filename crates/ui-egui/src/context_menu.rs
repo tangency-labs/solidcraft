@@ -908,11 +908,16 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         ],
         Target::AnnotationPlane { id } => vec![
             act("ui.annotateOnPlane", "Annotate", "drawing_gdt").with(json!({ "plane": id })),
+            act("ui.generalTolerance", tr!("ui.general_tolerance.open"), "drawing_gdt").with(json!({ "plane": id })),
             Item::sep(),
             act("ui.deleteAnnotationPlane", "Delete", "delete").with(json!({ "plane": id })),
         ],
         Target::PlaneDimension { plane, id } => {
-            vec![act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id }))]
+            vec![
+                act("ui.generalTolerance", tr!("ui.general_tolerance.open"), "drawing_gdt").with(json!({ "plane": plane, "dimension": id })),
+                Item::sep(),
+                act("ui.deletePlaneDimension", "Delete", "delete").key("Del").with(json!({ "plane": plane, "dimension": id })),
+            ]
         }
         Target::Note { id } => vec![
             act("ui.editNote", "Edit Note", "edit").with(json!({ "note": id })),
@@ -4705,8 +4710,10 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::Folder { component: id, folder, scope } => {
             // The Annotations folder (RFC 0025) is there while the component has an annotation plane.
             // Notes alone show the root's (they are design-wide).
-            let annotations =
-                folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
+            let annotations = folder == "annotations"
+                && (doc.annotations.planes.iter().any(|p| p.component == *id)
+                    || doc.annotations.general_of(*id).is_some()
+                    || (*id == 0 && !doc.notes.is_empty()));
             // the design's weld folders are there while it has a weld (W41)
             let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
             let canvases = folder == "canvases" && *id == 0 && !doc.canvases.is_empty();
