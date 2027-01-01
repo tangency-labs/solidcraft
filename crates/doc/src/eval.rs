@@ -43303,12 +43303,6 @@ fn repair_placed_mesh(
     Ok(repaired)
 }
 
-/// [`repair_placed_mesh`] for a mesh that lies in the design as it is, in a millimetre design.
-#[cfg(feature = "mesh-convert")]
-fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
-    repair_placed_mesh(&Document::default(), &crate::IDENTITY, positions, triangles)
-}
-
 /// Why a repaired mesh that is still not closed is refused, and where: places are the design's
 /// (`world` takes the mesh there), in the design's own length unit.
 #[cfg(feature = "mesh-convert")]
@@ -43368,6 +43362,11 @@ fn unclosed_mesh(doc: &Document, world: &Mat, report: &solidcraft_feature_mesh_f
 #[cfg(all(test, feature = "mesh-convert"))]
 mod repair_mesh_tests {
     use super::*;
+
+    /// [`repair_placed_mesh`] for a mesh that lies in the design as it is, in a millimetre design.
+    fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_feature_mesh_fit::ops::mesh::MeshRepair> {
+        repair_placed_mesh(&Document::default(), &crate::IDENTITY, positions, triangles)
+    }
 
     #[test]
     fn a_repair_cancelled_while_it_runs_is_a_cancelled_kernel_step_not_an_invalid_mesh() {
