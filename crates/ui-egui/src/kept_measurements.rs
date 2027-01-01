@@ -447,7 +447,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
         }
         width = width.max(slot.width());
         corner = slot.right_bottom() + vec2(0.0, 4.0);
-        let min = kept.callout_position.map_or(slot.min, |at| travel.lerp_inside(at));
+        // A position read from a file can bypass the command's range check.
+        // Fall back to the column before interpolation can overflow.
+        let placed = kept.callout_position.filter(|xy| xy.iter().all(|v| (0.0..=1.0).contains(v)));
+        let min = placed.map_or(slot.min, |at| travel.lerp_inside(at));
         let mut rect = Rect::from_min_size(travel.clamp(min), size);
         let id = egui::Id::unique(("kept_callout", &model, app.viewport.tile, kept.id));
         if let Some(position) = place(ui, id, travel, &mut rect) {

@@ -1223,6 +1223,27 @@ fn kept_callouts_start_and_stay_below_the_ribbon() {
     }
 }
 
+#[test]
+fn kept_callout_with_an_invalid_saved_position_uses_its_column() {
+    let mut h = plate_pin_and_stop();
+    keep_the_three(&mut h);
+    h.app.dialog = None;
+    let id = h.app.session.doc.measurements[0].id;
+    h.app.run("measurement.callout", json!({"measurement":id, "visible":true})).unwrap();
+    crate::kept_measurements::settle(&mut h);
+    let key = format!("measure:callout:{id}");
+    let column = crate::scenario::rect_of(&key).unwrap();
+    let mut record = serde_json::to_value(&h.app.session.doc.measurements[0]).unwrap();
+    for position in [[1e38, 0.5], [0.5, -0.1], [0.5, 1.1]] {
+        record["callout_position"] = json!(position);
+        std::sync::Arc::make_mut(&mut h.app.session.doc).measurements[0] = serde_json::from_value(record.clone()).unwrap();
+        crate::kept_measurements::settle(&mut h);
+        let label = crate::scenario::rect_of(&key).unwrap();
+        assert!(h.app.viewport.rect.unwrap().contains_rect(label));
+        assert_eq!(label, column);
+    }
+}
+
 /// #39287: the callout survives closing Measure. A drag edits the presentation
 /// once, and neither hiding nor reopening the saved record discards its position.
 #[test]
