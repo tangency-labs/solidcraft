@@ -92,7 +92,7 @@ use crate::geom::tol::are_same;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{max2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
+use crate::math::{det, max2, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -104,7 +104,9 @@ use crate::surface::surface_cache::p2::BoundingPlane;
 use crate::surface::surface_cache::PatchBoundaryBoundingPlanes;
 
 use super::folded_corner::{folded_corner, FoldedCorner};
-use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
+use super::p1::{
+    flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt, STEEP_CROSSING_SIN,
+};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
 
@@ -140,6 +142,14 @@ fn arc_span(a: &TsectPnt, b: &TsectPnt) -> f64 {
     let chord = a.crv_pos().distance(b.crv_pos());
     let cos_turn = a.crv_deriv().dot(b.crv_deriv()).clamp(-1.0, 1.0);
     2.0 * chord / (1.0 + sqrt((1.0 + cos_turn) / 2.0))
+}
+
+/// Whether the surfaces cross at less than 30 degrees ([`STEEP_CROSSING_SIN`]) at an end of the
+/// span from `a` to `b`.
+fn crosses_shallow(a: &TsectPnt, b: &TsectPnt) -> bool {
+    [a, b]
+        .into_iter()
+        .any(|p| det::sin(p.tangent_plane_angle_rad).abs() < STEEP_CROSSING_SIN)
 }
 
 /// Whether the cubic span from `a` to `b`, its end derivatives the tangents times the span's
@@ -1140,9 +1150,10 @@ impl SurfaceIntersector<'_> {
         let Some(first) = pnts.first() else {
             return Ok(());
         };
-        // Not upstream (solidcore#3781): the spans of a curve that leaves a shallow crossing by
-        // more than the tolerance get the length of the arc they stand for, where two bodies are
-        // joined, cut or intersected (`Caches::arc_spans`)
+        // Not upstream (solidcore#3781): the shallow spans of a curve that leaves a shallow
+        // crossing by more than the tolerance get the length of the arc they stand for, where two
+        // bodies are joined, cut or intersected (`Caches::arc_spans`). Where the surfaces cross
+        // steeply the curve stays as traced: a round of an edge it ends at there runs onto it
         let mut to_arcs = false;
         let asked = k.caches.arc_spans.get();
         for w in pnts.windows(2).take_while(|_| asked) {
@@ -1215,7 +1226,7 @@ impl SurfaceIntersector<'_> {
 
             // 1. add the curve's next knot
             let mut scale = curr.curve_parameter - prev.curve_parameter;
-            if to_arcs {
+            if to_arcs && crosses_shallow(prev, curr) {
                 if let Some(length) = self.arc_length_kept(k, prev, curr)? {
                     grown += length - (curr.curve_parameter - prev.curve_parameter);
                     scale = length;

@@ -1599,7 +1599,7 @@ pub struct Caches {
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) cover_across_sweeps: Cell<bool>,
     /// Not upstream (tangency-labs/solidcore#3781): whether an intersection curve that leaves a
-    /// shallow crossing by more than the tolerance gets the arc length of each of its spans
+    /// shallow crossing by more than the tolerance gets the arc length of each shallow span
     /// (`SurfaceIntersector::flush_curve`). Set while two bodies are joined, cut or intersected
     /// ([`Kernel::with_arc_spans`]); the curves a blend or an offset cuts its own sheets with
     /// keep their chords, and with them the parameters those steps match them by. A [`Cell`] as

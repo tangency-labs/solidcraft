@@ -119,10 +119,11 @@
 //!   angle `a`, points of both stay within `d` of each other as far as `d / sin a` from the
 //!   crossing, so a span passed 2.8e-5 off the curve two cylinders overlapping by 0.01 cross
 //!   in, at a tolerance of 2e-5. The points were on the curve; the spans between them were
-//!   given their chords as length, which flattens an arc. `flush_curve` gives the spans of a
-//!   curve that leaves a crossing shallower than 30 degrees by more than the tolerance the
-//!   length of the arc between their ends ([`SurfaceIntersector::span_near_crossing`],
-//!   `arc_span`). The points stay, and so does every curve within the tolerance.
+//!   given their chords as length, which flattens an arc. Where a curve leaves a crossing
+//!   shallower than 30 degrees by more than the tolerance
+//!   ([`SurfaceIntersector::span_near_crossing`]), `flush_curve` gives its spans at less than
+//!   30 degrees the length of the arc between their ends (`arc_span`). The points stay, and so
+//!   do its steeper spans and every curve within the tolerance.
 //! - **Not ported here.** `SmTsectPnt::Dump` / `Draw` (debug output) and the
 //!   `SM_DEBUG_CODE` blocks (graphics and jump statistics).
 //!
@@ -187,7 +188,7 @@ const NUM_SPAN_TEST_POINTS: usize = 5;
 
 /// The sine of the crossing angle from which [`SurfaceIntersector::span_near_crossing`] asks
 /// nothing: the surfaces' own distance bounds that of the crossing within twice.
-const STEEP_CROSSING_SIN: f64 = 0.5;
+pub(super) const STEEP_CROSSING_SIN: f64 = 0.5;
 
 /// Spans whose ends both cross steeper than this sine are not measured: a span turns too
 /// little to reach [`STEEP_CROSSING_SIN`] between them.
