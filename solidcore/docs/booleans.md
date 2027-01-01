@@ -714,6 +714,16 @@ planes is cut to the bounds of both faces first, and one that is shorter than th
 them, past a corner of a facet's bounds, is a point already (`Plane::intersect_with_plane`): such a
 facet still leaves the loop open.
 
+The same piece can lie at an end of the curve. The line of two planes ends with the smaller of the
+two faces' parameter boxes, and where a narrow facet's corner reaches the side of its box, both its
+edges are crossed beside that end: 1.1e-6 and 5.9e-8 from it, at a tolerance of 6.75e-6. When the
+two faces' classifications of the curve are given the same pieces (`homogenize_boundaries`,
+`intersect/curve_class/p6.rs`), a crossing within the two zone tolerances of an end is otherwise
+snapped onto it, and the shortest piece is taken out: one of the two crossings was left, and a block
+could neither cut nor join nor intersect such a body. A boundary of a piece that crosses a face from
+one edge to another is therefore kept there too, however near the end it is (`solidcore-ops`
+`split/tests.rs`, `a_block_cuts_a_faceted_body_where_a_facets_line_ends_beside_two_of_its_edges`).
+
 Two edges that coincide, one of each body, are one proto edge. The crossing of the one's face with
 the face beside the other runs there too, off the one by up to its tolerance. Where the gaps come
 near the tolerance (a tool swept along a pocket's curved rim) a stretch of that crossing leaves the

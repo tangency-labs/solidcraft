@@ -2412,19 +2412,20 @@ fn homogenize_boundaries<O: ClassObject>(
                 &ivl.end
             };
             let lower = if index > 0 {
-                src.at(index - 1)?.mid.point_class()
+                Some(src.at(index - 1)?)
             } else {
-                Pc::Unknown
+                None
             };
             let upper = if index < count {
-                src.at(index)?.mid.point_class()
+                Some(src.at(index)?)
             } else {
-                Pc::Unknown
+                None
             };
             let up = (pos == IntervalPosition::Start && param < ivl.min())
                 || (pos == IntervalPosition::End && param < ivl.max());
             // the source's piece between its boundary and the end it was found at
-            let piece = if up { upper } else { lower };
+            let between = if up { upper } else { lower };
+            let piece = between.map_or(Pc::Unknown, |i| i.mid.point_class());
             let same_class = ivl.mid.point_class() == end.point_class();
             // Not upstream (tangency-labs/solidcore#3700): a piece the source has inside its
             // object is kept too when its two ends are two points, farther apart than the
@@ -2435,13 +2436,21 @@ fn homogenize_boundaries<O: ClassObject>(
             // piece, and a crossing of a sliver face 7e-7 long between two of its edges
             // became a point at one end, while the faces beside it kept their curves' ends at
             // the other: the loop was left open between them.
+            //
+            // So is a piece that crosses a face from one of its edges to another, however short
+            // it is (`CurveInterval::crosses_a_face`). Two planes' line ends with the boxes of
+            // their faces, and where a facet's corner reaches its box's side the line crosses two
+            // of the facet's edges beside that end, 1.1e-6 and 5.9e-8 from it. The second, with
+            // nothing of the facet beyond it, was kept and the first snapped onto the end.
             let inside_found = (pos == IntervalPosition::Start && param > ivl.min())
                 || (pos == IntervalPosition::End && param < ivl.max());
             let two_points = same_class
                 && inside_found
                 && matches!(piece, Pc::Face | Pc::Edge)
                 && found.end_dist_3d.abs() > tol.max(end.obj_zone_tol_3d(k, geometry)?);
-            if same_class && (piece == Pc::Unknown || two_points) {
+            let crosses =
+                same_class && inside_found && between.is_some_and(CurveInterval::crosses_a_face);
+            if same_class && (piece == Pc::Unknown || two_points || crosses) {
                 pos = IntervalPosition::Inside;
                 force = true;
             }
