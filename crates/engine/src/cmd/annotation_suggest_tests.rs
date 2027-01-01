@@ -158,7 +158,7 @@ fn a_plate_is_seated_centred_and_kept_from_turning_and_says_what_a_missing_pin_l
     let turn = &reply["free"]["turns"][0];
     let near = |v: &Value, to: f64| (v.as_f64().unwrap() - to).abs() < 1e-6;
     assert!(near(&turn["point"][0], 20.0) && near(&turn["point"][1], 25.0) && near(&turn["axis"][2], 1.0), "{turn}");
-    assert_eq!(reply["free"]["text"], "turns about Z through (20, 25, 2.5)", "{reply}");
+    assert_eq!(reply["free"]["text"], "turns about Z through (20, 25, 2.5) mm", "{reply}");
 }
 
 /// #36625, second acceptance test: two seats on one axis make the common datum A-B, the shoulder is
@@ -176,7 +176,7 @@ fn a_shaft_has_a_common_axis_and_a_stop_and_another_datum_changes_what_is_sugges
         (&json!(["A", "B"]), &json!(4), &json!([stop.to_string()]), &json!(["C"]), &json!(1))
     );
     // A shaft may turn about its own axis: that is said, not hidden.
-    assert_eq!(reply["free"]["text"], "turns about Z through (0, 0, 52.5)", "{reply}");
+    assert_eq!(reply["free"]["text"], "turns about Z through (0, 0, 52.5) mm", "{reply}");
     for of in [one, two, stop, seal, groove] {
         let frame = row(&reply, &format!("circular_runout:{of}"));
         assert_eq!((&frame["datums"], &frame["state"], &frame["open"]), (&json!([["A", "B"]]), &json!("needs_value"), &json!(["value"])), "{frame}");
@@ -480,7 +480,20 @@ fn a_budget_warns_and_equal_supports_are_named_as_the_persons_choice() {
     let pick = json!([{"id": format!("size:{bore}"), "value_mm": 0.05}, position]);
     let reply = suggest(&mut s, json!({"accept": pick}));
     let issue = reply["issues"].as_array().unwrap().iter().find(|i| i["code"] == "over_budget").unwrap_or_else(|| panic!("{reply}"));
-    assert!(issue["blocks"] == false && issue["reason"].as_str().unwrap().contains("0.2 mm"), "{issue}");
+    assert!(issue["blocks"] == false && issue["reason"].as_str().unwrap().contains("take 0.2 mm together"), "{issue}");
+    // What is said about lengths follows the design's unit; the numbers of a reply are mm.
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let inches = suggest(&mut s, json!({"accept": pick}));
+    let issue = inches["issues"].as_array().unwrap().iter().find(|i| i["code"] == "over_budget").unwrap_or_else(|| panic!("{inches}"));
+    let said = issue["reason"].as_str().unwrap();
+    assert!(said.contains("take 0.007874 in together") && said.contains("budget of 0.005906 in") && !said.contains("mm"), "{said}");
+    run(&mut s, "document.units", json!({"units": "mm"}));
+    // Tolerances that take the budget exactly are within it, though 0.1 + 0.2 is a hair above 0.3.
+    run(&mut s, "annotation.role.set", json!({"role": bore, "set": {"budget_mm": 0.3}}));
+    let mut exact = pick.clone();
+    exact[1]["value_mm"] = json!(0.2);
+    let reply = suggest(&mut s, json!({"accept": exact}));
+    assert!(!reply["issues"].as_array().unwrap().iter().any(|i| i["code"] == "over_budget"), "{reply}");
     accepted(&mut s, json!({"accept": pick}));
 
     let mut s = Session::default();
@@ -490,6 +503,57 @@ fn a_budget_warns_and_equal_supports_are_named_as_the_persons_choice() {
     let said = reply["ambiguities"][0].as_str().unwrap_or_else(|| panic!("{reply}"));
     assert!(said.contains(&a.to_string()) && said.contains(&b.to_string()) && said.contains("order"), "{said}");
     assert!(reply["alternatives"].as_array().unwrap().iter().any(|o| o["order"] == json!([[b.to_string()], [a.to_string()]])), "{reply}");
+}
+
+/// In a design in inches the places of what stays free are said in inches, each with the unit.
+#[test]
+fn places_are_said_in_the_unit_of_the_design() {
+    let (mut s, [_, _, pin]) = plate_with_functions();
+    run(&mut s, "annotation.role.clear", json!({"role": pin}));
+    let mm = suggest(&mut s, json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let inches = suggest(&mut s, json!({}));
+    assert_eq!(mm["free"]["turns"], inches["free"]["turns"], "the numbers of a reply are mm");
+    assert_eq!(mm["free"]["text"], "turns about Z through (20, 25, 2.5) mm", "{mm}");
+    assert_eq!(inches["free"]["text"], "turns about Z through (0.7874, 0.9843, 0.0984) in", "{inches}");
+}
+
+/// The same acceptance makes the same annotations in a design in mm and in one in inches: no value or
+/// place is read in the design's unit on the way.
+#[test]
+fn accepting_makes_the_same_in_every_unit() {
+    let made = |units: &str| {
+        let (mut s, [_, _, stop, bore]) = four_bores();
+        run(&mut s, "document.units", json!({"units": units}));
+        // The same standard in both: by default it follows the unit.
+        run(&mut s, "annotation.standard", json!({"standard": "iso"}));
+        let pick = json!([
+            {"id": format!("datum:{stop}"), "letters": "C"},
+            {"id": format!("size:{bore}"), "value_mm": 0.0508},
+            {"id": format!("position:{bore}"), "value_mm": 0.254},
+        ]);
+        accepted(&mut s, json!({"accept": pick}));
+        s
+    };
+    let (mm, inches) = (made("mm"), made("in"));
+    let deviation = |s: &Session| {
+        let planes = &s.doc.annotations.planes;
+        planes.iter().flat_map(|p| &p.sketch.constraints).find_map(|c| c.tolerance.clone()).unwrap_or_else(|| panic!("{planes:?}"))
+    };
+    let near = |v: f64| (v - 0.0508).abs() < 1e-12;
+    for s in [&mm, &inches] {
+        let found = deviation(s);
+        assert!(matches!(found, DimensionTolerance::PlusMinus { plus, minus } if near(plus) && near(minus)), "{found:?}");
+    }
+    let shown = |s: &Session| {
+        let of = |p: &solidcraft_doc::annotations::AnnotationPlane| {
+            let texts: Vec<_> = p.sketch.constraints.iter().filter_map(|c| c.text).collect();
+            let frames: Vec<_> = p.frames.iter().map(|f| (f.at, f.frame(standard_of(s, 0)))).collect();
+            format!("{texts:?} {frames:?} {:?}", p.datums.iter().map(|d| d.at).collect::<Vec<_>>())
+        };
+        s.doc.annotations.planes.iter().map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&mm), shown(&inches));
 }
 
 /// A function follows its body's name, goes along into a copy and an extracted part, and says so

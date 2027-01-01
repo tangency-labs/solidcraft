@@ -210,8 +210,8 @@ impl FaceRole {
                 format!("the reason for a fit is at most {MAX_WHY_BYTES} bytes, without control characters")
             })?;
         }
-        let budget = self.budget_mm.is_none_or(|b| b > 0.0 && b <= MAX_BUDGET_MM);
-        require(budget, || format!("a tolerance budget is above 0 and at most {MAX_BUDGET_MM} mm"))
+        require(self.budget_mm.is_none_or(|b| b > 0.0), || "a tolerance budget must be a length above 0".into())?;
+        require(self.budget_mm.is_none_or(|b| b <= MAX_BUDGET_MM), || format!("a tolerance budget is at most {MAX_BUDGET_MM} mm"))
     }
 }
 

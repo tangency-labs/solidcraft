@@ -70,7 +70,14 @@ fn tick(h: &mut Harness, id: &str) {
 
 /// The panel with the four functions of the example set: f1 support, f2 side, f3 stop, f4 bore.
 fn example() -> Harness {
+    example_in("mm")
+}
+
+fn example_in(units: &str) -> Harness {
     let mut h = plate();
+    if units != "mm" {
+        h.app.run("document.units", json!({"units": units})).unwrap();
+    }
     h.app.start(ACCEPT);
     h.frames(2);
     set(&mut h, face(50.0, 30.0, 10.0), "support");
@@ -114,6 +121,98 @@ fn the_panel_shows_what_ok_makes_and_writes_nothing_before() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert_eq!(h.app.session.doc.annotations, doc.annotations);
     assert!(h.app.session.doc.face_roles.is_empty());
+}
+
+/// Tolerances, deviations and budgets are typed and shown in the design's unit: 0.01 in a design in
+/// inches is 0.01 in, in the view before OK and on the model after it. In mm it is 0.01 mm.
+#[test]
+fn lengths_are_typed_and_shown_in_the_unit_of_the_design() {
+    for (units, scale, size, budget, place) in
+        [("mm", 1.0, "±0.002", "0.014 mm", "(80.00, 15.00, 5.00) mm"), ("in", 25.4, "±0.002", "0.014 in", "(3.1496, 0.5906, 0.1969) in")]
+    {
+        let mut h = example_in(units);
+        for id in ["datum:f1", "datum:f2", "datum:f3", "size:f4", "position:f4"] {
+            tick(&mut h, id);
+        }
+        let k = open_panel(&mut h);
+        k.picks.get_mut("size:f4").unwrap().value = "0.002".into();
+        // A decimal comma is fine, and so is a length with a unit of its own.
+        k.picks.get_mut("position:f4").unwrap().value = "0,01".into();
+        k.rows[3].budget = format!("{} mm", 0.012 * scale);
+        let said = reply(&mut h);
+        let near = |a: &Value, b: f64| (a.as_f64().unwrap() - b * scale).abs() < 1e-9;
+        let asked = open_panel(&mut h).answer.as_ref().unwrap().asked.clone();
+        let of = |id: &str| list(&asked, "accept").iter().find(|a| text(a, "id") == id).unwrap()["value_mm"].clone();
+        assert!(near(&of("size:f4"), 0.002) && near(&of("position:f4"), 0.01), "{units}: {asked}");
+        assert!(near(&list(&asked, "draft")[3]["set"]["budget_mm"], 0.012), "{units}: {asked}");
+
+        // The panel: the names of the boxes, the budget's warning and the places of the reasons.
+        for label in ["Tolerance", "Plus and minus"] {
+            assert!(h.widget(&format!("{label} ({units})")).is_some(), "{label} in {units}");
+        }
+        let warned = list(&said, "issues").iter().find(|i| i["code"] == "over_budget").unwrap_or_else(|| panic!("{said}"));
+        assert!(text(warned, "reason").contains(&format!("take {budget} together")), "{warned}");
+        let turn = json!({"slides": [], "turns": [{"axis": [0, 0, 1], "point": [80, 15, 5]}], "text": ""});
+        assert_eq!(free_text(&h.app, &turn), format!("turns about Z through {place}"));
+
+        // The view before OK, and the model after it.
+        let shown = open_panel(&mut h).answer.as_ref().unwrap().preview.clone();
+        assert!(shown.sizes[0].3.contains(size), "{units}: {:?}", shown.sizes);
+        assert!(ready(open_panel(&mut h)), "{said}");
+        let k = panel_mut(&mut h).clone();
+        run(&mut h.app, &k).unwrap();
+        let doc = h.app.session.doc.clone();
+        let frame = doc.annotations.planes.iter().flat_map(|p| &p.frames).next().unwrap();
+        assert!((frame.frame(doc.annotations.standard_in_use(0, &doc.units)).zone.value_mm - 0.01 * scale).abs() < 1e-9, "{units}");
+        let (plane, size_id) = doc
+            .annotations
+            .planes
+            .iter()
+            .find_map(|p| p.sketch.constraints.iter().find(|c| c.tolerance.is_some()).map(|c| (p.id, c.id.clone())))
+            .unwrap();
+        let made = model_annotations::dimension_in(&h.app, &h.app.session, plane, &size_id).unwrap().3;
+        assert_eq!(made, shown.sizes[0].3, "{units}: OK shows what the view showed");
+        let bore = doc.face_roles.iter().find(|r| r.budget_mm.is_some()).unwrap();
+        assert_eq!(saved_row(&doc, bore).budget, "0.012", "{units}: a saved budget comes back in the design's unit");
+    }
+}
+
+/// A number typed before the design changed its unit keeps its size, and what isn't a length is
+/// refused with its reason.
+#[test]
+fn a_typed_length_keeps_its_size_when_the_unit_changes() {
+    let mut h = example();
+    for id in ["datum:f1", "datum:f2", "datum:f3", "size:f4", "position:f4"] {
+        tick(&mut h, id);
+    }
+    open_panel(&mut h).picks.get_mut("position:f4").unwrap().value = "0.254".into();
+    h.frames(2);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.frames(2);
+    assert_eq!(open_panel(&mut h).picks["position:f4"].value, "0.01");
+    for wrong in ["a", "x = 3", "-1", "0", "3 deg"] {
+        open_panel(&mut h).picks.get_mut("position:f4").unwrap().value = wrong.into();
+        let said = reply(&mut h);
+        assert_eq!(text(&list(&said, "issues")[0], "code"), "bad_value", "{wrong}: {said}");
+        assert!(!ready(panel_mut(&mut h)), "{wrong}");
+    }
+}
+
+/// While something stands in the way, the line beside OK names the suggestion and the reason, so
+/// nobody has to scroll for it.
+#[test]
+fn the_line_beside_ok_says_why_it_waits() {
+    let mut h = example();
+    for id in ["datum:f1", "datum:f2", "size:f4", "position:f4"] {
+        tick(&mut h, id);
+    }
+    let said = |h: &Harness| panel(&h.app).and_then(|k| waiting(&h.app, k));
+    open_panel(&mut h).picks.get_mut("position:f4").unwrap().value = "0.2".into();
+    h.frames(2);
+    let line = said(&h).unwrap();
+    assert!(line.starts_with("Position") && line.contains("Thread") && line.contains(": ") && line.contains(" C"), "{line}");
+    press_by_keyboard(&mut h, "Accept Datum C Too");
+    assert!(ready(panel_mut(&mut h)) && said(&h).is_none(), "nothing stands in the way");
 }
 
 /// A frame on a flat face shows the zone it allows, before it is made.
@@ -268,7 +367,7 @@ fn a_saved_function_changes_only_on_ok() {
     h.app.start(ACCEPT);
     h.frames(2);
     assert!(!ready(open_panel(&mut h)), "nothing to do yet");
-    let mut row = saved_row(&h.app.session.doc.face_roles[0]);
+    let mut row = saved_row(&h.app.session.doc, &h.app.session.doc.face_roles[0]);
     assert_eq!((row.fit.as_str(), FUNCTIONS[row.function]), ("H7", "support"));
     row.function = FUNCTIONS.iter().position(|f| *f == "stop").unwrap();
     row.fit.clear();
@@ -279,7 +378,7 @@ fn a_saved_function_changes_only_on_ok() {
     run(&mut h.app, &k).unwrap();
     let saved = h.app.session.doc.face_roles[0].clone();
     assert_eq!((saved.id, saved.role.word(), saved.fit), (role, "stop", None));
-    let mut k = Panel::new(0);
+    let mut k = Panel::new(0, &h.app.session.doc);
     k.clear.insert(role);
     run(&mut h.app, &k).unwrap();
     assert!(h.app.session.doc.face_roles.is_empty());

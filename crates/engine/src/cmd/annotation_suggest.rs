@@ -26,6 +26,7 @@ use cad_geom::held_moves::{Contact as Held, Free, HeldMoves};
 use cad_geom::label_columns::{Columns, label_columns, reach};
 use serde_json::{Value, json};
 use solidcraft_doc::annotations::{ModelControls, is_size_dimension};
+use solidcraft_doc::display_units::{length_number, unit_scale};
 use solidcraft_doc::drawing::dimension::ContactSurface;
 use solidcraft_doc::drawing::gdt::{check_letters, next_letter};
 use solidcraft_doc::face_roles::{self, FaceRole, Made, MadeOn, Role, RoleFace};
@@ -71,6 +72,8 @@ const MOST_ALTERNATIVES: usize = 4;
 const MOST_DATUMS: usize = 3;
 /// Two contact areas this close to each other, as a part of the larger one, are equal.
 const SAME_AREA: f64 = 1e-6;
+/// Sums of tolerances closer than this part of a budget are the same.
+const SAME_LENGTH: f64 = 1e-9;
 /// Where labels go beside the part, in mm on their plane.
 const LABELS: Columns = Columns { gap: 12.0, width: 45.0, step: 10.0 };
 
@@ -167,6 +170,23 @@ fn number(n: f64) -> String {
     if n == 0.0 { "0".into() } else { n.to_string() }
 }
 
+/// The decimals a tolerance is said with at most: 0.0001 in is a tolerance.
+const TOLERANCE_DECIMALS: u8 = 6;
+/// The decimals a place is said with at most.
+const PLACE_DECIMALS: u8 = 3;
+
+/// The number of a length in `units`, without trailing zeros.
+fn in_units(mm: f64, units: &str, decimals: u8) -> String {
+    let text = length_number(mm, units, decimals);
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    if text == "-0" { "0".into() } else { text.into() }
+}
+
+/// A tolerance with its unit, as the design reads lengths.
+fn tolerance(mm: f64, units: &str) -> String {
+    format!("{} {}", in_units(mm, units, TOLERANCE_DECIMALS), unit_scale(units).1)
+}
+
 /// A direction in words: `Z`, or its three parts.
 fn direction(d: Vec3) -> String {
     let named = [("X", Vec3::new(1.0, 0.0, 0.0)), ("Y", Vec3::new(0.0, 1.0, 0.0)), ("Z", Vec3::new(0.0, 0.0, 1.0))];
@@ -176,17 +196,21 @@ fn direction(d: Vec3) -> String {
     }
 }
 
-fn free_result(free: &Free) -> FreeResult {
+/// What stays free in words, each coordinate written by `number` in `unit`.
+pub fn free_words(free: &FreeResult, unit: &str, number: impl Fn(f64) -> String) -> String {
     let mut words: Vec<String> = free.slides.iter().map(|d| format!("slides along {}", direction((*d).into()))).collect();
     words.extend(free.turns.iter().map(|t| {
-        let [x, y, z] = t.point.map(number);
-        format!("turns about {} through ({x}, {y}, {z})", direction(t.axis.into()))
+        let [x, y, z] = t.point.map(&number);
+        format!("turns about {} through ({x}, {y}, {z}) {unit}", direction(t.axis.into()))
     }));
-    FreeResult {
-        slides: free.slides.clone(),
-        turns: free.turns.iter().map(|t| FreeTurnResult { axis: t.axis, point: t.point }).collect(),
-        text: if words.is_empty() { "nothing stays free".into() } else { words.join(", ") },
-    }
+    if words.is_empty() { "nothing stays free".into() } else { words.join(", ") }
+}
+
+fn free_result(free: &Free, units: &str) -> FreeResult {
+    let turns = free.turns.iter().map(|t| FreeTurnResult { axis: t.axis, point: t.point }).collect();
+    let mut out = FreeResult { slides: free.slides.clone(), turns, text: String::new() };
+    out.text = free_words(&out, unit_scale(units).1, |mm| in_units(mm, units, PLACE_DECIMALS));
+    out
 }
 
 /// The functions `request` asks about, each with its faces on the model.
@@ -535,6 +559,8 @@ impl Plan {
 /// Everything worked out for a request.
 struct Worked {
     component: u64,
+    /// The design's length unit.
+    units: String,
     facts: Vec<Fact>,
     model: Vec<OnModel>,
     order: Order,
@@ -725,8 +751,8 @@ impl Builder<'_> {
                 shown.state = SuggestionState::Present;
             } else {
                 shown.state = SuggestionState::Conflict;
-                shown.reason =
-                    format!("frame {id} on the model already asks for {} mm to {}: it stays as it is", number(*value_mm), compartments(&has));
+                let value = tolerance(*value_mm, &self.s.doc.units);
+                shown.reason = format!("frame {id} on the model already asks for {value} to {}: it stays as it is", compartments(&has));
                 shown.remedy = Some("leave the suggestion out, or change that frame with annotation.frame.edit".into());
             }
         }
@@ -909,7 +935,7 @@ fn work(s: &Session, request: &SuggestParams, cmd: &str) -> Result<Worked> {
     }
     let mut plans = b.plans;
     place(s, component, &facts, &mut plans);
-    let worked = Worked { component, facts, model, order, others: found, plans: Vec::new(), letters };
+    let worked = Worked { component, units: s.doc.units.clone(), facts, model, order, others: found, plans: Vec::new(), letters };
     for plan in &mut plans {
         let shown = AcceptParam {
             id: plan.shown.id.clone(),
@@ -1032,7 +1058,8 @@ impl Worked {
         let fact = self.facts.get(plan.fact)?;
         let face = fact.face()?;
         let edge = |f: &Fact, at: Option<Vec3>| Some(json!({"edge": <[f64; 3]>::from(at?), "body": f.face()?.face.body}));
-        let deviation = chosen.value_mm.map(|v| json!({"plus": v, "minus": v}));
+        // `sketch.dimension` reads a tolerance in the design's unit.
+        let deviation = chosen.value_mm.map(|mm| mm * unit_scale(&self.units).0).map(|v| json!({"plus": v, "minus": v}));
         Some(match &plan.make {
             Make::Datum => {
                 let controls = match size {
@@ -1159,7 +1186,7 @@ impl Judge<'_> {
         }
         let value = |text: &str| vec![Remedy { act: RemedyAct::Value, suggestion: id.into(), letters: None, datums: None, text: text.into() }];
         if chosen.value_mm.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
-            self.issue(id, IssueCode::BadValue, "its value must be above 0 mm".into(), value("give a value above 0 mm"));
+            self.issue(id, IssueCode::BadValue, "its value must be a length above 0".into(), value("give a length above 0"));
         }
         match &plan.make {
             Make::Datum => self.datum(plan, chosen),
@@ -1383,13 +1410,15 @@ impl Judge<'_> {
                 }
             }
             let sum: f64 = parts.iter().map(|(_, v)| v).sum();
-            if sum > budget {
-                let list: Vec<String> = parts.iter().map(|(name, v)| format!("{name} {}", number(*v))).collect();
+            // 0.1 and 0.2 take 0.3, not a hair more.
+            if sum > budget + budget * SAME_LENGTH {
+                let units = &self.s.doc.units;
+                let list: Vec<String> = parts.iter().map(|(name, v)| format!("{name} {}", tolerance(*v, units))).collect();
                 let reason = format!(
-                    "the tolerances on it take {} mm together ({}), more than its budget of {} mm",
-                    number(sum),
+                    "the tolerances on it take {} together ({}), more than its budget of {}",
+                    tolerance(sum, units),
                     list.join(", "),
-                    number(budget)
+                    tolerance(budget, units)
                 );
                 let last = parts.first().map_or_else(|| fact.key.clone(), |(name, _)| name.clone());
                 self.issues.push(Issue { suggestion: last, code: IssueCode::OverBudget, blocks: false, reason, remedies: Vec::new() });
@@ -1428,11 +1457,11 @@ fn suggest(s: &mut Session, p: &Value) -> Result<Value> {
             suggestions: datum.iter().filter_map(|i| facts.get(*i)).map(|f| f.id("datum")).collect(),
             adds: *adds,
             holds: held.count(),
-            free: free_result(&held.free()),
+            free: free_result(&held.free(), &s.doc.units),
             reason: first.map(|f| step_reason(f, datum.len() > 1, *adds, held.count(), largest)).unwrap_or_default(),
         });
     }
-    let free = held.map_or_else(|| free_result(&Free::default()), |h| free_result(&h.free()));
+    let free = free_result(&held.map(|h| h.free()).unwrap_or_default(), &s.doc.units);
     reply(SuggestResult {
         component,
         standard: standard_word(standard_of(s, component)).into(),

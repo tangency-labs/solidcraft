@@ -9938,6 +9938,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let seconds = ((crate::now_ms() - job.started) / 1000.0).floor().max(0.0);
                     tr!("dialog.computing", seconds = &format!("{seconds:.0}"))
                 });
+                let text = text.or_else(|| match &d.kind {
+                    Kind::PmiFromFaces(k) => crate::pmi_from_faces::waiting(app, k),
+                    _ => None,
+                });
                 crate::ui_kit::ComputeStatus { text, busy: app.applying.is_some() || app.preview.busy, applying: app.applying.is_some() }
             };
             let before = crate::tool_form::adapter::pending(ctx, d.opened).then(|| crate::dialog_drag_undo::Values::of(&d));
@@ -15289,7 +15293,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
         Kind::Note(k) => return crate::model_notes::commands(app, k, &d.inputs),
         Kind::ModelGdt(k) => return crate::model_gdt::commands(app, k, &d.inputs),
-        Kind::PmiFromFaces(k) => return Ok(crate::pmi_from_faces::commands(k)),
+        Kind::PmiFromFaces(k) => return Ok(crate::pmi_from_faces::commands(app, k)),
     };
     let mut params = params;
     d.kind.fill_simple_params(&mut params);

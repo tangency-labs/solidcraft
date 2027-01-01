@@ -123,6 +123,9 @@ calls for. It never guesses the function from the shape, and it never makes up a
 In the app, open **PMI from Faces** from the Datum Feature or Feature Control Frame panel,
 from a face's right-click menu or from the command search.
 
+**Units.** The panel takes and shows lengths in the unit of the design. `value_mm`, `budget_mm` and
+`point` of the commands are always mm. A length inside a sentence of a reply has its unit.
+
 **The datum order.** Each datum has the number of movements it holds, out of six, and
 what stays free after it. A plate that lies on a face and sits on two bores gives 3, 2 and 1.
 Without the second bore's function the reply says that the plate still turns about the first.

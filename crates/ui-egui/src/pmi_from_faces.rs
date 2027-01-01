@@ -19,14 +19,16 @@ use std::sync::{Arc, Weak};
 use cad_values::{Plane, Vec2, Vec3};
 use egui::Pos2;
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Document;
+use solidcraft_engine::annotation_free_words;
 use solidcraft_engine::doc::drawing::dimension::{EdgePick, ModelFace};
+use solidcraft_engine::doc::{Document, display_units, expr};
 use solidcraft_engine::geom::gdt::Characteristic;
 use solidcraft_engine::{Sel, Session};
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
 use crate::dialogs::{Kind, tool_body::ToolBody};
+use crate::length_input;
 use crate::model_annotations::{self, Placed};
 use crate::model_gdt::zone::Picture;
 use crate::selection::{self, SelInput};
@@ -178,6 +180,8 @@ impl std::fmt::Debug for Preview {
 #[derive(Clone, Debug)]
 pub struct Panel {
     component: u64,
+    /// The design's length unit the boxes were typed in.
+    unit: String,
     /// The row being set, before Set Function.
     new: Row,
     rows: Vec<Row>,
@@ -217,7 +221,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     }
     let faces = SelInput::new("ui.pmi_faces.faces", selection::FACES, true).tip("ui.pmi_faces.faces_tip");
     let mate = SelInput::new("ui.pmi_faces.mate", selection::FACES, false).tip("ui.pmi_faces.mate_tip");
-    Some((Kind::PmiFromFaces(Box::new(Panel::new(app.session.active_component))), vec![faces, mate]))
+    Some((Kind::PmiFromFaces(Box::new(Panel::new(app.session.active_component, &app.session.doc))), vec![faces, mate]))
 }
 
 /// The panel instead of an open tool, with the faces picked there.
@@ -231,9 +235,8 @@ pub(crate) fn open(app: &mut SolveApp) {
 }
 
 impl Row {
-    fn set(&self, component: u64) -> Value {
+    fn set(&self, doc: &Document, component: u64) -> Value {
         let mut set = json!({"function": FUNCTIONS.get(self.function), "load": LOADS.get(self.load)});
-        let budget = ui_kit::parse_number(&self.budget);
         let Some(o) = set.as_object_mut() else { return set };
         if self.role.is_none() {
             o.insert("component".into(), json!(component));
@@ -255,11 +258,23 @@ impl Row {
             o.insert("fit".into(), fit);
         }
         if self.role.is_some() || !self.budget.trim().is_empty() {
-            // What isn't a number is refused by the command, with its reason.
-            o.insert("budget_mm".into(), json!(if self.budget.trim().is_empty() { 0.0 } else { budget.unwrap_or(-1.0) }));
+            o.insert("budget_mm".into(), json!(if self.budget.trim().is_empty() { 0.0 } else { millimetres(doc, &self.budget) }));
         }
         set
     }
+}
+
+/// A length as it is typed, in millimetres: a bare number is in the design's unit. What isn't a
+/// length gives one below 0, which the command refuses with its reason, never left out in silence.
+fn millimetres(doc: &Document, typed: &str) -> f64 {
+    let typed = ui_kit::parse_number(typed).map_or_else(|| typed.trim().to_owned(), |v| v.to_string());
+    let length = length_input::no_definition(&typed, "").ok().and_then(|()| length_input::eval(doc, &typed, expr::Kind::Length).ok());
+    length.filter(|mm| mm.is_finite()).unwrap_or(-1.0)
+}
+
+/// A length for a box whose label names the design's unit: the number alone.
+fn bare(doc: &Document, mm: f64) -> String {
+    length_input::precise(doc, mm).trim_end_matches(length_input::unit(doc)).trim_end().to_owned()
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -271,9 +286,10 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 }
 
 impl Panel {
-    fn new(component: u64) -> Panel {
+    fn new(component: u64, doc: &Document) -> Panel {
         Panel {
             component,
+            unit: length_input::unit(doc).to_owned(),
             new: blank(),
             rows: Vec::new(),
             clear: BTreeSet::new(),
@@ -287,16 +303,16 @@ impl Panel {
     }
 
     /// What the commands take for the panel as it stands.
-    fn request(&self) -> Value {
+    fn request(&self, doc: &Document) -> Value {
         let draft: Vec<Value> = self
             .rows
             .iter()
             .map(|r| match r.role {
-                Some(role) => json!({"role": role, "set": r.set(self.component)}),
-                None => json!({"key": r.key, "set": r.set(self.component)}),
+                Some(role) => json!({"role": role, "set": r.set(doc, self.component)}),
+                None => json!({"key": r.key, "set": r.set(doc, self.component)}),
             })
             .collect();
-        let accept: Vec<Value> = self.picks.iter().filter(|(_, p)| p.on).map(|(id, p)| p.accept(id)).collect();
+        let accept: Vec<Value> = self.picks.iter().filter(|(_, p)| p.on).map(|(id, p)| p.accept(doc, id)).collect();
         let mut out = json!({"component": self.component, "draft": draft, "accept": accept, "clear": self.clear});
         if let (Some(order), Some(o)) = (&self.order, out.as_object_mut()) {
             o.insert("order".into(), json!(order));
@@ -321,7 +337,16 @@ impl Panel {
                 row.faces.iter_mut().chain(&mut row.mate).for_each(|spot| spot.look_up(session));
             }
         }
-        let asked = self.request();
+        if self.unit != length_input::unit(&session.doc) {
+            // A number typed before the design changed its unit keeps its size.
+            for typed in self.rows.iter_mut().map(|r| &mut r.budget).chain(self.picks.values_mut().map(|p| &mut p.value)) {
+                if let (Some(number), Some((_, scale))) = (ui_kit::parse_number(typed), expr::unit_info(&self.unit)) {
+                    *typed = bare(&session.doc, number * scale);
+                }
+            }
+            length_input::unit(&session.doc).clone_into(&mut self.unit);
+        }
+        let asked = self.request(&session.doc);
         if self.answer.as_ref().is_some_and(|a| a.doc.as_ptr() == Arc::as_ptr(&session.doc) && a.asked == asked) {
             return;
         }
@@ -333,12 +358,11 @@ impl Panel {
 }
 
 impl Pick {
-    fn accept(&self, id: &str) -> Value {
+    fn accept(&self, doc: &Document, id: &str) -> Value {
         let mut out = json!({"id": id});
         let Some(o) = out.as_object_mut() else { return out };
         if !self.value.trim().is_empty() {
-            // What isn't a number is refused as a bad value, never left out in silence.
-            o.insert("value_mm".into(), json!(ui_kit::parse_number(&self.value).unwrap_or(-1.0)));
+            o.insert("value_mm".into(), json!(millimetres(doc, &self.value)));
             o.insert("source".into(), json!(SOURCES.get(self.source)));
         }
         if !self.letters.trim().is_empty() {
@@ -486,10 +510,11 @@ fn role_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Va
     let sources = source_names(app);
     // A saved one becomes a row of the panel only when it is changed.
     let saved = app.session.doc.face_roles.iter().filter(|r| r.component == k.component && !k.clear.contains(&r.id));
-    let mut rows: Vec<Row> = saved.filter(|r| !k.rows.iter().any(|x| x.role == Some(r.id))).map(saved_row).collect();
+    let mut rows: Vec<Row> = saved.filter(|r| !k.rows.iter().any(|x| x.role == Some(r.id))).map(|r| saved_row(&app.session.doc, r)).collect();
     let own = rows.len();
     rows.extend(k.rows.iter().cloned());
     let (mut remove, mut used) = (None, false);
+    let budget = tr!(app, "ui.pmi_faces.budget", unit = length_input::unit(&app.session.doc));
     for (i, row) in rows.iter_mut().enumerate() {
         let said = list(reply, "roles").iter().find(|r| text(r, "key") == row.key).cloned().unwrap_or_default();
         let faces = list(&said, "faces").len().max(row.faces.len());
@@ -518,7 +543,7 @@ fn role_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Va
         fields.push(Field::text("fit", "ui.pmi_faces.fit", &mut row.fit, "H7"));
         fields.push(Field::choice("source", "ui.pmi_faces.source", &mut row.source, &sources));
         fields.push(Field::text("why", "ui.pmi_faces.why", &mut row.why, ""));
-        fields.push(Field::text("budget", "ui.pmi_faces.budget", &mut row.budget, ""));
+        fields.push(Field::text("budget", &budget, &mut row.budget, ""));
         fields.push(Field::action("remove", "ui.pmi_faces.remove", true, &mut delete));
         host.show([Field::section(&id, &title, false, fields)]);
         row.compatible |= take;
@@ -542,7 +567,7 @@ fn role_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Va
     used
 }
 
-fn saved_row(r: &solidcraft_engine::doc::face_roles::FaceRole) -> Row {
+fn saved_row(doc: &Document, r: &solidcraft_engine::doc::face_roles::FaceRole) -> Row {
     use solidcraft_engine::doc::face_roles::{Load, ValueSource};
     Row {
         key: r.id.to_string(),
@@ -563,12 +588,20 @@ fn saved_row(r: &solidcraft_engine::doc::face_roles::FaceRole) -> Row {
             Some(ValueSource::Supplier) => 2,
         },
         why: r.fit.as_ref().map(|f| f.why.clone()).unwrap_or_default(),
-        budget: r.budget_mm.map(|v| v.to_string()).unwrap_or_default(),
+        budget: r.budget_mm.map(|mm| bare(doc, mm)).unwrap_or_default(),
     }
 }
 
 fn source_names(app: &SolveApp) -> [&'static str; 3] {
     [tr!(app, "ui.pmi_faces.chosen"), tr!(app, "ui.pmi_faces.required"), tr!(app, "ui.pmi_faces.supplier")]
+}
+
+/// What stays free, its places in the design's unit with the decimals the person set for lengths.
+fn free_text(app: &SolveApp, free: &Value) -> String {
+    let units = &app.session.doc.units;
+    let number = |mm| display_units::length_number(mm, units, app.preferences.length_decimals);
+    serde_json::from_value(free.clone())
+        .map_or_else(|_| text(free, "text").to_owned(), |free| annotation_free_words(&free, display_units::unit_scale(units).1, number))
 }
 
 /// The datum order: what each datum holds and what stays free, and the other orders.
@@ -600,10 +633,11 @@ fn order_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &V
         .map(|x| {
             let letters = list(x, "letters").iter().filter_map(Value::as_str).collect::<Vec<_>>().join("-");
             let free = &x["free"];
+            let said = free_text(app, free);
             let left = if list(free, "slides").is_empty() && list(free, "turns").is_empty() {
-                sentence(text(free, "text"))
+                sentence(&said)
             } else {
-                tr!(app, "ui.pmi_faces.left", what = text(free, "text"))
+                tr!(app, "ui.pmi_faces.left", what = &said)
             };
             (letters, format!("{}. {left}", sentence(text(x, "reason"))))
         })
@@ -653,6 +687,21 @@ fn remedy_label(app: &SolveApp, remedy: &Value) -> Option<String> {
     })
 }
 
+/// A suggestion's line in the list: what it is, and for which function.
+fn title(app: &SolveApp, reply: &Value, x: &Value) -> String {
+    format!("{} · {}", name(app, x), role_name(app, reply, text(x, "role")))
+}
+
+/// Why OK waits, for the line beside it: the first suggestion something stands in the way of, and
+/// what that is.
+pub(crate) fn waiting(app: &SolveApp, k: &Panel) -> Option<String> {
+    let reply = k.reply()?;
+    let issue = list(reply, "issues").iter().find(|i| i["blocks"] == true)?;
+    let why = sentence(text(issue, "reason"));
+    let about = list(reply, "suggestions").iter().find(|x| text(x, "id") == text(issue, "suggestion"));
+    Some(about.map_or_else(|| why.clone(), |x| format!("{}: {why}", title(app, reply, x))))
+}
+
 /// The suggestions of each function: a tick, the reason, what is typed for it, and what stands in
 /// its way with the ways out.
 fn suggestion_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, reply: &Value) {
@@ -662,7 +711,7 @@ fn suggestion_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, repl
         let id = text(x, "id");
         let pick = k.picks.entry(id.to_owned()).or_default();
         let state = text(x, "state");
-        let mut title = format!("{} · {}", name(app, x), role_name(app, reply, text(x, "role")));
+        let mut title = title(app, reply, x);
         let datums = datums_text(x);
         if !datums.is_empty() && pick.datums.is_none() {
             title = format!("{title} · {datums}");
@@ -706,7 +755,9 @@ fn suggestion_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, repl
                 host.show([Field::text(letters_id, "ui.pmi_faces.letters", &mut pick.letters, "")]);
             }
             kind => {
-                let label = if kind == "frame" { "ui.pmi_faces.value" } else { "ui.pmi_faces.deviation" };
+                let unit = length_input::unit(&app.session.doc);
+                let label =
+                    if kind == "frame" { tr!(app, "ui.pmi_faces.value", unit = unit) } else { tr!(app, "ui.pmi_faces.deviation", unit = unit) };
                 if x.get("fit").is_some_and(|f| !f.is_null()) {
                     let line = format!(
                         "{} ({})",
@@ -715,7 +766,7 @@ fn suggestion_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Panel, repl
                     );
                     host.show([Field::value(value_id, "ui.pmi_faces.fit", &line)]);
                 } else {
-                    host.show([Field::text(value_id, label, &mut pick.value, tr!(app, "ui.pmi_faces.open"))]);
+                    host.show([Field::text(value_id, &label, &mut pick.value, tr!(app, "ui.pmi_faces.open"))]);
                     if !pick.value.trim().is_empty() {
                         host.show([Field::choice(source_id, "ui.pmi_faces.source", &mut pick.source, &sources)]);
                     }
@@ -886,13 +937,14 @@ pub(crate) fn ready(k: &Panel) -> bool {
 }
 
 /// OK: the command that saves the functions and makes what is ticked, as one undo step.
-pub(crate) fn commands(k: &Panel) -> Vec<(String, Value)> {
-    vec![(ACCEPT.to_owned(), k.request())]
+pub(crate) fn commands(app: &SolveApp, k: &Panel) -> Vec<(String, Value)> {
+    vec![(ACCEPT.to_owned(), k.request(&app.session.doc))]
 }
 
 /// Runs OK. The command checks again: what changed since the panel last looked is said there.
 pub(crate) fn run(app: &mut SolveApp, k: &Panel) -> Result<(), String> {
-    let reply = app.run(ACCEPT, k.request())?;
+    let asked = k.request(&app.session.doc);
+    let reply = app.run(ACCEPT, asked)?;
     if reply["applied"] == true {
         return Ok(());
     }

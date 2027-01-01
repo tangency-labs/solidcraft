@@ -473,14 +473,14 @@ pub struct Suggestion {
 }
 
 /// A turn a part can still make: about the line through `point` along `axis`.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FreeTurnResult {
     pub axis: Xyz,
     pub point: Xyz,
 }
 
 /// What stays free.
-#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct FreeResult {
     /// Directions it can slide in.
     pub slides: Vec<Xyz>,
