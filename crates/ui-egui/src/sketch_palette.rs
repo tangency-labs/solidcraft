@@ -17,7 +17,8 @@
 
 use crate::i18n::LocaleNames as _;
 use crate::ui_kit::BackingTooltipExt as _;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -55,9 +56,9 @@ impl SketchOpenView {
 }
 
 thread_local! {
-    /// The drawing line type (0 normal, 1 construction, 2 centerline), with the design
-    /// ([`solidcraft_engine::Session::uid`]) and the sketch it is for: sketch ids repeat across designs.
-    static MODE: Cell<(u8, u64, Option<u64>)> = const { Cell::new((0, 0, None)) };
+    /// The drawing line type (0 normal, 1 construction, 2 centerline) and the sketch it is for,
+    /// by design ([`solidcraft_engine::Session::uid`]): sketch ids repeat across designs.
+    static MODE: RefCell<BTreeMap<u64, (u8, Option<u64>)>> = const { RefCell::new(BTreeMap::new()) };
     /// The line new curves are mirrored about, as `sketch.mirror` names it, with the design
     /// ([`solidcraft_engine::Session::uid`]) and the sketch it is in; `None` while Mirror while
     /// drawing is off.
@@ -117,13 +118,13 @@ pub fn dof_text(dof: usize, ok: bool, has_geometry: bool) -> String {
 /// The line type new curves get in the sketch being edited (0 normal, 1 construction,
 /// 2 centerline, 3 infinite); a new sketch starts normal.
 pub fn mode(app: &SolveApp) -> u8 {
-    let (m, design, sk) = MODE.with(Cell::get);
-    if design == app.session.uid && sk.is_some() && sk == app.session.active_sketch { m } else { 0 }
+    let (m, sk) = MODE.with(|c| c.borrow().get(&app.session.uid).copied()).unwrap_or_default();
+    if sk.is_some() && sk == app.session.active_sketch { m } else { 0 }
 }
 
 /// Switch the drawing line type (with a status hint).
 pub fn set_mode(app: &mut SolveApp, m: u8) {
-    MODE.with(|c| c.set((m, app.session.uid, app.session.active_sketch)));
+    MODE.with(|c| c.borrow_mut().insert(app.session.uid, (m, app.session.active_sketch)));
     if let Some(d) = app.dialog.as_mut()
         && let crate::dialogs::Kind::SketchProject { construction, .. } | crate::dialogs::Kind::SketchIntersect { construction, .. } = &mut d.kind
     {
@@ -2821,6 +2822,9 @@ mod tests {
         h.settle();
         assert_eq!(h.app.session.active_sketch, first, "both designs give their first sketch the same id");
         assert_eq!(mode(&h.app), 0, "the new design's sketch draws normal lines");
+        h.step(&json!({"key": "X"})).unwrap();
+        h.step(&json!({"key": "X"})).unwrap();
+        assert_eq!(mode(&h.app), 0, "switched on and off again here");
         assert!(crate::documents::select_tab(&mut h.app, tab));
         h.settle();
         assert_eq!(mode(&h.app), 1, "the first design's sketch is still in construction mode");
