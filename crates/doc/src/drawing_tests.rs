@@ -132,6 +132,7 @@ pub(crate) fn plate() -> Drawing {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            extension_beside_round: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -1857,6 +1858,28 @@ fn sheet_sketch_count_limit_is_inclusive_and_entity_budget_is_shared() {
     assert!(refusal(&v).contains("drawing sketch entity limit exceeded"));
 }
 
+/// A curvature-continuous fillet is a spline of degree 6, the highest a sheet sketch takes.
+#[test]
+fn sheet_sketch_takes_a_lead_in_round_and_no_higher_spline() {
+    use solidcraft_sketch::CurveKind;
+    let mut d = read(&paper_sketch_file()).unwrap();
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    let a = sketch.add_point(cad_values::Vec2::new(45.0, 10.0), Some("a")).unwrap();
+    let b = sketch.add_point(cad_values::Vec2::new(55.0, 20.0), Some("b")).unwrap();
+    let round = sketch.add_lead_in(2, a, b, 1.455).unwrap();
+    d.validate().unwrap();
+    let saved = file(&d);
+    assert_eq!(read(&saved).unwrap().to_json().unwrap(), d.to_json().unwrap());
+    let sketch = &mut Arc::make_mut(&mut d.sketches[0]).sketch;
+    let CurveKind::Spline { pts, degree, nurbs, .. } = &mut sketch.curves[round].kind else { panic!("a spline") };
+    assert_eq!((pts.len(), *degree), (7, 6));
+    // The same curve as one of degree 7 through one more point.
+    (*degree, *nurbs) = (7, None);
+    pts.insert(3, 1);
+    let why = d.validate().unwrap_err().to_string();
+    assert!(why.contains("spline size or degree"), "{why}");
+}
+
 #[test]
 fn sheet_sketch_payload_refuses_bad_geometry_identity_and_constraints_without_repair() {
     let original = paper_sketch_file();
@@ -2587,8 +2610,8 @@ fn sheet_fill_source_refresh_uses_prospective_source_and_preserves_latest_region
 fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snapshot() {
     let (mut doc, id, _) = w38d_record_fixture(false);
     // A valid source exists before it disappears. set_param correctly refuses
-    // unknown expressions; removing a parameter used only by a read-only
-    // Drawing is the actual source-loss transition this consumer must handle.
+    // unknown expressions and remove_param one a sheet sketch uses (#39397), but a file
+    // may still come without it: the source loss this consumer must handle.
     doc.set_param("missing_source_value", "Width", Some("mm"), None).unwrap();
     let mut record = (**doc.drawing(id).unwrap()).clone();
     let constraint = Arc::make_mut(&mut record.sketches[0]).sketch.constraints.iter_mut().find(|c| c.param.as_deref() == Some("Width")).unwrap();
@@ -2600,7 +2623,8 @@ fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snaps
     let current = drawing.resolve_sheet_fill(&doc, 70).unwrap();
     assert!(matches!(current.status, FillRegionStatus::Current));
     assert_eq!(current.region, retained);
-    doc.remove_param("missing_source_value").unwrap();
+    assert!(doc.remove_param("missing_source_value").unwrap_err().to_string().contains("in drawing"));
+    doc.params.retain(|p| p.name != "missing_source_value");
     assert!(doc.param("missing_source_value").is_none());
     assert!(drawing.resolve_sheet_fill(&doc, 70).unwrap_err().to_string().contains("missing_source_value"));
     let mut candidate = (*drawing).clone();
@@ -2991,13 +3015,17 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
 
     let mut older = new;
     // As a build just before the change saved it: format 35, with the other changes of format 36 in
-    // its list, so this one alone runs as it opens.
+    // its list, so this one alone of them runs as it opens (and the later ones: #44296's marks the
+    // linear and the length dimension).
     older["format"] = json!(DRAWING.format_string(35));
     older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
     expected.dates = DateFormat::Computer;
-    assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
+    for one in expected.dimensions.iter_mut().filter(|one| !matches!(one.kind, DimensionKind::Angle { .. })) {
+        Arc::make_mut(one).extension_beside_round = true;
+    }
+    assert_eq!(opened, expected, "its dates' format, each row's date as it was");
     assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
     older["dates"] = json!("day_month_year_dot");
     assert_eq!(read(&older).unwrap().dates, DateFormat::DayMonthYearDot);

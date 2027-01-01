@@ -46,6 +46,23 @@ fn near(a: Vec3, b: Vec3, tol: f64) -> bool {
 }
 
 fn positive_u_sheet(k: &mut Kernel, net: solidcore::nurbs::srf_basic::Surface) -> (Brep, EdgeId) {
+    sheet_from(k, net, -1.0)
+}
+
+/// `net` over u from 0 to 1 and v from 0 to 1, and its edge along u = 0.
+fn positive_quarter_sheet(
+    k: &mut Kernel,
+    net: solidcore::nurbs::srf_basic::Surface,
+) -> (Brep, EdgeId) {
+    sheet_from(k, net, 0.0)
+}
+
+/// `net` over u from 0 to 1 and v from `start` to 1, and its edge along u = 0.
+fn sheet_from(
+    k: &mut Kernel,
+    net: solidcore::nurbs::srf_basic::Surface,
+    start: f64,
+) -> (Brep, EdgeId) {
     use solidcore::geom::extent2d::Extent2d;
     use solidcore::geom::tol::USE_DEFAULT;
     use solidcore::nurbs::b_spline_surface::BSplineSurface;
@@ -54,9 +71,9 @@ fn positive_u_sheet(k: &mut Kernel, net: solidcore::nurbs::srf_basic::Surface) -
 
     let surface = Surface::from(BSplineSurface::from_nurb(net, false));
     let mut sheet = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
-    let trim = Extent2d::from_points(Point2::new(0.0, -1.0), Point2::new(1.0, 1.0));
+    let trim = Extent2d::from_points(Point2::new(0.0, start), Point2::new(1.0, 1.0));
     face_on(k, &mut sheet, surface, &trim).unwrap();
-    let edge = pick(k, &sheet, [0.0, 0.0, 0.0]);
+    let edge = pick(k, &sheet, [0.0, 0.5 * (start + 1.0), 0.0]);
     (sheet, edge)
 }
 
@@ -134,6 +151,160 @@ fn a_support_frame_refuses_a_leave_direction_that_crosses_back_at_a_fold() {
         matches!(result, Err(SolidError::InvalidInput { reason, .. })
         if reason.contains("outgoing span"))
     );
+}
+
+/// On z = |x| a direction that runs along the crease on the one side but for rounding, and down the
+/// other side, leaves into that other one.
+#[test]
+fn a_direction_along_a_crease_on_one_side_only_leaves_into_the_other() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let rows = [-1.0_f64, 0.0, 1.0]
+        .map(|x| {
+            [-1.0, 1.0]
+                .map(|y| CPoint::new(x, y, x.abs(), NOW))
+                .to_vec()
+        })
+        .to_vec();
+    let net = Net::new(
+        rows,
+        1,
+        1,
+        vec![-1.0, -1.0, 0.0, 1.0, 1.0],
+        vec![-1.0, -1.0, 1.0, 1.0],
+    )
+    .unwrap();
+    let mut k = Kernel::default();
+    let (sheet, edge) = positive_u_sheet(&mut k, net);
+    let leave = Vec3::new(-1.0, 1.0, 1.0 - 1e-13);
+    let want = Vec3::new(-1.0, 1.0, 1.0).unitize().unwrap();
+    for f in section_frames(&k, &sheet, &[edge], leave, &opts(3)).unwrap() {
+        assert!(near(f.leave, want, 1e-9), "{:?}", f.leave);
+    }
+}
+
+/// Where knot lines of both parameters meet, the two spans of the one are compared on the same side
+/// of the other. Four flat quarters meet at the origin with the slopes 1 and 3 in x and 0 and 1 in
+/// y. The direction (3, -1, -3) runs along the x knot line in the quarter of (+, +) and in that of
+/// (-, -), but for rounding towards the other sign of x. Only the quarter (+, -) between them holds
+/// it: there its part in the plane x + y = z is (1, -2, -1).
+#[test]
+fn a_direction_at_a_corner_of_knot_lines_leaves_into_the_quarter_that_holds_it() {
+    use solidcore::nurbs::math::{CPoint, NOW};
+    use solidcore::nurbs::srf_basic::Surface as Net;
+
+    let up = |x: f64| if x > 0.0 { 1.0 + 1e-13 } else { 3e-13 - 3.0 };
+    let along = |y: f64| y.min(0.0);
+    let rows = [-1.0_f64, 0.0, 1.0]
+        .map(|x| {
+            let slope = if x == 0.0 { 0.0 } else { up(x) };
+            [-1.0_f64, 0.0, 1.0]
+                .map(|y| CPoint::new(x, y, slope + along(y), NOW))
+                .to_vec()
+        })
+        .to_vec();
+    let knots = vec![-1.0, -1.0, 0.0, 1.0, 1.0];
+    let net = Net::new(rows, 1, 1, knots.clone(), knots).unwrap();
+    let mut k = Kernel::default();
+    let (sheet, edge) = positive_quarter_sheet(&mut k, net);
+    let leave = Vec3::new(3.0, -1.0, -3.0);
+    let frames = section_frames(&k, &sheet, &[edge], leave, &opts(3)).unwrap();
+    let corner = frames.iter().find(|f| f.p.length() < 1e-12).unwrap();
+    let want = Vec3::new(1.0, -2.0, -1.0).unitize().unwrap();
+    assert!(near(corner.leave, want, 1e-9), "{:?}", corner.leave);
+}
+
+/// A wall over an arc of more than 90° has a knot in its middle, where the middle one of an odd
+/// number of stations stands. Left down and towards the axis, in the arc's plane of symmetry, the
+/// frame there leaves straight down the wall: its part round the wall is rounding, which must not
+/// decide the side of the knot. Every station leaves by the direction's part in the wall's plane
+/// there and bends by the wall's normal curvature, `-sin^2(a) / R`, `sin(a)` that part's share
+/// round the wall. That holds far from the origin too, where the rounding is larger (7.6 km, a
+/// million times the smallest radius), and where the foot lies on a knot line of the wall's height.
+#[test]
+fn a_wall_is_left_smoothly_at_the_knot_in_its_middle() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::geom::tol::USE_DEFAULT;
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::nurbs::math::CPoint;
+    use solidcore::nurbs::srf_basic::Surface as Net;
+    use solidcore::surface::surface::Surface;
+    use solidcore::topology::brep::{p3::new_brep, sheet::face_on};
+
+    let near_origin = (Vec3::ZERO, 1e-9);
+    // Off the origin the place of the station on the wall is rounded as well.
+    let far = [Vec3::new(3e4, -7e4, 0.0), Vec3::new(3e6, -7e6, 0.0)].map(|at| (at, 3e-9));
+    // The rows of the wall, their knots, and the knot its face starts at, where the foot is.
+    let plain = (vec![0.0, 20.0], vec![0.0, 0.0, 1.0, 1.0], 0.0);
+    let crossed = (vec![-20.0, 0.0, 20.0], vec![0.0, 0.0, 0.5, 1.0, 1.0], 0.5);
+    let places = [near_origin, far[0], far[1]];
+    let cases = [plain, crossed]
+        .into_iter()
+        .flat_map(|wall| places.map(|place| (wall.clone(), place)))
+        .flat_map(|(wall, place)| [5.0, 12.0, 25.0, 40.0].map(|r| (r, wall.clone(), place)));
+    for (radius, (heights, height_knots, start), (centre, within)) in cases {
+        for degrees in (95..=175).step_by(5) {
+            let sweep = f64::from(degrees).to_radians();
+            // Two rational quadratic arcs of half the sweep each.
+            let w = det::cos(sweep / 4.0);
+            let rows = (0..5)
+                .map(|i| {
+                    let (sin, cos) = det::sin_cos(sweep * f64::from(i) / 4.0);
+                    let (reach, w) = if i % 2 == 1 {
+                        (radius / w, w)
+                    } else {
+                        (radius, 1.0)
+                    };
+                    heights
+                        .iter()
+                        .map(|&z| {
+                            CPoint::weighted(centre + Vec3::new(reach * cos, reach * sin, z), w)
+                        })
+                        .collect()
+                })
+                .collect();
+            let net = Net::new(
+                rows,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0],
+                height_knots.clone(),
+            )
+            .unwrap();
+            let mut k = Kernel::default();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let mut sheet = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            let trim = Extent2d::from_points(Point2::new(0.0, start), Point2::new(1.0, 1.0));
+            face_on(&mut k, &mut sheet, surface, &trim).unwrap();
+            let (sin, cos) = det::sin_cos(sweep / 2.0);
+            let foot = pick(
+                &k,
+                &sheet,
+                [centre.x + radius * cos, centre.y + radius * sin, 0.0],
+            );
+            for inward in [0.1, 0.35, 0.6, 1.0, 1.7] {
+                let leave = Vec3::new(-inward * cos, -inward * sin, -1.0);
+                let frames =
+                    section_frames(&k, &sheet, &[foot], leave, &opts(33)).unwrap_or_else(|e| {
+                        panic!("R{radius} about {centre:?}, {degrees}°, inward {inward}: {e}")
+                    });
+                let to = leave.unitize().unwrap();
+                for f in &frames {
+                    let out = Vec3::new(f.p.x - centre.x, f.p.y - centre.y, 0.0)
+                        .unitize()
+                        .unwrap();
+                    let round = Vec3::new(-out.y, out.x, 0.0);
+                    let want = (to - out * to.dot(out)).unitize().unwrap();
+                    let bend = -det::powi(want.dot(round), 2) / radius;
+                    assert!(
+                        near(f.leave, want, within) && (f.bend.dot(out) - bend).abs() < within,
+                        "R{radius} about {centre:?}, {degrees}°, inward {inward}: {f:?}, not {want:?}, {bend}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// A cylinder's top rim (radius 5 at z = 10), left along the axis, down the wall: the wall's

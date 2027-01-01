@@ -1660,6 +1660,51 @@ fn joint_create_and_edit_face_on_cylinder_hole_resolves_axis_on_identity_and_rot
     assert!(err.contains("not planar or round"), "{err}");
 }
 
+/// A slot cut along a round boss, through the spot a joint was picked at, leaves two pieces of
+/// one cylinder: the joint stays on its axis and at its end. A groove round the boss leaves pieces at
+/// two heights, and the joint says its face is gone instead of taking one of them (#40905).
+#[test]
+fn a_joint_on_a_round_wall_stays_when_a_slot_takes_the_spot_picked() {
+    let jointed = || {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Base"}));
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 20, "base": [30, 20, 10], "operation": "join"}));
+        run(&mut s, "component.create", json!({"name": "Ring", "grounded": false}));
+        run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 30, "base": [200, 0, 0], "operation": "new", "body_name": "RingBody"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "cylindrical", "name": "J", "a": {"occurrence": "Base:1", "face": [38, 20, 20]}, "b": {"occurrence": "Ring:1", "face": [208, 0, 15]}}),
+        );
+        run(&mut s, "component.activate", json!({"component": "Base"}));
+        s
+    };
+    let mut s = jointed();
+    let before = run(&mut s, "joint.list", json!({}));
+    assert_eq!(before["errors"], json!([]), "before the slot: {before}");
+    run(&mut s, "solid.box", json!({"length": 30, "width": 4, "height": 30, "corner": [30, 18, 10], "operation": "cut"}));
+    let after = run(&mut s, "joint.list", json!({}));
+    assert_eq!(after["errors"], json!([]), "after the slot: {after}");
+    for part in ["origin", "z"] {
+        let v = |list: &Value| {
+            let at = |i: usize| list["joints"][0]["frame_a"][part][i].as_f64().unwrap();
+            Vec3::new(at(0), at(1), at(2))
+        };
+        assert!(near(v(&before), v(&after)), "the joint's {part} moved: {before} -> {after}");
+    }
+
+    let mut s = jointed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 18, "name": "Groove"}));
+    for radius in [7, 12] {
+        run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": radius}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Groove", "distance": 4, "operation": "cut"}));
+    let grooved = run(&mut s, "joint.list", json!({}));
+    assert_eq!(grooved["errors"].as_array().map(Vec::len), Some(1), "after the groove: {grooved}");
+}
+
 /// A 20 mm slot between two walls (inner faces x = 10 and x = 30) in a grounded Slot component.
 fn slot() -> Session {
     let mut s = Session::default();
