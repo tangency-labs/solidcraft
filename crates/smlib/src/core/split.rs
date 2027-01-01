@@ -88,8 +88,9 @@ fn split_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Strin
 /// `smlib_split_faces`: a copy of `body` with faces `faces` (indices in its face order, distinct)
 /// cut where each tool meets them, the tools in turn, each cutting the pieces the earlier ones
 /// left; and for each face how many faces it became besides itself
-/// ([`solidcore_ops::split::split_faces`]). `None` when no face is split (`SMLIB_ERR_NO_CUT`), and
-/// [`Error::ToolStopsShort`] when none is but a tool ran into a face and ended inside it.
+/// ([`solidcore_ops::split::split_faces_or_why`]). `None` when no face is split (`SMLIB_ERR_NO_CUT`),
+/// [`Error::ToolStopsShort`] when none is but a tool ran into a face and ended inside it, and
+/// [`Error::ToolOnlyTouches`] when none is but a tool touches one along a line.
 pub(crate) fn split_faces(body: &Body, faces: &[usize], tools: &[&Spec]) -> Result<Option<(Body, Vec<usize>)>> {
     if faces.is_empty() || faces.len() > MAX_FACES || tools.is_empty() || tools.len() > MAX_TOOLS {
         return Err(Error::Argument);
@@ -99,7 +100,8 @@ pub(crate) fn split_faces(body: &Body, faces: &[usize], tools: &[&Spec]) -> Resu
     }
     let order = body.own_order();
     let tools = tools.iter().map(|t| ops_tool(t)).collect::<Result<Vec<_>>>()?;
-    ops_as("smlib_split_faces", &[("brep", body)], split_error, || solidcore_ops::split::split_faces(body, &order, faces, &tools))
+    let made = ops_as("smlib_split_faces", &[("brep", body)], split_error, || solidcore_ops::split::split_faces_or_why(body, &order, faces, &tools))?;
+    if made.only_touched { Err(Error::ToolOnlyTouches) } else { Ok(made.split) }
 }
 
 /// `smlib_split_body`: the manifold solid `body` cut in two by the tool: the part behind the

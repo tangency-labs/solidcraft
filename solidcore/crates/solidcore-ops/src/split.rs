@@ -137,11 +137,13 @@ pub(crate) fn curve_ref(e: EdgeId, _type_code: i64) -> ObjectRef {
 
 /// What one tool did to one face: the faces it was split into besides itself, the edges of its
 /// curves on it, and whether the tool ran into the face and ended inside it (its curve on the face
-/// a crack, an edge with the face on both sides, which cuts nothing off).
+/// a crack, an edge with the face on both sides, which cuts nothing off), and whether the tool
+/// touched the face along a line without passing through it ([`partition_face`] sets it).
 struct Cut {
     made: Vec<FaceId>,
     edges: Vec<EdgeId>,
     stops_inside: bool,
+    touches: bool,
 }
 
 impl Cut {
@@ -149,6 +151,7 @@ impl Cut {
         made: Vec::new(),
         edges: Vec::new(),
         stops_inside: false,
+        touches: false,
     };
 }
 
@@ -307,7 +310,7 @@ fn partition_face(
             Err(e) => return Ok(Err(e)),
         };
     let candidates = new_partition_edges(b, &cut.edges);
-    remove_partition_contacts(
+    let contacts = remove_partition_contacts(
         k,
         b,
         &candidates,
@@ -315,6 +318,7 @@ fn partition_face(
         None,
         Some(face),
     )?;
+    cut.touches = !contacts.is_empty();
     cut.made.retain(|f| b.face_list().contains(f));
     cut.edges.retain(|e| b.edge_list().contains(e));
     clear_partition_boundaries(b)?;
@@ -382,6 +386,7 @@ fn cut_face(
                     made,
                     edges,
                     stops_inside,
+                    touches: false,
                 }))
             }
             Err(e) => Ok(Err(status(e))),
@@ -458,23 +463,46 @@ fn cut_face(
     merge(k, b, env, c3, all_uv.then_some(uv1))
 }
 
+/// What [`split_faces_or_why`] made of the faces it was given.
+pub struct FacesSplit {
+    /// The split body, and for each face how many faces it became besides itself; `None` when no
+    /// face is split.
+    pub split: Option<(Body, Vec<usize>)>,
+    /// No face is split, and a tool touches one along a line without passing through it.
+    pub only_touched: bool,
+}
+
 /// A copy of `body` with record faces `faces` (indices into `order`, distinct) cut where each
 /// tool meets them, the tools in turn, each cutting the pieces the earlier ones left; and for
 /// each face how many faces it became besides itself. `None` when no face is split. `body` is
 /// unchanged. A plane tool reaching over a face sections it exactly; one the kernel cannot decide
 /// reaches over it is intersected over its own domain, as any other tool is.
+/// [`split_faces_or_why`] also tells a tool that only touches a face from one that misses it.
 ///
 /// # Errors
-/// - [`Error::Argument`]: no face or tool, too many ([`MAX_FACES`], [`MAX_TOOLS`]), a face
-///   twice or past the record's list;
-/// - [`Error::ToolStopsShort`]: no face split, but a tool ran into a face and ended inside it;
-/// - the kernel's errors (a tool it refuses is its status).
+/// As [`split_faces_or_why`].
 pub fn split_faces(
     body: &Body,
     order: &Order,
     faces: &[usize],
     tools: &[Tool],
 ) -> Result<Option<(Body, Vec<usize>)>> {
+    split_faces_or_why(body, order, faces, tools).map(|made| made.split)
+}
+
+/// [`split_faces`], with why no face is split where none is.
+///
+/// # Errors
+/// - [`Error::Argument`]: no face or tool, too many ([`MAX_FACES`], [`MAX_TOOLS`]), a face
+///   twice or past the record's list;
+/// - [`Error::ToolStopsShort`]: no face split, but a tool ran into a face and ended inside it;
+/// - the kernel's errors (a tool it refuses is its status).
+pub fn split_faces_or_why(
+    body: &Body,
+    order: &Order,
+    faces: &[usize],
+    tools: &[Tool],
+) -> Result<FacesSplit> {
     if faces.is_empty() || faces.len() > MAX_FACES || tools.is_empty() || tools.len() > MAX_TOOLS {
         return Err(Error::Argument);
     }
@@ -486,6 +514,7 @@ pub fn split_faces(
         }
         picked.push(*order.faces.get(f).ok_or(Error::Argument)?);
     }
+    let mut only_touched = false;
     let r = run_on("split_faces", &[("brep", body)], |k| {
         // the record's faces are the body's own: looked up in it, then mapped to their
         // copies (the copy numbers its entities as it builds them)
@@ -518,8 +547,8 @@ pub fn split_faces(
         let tol = a.tolerance();
         // the edits notify through the kernel's callbacks with the body's own attributes, so
         // what an application attached follows each cut
-        let cut: solidcore::Result<Result<(usize, bool)>> = (|| {
-            let (mut total, mut stops_inside) = (0usize, false);
+        let cut: solidcore::Result<Result<(usize, bool, bool)>> = (|| {
+            let (mut total, mut stops_inside, mut touches) = (0usize, false, false);
             for t in &built {
                 for (list, m) in pieces.iter_mut().zip(made.iter_mut()) {
                     let now = list.clone();
@@ -529,13 +558,14 @@ pub fn split_faces(
                             Err(e) => return Ok(Err(e)),
                         };
                         stops_inside |= cut.stops_inside;
+                        touches |= cut.touches;
                         *m += cut.made.len();
                         total += cut.made.len();
                         list.extend(cut.made);
                     }
                 }
             }
-            Ok(Ok((total, stops_inside)))
+            Ok(Ok((total, stops_inside, touches)))
         })();
         a.set_editing_enabled(editing);
         k.context.set_doing_boolean(doing);
@@ -545,12 +575,18 @@ pub fn split_faces(
         a.set_naming(NamingScheme::Caller);
         Ok(match cut? {
             Err(e) => Err(e),
-            Ok((0, true)) => Err(Error::ToolStopsShort),
-            Ok((0, false)) => Ok(None),
+            Ok((0, true, _)) => Err(Error::ToolStopsShort),
+            Ok((0, false, touches)) => {
+                only_touched = touches;
+                Ok(None)
+            }
             Ok(_) => Ok(Some((a, made))),
         })
     })??;
-    Ok(r.map(|(b, made)| (Body::new(b), made)))
+    Ok(FacesSplit {
+        split: r.map(|(b, made)| (Body::new(b), made)),
+        only_touched,
+    })
 }
 
 /// One side of a slice. Its faces are named by the body's own, not by their ids in the part.

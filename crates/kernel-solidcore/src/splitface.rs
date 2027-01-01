@@ -1442,7 +1442,41 @@ enum Continued<'a> {
 /// The split, the body face each result face came from, and for each listed face how many faces
 /// it became besides itself.
 fn split(body: &Body, faces: &[usize], tool: &SplitTool) -> Result<(Body, Vec<usize>, Vec<usize>)> {
-    split_or_none(body, faces, tool, Continued::Where(None))?.ok_or_else(misses_the_faces)
+    split_or_why(body, faces, tool, Continued::Where(None))?.map_err(Uncut::refusal)
+}
+
+/// A split: the body, the body face each result face came from, and for each listed face how many
+/// faces it became besides itself.
+type Pieces = (Body, Vec<usize>, Vec<usize>);
+
+/// Why a tool cuts none of the listed faces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Uncut {
+    /// It meets none of them.
+    Misses,
+    /// It touches at least one along a line, and passes through none.
+    OnlyTouches,
+}
+
+impl Uncut {
+    /// The refusal that says so.
+    pub(crate) fn refusal(self) -> KernelError {
+        match self {
+            Uncut::Misses => misses_the_faces(),
+            Uncut::OnlyTouches => invalid("the tool does not cross the selected faces: it only touches them, so they are left as they were"),
+        }
+    }
+}
+
+/// [`split_if_crossed`], or [`split_apart_if_crossed`] where the tool has to part `apart`, with why
+/// nothing is cut where nothing is.
+pub(crate) fn split_apart_or_why(
+    body: &Body,
+    faces: &[usize],
+    tool: &SplitTool,
+    apart: Option<&FarPoints>,
+) -> Result<std::result::Result<Body, Uncut>> {
+    Ok(split_or_why(body, faces, tool, Continued::Where(apart))?.map(|(split, _, _)| split))
 }
 
 /// The refusal of a tool that misses every listed face. A caller that goes on where the tool
@@ -1452,13 +1486,18 @@ pub(crate) fn misses_the_faces() -> KernelError {
     invalid("the tool does not cross the selected faces")
 }
 
-/// [`split`], `None` where the tool misses every listed face; a face tool continued where its cut
+/// [`split_or_why`], `None` where the tool cuts none of the listed faces.
+fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<Option<Pieces>> {
+    Ok(split_or_why(body, faces, tool, continued)?.ok())
+}
+
+/// [`split`], and why where the tool cuts none of the listed faces; a face tool continued where its cut
 /// would end inside the listed faces, or as it stands, as `continued` says ([`face_form`]).
 ///
 /// Spans of one sketch curve are joined into one edge ([`curve_runs`]) only where every listed
 /// face is flat; a curved face is cut span by span. Where the check refuses the joined cut, it
 /// is made span by span instead, if that one builds.
-fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+fn split_or_why(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<std::result::Result<Pieces, Uncut>> {
     let SplitTool::Curves { plane, curves, along, one_curve } = tool else { return split_as_given(body, faces, tool, continued) };
     if !one_curve.iter().flatten().any(|one| *one) {
         return split_as_given(body, faces, tool, continued);
@@ -1479,8 +1518,8 @@ fn split_or_none(body: &Body, faces: &[usize], tool: &SplitTool, continued: Cont
     }
 }
 
-/// [`split_or_none`] with the tool as it is given.
-fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<Option<(Body, Vec<usize>, Vec<usize>)>> {
+/// [`split_or_why`] with the tool as it is given.
+fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Continued) -> Result<std::result::Result<Pieces, Uncut>> {
     const NAME: &str = "split face";
     body.require_brep(NAME)?;
     let total = body.face_count();
@@ -1502,7 +1541,7 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Con
     let (groups, continued) = cutters_reaching(tool, &reach, against)?;
     let tools = smlib_tools(&groups, &reach)?;
     if tools.is_empty() {
-        return Ok(None);
+        return Ok(Err(Uncut::Misses));
     }
     guard(NAME, || {
         let (sb, ob) = tagged(NAME, body)?;
@@ -1512,11 +1551,12 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Con
             .collect::<Option<_>>()
             .ok_or_else(|| failed(NAME, "a listed face is not in SMLib's body"))?;
         let refs: Vec<&solidcraft_smlib::ssi::Surface> = tools.iter().collect();
-        let Some((r, made)) = sb
-            .split_faces(&at, &refs)
-            .map_err(|e| if matches!(e, solidcraft_smlib::Error::ToolStopsShort) { stops_short(tool, continued.clone()) } else { failed(NAME, e) })?
-        else {
-            return Ok(None);
+        let (r, made) = match sb.split_faces(&at, &refs) {
+            Ok(Some(split)) => split,
+            Ok(None) => return Ok(Err(Uncut::Misses)),
+            Err(solidcraft_smlib::Error::ToolOnlyTouches) => return Ok(Err(Uncut::OnlyTouches)),
+            Err(solidcraft_smlib::Error::ToolStopsShort) => return Err(stops_short(tool, continued.clone())),
+            Err(e) => return Err(failed(NAME, e)),
         };
         let (out, h) = brought_back(NAME, body, &ob, &r)?;
         let map = h
@@ -1526,7 +1566,7 @@ fn split_as_given(body: &Body, faces: &[usize], tool: &SplitTool, continued: Con
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| failed(NAME, "a face of the result comes from no face of the body"))?;
         let out = with_split_boundary(out, body, &h)?.with_checked_history(Some(h), &record::counts(&[body]));
-        Ok(Some((out, map, made)))
+        Ok(Ok((out, map, made)))
     })
 }
 

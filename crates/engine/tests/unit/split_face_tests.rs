@@ -421,7 +421,10 @@ fn a_round_surface_that_only_touches_splits_neither_sheet() {
             {
                 let before = s.doc.to_json();
                 let result = s.execute("solid.split_face", &json!({"body": target, "faces": [pick], "tool": {"body": tool, "point": tool_pick}}));
-                assert!(result.is_err_and(|e| e.to_string().contains("does not cross")));
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("does not cross"), "{target}: {error}");
+                // the flat has no edge of its own where the round touches it
+                assert!(target == "Round" || error.contains("only touches"), "{target}: {error}");
                 assert_eq!(s.doc.to_json(), before);
                 assert_eq!(faces_volume(&mut s, target).0, 1);
                 assert!((partition_area(&mut s, target) - want).abs() < want * 1e-6);

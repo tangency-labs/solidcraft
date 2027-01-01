@@ -145,6 +145,9 @@ pub enum Error {
     /// A split tool runs into a face and ends inside it, leaving a crack, and no tool cuts any
     /// face through: the tool, taken over its whole surface, does not reach across.
     ToolStopsShort,
+    /// A split tool touches a face along a line and stays on one side of it, and no tool cuts any
+    /// face through.
+    ToolOnlyTouches,
     /// The answer is not exact in the input's geometry (a box that would wrap round its
     /// surface, an analytic surface whose speed across a side varies along it).
     NotExact,
@@ -360,6 +363,7 @@ impl std::fmt::Display for Error {
             ),
             Error::NoEffect => write!(f, "SMLib made no change: it reported success, but the operation did nothing"),
             Error::ToolStopsShort => write!(f, "the tool runs into the face but ends inside it, so it cuts nothing off"),
+            Error::ToolOnlyTouches => write!(f, "the tool only touches the face, so it cuts nothing off"),
             Error::NotExact => write!(f, "SMLib cannot build this exactly in the input's geometry"),
             Error::ExtendTooFar { largest, why } => {
                 write!(f, "the extension is too far for its surface ({why:?})")?;

@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 
 use crate::body::Body;
-use crate::splitface::{SplitTool, ToolSide};
+use crate::splitface::{SplitTool, ToolSide, Uncut};
 use crate::surface_extend::{ExtendLimit, ExtendMode, ExtendOptions};
 use crate::{FurtherSide, KernelError, OtherThere, Result, ShortSides};
 
@@ -318,37 +318,45 @@ pub fn split_sheet_where_it_cuts(body: &Body, sheet: &Body) -> Result<Option<Vec
 /// read at a point inside it ([`face_sides`]), and the pieces not kept are taken away ([`crate::surfaces::faces_taken_away`]); both carry their history, so the kept
 /// faces are the body's own, cut.
 pub fn trim_keep(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Body> {
-    trim_keep_if_crossed(body, tool, keep)?.ok_or_else(crate::splitface::misses_the_faces)
+    trim_keep_or_why(body, tool, keep)?.map_err(Uncut::refusal)
 }
 
-/// [`trim_keep`], `None` where the tool misses the whole body instead of that refusal (#32938: a
-/// caller that goes on with the body as it is reads the miss here, not in the refusal's words);
+/// [`trim_keep`], with why where the tool cuts nothing of the body instead of that refusal (#32938:
+/// a caller that goes on with the body as it is reads the miss here, not in the refusal's words);
 /// a tool that stops inside the body, and every other failure, is still an error.
-pub(crate) fn trim_keep_if_crossed(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<Option<Body>> {
+pub(crate) fn trim_keep_or_why(body: &Body, tool: &SplitTool, keep: TrimKeep) -> Result<std::result::Result<Body, Uncut>> {
     let apart = match keep {
         TrimKeep::CutOff { at, off } => Some(crate::splitface::far_points(at, off)),
         _ => None,
     };
-    trim_keep_apart_if_crossed(body, tool, keep, apart.as_ref())
+    trim_keep_apart_or_why(body, tool, keep, apart.as_ref())
 }
 
-/// [`trim_keep_if_crossed`] by a face tool that has to part `apart`, if anything
-/// ([`crate::splitface::split_apart_if_crossed`]).
+/// [`trim_keep`] by a face tool that has to part `apart`, if anything
+/// ([`crate::splitface::split_apart_if_crossed`]), `None` where the tool cuts nothing of the body.
 pub(crate) fn trim_keep_apart_if_crossed(
     body: &Body,
     tool: &SplitTool,
     keep: TrimKeep,
     apart: Option<&crate::splitface::FarPoints>,
 ) -> Result<Option<Body>> {
+    Ok(trim_keep_apart_or_why(body, tool, keep, apart)?.ok())
+}
+
+/// [`trim_keep_apart_if_crossed`], with why where the tool cuts nothing of the body.
+fn trim_keep_apart_or_why(
+    body: &Body,
+    tool: &SplitTool,
+    keep: TrimKeep,
+    apart: Option<&crate::splitface::FarPoints>,
+) -> Result<std::result::Result<Body, Uncut>> {
     body.require_brep("trim")?;
     check_keep(&keep)?;
     let all: Vec<usize> = (0..body.face_count()).collect();
-    let split = match apart {
-        Some(apart) => crate::splitface::split_apart_if_crossed(body, &all, tool, apart)?.map(|(split, _, _)| split),
-        None => crate::splitface::split_if_crossed(body, &all, tool)?.map(|(split, _)| split),
-    };
-    let Some(split) = split else { return Ok(None) };
-    keep_pieces(body, &split, tool, keep, nearest_faces).map(Some)
+    match crate::splitface::split_apart_or_why(body, &all, tool, apart)? {
+        Ok(split) => keep_pieces(body, &split, tool, keep, nearest_faces).map(Ok),
+        Err(why) => Ok(Err(why)),
+    }
 }
 
 /// Which face of a body each point picks, given the region of each face: [`nearest_faces`] or
@@ -4975,7 +4983,7 @@ mod tests {
 
     /// A trough that only touches the square of 1600, along y = 20: the cubic (y, z) = (5, 10) (15, −10/3)
     /// (25, −10/3) (35, 10) is at 2 × 10/8 − 2 × 3/8 × 10/3 = 0 in its middle, its lowest point. The whole
-    /// sheet is on one side of it, so one point keeps both pieces the touch line parts.
+    /// sheet is on one side of it, so the touch line parts nothing: the trim is refused, and says why.
     #[test]
     fn a_spline_tool_face_that_only_touches_the_sheet_leaves_all_of_it() {
         let sheet = holed(&[]);
@@ -4983,8 +4991,9 @@ mod tests {
         let cubic = Seg2::Cubic { p0: Vec2::new(5.0, 10.0), p1: Vec2::new(15.0, low), p2: Vec2::new(25.0, low), p3: Vec2::new(35.0, 10.0) };
         let trough = extrude_sheet(&Plane::YZ, &[vec![cubic]], -5.0, 45.0).unwrap();
         for y in [5.0, 35.0] {
-            let kept = trim_keep(&sheet, &SplitTool::Face { body: &trough, face: 0 }, TrimKeep::Side(Vec3::new(5.0, y, 0.0))).unwrap();
-            assert!(rel(area(&kept), 1600.0) < 1e-6 && kept.face_count() == 2, "{} in {} faces", area(&kept), kept.face_count());
+            let e = trim_keep(&sheet, &SplitTool::Face { body: &trough, face: 0 }, TrimKeep::Side(Vec3::new(5.0, y, 0.0))).unwrap_err().to_string();
+            assert!(e.contains("it only touches them, so they are left as they were"), "{e}");
+            assert!(rel(area(&sheet), 1600.0) < 1e-6 && sheet.face_count() == 1, "{} in {} faces", area(&sheet), sheet.face_count());
         }
     }
 

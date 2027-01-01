@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 use solidcore::math::det;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::history::{Change, FaceOrigin};
-use solidcore_ops::split::{split_faces, Tool};
+use solidcore_ops::split::{split_faces, split_faces_or_why, Tool};
 use solidcore_ops::stitch::stitch;
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
@@ -144,6 +144,22 @@ fn a_pipe_that_only_touches_does_not_partition_either_sheet() {
                 .is_none());
             assert!(rel(area(target), want) < 1e-8, "the operand stays whole");
         }
+    }
+}
+
+#[test]
+fn a_split_tells_a_pipe_that_only_touches_from_one_that_misses() {
+    // The flat is at z = 0 and the pipe's axis at z = r + gap: its lowest line is on the flat at
+    // gap 0, off it at 0.5, and through it at -0.5.
+    for (gap, split, only_touched) in [(0.0, false, true), (0.5, false, false), (-0.5, true, false)]
+    {
+        let (flat, _, tool) = flat_and_pipe(8.0, 40.0, 30.0, true, gap);
+        let made = split_faces_or_why(&flat, &flat.own_order(), &[0], &[tool]).unwrap();
+        assert_eq!(
+            (made.split.is_some(), made.only_touched),
+            (split, only_touched),
+            "gap {gap}"
+        );
     }
 }
 

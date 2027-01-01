@@ -11334,7 +11334,7 @@ mod tests {
         assert!(rel(measure(&t).unwrap().area, 70.0) < 1e-9);
     }
 
-    /// A tool that misses the whole surface is `None` from the trim that asks, for callers that
+    /// A tool that misses the whole surface is an answer from the trim that asks, for callers that
     /// go on with the surface as it is (Surface Extend's up-to cuts read the refusal's words
     /// before, #32938), and the same refusal in the same words from the trim that does not; a
     /// tool that cuts is the same trim from both.
@@ -11347,13 +11347,13 @@ mod tests {
         let s = patch_region(&Plane::XY, &r).unwrap();
         let keep = [Vec3::new(1.0, 5.0, 0.0)];
         let beside = crate::SplitTool::Plane(Plane::new(Vec3::new(30.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
-        assert!(crate::surface_trim::trim_keep_if_crossed(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap().is_none());
+        assert!(crate::surface_trim::trim_keep_or_why(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap().is_err());
         assert_eq!(
             crate::trim_keep(&s, &beside, crate::TrimKeep::Regions(&keep)).unwrap_err(),
             KernelError::Invalid("the tool does not cross the selected faces".into())
         );
         let across = crate::SplitTool::Plane(Plane::new(Vec3::new(3.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
-        let asked = crate::surface_trim::trim_keep_if_crossed(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap().unwrap();
+        let asked = crate::surface_trim::trim_keep_or_why(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap().unwrap();
         let plain = crate::trim_keep(&s, &across, crate::TrimKeep::Regions(&keep)).unwrap();
         assert!(rel(measure(&asked).unwrap().area, 30.0) < 1e-9);
         assert!(rel(measure(&plain).unwrap().area, 30.0) < 1e-9);
