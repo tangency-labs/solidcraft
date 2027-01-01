@@ -17,8 +17,8 @@ use solidcraft_kernel::{Body, KernelError};
 
 use super::CommandSpec;
 use super::joints::{
-    apply_solution, apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on,
-    effective_values, joint_id, link_sets, occurrence_id, set_recoupled, value,
+    apply_solution_in_place, cam_rounds, cam_seats, cams_left_behind, cannot_move, drive_solution, drive_solution_on, effective_values, joint_id,
+    link_sets, occurrence_id, set_recoupled, value,
 };
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
@@ -875,11 +875,8 @@ fn drive_with_contact_within(
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
         let on_layout = cams.is_empty() && prepared.borrow().is_some();
-        if on_layout {
-            apply_solution_in_place(s, &sol);
-        } else {
-            apply_solution(s, &sol, false);
-        }
+        // The design is the drive's own once a value is stored in it: it is not copied again.
+        apply_solution_in_place(s, &sol);
         // A part kept at the mirror image of a moved one follows it, as a refresh places it.
         super::component::mirror::follow_in_drive(s);
         if on_layout {
