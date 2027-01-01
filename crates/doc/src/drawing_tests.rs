@@ -132,6 +132,7 @@ pub(crate) fn plate() -> Drawing {
             first_end: None,
             second_end: None,
             extension_from_point: false,
+            extension_beside_round: false,
         })]);
     }
     let id = d.allocate_id(&mut id_source).unwrap();
@@ -2609,8 +2610,8 @@ fn sheet_fill_source_refresh_uses_prospective_source_and_preserves_latest_region
 fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snapshot() {
     let (mut doc, id, _) = w38d_record_fixture(false);
     // A valid source exists before it disappears. set_param correctly refuses
-    // unknown expressions; removing a parameter used only by a read-only
-    // Drawing is the actual source-loss transition this consumer must handle.
+    // unknown expressions and remove_param one a sheet sketch uses (#39397), but a file
+    // may still come without it: the source loss this consumer must handle.
     doc.set_param("missing_source_value", "Width", Some("mm"), None).unwrap();
     let mut record = (**doc.drawing(id).unwrap()).clone();
     let constraint = Arc::make_mut(&mut record.sketches[0]).sketch.constraints.iter_mut().find(|c| c.param.as_deref() == Some("Width")).unwrap();
@@ -2622,7 +2623,8 @@ fn sheet_fill_source_failure_is_an_error_while_storage_keeps_the_retention_snaps
     let current = drawing.resolve_sheet_fill(&doc, 70).unwrap();
     assert!(matches!(current.status, FillRegionStatus::Current));
     assert_eq!(current.region, retained);
-    doc.remove_param("missing_source_value").unwrap();
+    assert!(doc.remove_param("missing_source_value").unwrap_err().to_string().contains("in drawing"));
+    doc.params.retain(|p| p.name != "missing_source_value");
     assert!(doc.param("missing_source_value").is_none());
     assert!(drawing.resolve_sheet_fill(&doc, 70).unwrap_err().to_string().contains("missing_source_value"));
     let mut candidate = (*drawing).clone();
@@ -3013,13 +3015,17 @@ fn a_new_drawings_dates_are_iso_and_an_older_ones_follow_the_computer() {
 
     let mut older = new;
     // As a build just before the change saved it: format 35, with the other changes of format 36 in
-    // its list, so this one alone runs as it opens.
+    // its list, so this one alone of them runs as it opens (and the later ones: #44296's marks the
+    // linear and the length dimension).
     older["format"] = json!(DRAWING.format_string(35));
     older["format_pending"] = json!(["alternate-unit", "centre-lines-catch-up", "paper-text-messages", "start-alignment"]);
     let opened = read(&older).unwrap();
     let mut expected = d.clone();
     expected.dates = DateFormat::Computer;
-    assert_eq!(opened, expected, "its dates' format alone, each row's date as it was");
+    for one in expected.dimensions.iter_mut().filter(|one| !matches!(one.kind, DimensionKind::Angle { .. })) {
+        Arc::make_mut(one).extension_beside_round = true;
+    }
+    assert_eq!(opened, expected, "its dates' format, each row's date as it was");
     assert_eq!(read(&file(&opened)).unwrap(), opened, "and keeps it");
     older["dates"] = json!("day_month_year_dot");
     assert_eq!(read(&older).unwrap().dates, DateFormat::DayMonthYearDot);

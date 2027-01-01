@@ -351,9 +351,12 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   the ray fails too. An edge's two faces bound the space round the vertex only near that edge: a
   ray leaving the vertex across the end of a seam between tangent faces, under the face that ends
   the seam, is on the far side of the seam's faces and still in the material. Every ray failing
-  leaves the point unclassified (`QueryFailure::RegionNotFound`). The split vote is refused only
-  where the region is read (the classification, region nesting): the body's ray fire
-  (`ray_fire_kept`), which answers what the ray meets, returns the vertex hit with no region.
+  leaves the point unclassified (`QueryFailure::RegionNotFound`). The grazed edge, the edge reached
+  along a face and the split vote are refused only where the region is read (the classification,
+  region nesting): the body's ray fire (`ray_fire_kept`), which answers what the ray meets, returns
+  the edge or vertex hit with no region. A ray that runs along a
+  face it starts on is answered there with the first face it crosses after its start, or with the
+  edge or vertex where that face ends, if it ends before.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
@@ -501,6 +504,18 @@ the crossing an edge, whose ends are picked per body and never related, and `mak
 intersected, and makes no curve, edge definition or vertex definition for such a crossing
 (`topology_intersector/coincident_strip.rs`, `crossing_inside_coincident_pair`; test
 `solidcore/tests/wr_614_coincident_strip_crossing.rs`). The rule is for planes only and the default.
+
+Such a strip needs its edges on both faces. Its corners are matched at the intersection tolerance,
+but a line across the face comes only from the faces beside the strip, whose curves are read on an
+edge within the intersector's own tolerance, half as large or less. Two box bottoms turned against
+each other by 0.2° about a line 2 above them have their edges 1.22e-5 off each other: the corners
+were matched, the crossing was dropped, neither face got the line of the other's edge, and the merge
+found no sector there (test `a_box_turned_a_hair_about_the_side_it_shares_is_joined`). `missing_strip_edges` gives each such edge the
+line between its two matched corners, where all of the edge is within the tolerance of the other plane
+and that line runs inside the other face from corner to corner. It does so only where it is asked to
+(`ContactReadings::with_strip_edges`, which also reads the strip as one patch); elsewhere it notes the
+strip, so that an operation no other way builds is tried again that way, last of all. The result follows
+one of the two planes over the strip.
 
 A flat wall that leaves a round one at a shared corner edge by a tiny angle s touches it again
 `2 r s` further on, never deeper in it than `r s² / 2`. Within the tolerance that second contact is no
