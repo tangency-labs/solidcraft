@@ -314,8 +314,8 @@ pub struct OffsetExecutive {
     /// Not upstream (solidcraft#46116): whether a local operation leaves the corner of two walls on a
     /// smooth edge that stays on that edge ([`Self::set_corners_stay_on_smooth_edges`]).
     corners_stay_on_smooth_edges: bool,
-    /// Whether one opened beside such an edge.
-    opened_beside_smooth_edge: bool,
+    /// How far the widest one opened beside such an edge ([`Self::opened_beside_smooth_edge`]).
+    opened_beside_smooth_edge: f64,
     /// (not upstream, #37378) whether a skin of the body moved over another whole
     /// ([`Self::skin_swallowed`]).
     skin_swallowed: bool,
@@ -675,7 +675,7 @@ impl OffsetExecutive {
             moves_open_sheet: false,
             blunt_end_made: false,
             corners_stay_on_smooth_edges: false,
-            opened_beside_smooth_edge: false,
+            opened_beside_smooth_edge: 0.0,
             skin_swallowed: false,
             drop_swallowed: false,
             faceuse_extension_reaches: BTreeMap::new(),
@@ -1549,12 +1549,13 @@ impl OffsetExecutive {
         self.corners_stay_on_smooth_edges
     }
 
-    pub(super) fn note_opened_beside_smooth_edge(&mut self) {
-        self.opened_beside_smooth_edge = true;
+    pub(super) fn note_opened_beside_smooth_edge(&mut self, apart: f64) {
+        self.opened_beside_smooth_edge = self.opened_beside_smooth_edge.max(apart);
     }
 
-    /// Whether a corner opened beside a smooth edge that stays.
-    pub(crate) fn opened_beside_smooth_edge(&self) -> bool {
+    /// How far apart the ends of the corner lie that opened widest beside a smooth edge that stays,
+    /// along that edge; 0 where none opened.
+    pub(crate) fn opened_beside_smooth_edge(&self) -> f64 {
         self.opened_beside_smooth_edge
     }
 

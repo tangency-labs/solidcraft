@@ -462,6 +462,8 @@ struct AroundCorner<O> {
 struct BesideSmoothEdge<O> {
     /// The offset face that cuts it there.
     cut_by: O,
+    /// How far apart the two walls cut the smooth edge.
+    apart: f64,
     /// One of the two faces that meet along the new edge is curved.
     curved: bool,
 }
@@ -1113,8 +1115,8 @@ pub trait OffsetExecutive<O> {
     fn opens_beside_smooth_edges(&self) -> bool {
         true
     }
-    /// Notes that one did; nothing unless the adapter keeps it.
-    fn note_opened_beside_smooth_edge(&mut self) {}
+    /// Notes that one did, its two ends `apart` along that edge; nothing unless the adapter keeps it.
+    fn note_opened_beside_smooth_edge(&mut self, _apart: f64) {}
     /// Not upstream: whether original edge use `original`'s edge keeps its geometry in a
     /// local operation (its faces and every face at its vertices keep their surfaces):
     /// its offsets keep their faces' own curves, not mated again; `false` unless the
@@ -8080,8 +8082,8 @@ impl OffsetGeometryCreation {
             // (solidcraft#46116) Of the edges at a corner of two walls there, only one still does.
             let past_smooth_edge =
                 self.end_beside_smooth_edge(k, brep, executive, base_edgeuse, base_vertex)?;
-            if past_smooth_edge.is_some() {
-                executive.note_opened_beside_smooth_edge();
+            if let Some(past) = &past_smooth_edge {
+                executive.note_opened_beside_smooth_edge(past.apart);
             }
             if executive.is_local_operation() && past_smooth_edge.is_none() {
                 let runs = runs_at(
@@ -10204,7 +10206,8 @@ impl OffsetGeometryCreation {
             };
             *at = nearest;
         }
-        if (reached[0] - reached[1]).abs() <= 10.0 * self.this_approx_tol_3d {
+        let apart = (reached[0] - reached[1]).abs();
+        if apart <= 10.0 * self.this_approx_tol_3d {
             return Ok(None);
         }
         // the wall the smooth edge ends on, with the edge that ends there too, and the half the
@@ -10236,6 +10239,7 @@ impl OffsetGeometryCreation {
         }
         Ok(Some(BesideSmoothEdge {
             cut_by: face_of(&*brep, cuts)?,
+            apart,
             curved,
         }))
     }

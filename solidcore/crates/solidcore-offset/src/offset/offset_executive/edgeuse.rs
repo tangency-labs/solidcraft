@@ -1505,8 +1505,8 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         !self.inner.corners_stay_on_smooth_edges()
     }
 
-    fn note_opened_beside_smooth_edge(&mut self) {
-        self.inner.note_opened_beside_smooth_edge();
+    fn note_opened_beside_smooth_edge(&mut self, apart: f64) {
+        self.inner.note_opened_beside_smooth_edge(apart);
     }
 
     fn keeps_edge(&self, original: Handle) -> bool {

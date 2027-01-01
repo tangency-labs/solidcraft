@@ -355,6 +355,97 @@ fn a_wall_moved_by_less_than_a_micron_on_a_slight_fold_is_still_moved() {
     all_as_by_hand(&parts, &[&[2]], &moves);
 }
 
+/// The second wall moved over a floor folded by more than the tangency tolerance: out by less than a
+/// micron, and drafted about a height just above the corner, where it goes out by 0.0005. At the floor
+/// the corner opens as it did before, so the body has a face more than it had.
+#[test]
+fn a_wall_moved_by_little_at_a_slight_fold_is_still_moved_over_a_folded_floor() {
+    all_fixes();
+    let over = |bend: f64| Part {
+        top: (32.0, bent(-0.3)),
+        floor: (
+            0.0,
+            [2.0, 2.0 + bend].map(|d: f64| [d.to_radians().tan(), 0.0]),
+        ),
+        climb: 0.25,
+        ends: [-10.0, 50.0],
+    };
+    let drafted = Move::Draft {
+        tangent: TAN_TEN,
+        about: 32.003,
+    };
+    let by_hand = over(5.0).by_hand(&[2], drafted);
+    assert!((by_hand - 55_041.017).abs() < 1e-3, "{by_hand}");
+    let out = [5.0, -3.0, 0.8]
+        .into_iter()
+        .flat_map(|bend| [0.0006, 0.0008].map(|d| (bend, Move::Offset(-d))));
+    let mut said = Vec::new();
+    for (bend, by) in out.chain([(5.0, drafted)]) {
+        let part = over(bend);
+        let b = part.build();
+        let made = part.moved(&b, &[2], by);
+        let (got, want) = (volume(&b), part.by_hand(&[2], by));
+        if made.is_err() || (got - want).abs() > 1e-3 {
+            said.push(format!(
+                "floor bent {bend}, {by:?}: {made:?}, {got}, by hand {want}"
+            ));
+        }
+        b.check_solid().unwrap();
+    }
+    assert!(said.is_empty(), "{}", said.join("\n"));
+}
+
+/// Two walls drafted in, one at a corner on a slight fold, the other over a strip of the top 2 wide
+/// that it takes off. Made with the corner left on the fold, the body has a step in front of the
+/// first wall and as many faces as before: 50625.975. Refused the new way, it stays refused.
+#[test]
+fn a_draft_that_takes_a_strip_off_elsewhere_leaves_no_step_either() {
+    all_fixes();
+    let down = |degrees: f64, width: f64| -width * degrees.to_radians().tan();
+    let fold = Vec2::new(20.0, 32.0);
+    let to = |from: Vec2, degrees: f64, width: f64| {
+        Vec2::new(from.x + width, from.y + down(degrees, width))
+    };
+    let first = to(fold, 4.7, 3.0);
+    let second = to(first, 1.7, 25.0);
+    let section = [
+        Vec2::new(-16.0, 0.0),
+        Vec2::new(56.0, 0.0),
+        to(second, 25.0, 8.0),
+        second,
+        first,
+        fold,
+        to(fold, 5.0, -36.0),
+    ];
+    let plan = [
+        [-10.0, 0.0],
+        [20.0, 0.0],
+        [50.0, 7.5],
+        [50.0, 30.0],
+        [-10.0, 30.0],
+    ]
+    .map(|[x, y]| Vec2::new(x, y));
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 0.0),
+        x: Vec3::new(1.0, 0.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let section = prism(&plane, Loop2::polygon(&section).segs);
+    let plan = prism(&Plane::XY, Loop2::polygon(&plan).segs);
+    let b = boolean(section, plan, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.counts().unwrap()[0], 10);
+    let (before, o) = (volume(&b), order(&b));
+    let picked = [[10.0, 0.0, 16.0], [50.0, 20.0, 16.0]].map(|at| through(&b, &o, at));
+    let z = [0.0, 0.0, 1.0];
+    let made = draft(&b, &o, &picked, [0.0, 0.0, 4.0], z, z, TAN_TEN.atan());
+    let want = if made.is_ok() { 50_615.240 } else { before };
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-3, "{made:?}: {got}, not {want}");
+    b.check_solid().unwrap();
+}
+
 /// The part askew and away from the origin, either wall drafted in.
 #[test]
 fn a_wall_drafted_on_a_part_that_stands_askew_ends_on_the_half_it_lies_on() {

@@ -2270,6 +2270,13 @@ pub(crate) struct Moves {
     pub rigid: bool,
 }
 
+/// The most (mm) that the corners of a refused local operation may have opened beside a smooth edge
+/// that stays, for it to be made with them left on that edge. What then stands in front of a moved
+/// wall is a strip this long at most, and as the two halves beside the edge turn by 0.5 degrees at
+/// most, less than 0.0001 high. Of 2,000 parts, those built right only so opened by 0.0055 at most,
+/// and those left with a step to see by 1 or more.
+const SLIGHTLY_OPENED: f64 = 0.01;
+
 /// [`local_operation`], and whether it moved a skin of the body over another whole
 /// ([`OffsetExecutive::skin_swallowed`]).
 pub(crate) fn local_operation_for_thread(
@@ -2280,36 +2287,21 @@ pub(crate) fn local_operation_for_thread(
     notifications: &mut OffsetNotifications<'_>,
     moves: Moves,
 ) -> Result<bool> {
-    let opened = Cell::new(false);
+    let opened = Cell::new(0.0);
     let same = surfaces.clone();
     let first = every_attempt(k, b, faces, surfaces, notifications, moves, Some(&opened));
     let refused = match first {
-        Err(e) if opened.get() && !e.is_unported_or_cancelled() => e,
+        Err(e) if opened.get() > 0.0 && opened.get() <= SLIGHTLY_OPENED && !e.is_cancelled() => e,
         done => return done,
     };
     // (not upstream, solidcraft#46116) a corner that opens beside a smooth edge that stays has an edge
-    // between its two ends, too short for the checks where a wall moves by a few microns. Refused
-    // with one, the operation is made with the corner left on that edge, as it was before. With a
-    // face more than the body had, a strip of the face beside it stands in front of the moved wall,
-    // as it did then, and the refusal is the one given.
-    let records = notifications.records.clone();
-    let attributes = notifications.attributes.clone();
-    let count = b.face_list().len();
-    let as_before = b.with_rollback_untouched(
-        |b| {
-            let swallowed = every_attempt(k, b, faces, same, &mut *notifications, moves, None)?;
-            Ok((b.face_list().len() <= count).then_some(swallowed))
-        },
-        |r| matches!(r, Ok(Some(_))),
-    );
-    match as_before {
-        Ok(Some(swallowed)) => return Ok(swallowed),
-        Err(e) if e.is_cancelled() => return Err(e),
-        Ok(None) | Err(_) => {}
+    // between its two ends, too short for the checks where a wall moves by a few microns there.
+    // Refused with one, the operation is made with the corner left on that edge, as it was before.
+    // Where a corner opened by more, that could leave a step in front of the wall.
+    match every_attempt(k, b, faces, same, notifications, moves, None) {
+        Err(e) if !e.is_cancelled() => Err(refused),
+        done => done,
     }
-    *notifications.records = records;
-    *notifications.attributes = attributes;
-    Err(refused)
 }
 
 /// [`local_operation_for_thread`] with every [`Attempt`] there is. `opened_beside`: as in [`How`].
@@ -2321,7 +2313,7 @@ fn every_attempt(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
     moves: Moves,
-    opened_beside: Option<&Cell<bool>>,
+    opened_beside: Option<&Cell<f64>>,
 ) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
@@ -2480,9 +2472,9 @@ struct How<'a> {
     /// Set by an attempt as given: whether it closed a recess the move leaves behind, and so may
     /// have failed for that.
     closed_a_recess: &'a Cell<bool>,
-    /// Set by any attempt: whether the corner of two walls on a smooth edge that stays opened beside
-    /// that edge (solidcraft#46116). `None`: no corner may.
-    opened_beside: Option<&'a Cell<bool>>,
+    /// Set by any attempt: how far the corner of two walls on a smooth edge that stays opened beside
+    /// that edge at most (solidcraft#46116), 0 where none did. `None`: no corner may.
+    opened_beside: Option<&'a Cell<f64>>,
 }
 
 /// What one run of a local operation came to.
@@ -2973,7 +2965,7 @@ fn local_operation_on(
         how.closed_a_recess.set(executive.closed_a_recess());
     }
     if let Some(opened) = how.opened_beside {
-        opened.set(opened.get() || executive.opened_beside_smooth_edge());
+        opened.set(opened.get().max(executive.opened_beside_smooth_edge()));
     }
     let swallowed = executive.skin_swallowed();
     drop(executive);
