@@ -3,7 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, FaceId, FaceSide, VertexId};
+use scx_brep::{Brep, Changes, Document, EdgeId, EdgeShape, FaceId, FaceSide, RegionId, VertexId};
 use scx_num::frame::Sense;
 use scx_num::math::{Affine, det3};
 use scx_num::vector3d::{Point3, Vec3};
@@ -30,6 +30,9 @@ pub struct ScxBody {
     history: Option<HeldHistory>,
     /// What scx has to say about the operation that made it.
     notes: Vec<Note>,
+    /// The edges a face was split along on purpose, or pieces of such: the faces on either side stay
+    /// two, though they lie on one surface.
+    split_lines: BTreeSet<EdgeId>,
 }
 
 /// A body's faces, edges and vertices in scx's id order.
@@ -75,7 +78,7 @@ fn place<T: Ord>(ids: &[T], id: T, what: &str) -> Result<u64, BackendError> {
 impl ScxBody {
     /// `body` with no history.
     pub(crate) fn hold(body: Brep) -> ScxBody {
-        ScxBody { ids: Ids::of(&body), body, history: None, notes: Vec::new() }
+        ScxBody { ids: Ids::of(&body), body, history: None, notes: Vec::new(), split_lines: BTreeSet::new() }
     }
 
     /// `body` made from no other: every edge new, and each face with its roles in `roles` (a wall over
@@ -114,6 +117,7 @@ impl ScxBody {
     ) -> Result<ScxBody, BackendError> {
         let mut made = ScxBody::hold(body);
         made.history = Some(history::of(&made, changes, operands, own)?);
+        made.split_lines = history::split_lines(&made, changes, operands);
         Ok(made)
     }
 
@@ -122,9 +126,33 @@ impl ScxBody {
         ScxBody { notes, ..self }
     }
 
+    /// The body with `lines`, edges of it that a face was split along on purpose, beside those it has.
+    pub(crate) fn with_split_lines(mut self, lines: impl IntoIterator<Item = EdgeId>) -> ScxBody {
+        self.split_lines.extend(lines);
+        self
+    }
+
+    pub(crate) fn split_lines(&self) -> &BTreeSet<EdgeId> {
+        &self.split_lines
+    }
+
     /// Where the body's faces and edges are in scx's id order.
     pub(crate) fn ids(&self) -> &Ids {
         &self.ids
+    }
+
+    /// The empty space a closed sheet encloses at its face `face`, and whether the face looks into it.
+    /// `None` for a face of a solid, of an open sheet, and of a closed one that doesn't tell its inside
+    /// from the outside.
+    #[cfg_attr(not(test), expect(dead_code, reason = "for the operations on sheets"))]
+    pub(crate) fn encloses(&self, face: FaceId) -> Option<(RegionId, bool)> {
+        let face = self.body.face(face)?;
+        let [front, back] = [FaceSide::Front, FaceSide::Back].map(|side| face.shell(side).region());
+        match [front.is_outside(), back.is_outside()] {
+            [true, false] if !back.is_solid() => Some((back.id(), false)),
+            [false, true] if !front.is_solid() => Some((front.id(), true)),
+            _ => None,
+        }
     }
 
     /// The body as scx has it.
@@ -210,7 +238,7 @@ impl ScxBody {
         if moved.ids != self.ids {
             return Err(fault("move", "the moved body is numbered afresh"));
         }
-        Ok(moved)
+        Ok(ScxBody { split_lines: self.split_lines.clone(), ..moved })
     }
 }
 

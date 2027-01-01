@@ -1,5 +1,7 @@
 //! Faces, edges and corners found again by a point.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::frame::upright;
 use crate::picks;
@@ -85,4 +87,43 @@ fn a_wall_in_two_pieces_is_found_whole() {
     assert_eq!(picks::faces("pick", &parted, &[v(5.0, 0.0, 16.0)]).unwrap(), both[1..]);
     let none = picks::faces("pick", &parted, &[v(0.0, 0.0, 10.0)]).unwrap_err();
     assert!(matches!(none.kind(), BackendError::Invalid(why) if why == "no face near the pick at (0.000, 0.000, 10.000)"), "{none}");
+}
+
+/// A line a face was split along on purpose keeps its two sides apart: also once the body is moved,
+/// kept in the cache, or cut elsewhere.
+#[test]
+fn a_split_made_on_purpose_keeps_its_sides_apart() {
+    let rod = made(Primitive::Cylinder { base: Vec3::ZERO, axis: Vec3::Z, radius: 5.0, height: 20.0 });
+    let before = ours(&*rod).ids().edges.clone();
+    let wall = picks::faces("pick", ours(&*rod), &[v(5.0, 0.0, 4.0)]).unwrap();
+    let across: scx_surface::Surface = scx_surface::Plane::new(upright(v(0.0, 0.0, 10.0)).unwrap()).into();
+    let parted = with_cx("split", &Document::default(), |cx| {
+        let done = scx_boolean::split_faces(ours(&*rod).brep(), &wall, &[scx_boolean::Tool::Surface(&across)], cx);
+        Ok(ScxBody::hold(done.unwrap().body))
+    });
+    let parted = parted.unwrap();
+    // The new edge round the rod: a new piece of the seam has one face on both its sides.
+    let parts = |e: &scx_brep::EdgeId| parted.brep().edge(*e).unwrap().fins().map(|f| f.face).collect::<BTreeSet<_>>().len() == 2;
+    let lines: Vec<_> = parted.ids().edges.iter().copied().filter(|e| !before.contains(e)).filter(parts).collect();
+    assert_eq!(lines.len(), 1);
+    let split = parted.with_split_lines(lines);
+    let found = |body: &ScxBody, x: f64| picks::whole_faces("pick", body, &[v(x, 0.0, 4.0)]).unwrap().len();
+    assert_eq!(found(&split, 5.0), 1);
+
+    let along = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [30.0, 0.0, 0.0, 1.0]];
+    let moved = split.moved(along).unwrap().unwrap();
+    assert_eq!(found(ours(&*moved), 35.0), 1, "moved");
+
+    let stored = split.store().unwrap().unwrap();
+    let restored = ScxKernel.restore(&stored).unwrap().unwrap();
+    assert_eq!(ours(&*restored).split_lines(), split.split_lines());
+    assert_eq!(found(ours(&*restored), 5.0), 1, "restored");
+    for bytes in [Vec::new(), u64::MAX.to_le_bytes().to_vec(), [1_u64.to_le_bytes(), 99_u64.to_le_bytes()].concat()] {
+        let torn = StoredBody { version: stored.version.clone(), bytes };
+        assert!(ScxKernel.restore(&torn).unwrap().is_err());
+    }
+
+    let tip = made(Primitive::Box { a: v(-6.0, -6.0, 18.0), b: v(6.0, 6.0, 25.0) });
+    let cut = ScxKernel.boolean(&split, &*tip, BoolOp::Cut).unwrap().unwrap().unwrap();
+    assert_eq!(found(ours(&*cut), 5.0), 1, "cut");
 }

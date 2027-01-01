@@ -259,3 +259,42 @@ fn sizes_without_a_solid_are_refused() {
     let wedge = Primitive::Wedge { corner: o, size: v(1.0, 1.0, 1.0), top_x: [0.0, 1.0], top_z: [0.0, 1.0] };
     assert!(ScxKernel.primitive(&wedge).is_none());
 }
+
+/// A closed sheet knows its inside at every face; an open sheet and a solid have none to
+/// tell.
+#[test]
+fn a_closed_sheet_tells_its_inside() {
+    let solid = made(BOX);
+    let mut draft = ours(&*solid).brep().edit();
+    for region in ours(&*solid).brep().regions().filter(|r| r.is_solid()).map(|r| r.id()) {
+        draft.region_mut(region).unwrap().solid = false;
+    }
+    let closed = ScxBody::hold(draft.finish(&Document::default()).unwrap().0);
+    let inside = |body: &ScxBody| body.ids().faces.iter().map(|&f| body.encloses(f)).collect::<Vec<_>>();
+    let told = inside(&closed);
+    assert_eq!(told.len(), 6);
+    assert!(told.iter().all(|t| t.is_some() && t.map(|(_, looks_in)| looks_in) == Some(false) && *t == told[0]), "{told:?}");
+    assert!(inside(ours(&*solid)).iter().all(Option::is_none));
+    let open = read(&open_box()).unwrap().body;
+    assert!(inside(ours(&*open)).iter().all(Option::is_none));
+}
+
+/// Two parts that touch along a line share an edge of four faces there, which an operation along an edge
+/// refuses, with the place; every other edge of theirs is between two.
+#[test]
+fn an_edge_of_four_faces_is_refused_by_its_place() {
+    let block = Primitive::Box { a: Vec3::ZERO, b: v(10.0, 10.0, 10.0) };
+    let (near_corner, far_corner) =
+        (Primitive::Box { a: v(-1.0, -1.0, -1.0), b: v(5.0, 5.0, 11.0) }, Primitive::Box { a: v(5.0, 5.0, -1.0), b: v(11.0, 11.0, 11.0) });
+    let once = combined(block, near_corner, BoolOp::Cut).unwrap().unwrap();
+    let twice = ScxKernel.boolean(&*once, &*made(far_corner), BoolOp::Cut).unwrap().unwrap().unwrap();
+    let body = ours(&*twice);
+    let refused: Vec<BackendError> = body.ids().edges.iter().filter_map(|&e| refusal::two_faces_at_most("round", 0, body, e).err()).collect();
+    let [error] = refused.as_slice() else { panic!("{refused:?}") };
+    assert!(
+        matches!(error.kind(), BackendError::Invalid(why) if why.starts_with("scx round: 4 faces meet along the edge at (5.000, 5.000, 5.000)")),
+        "{error}"
+    );
+    let [place] = error.places() else { panic!("{:?}", error.places()) };
+    assert_eq!((place.on, place.edge.is_some()), (PlaceOn::Operand(0), true));
+}
