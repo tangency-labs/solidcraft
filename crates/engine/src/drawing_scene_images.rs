@@ -20,7 +20,7 @@ use solidcraft_geom::paper::Picture;
 use solidcraft_geom::pixel_grid::{GridWindow, PixelGrid};
 use solidcraft_render::sheet_image::SheetImage;
 
-use super::{CMD, REQUEST, SheetPicture, WINDOW_PICTURE_PIXELS, dpi_now, no_pixels, page_grid};
+use super::{CMD, REQUEST, Request, SheetPicture, WINDOW_PICTURE_PIXELS, dpi_now, no_pixels, page_grid};
 use crate::Session;
 use crate::drawing_pictures::{Provider, decode, placed};
 
@@ -169,7 +169,7 @@ pub(super) fn job(s: &mut Session) -> Option<ImageJob> {
     let grid = first.grid.ok()?;
     let drawing = s.open_drawing?;
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    s.drawing_scenes.requested = Some(request);
+    s.drawing_scenes.ask(Request { number: request, view: None });
     Some(ImageJob { request, drawing, source: first.source, named: first.named, from: first.from, grid })
 }
 
@@ -186,10 +186,9 @@ impl ImageJob {
 /// rectangle or the dpi changes. Says whether it was taken.
 pub(super) fn finish(s: &mut Session, done: ImageDone) -> bool {
     let ImageDone { job, decoded } = done;
-    if s.drawing_scenes.requested != Some(job.request) {
+    if !s.drawing_scenes.answered(job.request) {
         return false;
     }
-    s.drawing_scenes.requested = None;
     if !missing(s).iter().any(|w| w.source == job.source && w.from.same(&job.from)) {
         return false;
     }

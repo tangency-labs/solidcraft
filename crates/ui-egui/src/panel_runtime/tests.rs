@@ -7650,6 +7650,8 @@ fn sequential_application_routes_refresh_after_file_new_and_same_document_model_
         app.run("panel.open", panel_command_editor()).unwrap();
         let a = ControllerKey { instance: id("editor"), owner: ContentOwner::Document(DocumentId::new("context-a").unwrap()) };
         probe.edit(&a, |state| state.draft = "same instance, outgoing owner".into()).unwrap();
+        // With unsaved changes it would stay open in its tab.
+        app.session.mark_saved();
         let reply = context_control(
             &mut app,
             method,
@@ -14502,6 +14504,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             zones: vec![DockZone::Bottom],
             initially_visible: true,
             default_height: None,
+            on_show: None,
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {

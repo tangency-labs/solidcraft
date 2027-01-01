@@ -164,7 +164,7 @@ use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::error::topology::TopologyFailure;
 use crate::error::{
-    EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
+    ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER, SM_FALSE, SM_TRUE,
 };
 use crate::geom::a_object;
 use crate::geom::extent1d::Extent1d;
@@ -241,15 +241,6 @@ pub const fn is_kind_of(t: i64) -> bool {
 
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
-}
-
-/// Ignores a status upstream ignores, keeping [`SolidError::Unported`].
-fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
-    match r {
-        Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_unported_or_cancelled() => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 // ---- simple data access ---------------------------------------------------------------------
@@ -420,6 +411,59 @@ pub fn loops(
                 .ok_or_else(|| null("GetLoops: loop use without loop"))
         })
         .collect()
+}
+
+/// The loops of face `f` that share an edge with the face `other`, when they are few and short
+/// beside the loops `f` has; else none. Not upstream: a point near a small face just split off
+/// `f` is told from these alone (`query::face::p2::is_off_face_by_loops`).
+///
+/// # Errors
+///
+/// Those of the walks along the loops of `other` and of the loops found.
+pub(crate) fn short_loops_beside(b: &Brep, f: FaceId, other: FaceId) -> Result<Vec<LoopId>> {
+    const SHORT: usize = 32;
+    let loopuses = |f| -> Result<&[LoopuseId]> {
+        let faceuse = b.face(f)?.faceuse;
+        Ok(match faceuse {
+            Some(fu) => &b.faceuse(fu)?.loopuses,
+            None => &[],
+        })
+    };
+    let (of_f, of_other) = (loopuses(f)?, loopuses(other)?);
+    let [boundary] = of_other else {
+        return Ok(Vec::new());
+    };
+    let boundary = eu1::loopuse_edgeuses(b, *boundary)?;
+    if boundary.len() > SHORT {
+        return Ok(Vec::new());
+    }
+    let mut found: Vec<LoopId> = Vec::new();
+    for eu in boundary {
+        let Some(edge) = b.edgeuse(eu)?.edge else {
+            continue;
+        };
+        let Some(beside) = crate::topology::edge::edgeuse_of_face(b, edge, Some(f))? else {
+            continue;
+        };
+        let Some(lu) = eu1::loopuse(b, beside)? else {
+            continue;
+        };
+        let Some(l) = b.loopuse(lu)?.loop_ else {
+            continue;
+        };
+        if found.contains(&l) {
+            continue;
+        }
+        if eu1::loopuse_edgeuses(b, lu)?.len() > SHORT {
+            return Ok(Vec::new());
+        }
+        found.push(l);
+    }
+    // (a face with hardly more loops than these is classified as fast by all of them)
+    if found.len().saturating_mul(4) > of_f.len() {
+        found.clear();
+    }
+    Ok(found)
 }
 
 /// `GetOuterLoops`: [`loops`] of the outer loop only.

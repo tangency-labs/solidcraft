@@ -18,6 +18,7 @@ fn reasons(a: &Analysis) -> String {
             Reason::NoFacingFace => none += 1,
             Reason::Unchecked { .. } => unchecked += 1,
             Reason::Rim { .. } => rim += 1,
+            Reason::RootFillet { .. } => {}
         }
     }
     let clusters: Vec<String> = thickness_clusters(a)

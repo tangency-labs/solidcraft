@@ -169,6 +169,7 @@ pub fn section_measure(body: &Body, plane: &Plane, tolerance: f64) -> Result<Vec
                 centroid: r.centroid,
                 centroid_bound: r.centroid_bound,
                 holes: r.holes,
+                region: r.region,
             })
             .collect())
     })
@@ -185,6 +186,8 @@ fn plane_read_error(what: &str, e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid(format!("{what}: a tolerance that is not positive and finite")),
         solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("{what}: {why}")),
+        // (stopped work is no answer about the faces: whoever tries another way passes it on)
+        e if crate::body::ops_stopped(&e) => KernelError::Stopped(format!("{what}: {e}")),
         e => KernelError::Failed(format!("{what}: {e}")),
     }
 }
@@ -589,6 +592,20 @@ mod planar_tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
+
+    /// A read of the planar faces that is cancelled or out of fuel says that it was stopped, which
+    /// whoever would try another way passes on; what it can't read stays a refusal.
+    #[test]
+    fn a_stopped_read_of_planar_faces_is_no_refusal() {
+        let what = "planar faces on a plane";
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "prism", spent: 10, limit: 5 }] {
+            let words = format!("{what}: {e}");
+            assert_eq!(plane_read_error(what, e), KernelError::Stopped(words));
+        }
+        assert!(matches!(plane_read_error(what, solidcore_ops::Error::Argument), KernelError::Invalid(_)));
+        assert!(matches!(plane_read_error(what, solidcore_ops::Error::Degenerate), KernelError::Failed(_)));
+    }
+
     #[test]
     fn solder_mask_ring_island_receives_its_own_opening() {
         let base = Region2 {

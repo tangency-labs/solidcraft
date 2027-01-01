@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use solidcraft_doc::config::{MAX_COLUMNS, MAX_RULES, RowKey};
 
 use super::check::whole;
@@ -328,6 +328,39 @@ impl JsonSchema for NameList {
         json_schema!({
             "description": "A name, or a list of names (at most 10000).",
             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": MAX_STRING_LIST}]
+        })
+    }
+}
+
+/// Features by name or id, as `params::name_or_id_values` reads them, with its messages: a list of
+/// at most 10 000 names and ids, or one name as text. `null` is left out (`Option`), as the
+/// reader reads it. The entries keep their JSON types: a number is an id, a string a name.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NameOrIdList(pub Vec<Value>);
+
+impl<'de> Deserialize<'de> for NameOrIdList {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            v @ Value::String(_) => Ok(NameOrIdList(vec![v])),
+            Value::Array(list) if list.len() > MAX_STRING_LIST => Err(D::Error::custom(format!("must list at most {MAX_STRING_LIST} keys"))),
+            Value::Array(list) => match list.iter().enumerate().find(|(_, v)| !v.is_string() && !v.is_u64()) {
+                Some((i, v)) => Err(D::Error::custom(format!("must list names or ids; the entry {} is {}", i + 1, json_brief(v)))),
+                None => Ok(NameOrIdList(list)),
+            },
+            v => Err(D::Error::custom(format!("must be a list of names or ids; it is {}", json_brief(&v)))),
+        }
+    }
+}
+
+impl JsonSchema for NameOrIdList {
+    fn schema_name() -> Cow<'static, str> {
+        "NameOrIdList".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let entry = json!({"anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]});
+        json_schema!({
+            "description": "A name, or a list of names and ids (at most 10000). A number is an id.",
+            "anyOf": [{"type": "string"}, {"type": "array", "items": entry, "maxItems": MAX_STRING_LIST}]
         })
     }
 }

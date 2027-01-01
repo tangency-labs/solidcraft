@@ -966,7 +966,7 @@ fn arcs_and_area(h: &crate::scenario::Harness) -> (usize, f64) {
 
 /// A Fillet (`chamfer` false) or Chamfer window's settings: size 3, Distance 2 of 2, Angle 30.
 fn corner_mod(chamfer: bool, ctype: usize, flip: bool) -> crate::sketch_modify_ui::Mod {
-    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip }
+    crate::sketch_modify_ui::Mod::Corner { chamfer, ctype, size: "3".into(), distance2: "2".into(), angle: "30".into(), flip, lead_in: "1".into() }
 }
 
 /// What the corner window would run with `picks` in its Corners row.
@@ -982,6 +982,59 @@ fn corner_commands(
 
 fn curve_sel(id: &str) -> solidcraft_engine::Sel {
     solidcraft_engine::Sel::SketchCurve { id: id.to_string(), sketch: None }
+}
+
+/// Curvature (G2) in the Fillet window's Continuity row asks for the curvature-continuous round
+/// for every way corners are picked, and Tangent (G1), the default, sends no `type`.
+#[test]
+fn the_fillet_windows_continuity_row_asks_for_a_curvature_continuous_round() {
+    use crate::sketch_modify_ui::{ROUND_CURVATURE, ROUND_TANGENT};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,5],"p1":[45,25]})).unwrap();
+    let lines: Vec<_> = ["l1", "l2", "l3", "l4"].map(curve_sel).to_vec();
+    let point = solidcraft_engine::Sel::SketchPoint { id: "l1.end".into() };
+    for picks in [vec![point], lines[..2].to_vec(), lines.clone()] {
+        let arc = corner_commands(&h, &corner_mod(false, ROUND_TANGENT, false), &picks).unwrap();
+        assert_eq!(arc[0].1.get("type"), None, "{arc:?}");
+        let mut round = corner_commands(&h, &corner_mod(false, ROUND_CURVATURE, false), &picks).unwrap();
+        assert_eq!(round[0].1.as_object_mut().unwrap().remove("type"), Some(json!("curvature")), "{round:?}");
+        assert_eq!(round, arc, "nothing else changes");
+        // A lead-in of another length than the usual goes with such a round, and never with an arc.
+        for (ctype, sent) in [(ROUND_CURVATURE, Some(json!("0.4"))), (ROUND_TANGENT, None)] {
+            let mut k = corner_mod(false, ctype, false);
+            if let crate::sketch_modify_ui::Mod::Corner { lead_in, .. } = &mut k {
+                *lead_in = " 0.4 ".into();
+            }
+            assert_eq!(corner_commands(&h, &k, &picks).unwrap()[0].1.get("lead_in"), sent.as_ref());
+        }
+    }
+    // Chosen in the window: OK makes the four rounds, each touching the 3 mm arc's middle.
+    h.step(&json!({"start":"sketch.fillet"})).unwrap();
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = lines;
+    set_size(&mut h.app, "3");
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+    // The preview draws the rounds, the shortened lines and the points where they meet, and none
+    // of the rounds' helper points.
+    h.step(&json!({"until":{"count":{"name":"sketch_preview_curves","value":8}}})).unwrap();
+    h.frames(2);
+    let previewed = &h.app.preview.sketches[0];
+    assert!((0..4).all(|i| previewed.sketch.sketch.lead_in_round(previewed.curves[4 + i]).is_some()), "{:?}", previewed.curves);
+    assert_eq!(previewed.points.len(), 8, "{:?}", previewed.points);
+    apply(&mut h);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let radii: Vec<f64> = (0..ss.sketch.curves.len()).filter_map(|i| ss.sketch.lead_in_round(i).map(|(_, r)| r)).collect();
+    assert_eq!(radii.len(), 4, "{:?}", ss.sketch.curves);
+    assert!(radii.iter().all(|r| (r - 3.0).abs() < 1e-9), "{radii:?}");
+    // None of their helper points is there to pick.
+    let shown = solidcraft_engine::view::SketchPointVisibility::new(&ss.sketch);
+    assert_eq!(ss.sketch.points.iter().filter(|p| shown.takes(p)).count(), 9, "the origin and the ends of the four lines");
 }
 
 /// #27497: picking the four sides of a centre rectangle (the report's sketch) rounds all four
@@ -1261,6 +1314,27 @@ fn trim_and_extend_hovers_follow_the_cursor_and_a_changed_sketch() {
     assert!(near([piece[0].x, piece[1].x], [8.0, 13.0]), "the new line stops it: {piece:?}");
 }
 
+/// #39342: clicking a line made by Offset with Extend lengthens it, and the status line says that
+/// the offset was released, with Undo.
+#[test]
+fn extending_an_offset_line_says_that_the_offset_was_released() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0,0],[30,0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40,-10],[40,20]], "connect": false, "infer": false})).unwrap();
+    h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": "5 mm", "side": [10,10]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.extend"})).unwrap();
+    h.step(&json!({"click":{"world":[26,5,0]}})).unwrap();
+    h.frames(2);
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    assert!(state.sketch(sid).unwrap().sketch.offsets.is_empty(), "{:?}", h.app.status);
+    let status = h.app.status.as_ref().map(|s| format!("{s:?}")).unwrap_or_default();
+    assert!(status.contains("The offset was released"), "{status}");
+    assert!(h.app.status_undo, "the message offers Undo");
+}
+
 /// #3141: the 2-tangent circle tool, clicked on two sides of a rectangle drawn away from the
 /// origin, offers its default radius before it puts the circle in the corner between the clicks.
 /// A typed radius reaches the command, neither path moves the rectangle, and fixed sides work.
@@ -1303,6 +1377,30 @@ fn two_tangent_circle_takes_its_default_or_a_typed_radius_and_moves_nothing() {
         assert!((sk.radius(circle).unwrap() - radius).abs() < 1e-6, "fixed {fixed}: {:?}", sk.radius(circle));
         let after = points(&h);
         assert!(before.iter().zip(&after).all(|(a, b)| a.dist(*b) < 1e-9), "fixed {fixed}: the rectangle moved: {after:?}");
+    }
+}
+
+/// #43711: in an inch design the Radius box of the 2-tangent circle makes the size its preview shows for
+/// a formula too: `5/4` is 1.25 in. The command reads it in millimetres, so the box sends the unit.
+#[test]
+fn two_tangent_circle_takes_a_fraction_typed_in_an_inch_design_in_inches() {
+    for text in ["1.25", "5/4"] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-800,0],"p1":[-300,500]})).unwrap();
+        h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+        h.settle();
+        h.step(&json!({"start":"sketch.circle.two_tangent"})).unwrap();
+        h.step(&json!({"click":{"world":[-550,0,0]}})).unwrap();
+        h.step(&json!({"click":{"world":[-800,250,0]}})).unwrap();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+        let radii: Vec<f64> = sk.curves.iter().filter_map(|c| if let CurveKind::Circle { r, .. } = c.kind { Some(r) } else { None }).collect();
+        assert!(radii.len() == 1 && (radii[0] - 31.75).abs() < 1e-6, "{text}: {radii:?}, {:?}", h.app.status);
     }
 }
 
@@ -1850,6 +1948,64 @@ fn coincident_takes_a_point_of_another_sketch_lying_on_an_axis() {
     let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
     let centre = sk.point(sk.resolve_point("c1.center").unwrap()).unwrap();
     assert!(centre.dist(Vec2::new(30.0, 0.0)) < 1e-6, "the centre went to the point, not onto the axis: {centre:?} {:?}", sk.constraints);
+}
+
+/// #7705: a plane seen edge-on is a line in the view. Coincident holds a line's end on it, the
+/// Dimension tool measures to it, and moving the plane takes both along. A plane seen at an angle
+/// is an area: a click on it is no pick.
+#[test]
+fn a_plane_seen_edge_on_takes_a_constraint_and_a_dimension() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("construct.plane.offset", json!({"base":"YZ","offset":10,"name":"Side"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[24,-2],[30,9]],"infer":false})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    let end = |h: &crate::scenario::Harness, id: &str| {
+        let sk = &h.app.session.doc.sketch(sid).unwrap();
+        sk.point(sk.resolve_point(id).unwrap()).unwrap()
+    };
+    let click = |h: &mut crate::scenario::Harness, at: [f64; 3]| {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    };
+    // The drawn square's middle is on the plane, seen from above and at an angle.
+    let square = |h: &crate::scenario::Harness| {
+        let quads = crate::viewport::construction_quads(&h.app);
+        let (.., q) = quads.iter().find(|(name, ..)| name == "Side").expect("the plane is drawn");
+        let mid = (q[0] + q[2]) * 0.5;
+        [mid.x, mid.y, mid.z]
+    };
+
+    h.call("ui.view", json!({"view":"home"}));
+    h.app.cam.distance = 80.0;
+    h.app.cam.target = cad_values::Vec3::new(15., 3., 0.);
+    h.settle();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    let at = square(&h);
+    click(&mut h, at);
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.picks.is_empty()), "seen at an angle it is no line");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 80.0;
+    h.app.cam.target = cad_values::Vec3::new(15., 3., 0.);
+    h.settle();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"start":"sketch.constraint.coincident"})).unwrap();
+    click(&mut h, [24., -2., 0.]);
+    let at = square(&h);
+    click(&mut h, at);
+    assert!((end(&h, "l1.start").x - 10.0).abs() < 1e-6, "{:?}", h.app.status);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the line on the plane and the constraint are one step");
+    h.step(&json!({"key":"Escape"})).unwrap();
+
+    h.app.run("sketch.dimension", json!({"entities":["l1.end",{"plane":"Side"}],"value":15,"text_at":[18,12]})).unwrap();
+    assert!((end(&h, "l1.end").x - 25.0).abs() < 1e-6);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("timeline.edit", json!({"feature":"Side","set":{"plane.distance":"14"}})).unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let x = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap().x;
+    assert!((x("l1.start") - 14.0).abs() < 1e-6 && (x("l1.end") - 29.0).abs() < 1e-6, "both follow the plane");
 }
 
 /// With the snap suppress modifier held (Alt by default), a rectangle corner clicked over a line

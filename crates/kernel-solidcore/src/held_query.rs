@@ -204,8 +204,22 @@ impl<'a> HeldQuery<'a> {
     #[must_use]
     pub fn ray_known(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let (hits, untested) = self.ask("ray", (Vec::new(), Some(u64::MAX)), |q| q.ray_known(arr(o), arr(d), accept, reach));
+        self.known(hits, untested)
+    }
+
+    /// The meetings `hits` of the kernel's faces, up to the first with a face its topology does not
+    /// have, and the face not tested: that one, else `untested`.
+    fn known(&self, hits: Vec<(f64, u64, [f64; 3])>, untested: Option<u64>) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let (hits, unknown) = self.hits(hits);
         (hits, unknown.or_else(|| untested.map(|id| self.face_index(id).unwrap_or(self.faces))))
+    }
+
+    /// As [`HeldQuery::ray_known`], for a short ray through a wall
+    /// ([`HeldQueries::ray_known_in_segment`]).
+    #[must_use]
+    pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.ask("ray", (Vec::new(), Some(u64::MAX)), |q| q.ray_known_in_segment(arr(o), arr(d), accept, reach));
+        self.known(hits, untested)
     }
 
     /// Whether cylinder face `f`'s parameters put the angle round its axis in `v`.
@@ -379,6 +393,7 @@ mod tests {
         let (hits, untested) = q.ray_known(o, d, 1e-6, f64::INFINITY);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![1.0], "only the meeting before it");
         assert_eq!(untested, Some(faces));
+        assert_eq!(q.ray_known_in_segment(o, d, 1e-6, f64::INFINITY), (hits, untested), "by default the same answer");
     }
 
     /// A kernel that gives queries but no topology is not asked: its ids are not the record's
