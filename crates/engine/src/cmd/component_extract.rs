@@ -1132,7 +1132,7 @@ fn mover(s: &Session, body: &str) -> Option<String> {
 }
 
 /// The faces a feature attaches to: the plane it is built on, and the planes of its frame parts.
-fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor> {
+pub(super) fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor> {
     use crate::cmd::sketch::face::anchor;
     let mut out = Vec::new();
     match &f.kind {
@@ -1155,7 +1155,7 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
 }
 
 /// The planes [`face_anchors`] reads, to change.
-fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
+pub(super) fn attached_planes(kind: &mut FeatureKind) -> Vec<&mut PlaneRef> {
     match kind {
         FeatureKind::Sketch { plane, .. }
         | FeatureKind::ConstructionPlane { plane }

@@ -1337,6 +1337,7 @@ pub(super) fn sync(
     source: &SourceTree,
     keep: Keep,
     as_it_was: Option<&ModelState>,
+    on_faces: Option<&super::faces::LinkFaces>,
     warnings: &mut Vec<String>,
 ) -> Result<Synced> {
     if is_noop_empty(&s.doc, top, source, keep) {
@@ -1346,9 +1347,17 @@ pub(super) fn sync(
     let state = s.model.state();
     let mut d: Document = (*s.doc).clone();
     let out = sync_doc(&mut d, state.as_ref(), top, feature, source, keep, as_it_was, warnings)?;
+    // What is attached to the linked bodies' faces stays on them where the link has started or
+    // stopped keeping components, which gave the bodies to other components.
+    if let (Some(on_faces), Some(made)) = (on_faces, s.model.result(feature)) {
+        on_faces.keep(&mut d, &made.state, top);
+    }
     if out.synced.changed {
         if out.needs_refresh {
-            let failing: BTreeSet<u64> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect();
+            // From before the bodies were replaced, when known: a feature that already fails on the
+            // new ones is said too.
+            let failing: BTreeSet<u64> = on_faces
+                .map_or_else(|| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.id).collect(), |on_faces| on_faces.failing.clone());
             s.set_doc(d);
             s.visibility.hidden_joints.retain(|h| !out.gone_joints.contains(h));
             s.refresh();

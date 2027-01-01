@@ -52,6 +52,8 @@ pub(super) use extract::references;
 pub(super) use extract::same_shape;
 pub(super) use extract::touched;
 pub(crate) use extract::unlinked;
+#[path = "component_link_faces.rs"]
+mod faces;
 #[path = "component_link_tree.rs"]
 mod tree;
 use link_parameters::{LinkParameters, link_parameters, parameters_json, parameters_map, with_parameters};
@@ -5528,7 +5530,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // The design's own components, as components inside the new one.
-    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, &mut warnings)? } else { tree::Synced::default() };
+    let kept = if structure { tree::sync(s, comp, id, &source_tree, keep, None, None, &mut warnings)? } else { tree::Synced::default() };
     if keep.flexible == Some(true) && flexible_occurrences(s, comp).is_empty() {
         warnings.push("the linked design has no joints to carry: the occurrence is rigid".to_string());
     }
@@ -9622,6 +9624,8 @@ fn take_design(
     // link starts to keep components was found on these bodies ([`tree::sync`]).
     let as_it_was = s.model.state();
     let bodies_before = bodies_to_rebind(s, link.feature);
+    // What is on the faces of these bodies, where the link starts or stops keeping components.
+    let on_faces = (structure != link.tree.is_some()).then(|| faces::LinkFaces::of(s, comp, link.feature));
     let previous_world_names: std::collections::HashMap<String, Vec<String>> = {
         let names = solidcraft_doc::WorldNames::new(&s.doc, &as_it_was);
         let mut placements_by_component: std::collections::HashMap<u64, Vec<Vec<u64>>> = std::collections::HashMap::new();
@@ -9737,7 +9741,7 @@ fn take_design(
     // The components and joints the link keeps follow the new design; a link told to keep
     // none gives up the ones it had (the read gave no structure then).
     let kept = if structure || link.tree.is_some() {
-        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), &mut warnings)?
+        tree::sync(s, comp, link.feature, &source, keep, Some(as_it_was.as_ref()), on_faces.as_ref(), &mut warnings)?
     } else {
         tree::Synced::default()
     };
@@ -16915,7 +16919,7 @@ mod tests {
         let run_sequential = |s: &mut Session, meta: &[(u64, u64, tree::Keep)], sources: &[tree::SourceTree]| -> Vec<String> {
             let mut warnings = Vec::new();
             for (&(comp, feature, keep), source) in meta.iter().zip(sources) {
-                tree::sync(s, comp, feature, source, keep, None, &mut warnings).unwrap();
+                tree::sync(s, comp, feature, source, keep, None, None, &mut warnings).unwrap();
             }
             warnings
         };
