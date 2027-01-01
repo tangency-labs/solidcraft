@@ -612,3 +612,20 @@ fn amalgamate_saved_and_inline_origins_report_their_sketch_dependencies() {
     let second = doc.add_feature(inline, Some("Inline origin tool")).unwrap();
     assert_eq!(doc.delete_feature(sketch).unwrap(), vec![sketch, first, second]);
 }
+
+/// A copied Amalgamate finds its seed by the copied sketch, and its copy's faces keep the names
+/// the features after it know them by.
+#[test]
+fn an_amalgamates_faces_keep_their_names_when_its_sketch_takes_another_id() {
+    let tool = serde_json::json!({"source": {"path": "tool.sc"}, "tag": "Tool", "records": {"bodies": []}, "roles": []});
+    let mut kind: FeatureKind = serde_json::from_value(serde_json::json!({
+        "type": "amalgamate", "tool": tool, "seeds": [{"type": "frame", "frame": {"type": "sketch_point", "sketch": 4, "point": "b"}}]
+    }))
+    .unwrap();
+    for (from, to) in [(4, 11), (11, 20)] {
+        kind.remap_refs(&BTreeMap::from([(from, to)]), &BTreeMap::new());
+        let FeatureKind::Amalgamate { seeds, .. } = &kind else { panic!("still an Amalgamate") };
+        assert_eq!(seeds[0].key().unwrap(), format!("S{to}.point:b"));
+        assert_eq!(seeds[0].copy_name().unwrap(), "S4.point:b");
+    }
+}

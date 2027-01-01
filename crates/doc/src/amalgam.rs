@@ -261,14 +261,20 @@ impl AmalgamSeed {
     /// `change` gives the ids in this seed's reference other values. The faces of its copy keep
     /// the names they have, so what was put on them still finds them.
     pub fn renumber<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
-        let before = self.copy_name();
+        let before = self.copy_name().ok();
         let done = change(self);
-        if let Ok(before) = before
+        self.keep_name(before);
+        done
+    }
+
+    /// The copy's faces go on being named `before`, the [`AmalgamSeed::copy_name`] read before the
+    /// ids in this seed's reference changed.
+    pub(crate) fn keep_name(&mut self, before: Option<String>) {
+        if let Some(before) = before
             && self.copy_name().ok().as_ref() != Some(&before)
         {
             self.set_name(before);
         }
-        done
     }
 
     /// Resolve through Align's existing frame path and carry its result into design coordinates.

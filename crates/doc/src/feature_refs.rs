@@ -660,6 +660,12 @@ impl FeatureKind {
     /// Point references to sketches and features (both by id) at their copies, and references
     /// that are still keyed by name at a feature's new name (`timeline.rename`).
     pub fn remap_refs(&mut self, ids: &BTreeMap<u64, u64>, names: &BTreeMap<String, String>) {
+        // The walk already gives an Amalgamate's seeds their new sketch, so what their copies'
+        // faces are named after is read before it.
+        let copy_names: Vec<Option<String>> = match self {
+            FeatureKind::Amalgamate { seeds, .. } => seeds.iter().map(|seed| seed.copy_name().ok()).collect(),
+            _ => Vec::new(),
+        };
         self.walk_refs_mut(&mut |r| match r {
             Ref::Sketch(id) => {
                 if let Some(n) = ids.get(&id.0) {
@@ -681,12 +687,11 @@ impl FeatureKind {
         match self {
             FeatureKind::AmalgamTag { seat: Some(frame), .. } => remap_amalgam_frame(frame, ids),
             FeatureKind::Amalgamate { seeds, .. } => {
-                for seed in seeds {
-                    seed.renumber(|seed| {
-                        if let crate::amalgam::AmalgamSeed::Frame { frame, .. } = seed {
-                            remap_amalgam_frame(frame, ids);
-                        }
-                    });
+                for (seed, before) in seeds.iter_mut().zip(copy_names) {
+                    if let crate::amalgam::AmalgamSeed::Frame { frame, .. } = seed {
+                        remap_amalgam_frame(frame, ids);
+                    }
+                    seed.keep_name(before);
                 }
             }
             _ => {}
