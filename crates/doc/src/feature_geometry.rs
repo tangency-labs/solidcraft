@@ -6,7 +6,7 @@
 
 use cad_values::Vec3;
 
-use crate::walk::Walk;
+use crate::walk::{PickOn, Walk};
 use crate::{FeatureKind, PointExpr, ProfileSel};
 
 /// Keep a Thread's saved pick bits when resolving its persistent face name only rounds the point.
@@ -263,10 +263,19 @@ impl FeatureKind {
     /// contains `face`. Neither is among [`FeatureKind::input_sketches`] or the feature's own
     /// face and edge names. A pick nested too deep to read counts as one.
     pub fn picks_named(&self, sketch: u64, face: &str) -> bool {
+        self.stands_on(&|on| match on {
+            PickOn::SketchPoint { sketch: of, .. } | PickOn::SketchCurve { sketch: of } => of == sketch,
+            PickOn::Named(name) => name.contains(face),
+        })
+    }
+
+    /// Whether a pick inside the feature's definition is a `hit` ([`FeatureKind::picks_named`]
+    /// says which picks those are).
+    pub(crate) fn stands_on(&self, hit: &dyn Fn(PickOn<'_>) -> bool) -> bool {
         let mut found = false;
         self.walk_geometry(&mut |g| match g {
-            Geo::Construct(g) => found |= g.picks_named(sketch, face, 0),
-            Geo::Plane(p) => found |= p.picks_named(sketch, face, 0),
+            Geo::Construct(g) => found |= g.stands_on(hit, 0),
+            Geo::Plane(p) => found |= p.stands_on(hit, 0),
             _ => {}
         });
         found

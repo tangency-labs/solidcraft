@@ -1,1 +1,0 @@
-offset: two round walls of nearly one axis that cross a hair beside a seam are joined, cut and intersected where the boolean was refused (#42578)
