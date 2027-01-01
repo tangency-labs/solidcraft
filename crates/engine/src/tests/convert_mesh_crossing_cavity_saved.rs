@@ -160,6 +160,39 @@ fn blocks_on_parts_0_72_0_left_apart_for_a_shared_edge_stay_on_their_faces() {
     }
 }
 
+/// `convert-mesh-unstitched-post-0.71.0.sc`, saved by the 0.71.0 release CLI: a mesh of a 40 x 30 x 10 mm
+/// plate and an 8 x 8 mm post through it from z = -5 to 20, made a solid by Convert Mesh, every face of it
+/// taken apart by Unstitch and the fourth piece, a side of 40 x 10 mm, thickened by 1 mm. 0.71.0 left
+/// plate and post as two shells of 6 faces, so there are 12 pieces. United, the post's four walls and
+/// the plate's top and bottom are cut where they meet: 16 pieces, and Body4 is another one.
+///
+/// Later steps use the pieces by their names, so the parts stay apart. The design opens as it was saved,
+/// with nothing to say, and an edit of the conversion to 0.04 mm leaves the pieces as they are. (At 0.06 mm
+/// the 640 mm3 the two share are within what the fitted solid may differ by, so 0.71.0 united them there too.)
+#[test]
+fn a_mesh_of_two_parts_taken_apart_by_unstitch_keeps_its_pieces() {
+    let (mut s, said) = opened("convert-mesh-unstitched-post-0.71.0.sc");
+    assert_eq!(said, "", "it opens as saved");
+    let saved_again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (what, mut s) in [("opened", s), ("saved again", saved_again)] {
+        for edited in [false, true] {
+            if edited {
+                run(&mut s, "timeline.edit", json!({"feature": "ConvertMesh1", "set": {"tolerance": "0.04 mm"}}));
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, edited {edited}: {:?}", s.model.results);
+            assert!(!says_parts_are_united_since(&s), "{what}, edited {edited}: {:?}", s.model.results);
+            assert!(s.doc.features.iter().all(|f| !f.name.contains("Saved Model")), "{what}: every step is live");
+            let (thick, _) = body_of(&mut s, "T");
+            assert!(rel(thick, 40.0 * 10.0) < 1e-9, "{what}, edited {edited}: {thick}");
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let bodies = m["bodies"].as_array().unwrap();
+            let pieces: Vec<f64> = bodies.iter().filter(|b| b["name"] != "T").map(|b| b["area_mm2"].as_f64().unwrap()).collect();
+            let all = 2.0 * (40.0 * 30.0 + 40.0 * 10.0 + 30.0 * 10.0) + 2.0 * 8.0 * 8.0 + 4.0 * 8.0 * 25.0;
+            assert!(pieces.len() == 12 && rel(pieces.iter().sum(), all) < 1e-9, "{what}, edited {edited}: {pieces:?}");
+        }
+    }
+}
+
 /// A design of the tests' fixtures without the model it was saved with, in `dir`.
 fn without_its_model(name: &str, dir: &std::path::Path) -> std::path::PathBuf {
     use std::io::{Read as _, Write as _};

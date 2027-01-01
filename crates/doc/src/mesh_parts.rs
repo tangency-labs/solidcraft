@@ -5,8 +5,9 @@
 //! cut in two, become part of a cylinder or be gone, and what was made on it is lost. So a conversion
 //! read from such a design keeps its parts apart (`parts_unsettled`) until the design is open. There it
 //! is evaluated with the parts united ([`united`]), and stays so where every name still finds its face
-//! ([`holds`]); else it keeps the body it was saved with ([`UnitedFaces::Apart`]). The answer is stored, so no later
-//! edit changes the body.
+//! ([`holds`]) and every step leaves the bodies it did (the engine's `cmd/mesh_parts.rs`); else it
+//! keeps the body it was saved with ([`UnitedFaces::Apart`]). The answer is stored, so no later edit
+//! changes the body.
 
 use std::collections::BTreeSet;
 
