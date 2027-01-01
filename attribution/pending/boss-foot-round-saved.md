@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/boss-foot-round-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a boss on a round plate, its top edge and then its foot rounded, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

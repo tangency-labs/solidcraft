@@ -1,1 +1,0 @@
-| `crates/engine/src/tests/fixtures/chamfer-inside-corner-past-a-short-side-0.74.0.sc` | SolidCraft | made for the test, not from anyone's model: a block with an inside corner beside a short side, its upright edge chamfered, saved with the SolidCraft 0.74.0 release CLI from a command script (#42206) | MIT OR Apache-2.0 |
