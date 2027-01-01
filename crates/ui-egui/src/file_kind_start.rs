@@ -2,7 +2,8 @@
 //! labels and starting points, never locks: a `.scasm` assembly opens in Assemble mode, a `.scprt`
 //! part in the modelling workspace, each with the Browser in front, and a `.scdwg` drawing on its
 //! sheet in Drawing (`drawing_workspace::show_drawing_file`, which the open runs for it). A `.sc`
-//! starts as it always has. New Part and New Assembly start the same way.
+//! starts as it always has, and so does an imported file, unless Preferences open assemblies with
+//! their parts unlocked: that one starts in Assemble mode too. New Part and New Assembly start the same way.
 //!
 //! The kind is the extension alone, read when the file opens: no kind is saved in the file, and
 //! nothing is greyed out or refused by kind. The start is made with the commands a person would
@@ -52,6 +53,25 @@ pub(crate) fn opened(app: &mut SolveApp, path: &str) {
         begin(app, start);
     } else if start == Start::Assembly
         && let Some(session) = crate::documents::session_at_mut(app, path)
+        && let Err(e) = session.execute("assemble.begin", &json!({}))
+    {
+        app.set_status(e.to_string(), true);
+    }
+}
+
+/// An assembly a person opened with its parts unlocked (#25335) starts in Assemble mode, where a drag
+/// moves a part, as a `.scasm` does. `uid` is the design it opened as: shown, or behind another tab.
+/// A file of a single part has nothing to pull aside and starts as before.
+pub(crate) fn opened_unlocked(app: &mut SolveApp, uid: u64) {
+    let assembly = |s: &solidcraft_engine::Session| s.doc.occurrences.len() > 1;
+    if app.session.uid == uid {
+        if assembly(&app.session) {
+            begin(app, Start::Assembly);
+        }
+        return;
+    }
+    if let Some(session) = crate::documents::session_behind_mut(app, uid)
+        && assembly(session)
         && let Err(e) = session.execute("assemble.begin", &json!({}))
     {
         app.set_status(e.to_string(), true);

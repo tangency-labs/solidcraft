@@ -1303,6 +1303,34 @@ fn differing_and_unsaved<'a, 'b>(
 /// built), and the new pieces beside saved bodies that did not.
 type Differing<'a, 'b> = (Vec<(&'a ModelBody, Option<String>, bool)>, Vec<&'b ModelBody>);
 
+/// The bodies of the design `doc`, built as `model`, that have another shape than `saved` has them
+/// with ([`shapes_other_than`]). `None` where the saved model can't be compared.
+pub(super) fn other_shapes(saved: &SavedModel, model: &solidcraft_doc::Model, doc: &Document) -> Option<Vec<solidcraft_doc::kernel_stamp::Finding>> {
+    let reads = !saved.is_unchecked()
+        && saved.supports_wall_directions(doc)
+        && saved.supports_rib_draft(doc)
+        && saved.supports_rib_new_body(doc)
+        && saved.reads_own_distances(doc);
+    let state = reads.then(|| saved.final_state().ok()).flatten()?;
+    Some(shapes_other_than((&state, &saved.built_features()), model, doc))
+}
+
+/// The bodies of the design `doc`, built as `model`, that have another shape than in the state `was`,
+/// in which the features `built` built, that it no longer makes or that it makes besides: each with the
+/// feature that makes it and how it differs.
+pub(super) fn shapes_other_than(
+    (was, built): (&ModelState, &BTreeSet<u64>),
+    model: &solidcraft_doc::Model,
+    doc: &Document,
+) -> Vec<solidcraft_doc::kernel_stamp::Finding> {
+    let now = model.state();
+    let spent = all_used_up(doc, refused_ids(&model.results, built), was, &now);
+    let (changes, unsaved) = differing_and_unsaved(was, (model, &now), doc, built, &spent);
+    let finding = |body: &ModelBody, why: String| solidcraft_doc::kernel_stamp::Finding { feature: body.feature, name: body.name.clone(), why };
+    let changed = changes.into_iter().map(|(body, why, _)| finding(body, why.unwrap_or_default()));
+    changed.chain(unsaved.into_iter().map(|body| finding(body, "solidcore does not make it".to_owned()))).collect()
+}
+
 /// The bodies the rebuild makes that the saved model lacks, by the step that made `body`: a step
 /// that now builds one piece more leaves the saved bodies as they were (#37589). They are listed
 /// for the step's first saved body only, without those `spent`.
@@ -1434,6 +1462,33 @@ pub(super) fn stored_sketches_differing(s: &Session) -> Vec<String> {
         }
     };
     s.doc.features.iter().filter_map(differs).collect()
+}
+
+/// What to say of the steps of a design just opened whose picked areas may be others than they were
+/// ([`Document::unsure_picks`]). Where the rebuild is compared with `saved`, the file's model, that says
+/// what came out differently, and only the steps that aren't built are named: they are in neither, and
+/// the design saved again says nothing more of them. A model too old to be read is compared with
+/// nothing. One message for the design, with every such step.
+pub(super) fn picks_to_check(s: &Session, saved: Option<&SavedModel>) -> Option<String> {
+    if s.doc.unsure_picks.is_empty() {
+        return None;
+    }
+    let compared = saved.is_some_and(|saved| is_compared(&s.doc, saved));
+    let built = |at: usize, f: &solidcraft_doc::Feature| !f.suppressed && s.doc.marker.is_none_or(|marker| at < marker);
+    let steps = s.doc.features.iter().enumerate().filter(|(at, f)| s.doc.unsure_picks.contains(&f.id) && !(compared && built(*at, f)));
+    let steps: Vec<&str> = steps.map(|(_, f)| f.name.as_str()).collect();
+    (!steps.is_empty()).then(|| solidcraft_doc::old_profile_places::PicksToCheck { steps, more: 0 }.message())
+}
+
+/// Whether [`keep_saved_model`] and [`Session::rebuilt_differently`] compare the bodies of `doc`'s rebuild
+/// with those of `saved`.
+fn is_compared(doc: &Document, saved: &SavedModel) -> bool {
+    !saved.is_unchecked()
+        && saved.supports_wall_directions(doc)
+        && saved.supports_rib_draft(doc)
+        && saved.supports_rib_new_body(doc)
+        && saved.reads_own_distances(doc)
+        && saved.final_state().is_ok()
 }
 
 /// The line for the sketch `name` the rebuild has otherwise than it was saved: `what`.
@@ -3407,13 +3462,18 @@ impl Recheck {
             let opened =
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let mut opened = opened;
+            // An import's parts are checked, and healed where the check fails them, after it is read. The
+            // window takes what is healed as soon as the check ends, so the comparison is made with it: made
+            // before, a shape could change later without a word (#12457).
+            let healed =
+                solidcraft_doc::progress::watch(watched.clone(), || super::file::settle_opened_imports(&mut opened, &solidcraft_kernel::Stop::new()));
             // The pieces a join split a body into, named as the saved design has them.
             let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, named.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;
             // A cancelled rebuild may have been cut short: it is never taken.
-            let rebuilt = (!watched.is_cancelled()).then(|| {
+            let rebuilt = (healed && !watched.is_cancelled()).then(|| {
                 let state = model.state();
                 let built = against.as_ref().map(|saved| saved.built_features()).unwrap_or_default();
                 let refused = refused_ids(&model.results, &built);
@@ -3495,7 +3555,7 @@ impl Recheck {
         };
         let failed = (done.clone(), display.clone());
         let spawn = move || {
-            if let Err(e) = std::thread::Builder::new().name("open-rebuild".into()).spawn(move || runs_on.run(rebuild)) {
+            if let Err(e) = solidcraft_kernel::kernel_thread("open-rebuild").spawn(move || runs_on.run(rebuild)) {
                 log::info!("the design is not rebuilt beside the window: {e}");
                 // Nothing to wait for: the design keeps the model it shows.
                 if let Ok(mut done) = failed.0.0.lock() {
@@ -3686,16 +3746,27 @@ impl Session {
     /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
     /// and redo steps too, so what to check is said once.
     fn pieces_named(&mut self) {
-        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before || step.doc.rounds_named_before) {
+        let active_unstitch = |doc: &Document| doc.has_active_unsettled_unstitch();
+        for step in self
+            .undo
+            .iter_mut()
+            .chain(&mut self.redo)
+            .filter(|step| step.doc.pieces_named_before || step.doc.rounds_named_before || active_unstitch(&step.doc))
+        {
             let doc = Arc::make_mut(&mut step.doc);
             (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
+            super::piece_names::clear_active_unsettled_unstitches(doc);
         }
-        if !self.doc.pieces_named_before && !self.doc.rounds_named_before {
+        let clear_u = active_unstitch(&self.doc);
+        if !self.doc.pieces_named_before && !self.doc.rounds_named_before && !clear_u {
             return;
         }
         let saved = Arc::ptr_eq(&self.saved, &self.doc);
         let doc = self.doc_mut();
         (doc.pieces_named_before, doc.rounds_named_before) = (false, false);
+        if clear_u {
+            super::piece_names::clear_active_unsettled_unstitches(doc);
+        }
         if saved {
             self.saved = self.doc.clone();
         }
@@ -4001,7 +4072,8 @@ impl Session {
         ids_fresh: bool,
     ) -> Vec<Arc<Document>> {
         let align = |doc: &Arc<Document>| {
-            let needs_clear = clear_named && (doc.pieces_named_before || doc.rounds_named_before);
+            let clear_u = doc.has_active_unsettled_unstitch();
+            let needs_clear = clear_named && (doc.pieces_named_before || doc.rounds_named_before || clear_u);
             if realigned.is_none() && !needs_clear {
                 return doc.clone();
             }
@@ -4011,6 +4083,9 @@ impl Session {
             }
             if needs_clear {
                 (copy.pieces_named_before, copy.rounds_named_before) = (false, false);
+                if clear_u {
+                    super::piece_names::clear_active_unsettled_unstitches(&mut copy);
+                }
             }
             Arc::new(copy)
         };
@@ -4068,6 +4143,12 @@ impl Session {
         let background = std::mem::replace(&mut self.background_checks, false);
         self.refresh();
         self.note_copied_bodies();
+        let clean = !self.document_differs();
+        super::old_sections::keep_faces(&mut self.doc, &mut self.model);
+        if clean {
+            self.saved = self.doc.clone();
+            self.forget_dirty_answer();
+        }
         self.background_checks = background;
         self.model.unprime_after(offered);
         #[cfg(test)]
@@ -5296,6 +5377,118 @@ mod tests {
         assert!((volume(&shown) - hollow).abs() < 1e-6, "shown as rebuilt: {}", volume(&shown));
     }
 
+    /// The prism of #38276, 8707 mm³ (that issue's test works it out), with a chamfer on an upright edge of
+    /// its wavy wall. It builds on the part as its check healed it, and is refused on the part as it is read:
+    /// the second session has the design like that, with the check still running.
+    #[cfg(feature = "solidcore")]
+    fn chamfered_part_its_check_heals() -> (Session, Session) {
+        let step = include_str!("../../../../tests/step-regressions/wavy_wall_breaks_close_together.step");
+        let mut doc = solidcraft_doc::Document::new("Holder");
+        doc.add_feature(solidcraft_io::step_import_feature(step.as_bytes(), "part.step").unwrap().kind, None).unwrap();
+        let mut healed = Session::opened(doc, None);
+        healed.model.running_import_checks().for_each(|(_, checks)| {
+            checks.wait();
+        });
+        healed.settle_import_checks();
+        let part = healed.model.state().bodies[0].name.clone();
+        healed.execute("solid.chamfer", &json!({"body": part, "edges": [[40, 20, 5]], "distance": 2})).unwrap();
+        assert!(prism_volume(&healed) < 8700.0, "{}", prism_volume(&healed));
+        let held = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        solidcraft_kernel::forget_recent_step_imports();
+        let as_read = Session::opened((*healed.doc).clone(), None);
+        assert!(as_read.model.checking_imports(), "its check still runs");
+        assert!(as_read.model.results.iter().any(|r| r.error.is_some()), "refused on the part as it is read");
+        assert!((prism_volume(&as_read) - 8707.0).abs() < 0.55, "{}", prism_volume(&as_read));
+        drop(held);
+        (healed, as_read)
+    }
+
+    #[cfg(feature = "solidcore")]
+    fn prism_volume(s: &Session) -> f64 {
+        let state = s.model.state();
+        let [body] = state.bodies.as_slice() else { panic!("one body") };
+        solidcraft_kernel::measure_mass(&body.body).unwrap().volume
+    }
+
+    /// `old` as a window shows it that another build saved, its rebuild not started. The part's file is
+    /// read again for it.
+    #[cfg(feature = "solidcore")]
+    fn shown_from_another_build(old: &Session) -> Session {
+        let mut saved = old.model.saved(&old.doc).expect("saved model");
+        // As an older build saved it: this build takes none of its features' results.
+        for f in saved.records["features"].as_array_mut().unwrap() {
+            f.as_object_mut().unwrap().remove("results");
+        }
+        let validation = old.validation();
+        let Ok(mut shown) = Session::opened_from_another_build((*old.doc).clone(), &saved, validation) else { panic!("the saved model shows") };
+        shown.recheck = super::Recheck::start(shown.doc.clone(), Some(saved), shown.model.state(), validation);
+        solidcraft_kernel::forget_recent_step_imports();
+        shown
+    }
+
+    /// Wait for the checks of the parts `s` read and take what they healed, as the window does once they
+    /// end.
+    #[cfg(feature = "solidcore")]
+    fn end_import_checks(s: &mut Session) {
+        s.model.running_import_checks().for_each(|(_, checks)| {
+            checks.wait();
+        });
+        s.settle_import_checks();
+    }
+
+    /// #12457: a design saved with a part as its file has it, where this build heals that part. What comes
+    /// out differently is said when the rebuild ends, and the check's end changes no shape after that.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_part_healed_after_it_is_read_is_healed_before_the_rebuild_is_compared() {
+        let (mut old, as_read) = chamfered_part_its_check_heals();
+        let healed = prism_volume(&old);
+        for (r, read) in old.model.results.iter_mut().zip(&as_read.model.results) {
+            r.state = read.state.clone();
+            r.error.clone_from(&read.error);
+        }
+        let mut shown = shown_from_another_build(&old);
+        let said = shown.settle_recheck(true);
+        let volume = prism_volume(&shown);
+        assert!(!said.is_empty(), "the chamfer is not what was saved: {volume}");
+        assert!(!shown.model.has_pending_import_checks(), "nothing is left to heal");
+        assert!((volume - healed).abs() < 1e-6, "{volume}, with the part healed {healed}");
+        end_import_checks(&mut shown);
+        assert!((prism_volume(&shown) - volume).abs() < 1e-6, "{volume} became {} after {said:?}", prism_volume(&shown));
+    }
+
+    /// The same design saved with the part healed: nothing differs, so nothing is said.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_part_that_heals_to_what_was_saved_is_not_said_to_differ() {
+        let (old, _) = chamfered_part_its_check_heals();
+        let mut shown = shown_from_another_build(&old);
+        let said = shown.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        assert!(!shown.model.has_pending_import_checks(), "nothing is left to heal");
+        end_import_checks(&mut shown);
+        assert!((prism_volume(&shown) - prism_volume(&old)).abs() < 1e-6, "{}", prism_volume(&shown));
+    }
+
+    /// The rebuild waits for the check of a part, and one nobody takes any more ends without it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn a_rebuild_given_up_while_a_part_is_checked_ends_at_once() {
+        use std::time::Duration;
+        let (old, _) = chamfered_part_its_check_heals();
+        let mut shown = shown_from_another_build(&old);
+        let (ended, wait) = std::sync::mpsc::channel();
+        shown.on_recheck_end(Arc::new(move || {
+            let _ = ended.send(());
+        }));
+        let held = solidcraft_kernel::ImportChecks::hold_open_for_tests();
+        shown.begin_recheck();
+        assert!(wait.recv_timeout(Duration::from_secs(5)).is_err(), "it waits for the check");
+        shown.recheck = None;
+        assert!(wait.recv_timeout(Duration::from_secs(60)).is_ok(), "it ended with the check still running");
+        drop(held);
+    }
+
     /// The circles and picks of #42190, also turned over about X when `turned`. Recreate the
     /// old saved wall with the public bridge primitives: independently started rims, 33 stations,
     /// G1 at both ends, and the least radial deviation on the old 7 x 7 grid of the 25 crowns.
@@ -5498,10 +5691,11 @@ mod tests {
 
     /// A loose tolerance hides no change of a face whose edges lie where they were (#38810), and
     /// makes none up. The saved body of `boundary-crown-in-plate-faces-reordered-loose.sc`, a dome
-    /// (crown 0.01) in a plate, states 0.678 mm. A build before #38273 made it: this one gives the
-    /// same shape a tight tolerance, and its two faces in another order, which is no difference. A
-    /// dome is `crown` times the loop's size high, so with a crown of 0.008 it is a fifth lower,
-    /// 0.12 mm of 0.60: far less than the 0.678 mm, and with too little area to tell.
+    /// (crown 0.01) in a plate, states 0.678 mm. That is what a build before #38273 stated for it;
+    /// the dome is this build's, which gives the same shape a tight tolerance, and its two faces in
+    /// another order, which is no difference. A dome is `crown` times the loop's size high, so with
+    /// a crown of 0.008 it is a fifth lower, 0.12 mm of 0.60: far less than the 0.678 mm, and with
+    /// too little area to tell.
     #[test]
     fn a_loose_tolerance_hides_no_changed_face_and_makes_none_up() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/boundary-crown-in-plate-faces-reordered-loose.sc");

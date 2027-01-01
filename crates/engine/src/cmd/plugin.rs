@@ -216,8 +216,8 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // Its entries resolve at once, as an inspected package's do.
         s.plugin_state.packages.insert(manifest.id.clone(), folder.to_string_lossy().into_owned());
-        // A failed run of what was installed before says nothing about this package.
-        s.plugin_state.run_failures.clear(&manifest.id);
+        // What failed or answered in what was installed before says nothing about this package.
+        s.plugin_state.forget_package_results(&manifest.id);
     }
     let runtime = manifest.runtime.as_ref();
     let keys = |kind: craft_plugin::shader::ShaderKind| -> Vec<String> {
@@ -580,7 +580,7 @@ fn remove(_s: &mut Session, p: &Value) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let removed = plugin::remove(_s, &p.id, p.remove_user_data)?;
-        _s.plugin_state.run_failures.clear(&p.id);
+        _s.plugin_state.forget_package_results(&p.id);
         serde_json::to_value(removed).map_err(|e| bad("plugin.remove", e.to_string()))
     }
     #[cfg(target_arch = "wasm32")]
