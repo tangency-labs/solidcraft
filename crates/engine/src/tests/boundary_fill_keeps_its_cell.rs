@@ -228,3 +228,37 @@ fn a_fill_picked_anew_behind_the_marker_keeps_its_cell() {
     set(&mut s, "W", 52.0);
     assert_fill(&s, post_outside(52.0), "the block over the point");
 }
+
+/// `B` is the part of the cube `A` from (1, 2, 2) to (19, 18, 18). It stands in a component turned half round the x
+/// axis, and `F` fills both below the plane at z = Z. With `B` as the first tool the saved point and the way to the
+/// plane are measured from there, where down is up: the fill stays below, also while the plane is past the point.
+#[test]
+fn a_fill_keeps_its_side_of_a_plane_when_a_turned_tool_comes_first() {
+    let made = |z: f64, later: f64| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Z", "expression": "12 mm"}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "A"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": "Z", "name": "Cut"}));
+        let part = run(&mut s, "component.create", json!({"name": "Turned", "activate": true}));
+        run(&mut s, "solid.box", json!({"length": 18, "width": 16, "height": 16, "corner": [1, 2, 2], "operation": "new", "body_name": "B"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": part["occurrence"], "axis": [1, 0, 0], "angle": "180 deg", "translate": [0, 20, 20], "capture": true, "move_grounded": true});
+        run(&mut s, "occurrence.move", turn);
+        let fill = json!({"tools": ["A", "B"], "planes": ["Cut"], "cells": [[15, 10, z]], "operation": "new", "body_name": "Fill", "name": "F"});
+        run(&mut s, "solid.boundary_fill", fill);
+        assert_fill(&s, 18.0 * 16.0 * 10.0, "as made");
+        set(&mut s, "Z", later);
+        assert_fill(&s, 18.0 * 16.0 * (later - 2.0), "the plane moved");
+        s
+    };
+    // The point at z = 10 has the same numbers seen from either tool.
+    for (z, later) in [(10.0, 12.0), (10.0, 6.0), (5.0, 4.0)] {
+        let mut s = made(z, later);
+        let params = json!({"tools": ["B", "A"], "planes": ["Cut"], "cells": [[15, 10, z]], "operation": "new", "body_name": "Fill"});
+        run(&mut s, "timeline.redefine", json!({"feature": "F", "command": "solid.boundary_fill", "params": params}));
+        assert_fill(&s, 18.0 * 16.0 * (later - 2.0), &format!("made again, the point at {z}, the plane at {later}"));
+        let mut s = made(z, later);
+        run(&mut s, "timeline.edit", json!({"feature": "F", "set": {"tools": ["B", "A"]}}));
+        assert_fill(&s, 18.0 * 16.0 * (later - 2.0), &format!("only the tools changed, the point at {z}, the plane at {later}"));
+    }
+}
