@@ -167,6 +167,19 @@ fn check_reports_invalid_conditional_fields_without_running_wasm() {
     }
 }
 
+/// A case runs with the commands an install review would approve for the plugin's patterns.
+#[test]
+fn test_runs_a_plugin_that_asks_for_a_command_namespace() {
+    let scratch = Scratch::new();
+    let mut manifest = command_manifest();
+    manifest["capabilities"] = json!(["commands@0.1", "command-namespaces@0.1"]);
+    manifest["runtime"]["commands"] = json!(["solid.*"]);
+    let one_box = json!({"entry":"make","expect":{"model":{"body_count":1,"total":{"volume_mm3":24}}}});
+    let path = package(&scratch.0, &manifest, &command_component("call $box"), &[("one-box", one_box)]);
+    let output = cli(&["plugin", "test", &path]);
+    assert!(output.status.success(), "{}{}", text(&output.stdout), text(&output.stderr));
+}
+
 #[test]
 fn test_runs_the_packages_cases_on_the_real_host() {
     let scratch = Scratch::new();
