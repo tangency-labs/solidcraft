@@ -132,6 +132,7 @@ fn works(doc: &Document, i: usize, text: &str, kind: ValueKind) -> bool {
     Document::eval_as_features(&doc.evaluation_values(), &text, kind).is_ok_and(|v| match i {
         HEIGHT => v > 1e-6 && v < 1e5,
         LINE_SPACING => (0.05..=100.0).contains(&v),
+        WIDTH => (0.0..=1e6).contains(&v),
         _ => v.abs() <= 1e5,
     })
 }
