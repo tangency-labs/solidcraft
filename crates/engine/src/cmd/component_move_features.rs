@@ -234,7 +234,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let around = s.doc.common_ancestor(component, dest);
         let told = s.doc.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(&s.doc, &s.model.state_before(f.id), old, around));
         if let Some(told) = told {
-            *seen = solidcraft_doc::TurnSeenFrom { frame: mat_mul(&delta, &told.frame), ..told };
+            let closest = told.closest.map(|closest| s.doc.common_ancestor(closest, dest));
+            *seen = solidcraft_doc::TurnSeenFrom { closest, frame: mat_mul(&delta, &told.frame), ..told };
         }
     }
     pin_split_mirrors(s, doc, &moved_bodies, dest);

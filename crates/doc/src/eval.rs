@@ -13322,7 +13322,7 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         // stands at other places.
         doc.occurrences.iter().for_each(|o| (o.id, o.parent, o.component).hash(&mut h));
         // The body or the edge can be put in another component that stands in the same place.
-        doc.features.iter().for_each(|f| (f.id, f.component).hash(&mut h));
+        doc.features.iter().take_while(|g| g.id != f.id).for_each(|g| (g.id, g.component).hash(&mut h));
     }
     // A Frame Member's pairs join points on bodies, sketches and construction points of any
     // component, found again in its own frame (#15705): moving any of them moves the member.
@@ -48678,13 +48678,13 @@ fn move_turn_line(
     let source = bodies.iter().find_map(|n| st.bodies.iter().find(|b| b.name == *n));
     let bodies_frame = source.map(|b| body_world(doc, b));
     let into_bodies = bodies_frame.and_then(|b| crate::mat_inverse(&b)).map(|inverse| crate::mat_mul(&inverse, &found_frame));
-    // With the edge no longer in the component both were in, or both in a closer one since, a copy
-    // goes as a move does.
+    // With the edge no longer in the component both were in, or another component the closest around
+    // both since, a copy goes as a move does.
     let own = source.map_or(0, |b| doc.model_body_component(b));
     let seen_by_body = seen.and_then(|seen| {
         let component = seen.component.unwrap_or(own);
-        let stale = !seen.other_placement && placed_once(doc, own) && component_around(doc, &on, own) != Some(component);
-        seen_line(doc, seen, component, &on).filter(|_| !stale)
+        let as_then = seen.closest.is_none_or(|closest| component_around(doc, &on, own) == Some(closest));
+        seen_line(doc, seen, component, &on).filter(|_| as_then)
     });
     let into_bodies = seen_by_body.map(|into| crate::mat_mul(&into, &found_frame)).or(into_bodies);
     let found = found.map(|(o, d)| match into_bodies.filter(|m| !crate::is_identity(m)) {
@@ -48728,20 +48728,6 @@ fn placement_around<'a>(doc: &Document, path: &'a [u64], component: u64) -> Opti
 /// The closest component around both the placement `path` and the component `own`.
 fn component_around(doc: &Document, path: &[u64], own: u64) -> Option<u64> {
     component_at(doc, path).map(|component| doc.common_ancestor(component, own))
-}
-
-/// Whether the design has `component` in one place at most.
-fn placed_once(doc: &Document, component: u64) -> bool {
-    let mut at = component;
-    for _ in 0..1000 {
-        let mut placements = doc.occurrences.iter().filter(|o| o.component == at);
-        let Some(placement) = placements.next() else { return true };
-        if placements.next().is_some() {
-            return false;
-        }
-        at = placement.parent;
-    }
-    false
 }
 
 /// The world frame of the placement `path`, where the design has it: as a turn's edge is found
@@ -48820,7 +48806,7 @@ pub fn turn_seen_from(
     let closest = component_around(doc, &on, own);
     let goes_with = |component: u64, frame: Mat| crate::document::TurnSeenFrom {
         component: (component != own).then_some(component),
-        other_placement: closest != Some(component),
+        closest: closest.filter(|_| component != own),
         frame,
     };
     for n in (1..=on.len()).rev() {

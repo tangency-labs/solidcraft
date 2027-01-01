@@ -1874,9 +1874,29 @@ fn a_copy_turned_about_an_edge_keeps_it_when_its_features_move_to_another_compon
         assert_copy_at(&s, &copy, at, into);
         shift(&mut s, together, [0, 30, 0]);
         assert_copy_at(&s, &copy, at, &format!("{into} moved with both"));
+        // A second placement of the two changes nothing about the first.
+        run(&mut s, "occurrence.copy", json!({"component": into, "parent": 0, "translate": [0, 0, 100]}));
+        assert_copy_at(&s, &copy, at, &format!("{into} placed twice"));
         edit(&mut s, "Post box", json!({"corner": [55, 0, 0]}));
         assert_copy_at(&s, &copy, [[100.0, 110.0], at[1], at[2]], &format!("{into}, then the post moved"));
     }
+
+    // The root's block copied with the post's component active, then all three put in a new component:
+    // the copy goes 30 mm along Y with it.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 6, "height": 4, "body_name": "Block", "operation": "new", "name": "Block box"}));
+    run(&mut s, "component.create", json!({"name": "Stake", "grounded": false}));
+    let post = json!({"length": 4, "width": 4, "height": 10, "corner": [50, 0, 0], "body_name": "Post", "operation": "new", "name": "Post box"});
+    run(&mut s, "solid.box", post);
+    let copy = copy_about_edge(&mut s, "Block", "Post", [50, 0], "180 deg");
+    let made = s.doc.features.last().unwrap().id;
+    let other = run(&mut s, "component.create", json!({"name": "Other", "grounded": false, "parent": 0}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let features = [s.doc.find_feature("Post box").unwrap().id, s.doc.find_feature("Block box").unwrap().id, made];
+    run(&mut s, "component.move_features", json!({"features": features, "component": "Other"}));
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [-6.0, 0.0], [0.0, 4.0]], "all in Other");
+    shift(&mut s, other, [0, 30, 0]);
+    assert_copy_at(&s, &copy, [[90.0, 100.0], [24.0, 30.0], [0.0, 4.0]], "all moved in Other");
 }
 
 /// A component with such a copy in it, extracted to a design of its own: the copy turns about the

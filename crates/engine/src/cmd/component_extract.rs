@@ -1498,8 +1498,9 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
                 if named.is_some_and(|component| !goes(&component)) {
                     *turned = source.feature(f.id).and_then(|old| solidcraft_doc::turn_seen_within(source, &s.model.state_before(f.id), old, comp));
                 }
-                if let Some(component) = turned.as_mut().and_then(|seen| seen.component.as_mut()) {
-                    *component = to_root(*component);
+                if let Some(seen) = turned {
+                    seen.component = seen.component.map(to_root);
+                    seen.closest = seen.closest.map(to_root);
                 }
             }
             _ => {}

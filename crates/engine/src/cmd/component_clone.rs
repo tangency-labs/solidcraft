@@ -2886,7 +2886,10 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, o
         && let Some(component) = seen.and_then(|seen| seen.component)
     {
         let mapped = components.get(&component);
-        *seen = seen.zip(mapped).map(|(seen, mapped)| solidcraft_doc::TurnSeenFrom { component: Some(*mapped), ..seen });
+        *seen = seen.zip(mapped).map(|(seen, mapped)| {
+            let closest = seen.closest.map(|closest| components.get(&closest).copied().unwrap_or(closest));
+            solidcraft_doc::TurnSeenFrom { component: Some(*mapped), closest, ..seen }
+        });
     }
     Ok(())
 }
