@@ -1756,6 +1756,27 @@ fn a_face_two_features_made_shows_a_finish_both_have() {
     assert_eq!(same["notes"], serde_json::Value::Null, "{same}");
 }
 
+/// A body pasted into another design without its history keeps what its faces were given by hand
+/// and what was carried to them, where its component stands too.
+#[test]
+fn a_body_pasted_into_another_design_keeps_every_faces_finish() {
+    let paste = |source: &Session, seen: &str| {
+        let mut s = Session::default();
+        s.foreign_copy = crate::ForeignCopy::of(source, vec![seen.into()], Vec::new()).ok().map(Arc::new);
+        did(&mut s, "component.paste_from_design", json!({}));
+        s
+    };
+    let on_round = [17.0 - std::f64::consts::SQRT_2, 28.0 + std::f64::consts::SQRT_2, 7.0];
+    for finish in [serde_json::Value::Null, json!("#2040c0")] {
+        let mut source = machined_plate();
+        did(&mut source, "solid.fillet", json!({"name": "Red Round", "edges": [[15, 30, 7]], "radius": 2, "transfer_appearance": true}));
+        did(&mut source, "appearance.assign", json!({"features": ["Pocket"], "color": finish}));
+        let shown = colors_on(&source, "Plate", [FLOOR, PAINTED_WALL, on_round, SLOT_WALL, TOP]);
+        assert_eq!(shown[1..], [Some(RED), Some(RED), Some(GRAY), Some(GRAY)]);
+        assert_eq!(colors_on(&paste(&source, "Plate"), "Plate", [FLOOR, PAINTED_WALL, on_round, SLOT_WALL, TOP]), shown, "{finish}");
+    }
+}
+
 /// A body in a component that stands elsewhere, which it was moved to: its finish is on the same
 /// faces in the other design, where it is pasted as it is seen.
 #[test]

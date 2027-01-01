@@ -955,8 +955,8 @@ impl CopiedModel {
 
 /// What the copied bodies `names` of `session` are made of and look like, in a design holding
 /// nothing else: each one's material (a material the design defines with its definition), the mass it
-/// is given (`body.mass`) and its look, its own or else its component's. A pasted body is made of,
-/// weighs and looks like that.
+/// is given (`body.mass`) and its look, its own or else its component's, with those of its faces. A
+/// pasted body is made of, weighs and looks like that.
 fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
@@ -989,10 +989,11 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     doc
 }
 
-/// The looks of the faces of `body` where the features that made them have some: all its faces
-/// show, as they show them, as looks of the faces. Empty for a body whose features have none.
+/// The looks the faces of `body` show instead of the body's, given by hand, carried to them or of
+/// the features that made them, as looks of the faces.
 fn copied_face_looks(doc: &Document, body: &solidcraft_doc::ModelBody) -> Vec<solidcraft_doc::appearance::FaceLook> {
-    if doc.shown_feature_faces(body).is_empty() {
+    let shown = doc.authored_face_colors(body);
+    if shown.is_empty() {
         return Vec::new();
     }
     let spots = solidcraft_doc::naming::face_spots(body);
@@ -1009,7 +1010,7 @@ fn copied_face_looks(doc: &Document, body: &solidcraft_doc::ModelBody) -> Vec<so
             certificate: None,
         })
     };
-    doc.authored_face_colors(body).into_iter().filter_map(look).collect()
+    shown.into_iter().filter_map(look).collect()
 }
 
 /// Bodies, component placements or timeline features copied in one design, for pasting into another:

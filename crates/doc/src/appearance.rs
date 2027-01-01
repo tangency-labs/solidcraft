@@ -675,16 +675,6 @@ impl Document {
         if looks.is_empty() { Default::default() } else { crate::feature_faces::feature_faces(b, |id| looks.get(&id)) }
     }
 
-    /// The faces of `b` that show the look of the feature that made them.
-    pub fn shown_feature_faces(&self, b: &crate::ModelBody) -> Vec<(usize, Look)> {
-        let mut faces = self.feature_face_colors(b);
-        if !faces.is_empty() {
-            let by_hand: std::collections::HashSet<usize> = self.hand_face_colors(b).into_iter().map(|(face, _)| face).collect();
-            faces.retain(|(face, _)| !by_hand.contains(face));
-        }
-        faces
-    }
-
     /// The faces of `b` that show the look of a feature `of` takes, each with a point on it, where
     /// `b` is: what a face needs as a look of its own to look the same without that feature.
     pub fn feature_looks_on_faces(&self, b: &crate::ModelBody, of: impl Fn(u64) -> bool) -> Vec<(usize, Vec3, Look)> {
@@ -1509,7 +1499,6 @@ mod tests {
         assert_eq!(on_faces(doc.face_colors(&body)), shown, "only faces the pocket made, both pieces of its wall and its copy");
         assert_eq!(on_faces(doc.authored_face_colors(&body)), shown);
         assert_eq!(on_faces(doc.face_colors_with_overrides(&body, doc.face_overrides_by_body()["B"].as_slice())), shown);
-        assert_eq!(on_faces(doc.shown_feature_faces(&body)), BTreeMap::from([(1, feature), (2, feature), (4, feature)]));
         assert_eq!(on_faces(doc.own_face_colors(&body)), BTreeMap::from([(6, hand), (4, carried), (3, carried)]));
 
         let mut state = crate::ModelState::default();
