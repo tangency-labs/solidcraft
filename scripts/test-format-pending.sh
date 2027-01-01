@@ -58,20 +58,54 @@ git merge -q --no-edit c-drawing >/dev/null
 
 before=$(ls -d "$repo"/crates/doc/src/format/v*/ 2>/dev/null | wc -l)
 drawings=$(find "$repo/crates/doc/src/drawing/format" -mindepth 1 -maxdepth 1 -type d -name 'v*' | wc -l)
-# Tests that name a pending change: only those that leave it out of the list without an older format break.
+# Tests that name a pending change: those whose file is no longer older after the fold are listed.
+# The drawing's coming format in this copy is its last folded one + 1.
+coming=$(find "$repo/crates/doc/src/drawing/format" -mindepth 1 -maxdepth 1 -type d -name 'v*' | sed 's#.*/v##' | sort -n | tail -1)
+coming=$((coming + 1))
 mkdir -p "$repo/crates/doc/tests"
-cat > "$repo/crates/doc/tests/older.rs" <<'RS'
-fn left_out() {
+cat > "$repo/crates/doc/tests/older.rs" <<RS
+trait Opens {
+    fn in_one_line(&self);
+    fn in_lines(
+        &self,
+    );
+}
+fn nothing() {}
+fn listed_left_out() {
     v["format_pending"] = json!(DRAWING.pending_names().into_iter().filter(|name| name != "c-drawing").collect::<Vec<_>>());
 }
-fn by_constant() {
+fn listed_by_constant() {
     v["format"] = json!(DRAWING.format_string(DRAWING.current()));
     changes(&mut v["format_pending"]).retain(|name| name != B_SECOND);
 }
 const B_SECOND: &str = "b-second";
-fn older_format() {
-    v["format"] = json!(DRAWING.format_string(32));
+fn listed_another_format() {
+    let export = json!({"format": "stl"});
+    changes(&mut v["format_pending"]).retain(|name| name != "c-drawing");
+}
+fn listed_not_older() {
+    v["format"] = json!(DRAWING.format_string($coming));
+    changes(&mut v["format_pending"]).retain(|name| name != "c-drawing");
+}
+fn listed_newer() {
+    v["format"] = json!(DRAWING.format_string($((coming + 1))));
+    v["format_pending"] = json!(["c-drawing"]);
+}
+fn listed_not_read() {
+    v["format"] = json!(DRAWING.format_string(DRAWING.current() - 1));
+    changes(&mut v["format_pending"]).retain(|name| name != "c-drawing");
+}
+fn listed_after_a_short_one() {
+    fn short() {}
+    changes(&mut v["format_pending"]).retain(|name| name != "c-drawing");
+}
+fn older() {
+    v["format"] = json!(DRAWING.format_string($((coming - 1))));
     v["format_pending"] = json!(DRAWING.pending_names().into_iter().filter(|name| name != "c-drawing").collect::<Vec<_>>());
+}
+fn its_own_list() {
+    v["format"] = json!(DRAWING.format_string($coming));
+    v["format_pending"] = json!(["c-drawing"]);
 }
 fn only_a_folder() {
     let folder = Folder::new("a-first");
@@ -83,8 +117,9 @@ if (cd "$repo" && bash scripts/fold-format-pending.sh) > "$tmp/fold.log" 2>&1; t
   echo "FAIL: the fold went on past tests it breaks" >&2
   exit 1
 fi
-named=$(grep -o '^crates/doc/tests/older.rs:[0-9]*: [a-z_]*' "$tmp/fold.log" | tr '\n' ' ' || true)
-[ "$named" = "crates/doc/tests/older.rs:2: left_out crates/doc/tests/older.rs:6: by_constant " ] || { echo "FAIL: the tests the fold breaks are: $(cat "$tmp/fold.log")" >&2; exit 1; }
+named=$(sed -n 's#^crates/doc/tests/older.rs:[0-9]*: \([a-z_]*\):.*#\1#p' "$tmp/fold.log")
+[ "$named" = "$(grep -o 'listed_[a-z_]*' "$repo/crates/doc/tests/older.rs")" ] || { echo "FAIL: the tests the fold breaks are: $(cat "$tmp/fold.log")" >&2; exit 1; }
+grep -q '^crates/doc/tests/older.rs:9: listed_left_out: ' "$tmp/fold.log" || { echo "FAIL: not the line that names the change" >&2; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "FAIL: the stopped fold moved something" >&2; exit 1; }
 (cd "$repo" && bash scripts/fold-format-pending.sh --tests-read) > "$tmp/fold.log" 2>&1
 after=$(ls -d "$repo"/crates/doc/src/format/v*/ | sort -V | tail -1)
