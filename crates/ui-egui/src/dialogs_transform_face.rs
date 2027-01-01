@@ -51,14 +51,13 @@ pub(super) fn set_pivot_mode(d: &mut Dialog, mode: usize) {
     }
 }
 
-/// After a pick of a face the one-shot picker asks for its point; several faces have no pivot.
+/// Several faces have no pivot, so one set for the first goes. After a pick of one face the one-shot
+/// picker asks for its point.
 pub(super) fn after_pick(d: &mut Dialog) {
-    if d.active == 0 && pivot_input(d).is_some() {
-        match super::sels(d, 0).len() {
-            0 => {}
-            1 => d.advance(),
-            _ => set_pivot_mode(d, 0),
-        }
+    if several(d) {
+        set_pivot_mode(d, 0);
+    } else if d.active == 0 && pivot_input(d).is_some() && !super::sels(d, 0).is_empty() {
+        d.advance();
     }
 }
 
@@ -321,8 +320,9 @@ pub(super) fn params(s: &Session, d: &Dialog) -> Result<Value, String> {
 }
 
 /// The edited feature stores the faces, distances, axis and pivot in its input body's definition.
-/// Show all four through that same body's placement, including any body offset. A missing or
-/// split named face is left out of the picks for repair instead of attaching to a nearby face.
+/// Show all four through that same body's placement, including any body offset. Where a named face is
+/// missing or split the picker is empty for repair: nothing attaches to a nearby face, and OK can't
+/// drop one of several faces.
 pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
     let FeatureKind::TransformFace { body, translate, rotate_axis, origin, angle, .. } = &feature.kind else { return None };
     let local = s.model.state();
@@ -344,7 +344,8 @@ pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
         }
     };
     let names = feature.face_names.iter().map(Some).chain(std::iter::repeat(None));
-    let picks = feature.kind.face_points().into_iter().zip(names).filter_map(resolved);
+    let picks: Option<Vec<_>> = feature.kind.face_points().into_iter().zip(names).map(resolved).collect();
+    let picks = picks.unwrap_or_default().into_iter();
     let mut input = input();
     input.items = picks.map(|(index, p)| Sel::Face { body: world_name.clone(), index, point: apply_point(&frame, p) }).collect();
     let mut translate = translate.clone();
@@ -362,7 +363,7 @@ pub(super) fn reopen(s: &Session, feature: &Feature) -> Option<Dialog> {
         axis: AXES.iter().position(|a| dir == *a || (!is_identity(&frame) && dir.dist(*a) <= 8.0 * f64::EPSILON)).unwrap_or(3),
         custom_axis: [dir.x, dir.y, dir.z].map(|v| v.to_string()),
         angle: angle.as_ref().map_or_else(|| "0 deg".into(), |e| shown_expr(e, ValueKind::Angle)),
-        explicit_pivot: origin.is_some(),
+        explicit_pivot: origin.is_some() && input.items.len() < 2,
         origin: origin.map_or_else(|| std::array::from_fn(|_| length_default(s, "0")), |o| o.map(|e| shown_expr(&e, ValueKind::Length))),
     };
     Some(Dialog::new(kind, vec![input]))

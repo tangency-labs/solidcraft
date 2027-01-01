@@ -111,17 +111,32 @@ fn pick_on_face_asks_for_a_face_and_then_for_its_point() {
 }
 
 #[test]
-fn a_custom_pivot_goes_with_the_face_it_was_picked_on() {
+fn a_custom_pivot_goes_once_several_faces_are_picked() {
     let mut h = plate();
     h.app.start("solid.transform_face");
-    // opened by Move/Copy, where the click that picks the face sets the pivot too
-    h.app.dialog.as_mut().unwrap().extra.insert(crate::dialogs_move::FROM_MOVE.into(), json!(true));
-    let (first, second) = ([80.0, 20.0, 5.0], [40.0, 0.0, 5.0]);
-    let custom = |h: &Harness| matches!(h.app.dialog.as_ref().unwrap().kind, Kind::TransformFace { explicit_pivot: true, .. });
-    pick(&mut h, "Plate", first);
+    pick(&mut h, "Plate", [80.0, 20.0, 5.0]);
     set_pivot_mode(h.app.dialog.as_mut().unwrap(), 1);
-    pick(&mut h, "Plate", second);
-    assert!(custom(&h), "a second face leaves it there");
-    pick(&mut h, "Plate", first);
-    assert!(!custom(&h) && !several(h.app.dialog.as_ref().unwrap()));
+    let Some(Kind::TransformFace { origin, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("no Transform Face") };
+    origin[0] = "no length".into();
+    assert!(triad(&h.app, h.app.dialog.as_ref().unwrap()).is_none());
+    pick(&mut h, "Plate", [40.0, 0.0, 5.0]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(triad(&h.app, d).is_some(), "the arrows are at the first face");
+    // with that face taken out, the other one turns about its own point
+    pick(&mut h, "Plate", [80.0, 20.0, 5.0]);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(!several(d) && matches!(d.kind, Kind::TransformFace { explicit_pivot: false, .. }));
+}
+
+/// The step of the counterbore is gone: OK must not save the move for the other two faces alone.
+#[test]
+fn a_step_with_a_lost_face_opens_without_faces() {
+    let mut h = plate();
+    h.app.run("solid.transform_face", json!({"faces": WALLS, "translate": [8, 0, 0], "body": "Plate"})).unwrap();
+    let feature = h.app.session.doc.features.last().unwrap().id;
+    let counterbore = h.app.session.doc.features[2].name.clone();
+    h.app.run("timeline.suppress", json!({"features": [counterbore], "suppressed": true})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": feature}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(super::super::sels(d, 0).is_empty() && params(&h.app.session, d).is_err());
 }

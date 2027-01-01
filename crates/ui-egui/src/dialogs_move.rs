@@ -2057,8 +2057,8 @@ fn set_face_pivot(d: &mut Dialog, at: Vec3) {
 }
 
 /// A click that picks what to move also says where: the first pick's point is the pivot, later
-/// picks leave it there, and it goes once nothing is picked, or a face's once that face is taken out.
-/// A pick made for the Pivot row goes back to Selection.
+/// picks leave it there, and it goes once nothing is picked. A pick made for the Pivot row goes
+/// back to Selection.
 pub(crate) fn after_model_pick(app: &mut SolveApp, point: Option<Vec3>, before: Option<BeforePick>) {
     // While OK computes the inputs are frozen: a click then changes nothing.
     if app.applying.is_some() {
@@ -2070,13 +2070,12 @@ pub(crate) fn after_model_pick(app: &mut SolveApp, point: Option<Vec3>, before: 
         if before.active != 0 {
             return;
         }
-        if items(d, 0).first() == before.picks.first() {
-            return;
-        }
-        if let Some(point) = point.filter(|_| before.picks.is_empty()) {
+        if items(d, 0).is_empty() {
+            if let Kind::TransformFace { explicit_pivot, .. } = &mut d.kind {
+                *explicit_pivot = false;
+            }
+        } else if let Some(point) = point.filter(|_| before.picks.is_empty()) {
             set_face_pivot(d, point);
-        } else if let Kind::TransformFace { explicit_pivot, .. } = &mut d.kind {
-            *explicit_pivot = false;
         }
         return;
     }

@@ -21,7 +21,8 @@
 
 use super::local_operation::{cylinder_axis, refuse_unsound, InputStanding};
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result, SolidError};
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Reason, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -175,7 +176,8 @@ fn runs_along(k: &Kernel, b: &Brep, face: FaceId, by: Vec3) -> Result<bool> {
 }
 
 /// Makes `slide` where the body it gives is sound. `smooth`: only where a moved face runs smoothly
-/// into a wall, for a face that the local operation moves in every other case.
+/// into a wall, for a face that the local operation moves in every other case, one that fails here
+/// too.
 fn made(k: &mut Kernel, b: &mut Brep, slide: &Slide, smooth: bool) -> Result<bool> {
     let made = b.with_rollback_untouched(
         |b| {
@@ -190,9 +192,13 @@ fn made(k: &mut Kernel, b: &mut Brep, slide: &Slide, smooth: bool) -> Result<boo
         },
         |r| matches!(r, Ok(true)),
     );
+    let unsound = |e: &SolidError| {
+        let why = e.failure().map(|f| &f.reason);
+        matches!(why, Some(Reason::Offset(OffsetFailure::Unsound { .. })))
+    };
     match made {
-        Err(e) if e.is_cancelled() => Err(e),
-        made => Ok(made.unwrap_or(false)),
+        Err(e) if unsound(&e) || (smooth && !e.is_cancelled()) => Ok(false),
+        made => made,
     }
 }
 

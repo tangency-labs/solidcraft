@@ -1268,9 +1268,10 @@ Several faces of one body move as one piece, with the edges between them: all wa
 a hole with its counterbore and the step between, a boss with its top, or a part's end with the
 chamfer or the rounds beside it. Pick them one after the other; a second click takes a face out.
 This works on imported parts too. The faces beside the picked ones have to run along the move, as
-a plate's top does for a hole moved sideways: they only get longer or shorter. A move that would
-take the faces through another face, or a neighbor that would have to change its shape, is refused
-and the part stays as it is. Several faces can't turn. In a script, give `faces`:
+a plate's top does for a hole moved sideways: they only get longer or shorter. A move is refused,
+and the part stays as it is, where a neighbor would have to change its shape or the faces would end
+in another face or on it. A hole can pass over another one on its way, but not through a hollow
+inside the part. Several faces can't turn. In a script, give `faces`:
 
 ```json
 {"command":"solid.transform_face","params":{"body":"Plate","faces":[[105,25,8],[107,25,18],[95,36,16]],"translate":[8,0,0]}}

@@ -115,6 +115,7 @@ const PORTED: &[&str] = &[
     "offset_sheet",
     "offset_sheet_joined",
     "transform_face",
+    "move_faces",
     "split_faces",
     "extend_sheet",
     "draft",
@@ -759,6 +760,19 @@ fn call_with_copy(
                 offset::offset_sheet_with(&s.body, d, closed)
             } else {
                 offset::offset_sheet_joined(&s.body, d, closed)
+            };
+            in_place(Slot { order: None, ..s }, r)
+        }
+        "move_faces" => {
+            let mut s = copy_for_edit(&first()?)?;
+            let (picked, order) = faces(&mut s, &p["faces"])?;
+            let by = f64s(&p["translate"]).ok_or_else(|| bad("translate"))?;
+            let closed = solidcore_ops::Contract::Closed;
+            let r = match offset::move_faces_with(&s.body, &order, &picked, by, closed) {
+                Ok(offset::MovedFaces::HeldBy(_) | offset::MovedFaces::InTheWay) => {
+                    Err(solidcore_ops::Error::Argument)
+                }
+                came => came.map(drop),
             };
             in_place(Slot { order: None, ..s }, r)
         }
