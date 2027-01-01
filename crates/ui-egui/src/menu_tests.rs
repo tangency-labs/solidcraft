@@ -5557,3 +5557,27 @@ fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
     assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
 }
+
+#[test]
+fn a_sketch_rows_delete_takes_the_bodies_picked_beside_it() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    let bodies = app.session.world_state().unwrap().bodies.len();
+    let name = body(&app);
+    let sketch = app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.rectangle.two_point", json!({"p0": [50, 50], "p1": [60, 70]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+
+    app.session.selection = vec![solidcraft_engine::Sel::Body { name }, solidcraft_engine::Sel::Feature { id: sketch }];
+    let saved = app.session.doc.to_json();
+    let undo = app.session.undo.len();
+    act(&mut app, &Target::Sketch { id: sketch }, "Delete");
+    if app.menu.confirm.is_some() {
+        assert!(crate::delete::confirm(&mut app, true));
+    }
+    assert!(app.session.doc.feature(sketch).is_none(), "the sketch goes");
+    assert!(app.session.world_state().unwrap().bodies.len() < bodies, "the picked body goes with it");
+    assert_eq!(app.session.undo.len(), undo + 1, "in one step");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.session.doc.to_json(), saved);
+}
