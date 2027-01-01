@@ -346,6 +346,9 @@ winit = { version = "0.30", default-features = false }
 winreg = "0.56"
 wit-component = { version = "0.254", default-features = false }
 x11rb = { version = "0.13", default-features = false }
+# Whether libxkbcommon-x11 loads, asked before winit panics without it (apps/solidcraft, #45608);
+# MIT, already in the tree through winit, which makes the same check.
+xkbcommon-dl = { version = "0.4", default-features = false, features = ["x11"] }
 zbus = { version = "5", default-features = false }
 
 [workspace.lints.rust]

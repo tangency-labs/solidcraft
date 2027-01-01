@@ -872,6 +872,16 @@ pub fn needs_64_bit_message(error: &str, program_32_bit: bool, windows: Option<&
     ))
 }
 
+/// The message when the window would open on X11 and `libxkbcommon-x11` doesn't load: winit
+/// panics without it, which read as a crash (#45608). `loads` is only asked for an X11 window.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+pub fn missing_x11_keyboard_message(on_x11: bool, loads: impl FnOnce() -> bool) -> Option<&'static str> {
+    (on_x11 && !loads()).then_some(
+        "SolidCraft could not start: the system library libxkbcommon-x11.so.0 could not be loaded.\n\n\
+         Install the package libxkbcommon-x11-0 (Debian, Ubuntu) or libxkbcommon-x11 (Fedora), then start SolidCraft again.",
+    )
+}
+
 /// `solidcraft --open-url LINK`, as the system starts SolidCraft for a `solidcraft://` link
 /// (Windows' `--open-url "%1"`, the Linux handler entry's `--open-url %u`). `None`: no
 /// `--open-url`, an ordinary launch. `Some(link)`: the argument right after the first
@@ -1970,6 +1980,18 @@ mod tests {
         assert_eq!(best_adapter(&choices[..1], &types[..1]), Some(0));
         assert_eq!(best_adapter(&[choice("RTX", false)], &[DeviceType::DiscreteGpu]), None);
         assert_eq!(best_adapter(&[], &[]), None);
+    }
+
+    /// #45608: an X11 window without `libxkbcommon-x11` names the packages to install; a Wayland
+    /// window doesn't need the library, so it isn't even looked for.
+    #[test]
+    fn a_missing_x11_keyboard_library_names_the_package() {
+        let message = missing_x11_keyboard_message(true, || false).unwrap();
+        for name in ["libxkbcommon-x11.so.0", "libxkbcommon-x11-0 (Debian, Ubuntu)", "libxkbcommon-x11 (Fedora)"] {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_eq!(missing_x11_keyboard_message(true, || true), None);
+        assert_eq!(missing_x11_keyboard_message(false, || panic!("a Wayland window doesn't load it")), None);
     }
 
     #[test]

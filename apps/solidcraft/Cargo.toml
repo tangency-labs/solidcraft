@@ -182,6 +182,9 @@ winit = { workspace = true, default-features = false, features = ["x11"] }
 # and winit, which uses x11rb's xinput too).
 raw-window-handle = { workspace = true }
 x11rb = { workspace = true, default-features = false, features = ["xinput"] }
+# Whether libxkbcommon-x11 loads, asked before winit would panic without it (#45608); already in
+# the tree through winit (MIT).
+xkbcommon-dl = { workspace = true }
 # The crash watchdog passes a stop signal on to the app it runs (src/watchdog.rs), through a safe
 # API (no unsafe); already in the tree through crates/io (MIT OR Apache-2.0).
 rustix = { workspace = true, default-features = false, features = ["std", "process"] }
