@@ -2140,6 +2140,9 @@ fn profile_offset_arrow_keeps_its_side_while_zooming_and_typing() {
     let mut h = make(json!({}));
     offset_view(&mut h);
     open(&mut h);
+    // Fitted to the view, the first step inward would put the arrow under a panel.
+    h.call("ui.scroll", json!({"x":800,"y":550,"delta":-120}));
+    h.settle();
     let first = offset_side(&mut h);
     for step in 0..24 {
         // Outward on the whole: the arrow never leaves the view.
