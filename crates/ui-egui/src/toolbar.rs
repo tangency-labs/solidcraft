@@ -1039,7 +1039,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         }
         "export_step_options" => {
             let pmi = step_pmi_default(app);
-            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, sketch_curves: false });
+            export_options(app, "step", crate::dialogs::Kind::StepExport { named_selections: false, pmi, edition: 0, unit: 0, sketch_curves: false });
         }
         "export_iges_options" => export_options(app, "igs", crate::dialogs::Kind::IgesExport { sketch_curves: false }),
         "export_iges" => FileAction::Export("igs").run(app),
@@ -1070,9 +1070,47 @@ fn sheet_tool(app: &SolveApp, on_sheet: bool, key: &str) -> Option<&'static str>
     crate::keymap::commands_for(app, key).into_iter().find_map(crate::drawing_workspace::counterpart)
 }
 
+/// Whether a drawing's sheet has something to do for `key`, and `id`, the command it runs.
+pub(crate) fn on_sheet(app: &SolveApp, id: &str, key: &str) -> bool {
+    sheet_tool(app, true, key).is_some() || matches!(id, "select.all" | "edit.undo" | "edit.redo") || crate::drawing_workspace::runs_on_sheet(id)
+}
+
+/// Whether `key` begins a two-key shortcut that works here: over the model (`shown`), or on a
+/// drawing's sheet (`sheet`), where only what the sheet has runs. A key that starts a tool of the
+/// sheet by itself does so at once.
+fn begins_two_keys(app: &SolveApp, shown: bool, sheet: bool, key: &str) -> bool {
+    (shown || sheet) && sheet_tool(app, sheet, key).is_none() && !crate::keymap::begun_by(app, key).is_empty()
+}
+
+/// Runs the two-key shortcut `both`. False where it is no command's, or only a model command's
+/// while a drawing's sheet has the keys.
+pub(crate) fn run_two_keys(app: &mut SolveApp, shown: bool, sheet: bool, both: &str) -> bool {
+    if !(shown || sheet) || crate::keymap::commands_for(app, both).is_empty() {
+        return false;
+    }
+    if let Some(tool) = sheet_tool(app, sheet, both) {
+        app.start(tool);
+        return true;
+    }
+    match crate::keymap::command_for(app, both) {
+        Some("edit.undo") if crate::tools::undo_spline_point(app) => {}
+        Some(id @ ("edit.undo" | "edit.redo")) => app.undo_or_redo(id),
+        Some(id) if !shown && !on_sheet(app, id, both) => return false,
+        // A key alone rolls the view in `navigation::view_key`, which never sees two.
+        Some(id) if crate::navigation::rolls_view(id).is_some() => {
+            if !crate::render_workspace::result_active(app) {
+                app.start(id);
+            }
+        }
+        None if !shown => return false,
+        _ => crate::keymap::press(app, both, false),
+    }
+    true
+}
+
 /// Whether an open drawing takes the keys (its selection keys and its own history), not the design
 /// behind it.
-fn drawing_keys(app: &SolveApp) -> bool {
+pub(crate) fn drawing_keys(app: &SolveApp) -> bool {
     crate::drawing_workspace::active(app) && app.bom.is_none() && app.design_properties.is_none() && !crate::dialogs_sheet::flat_active(app)
 }
 
@@ -1357,6 +1395,8 @@ pub(crate) struct StepOptions {
     pmi: bool,
     /// An index into [`STEP_EDITIONS`].
     edition: usize,
+    /// An index into `LengthUnit::ALL`.
+    unit: usize,
     /// File › Export › Visible bodies only (#26619).
     visible_only: bool,
     instance_suffix: bool,
@@ -1365,9 +1405,9 @@ pub(crate) struct StepOptions {
 
 impl StepOptions {
     /// The dialog's choices with the preferences every STEP export follows.
-    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) -> Self {
+    pub(crate) fn of(app: &SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) -> Self {
         let (visible_only, instance_suffix) = (app.preferences.export_visible_only, app.preferences.step_export_instance_suffix);
-        Self { named_selections, pmi, edition, visible_only, instance_suffix, sketch_curves }
+        Self { named_selections, pmi, edition, unit, visible_only, instance_suffix, sketch_curves }
     }
 
     /// `file.export_step`'s parameters for the design of `session`, without the path.
@@ -1375,6 +1415,9 @@ impl StepOptions {
         let mut params = json!({"instance_suffix": self.instance_suffix});
         if let Some(edition) = STEP_EDITIONS.get(self.edition).filter(|_| self.edition > 0) {
             params["ap242_edition"] = json!(edition);
+        }
+        if let Some(unit) = solidcraft_kernel::LengthUnit::ALL.get(self.unit).filter(|_| self.unit > 0) {
+            params["units"] = json!(unit.symbol());
         }
         if self.sketch_curves {
             params["sketch_curves"] = json!(true);
@@ -1411,16 +1454,17 @@ fn export_options(app: &mut SolveApp, ext: &'static str, kind: crate::dialogs::K
 }
 
 /// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, a later
-/// AP242 `edition` (an index into [`STEP_EDITIONS`]) and the curves of sketches. Leave the user's
-/// usual writer and assembly structure alone when the options are as they start.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, sketch_curves: bool) {
-    if !named_selections && !pmi && edition == 0 && !sketch_curves {
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]), another length `unit` (an index into
+/// `LengthUnit::ALL`, millimetres first) and the curves of sketches. Leave the user's usual writer
+/// and assembly structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize, unit: usize, sketch_curves: bool) {
+    if !named_selections && !pmi && edition == 0 && unit == 0 && !sketch_curves {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let params = StepOptions::of(app, named_selections, pmi, edition, sketch_curves).params(&app.session);
+            let params = StepOptions::of(app, named_selections, pmi, edition, unit, sketch_curves).params(&app.session);
             crate::file_load::export_command(app, &path, "file.export_step", params, true, crate::file_load::ExportReport::File);
         }
     });
@@ -3701,7 +3745,18 @@ pub fn shortcuts(app: &mut SolveApp, ctx: &egui::Context) {
     // The Text tool that waits with its dialog after Apply ends with it: not put back once Esc
     // closed the dialog.
     let waiting = crate::sketch_text::waiting(app);
+    crate::keymap::drop_stale_first(app, ctx);
+    // Asked before anything takes the key away.
+    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
     shortcuts_focused(app, ctx);
+    // An Escape that closed something else ends the wait for a second key too.
+    if escape {
+        crate::keymap::take_first_from_before(app, ctx);
+    }
+    // So does another window that takes the keyboard in the frame of the first key itself.
+    if ctx.input(|input| input.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false)))) {
+        crate::keymap::take_first(app);
+    }
     if let Some(tool) = held
         && (!waiting || crate::sketch_text::waiting(app))
         && (app.session.active_sketch, app.session.active_sheet_sketch.as_ref().map(|entry| (entry.drawing, entry.sketch))) == sketch
@@ -3727,7 +3782,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         || (matches!(chord.as_str(), "Shift+V" | "Alt+V" | "Alt+Shift+V")
                             && crate::keymap::effective(app, "ui.toggle_visibility").as_deref() == Some("V")
                             && crate::keymap::commands_for(app, &chord).is_empty());
-                let tag = if key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
+                let tag = if !app.embedded && key == egui::Key::F2 && modifiers == egui::Modifiers::NONE {
                     Some("F2")
                 } else if visibility {
                     Some("V")
@@ -3883,6 +3938,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if !popup_owner
         && !inline_editor
         && !chat_owner
+        && !app.embedded
         && app.dialog.is_none()
         && !app.ui.palette_open
         && !app.prefs_window.shell.open
@@ -3971,7 +4027,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let drawing = drawing_keys(app);
     let shown = design_shown(app) && !drawing;
     let drawing_history = drawing && design_shown(app) && app.session.open_drawing.is_some();
-    let clipboard_resets = if shown {
+    let clipboard_resets = if shown && !app.embedded {
         crate::edit_clipboard::handle(app, ctx)
     } else {
         crate::edit_clipboard::flush(app, ctx);
@@ -3990,10 +4046,44 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     let key_count = keys.len();
     for (index, (k, repeat, mods)) in keys.into_iter().enumerate() {
         while clipboard_resets.get(next_reset) == Some(&index) {
+            // Copy, Cut and Paste end the wait for a second key as any other key does.
+            crate::keymap::take_first(app);
             app.last_escape = None;
             next_reset += 1;
         }
         use egui::Key;
+        // The view-only embed: Escape as everywhere, any other key only for looking.
+        if app.embedded && k != Key::Escape {
+            app.last_escape = None;
+            // The Browser, drawn later in the frame, has the keyboard and takes this key.
+            if shown && !crate::browser::takes_key(app, ctx, k) && viewer_key(app, ctx, k, repeat, mods) {
+                ran.push(index);
+            }
+            continue;
+        }
+        let name = crate::keymap::key_name(k, mods);
+        // The second key of a two-key shortcut (#12190). Escape only ends the wait; a key that
+        // completes no shortcut ends it too, and then does what it does alone.
+        if let Some(first) = crate::keymap::waiting_first(app) {
+            if crate::keymap::is_modifier(k) {
+                continue;
+            }
+            let both = format!("{first} {name}");
+            // A key held down is one press, also once a modifier of its chord is let go.
+            if !repeat {
+                crate::keymap::take_first(app);
+            }
+            if repeat || k == Key::Escape || run_two_keys(app, shown, drawing_history, &both) {
+                if k == Key::Escape {
+                    app.esc_handled = true;
+                    app.escape_owner = Some(crate::EscapeOwner::Overlay);
+                }
+                app.last_escape = None;
+                ran.push(index);
+                consumed.push(index);
+                continue;
+            }
+        }
         if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
@@ -4050,6 +4140,12 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // The Browser, drawn later in the frame, has the keyboard and takes this key.
         if crate::browser::takes_key(app, ctx, k) {
+            continue;
+        }
+        if !repeat && begins_two_keys(app, shown, drawing_history, &name) {
+            crate::keymap::wait_for_second(app, name, ctx.input(|i| i.time));
+            ran.push(index);
+            consumed.push(index);
             continue;
         }
         if shown
@@ -4345,9 +4441,30 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     if clipboard_resets.get(next_reset).is_some_and(|&at| at >= key_count) {
+        crate::keymap::take_first(app);
         app.last_escape = None;
     }
     drop_shortcut_events(ctx, &ran, &consumed);
+}
+
+/// A key in the view-only embed: the camera's own keys, else a command that only changes what is
+/// shown or selected ([`crate::keymap::command_for`] offers no other there). True when the key ran
+/// a command, so the character it typed goes nowhere.
+fn viewer_key(app: &mut SolveApp, ctx: &egui::Context, k: egui::Key, repeat: bool, mods: egui::Modifiers) -> bool {
+    if crate::keymap::drag_zoom_key(app, k, mods)
+        || crate::navigation::toggle_mode_key(app, ctx, k, mods, repeat)
+        || crate::navigation::view_key(app, ctx, k, mods, repeat)
+    {
+        return false;
+    }
+    if k == egui::Key::F6 && !mods.command {
+        app.animate_view("fit");
+        return false;
+    }
+    let key = crate::keymap::key_name(k, mods);
+    let runs = crate::keymap::command_for(app, &key).is_some();
+    crate::keymap::press(app, &key, repeat);
+    runs
 }
 
 /// A key that ran a command is not typing: the character it typed goes nowhere. Else the field
@@ -4913,6 +5030,41 @@ mod header_report_tests {
         ] {
             let text = export(&mut h, "export_step_options", Some(edition));
             assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
+    /// #34015: STEP options › Length unit: as it starts the file is the one the plain STEP… row
+    /// writes; another unit is what the file is then written in, with the box the same size.
+    #[test]
+    fn step_options_choose_the_length_unit_of_the_file() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let path = h.dir.join("block.step");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        run_file_row(&mut h.app, "file.export_step");
+        h.settle();
+        let plain = std::fs::read_to_string(&path).unwrap();
+        for unit in [None, Some("cm"), Some("m"), Some("in"), Some("ft")] {
+            run_file_row(&mut h.app, "export_step_options");
+            h.frames(3);
+            if let Some(unit) = unit {
+                h.step(&json!({"click":{"handle":"dialog:step:unit"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:Length unit:step_export.unit_{unit}")}})).unwrap();
+                h.frames(2);
+            }
+            h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+            h.frames(3);
+            h.settle();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(text == plain, unit.is_none(), "{unit:?}");
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('INCH'"), unit == Some("in"));
+            assert_eq!(text.contains("CONVERSION_BASED_UNIT('FOOT'"), unit == Some("ft"));
+            let read = solidcraft_kernel::step_import(&text).unwrap();
+            let volume = solidcraft_kernel::measure(&read.bodies[0].body).unwrap().volume;
+            assert!((volume - 12_000.0).abs() < 1e-3, "{unit:?}: {volume}");
         }
     }
 

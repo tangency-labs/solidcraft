@@ -64,7 +64,9 @@ component, and **Paste New** creates an independent copy. Move an occurrence wit
 triad, then **Capture Position** to keep it or **Revert** to put it back. **Capture Position**
 also saves every joint's current values, and **Revert Position** puts the joints back to them,
 clamped to their limits, together with the parts, as one undo step. SolidCraft asks before the
-next command if a move wasn't captured. **Ground** fixes an occurrence in place, and
+next command if a move wasn't captured. Editing a **Capture Position** in the History shows the
+move triad on the part again. When the feature moves several parts, **Handles on** chooses which
+one; a part that joints hold has no triad, because its joints place it. **Ground** fixes an occurrence in place, and
 **Unground** (the same row of **Placement** in the browser's context menu) frees it again.
 A joint solve that moves a part drops the part's move not captured, so the part is shown where
 its joints put it; an exploded view stays shown.
@@ -209,7 +211,9 @@ into a design of its own: its sketches, features, bodies, subcomponents and the 
 go to the new `.sc` file at its origin, with the parameters they use, and the component
 becomes linked to that file, as **Insert Design** makes it. Its placements and the joints to the
 rest of the assembly stay, and so do the named selections, datums and tolerance frames on the faces
-of its own bodies. Components whose own history builds the same bodies are offered to
+of its own bodies. The new file has its annotations, notes and named selections too, and its
+subcomponents' go there with them. What a subcomponent's annotation plane has on another part stays, on a
+plane of the design's own. Components whose own history builds the same bodies are offered to
 become placements of the new link too (`component.copies`, `component.replace_with_link`).
 A component can leave when nothing outside uses its sketches or changes its bodies, none of its
 sketches attaches to a face of, or projects, a body outside the component and its subcomponents,
@@ -1221,7 +1225,9 @@ are rows of their own, so it weighs its own bodies, except a folded part (its ro
 one (all it holds) and an inseparable one (all but its purchased parts). A reference placement adds
 nothing. Every part is measured for it, once per definition, so it takes longer. It is `null` when nothing
 in the part has a body, a body can't be measured, or the definitions sharing the row's part number weigh
-differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). `path` writes them to a `.csv` file
+differently (by more than the measurement can tell apart: one part modelled two ways weighs the same). A body
+without a usable physical material and without a mass of its own (`body.mass`) is weighed at the default density.
+`warnings` says so and names the first three such bodies; a new drawing prints no mass for them. A `material` typed in as a part property is text and gives no density. `path` writes them to a `.csv` file
 (the columns item, part_number, description, revision, count, definition, material, quantity and finish (a column added later goes last, so the others keep their places), every field
 quoted, and a field that a spreadsheet would run as a formula written with a `'` before it so the
 spreadsheet shows it as text; children follow their row) or a `.json` file. A formula field is one that
