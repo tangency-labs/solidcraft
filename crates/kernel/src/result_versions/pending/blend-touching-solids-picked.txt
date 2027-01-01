@@ -1,0 +1,1 @@
+blend: Fillet and chamfer on one of a body's solids that touch at faces work on that solid on its own; before, it could turn into a hollow of the others without a message, or was refused though it builds on the solid alone (#41633)

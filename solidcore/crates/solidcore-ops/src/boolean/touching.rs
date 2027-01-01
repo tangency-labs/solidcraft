@@ -16,36 +16,42 @@
 //! is left alone. Bodies in which no two solids touch at faces are not taken here: the boolean
 //! handles solids that touch along a line or at a point.
 //!
+//! A blend of such a body's edges is made of the solids that hold them, each on its own
+//! ([`where_picked`], #41633).
+//!
 //! Where the boolean of the bodies as they are builds a valid body that holds as much, it is the one
 //! kept ([`kept`]).
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-use solidcore::boolean::apart::{boxes_meet, group_boxes, in_common, same_volume};
+use solidcore::boolean::apart::{boxes_meet, group_boxes, in_common, same_volume, touches_itself};
 use solidcore::boolean::api_brep as sm;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::mass::enclosure::{faces_volume_sign_within_cells, VolumeSign};
 use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::topology::brep::p2::ArenaNotifyState;
-use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
+use solidcore::topology::brep::p3::{
+    brep_copy_mapped, brep_copy_with_source_map, delete_face, DeleteFaceOptions,
+};
 use solidcore::topology::face::p2::face_side_regions;
 use solidcore::topology::face::p4::edges;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{EdgeId, FaceId, RegionId};
-use solidcore::{Brep, Result as KernelResult};
+use solidcore::topology::{edge, EdgeId, FaceId, RegionId};
+use solidcore::{Brep, EntityRef, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp, Done};
 use crate::body::{Body, Contract, Expect};
 use crate::check::CheckLevel;
 use crate::session::{read_body, read_locked, run};
+use crate::split::copies_of;
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
-/// two solids, which are then not bodies of their own, one of several solids has a hollow, or one
-/// is several joined at an edge.
-fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
+/// two solids, which are then not bodies of their own, one of several solids has a hollow and they
+/// are not to be taken so (`hollow`), or one is several joined at an edge.
+fn faces_of_solids(b: &Brep, hollow: bool) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
     let mut solids: BTreeMap<RegionId, usize> = BTreeMap::new();
     let mut faces: Vec<Vec<FaceId>> = Vec::new();
     for &f in b.face_list() {
@@ -74,7 +80,7 @@ fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
     // (#39345) a body read from a file can have a solid's shell filed as a hollow of the solid it
     // touches: its volume then counts against the other's. Beside other solids, one with a
     // second shell is not taken out
-    if solids.len() > 1 {
+    if solids.len() > 1 && !hollow {
         for &solid in solids.keys() {
             if b.region(solid)?.get_shells(None, |_, _| Ok(true))?.len() != 1 {
                 return Ok(None);
@@ -134,6 +140,9 @@ fn without(k: &mut Kernel, b: &mut Brep, others: &[FaceId]) -> KernelResult<()> 
 const SIGN_CELLS: usize = 4096;
 const SIGN_CELLS_PER_FACE: usize = 256;
 
+/// Some solids of a body as one of their own, and its lists in the ids that body has.
+type Named = (Body, crate::Order);
+
 /// The solids of a body: their faces, and a box round each.
 struct Solids {
     faces: Vec<Vec<FaceId>>,
@@ -144,10 +153,11 @@ struct Solids {
 
 impl Solids {
     /// Those of `body`, or `None` where they are not bodies of their own, or two touch at faces
-    /// and one of the solids is not proved to face out.
-    fn of(body: &Body) -> Result<Option<Self>> {
+    /// and one of the solids is not proved to face out. With `hollow`, solids with hollows too:
+    /// each is then to be checked, taken alone.
+    fn of(body: &Body, hollow: bool) -> Result<Option<Self>> {
         read_body("touching_solids", body, |k, b| {
-            let Some(faces) = faces_of_solids(b)? else {
+            let Some(faces) = faces_of_solids(b, hollow)? else {
                 return Ok(None);
             };
             let (boxes, face_to_face) = group_boxes(k, b, &faces)?;
@@ -155,11 +165,17 @@ impl Solids {
             // boolean of the whole body sets it right; taken alone it would be kept as it is,
             // and its volume taken off the others' in the check of the result
             if face_to_face {
-                let mut read = brep_copy(k, b)?;
+                let (mut read, map) = brep_copy_mapped(k, b)?;
                 for solid in &faces {
+                    let Some(solid) = copies_of(&map, solid, EntityRef::Face, |e| match e {
+                        EntityRef::Face(f) => Some(f),
+                        _ => None,
+                    }) else {
+                        return Ok(None);
+                    };
                     let cells = SIGN_CELLS.max(solid.len().saturating_mul(SIGN_CELLS_PER_FACE));
                     if !matches!(
-                        faces_volume_sign_within_cells(k, &mut read, solid, cells)?,
+                        faces_volume_sign_within_cells(k, &mut read, &solid, cells)?,
                         VolumeSign::Positive(_)
                     ) {
                         return Ok(None);
@@ -208,27 +224,68 @@ impl Solids {
     /// Each of `sets` of these solids of `body` as a body. `None` where one does not come out as
     /// that many solids.
     fn bodies(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Option<Vec<Body>>> {
+        let named = self.bodies_named(body, sets)?;
+        Ok(named.map(|all| all.into_iter().map(|(body, _)| body).collect()))
+    }
+
+    /// [`Solids::bodies`], each with its own lists in the ids that `body` has for the same faces, edges
+    /// and vertices: the copies have ids of their own.
+    fn bodies_named(&self, body: &Body, sets: &[Vec<usize>]) -> Result<Option<Vec<Named>>> {
         let breps = read_body("touching_solids", body, |k, b| {
-            let mut breps: Vec<Brep> = Vec::new();
+            let mut breps: Vec<(Brep, crate::Order)> = Vec::new();
             for set in sets {
                 k.check_cancelled("touching_solids")?;
-                let others: Vec<FaceId> = self
-                    .faces
+                let ours: Vec<FaceId> = set
                     .iter()
-                    .enumerate()
-                    .filter(|(i, _)| !set.contains(i))
-                    .flat_map(|(_, f)| f.iter().copied())
+                    .filter_map(|&i| self.faces.get(i))
+                    .flatten()
+                    .copied()
                     .collect();
-                let mut one = brep_copy(k, b)?;
+                let (mut one, map) = brep_copy_with_source_map(k, b)?;
+                let of = |e: EntityRef| map.get_at(Some(e)).ok().flatten();
+                let others: Vec<FaceId> = one
+                    .face_list()
+                    .iter()
+                    .copied()
+                    .filter(|&f| {
+                        !matches!(of(EntityRef::Face(f)), Some(EntityRef::Face(f)) if ours.contains(&f))
+                    })
+                    .collect();
                 without(k, &mut one, &others)?;
                 if solids_in(&one) != set.len() {
                     return Ok(None);
                 }
-                breps.push(one);
+                let faces = copies_of(&map, one.face_list(), EntityRef::Face, |e| match e {
+                    EntityRef::Face(f) => Some(f),
+                    _ => None,
+                });
+                let edges = copies_of(&map, one.edge_list(), EntityRef::Edge, |e| match e {
+                    EntityRef::Edge(e) => Some(e),
+                    _ => None,
+                });
+                let vertices = copies_of(&map, one.vertex_list(), EntityRef::Vertex, |e| match e {
+                    EntityRef::Vertex(v) => Some(v),
+                    _ => None,
+                });
+                let (Some(faces), Some(edges), Some(vertices)) = (faces, edges, vertices) else {
+                    return Ok(None);
+                };
+                let order = crate::Order {
+                    split_edges: 0,
+                    faces,
+                    edges,
+                    vertices,
+                };
+                breps.push((one, order));
             }
             Ok(Some(breps))
         })?;
-        Ok(breps.map(|breps| breps.into_iter().map(|b| Body::held(b, None)).collect()))
+        Ok(breps.map(|breps| {
+            let held = breps
+                .into_iter()
+                .map(|(b, order)| (Body::held(b, None), order));
+            held.collect()
+        }))
     }
 }
 
@@ -259,19 +316,27 @@ pub(super) fn kept(
     taken: Option<Taken>,
     whole: impl FnOnce() -> Result<Option<Body>>,
 ) -> Result<Option<Body>> {
-    let Some(Taken(taken)) = taken else {
+    let Some(taken) = taken else {
         return whole();
     };
+    kept_or_whole(taken, whole).map(|(body, _)| body)
+}
+
+/// [`kept`] where something was `taken`, and whether it is `whole` that is kept.
+fn kept_or_whole(
+    Taken(taken): Taken,
+    whole: impl FnOnce() -> Result<Option<Body>>,
+) -> Result<(Option<Body>, bool)> {
     let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
     let agreed = whole().and_then(|whole| Ok((agree(whole.as_ref(), taken.as_ref())?, whole)));
     match agreed {
-        Ok((true, whole)) => Ok(whole),
+        Ok((true, whole)) => Ok((whole, true)),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok((false, _)) | Err(_) => {
             crate::session::note_back(note);
             crate::session::failure_back(failed);
             KEPT.with(|n| n.set(n.get().wrapping_add(1)));
-            Ok(taken)
+            Ok((taken, false))
         }
     }
 }
@@ -323,7 +388,7 @@ pub(super) fn few_at_a_time(
 }
 
 fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option<Taken>> {
-    let (Some(of_a), Some(of_b)) = (Solids::of(a)?, Solids::of(b)?) else {
+    let (Some(of_a), Some(of_b)) = (Solids::of(a, false)?, Solids::of(b, false)?) else {
         return Ok(None);
     };
     if !of_a.face_to_face && !of_b.face_to_face {
@@ -383,9 +448,19 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
     if left.is_empty() {
         return Ok(Some(Taken(None)));
     }
-    let apart = volumes(&left)?.iter().sum::<f64>();
+    Ok(set_side_by_side(&left, contract)?.map(|made| Taken(Some(made))))
+}
+
+/// `bodies` put in one body, each solid with its hollows one of it, and those bodies left empty.
+/// `None` where what comes out holds more or less than they did.
+///
+/// # Errors
+/// [`Error::NotSolid`] where it has more or fewer solids; those of [`finished`] and of making its
+/// record.
+fn set_side_by_side(bodies: &[Body], contract: Contract) -> Result<Option<Body>> {
+    let apart = volumes(bodies)?.iter().sum::<f64>();
     let done = run("touching_solids", |k| {
-        let breps: Vec<Brep> = left.iter().map(|b| b.take_held().0).collect();
+        let breps: Vec<Brep> = bodies.iter().map(|b| b.take_held().0).collect();
         let solids: usize = breps.iter().map(solids_in).sum();
         let r = sm::combine_disjoint_breps(k, breps)?;
         // set side by side, one can be taken for a hollow of another it touches
@@ -395,12 +470,239 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         finished(k, r, Expect::SOLID, contract)
     })?;
     let Some(made) = result(done, Ok(None))? else {
-        return Ok(Some(Taken(None)));
+        return Err(Error::Empty);
     };
     // a body no record can be made of could not be kept
     made.to_record()?;
     // (a solid's shell filed as a hollow of its neighbour takes its volume off)
-    Ok(same_volume(made.volume(MEASURED)?, apart).then_some(Taken(Some(made))))
+    Ok(same_volume(made.volume(MEASURED)?, apart).then_some(made))
+}
+
+/// `done`, what an operation made of some solids of a body on their own, and its others, as one body; or
+/// `whole`, what it makes of the body as it is, where that is as good ([`kept`]), and whether it is
+/// that one.
+///
+/// # Errors
+/// Those of putting them in one body, where `whole` is refused or does not hold as much.
+pub(crate) fn together(
+    done: &[Body],
+    contract: Contract,
+    whole: impl FnOnce() -> Result<Body>,
+) -> Result<(Body, bool)> {
+    let apart = set_side_by_side(done, contract)?.ok_or(Error::NotSolid)?;
+    let solids = read_locked(&apart, |b| solids_in(b));
+    let whole = || {
+        let whole = whole()?;
+        // one left full can have grown together with one it touches
+        if read_locked(&whole, |b| solids_in(b)) != solids {
+            return Err(Error::NotSolid);
+        }
+        Ok(Some(whole))
+    };
+    let (made, is_whole) = kept_or_whole(Taken(Some(apart)), whole)?;
+    Ok((made.ok_or(Error::Empty)?, is_whole))
+}
+
+/// The picks of an operation on some edges of a body that are on the body `run` is given in
+/// [`where_picked`]: one of its touching solids, or all of it.
+#[derive(Default)]
+pub(crate) struct Picks {
+    /// The edges, by index in that body's own list, and the place of each among those picked.
+    pub(crate) edges: Vec<usize>,
+    pub(crate) places: Vec<usize>,
+    /// The vertices, in the same way.
+    pub(crate) vertices: Vec<usize>,
+    pub(crate) corners: Vec<usize>,
+    /// Whether that body is one of several solids.
+    pub(crate) alone: bool,
+}
+
+/// What is picked of a body for [`where_picked`]: edges and vertices through `order`, or by their index
+/// in the body's own lists.
+pub(crate) struct Wanted<'a> {
+    pub(crate) order: Option<&'a crate::Order>,
+    pub(crate) edges: &'a [usize],
+    pub(crate) vertices: &'a [usize],
+    /// Whether all of it must be on one solid, as the edges of one chain are.
+    pub(crate) on_one: bool,
+}
+
+/// What `run` makes of the solids of `body` that hold the edges and vertices `wanted`, each on its own, where two of its solids touch at
+/// faces. `body` takes them, put back beside its other solids; or what `run` makes of the whole
+/// body, where that is as good ([`kept`]). What `run` gave of each comes back with the picks it had.
+/// `before_taken` is given the body put together of the solids, where that is the one kept, before
+/// `body` takes it. `None`, `body` untouched, where no solids touch, a pick is on none or on two of
+/// them, or they are not bodies of their own.
+///
+/// # Errors
+/// Those of `run` on one of the solids, those of `before_taken`, and [`Error::ChangedMeanwhile`] where `body` changed while
+/// this was built.
+pub(crate) fn where_picked<T>(
+    body: &Body,
+    wanted: &Wanted<'_>,
+    contract: Contract,
+    run: impl Fn(&Body, &Picks) -> Result<T>,
+    before_taken: impl FnOnce(&Body) -> Result<()>,
+) -> Result<Option<Vec<(Picks, T)>>> {
+    let &Wanted {
+        order,
+        edges,
+        vertices,
+        on_one,
+    } = wanted;
+    if edges.is_empty() || body.is_poisoned() || !read_locked(body, |b| solids_in(b) > 1) {
+        return Ok(None);
+    }
+    let ends = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
+    let seen = body.edits_now();
+    let own = body.own_order();
+    let named = order.unwrap_or(&own);
+    let (picked, rest) = match taken_out(body, named, edges) {
+        Ok(Some(taken)) => taken,
+        Err(e) if ends(&e) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    if on_one && picked.len() != 1 {
+        return Ok(None);
+    }
+    let (picked, lists): (Vec<Body>, Vec<crate::Order>) = picked.into_iter().unzip();
+    let Some(shares) = shared_out(named, &lists, edges, vertices, true) else {
+        return Ok(None);
+    };
+    let mut done = Vec::new();
+    for (picks, solid) in shares.into_iter().zip(&picked) {
+        let made = run(solid, &picks)?;
+        done.push((picks, made));
+    }
+    let bodies: Vec<Body> = picked.into_iter().chain(rest).collect();
+    let mut of_whole = None;
+    let made = together(&bodies, contract, || {
+        let (copy, copied) = body.copy_with_order(named)?;
+        let list = copy.own_order();
+        let picks = shared_out(&copied, std::slice::from_ref(&list), edges, vertices, false)
+            .and_then(|mut all| all.pop())
+            .ok_or(Error::Argument)?;
+        let made = run(&copy, &picks)?;
+        of_whole = Some((picks, made));
+        Ok(copy)
+    });
+    let (made, is_whole) = match made {
+        Ok(made) => made,
+        Err(e) if ends(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    // nothing after `body` has taken it can be refused or cancelled
+    if !is_whole {
+        before_taken(&made)?;
+    }
+    if !body.take_from_unchanged(&made, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(match of_whole {
+        Some(all) if is_whole => vec![all],
+        _ => done,
+    }))
+}
+
+/// The solids of `body` with the `edges` named through `order`, each as a body of its own with its lists
+/// in the ids of `body` ([`Solids::bodies_named`]), and all its others as one body. `None` where no two solids touch at faces, an edge is on
+/// none or on two of them, or they are not bodies of their own.
+fn taken_out(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+) -> Result<Option<(Vec<Named>, Option<Body>)>> {
+    let Some(solids) = Solids::of(body, true)?.filter(|s| s.face_to_face) else {
+        return Ok(None);
+    };
+    let on = read_body("touching_solids", body, |_, b| {
+        let mut on: Vec<usize> = Vec::new();
+        for &i in edges {
+            let Some(&e) = order.edges.get(i).filter(|e| b.edge_list().contains(e)) else {
+                return Ok(None);
+            };
+            let beside = edge::faces(b, e, None)?;
+            let has = |of: &Vec<FaceId>| beside.iter().any(|f| of.contains(f));
+            let Some((n, _)) = only_one(solids.faces.iter().map(|of| has(of).then_some(0))) else {
+                return Ok(None);
+            };
+            if !on.contains(&n) {
+                on.push(n);
+            }
+        }
+        Ok(Some(on))
+    })?;
+    let Some(on) = on else {
+        return Ok(None);
+    };
+    let others: Vec<usize> = (0..solids.faces.len())
+        .filter(|i| !on.contains(i))
+        .collect();
+    let mut sets: Vec<Vec<usize>> = on.into_iter().map(|i| vec![i]).collect();
+    let picked = sets.len();
+    if !others.is_empty() {
+        sets.push(others);
+    }
+    let Some(mut bodies) = solids.bodies_named(body, &sets)? else {
+        return Ok(None);
+    };
+    let rest = if bodies.len() > picked {
+        bodies.pop().map(|(rest, _)| rest)
+    } else {
+        None
+    };
+    for (one, _) in &bodies {
+        // several read as one, joined at an edge
+        if read_body("touching_solids", one, |k, b| touches_itself(k, b))? {
+            return Ok(None);
+        }
+        // a solid's shell filed as a hollow of one it touches is no hollow
+        let hollow = read_locked(one, |b| b.regions().iter().count() > 2);
+        if hollow && !one.check(CheckLevel::Geometry)?.is_valid() {
+            return Ok(None);
+        }
+    }
+    Ok(Some((bodies, rest)))
+}
+
+/// The picks of `edges` and `vertices`, named through `order`, on each of the bodies with these
+/// `lists` of their own, in the ids of `order`; `None` where one is on none or on more than one.
+fn shared_out(
+    order: &crate::Order,
+    lists: &[crate::Order],
+    edges: &[usize],
+    vertices: &[usize],
+    alone: bool,
+) -> Option<Vec<Picks>> {
+    let mut shares: Vec<Picks> = lists
+        .iter()
+        .map(|_| Picks {
+            alone,
+            ..Picks::default()
+        })
+        .collect();
+    for (place, &i) in edges.iter().enumerate() {
+        let e = order.edges.get(i)?;
+        let (n, at) = only_one(lists.iter().map(|l| l.edges.iter().position(|x| x == e)))?;
+        let picks = shares.get_mut(n)?;
+        picks.edges.push(at);
+        picks.places.push(place);
+    }
+    for (place, &i) in vertices.iter().enumerate() {
+        let v = order.vertices.get(i)?;
+        let (n, at) = only_one(lists.iter().map(|l| l.vertices.iter().position(|x| x == v)))?;
+        let picks = shares.get_mut(n)?;
+        picks.vertices.push(at);
+        picks.corners.push(place);
+    }
+    Some(shares)
+}
+
+/// The place and the value of the one of `found` that is there; `None` for none or more.
+fn only_one(found: impl Iterator<Item = Option<usize>>) -> Option<(usize, usize)> {
+    let mut there = found.enumerate().filter_map(|(n, at)| Some((n, at?)));
+    let one = there.next()?;
+    there.next().is_none().then_some(one)
 }
 
 /// How finely the volumes compared are measured, relative to each.
@@ -480,6 +782,7 @@ mod tests {
     use super::*;
     use crate::boolean::boolean;
     use crate::{make_box, make_cone, make_cylinder, make_sphere, make_torus};
+    use solidcore::topology::brep::p3::brep_copy;
 
     /// Round bodies about z that reach past z = 0 and z = -10 or open at z = 0, by name.
     fn rounds() -> [(&'static str, Body); 4] {
@@ -499,7 +802,7 @@ mod tests {
     /// How many solids `body` has, and whether two of them touch at faces.
     fn solids_and_touch(body: &Body) -> (usize, bool) {
         let solids = read_body("touching_solids", body, |k, b| {
-            let faces = faces_of_solids(b)?.unwrap();
+            let faces = faces_of_solids(b, false)?.unwrap();
             let (boxes, face_to_face) = group_boxes(k, b, &faces)?;
             Ok(Some(Solids {
                 faces,

@@ -1,0 +1,1 @@
+| crates/engine/src/tests/fixtures/touching-boxes.step | SolidCraft contributors | Original synthetic file of three stacked boxes that touch, written by our own generator; no user part, no third-party geometry; import test fixture | MIT OR Apache-2.0 |
