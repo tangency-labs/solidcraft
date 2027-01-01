@@ -361,7 +361,10 @@ pub(crate) fn button(app: &mut SolveApp, back: bool) -> bool {
 /// Whether [`button`] has something to take back (`back`) or to bring back, for the button to be
 /// offered where the design has no step of its own.
 pub(crate) fn offers(app: &SolveApp, back: bool) -> bool {
-    app.dialog.as_ref().is_some_and(|d| !if back { &d.drag_undo.undo } else { &d.drag_undo.redo }.is_empty())
+    app.dialog.as_ref().is_some_and(|d| {
+        matches!(&d.kind, Kind::EndPlate(k) if crate::end_plate_canvas::offers(k, back))
+            || !if back { &d.drag_undo.undo } else { &d.drag_undo.redo }.is_empty()
+    })
 }
 
 /// Put the open dialog's values back to before its last handle drag or pick (`back`), or to after
