@@ -2,6 +2,7 @@
 //! named by its path, or an installed font named by its family or full name, looked up in the
 //! system's and the user's font folders (plus `SOLIDCRAFT_FONT_DIRS`).
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -149,6 +150,12 @@ pub fn font_data_styled(name: Option<&str>, bold: bool, italic: bool) -> Result<
     font_data_styled_in(name, bold, italic, font_dirs)
 }
 
+/// Whether `face` is its family's Bold: by the bold flag, or by weight 700, which is all that
+/// some of macOS's Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) set.
+pub(crate) fn marks_bold(face: &ttf_parser::Face) -> bool {
+    face.is_bold() || face.weight().to_number() == 700
+}
+
 fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl Fn() -> Vec<PathBuf>) -> Result<(FontData, bool)> {
     let trimmed = name.map(str::trim).unwrap_or("");
     // An explicit request for the built-in family's bold style can use the
@@ -171,7 +178,7 @@ fn font_data_styled_in(name: Option<&str>, bold: bool, italic: bool, dirs: impl 
     if !installed || !(bold || italic) {
         let mut data = font_data(name)?;
         let (face_bold, face_italic) = ttf_parser::Face::parse(data.bytes(), data.index)
-            .map(|face| (face.is_bold(), face.is_italic() || face.is_oblique()))
+            .map(|face| (marks_bold(&face), face.is_italic() || face.is_oblique()))
             .map_err(|e| SketchError::Invalid(format!("font: {e}")))?;
         if bold && !face_bold {
             data.embolden();
@@ -436,7 +443,11 @@ fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Searc
         let stem = p.file_stem().map(|s| normalize(&s.to_string_lossy())).unwrap_or_default();
         stem.len() >= 3 && (stem.contains(want) || want.contains(&stem))
     });
-    let mut best: Option<(u32, PathBuf, u32, bool, bool, Option<FileStamp>)> = None;
+    // The score; between faces of one file that score alike, the weight nearer the style's (of
+    // two bold faces, Bold before Black). Across files the first found stays, so that a font in
+    // an earlier folder is not passed over.
+    let target: u16 = if bold { 700 } else { 400 };
+    let mut best: Option<((u32, Reverse<u16>), PathBuf, u32, bool, bool, Option<FileStamp>)> = None;
     for group in [likely, rest] {
         for path in group {
             let Names { faces: names, readable, stamp } = face_names_read(path);
@@ -448,11 +459,12 @@ fn search_style(dirs: &[PathBuf], want: &str, bold: bool, italic: bool) -> Searc
             }
             for face in names.iter() {
                 let score = face.score(want, bold, italic);
-                if score > 0 && best.as_ref().is_none_or(|b| score > b.0) {
-                    best = Some((score, path.clone(), face.index, face.bold, face.italic, stamp));
+                let rank = (score, Reverse(face.weight.abs_diff(target)));
+                if score > 0 && best.as_ref().is_none_or(|b| score > b.0.0 || (rank > b.0 && b.1 == *path)) {
+                    best = Some((rank, path.clone(), face.index, face.bold, face.italic, stamp));
                 }
             }
-            if best.as_ref().is_some_and(|b| b.0 >= FULL_NAME_SCORE) {
+            if best.as_ref().is_some_and(|b| b.0.0 >= FULL_NAME_SCORE) {
                 break;
             }
         }
@@ -853,6 +865,7 @@ struct FaceNames {
     index: u32,
     bold: bool,
     italic: bool,
+    weight: u16,
     names: Vec<(u16, String)>,
 }
 
@@ -954,7 +967,8 @@ fn face_names_read(path: &Path) -> Names {
                     Some((n.name_id, normalize(&text)))
                 })
                 .collect();
-            faces.push(FaceNames { index, bold: face.is_bold(), italic: face.is_italic() || face.is_oblique(), names });
+            let (bold, italic, weight) = (marks_bold(&face), face.is_italic() || face.is_oblique(), face.weight().to_number());
+            faces.push(FaceNames { index, bold, italic, weight, names });
         }
     }
     let faces = Arc::new(faces);
@@ -1491,7 +1505,13 @@ mod tests {
 
     /// A face of family "Arial" whose full name is `full`.
     fn face(full: &str, bold: bool, italic: bool) -> FaceNames {
-        FaceNames { index: 0, bold, italic, names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))] }
+        FaceNames {
+            index: 0,
+            bold,
+            italic,
+            weight: if bold { 700 } else { 400 },
+            names: vec![(name_id::FAMILY, normalize("Arial")), (name_id::FULL_NAME, normalize(full))],
+        }
     }
 
     /// A font file that could not be read once is read again: giving permission back changes

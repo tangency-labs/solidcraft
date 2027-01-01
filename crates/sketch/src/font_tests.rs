@@ -31,16 +31,16 @@ fn hole(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<(i16, i16)> {
 /// A TrueType font of 1000 units per em with these glyphs (and an empty `.notdef`), named `family`. It has
 /// no OS/2 table, so it has no capital height of its own.
 pub(crate) fn build_font(family: &str, glyphs: &[Glyph]) -> Vec<u8> {
-    build_font_with(family, glyphs, [800, -200, 0], &[])
+    build_font_with(family, glyphs, [800, -200, 0], &[], None)
 }
 
 /// The same font with explicit hhea ascent, descent and line gap, and format-12 characters mapped to glyph zero.
-fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
-    build_font_named(family, &format!("{family} Regular"), glyphs, metrics, notdef)
+fn build_font_with(family: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char], os2: Option<Vec<u8>>) -> Vec<u8> {
+    build_font_named(family, &format!("{family} Regular"), glyphs, metrics, notdef, os2)
 }
 
 /// The same font with an explicit full name.
-fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char]) -> Vec<u8> {
+fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3], notdef: &[char], os2: Option<Vec<u8>>) -> Vec<u8> {
     fn u16s(out: &mut Vec<u8>, values: &[u16]) {
         values.iter().for_each(|v| out.extend(v.to_be_bytes()));
     }
@@ -116,7 +116,7 @@ fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3
     }
     name.extend(storage);
     // The table directory, tables sorted by tag.
-    let tables: [(&[u8; 4], Vec<u8>); 8] = [
+    let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
         (b"glyf", glyf),
         (b"head", head),
@@ -126,6 +126,8 @@ fn build_font_named(family: &str, full: &str, glyphs: &[Glyph], metrics: [i16; 3
         (b"maxp", maxp),
         (b"name", name),
     ];
+    // Upper case sorts first.
+    tables.splice(0..0, os2.map(|table| (b"OS/2", table)));
     let (mut dir, mut body) = (Vec::new(), Vec::new());
     u32s(&mut dir, &[0x0001_0000]);
     u16s(&mut dir, &[tables.len() as u16, 128, 3, 0]);
@@ -433,7 +435,7 @@ fn a_nonpositive_font_pitch_uses_one_and_a_half_heights_for_measurement_and_outl
         [("zero", [800, -200, -1000], [13.125, 26.25]), ("negative", [800, -200, -1100], [13.125, 26.25]), ("positive", [800, -200, 0], [12.5, 25.0])]
     {
         let path = folder.0.join(format!("{name}.ttf")).to_string_lossy().into_owned();
-        std::fs::write(&path, build_font_with("Pitch", &glyphs, metrics, &[])).unwrap();
+        std::fs::write(&path, build_font_with("Pitch", &glyphs, metrics, &[], None)).unwrap();
         let font = font_data(Some(&path)).unwrap();
         let face = ttf_parser::Face::parse(font.bytes(), 0).unwrap();
         assert_eq!([face.ascender(), face.descender(), face.line_gap()], metrics);
@@ -469,7 +471,7 @@ fn format_twelve_missing_characters_keep_their_order_and_repetitions() {
             glyphs.push(Glyph { ch: '?', advance: 300, contours: vec![block(0, 0, 200, 700)] });
         }
         let path = folder.0.join(format!("fallback-{fallback}.ttf")).to_string_lossy().into_owned();
-        std::fs::write(&path, build_font_with("Missing", &glyphs, [800, -200, 0], &notdef)).unwrap();
+        std::fs::write(&path, build_font_with("Missing", &glyphs, [800, -200, 0], &notdef, None)).unwrap();
         let font = font_data(Some(&path)).unwrap();
         let face = ttf_parser::Face::parse(font.bytes(), 0).unwrap();
         for ch in notdef {
@@ -1064,8 +1066,8 @@ fn a_family_without_bold_is_checked_in_the_face_it_gives_once_bold_is_off() {
     let glyph = |ch: char| Glyph { ch, advance: 700, contours: vec![block(100, 0, 600, 700)] };
     let metrics = [800, -200, 0];
     let has = folder.0.join("a.ttf");
-    std::fs::write(&has, build_font_named("Test Pair", "Test Pair Book", &[glyph('\u{2605}')], metrics, &[])).unwrap();
-    std::fs::write(folder.0.join("b.ttf"), build_font_named("Test Pair", "Test Pair", &[glyph('A')], metrics, &[])).unwrap();
+    std::fs::write(&has, build_font_named("Test Pair", "Test Pair Book", &[glyph('\u{2605}')], metrics, &[], None)).unwrap();
+    std::fs::write(folder.0.join("b.ttf"), build_font_named("Test Pair", "Test Pair", &[glyph('A')], metrics, &[], None)).unwrap();
     let dirs = std::slice::from_ref(&folder.0);
     let star = |bold: bool| {
         let (face, _, _) = crate::fonts::find_style_in(dirs, "Test Pair", bold, false).unwrap().expect("a face of the family");
@@ -1289,4 +1291,75 @@ fn a_kept_font_lookup_is_trusted_inside_its_recheck_window() {
     crate::fonts::set_recheck_ms(0);
     assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none(), "outside it the change is seen");
     assert!(crate::fonts::dir_walks() > walks);
+}
+
+/// Some of macOS's own Bold faces (Avenir Next Bold Italic, Kohinoor Gujarati Bold) do not say
+/// they are bold, only that their weight is 700, and a family can hold a heavier bold face than
+/// Bold (Charter Black). Each style is still given its own face.
+#[test]
+fn a_family_style_is_chosen_by_weight_as_well_as_by_the_bold_flag() {
+    let folder = Folder::new("style-by-weight");
+    let dir = folder.0.join("weights");
+    std::fs::create_dir_all(&dir).unwrap();
+    let glyphs = [Glyph { ch: 'A', advance: 500, contours: vec![block(0, 0, 400, 700)] }];
+    // An OS/2 table (version 0) with a weight class and the italic (1) and bold (32) flags.
+    let face = |family: &str, weight: u16, selection: u16| {
+        let mut os2 = vec![0u8; 78];
+        os2[4..6].copy_from_slice(&weight.to_be_bytes());
+        os2[62..64].copy_from_slice(&selection.to_be_bytes());
+        build_font_with(family, &glyphs, [800, -200, 0], &[], Some(os2))
+    };
+    // A collection, the faces in the order given: the wrong one of each pair comes first.
+    let collection = |family: &str, faces: &[(u16, u16)]| {
+        let mut out = b"ttcf\0\x01\0\0".to_vec();
+        out.extend((faces.len() as u32).to_be_bytes());
+        let mut at = out.len() + 4 * faces.len();
+        let mut body = Vec::new();
+        for &(weight, selection) in faces {
+            let mut font = face(family, weight, selection);
+            out.extend((at as u32).to_be_bytes());
+            // A collection's table offsets count from the start of the file.
+            for record in 0..usize::from(u16::from_be_bytes([font[4], font[5]])) {
+                let offset = 12 + 16 * record + 8;
+                let table = u32::from_be_bytes(font[offset..offset + 4].try_into().unwrap()) + at as u32;
+                font[offset..offset + 4].copy_from_slice(&table.to_be_bytes());
+            }
+            at += font.len();
+            body.extend(font);
+        }
+        out.extend(body);
+        std::fs::write(dir.join(format!("{family}.ttc")), out).unwrap();
+    };
+    // Bold and Bold Italic unflagged, then Regular and Italic.
+    collection("Alpha", &[(700, 0), (700, 1), (400, 0), (400, 1)]);
+    // Black, Bold, Regular.
+    collection("Beta", &[(900, 32), (700, 32), (400, 0)]);
+    let chosen = |dirs: &[PathBuf], family: &str, bold: bool, italic: bool| {
+        let (data, is_bold, is_italic) = crate::fonts::find_style_in(dirs, family, bold, italic).unwrap().unwrap();
+        assert_eq!((is_bold, is_italic), (bold, italic), "{family}: bold {bold}, italic {italic}");
+        (data.path().unwrap().parent().unwrap().to_path_buf(), data.index)
+    };
+    let one = std::slice::from_ref(&dir);
+    for (family, bold, italic, index) in [
+        ("Alpha", false, false, 2),
+        ("Alpha", false, true, 3),
+        ("Alpha", true, false, 0),
+        ("Alpha", true, true, 1),
+        ("Beta", true, false, 1),
+        ("Beta", false, false, 2),
+    ] {
+        assert_eq!(chosen(one, family, bold, italic).1, index, "{family}: bold {bold}, italic {italic}");
+    }
+    // A bold face in an earlier folder is kept, whatever its weight says.
+    let first = folder.0.join("first");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::write(first.join("Beta.ttf"), face("Beta", 400, 32)).unwrap();
+    assert_eq!(chosen(&[first.clone(), dir.clone()], "Beta", true, false), (first.clone(), 0));
+    // A file given by its path: an unflagged Bold is not made heavier again, a Regular is.
+    for (weight, heavier) in [(700, false), (400, true)] {
+        let file = first.join(format!("Gamma{weight}.ttf"));
+        std::fs::write(&file, face("Gamma", weight, 0)).unwrap();
+        let (data, _) = crate::fonts::font_data_styled(file.to_str(), true, false).unwrap();
+        assert_eq!(data.heavier, heavier, "weight {weight}");
+    }
 }
