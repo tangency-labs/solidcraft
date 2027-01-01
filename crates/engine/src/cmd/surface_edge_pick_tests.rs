@@ -1115,7 +1115,9 @@ fn a_blend_on_a_thickened_patch_says_when_its_number_went_to_another_side() {
             let mut s = trimmed_patch();
             run(&mut s, "timeline.delete", json!({"feature": "Fillet1"}));
             let at: Value = serde_json::from_str(pick).unwrap();
-            let made = run(&mut s, command, json!({"body": "T", "edges": [at], size: 0.36}));
+            let mut params = json!({"body": "T", "edges": [at]});
+            params[size] = json!(0.36);
+            let made = run(&mut s, command, params);
             let (name, id) = (made["name"].as_str().unwrap().to_string(), made["feature"].as_u64().unwrap());
             assert_eq!((blended(&mut s, id), said(&mut s, &name)), (vec![on], String::new()), "{command} {pick}");
             trim(&mut s, false);
