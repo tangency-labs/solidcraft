@@ -1046,6 +1046,7 @@ impl<'a> Reading<'a> {
     fn documents(&mut self, view: &View) -> Vec<Vec<Vec<usize>>> {
         let tree = self.tree;
         let mut out = Vec::new();
+        let mut seen = HashSet::new();
         for assignment in tree.each(view.node, "DocumentAssignment") {
             let mandatory = tree.child(assignment, "Role").and_then(|r| self.class(r)).is_none_or(|r| r.eq_ignore_ascii_case("mandatory"));
             let document = tree.child(assignment, "AssignedDocument").and_then(|d| self.referred(d));
@@ -1053,6 +1054,10 @@ impl<'a> Reading<'a> {
                 self.skip(self.kind(assignment));
                 continue;
             };
+            // A second assignment to the same document would turn its alternative shapes into pieces of one shape.
+            if seen.contains(&document) {
+                continue;
+            }
             let definitions = |v: usize| tree.each(v, "Views").flat_map(|w| tree.each(w, "DocumentDefinition")).collect::<Vec<_>>();
             out.push(match tree.name(document) {
                 "File" | "DocumentDefinition" => self.models(vec![document]),
@@ -1071,9 +1076,10 @@ impl<'a> Reading<'a> {
                 }
                 _ => {
                     self.skip(self.kind(assignment));
-                    Vec::new()
+                    continue;
                 }
             });
+            seen.insert(document);
         }
         out
     }

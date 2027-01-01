@@ -826,6 +826,9 @@ pub struct Extension {
     pub lp: Vec<LoopCurve>,
     /// The face's edges the loop runs along (the material it stops at).
     pub along: Vec<EdgeId>,
+    /// Ordered boundary segments of the face along the loop, each as `(edge, lp_index)`
+    /// (both whole traversed edges from `along` and partial entry/exit pieces).
+    pub boundary: Vec<(EdgeId, usize)>,
     /// Pieces of the face's edges it runs along, by their ends.
     pub along_pieces: Vec<(Point3, Point3)>,
     /// The lines from a chain's end to its foot, along a side edge's line (the walls beside
@@ -841,6 +844,7 @@ impl Extension {
             surface: None,
             lp: Vec::new(),
             along: Vec::new(),
+            boundary: Vec::new(),
             along_pieces: Vec::new(),
             foot_runs: Vec::new(),
         }
@@ -853,6 +857,7 @@ impl Extension {
             surface: Some(surface),
             lp: Vec::new(),
             along: Vec::new(),
+            boundary: Vec::new(),
             along_pieces: Vec::new(),
             foot_runs: Vec::new(),
         }
@@ -2064,6 +2069,7 @@ pub fn extend(
                         ext.along_pieces.push((from, to));
                         from = to;
                     }
+                    ext.boundary = boundary;
                     let accepted = match &ext_surf {
                         ExtendSurface::Planar {
                             at,
@@ -2081,7 +2087,7 @@ pub fn extend(
                             (*at, *normal, *x, *y),
                             blended,
                             fills_void,
-                            (*natural, outer_eus, &boundary),
+                            (*natural, outer_eus, &ext.boundary),
                         )?
                         .then_some(ext),
                         ExtendSurface::Curved {
@@ -2098,7 +2104,7 @@ pub fn extend(
                                 surface,
                                 natural,
                                 same_fu_eus,
-                                &boundary,
+                                &ext.boundary,
                                 blended,
                                 fills_void,
                                 wall.as_ref(),
@@ -2181,6 +2187,7 @@ pub fn extend(
                     ext.along_pieces.push((last_p, ends[0]));
                 }
             }
+            ext.boundary = boundary;
             let accepted = match &ext_surf {
                 ExtendSurface::Planar {
                     at,
@@ -2198,7 +2205,7 @@ pub fn extend(
                     (*at, *normal, *x, *y),
                     blended,
                     fills_void,
-                    (*natural, outer_eus, &boundary),
+                    (*natural, outer_eus, &ext.boundary),
                 )?
                 .then_some(ext),
                 ExtendSurface::Curved {
@@ -2215,7 +2222,7 @@ pub fn extend(
                         surface,
                         natural,
                         same_fu_eus,
-                        &boundary,
+                        &ext.boundary,
                         blended,
                         fills_void,
                         wall.as_ref(),

@@ -246,10 +246,10 @@ pub struct SweepResult {
     /// The values tested, `from` excluded, before the bisection.
     pub samples: Vec<SweepSample>,
     pub refine_mm: f64,
-    /// `brep`: solid gaps. `mesh`: at least one pair used contact triangles.
+    /// Always `brep`: gaps are measured on the solids.
     pub gap_method: &'static str,
-    /// Largest gap error allowance in millimetres, including the tessellation
-    /// tolerances of each pair measured on contact triangles.
+    /// Largest gap error allowance in millimetres. A pair whose gap takes too long to settle to the
+    /// last digit is measured to a thousandth of its bodies' size.
     pub gap_tolerance_mm: f64,
     /// How many pairs of parts were checked.
     pub pairs: usize,
@@ -259,8 +259,8 @@ pub struct SweepResult {
     /// Where the bodies of each of `touching_at_start` sit, in the same order.
     pub touching_parts: Vec<[PartPlace; 2]>,
     /// Pairs of `touching_at_start` with bodies that only turned about their own axis of
-    /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
-    /// cannot take them further into each other.
+    /// revolution, such as a shaft in its bearing, or a ball about its centre: those bodies were
+    /// not measured, as such a turn cannot take them further into each other.
     pub turning_in_place: Vec<[String; 2]>,
     /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
     /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):

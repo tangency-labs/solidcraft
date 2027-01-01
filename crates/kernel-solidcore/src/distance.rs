@@ -1160,8 +1160,7 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
     let mut groups: Vec<Vec<usize>> = solids.iter().map(|&(k, _)| vec![k]).collect();
     for (k, (_, void)) in voids {
-        let samples = void.area_samples(void.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
-        let points: Vec<Vec3> = samples.points.iter().map(|p| Vec3::from(p.point)).collect();
+        let points = points_on(void)?;
         let mut around = None;
         for (group, (_, (_, solid))) in groups.iter_mut().zip(&solids) {
             if surrounds(solid, void, &points)? {
@@ -1175,9 +1174,15 @@ fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     body.parts(&groups)
 }
 
+/// Points spread over the faces of `body`, for [`surrounds`].
+pub(crate) fn points_on(body: &Body) -> Result<Vec<Vec3>> {
+    let samples = body.area_samples(body.size().max(1e-6) / 4.0, 64, solidcraft_kernel_api::AreaPart::ALL)?;
+    Ok(samples.points.iter().map(|p| Vec3::from(p.point)).collect())
+}
+
 /// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
 /// one refuses that, so it is measured turned over.
-fn signed_volume(piece: &Body) -> Result<f64> {
+pub(crate) fn signed_volume(piece: &Body) -> Result<f64> {
     match piece.validated_volume() {
         Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
         volume => volume,
@@ -1186,17 +1191,22 @@ fn signed_volume(piece: &Body) -> Result<f64> {
 
 /// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
 /// the solid's skin.
-fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
-    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
-    if !outer.contains(inner.min) || !outer.contains(inner.max) {
+pub(crate) fn surrounds(solid: &Body, void: &Body, points: &[Vec3]) -> Result<bool> {
+    if !boxed_in(solid, void)? {
         return Ok(false);
     }
     let classes = solid.classify_points(points)?;
     Ok(classes.contains(&PointClass::Inside) && !classes.contains(&PointClass::Outside))
 }
 
+/// Whether the box of `void` lies in the box of `solid`: it can only then lie in the solid.
+pub(crate) fn boxed_in(solid: &Body, void: &Body) -> Result<bool> {
+    let (inner, outer) = (void.exact_bounds()?, solid.exact_bounds()?.inflated(solid.tolerance().max(void.tolerance())));
+    Ok(outer.contains(inner.min) && outer.contains(inner.max))
+}
+
 /// Whether `e`, or the watch, says to stop.
-fn stop(e: &KernelError) -> bool {
+pub(crate) fn stop(e: &KernelError) -> bool {
     crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
 }
 
@@ -1433,22 +1443,40 @@ fn centre_left_out(centre: Vec3, left_out: f64, inner: &Body, outer: &Body) -> b
     to_outer < to_inner * (1.0 - 1e-6) && ball <= 2.0 * left_out
 }
 
+/// A solid whose gaps to others are measured at many placements ([`solid_gap_at`]). What the kernel
+/// makes ready of it for that stays with it.
+pub struct GapSolid {
+    body: Body,
+    ready: solidcore_ops::contact::GapReady,
+}
+
+impl GapSolid {
+    pub fn new(body: &Body) -> Self {
+        Self { body: body.clone(), ready: Default::default() }
+    }
+}
+
 /// Find the gap between two placed solids to an absolute precision in millimetres.
 /// The returned points are in world coordinates. A gap within the precision of zero
 /// can be reported as zero, including when the two solids overlap.
+/// `settle` is a wider tolerance and the steps after which the search settles for it: the
+/// gap's stated error is then up to that.
 pub fn solid_gap_at(
-    (a, frame_a): (&Body, &[[f64; 4]; 4]),
-    (b, frame_b): (&Body, &[[f64; 4]; 4]),
+    (solid_a, frame_a): (&GapSolid, &[[f64; 4]; 4]),
+    (solid_b, frame_b): (&GapSolid, &[[f64; 4]; 4]),
     precision: f64,
     cutoff: f64,
+    (wide, steps): (f64, usize),
     remaining: &mut usize,
 ) -> Result<BodyGap> {
     guard("solid_gap_at", || {
+        let (a, b) = (&solid_a.body, &solid_b.body);
         if a.is_mesh() || b.is_mesh() {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         }
         let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
-            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?;
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, positive precision and a non-negative cutoff".into()))?
+            .settling_for(wide, steps);
         if cutoff.is_finite()
             && placement
                 .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
@@ -1459,13 +1487,10 @@ pub fn solid_gap_at(
         if *remaining == 0 || !placement.can_measure() {
             return Ok(BodyGap::WorkLimit);
         }
-        let [local_a, local_b] = placement.frames();
-        let a = crate::transform_matrix(a, local_a)?;
-        let b = crate::transform_matrix(b, local_b)?;
-        let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
+        let (Some(a), Some(b)) = (exact_body(a)?, exact_body(b)?) else {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
-        match a.0.solid_gap(&b.0, &placement, remaining) {
+        match a.0.placed_gap(&solid_a.ready, (&b.0, &solid_b.ready), &placement, remaining) {
             Ok(Some(gap)) => {
                 let (distance, error, witness) = gap.into_parts();
                 Ok(BodyGap::Within { distance, error, at: witness.map(Vec3::from) })
@@ -1520,7 +1545,7 @@ pub(crate) fn penetration(a: &Body, b: &Body, tol: f64, remaining: &mut usize) -
     crate::guard("penetration", || {
         if let (Some(ha), Some(hb)) = (a.held_body(), b.held_body())
             && ha.backend() == hb.backend()
-            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e {
+            && let Some(answer) = ha.penetration(hb, tol, remaining).transpose().map_err(|e| match e.into_kind() {
                 BackendError::Cancelled(message) => KernelError::Stopped(message),
                 e => KernelError::from(e),
             })?

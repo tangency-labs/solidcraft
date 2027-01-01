@@ -15,7 +15,11 @@
 //!   by it), so no point of either boundary is nearer the other than `lower`. Pairs wait on a
 //!   heap, nearest first; the nearest is split (its larger piece, in four), so `lower`
 //!   rises. A piece whose UV rectangle is proved off its face (no trim curve's box meets it,
-//!   and its centre classifies outside the face) is dropped: a face's hole is no material.
+//!   and its centre classifies outside the face) is dropped: a face's hole is no material. One that
+//!   a trim crosses is cut back to the trim ([`cells::trimmed_hull`]), or a pin in a hole would be as near
+//!   the plane over the hole as the plane's pieces are large. Two hulls are parted along their
+//!   normals, the witness's direction and Gilbert's ([`gap_between`]); a cylinder, a cone or a
+//!   sphere also by its closed-form distance ([`round_gap`]), whole.
 //! - `upper` and its witness: a pair of points, one on each body, each on its face's surface
 //!   at parameters the face classifies decisively inside (`face_classify_uv`, the face
 //!   itself: neither on its boundary nor undecided), their distance rounded up. The
@@ -39,11 +43,13 @@ use crate::math::det;
 use cad_geom::affine::{recenter_pair, translated_point, Matrix};
 use cad_geom::interval::{round_down, round_up, Interval};
 use cad_geom::Aabb3;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::curve::curve::{Curve, CurveKind};
-use crate::error::query::QueryFailure;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::certified::{gamma, Verdict};
 use crate::geom::extent1d::Extent1d;
@@ -54,6 +60,7 @@ use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
 use crate::math::{Point3, Transform, Vec3};
+use crate::offset::construction::bernstein::Binomials;
 use crate::query::api_queries::{
     brep_ray_box, curve_closest_point, edge_closest_point, face_bounding_box, face_classify_uv,
     surface_closest_point,
@@ -61,7 +68,8 @@ use crate::query::api_queries::{
 use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
 use crate::query::planar_disjoint::planar_interiors_disjoint;
-use crate::surface::implicit::AnalyticSupport;
+use crate::surface::distance_bound::Hull;
+use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::plane::Plane;
 use crate::surface::procedural_blend::NetScope;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -73,11 +81,25 @@ use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
+mod cells;
+use cells::{below, cells_of, gap_between, out_of_true, reach_of, round_about, round_gap};
+use cells::{FaceCell, PlacedCell, Side, Stand};
+
 const OP: &str = "query::contact::meets";
 const SOLID_GAP: &str = "query::contact::solid_gap";
 
 /// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
+
+/// The most piece pairs [`solid_gap`] and [`placed_gap`] make. Two surfaces that run side by side and
+/// have no closed form for their distance ([`round_gap`]) are parted only by pieces whose bulge is less
+/// than the gap, so the pairs needed grow as the gap gets smaller. An oval pin of half axes 14 and
+/// 10 mm takes 73 499 pairs at 0.005 mm from its hole and 192 499 at 0.002 mm.
+const MAX_GAP_PAIRS: usize = 1 << 21;
+
+/// The most cells of the two bodies such a search makes: they, not the pairs, take its memory, about
+/// 1.7 KB each.
+const MAX_GAP_CELLS: usize = 1 << 19;
 
 /// The most piece pairs made for one contact answer: more than a distance gets, as faces
 /// close beside each other need finer pieces before the clearance is decided.
@@ -89,6 +111,10 @@ const FIRST_CONTACT_PAIRS: usize = 1 << 9;
 /// The pairs [`meets_prepared`] walks before it takes the radial gap for the answer where a point
 /// of one body can't be placed in or out of the other.
 const CONTACT_PAIRS_BEFORE_GAP: usize = 1 << 12;
+
+/// The pairs [`solid_gap`]'s search makes before it looks for a point of one body well inside the
+/// other.
+const PAIRS_BEFORE_A_LOOK_INSIDE: usize = 1 << 12;
 
 /// The times a witness is moved to the other surface's closest point and back.
 const PROJECTIONS: usize = 6;
@@ -134,6 +160,8 @@ pub struct GapPlacement {
     rounding: f64,
     precision: f64,
     world_cutoff: f64,
+    /// The width settled for after so many steps of the search.
+    settle: Option<(f64, usize)>,
 }
 
 impl GapPlacement {
@@ -168,7 +196,49 @@ impl GapPlacement {
             rounding,
             precision,
             world_cutoff: cutoff,
+            settle: None,
         })
+    }
+
+    /// Settle for a gap known to `width` once the search has taken `steps` steps and not reached
+    /// the precision. The answer still states the error it has. A width under the precision is
+    /// taken as that.
+    #[must_use]
+    pub fn settling_for(mut self, width: f64, steps: usize) -> Self {
+        self.settle = width
+            .is_finite()
+            .then_some((width.max(self.precision), steps));
+        self
+    }
+
+    /// The widest gap an answer may have: the precision, or the width settled for.
+    fn widest(&self) -> f64 {
+        self.settle.map_or(self.precision, |(width, _)| width)
+    }
+
+    /// Whether the width is settled for from the first step.
+    pub fn settles_at_once(&self) -> bool {
+        self.settle.is_some_and(|(_, steps)| steps == 0)
+    }
+
+    /// The largest witness distance that is within the cutoff, for coordinates up to `scale`.
+    fn witness_limit(&self, scale: f64) -> f64 {
+        // At the inclusive cutoff include the error allowance of distance_up. The
+        // coordinate sum and the distance each contribute at most six times scale,
+        // multiplied by gamma(5). Gamma(64) covers those terms and their rounding.
+        if self.cutoff.is_finite() {
+            round_up(self.cutoff + (gamma(64) * scale).min(self.width * 0.125))
+        } else {
+            self.cutoff
+        }
+    }
+
+    /// Whether the search may stop at `bound` after `steps` steps.
+    fn settled(&self, bound: Interval, steps: usize) -> bool {
+        self.precise(bound)
+            || self
+                .settle
+                .is_some_and(|(width, after)| steps >= after && narrow(bound, width))
     }
 
     /// The two body placements, relative to the first translation.
@@ -207,7 +277,7 @@ impl GapPlacement {
     }
 
     fn precise(&self, bound: Interval) -> bool {
-        bound.is_finite() && round_up(bound.hi - bound.lo) <= self.precision
+        narrow(bound, self.precision)
     }
 
     /// Whether the placed boxes, each widened for its body's tolerance, prove
@@ -250,7 +320,7 @@ impl GapPlacement {
         }
         let Some(at) = gap
             .witness
-            .filter(|_| gap.verdict == Verdict::Yes && self.precise(bound))
+            .filter(|_| gap.verdict == Verdict::Yes && narrow(bound, self.widest()))
         else {
             return Err([bound.lo, bound.hi]);
         };
@@ -290,7 +360,8 @@ impl GapPlacement {
         ];
         let error =
             round_up((distance - bound.lo.max(0.0)).max(bound.hi - distance) + round_up(a + b));
-        if error <= self.precision {
+        // (a width that was settled for bounds the bracket, not the rounding of the points too)
+        if error <= self.precision || self.settle.is_some() {
             Ok(Some(PlacedGap {
                 distance,
                 error,
@@ -300,6 +371,11 @@ impl GapPlacement {
             Err([bound.lo, bound.hi])
         }
     }
+}
+
+/// Whether a bound is at most `width` wide.
+fn narrow(bound: Interval, width: f64) -> bool {
+    bound.is_finite() && round_up(bound.hi - bound.lo) <= width
 }
 
 /// A face's pieces and what decides whether a piece is on it.
@@ -313,21 +389,36 @@ struct FacePieces {
     depth_patches: Option<BezierPatches>,
     /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
     /// (then no piece is dropped).
-    trims: Option<Vec<TrimPart>>,
+    trims: Option<Vec<Arc<TrimPart>>>,
     planar_box: Option<([f64; 3], [f64; 3])>,
+    /// The cylinder, cone or sphere the face lies on, about the common point.
+    round: Option<Implicit>,
+    binomials: Arc<Binomials>,
 }
 
 /// A body made ready for contact tests: its faces' pieces about a common point.
 pub struct Prepared {
     origin: Point3,
+    /// The longest side of its pieces' box about `origin`, taken twice.
+    size: f64,
     faces: Vec<FacePieces>,
+}
+
+/// Which cell of a pair to split so that its bound rises.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Split {
+    A,
+    B,
+    /// Whichever is larger.
+    Larger,
 }
 
 /// A pair of pieces, one of each body, with its lower bound.
 struct Pair {
     lower: f64,
-    pub a: (usize, Piece),
-    b: (usize, Piece),
+    split: Split,
+    a: (usize, Rc<PlacedCell>),
+    b: (usize, Rc<PlacedCell>),
 }
 
 impl PartialEq for Pair {
@@ -384,14 +475,62 @@ const TRIM_PARTS: usize = 16;
 
 /// A part of a UV trim curve: the box `[u0, u1, v0, v1]` it lies in, the points whose hull,
 /// each coordinate widened by `widen`, holds it too.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct TrimPart {
     bounds: [f64; 4],
     pts: Vec<[f64; 2]>,
     widen: f64,
+    /// Its homogeneous control points and the error each coordinate may carry; none for a part
+    /// known by its box alone.
+    net: Vec<[f64; 3]>,
+    err: f64,
 }
 
 impl TrimPart {
+    /// The part of the homogeneous control points `net`, every coordinate within `err`. `size` and
+    /// `wmin` are the largest coordinate and the least weight of the curve it is cut from
+    /// ([`net_size`]).
+    fn of(net: Vec<[f64; 3]>, err: f64, (size, wmin): (f64, f64)) -> Self {
+        let pts: Vec<[f64; 2]> = net.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for q in &pts {
+            for (k, &v) in q.iter().enumerate() {
+                if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
+                    *l = l.min(v);
+                    *h = h.max(v);
+                }
+            }
+        }
+        // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
+        let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
+            + gamma(2) * size / wmin;
+        Self {
+            bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
+            pts,
+            widen,
+            net,
+            err,
+        }
+    }
+
+    /// The longer side of its box.
+    fn size(&self) -> f64 {
+        let [u0, u1, v0, v1] = self.bounds;
+        (u1 - u0).max(v1 - v0)
+    }
+
+    /// Its two halves, whose hulls stand off the curve by a quarter as much; `None` for a straight
+    /// part, which is its hull, and for one no wider than its error.
+    fn halves(&self) -> Option<[Self; 2]> {
+        if self.net.len() < 3 || self.size() <= 16.0 * self.widen {
+            return None;
+        }
+        let of = net_size(&self.net);
+        let err = self.err + gamma(3 * self.net.len()) * of.0;
+        let (left, right) = split_net(&self.net, 0.5);
+        Some([Self::of(left, err, of), Self::of(right, err, of)])
+    }
+
     /// Whether the part may meet the rectangle `[u0, u1, v0, v1]`: its box meets it, and no
     /// line through two consecutive points of its hull (the last back to the first)
     /// separates the hull from it. The box of an arc's part stands off the arc by about the
@@ -426,6 +565,43 @@ impl TrimPart {
             }
         }
         true
+    }
+
+    /// Points whose hull, widened as the part's is, holds what the part's hull has in the rectangle
+    /// `[u0, u1, v0, v1]`: those of its triangles, each cut to the rectangle. All of the part's own
+    /// points where there are more than a cubic's.
+    fn within(&self, [u0, u1, v0, v1]: [f64; 4]) -> Vec<[f64; 2]> {
+        let n = self.pts.len();
+        if n > 4 {
+            return self.pts.clone();
+        }
+        let size = self
+            .bounds
+            .iter()
+            .chain(&[u0, u1, v0, v1])
+            .fold(0.0_f64, |m, x| m.max(x.abs()));
+        let room = self.widen + gamma(16) * size;
+        let mut out = Vec::new();
+        // (four points' hull is that of their four triangles, each without one of them)
+        for skip in 0..if n == 4 { 4 } else { 1 } {
+            let mut corners: Vec<[f64; 2]> = self
+                .pts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| n < 4 || *i != skip)
+                .map(|(_, p)| *p)
+                .collect();
+            for (d, most) in [
+                ([1.0, 0.0], u1),
+                ([-1.0, 0.0], -u0),
+                ([0.0, 1.0], v1),
+                ([0.0, -1.0], -v0),
+            ] {
+                corners = below(&corners, |x| d[0] * x[0] + d[1] * x[1], most + room);
+            }
+            out.extend(corners);
+        }
+        out
     }
 }
 
@@ -493,6 +669,38 @@ fn nurb_parts(
     segment_parts(segments, &poll).map(Some)
 }
 
+/// The largest coordinate of homogeneous control points, and their least weight.
+fn net_size(net: &[[f64; 3]]) -> (f64, f64) {
+    (
+        net.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs())),
+        net.iter().fold(f64::INFINITY, |m, q| m.min(q[2])),
+    )
+}
+
+/// The control points of a Bézier segment's parts before and after `t`: de Casteljau on its
+/// homogeneous points.
+fn split_net(points: &[[f64; 3]], t: f64) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let mut level = points.to_vec();
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    while let (Some(&f), Some(&l)) = (level.first(), level.last()) {
+        left.push(f);
+        right.push(l);
+        level = level
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some([
+                    (1.0 - t) * a[0] + t * b[0],
+                    (1.0 - t) * a[1] + t * b[1],
+                    (1.0 - t) * a[2] + t * b[2],
+                ]),
+                _ => None,
+            })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
+}
+
 /// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_parts`]),
 /// with the parts they box, polling once per box.
 fn segment_parts(
@@ -501,30 +709,7 @@ fn segment_parts(
 ) -> Result<Vec<TrimPart>> {
     let mut out = Vec::new();
     for pts in segments {
-        let size = pts.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
-        let wmin = pts.iter().fold(f64::INFINITY, |m, q| m.min(q[2]));
-        // the right part from t: de Casteljau at t on the homogeneous points
-        let cut = |p: &[[f64; 3]], t: f64| -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
-            let mut level = p.to_vec();
-            let (mut left, mut right) = (Vec::new(), Vec::new());
-            while let (Some(&f), Some(&l)) = (level.first(), level.last()) {
-                left.push(f);
-                right.push(l);
-                level = level
-                    .windows(2)
-                    .filter_map(|w| match w {
-                        [a, b] => Some([
-                            (1.0 - t) * a[0] + t * b[0],
-                            (1.0 - t) * a[1] + t * b[1],
-                            (1.0 - t) * a[2] + t * b[2],
-                        ]),
-                        _ => None,
-                    })
-                    .collect();
-            }
-            right.reverse();
-            (left, right)
-        };
+        let (size, wmin) = net_size(&pts);
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
             [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
@@ -539,27 +724,10 @@ fn segment_parts(
             let (part, next) = if i + 1 == parts {
                 (rest.clone(), Vec::new())
             } else {
-                cut(&rest, t)
+                split_net(&rest, t)
             };
             rest = next;
-            let pts: Vec<[f64; 2]> = part.iter().map(|q| [q[0] / q[2], q[1] / q[2]]).collect();
-            let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-            for q in &pts {
-                for (k, &v) in q.iter().enumerate() {
-                    if let (Some(l), Some(h)) = (lo.get_mut(k), hi.get_mut(k)) {
-                        *l = l.min(v);
-                        *h = h.max(v);
-                    }
-                }
-            }
-            // a quotient of coefficients within err: within err (1 + |x|) / (w - err)
-            let widen = err * (1.0 + size / wmin) / (wmin - err).max(f64::MIN_POSITIVE)
-                + gamma(2) * size / wmin;
-            out.push(TrimPart {
-                bounds: [lo[0] - widen, hi[0] + widen, lo[1] - widen, hi[1] + widen],
-                pts,
-                widen,
-            });
+            out.push(TrimPart::of(part, err, (size, wmin)));
         }
     }
     Ok(out)
@@ -573,13 +741,14 @@ pub(crate) fn trim_boxes(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Vec<[
         .map(|parts| parts.into_iter().map(|p| p.bounds).collect()))
 }
 
-/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them; for a depth
-/// query (`for_depth`) with certified boxes, polling as it goes.
+/// The parts of face `f`'s own UV trim curves, as [`trim_boxes`] boxes them; for a proof that a
+/// piece is off its face (`certified`) with certified boxes, `None` where a curve has none. Polls
+/// as it goes.
 fn trim_parts(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    for_depth: bool,
+    certified: bool,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<TrimPart>>> {
     let Some(fu) = b.face(f)?.faceuse else {
@@ -601,7 +770,7 @@ fn trim_parts(
                 }
             }
             let interval: Extent1d = c.natural_interval();
-            let bounds = if for_depth {
+            let bounds = if certified {
                 c.certified_bounding_box(k, &interval)?
             } else {
                 c.calculate_bounding_box(
@@ -626,7 +795,7 @@ fn trim_parts(
             out.push(TrimPart {
                 bounds,
                 pts: vec![[u0, v0], [u1, v0], [u1, v1], [u0, v1]],
-                widen: 0.0,
+                ..TrimPart::default()
             });
         }
     }
@@ -762,6 +931,7 @@ impl Prepared {
             Ok(())
         };
         let mut faces = Vec::new();
+        let binomials = Arc::new(Binomials::new());
         for &f in b.face_list() {
             poll()?;
             let face = b.face(f)?;
@@ -773,7 +943,8 @@ impl Prepared {
             let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
             let (pieces, slack) =
                 patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_parts(k, b, f, keep_patches, poll)?;
+            let trims = trim_parts(k, b, f, true, poll)?
+                .map(|parts| parts.into_iter().map(Arc::new).collect());
             let planar_box = if keep_patches {
                 None
             } else {
@@ -781,6 +952,8 @@ impl Prepared {
             };
             faces.push(FacePieces {
                 planar_box,
+                round: round_about(&surface, origin),
+                binomials: Arc::clone(&binomials),
                 face: f,
                 surface,
                 slack,
@@ -792,7 +965,20 @@ impl Prepared {
         if faces.is_empty() {
             return Err(SolidError::invalid_input(OP, "a body without faces"));
         }
-        Ok(Self { origin, faces })
+        let mut size = 0.0_f64;
+        for piece in faces.iter().flat_map(|f: &FacePieces| &f.pieces) {
+            let hull = piece.hull()?;
+            size = hull
+                .lo
+                .iter()
+                .chain(&hull.hi)
+                .fold(size, |m, x| m.max(2.0 * x.abs()));
+        }
+        Ok(Self {
+            origin,
+            size,
+            faces,
+        })
     }
 
     /// Body `b`'s faces' pieces about the centre of its own box: the preparation of one
@@ -811,28 +997,37 @@ impl Prepared {
 /// witness's, when there is one), the gap between their hulls' extents
 /// ([`Piece::extent_along`]), each rounded down. The axis steers which bound is tight, never
 /// whether either holds: any direction separates the hulls by at most their distance.
+///
+/// Where a cell lies on a cylinder, a cone or a sphere, the other's distance from that surface bounds
+/// the pair too ([`round_gap`]), however large the first cell is: the other one is then split.
 fn pair_lower(
-    a: &Piece,
-    b: &Piece,
+    (a, on_a): (&PlacedCell, Option<&Implicit>),
+    (b, on_b): (&PlacedCell, Option<&Implicit>),
+    slack: f64,
     axis: Option<[f64; 3]>,
-    fa: &FacePieces,
-    fb: &FacePieces,
-) -> Result<f64> {
-    let by_box =
-        boxes_apart(a.widened_box()?, b.widened_box()?).max(match (fa.planar_box, fb.planar_box) {
-            (Some(a), Some(b)) => boxes_apart(a, b),
-            _ => 0.0,
-        });
+) -> (f64, Split) {
+    let by_box = boxes_apart(a.bounds, b.bounds);
     // Along each piece's normal too: where two curved faces run beside each other (a pin in
     // its bore), the hulls' extents along it close in on the gap quadratically as the pieces
     // shrink, where the boxes, tilted against the surfaces, close in only linearly. Any
     // direction bounds the distance, so the normals need not be exact.
-    let by_normals = gap_along(a, b, chord_normal(a))?.max(gap_along(a, b, chord_normal(b))?);
-    let by_axis = match axis {
-        Some(u) => gap_along(a, b, u)?,
-        None => 0.0,
+    let by_normals =
+        gap_along(&a.hull, &b.hull, a.normal).max(gap_along(&a.hull, &b.hull, b.normal));
+    let by_axis = axis.map_or(0.0, |u| gap_along(&a.hull, &b.hull, u));
+    let by_hulls = by_box
+        .max(by_normals)
+        .max(by_axis)
+        .max(gap_between(&a.hull, &b.hull));
+    let from_a = round_gap(on_a, a, on_b, b);
+    let from_b = round_gap(on_b, b, on_a, a);
+    let split = if from_a.max(from_b) <= by_hulls {
+        Split::Larger
+    } else if from_a >= from_b {
+        Split::B
+    } else {
+        Split::A
     };
-    Ok(by_box.max(by_normals).max(by_axis))
+    ((by_hulls.max(from_a).max(from_b) - slack).max(0.0), split)
 }
 
 /// A direction near a piece's normal at its centre: the cross product of its chords across
@@ -853,18 +1048,28 @@ fn chord_normal(p: &Piece) -> [f64; 3] {
     ]
 }
 
-/// The gap between two pieces' hulls along the direction `u` (any length), rounded down:
+/// The gap between two hulls along the direction `u` (any length), rounded down:
 /// a lower bound of their distance; 0 for a direction not finite and nonzero.
-fn gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
-    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
+fn gap_along(a: &Hull, b: &Hull, u: [f64; 3]) -> f64 {
+    extents_apart(a.extent_along(u), b.extent_along(u), u)
+}
+
+/// The gap between two ranges of `x . u`, over the length of `u`, rounded down; 0 for a direction
+/// not finite and nonzero.
+fn extents_apart((a0, a1): (f64, f64), (b0, b1): (f64, f64), u: [f64; 3]) -> f64 {
+    let square = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    let len = if square >= SQUARES_ROUND_BY_SHARE {
+        square.sqrt() * (1.0 + gamma(4))
+    } else {
+        cad_geom::interval::norm3_upper(u)
+    };
     if !(len > 0.0 && len.is_finite()) {
-        return Ok(0.0);
+        return 0.0;
     }
-    let ((a0, a1), (b0, b1)) = (a.extent_along(u)?, b.extent_along(u)?);
     let gap = (b0 - a1).max(a0 - b1).max(0.0);
     // (the difference rounded down by gamma_1 of its terms, then over the length)
     let gap = (gap - gamma(1) * (a0.abs() + a1.abs() + b0.abs() + b1.abs())).max(0.0);
-    Ok(gap / len * (1.0 - gamma(2)))
+    gap / len * (1.0 - gamma(2))
 }
 
 /// The distance of two boxes, each its low and high corner, rounded down: the length of their
@@ -1059,164 +1264,359 @@ fn closest_on(
     Ok(p.map(|p| (p, uv)))
 }
 
+/// How often two faces' pairs were taken for a witness since one last came nearer.
+type Turns = BTreeMap<(usize, usize), u32>;
+
 /// The bracket between `a` and `b` (as [`Prepared`]), refined until `stop` says done or the
 /// pairs reach `limit`: `stop(lower, upper)`. Cancellation is checked on every iteration.
 fn bracket(
     k: &Kernel,
-    a: &mut Brep,
-    pa: &Prepared,
-    b: &mut Brep,
-    pb: &Prepared,
+    a: &mut Side<'_>,
+    b: &mut Side<'_>,
     seed: f64,
     limit: usize,
     projection: Projection,
     initial: Option<Contact>,
     stop: &dyn Fn(f64, f64) -> bool,
 ) -> Result<(f64, f64, Option<[Point3; 2]>, bool)> {
-    let mut heap = BinaryHeap::new();
-    let mut made = 0_usize;
-    for (ia, fa) in pa.faces.iter().enumerate() {
+    let (lower, best, done) = search(k, a, b, seed, limit, projection, initial, stop)?;
+    Ok((lower, best.upper, best.witness, done))
+}
+
+/// [`bracket`] with all that is known of the nearest points.
+fn search(
+    k: &Kernel,
+    a: &mut Side<'_>,
+    b: &mut Side<'_>,
+    seed: f64,
+    limit: usize,
+    projection: Projection,
+    initial: Option<Contact>,
+    stop: &dyn Fn(f64, f64) -> bool,
+) -> Result<(f64, Best, bool)> {
+    let mut best = Best {
+        upper: initial.map_or(f64::INFINITY, |gap| gap.upper),
+        witness: initial.and_then(|gap| gap.witness),
+        faces: None,
+        parted: false,
+    };
+    let (lower, done) = walk(k, a, b, seed, limit, projection, &mut best, stop)?;
+    // A gap that is reported is read from the witness: the search may stop well within its width.
+    if done && seed.is_infinite() && matches!(projection, Projection::ToPlanarTrim) {
+        come_to_rest(k, a, b, &mut best)?;
+    }
+    Ok((lower.min(best.upper), best, done))
+}
+
+/// The nearest pair of points a search has found, and the faces they are on.
+struct Best {
+    upper: f64,
+    witness: Option<[Point3; 2]>,
+    faces: Option<(usize, usize)>,
+    /// The two whole boundaries part along a witness's line, so neither body is in the other.
+    parted: bool,
+}
+
+/// How many pairs a reported gap's search takes a last witness from.
+const LAST_TURNS: usize = 16;
+
+/// The most rounds [`come_to_rest`] moves a witness.
+const ROUNDS_TO_REST: usize = 64;
+
+/// Move the nearest points on, each to the other face's nearest, until they come no nearer.
+fn come_to_rest(k: &Kernel, a: &mut Side<'_>, b: &mut Side<'_>, best: &mut Best) -> Result<()> {
+    let (Some((ia, ib)), Some([mut p, _])) = (best.faces, best.witness) else {
+        return Ok(());
+    };
+    let ((fa, _), (fb, _)) = (a.face(ia)?, b.face(ib)?);
+    let slack = a.slack(fa) + b.slack(fb);
+    for _ in 0..ROUNDS_TO_REST {
         k.check_cancelled(OP)?;
-        for (ib, fb) in pb.faces.iter().enumerate() {
-            for x in &fa.pieces {
-                for y in &fb.pieces {
-                    if made >= limit {
-                        return Ok((0.0, f64::INFINITY, None, false));
-                    }
-                    if made.trailing_zeros() >= 8 {
-                        k.check_cancelled(OP)?;
-                    }
-                    let lower = (pair_lower(x, y, None, fa, fb)? - fa.slack - fb.slack).max(0.0);
-                    heap.push(Pair {
-                        lower,
-                        a: (ia, x.clone()),
-                        b: (ib, y.clone()),
-                    });
-                    made += 1;
-                }
+        let to_b = closest_on(k, b.brep, fb, b.back(p), Projection::ToTrim)?;
+        let Some(q) = to_b.map(|(q, _)| b.forward(q)) else {
+            break;
+        };
+        let to_a = closest_on(k, a.brep, fa, a.back(q), Projection::ToTrim)?;
+        let Some(next) = to_a.map(|(p, _)| a.forward(p)) else {
+            break;
+        };
+        let upper = distance_up(next, q) + slack;
+        let gain = best.upper - upper;
+        if gain > 0.0 {
+            best.upper = upper;
+            best.witness = Some([next, q]);
+        }
+        if gain <= 1e-12 * upper.max(1.0) {
+            break;
+        }
+        p = next;
+    }
+    Ok(())
+}
+
+/// [`bracket`]'s search: the lower bound it reached, and whether `stop` was met.
+fn walk(
+    k: &Kernel,
+    a: &mut Side<'_>,
+    b: &mut Side<'_>,
+    seed: f64,
+    limit: usize,
+    projection: Projection,
+    best: &mut Best,
+    stop: &dyn Fn(f64, f64) -> bool,
+) -> Result<(f64, bool)> {
+    let solid_gap = matches!(projection, Projection::ToPlanarTrim);
+    // (a contact's tolerance is asked of every pair of pieces: its witness is part of the answer)
+    let (faces_a, faces_b) = if solid_gap {
+        (a.whole(), b.whole())
+    } else {
+        (a.pieces(k)?, b.pieces(k)?)
+    };
+    let axis_of = |witness: Option<[Point3; 2]>| {
+        witness.map(|[p, q]: [Point3; 2]| [q.x - p.x, q.y - p.y, q.z - p.z])
+    };
+    // The two whole boundaries along the line of a witness: where they part there, the pairs need
+    // no splitting (one plate over another, whatever holes they have).
+    let parted = |witness: Option<[Point3; 2]>| {
+        axis_of(witness).map_or(0.0, |u| {
+            extents_apart(reach_of(&faces_a, u), reach_of(&faces_b, u), u)
+        })
+    };
+    // Every pair of faces by their boxes: the least of their distances, and the pair whose
+    // middles are nearest for a first witness.
+    let mut least = f64::INFINITY;
+    let mut nearest: Option<(f64, usize, usize)> = None;
+    for (i, (_, sa, x)) in faces_a.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        for (j, (_, sb, y)) in faces_b.iter().enumerate() {
+            if j.trailing_zeros() == 8 {
+                k.check_cancelled(OP)?;
+            }
+            least = least.min((boxes_apart(x.bounds, y.bounds) - sa - sb).max(0.0));
+            let middles = middles_apart(x, y);
+            if nearest.is_none_or(|(d, ..)| middles < d) {
+                nearest = Some((middles, i, j));
             }
         }
     }
-    let (mut upper, mut witness) =
-        initial.map_or((f64::INFINITY, None), |gap| (gap.upper, gap.witness));
-    let solid_gap = matches!(projection, Projection::ToPlanarTrim);
+    if stop(least.min(best.upper), best.upper) {
+        return Ok((least.min(best.upper), true));
+    }
+    // (also where the bounds settle a contact before a pair is taken for its witness)
+    let first = nearest.and_then(|(_, i, j)| faces_a.get(i).zip(faces_b.get(j)));
+    if let (None, Some(((ia, _, x), (ib, _, y)))) = (best.witness, first) {
+        k.check_cancelled(OP)?;
+        let onto = if solid_gap {
+            Projection::ToTrim
+        } else {
+            projection
+        };
+        witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, onto)?;
+    }
+    let mut floor = 0.0_f64;
+    if solid_gap {
+        floor = parted(best.witness);
+        best.parted = floor > 0.0;
+        if stop(floor.max(least).min(best.upper), best.upper) {
+            return Ok((floor.max(least).min(best.upper), true));
+        }
+    }
+    // Pairs further apart than the answer can be are left out: `beyond` is the nearest of them.
+    let far = if solid_gap {
+        best.upper.min(seed)
+    } else {
+        f64::INFINITY
+    };
+    let mut beyond = f64::INFINITY;
+    let mut heap = BinaryHeap::new();
+    let mut made = 0_usize;
+    for (ia, sa, x) in &faces_a {
+        k.check_cancelled(OP)?;
+        let (_, on_a) = a.face(*ia)?;
+        for (ib, sb, y) in &faces_b {
+            let by_box = (boxes_apart(x.bounds, y.bounds) - sa - sb).max(0.0);
+            if by_box > far {
+                beyond = beyond.min(by_box);
+                continue;
+            }
+            if made >= limit {
+                return Ok((floor.min(best.upper), false));
+            }
+            if made.trailing_zeros() >= 8 {
+                k.check_cancelled(OP)?;
+            }
+            let (_, on_b) = b.face(*ib)?;
+            let (lower, split) = pair_lower((x, on_a), (y, on_b), sa + sb, None);
+            heap.push(Pair {
+                lower,
+                split,
+                a: (*ia, Rc::clone(x)),
+                b: (*ib, Rc::clone(y)),
+            });
+            made += 1;
+        }
+    }
+    let mut turns = Turns::new();
     // witnesses first from every face pair whose bound is within `seed`, nearest first (the
-    // pairs tie closely where two bodies lie along each other; each is visited once here)
-    let first_lower = heap.peek().map_or(0.0, |p| p.lower);
-    let mut first: Vec<&Pair> = heap.iter().filter(|p| p.lower <= seed).collect();
+    // pairs tie closely where two bodies lie along each other; each is visited once here). A gap
+    // that has its witness takes the next ones as the pairs come up.
+    let first_lower = heap
+        .peek()
+        .map_or(beyond, |p| p.lower.min(beyond))
+        .max(floor);
+    let mut first: Vec<&Pair> = if solid_gap && best.witness.is_some() {
+        Vec::new()
+    } else {
+        heap.iter().filter(|p| p.lower <= seed).collect()
+    };
     first.sort_by(|x, y| x.lower.total_cmp(&y.lower));
     for pair in first {
         k.check_cancelled(OP)?;
-        let (Some(fa), Some(fb)) = (pa.faces.get(pair.a.0), pb.faces.get(pair.b.0)) else {
-            return Err(SolidError::query(
-                OP,
-                QueryFailure::Defect {
-                    why: "a pair's face indices are those of the prepared faces it was made from, enumerated, so each is among them",
-                },
-            ));
-        };
-        if pair.lower < upper {
-            witness_from(
-                k,
-                (&mut *a, fa, &pair.a.1),
-                (&mut *b, fb, &pair.b.1),
-                &mut upper,
-                &mut witness,
-                projection,
-            )?;
+        let ((ia, x), (ib, y)) = (&pair.a, &pair.b);
+        if pair.lower < best.upper && (!solid_gap || due(&mut turns, (*ia, *ib), seed.is_finite()))
+        {
+            let before = best.upper;
+            witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, projection)?;
+            if gained(before, best.upper, first_lower) {
+                turns.remove(&(*ia, *ib));
+            }
         }
-        if solid_gap && stop(first_lower.min(upper), upper) {
-            return Ok((first_lower.min(upper), upper, witness, true));
+        if solid_gap && stop(first_lower.min(best.upper), best.upper) {
+            return Ok((first_lower.min(best.upper), true));
         }
-        if stop(0.0, upper) {
+        if stop(0.0, best.upper) {
             break;
         }
+    }
+    let mut measured = best.upper;
+    if solid_gap {
+        floor = floor.max(parted(best.witness));
+        best.parted = floor > 0.0;
     }
     loop {
         k.check_cancelled(OP)?;
         let Some(mut pair) = heap.pop() else {
-            // every piece proved off its face: no boundary is there to bound
-            return Ok((f64::INFINITY, upper, witness, true));
+            // every piece proved off its face, or further apart than asked
+            return Ok((beyond.min(best.upper), true));
         };
+        if solid_gap && best.upper < measured {
+            measured = best.upper;
+            floor = floor.max(parted(best.witness));
+            best.parted = floor > 0.0;
+        }
         // A witness found after this pair was queued can separate its hulls without
         // subdividing them. Requeue the tightened bound so the heap still exposes the
         // global minimum; never use one pair's bound as the whole boundary's bound.
-        let (Some(fa), Some(fb)) = (pa.faces.get(pair.a.0), pb.faces.get(pair.b.0)) else {
-            return Err(SolidError::invalid_input(
-                OP,
-                "a contact pair without its prepared faces",
-            ));
-        };
-        let axis = witness.map(|[p, q]: [Point3; 2]| [q.x - p.x, q.y - p.y, q.z - p.z]);
-        let tightened =
-            (pair_lower(&pair.a.1, &pair.b.1, axis, fa, fb)? - fa.slack - fb.slack).max(pair.lower);
+        let slack = a.slack(a.face(pair.a.0)?.0) + b.slack(b.face(pair.b.0)?.0);
+        let tightened = axis_of(best.witness)
+            .map_or(0.0, |u| {
+                gap_along(&pair.a.1.hull, &pair.b.1.hull, u) - slack
+            })
+            .max(pair.lower);
         if tightened > pair.lower {
             pair.lower = tightened;
             heap.push(pair);
             continue;
         }
-        let lower = pair.lower.min(upper);
-        if stop(lower, upper) {
-            return Ok((lower, upper, witness, true));
+        let lower = pair.lower.max(floor).min(beyond).min(best.upper);
+        if stop(lower, best.upper) {
+            if solid_gap && seed.is_infinite() {
+                // The nearest points of a gap that is reported: the pairs that could still be
+                // nearer than the witness, least bound first, each have a turn.
+                let mut next = Some(pair);
+                for _ in 0..LAST_TURNS {
+                    let Some(pair) = next.filter(|p| p.lower < best.upper) else {
+                        break;
+                    };
+                    k.check_cancelled(OP)?;
+                    let ((ia, x), (ib, y)) = (&pair.a, &pair.b);
+                    witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, projection)?;
+                    next = heap.pop();
+                }
+            }
+            return Ok((lower.min(best.upper), true));
         }
-        if made >= limit {
-            return Ok((lower, upper, witness, false));
+        if made >= limit || (solid_gap && a.placed.saturating_add(b.placed) >= MAX_GAP_CELLS) {
+            return Ok((lower, false));
         }
         let (ia, x) = &pair.a;
         let (ib, y) = &pair.b;
-        let (Some(fa), Some(fb)) = (pa.faces.get(*ia), pb.faces.get(*ib)) else {
-            return Err(SolidError::query(
-                OP,
-                QueryFailure::Defect {
-                    why: "a pair's face indices are those of the prepared faces it was made from, enumerated, so each is among them",
-                },
-            ));
-        };
         // a witness from the pair's centres (none can be nearer than the pair's bound, so a
         // pair past the witness so far is skipped)
-        if pair.lower < upper {
-            witness_from(
-                k,
-                (&mut *a, fa, x),
-                (&mut *b, fb, y),
-                &mut upper,
-                &mut witness,
-                projection,
-            )?;
-            if solid_gap && stop(pair.lower.min(upper), upper) {
-                return Ok((pair.lower.min(upper), upper, witness, true));
+        if pair.lower < best.upper && (!solid_gap || due(&mut turns, (*ia, *ib), seed.is_finite()))
+        {
+            let before = best.upper;
+            witness_from(k, (&mut *a, *ia, x), (&mut *b, *ib, y), best, projection)?;
+            if gained(before, best.upper, lower) {
+                turns.remove(&(*ia, *ib));
+            }
+            let lower = lower.min(best.upper);
+            if solid_gap && stop(lower, best.upper) {
+                return Ok((lower, true));
             }
         }
-        // split the larger piece
-        let size = |p: &Piece| -> Result<f64> {
-            let (l, h) = p.widened_box()?;
-            Ok((0..3)
-                .map(|i| h.get(i).copied().unwrap_or(0.0) - l.get(i).copied().unwrap_or(0.0))
-                .fold(0.0_f64, f64::max))
+        // Split the larger piece, or the one whose size holds the bound down, unless that one is
+        // much the smaller already: the other's surface may go on past its face toward it.
+        let (sx, sy) = (x.size(), y.size());
+        let split_a = match pair.split {
+            Split::A => 8.0 * sx >= sy,
+            Split::B => 8.0 * sy < sx,
+            Split::Larger => sx >= sy,
         };
-        let split_a = size(x)? >= size(y)?;
-        let (from, keep) = if split_a { (x, y) } else { (y, x) };
+        let parts = if split_a {
+            a.split(k, *ia, x)?
+        } else {
+            b.split(k, *ib, y)?
+        };
         // the witness's direction, for the hulls' extents along it
-        let axis = witness.map(|[p, q]| [q.x - p.x, q.y - p.y, q.z - p.z]);
-        for q in from.quarters()? {
-            let (fp, brep) = if split_a {
-                (fa, &mut *a)
+        let axis = axis_of(best.witness);
+        let ((_, on_a), (_, on_b)) = (a.face(*ia)?, b.face(*ib)?);
+        for q in parts {
+            let (qa, qb) = if split_a {
+                (q, Rc::clone(y))
             } else {
-                (fb, &mut *b)
+                (Rc::clone(x), q)
             };
-            if piece_on_face(k, brep, fp, &q)? == Some(false) {
-                continue;
-            }
-            let (qa, qb) = if split_a { (&q, keep) } else { (keep, &q) };
-            let lower = (pair_lower(qa, qb, axis, fa, fb)? - fa.slack - fb.slack).max(pair.lower);
+            let (lower, split) = pair_lower((&qa, on_a), (&qb, on_b), slack, axis);
             heap.push(Pair {
-                lower,
-                a: (*ia, qa.clone()),
-                b: (*ib, qb.clone()),
+                lower: lower.max(pair.lower),
+                split,
+                a: (*ia, qa),
+                b: (*ib, qb),
             });
             made += 1;
         }
     }
+}
+
+/// How far apart the middles of two cells' boxes are: which pair a first witness is taken from.
+fn middles_apart(x: &PlacedCell, y: &PlacedCell) -> f64 {
+    let ((xl, xh), (yl, yh)) = (x.bounds, y.bounds);
+    xl.iter()
+        .zip(&xh)
+        .zip(yl.iter().zip(&yh))
+        .map(|((a, b), (c, d))| {
+            let gap = 0.5 * ((a + b) - (c + d));
+            gap * gap
+        })
+        .sum()
+}
+
+/// Whether a witness that brought the upper bound from `before` to `upper` closed a sixty-fourth of
+/// what was open. All round a rim each pair comes nearer by its rounding.
+fn gained(before: f64, upper: f64, lower: f64) -> bool {
+    let gain = before - upper;
+    gain > 0.0 && (gain.is_infinite() || gain > (before - lower) / 64.0)
+}
+
+/// Whether to take a witness from these two faces again. Most pairs of two faces lead to the same
+/// nearest points, so of a face pair's turns only the first, second, fourth and so on are taken. A
+/// search for a contact (`near`) needs a witness only where the two meet: it lets a face pair be
+/// split a few times first, which parts most of them.
+fn due(turns: &mut Turns, faces: (usize, usize), near: bool) -> bool {
+    let turn = turns.entry(faces).or_insert(0);
+    *turn = turn.saturating_add(1);
+    turn.is_power_of_two() && (*turn >= 8 || !near)
 }
 
 /// A witness from a pair's centres, each moved to the other's surface's closest point and
@@ -1224,37 +1624,57 @@ fn bracket(
 /// nearer than `upper`.
 fn witness_from(
     k: &Kernel,
-    (a, fa, x): (&mut Brep, &FacePieces, &Piece),
-    (b, fb, y): (&mut Brep, &FacePieces, &Piece),
-    upper: &mut f64,
-    witness: &mut Option<[Point3; 2]>,
+    (a, ia, x): (&mut Side<'_>, usize, &PlacedCell),
+    (b, ib, y): (&mut Side<'_>, usize, &PlacedCell),
+    best: &mut Best,
     projection: Projection,
 ) -> Result<()> {
+    let ((fa, _), (fb, _)) = (a.face(ia)?, b.face(ib)?);
+    let (Some(x), Some(y)) = (x.cell.piece(), y.cell.piece()) else {
+        return Ok(());
+    };
+    let slack = a.slack(fa) + b.slack(fb);
     let (_, ua) = x.centre();
     let (_, ub) = y.centre();
     let seed_projection = match projection {
         Projection::Interior => Projection::AtTrim,
         other => other,
     };
-    let mut pa_pt = on_face(k, a, fa, Point2::new(ua[0], ua[1]), seed_projection)?;
-    let mut pb_pt = on_face(k, b, fb, Point2::new(ub[0], ub[1]), seed_projection)?;
+    let mut pa_pt = on_face(k, a.brep, fa, Point2::new(ua[0], ua[1]), seed_projection)?;
+    let mut pb_pt = on_face(k, b.brep, fb, Point2::new(ub[0], ub[1]), seed_projection)?;
+    if pa_pt.is_none() && pb_pt.is_none() && matches!(projection, Projection::ToTrim) {
+        pa_pt = nearest_trim_point(k, a.brep, fa, Point2::new(ua[0], ua[1]))?;
+        pb_pt = nearest_trim_point(k, b.brep, fb, Point2::new(ub[0], ub[1]))?;
+    }
+    // (each point in its body's own frame, the distance where the two stand)
+    let mut last = f64::INFINITY;
     for _ in 0..PROJECTIONS {
         if let Some(p) = pa_pt {
-            if let Some((q, _)) = closest_on(k, b, fb, p, projection)? {
+            let from = b.back(a.forward(p));
+            if let Some((q, _)) = closest_on(k, b.brep, fb, from, projection)? {
                 pb_pt = Some(q);
             }
         }
         if let Some(q) = pb_pt {
-            if let Some((p, _)) = closest_on(k, a, fa, q, projection)? {
+            let from = a.back(b.forward(q));
+            if let Some((p, _)) = closest_on(k, a.brep, fa, from, projection)? {
                 pa_pt = Some(p);
             }
         }
         if let (Some(p), Some(q)) = (pa_pt, pb_pt) {
-            let d = distance_up(p, q) + fa.slack + fb.slack;
-            if d < *upper {
-                *upper = d;
-                *witness = Some([p, q]);
+            let (p, q) = (a.forward(p), b.forward(q));
+            let d = distance_up(p, q) + slack;
+            if d < best.upper {
+                best.upper = d;
+                best.witness = Some([p, q]);
+                best.faces = Some((ia, ib));
             }
+            // (two faces' nearest points are found in a round or two; a gap's best is moved on
+            // to its rest at the end)
+            if matches!(projection, Projection::ToPlanarTrim) && d > last * (1.0 - 1.0 / 64.0) {
+                break;
+            }
+            last = d;
         }
     }
     Ok(())
@@ -1289,20 +1709,23 @@ enum Containment {
 /// (every lump boundary and every cavity wall) has a point proved more than twice the
 /// classification's tolerance from `outer`'s boundary
 /// ([`crate::query::distance_bound::face_distance_lower_bound`] over `outer`'s faces) and
-/// classified outside `outer`. An unclassified shell leaves containment undecided.
+/// classified outside `outer`. An unclassified shell leaves containment undecided. `apart` is a
+/// proved distance between the two boundaries: past the tolerance it stands for that of each point.
 fn point_in(
     k: &Kernel,
-    inner: &mut Brep,
-    p_inner: &Prepared,
-    outer: &Brep,
+    inner: &mut Side<'_>,
+    outer: &Side<'_>,
     projection: Projection,
+    apart: f64,
 ) -> Result<Containment> {
     use crate::query::distance_bound::face_distance_lower_bound;
-    let tol = brep_zone_tol_3d(k, outer, SmallTopoType::NormalSize);
+    let p_inner = inner.prep;
+    let solid: &Brep = outer.brep;
+    let tol = brep_zone_tol_3d(k, solid, SmallTopoType::NormalSize);
     let clear = 2.0 * tol;
     let mut shells: BTreeMap<(Option<u32>, Option<u32>), Vec<usize>> = BTreeMap::new();
     for (idx, fp) in p_inner.faces.iter().enumerate() {
-        let Some(key) = face_shell_key(inner, fp.face)? else {
+        let Some(key) = face_shell_key(inner.brep, fp.face)? else {
             return Ok(Containment::Undecided);
         };
         shells.entry(key).or_default().push(idx);
@@ -1310,7 +1733,7 @@ fn point_in(
     if shells.is_empty() {
         return Ok(Containment::Undecided);
     }
-    let mut classifier = BrepClassifier::of_brep(outer);
+    let mut classifier = BrepClassifier::of_brep(solid);
     for face_indices in shells.into_values() {
         let mut shell_outside = false;
         'shell: for idx in face_indices {
@@ -1320,14 +1743,19 @@ fn point_in(
             for piece in &fp.pieces {
                 k.check_cancelled(OP)?;
                 let (_, uv) = piece.centre();
-                let Some(p) = on_face(k, inner, fp, Point2::new(uv[0], uv[1]), projection)? else {
+                let Some(p) = on_face(k, inner.brep, fp, Point2::new(uv[0], uv[1]), projection)?
+                else {
                     continue;
                 };
+                let placed = inner.forward(p);
+                let p = outer.back(placed);
                 let mut far = true;
-                for &g in outer.face_list() {
-                    if face_distance_lower_bound(k, outer, g, p, clear)? <= clear {
-                        far = false;
-                        break;
+                if apart <= clear {
+                    for &g in solid.face_list() {
+                        if face_distance_lower_bound(k, solid, g, p, clear)? <= clear {
+                            far = false;
+                            break;
+                        }
                     }
                 }
                 if !far {
@@ -1339,8 +1767,14 @@ fn point_in(
                         shell_outside = true;
                         break 'shell;
                     }
-                    Some(true) => return Ok(Containment::Inside(p)),
-                    None => return Ok(Containment::Undecided),
+                    Some(true) => return Ok(Containment::Inside(placed)),
+                    // A touch test leaves the pair undecided there, and callers choose by that
+                    // ([`meets_prepared`]). For a gap another point of the shell tells as well: this
+                    // one's ray may graze an edge.
+                    None if matches!(projection, Projection::AtTrim) => {
+                        return Ok(Containment::Undecided);
+                    }
+                    None => {}
                 }
             }
         }
@@ -1349,6 +1783,49 @@ fn point_in(
         }
     }
     Ok(Containment::Outside)
+}
+
+/// The most points [`point_well_inside`] tries.
+const POINTS_INSIDE: usize = 256;
+
+/// A point of `inner`'s boundary in `outer`'s material and more than twice the classification's
+/// tolerance from its boundary, from the middles of its pieces; `None` where none of them is.
+fn point_well_inside(k: &Kernel, inner: &mut Side<'_>, outer: &Side<'_>) -> Result<Option<Point3>> {
+    use crate::query::distance_bound::face_distance_lower_bound;
+    let solid: &Brep = outer.brep;
+    let tol = brep_zone_tol_3d(k, solid, SmallTopoType::NormalSize);
+    let clear = 2.0 * tol;
+    let prep = inner.prep;
+    let mut classifier = BrepClassifier::of_brep(solid);
+    let pieces = prep
+        .faces
+        .iter()
+        .flat_map(|fp| fp.pieces.iter().map(move |piece| (fp, piece)));
+    for (fp, piece) in pieces.take(POINTS_INSIDE) {
+        k.check_cancelled(OP)?;
+        let (_, [u, v]) = piece.centre();
+        let uv = Point2::new(u, v);
+        let Some(p) = on_face(k, inner.brep, fp, uv, Projection::ToTrim)? else {
+            continue;
+        };
+        let placed = inner.forward(p);
+        let p = outer.back(placed);
+        let class = classifier.point_3d_classify(k, p, tol, true);
+        if classified_material(classifier.brep(), class)? != Some(true) {
+            continue;
+        }
+        let mut far = true;
+        for &g in solid.face_list() {
+            if face_distance_lower_bound(k, solid, g, p, clear)? <= clear {
+                far = false;
+                break;
+            }
+        }
+        if far {
+            return Ok(Some(placed));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a point of this classification is in the material of `b`; `None` on its boundary and
@@ -1385,6 +1862,35 @@ pub fn meets_prepared(
     b: &mut Brep,
     tol: f64,
 ) -> Result<Contact> {
+    meets_limited(k, a, pa, b, tol, None)
+}
+
+/// [`meets`] that splits at most `splits` pairs of pieces past the first ones, for a caller
+/// with another way to answer: [`Verdict::Undecided`] where that is not enough.
+///
+/// # Errors
+///
+/// Those of [`meets`].
+pub fn meets_within(
+    k: &Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+    tol: f64,
+    splits: usize,
+) -> Result<Contact> {
+    let origin = common_origin(k, a, b)?;
+    let pa = Prepared::new(k, a, origin)?;
+    meets_limited(k, a, &pa, b, tol, Some(splits))
+}
+
+fn meets_limited(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    tol: f64,
+    splits: Option<usize>,
+) -> Result<Contact> {
     if !(tol.is_finite() && tol > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -1395,13 +1901,19 @@ pub fn meets_prepared(
     let stop = |lower: f64, upper: f64| upper <= tol || lower > tol;
     // A radial gap costs far less to prove than the pairs of a close fit: try it as soon as
     // the first pairs leave the answer open, and walk the rest only where it proves nothing.
-    let walk = |a: &mut Brep, b: &mut Brep, limit: usize| {
+    let pieces = |p: &Prepared| p.faces.iter().map(|f| f.pieces.len()).sum::<usize>();
+    let first_limit = splits.map_or(FIRST_CONTACT_PAIRS, |more| {
+        pieces(pa)
+            .saturating_mul(pieces(&pb))
+            .saturating_add(more)
+            .min(MAX_CONTACT_PAIRS)
+    });
+    let mut sides = (Side::still(k, a, pa)?, Side::still(k, b, &pb)?);
+    let walk = |sides: &mut (Side<'_>, Side<'_>), limit: usize| {
         bracket(
             k,
-            a,
-            pa,
-            b,
-            &pb,
+            &mut sides.0,
+            &mut sides.1,
             tol,
             limit,
             Projection::AtTrim,
@@ -1409,16 +1921,20 @@ pub fn meets_prepared(
             &stop,
         )
     };
-    let mut first = walk(a, b, FIRST_CONTACT_PAIRS)?;
-    if !first.3 {
-        let gap = usable_radial_gap(radial_clearance(k, a, pa, b, &pb, tol), first.1)?;
+    let mut first = walk(&mut sides, first_limit)?;
+    // (a caller with a limit of its own has another way to answer)
+    if !first.3 && splits.is_none() {
+        let gap = usable_radial_gap(
+            radial_clearance(k, sides.0.brep, pa, sides.1.brep, &pb, tol),
+            first.1,
+        )?;
         // A walk that ends leaves the pair undecided where a point of one body can't be placed in
         // or out of the other, and callers choose by that: a Join puts a loose piece with the
         // first body it may meet (#35653). So the gap answers early only where the walk would
         // say the same.
-        let early = gap.is_some() && met_by_containment(k, a, pa, b, &pb)? == Verdict::No;
+        let early = gap.is_some() && met_by_containment(k, &mut sides)? == Verdict::No;
         if !early {
-            first = walk(a, b, CONTACT_PAIRS_BEFORE_GAP)?;
+            first = walk(&mut sides, CONTACT_PAIRS_BEFORE_GAP)?;
         }
         if let Some(gap) = gap.filter(|&gap| !first.3 && gap <= first.1) {
             return Ok(Contact {
@@ -1429,7 +1945,7 @@ pub fn meets_prepared(
             });
         }
         if !first.3 {
-            first = walk(a, b, MAX_CONTACT_PAIRS)?;
+            first = walk(&mut sides, MAX_CONTACT_PAIRS)?;
         }
     }
     let (lower, upper, witness, done) = first;
@@ -1439,7 +1955,7 @@ pub fn meets_prepared(
         Verdict::Undecided
     } else {
         // the boundaries are more than tol apart: they meet only if one encloses the other
-        met_by_containment(k, a, pa, b, &pb)?
+        met_by_containment(k, &mut sides)?
     };
     Ok(Contact {
         verdict,
@@ -1451,17 +1967,11 @@ pub fn meets_prepared(
 
 /// Whether one of two bodies whose boundaries are apart lies in the other: `Yes` where one does,
 /// `No` where both are outside, `Undecided` where a point can't be placed.
-fn met_by_containment(
-    k: &Kernel,
-    a: &mut Brep,
-    pa: &Prepared,
-    b: &mut Brep,
-    pb: &Prepared,
-) -> Result<Verdict> {
+fn met_by_containment(k: &Kernel, (a, b): &mut (Side<'_>, Side<'_>)) -> Result<Verdict> {
     Ok(
         match (
-            point_in(k, b, pb, a, Projection::AtTrim)?,
-            point_in(k, a, pa, b, Projection::AtTrim)?,
+            point_in(k, b, a, Projection::AtTrim, 0.0)?,
+            point_in(k, a, b, Projection::AtTrim, 0.0)?,
         ) {
             (Containment::Inside(_), _) | (_, Containment::Inside(_)) => Verdict::Yes,
             (Containment::Outside, Containment::Outside) => Verdict::No,
@@ -1498,10 +2008,8 @@ pub fn faces_clear_of(
     let pb = Prepared::new(k, b, origin)?;
     let (lower, ..) = bracket(
         k,
-        a,
-        &pa,
-        b,
-        &pb,
+        &mut Side::still(k, a, &pa)?,
+        &mut Side::still(k, b, &pb)?,
         gap,
         CONTACT_PAIRS_BEFORE_GAP,
         Projection::AtTrim,
@@ -1547,10 +2055,8 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
         |lower: f64, upper: f64| upper.is_finite() && upper - lower <= width * upper.max(1.0);
     let (lower, upper, witness, done) = bracket(
         k,
-        a,
-        &pa,
-        b,
-        &pb,
+        &mut Side::still(k, a, &pa)?,
+        &mut Side::still(k, b, &pb)?,
         f64::INFINITY,
         MAX_PAIRS,
         Projection::AtTrim,
@@ -1630,14 +2136,7 @@ fn solid_gap_unlocked(
         .flat_map(Point3::to_array)
         .map(f64::abs)
         .fold(1.0, f64::max);
-    // At the inclusive cutoff include the error allowance of distance_up. The
-    // coordinate sum and the distance each contribute at most six times scale,
-    // multiplied by gamma(5). Gamma(64) covers those terms and their rounding.
-    let limit = if cutoff.is_finite() {
-        round_up(cutoff + (gamma(64) * scale).min(width * 0.125))
-    } else {
-        cutoff
-    };
+    let limit = placement.witness_limit(scale);
     let origin = box_pair_origin(a_box, b_box);
     let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
@@ -1659,24 +2158,78 @@ fn solid_gap_unlocked(
             ..analytic
         });
     }
+    let (mut a, mut b) = (Side::still(k, a, &pa)?, Side::still(k, b, &pb)?);
+    let pairs = [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_GAP_PAIRS];
+    settle_gap(k, &mut a, &mut b, placement, limit, analytic, pairs)
+}
+
+/// The search for the gap of two bodies, from the bracket `known`, to what `placement` asks for.
+/// `limit` is its cutoff with the witness's rounding, `pairs` the most pairs made before a look for
+/// an overlap and in all.
+fn settle_gap<'s>(
+    k: &Kernel,
+    a: &mut Side<'s>,
+    b: &mut Side<'s>,
+    placement: &GapPlacement,
+    limit: f64,
+    known: Contact,
+    pairs: [usize; 2],
+) -> Result<Contact> {
+    let beyond = |lower| placement.world_lower(lower) > placement.world_cutoff;
+    let floor = known.lower;
+    let steps = Cell::new(0_usize);
     let stop = |lower: f64, upper: f64| {
+        steps.set(steps.get().saturating_add(1));
         let lower = lower.max(floor);
-        beyond(lower) || (upper <= limit && placement.precise(placement.world_bounds(lower, upper)))
+        beyond(lower)
+            || (upper <= limit
+                && placement.settled(placement.world_bounds(lower, upper), steps.get()))
     };
-    let (lower, upper, witness, done) = bracket(
-        k,
-        a,
-        &pa,
-        b,
-        &pb,
-        limit,
-        MAX_PAIRS,
-        Projection::ToPlanarTrim,
-        Some(analytic),
-        &stop,
-    )?;
+    let search = |a: &mut Side<'_>, b: &mut Side<'_>, pairs, from| {
+        search(
+            k,
+            a,
+            b,
+            limit,
+            pairs,
+            Projection::ToPlanarTrim,
+            Some(from),
+            &stop,
+        )
+    };
+    let [first, most] = pairs;
+    let (mut lower, mut best, mut done) = search(a, b, first, known)?;
+    if !done && most <= first {
+        return Ok(Contact {
+            verdict: Verdict::Undecided,
+            lower: lower.max(floor),
+            upper: best.upper,
+            witness: best.witness,
+        });
+    }
+    if !done && floor == 0.0 {
+        // Two boundaries that cross at a grazing rim can keep a witness just off zero for as long
+        // as the search runs. A point of one body well inside the other shows the overlap.
+        let inside = match point_well_inside(k, a, b)? {
+            Some(p) => Some(p),
+            None => point_well_inside(k, b, a)?,
+        };
+        if let Some(p) = inside {
+            return Ok(solid_overlap(p));
+        }
+    }
+    if !done {
+        let from = Contact {
+            verdict: Verdict::Undecided,
+            lower,
+            upper: best.upper,
+            witness: best.witness,
+        };
+        (lower, best, done) = search(a, b, most, from)?;
+    }
+    let (upper, witness) = (best.upper, best.witness);
     let lower = lower.max(floor);
-    if floor == 0.0 && lower > 0.0 {
+    if floor == 0.0 && lower > 0.0 && !best.parted {
         // The solids may contain one another, but zero and the boundary
         // witness already bound the gap tightly enough in this case.
         if upper <= limit && placement.precise(placement.world_bounds(0.0, upper)) {
@@ -1687,11 +2240,11 @@ fn solid_gap_unlocked(
                 witness,
             });
         }
-        let ab = point_in(k, a, &pa, b, Projection::ToTrim)?;
+        let ab = point_in(k, a, b, Projection::ToTrim, lower)?;
         if let Containment::Inside(p) = ab {
             return Ok(solid_overlap(p));
         }
-        let ba = point_in(k, b, &pb, a, Projection::ToTrim)?;
+        let ba = point_in(k, b, a, Projection::ToTrim, lower)?;
         if let Containment::Inside(p) = ba {
             return Ok(solid_overlap(p));
         }
@@ -1717,6 +2270,105 @@ fn solid_gap_unlocked(
         upper,
         witness,
     })
+}
+
+/// A body made ready for gap searches at many placements ([`placed_gap`]): its faces' pieces in its
+/// own frame, and the cells they were split into, kept from one search to the next. They depend on
+/// the body alone. Moving the body and making them again took most of a joint sweep's time.
+pub struct GapBody {
+    brep: Brep,
+    prep: Prepared,
+    cells: Vec<Option<Arc<FaceCell>>>,
+    /// How many cells were split off since `cells` was made.
+    kept: usize,
+}
+
+/// The most cells a [`GapBody`] keeps from one search to the next.
+const MAX_KEPT_CELLS: usize = 1 << 16;
+
+impl GapBody {
+    /// `brep` made ready.
+    ///
+    /// # Errors
+    /// `InvalidInput` for a body without faces; those of its faces' boxes and pieces.
+    pub fn new(k: &Kernel, mut brep: Brep) -> Result<Self> {
+        // (the box that culls rays during containment must come from the solid too)
+        brep.set_locked_bounding_box(None);
+        let _exact = NetScope::exact(k);
+        let ray = brep_ray_box(k, &brep)?;
+        let origin = box_pair_origin((ray.min(), ray.max()), (ray.min(), ray.max()));
+        let prep = Prepared::prepare(k, &brep, origin, false, Some(SOLID_GAP))?;
+        let cells = cells_of(k, &mut brep, &prep)?;
+        Ok(Self {
+            brep,
+            prep,
+            cells,
+            kept: 0,
+        })
+    }
+
+    fn side(&mut self, frame: Matrix, common: Point3) -> Side<'_> {
+        let stand = Stand::new(frame, &self.prep, common);
+        Side::new(&mut self.brep, &self.prep, &self.cells, Some(stand))
+    }
+
+    /// Keep the cells a search made, `new` of them, for the next one; past [`MAX_KEPT_CELLS`] let them
+    /// all go, so a search that made very many holds their memory only while it runs.
+    fn keep(&mut self, k: &Kernel, new: usize) -> Result<()> {
+        self.kept = self.kept.saturating_add(new);
+        if self.kept > MAX_KEPT_CELLS {
+            self.cells = cells_of(k, &mut self.brep, &self.prep)?;
+            self.kept = 0;
+        }
+        Ok(())
+    }
+}
+
+/// [`solid_gap`] of two bodies kept in their own frames, where `placement` puts them, by the pair
+/// search alone: for an answer to the width it settles for. For one that goes for the last digit
+/// first, only what the two boundaries' extents along the line of a first witness give, which is all
+/// of it for one plate over another; [`solid_gap`] has the closed forms for the others. `None` for a
+/// placement that is not rigid.
+///
+/// # Errors
+/// Failures classifying or measuring the faces.
+pub fn placed_gap(
+    k: &Kernel,
+    a: &mut GapBody,
+    b: &mut GapBody,
+    placement: &GapPlacement,
+) -> Result<Option<Contact>> {
+    k.check_cancelled(SOLID_GAP)?;
+    let [frame_a, frame_b] = placement.frames();
+    if !placement.can_measure() || out_of_true(&frame_a).max(out_of_true(&frame_b)) > 1e-9 {
+        return Ok(None);
+    }
+    let _exact = NetScope::exact(k);
+    let at = |frame: Matrix, p: Point3| Transform { m: frame }.transform_point(p);
+    let (pa, pb) = (at(frame_a, a.prep.origin), at(frame_b, b.prep.origin));
+    let common = pa + (pb - pa) * 0.5;
+    let scale = [(pa, a.prep.size), (pb, b.prep.size)]
+        .into_iter()
+        .flat_map(|(p, size)| p.to_array().map(|x| x.abs() + size))
+        .fold(1.0, f64::max);
+    let limit = placement.witness_limit(scale);
+    let (mut side_a, mut side_b) = (a.side(frame_a, common), b.side(frame_b, common));
+    let known = Contact {
+        verdict: Verdict::Undecided,
+        lower: 0.0,
+        upper: f64::INFINITY,
+        witness: None,
+    };
+    let pairs = if placement.settles_at_once() {
+        [PAIRS_BEFORE_A_LOOK_INSIDE, MAX_GAP_PAIRS]
+    } else {
+        [0, 0]
+    };
+    let gap = settle_gap(k, &mut side_a, &mut side_b, placement, limit, known, pairs);
+    let new = (side_a.new_cells, side_b.new_cells);
+    a.keep(k, new.0)?;
+    b.keep(k, new.1)?;
+    gap.map(Some)
 }
 
 fn gap_apart(lower: f64) -> Contact {
@@ -2031,9 +2683,15 @@ fn planar_separation(
             normals.push(n);
         }
     }
+    // (the trims' boxes once: a gear's hundreds of faces have as many normals)
+    let (Some(da), Some(db)) = (trim_domains(k, a, pa)?, trim_domains(k, b, pb)?) else {
+        return Ok(None);
+    };
     let mut best: Option<(f64, Vec3)> = None;
     for n in normals {
-        if let Some((gap, along)) = separation_along(k, a, pa, b, pb, n)? {
+        k.check_cancelled(SOLID_GAP)?;
+        let ranges = domains_extent_along(pa, &da, n).zip(domains_extent_along(pb, &db, n));
+        if let Some((gap, along)) = ranges.and_then(|(ra, rb)| parted_along(ra, rb, n)) {
             if best.is_none_or(|(most, _)| gap > most) {
                 best = Some((gap, along));
             }
@@ -2052,20 +2710,20 @@ fn separation_along(
     pb: &Prepared,
     n: Vec3,
 ) -> Result<Option<(f64, Vec3)>> {
+    let ranges = depth_extent_along(k, a, pa, n)?.zip(depth_extent_along(k, b, pb, n)?);
+    Ok(ranges.and_then(|(ra, rb)| parted_along(ra, rb, n)))
+}
+
+/// How far apart two ranges of `x . n` are over the length of `n`, as [`separation_along`] gives it.
+fn parted_along((a0, a1): (f64, f64), (b0, b1): (f64, f64), n: Vec3) -> Option<(f64, Vec3)> {
     let len = cad_geom::interval::norm3_upper(n.to_array());
     if !(len > 0.0 && len.is_finite()) {
-        return Ok(None);
+        return None;
     }
-    let (Some((a0, a1)), Some((b0, b1))) = (
-        depth_extent_along(k, a, pa, n)?,
-        depth_extent_along(k, b, pb, n)?,
-    ) else {
-        return Ok(None);
-    };
     let ab = Interval::point(b0).sub(Interval::point(a1)).lo;
     let ba = Interval::point(a0).sub(Interval::point(b1)).lo;
     let gap = round_down(ab.max(ba) / len);
-    Ok(Some((gap, if ab >= ba { n } else { -n })))
+    Some((gap, if ab >= ba { n } else { -n }))
 }
 
 /// The bracket of the gap between two solids with plane faces only from the corners that face
@@ -2988,43 +3646,66 @@ fn plane_trim_projection(plane: &Plane, uv: &Extent2d, origin: Point3, n: Vec3) 
         .add(project(at.y_axis(), Point3::ZERO).mul(v))
 }
 
+/// The certified UV box of each face's trimming loops, for a body with plane faces only; `None`
+/// where a face is not a plane or has no trims to box.
+fn trim_domains(k: &Kernel, body: &mut Brep, prep: &Prepared) -> Result<Option<Vec<Extent2d>>> {
+    use crate::topology::face::p1::certified_uv_trim_domain;
+    use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
+
+    let mut domains = Vec::new();
+    for face in &prep.faces {
+        k.check_cancelled("query::contact::penetration")?;
+        if !matches!(face.surface.kind(), SurfaceKind::Plane(_)) {
+            return Ok(None);
+        }
+        if !face_uv_curves_present(body, face.face)? {
+            if let Err(error) = create_uv_trim_curves(k, body, face.face) {
+                if error.is_cancelled() {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+        }
+        let Some(uv) = certified_uv_trim_domain(k, body, face.face)? else {
+            return Ok(None);
+        };
+        domains.push(uv);
+    }
+    Ok(Some(domains))
+}
+
 /// On a plane, a projection has its extrema on the trimming loops. Map the
-/// corners of their certified UV box through the affine plane instead of using
+/// corners of their certified UV box ([`trim_domains`]) through the affine plane instead of using
 /// the face's wider stored parameter box or the toleranced 3D edge records.
+fn domains_extent_along(prep: &Prepared, domains: &[Extent2d], n: Vec3) -> Option<(f64, f64)> {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (face, uv) in prep.faces.iter().zip(domains) {
+        let SurfaceKind::Plane(plane) = face.surface.kind() else {
+            return None;
+        };
+        let range = plane_trim_projection(plane, uv, prep.origin, n);
+        if !range.is_finite() {
+            return None;
+        }
+        lo = lo.min(range.lo);
+        hi = hi.max(range.hi);
+    }
+    (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
+}
+
+/// The certified range of `(x - origin) . n` over a body, from its trims where its faces are planes
+/// and else from its pieces.
 fn depth_extent_along(
     k: &Kernel,
     body: &mut Brep,
     prep: &Prepared,
     n: Vec3,
 ) -> Result<Option<(f64, f64)>> {
-    use crate::topology::face::p1::certified_uv_trim_domain;
-    use crate::topology::trimming_tools::{create_uv_trim_curves, face_uv_curves_present};
-
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for face in &prep.faces {
-        k.check_cancelled("query::contact::penetration")?;
-        let SurfaceKind::Plane(plane) = face.surface.kind() else {
-            return prepared_extent_along(Some(k), prep, n);
-        };
-        if !face_uv_curves_present(body, face.face)? {
-            if let Err(error) = create_uv_trim_curves(k, body, face.face) {
-                if error.is_cancelled() {
-                    return Err(error);
-                }
-                return prepared_extent_along(Some(k), prep, n);
-            }
-        }
-        let Some(uv) = certified_uv_trim_domain(k, body, face.face)? else {
-            return prepared_extent_along(Some(k), prep, n);
-        };
-        let range = plane_trim_projection(plane, &uv, prep.origin, n);
-        if !range.is_finite() {
-            return prepared_extent_along(Some(k), prep, n);
-        }
-        lo = lo.min(range.lo);
-        hi = hi.max(range.hi);
+    let domains = trim_domains(k, body, prep)?;
+    match domains.and_then(|domains| domains_extent_along(prep, &domains, n)) {
+        Some(range) => Ok(Some(range)),
+        None => prepared_extent_along(Some(k), prep, n),
     }
-    Ok((lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi)))
 }
 
 /// Whether a planar face normal of `a` or `b` strictly separates the certified Bézier hulls
@@ -4514,10 +5195,8 @@ mod tests {
         // Their least boundary distance is therefore 10.005 - 10 = 0.005 mm.
         let (lower, _, _, done) = bracket(
             &k,
-            &mut a,
-            &pa,
-            &mut b,
-            &pb,
+            &mut Side::still(&k, &mut a, &pa).unwrap(),
+            &mut Side::still(&k, &mut b, &pb).unwrap(),
             0.00346,
             999,
             Projection::AtTrim,
@@ -4588,6 +5267,264 @@ mod tests {
         }
     }
 
+    /// A block with a bore of radius `bore` along z through it, from z = 0 to 10.
+    fn bored_block(k: &mut Kernel, bore: f64) -> Brep {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_cylinder;
+        let block = create_box(k, Point3::new(-20.0, -20.0, 0.0), 40.0, 40.0, 10.0).unwrap();
+        let hole = create_cylinder(k, Point3::new(0.0, 0.0, -1.0), bore, 12.0).unwrap();
+        boolean_difference(k, block, hole).unwrap()
+    }
+
+    /// The gap of `a` and `b` to a thousandth of `size`, within `fuel` polls.
+    fn rough_gap(k: &mut Kernel, a: &mut Brep, b: &mut Brep, size: f64, fuel: u64) -> Contact {
+        let identity = cad_geom::affine::IDENTITY;
+        let placement =
+            GapPlacement::new(&identity, &identity, size * 1e-3, f64::INFINITY).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::with_fuel(fuel));
+        let gap = solid_gap(k, a, b, &placement).unwrap();
+        k.set_cancel_token(crate::kernel::CancelToken::after_polls(u64::MAX));
+        gap
+    }
+
+    #[test]
+    fn a_trim_without_a_proved_box_leaves_out_no_piece() {
+        use crate::curve::offset_curve::OffsetCurve;
+        use crate::topology::trimming_tools::create_uv_trim_curves;
+        // The box of an offset curve is that of points along it: a piece it leaves out may hold a
+        // part of the face.
+        let mut k = Kernel::default();
+        let mut body = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let face = body.face_list()[0];
+        create_uv_trim_curves(&k, &mut body, face).unwrap();
+        let trims = |k: &Kernel, body: &Brep| trim_parts(k, body, face, true, || Ok(())).unwrap();
+        assert!(trims(&k, &body).is_some());
+        let fu = body.face(face).unwrap().faceuse.unwrap();
+        let lu = eu1::faceuse_loopuses(&body, fu, false, None).unwrap()[0];
+        let eu = loopuse::edgeuses(&body, lu, None, None).unwrap()[0];
+        let (straight, holder) = eu1::uv_trim_curve(&body, eu).unwrap();
+        let straight = straight.unwrap().copy(&k).unwrap();
+        let along = straight.natural_interval();
+        let beside = OffsetCurve::new(2, straight, along, Vec3::Z, 0.0, true).unwrap();
+        body.edgeuse_mut(holder.unwrap()).unwrap().uv_trim_curve = Some(Curve::from(beside));
+        assert!(trims(&k, &body).is_none());
+        assert!(Prepared::new(&k, &body, Point3::ZERO).unwrap().faces[0]
+            .trims
+            .is_none());
+    }
+
+    #[test]
+    fn a_direction_whose_square_rounds_away_gives_no_gap_too_large() {
+        // Two ranges one unit of length apart along x, for lengths of the direction whose squares
+        // are ordinary numbers, a few of the smallest number, and none.
+        for u in [1.0, 2.5e-162, 1e-170, 1e170] {
+            let gap = extents_apart((0.0, 0.0), (u, u), [u, 0.0, 0.0]);
+            assert!(gap <= 1.0, "{u}: {gap}");
+        }
+    }
+
+    #[test]
+    fn a_ball_in_its_socket_is_measured_from_the_rim() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_sphere;
+        // A ball of radius 10 in a socket of radius 10.4 cut into a block's top at z = 0, and slid
+        // out by t: nearest the rim, sqrt(10.4^2 + t^2) - 10. The top's plane runs on into the
+        // ball, and 150000 polls did not tell the two apart.
+        for t in [0.0, 1.0, 4.0] {
+            let mut k = Kernel::default();
+            let block =
+                create_box(&mut k, Point3::new(-16.0, -16.0, -18.0), 32.0, 32.0, 18.0).unwrap();
+            let hollow = create_sphere(&mut k, Point3::ZERO, 10.4).unwrap();
+            let mut socket = boolean_difference(&mut k, block, hollow).unwrap();
+            let mut ball = create_sphere(&mut k, Point3::new(0.0, 0.0, t), 10.0).unwrap();
+            let gap = rough_gap(&mut k, &mut socket, &mut ball, 35.0, 20_000);
+            let expected = det::hypot(10.4, t) - 10.0;
+            assert_eq!(gap.verdict, Verdict::Yes, "{t}: {gap:?}");
+            assert!(
+                gap.lower <= expected && (gap.upper - expected).abs() < 1e-8,
+                "{t}: {gap:?}, expected {expected}"
+            );
+            assert!(gap.upper - gap.lower <= 0.035, "{t}: {gap:?}");
+        }
+    }
+
+    #[test]
+    fn a_cone_just_clear_of_its_pocket_is_told_apart_at_its_rim() {
+        use crate::boolean::api_brep::boolean_difference;
+        // A cone of half-angle atan(1/2) above a pocket of the same angle, lifted by h along the
+        // axis: h / sqrt(5) clear all round. The plane of its base runs on past the rim into the
+        // pocket's wall, nearer to the rim than the hull of a sixty-fourth of the circle is, 0.02.
+        for lift in [1e-3, 1e-2, 0.05] {
+            let mut k = Kernel::default();
+            let block =
+                create_box(&mut k, Point3::new(-25.0, -25.0, 0.0), 50.0, 50.0, 38.0).unwrap();
+            let hollow = create_cone(&mut k, Point3::new(0.0, 0.0, 2.0), 0.0, 19.0, 38.0).unwrap();
+            let pocket = boolean_difference(&mut k, block, hollow).unwrap();
+            let at = Point3::new(0.0, 0.0, 2.0 + lift);
+            let cone = create_cone(&mut k, at, 0.0, 16.0, 32.0).unwrap();
+            let mut pocket = GapBody::new(&k, pocket).unwrap();
+            let mut cone = GapBody::new(&k, cone).unwrap();
+            let clear = lift / 5.0_f64.sqrt();
+            let identity = cad_geom::affine::IDENTITY;
+            for (cutoff, wanted) in [(0.5 * clear, Verdict::No), (2.0 * clear, Verdict::Yes)] {
+                let placement = GapPlacement::new(&identity, &identity, 1e-5, cutoff)
+                    .unwrap()
+                    .settling_for(0.16, 0);
+                k.set_cancel_token(crate::kernel::CancelToken::with_fuel(10_000));
+                let gap = placed_gap(&k, &mut pocket, &mut cone, &placement)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(gap.verdict, wanted, "{lift} at {cutoff}: {gap:?}");
+                assert!(
+                    gap.lower <= clear + 1e-9 && clear - 1e-9 <= gap.upper,
+                    "{lift}: {gap:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_lets_the_cells_of_its_searches_go_past_the_most_it_keeps() {
+        use crate::boolean::api_brep::boolean_difference;
+        // The cone of the test above, 0.01 above its pocket. Every cell split off is counted once,
+        // however many searches split it.
+        fn cells(body: &GapBody) -> usize {
+            let mut open: Vec<Arc<FaceCell>> = body.cells.iter().flatten().cloned().collect();
+            let mut count = 0;
+            while let Some(cell) = open.pop() {
+                count += 1;
+                open.extend(cell.parts.get().into_iter().flatten().cloned());
+            }
+            count
+        }
+        let mut k = Kernel::default();
+        let block = create_box(&mut k, Point3::new(-25.0, -25.0, 0.0), 50.0, 50.0, 38.0).unwrap();
+        let hollow = create_cone(&mut k, Point3::new(0.0, 0.0, 2.0), 0.0, 19.0, 38.0).unwrap();
+        let pocket = boolean_difference(&mut k, block, hollow).unwrap();
+        let cone = create_cone(&mut k, Point3::new(0.0, 0.0, 2.01), 0.0, 16.0, 32.0).unwrap();
+        let mut pocket = GapBody::new(&k, pocket).unwrap();
+        let mut cone = GapBody::new(&k, cone).unwrap();
+        // 0.01 / sqrt(5) = 0.0045 apart, so further than 0.002: only cells much smaller than the rim
+        // tell that.
+        let identity = cad_geom::affine::IDENTITY;
+        let placement = GapPlacement::new(&identity, &identity, 1e-5, 0.002)
+            .unwrap()
+            .settling_for(0.16, 0);
+        let gap = |a: &mut GapBody, b: &mut GapBody| {
+            let gap = placed_gap(&k, a, b, &placement).unwrap().unwrap();
+            assert_eq!(gap.verdict, Verdict::No, "{gap:?}");
+        };
+        let made = [cells(&pocket), cells(&cone)];
+        gap(&mut pocket, &mut cone);
+        let kept = [pocket.kept, cone.kept];
+        assert!(kept[0] + kept[1] > 0);
+        gap(&mut pocket, &mut cone);
+        assert_eq!([pocket.kept, cone.kept], kept);
+        for (body, (made, kept)) in [&mut pocket, &mut cone]
+            .into_iter()
+            .zip(made.into_iter().zip(kept))
+        {
+            assert_eq!(cells(body), made + kept);
+            body.keep(&k, MAX_KEPT_CELLS - kept).unwrap();
+            assert_eq!(cells(body), made + kept);
+            body.keep(&k, 1).unwrap();
+            assert_eq!((cells(body), body.kept), (made, 0));
+        }
+        gap(&mut pocket, &mut cone);
+        assert_eq!([pocket.kept, cone.kept], kept);
+    }
+
+    #[test]
+    fn a_pin_across_a_shaft_is_measured_from_the_hole_in_it() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::{create_cylinder, create_cylinder_on};
+        // A pin of radius 3.6 in a hole of radius 4 across a shaft of radius 10, 0.4 apart all
+        // round. The hole's rim lies on the shaft's curved face, which runs on over the pin.
+        let mut k = Kernel::default();
+        let across = Axis2Placement::new(
+            Point3::new(-15.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let shaft = create_cylinder(&mut k, Point3::new(0.0, 0.0, -20.0), 10.0, 40.0).unwrap();
+        let hole = create_cylinder_on(&mut k, &across, 4.0, 30.0).unwrap();
+        let mut shaft = boolean_difference(&mut k, shaft, hole).unwrap();
+        let mut pin = create_cylinder_on(&mut k, &across, 3.6, 30.0).unwrap();
+        let gap = rough_gap(&mut k, &mut shaft, &mut pin, 49.0, 60_000);
+        assert_eq!(gap.verdict, Verdict::Yes, "{gap:?}");
+        assert!(
+            gap.lower <= 0.4 + 1e-9 && (gap.upper - 0.4).abs() < 1e-6,
+            "{gap:?}"
+        );
+        assert!(gap.upper - gap.lower <= 0.049, "{gap:?}");
+    }
+
+    #[test]
+    fn a_body_kept_in_its_own_frame_has_the_gaps_of_the_moved_body() {
+        use crate::primitive::api_primitives::create_cylinder;
+        // A pin of radius 5.6 in a bore of radius 6, 0.4 apart, and the same pin lifted off the
+        // block's top at z = 10 by 3: where both stand turned and 2 m away. Then the pin pushed 1
+        // to the side, 0.6 into the block.
+        let mut k = Kernel::default();
+        let mut block = {
+            let block = bored_block(&mut k, 6.0);
+            GapBody::new(&k, block).unwrap()
+        };
+        let pin = create_cylinder(&mut k, Point3::new(0.0, 0.0, 2.0), 5.6, 6.0).unwrap();
+        let mut pin = GapBody::new(&k, pin).unwrap();
+        let (sin, cos) = (0.6, 0.8);
+        let place = |x: f64, z: f64| {
+            // (turned about x, then moved)
+            [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, cos, sin, 0.0],
+                [0.0, -sin, cos, 0.0],
+                [1845.0 + x, -1890.0 - sin * z, 1712.0 + cos * z, 1.0],
+            ]
+        };
+        for (x, z, expected) in [
+            (0.0, 0.0, 0.4),
+            (0.0, 11.0, det::hypot(3.0, 0.4)),
+            (1.0, 0.0, 0.0),
+        ] {
+            let placement = GapPlacement::new(&place(0.0, 0.0), &place(x, z), 5e-6, f64::INFINITY)
+                .unwrap()
+                .settling_for(0.04, 0);
+            assert!(placement.settles_at_once());
+            let gap = placed_gap(&k, &mut block, &mut pin, &placement)
+                .unwrap()
+                .unwrap();
+            let (distance, error, [p, q]) = placement.answer(gap).unwrap().unwrap().into_parts();
+            assert!(
+                (distance - expected).abs() < 1e-6 && error <= 0.04,
+                "{x} {z}: {distance}"
+            );
+            let between = Point3::new(p[0], p[1], p[2]).distance(Point3::new(q[0], q[1], q[2]));
+            assert!((between - distance).abs() < 1e-6, "{x} {z}: {p:?} {q:?}");
+            // Within 1e-5 of each other only where they overlap, whichever is asked first.
+            for flip in [false, true] {
+                let near = GapPlacement::new(&place(0.0, 0.0), &place(x, z), 5e-6, 1e-5)
+                    .unwrap()
+                    .settling_for(0.04, 0);
+                let back = GapPlacement::new(&place(x, z), &place(0.0, 0.0), 5e-6, 1e-5)
+                    .unwrap()
+                    .settling_for(0.04, 0);
+                let gap = if flip {
+                    placed_gap(&k, &mut pin, &mut block, &back)
+                } else {
+                    placed_gap(&k, &mut block, &mut pin, &near)
+                };
+                let met = gap.unwrap().unwrap().verdict;
+                let wanted = if expected == 0.0 {
+                    Verdict::Yes
+                } else {
+                    Verdict::No
+                };
+                assert_eq!(met, wanted, "{x} {z} {flip}");
+            }
+        }
+    }
+
     #[test]
     fn a_trim_part_on_a_diagonal_arc_clears_a_rectangle_its_box_meets() {
         // a sixteenth of a quarter circle of radius 2 about 45 degrees, as the rational
@@ -4615,7 +5552,7 @@ mod tests {
         let part = TrimPart {
             bounds: [lo[0], hi[0], lo[1], hi[1]],
             pts,
-            widen: 0.0,
+            ..TrimPart::default()
         };
         // a small square in the box's outer corner, 0.05 outside the circle
         let corner = [hi[0] - 0.01, hi[0], hi[1] - 0.01, hi[1]];
@@ -4645,10 +5582,8 @@ mod tests {
             let pb = Prepared::new(&k, &b, origin).unwrap();
             let (lower, upper, _, done) = bracket(
                 &k,
-                &mut a,
-                &pa,
-                &mut b,
-                &pb,
+                &mut Side::still(&k, &mut a, &pa).unwrap(),
+                &mut Side::still(&k, &mut b, &pb).unwrap(),
                 tol,
                 1 << 15,
                 Projection::AtTrim,
