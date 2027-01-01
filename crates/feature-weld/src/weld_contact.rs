@@ -354,7 +354,7 @@ fn in_round_bore(parts: &[&Body], line: &Line) -> bool {
     let Some((wall, n)) = BraceWall::at_face(body, line.wall).zip(normal(body, line.wall, p)) else { return false };
     // (on a flat face the section along the foot is whole however short the tube is, one square to the axis of a tube that leans is not)
     let foot = match solidcraft_kernel::face_surface(below, line.support_face) {
-        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) if normal.vec().dot(wall.axis).abs() > 1e-6 => normal.vec(),
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, .. }) => normal.vec(),
         _ => wall.axis,
     };
     lean(wall.radial(p.into()), n.into()) < 0.0 && whole_across(body, wall, p, foot)
@@ -404,20 +404,19 @@ fn whole_across(body: &Body, wall: BraceWall, p: [f64; 3], across: Vec3) -> bool
     let p = Vec3::from(p);
     let out = wall.radial(p);
     let Some([x, y]) = cad_geom::space_points::spoke(out, wall.axis) else { return false };
-    // how far along the axis the section moves for one unit off it
-    let slope = |way: Vec3| -way.dot(across) / wall.axis.dot(across);
-    let at = |along: f64| arr(p - out + wall.axis * (along - slope(out)));
-    let met = |from: [f64; 3], way: Vec3| {
-        let way = way + wall.axis * slope(way);
-        let long = way.len();
-        body.face_hits_by_ray(from, arr(way / long)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - wall.radius * long).abs() <= TOUCH))
+    // the place in the section that lies along the axis from `q`
+    let section = |q: Vec3, along: f64| Some(cad_geom::axis_geom::travel_along(q, wall.axis, p + wall.axis * along, Some(across))?.0);
+    let met = |from: Vec3, to: Vec3| {
+        let (way, reach) = (to - from, (to - from).len());
+        body.face_hits_by_ray(arr(from), arr(way / reach)).is_ok_and(|hits| hits.iter().any(|h| (h.distance - reach).abs() <= TOUCH))
     };
     // (from just off a square foot to well past a slanted one, whose far wall starts higher up)
     std::iter::once(1.0).chain((1..=16).map(|k| 0.5 * wall.radius * f64::from(k))).flat_map(|h| [h, -h]).any(|along| {
+        let Some(middle) = section(p - out, along) else { return false };
         (0..WAYS).all(|k| {
             // (off the quarters, where a round's halves meet)
             let (s, c) = (std::f64::consts::TAU * (f64::from(k) + 0.3) / f64::from(WAYS)).det_sin_cos();
-            met(at(along), x * c + y * s)
+            section(p - out + (x * c + y * s) * wall.radius, along).is_some_and(|wall| met(middle, wall))
         })
     })
 }
