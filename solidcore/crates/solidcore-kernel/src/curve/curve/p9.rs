@@ -1699,6 +1699,22 @@ impl Curve {
             &mut sols,
         )?;
 
+        // Not upstream (solidcraft#42337): the leaf solves drop a span pair neither of whose
+        // guesses converges, so the answer is searched for a nearer pair of points.
+        if op == Op::Minimize && !same_curve {
+            let spans = [cache1.curve(), cache2.curve()];
+            super::closest_pair::improve(
+                k,
+                [self, other],
+                spans,
+                [interval, other_interval],
+                opts.handles,
+                opts.target_distance,
+                dist_tol,
+                &mut sols,
+            )?;
+        }
+
         // A rejected pair is still a feasible witness. Do not claim a global
         // minimum farther than a point that the search itself evaluated.
         if op == Op::ProjectedMinimize && gs.rejected_projected_distance.is_finite() {

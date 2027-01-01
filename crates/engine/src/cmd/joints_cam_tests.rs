@@ -346,6 +346,128 @@ fn a_cam_drives_a_closed_loop_and_stops_at_a_contact() {
     assert!(reached > -5.5 && reached < -4.5, "{reached}");
 }
 
+/// The cam of [`cam_on_base`] turning on a bearing that slides along X on the base (slider
+/// `Adjust`), and a knife-edge tappet guided on the base, on the line through the cam's axis.
+fn cam_on_a_bearing() -> Session {
+    let mut s = cam_on_base();
+    run(&mut s, "joint.delete", json!({"joint": "Cam"}));
+    part(&mut s, "Bearing", [-1.0, -1.0, -10.0]);
+    pin(&mut s, "slider", "Adjust", "Base", "Bearing", Vec3::new(0.0, 0.0, -9.0), Vec3::X);
+    pin(&mut s, "revolute", "Cam", "Bearing", "Cam", Vec3::ZERO, Vec3::Z);
+    tappet(&mut s, 0.0, E + R);
+    run(&mut s, "joint.cam", json!({"a": "Cam", "b": "Tappet", "profile": {"sketch": "CamSketch"}}));
+    s
+}
+
+/// #41448: a drive, a reach, an edited joint and a drag's frames that move the part a cam turns on
+/// take the follower along at once: it stands as far on as the bearing, plus what the cam's turn
+/// gives. The next change to the design moves nothing.
+#[test]
+fn a_follower_goes_along_when_the_part_the_cam_turns_on_is_moved() {
+    let tip = |s: &Session| place(s, "Tappet", Vec3::new(E + R, 0.0, 2.5)).x;
+    let stands = |s: &mut Session, want: f64, what: &str| {
+        assert!(close(tip(s), want, 1e-3), "{what}: {} vs {want}", tip(s));
+        run(s, "parameters.add", json!({"name": format!("later{}", s.doc.params.len()), "expression": "1"}));
+        assert!(close(tip(s), want, 1e-3), "{what}, after a change: {} vs {want}", tip(s));
+    };
+    let mut s = cam_on_a_bearing();
+    let d = run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 12}));
+    assert!(close(shown(&mut s, "Tappet"), 12.0, 1e-3), "{d}");
+    stands(&mut s, knife(0.0, 0.0, R) + 12.0, "driven");
+    run(&mut s, "joint.drive", json!({"joint": "Cam", "value": 90}));
+    stands(&mut s, knife(90.0, 0.0, R) + 12.0, "driven, then turned");
+    run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": -5}));
+    stands(&mut s, knife(90.0, 0.0, R) - 5.0, "driven back");
+    let bearing = occ(&s, "Bearing");
+    let r = run(&mut s, "joint.reach", json!({"occurrence": bearing, "at": [-5, 0, -9], "point": [7, 0, -9]}));
+    assert_eq!(r["reached"], true, "{r}");
+    stands(&mut s, knife(90.0, 0.0, R) + 7.0, "reached");
+    run(&mut s, "joint.edit", json!({"joint": "Adjust", "offset": 3}));
+    let on = place(&s, "Bearing", Vec3::ZERO).x;
+    assert!(close(on, 10.0, 1e-9) || close(on, 4.0, 1e-9), "{on}");
+    stands(&mut s, knife(90.0, 0.0, R) + on, "edited");
+    // One frame of a drag of the bearing, and one of its joint's handle.
+    let s = cam_on_a_bearing();
+    let st = s.model.state();
+    let x =
+        |doc: &solidcraft_doc::Document, name: &str| doc.occurrences.iter().find(|o| o.id == occ(&s, name)).map_or(f64::NAN, |o| o.transform[3][0]);
+    let mut pose = (*s.doc).clone();
+    let r = solidcraft_doc::joints::Reach {
+        occurrence: occ(&s, "Bearing"),
+        point: Vec3::ZERO,
+        to: Vec3::new(12.0, 0.0, 0.0),
+        axis: None,
+        joints: None,
+        path: Vec::new(),
+        scope: Default::default(),
+    };
+    crate::cmd::reach_preview(&mut pose, &st, &r, &mut solidcraft_doc::joints::FrameCarry::default()).unwrap();
+    assert!(close(x(&pose, "Bearing"), 12.0, 1e-3) && close(x(&pose, "Tappet"), x(&pose, "Bearing"), 1e-3), "{}", x(&pose, "Tappet"));
+    let mut pose = (*s.doc).clone();
+    crate::cmd::drive_preview(&mut pose, &st, joint_id(&s, "Adjust"), 0, 12.0);
+    assert!(close(x(&pose, "Tappet"), 12.0, 1e-3), "{}", x(&pose, "Tappet"));
+}
+
+/// #41448 beside #40323: a drive that moves the bearing works out one table, and one that turns the
+/// cam none. The bearing moved back where the drive before found it takes the follower back too, though
+/// the parts then stand where an earlier table was worked out.
+#[test]
+fn a_moved_bearing_costs_one_table_and_the_way_back_another() {
+    use crate::cmd::joints::solve_counts::take_cam_couplings;
+    let mut s = cam_on_a_bearing();
+    run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 0}));
+    take_cam_couplings();
+    for (joint, value, tables) in [("Adjust", 12.0, 1), ("Cam", 90.0, 0), ("Adjust", 0.0, 1), ("Adjust", 12.0, 1)] {
+        run(&mut s, "joint.drive", json!({"joint": joint, "value": value, "quiet": true}));
+        assert_eq!(take_cam_couplings(), tables, "{joint} to {value}");
+    }
+    let bearing = occ(&s, "Bearing");
+    for (from, to) in [(12, 0), (0, 12), (12, 0)] {
+        run(&mut s, "joint.reach", json!({"occurrence": bearing, "at": [from, 0, -9], "point": [to, 0, -9]}));
+        let tip = place(&s, "Tappet", Vec3::new(E + R, 0.0, 2.5)).x;
+        assert!(close(tip, knife(90.0, 0.0, R) + f64::from(to), 1e-3), "{from} to {to}: {tip}");
+    }
+}
+
+/// #41448: with contact on, a drive of the bearing stops where the follower it takes along meets a
+/// stop, 5 mm on.
+#[test]
+fn a_follower_taken_along_stops_the_bearing_at_a_contact() {
+    let mut s = cam_on_a_bearing();
+    part(&mut s, "Stop", [E + R + 25.0, -1.0, 1.0]);
+    let stop = occ(&s, "Stop");
+    run(&mut s, "occurrence.ground", json!({"occurrence": stop, "grounded": true}));
+    run(&mut s, "contact.create", json!({"occurrences": ["Tappet", "Stop"]}));
+    let d = run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 12}));
+    assert!(d["stopped_by_contact"].is_object(), "{d}");
+    let (on, up) = (shown(&mut s, "Adjust"), shown(&mut s, "Tappet"));
+    assert!(close(on, 5.0, 0.1) && close(up, on, 1e-3), "bearing {on}, tappet {up}");
+    let d = run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 2}));
+    assert!(d["stopped_by_contact"].is_null() && close(shown(&mut s, "Tappet"), 2.0, 1e-3), "{d}");
+}
+
+/// #41448: where the bearing stays, a drive is solved as often as before, and the cam's table is
+/// the one it had, to the last bit.
+#[test]
+fn a_cam_on_a_bearing_that_stays_is_solved_once() {
+    use crate::cmd::joints::solve_counts;
+    let mut s = cam_on_a_bearing();
+    run(&mut s, "joint.drive", json!({"joint": "Adjust", "value": 12}));
+    let table = |s: &Session| s.doc.assembly.links.iter().map(|l| l.lift.clone()).collect::<Vec<_>>();
+    let was = table(&s);
+    for deg in [30.0, 200.0] {
+        solve_counts::take();
+        run(&mut s, "joint.drive", json!({"joint": "Cam", "value": deg, "quiet": true}));
+        let plain = solve_counts::take();
+        assert_eq!(table(&s), was, "{deg}");
+        // The same drive with the link's cam out of the way.
+        let mut bare = cam_on_base();
+        solve_counts::take();
+        run(&mut bare, "joint.drive", json!({"joint": "Cam", "value": deg, "quiet": true}));
+        assert_eq!(plain, solve_counts::take(), "{deg}");
+    }
+}
+
 /// What a cam can't be made from is refused, and a table edited by hand never puts a NaN into a
 /// joint's value.
 #[test]
@@ -870,7 +992,7 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
         solidcraft_doc::apply_point(&world, Vec3::new(tip, 0.0, 2.5)).x
     };
 
-    // Case 1: drag the bearing 12 mm across 5 frames; tappet follows one frame behind (40 -> 44 -> 48 -> 52 -> 52).
+    // Case 1: drag the bearing 12 mm across 5 frames; the tappet goes along in the same frame (44 -> 48 -> 52).
     let st = s.model.state();
     let mut pose = (*s.doc).clone();
     let mut carry = solidcraft_doc::joints::FrameCarry::default();
@@ -890,11 +1012,11 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
         ends.push(tappet_end(&pose));
     }
     let evals_case1 = crate::cmd::joints::solve_counts::take_cam_couplings();
-    let want_case1 = [40.0, 44.0, 48.0, 52.0, 52.0];
+    let want_case1 = [44.0, 48.0, 52.0, 52.0, 52.0];
     for (got, want) in ends.iter().zip(want_case1) {
         assert!(close(*got, want, 1e-2), "case 1 tappet ends {ends:?}, expected {want_case1:?}");
     }
-    assert!(evals_case1 <= 4, "expected only the moved cam (never OtherCam) to be refreshed across 5 frames, got {evals_case1}");
+    assert_eq!(evals_case1, 3, "one table for each frame that moves the bearing, none for OtherCam, got {evals_case1}");
 
     // Steady frame where nothing moves evaluates no cam tables.
     let steady = solidcraft_doc::joints::Reach {
@@ -934,7 +1056,7 @@ fn cam_on_sliding_bearing_follows_in_reach_preview_and_skips_unrelated_cam() {
     let last_frame_end = tappet_end(&pose);
     let want_end = 12.0 + knife(20.0, 0.0, R);
     assert!(close(last_frame_end, want_end, 1e-2), "case 2 last preview frame {last_frame_end} vs {want_end}");
-    assert!(evals_case2 <= 5, "expected only the moved cam (never OtherCam) to be refreshed across 5 frames, got {evals_case2}");
+    assert_eq!(evals_case2, 0, "the cam turns where it stands, so its table stays, got {evals_case2}");
 
     let a = 20.0_f64.to_radians();
     run(

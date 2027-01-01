@@ -212,7 +212,7 @@ fn spec(g: Continuity) -> PatchSpec {
 
 fn report(name: &str, r: &PatchReport) {
     eprintln!(
-        "{name}: fill reports gap {:e}, normals within {:.4}° ({:.4}° near clashing corners), curvature mismatch {:e}, points within {:e}",
+        "{name}: fill reports gap {:?}, normals within {:.4}° ({:.4}° near clashing corners), curvature mismatch {:e}, points within {:?}",
         r.gap, r.normal_deviation_deg, r.normal_deviation_all_deg, r.jumps[2], r.point_gap
     );
 }
@@ -386,7 +386,7 @@ fn a_loop_across_two_surfaces_keeps_each_edges_own_continuity() {
     let (back, front) = (wall(0.0), wall(PI));
     let rim = [Vec3::new(0.0, 10.0, 10.0), Vec3::new(0.0, -10.0, 10.0)];
     let own = |g: [Continuity; 2]| PatchSpec { edges: rim.iter().copied().zip(g).collect(), ..PatchSpec::default() };
-    let patch = |bodies: [&Body; 2], spec: &PatchSpec| super::patch_edges_across(&bodies, &rim, spec).unwrap();
+    let patch = |bodies: [&Body; 2], spec: &PatchSpec| super::patch_edges_across(&bodies, &rim, spec).unwrap().0;
     // The largest angle (degrees) between the patch's normal and the wall's along the edge on the
     // side `y` of the axis, clear of the edge's ends.
     let off_the_wall = |lid: &Body, y: f64| {
