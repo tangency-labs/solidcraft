@@ -5455,3 +5455,34 @@ fn a_chamfer_a_little_too_large_for_a_slanted_end_takes_its_chip_off() {
     assert!((off - 253.548_64).abs() < 1e-3, "{off} off: {made}");
     assert!(made["warning"].as_str().is_some_and(|w| w.contains("at its narrowest")), "{made}");
 }
+
+/// #40576: a chamfer that really cuts a part in two stays one, however small its chip is beside
+/// the part. Two blocks of 2000 mm joined by a bar of 3 x 3 x 10, which a neck of 0.5 x 0.5 x 4 at
+/// its one edge holds together. That edge chamfered 1 mm takes the whole neck away.
+///
+/// By hand: the neck 0.5 x 0.5 x 4, and 1 x 1 / 2 along the bar's other 6 mm: 4 mm³, a
+/// 4,000,000,000th of the part.
+#[test]
+fn a_chamfer_that_cuts_a_thin_web_between_large_blocks_stays() {
+    let mut s = Session::default();
+    for (operation, corner, [length, width, height]) in [
+        ("new", [-2000, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("join", [0, 0, 0], [10.0, 3.0, 3.0]),
+        ("join", [10, -1000, -1000], [2000.0, 2000.0, 2000.0]),
+        ("cut", [3, -1, -1], [4.0, 3.5, 5.0]),
+        ("cut", [3, -1, -1], [4.0, 5.0, 3.5]),
+    ] {
+        let mut made = json!({"corner": corner, "length": length, "width": width, "height": height, "operation": operation});
+        if operation == "new" {
+            made["body_name"] = json!("P");
+        } else {
+            made["targets"] = json!(["P"]);
+        }
+        run(&mut s, "solid.box", made);
+    }
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.chamfer", json!({"edges": [[1.5, 3, 3]], "body": "P", "distance": 1}));
+    let off = before - volume(&mut s);
+    assert!((off - 4.0).abs() < 1e-3, "{off} off: {made}");
+    assert!(made["warning"].as_str().is_some_and(|w| w.contains("2 separate pieces")), "{made}");
+}
