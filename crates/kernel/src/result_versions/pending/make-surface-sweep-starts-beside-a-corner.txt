@@ -1,0 +1,1 @@
+make: a surface swept round a closed path drawn to start close beside a corner is cut back to that corner's mitre on both sides of the start (#43185)

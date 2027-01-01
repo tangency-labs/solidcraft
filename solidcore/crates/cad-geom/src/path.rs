@@ -660,6 +660,36 @@ impl PathSpan {
         }
     }
 
+    /// `plane` carried along `spans`, each starting where the one before it ends, as a section
+    /// turning with the path is: moved with a line, turned about an arc's axis. `None` where a span
+    /// is neither a line nor an arc.
+    #[must_use]
+    pub fn carried_along(spans: &[PathSpan], plane: &Plane) -> Option<Plane> {
+        spans
+            .iter()
+            .try_fold(*plane, |at, span| match span.plain() {
+                PathSpan::Line { a, b } => Some(Plane {
+                    origin: at.origin + (b - a),
+                    ..at
+                }),
+                PathSpan::Arc {
+                    center,
+                    axis,
+                    angle,
+                    ..
+                } => {
+                    let k = unit3(axis)?;
+                    let turned = |way: Vec3| rotate_about(way, Vec3::ZERO, k, angle);
+                    Some(Plane {
+                        origin: rotate_about(at.origin, center, k, angle),
+                        x: turned(at.x),
+                        y: turned(at.y),
+                    })
+                }
+                PathSpan::Curve { .. } | PathSpan::Bezier(_) => None,
+            })
+    }
+
     /// How `path` closes: `None` where it ends more than `near` from where it starts (or an end of
     /// it has no direction), else whether it turns a corner there: the cosine between its last
     /// direction and its first under `smooth`, the cosine of the largest turn a run of it carries
@@ -1869,6 +1899,62 @@ mod tests {
             *b = p(0.0, 0.49);
         }
         assert_eq!(PathSpan::closes(&open, 1e-6, smooth), None);
+    }
+
+    /// A plane square to the start of 4 along y and a quarter turn to the right about (3, 4), its
+    /// origin 1 to the left of the path: the line takes the origin to (-1, 4), the turn to (3, 8),
+    /// 4 above its centre, and the plane's x from +x to -y. Going back along both it is where it
+    /// was. A spline carries no plane.
+    #[test]
+    fn a_plane_is_carried_along_lines_and_arcs() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let plane = Plane {
+            origin: p(-1.0, 0.0),
+            x: Vec3::X,
+            y: Vec3::Z,
+        };
+        let path = [
+            PathSpan::Line {
+                a: p(0.0, 0.0),
+                b: p(0.0, 4.0),
+            },
+            PathSpan::Arc {
+                a: p(0.0, 4.0),
+                center: p(3.0, 4.0),
+                axis: Vec3::new(0.0, 0.0, -1.0),
+                angle: std::f64::consts::FRAC_PI_2,
+            },
+        ];
+        let near = |got: Plane, want: Plane| {
+            assert!(len3(got.origin - want.origin) < 1e-12, "{got:?}");
+            assert!(len3(got.x - want.x) < 1e-12, "{got:?}");
+            assert!(len3(got.y - want.y) < 1e-12, "{got:?}");
+        };
+        let there = PathSpan::carried_along(&path, &plane).unwrap();
+        near(
+            there,
+            Plane {
+                origin: p(3.0, 8.0),
+                x: Vec3::new(0.0, -1.0, 0.0),
+                y: Vec3::Z,
+            },
+        );
+        let back: Vec<PathSpan> = path.iter().rev().map(PathSpan::reversed).collect();
+        near(PathSpan::carried_along(&back, &there).unwrap(), plane);
+        let spline = PathSpan::Curve {
+            plane: Plane {
+                origin: Vec3::ZERO,
+                x: Vec3::X,
+                y: Vec3::Y,
+            },
+            seg: Seg2::Cubic {
+                p0: Vec2::new(0.0, 0.0),
+                p1: Vec2::new(1.0, 1.0),
+                p2: Vec2::new(2.0, 1.0),
+                p3: Vec2::new(3.0, 0.0),
+            },
+        };
+        assert!(PathSpan::carried_along(&[spline], &plane).is_none());
     }
 
     /// A path along x, a quarter turn of radius 5 to the left, and on along y. A section square to

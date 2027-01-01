@@ -268,8 +268,9 @@ pub struct MitreCut {
 enum Behind {
     /// The path turns back toward the plane at this point.
     TurnsBack(Vec3),
-    /// The side ends at this point.
-    Ends(Vec3),
+    /// The side ends at `at`, where `crossed` says whether another part of the section is past the
+    /// plane, so that the plane crosses the section there.
+    Ends { at: Vec3, crossed: bool },
 }
 
 /// An arc of a [`Step`]: its angle at the end nearer the corner, the angle it turns by going
@@ -892,7 +893,7 @@ impl PathCorner {
     pub fn turns_back(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
         match self.left_behind(side, section)? {
             Behind::TurnsBack(p) => Some(p),
-            Behind::Ends(_) => None,
+            Behind::Ends { .. } => None,
         }
     }
 
@@ -909,9 +910,25 @@ impl PathCorner {
     #[must_use]
     pub fn ends_behind(&self, side: CornerSide, section: &SectionReach) -> Option<Vec3> {
         match self.left_behind(side, section)? {
-            Behind::Ends(p) => Some(p),
+            Behind::Ends { at, crossed } => crossed.then_some(at),
             Behind::TurnsBack(_) => None,
         }
+    }
+
+    /// Whether `side` ends, with the whole of it known, while any of the section is still behind
+    /// the plane halving the corner: as [`PathCorner::ends_behind`] says, or with none of it past
+    /// the plane yet. Where the path runs on past that end, the corner's mitre goes on into the
+    /// walls there, so a run that stops at the end is not cut back to the mitre whole.
+    #[must_use]
+    pub fn stops_short(&self, side: CornerSide, section: &SectionReach) -> bool {
+        matches!(self.left_behind(side, section), Some(Behind::Ends { .. }))
+    }
+
+    /// Whether every segment of `path` is a line or an arc in the corner's plane.
+    #[must_use]
+    pub fn holds(&self, path: &[PathSpan]) -> bool {
+        path.iter()
+            .all(|s| on_plane(s, &self.frame, self.axis).is_some())
     }
 
     /// Where part of the section is left behind the plane halving the corner along `side`: where
@@ -932,9 +949,9 @@ impl PathCorner {
         let past = |p: Vec2| p.dot(toward) > FLAT;
         let behind = |p: Vec2| p.dot(toward) < -FLAT;
         let behind_at = |p: Vec2| Some(Behind::TurnsBack(self.frame.to_world(p)));
-        // Whether the plane crosses the section where the last step ends: part of it past the
-        // plane and part behind it, off it either way.
-        let mut left_at_end = true;
+        // Whether part of the section is behind the plane where the last step ends, and whether
+        // part of it is past the plane there, off it either way.
+        let mut at_last = (true, true);
         for step in self.steps(side) {
             let away = step.ways[0].dot(toward) > 0.0;
             match step.round {
@@ -952,8 +969,10 @@ impl PathCorner {
                         return None;
                     }
                     let at_end = levels.map(|l| step.to + n * l);
-                    left_at_end =
-                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
+                    at_last = (
+                        at_end.iter().any(|p| behind(*p)),
+                        at_end.iter().any(|p| past(*p)),
+                    );
                 }
                 Some(r) => {
                     let radii = levels.map(|l| r.radius - r.toward * l);
@@ -988,8 +1007,10 @@ impl PathCorner {
                     }
                     let spoke = Vec2::from_angle(r.start + r.turn);
                     let at_end = radii.map(|q| r.center + spoke * q);
-                    left_at_end =
-                        at_end.iter().any(|p| behind(*p)) && at_end.iter().any(|p| past(*p));
+                    at_last = (
+                        at_end.iter().any(|p| behind(*p)),
+                        at_end.iter().any(|p| past(*p)),
+                    );
                 }
             }
         }
@@ -998,7 +1019,11 @@ impl PathCorner {
             CornerSide::After => self.whole[1],
         };
         let end = self.steps(side).last()?.to;
-        (whole && left_at_end).then(|| Behind::Ends(self.frame.to_world(end)))
+        let (behind, crossed) = at_last;
+        (whole && behind).then(|| Behind::Ends {
+            at: self.frame.to_world(end),
+            crossed,
+        })
     }
 
     /// What the mitre takes from the sweep of a section along `side`, carried straight on past the
@@ -1822,6 +1847,27 @@ mod tests {
                 .ends_behind(CornerSide::After, &reach(1.0, -0.6))
                 .is_none()
         );
+        // The line stops short of the corner's mitre for that section too, and for one reaching 1
+        // in, but not for one that comes onto the plane where it ends.
+        for (section, stops) in [
+            (reach(1.0, -0.6), true),
+            (reach(1.0, 1.0), true),
+            (reach(0.5, 1.0), false),
+            (reach(0.5, -0.5), false),
+        ] {
+            assert_eq!(
+                short.stops_short(CornerSide::After, &section),
+                stops,
+                "{section:?}"
+            );
+        }
+        // Both sides lie in the corner's plane, a line out of it does not.
+        assert!(short.holds(&up));
+        let out = PathSpan::Line {
+            a: at(0.0, 0.0),
+            b: Vec3::new(0.0, 1.0, 1.0),
+        };
+        assert!(!short.holds(&[out]));
         let eighth = PathCorner::new(&up, &[arc([0.0, 20.0], [0.0, 17.0], PI / 4.0)]).unwrap();
         let section = reach(1.0, 1.0);
         assert!(
