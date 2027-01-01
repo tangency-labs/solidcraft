@@ -4436,8 +4436,10 @@ pub fn calc_end_edge_geom(
         Some(&e) => pseudo.fillet_edge(e)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace,
         None => false,
     };
+    // (an End on a ridge has its rib in two pieces, on the two end faces: SolidCraft #15509)
+    let on_ridge = corner.seam_cap.is_some_and(|c| c.seam_vertex.is_some());
     if end == super::BlendEnd::OnEndFace
-        && corner.edges.len() == 3
+        && (corner.edges.len() == 3 || on_ridge)
         && corner.foot_ribs.is_empty()
         && first_is_side
         && corner.vertices.len() >= 2

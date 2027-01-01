@@ -373,6 +373,14 @@ impl Body {
         }
     }
 
+    /// The box of what a file of triangles holds of the body: its exact box, as the stub build makes no mesh body.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn written_bounds(&self) -> Result<cad_geom::Aabb3> {
+        self.exact_bounds()
+    }
+
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
     ///
     /// # Errors
@@ -839,6 +847,14 @@ impl Body {
     pub fn vertex_point(&self, vertex: usize) -> Option<Vec3> {
         let id = self.numbered()?.1.vertex_id(vertex)?;
         self.held.vertex_point(id)?.ok().map(Vec3::from)
+    }
+
+    /// How many corners face `face` has where face `other_face` of `other` has the same ones within
+    /// `tol`. `None` always, in the stub build: it numbers no body's record ([`Body::try_record`]),
+    /// so it knows no face's own edges.
+    #[must_use]
+    pub fn face_corners_match(&self, _face: usize, _other: &Body, _other_face: usize, _tol: f64) -> Option<usize> {
+        None
     }
 
     /// Its pieces.
