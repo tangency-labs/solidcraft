@@ -360,28 +360,18 @@ fn a_face_crowded_with_holes_gets_a_coarser_angle_and_bounded_work() {
         assert!(n <= budget, "{n} segments bound the face at z = {z}");
     }
     // Every rim got the same share, and the walls follow their rims.
-    // Single-pass grid bucketing over the 50×20 grid of r=2 holes at (30+60i, 25+50j): identical
-    // to calling `rim(&round, *c, 2.0, 2.0).0` for each of the 1,000 centres without O(N*M) scans.
-    let mut per_rim = vec![0usize; centres.len()];
-    for e in &round.edges {
-        if e.len() < 2 {
-            continue;
-        }
-        let p0 = e[0];
-        if (p0.z - 2.0).abs() >= 1e-6 {
-            continue;
-        }
-        let gi = ((p0.x - 30.0) / 60.0).round() as isize;
-        let gj = ((p0.y - 25.0) / 50.0).round() as isize;
-        if !(0..50).contains(&gi) || !(0..20).contains(&gj) {
-            continue;
-        }
-        let idx = (gi as usize) * 20 + (gj as usize);
-        let c = centres[idx];
-        if e.iter().all(|p| (p.z - 2.0).abs() < 1e-6 && (Vec2::new(p.x, p.y).dist(c) - 2.0).abs() < 1e-6) {
-            per_rim[idx] += e.len() - 1;
-        }
-    }
+    let workers = std::thread::available_parallelism().map_or(1, usize::from).min(centres.len()).clamp(1, 8);
+    let chunk = centres.len().div_ceil(workers);
+    let per_rim: Vec<usize> = std::thread::scope(|scope| {
+        let handles: Vec<_> = centres
+            .chunks(chunk)
+            .map(|slice| {
+                let round = &round;
+                scope.spawn(move || slice.iter().map(|c| rim(round, *c, 2.0, 2.0).0).collect::<Vec<_>>())
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
     assert!(per_rim.iter().all(|n| *n == per_rim[0] && *n >= 3), "{:?}", &per_rim[..4]);
     assert!(
         round.triangles.len() < 4 * coarse.triangles.len(),

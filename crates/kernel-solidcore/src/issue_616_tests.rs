@@ -44,28 +44,11 @@ fn tri_dist(p: Vec3, [a, b, c]: [Vec3; 3]) -> f64 {
 
 /// A point of `from`'s surface outside `region` that is not on `onto`'s surface.
 fn moved_outside(from: &Mesh, onto: &Mesh, region: &Aabb3, tol: f64) -> Option<Vec3> {
-    let tris: Vec<([Vec3; 3], [f64; 6])> = onto
-        .triangles
-        .iter()
-        .filter_map(|t| onto.tri(t))
-        .map(|tri @ [a, b, c]| {
-            let lo_x = a.x.min(b.x).min(c.x) - tol;
-            let hi_x = a.x.max(b.x).max(c.x) + tol;
-            let lo_y = a.y.min(b.y).min(c.y) - tol;
-            let hi_y = a.y.max(b.y).max(c.y) + tol;
-            let lo_z = a.z.min(b.z).min(c.z) - tol;
-            let hi_z = a.z.max(b.z).max(c.z) + tol;
-            (tri, [lo_x, hi_x, lo_y, hi_y, lo_z, hi_z])
-        })
-        .collect();
+    let tris: Vec<[Vec3; 3]> = onto.triangles.iter().filter_map(|t| onto.tri(t)).collect();
     from.triangles.iter().filter_map(|t| from.tri(t)).find_map(|[a, b, c]| {
         let p = (a + b + c) / 3.0;
         let inside = p.x > region.min.x && p.y > region.min.y && p.z > region.min.z && p.x < region.max.x && p.y < region.max.y && p.z < region.max.z;
-        (!inside
-            && !tris
-                .iter()
-                .any(|(t, bb)| p.x >= bb[0] && p.x <= bb[1] && p.y >= bb[2] && p.y <= bb[3] && p.z >= bb[4] && p.z <= bb[5] && tri_dist(p, *t) < tol))
-        .then_some(p)
+        (!inside && !tris.iter().any(|t| tri_dist(p, *t) < tol)).then_some(p)
     })
 }
 

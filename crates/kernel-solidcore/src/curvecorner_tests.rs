@@ -266,22 +266,20 @@ fn over_cusp(x0: f64, f: impl Fn(f64, f64) -> f64 + Sync) -> f64 {
     partials.into_iter().sum()
 }
 
+/// Whether the tip's round takes off (x, y), all the way up: the cusp beyond the ball, on the
+/// tip's side of its contacts.
+fn off_tip(x: f64, y: f64) -> bool {
+    let k = tip_ball();
+    let a = (y - k.y).det_atan2(x - k.x);
+    (x - k.x).det_hypot(y - k.y) > 2.0 && a >= (-21.0 - k.y).det_atan2(CX - k.x) && a <= std::f64::consts::FRAC_PI_2
+}
+
 /// The tip's round with the arc's or the back edge's at the top, where all three meet: as at
 /// the front corner, each alone less what both would take twice — over the tip's corner region,
 /// the other's (above 8 + √(4 − d²), d across from its ball's path).
 #[test]
 fn rounds_meeting_at_a_knife_edge_tip() {
     let k = tip_ball();
-    let a_min = (-21.0 - k.y).det_atan2(CX - k.x);
-    let a_max = std::f64::consts::FRAC_PI_2;
-    let off_tip_fast = move |x: f64, y: f64| {
-        let (dx, dy) = (x - k.x, y - k.y);
-        if dx * dx + dy * dy <= 4.0 {
-            return false;
-        }
-        let a = dy.det_atan2(dx);
-        a >= a_min && a <= a_max && dx.det_hypot(dy) > 2.0
-    };
     let body = arc_part();
     let body_vol = volume(&body);
     let arc = arc_top();
@@ -302,11 +300,11 @@ fn rounds_meeting_at_a_knife_edge_tip() {
         let h_got_back = spawn_rem(vec![BACK, TIP]);
         let both_arc = over_cusp(k.x - 1.0, |x, y| {
             let d = arc_d(x, y);
-            if d > 0.0 && d < 2.0 && off_tip_fast(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
+            if d > 0.0 && d < 2.0 && off_tip(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
         });
         let both_back = over_cusp(k.x - 1.0, |x, y| {
             let d = back_d(x, y);
-            if d > 0.0 && d < 2.0 && off_tip_fast(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
+            if d > 0.0 && d < 2.0 && off_tip(x, y) { 2.0 - (4.0 - d * d).sqrt() } else { 0.0 }
         });
         (
             h_tip.join().unwrap(),

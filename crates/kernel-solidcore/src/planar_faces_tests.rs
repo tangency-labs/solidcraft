@@ -54,61 +54,19 @@ fn two_walls(turn: f64, stations: usize) -> (Body, Body) {
 /// 0.4 mm: a point is in a wall if it is within half its thickness of the wall's centreline and
 /// not beyond either end (flat ends).
 fn union_plan_area(walls: &[(f64, f64)], turn: f64) -> f64 {
-    let half_w = WALL / 2.0;
-    let half_w2 = half_w * half_w;
-    struct PreparedWall {
-        min_x: f64,
-        max_x: f64,
-        min_y: f64,
-        max_y: f64,
-        segs: Vec<(f64, f64, f64, f64, f64)>,
-    }
-    let prepared: Vec<PreparedWall> = walls
-        .iter()
-        .map(|&(r, s)| {
-            let pts: Vec<Vec3> = (0..=400).map(|i| centre(r, s, turn * i as f64 / 400.0)).collect();
-            let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-            let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-            for p in &pts {
-                min_x = min_x.min(p.x);
-                max_x = max_x.max(p.x);
-                min_y = min_y.min(p.y);
-                max_y = max_y.max(p.y);
-            }
-            let segs = pts
-                .windows(2)
-                .map(|w| {
-                    let dx = w[1].x - w[0].x;
-                    let dy = w[1].y - w[0].y;
-                    (w[0].x, w[0].y, dx, dy, 1.0 / (dx * dx + dy * dy))
-                })
-                .collect();
-            PreparedWall { min_x: min_x - half_w, max_x: max_x + half_w, min_y: min_y - half_w, max_y: max_y + half_w, segs }
-        })
-        .collect();
-    let inside = |wall: &PreparedWall, px: f64, py: f64| -> bool {
-        if px < wall.min_x || px > wall.max_x || py < wall.min_y || py > wall.max_y {
-            return false;
-        }
-        let mut best_dist2 = f64::INFINITY;
-        let mut best_raw_s = 0.0;
-        let mut best_j = 0usize;
-        for (j, &(ax, ay, dx, dy, inv_len2)) in wall.segs.iter().enumerate() {
-            let rx = px - ax;
-            let ry = py - ay;
-            let raw_s = (rx * dx + ry * dy) * inv_len2;
-            let s = raw_s.clamp(0.0, 1.0);
-            let ex = rx - dx * s;
-            let ey = ry - dy * s;
-            let dist2 = ex * ex + ey * ey;
-            if dist2 < best_dist2 {
-                best_dist2 = dist2;
-                best_raw_s = raw_s;
-                best_j = j;
+    let lines: Vec<Vec<Vec3>> = walls.iter().map(|(r, s)| (0..=400).map(|i| centre(*r, *s, turn * i as f64 / 400.0)).collect()).collect();
+    let inside = |line: &[Vec3], p: Vec3| -> bool {
+        let mut best = (f64::INFINITY, 0.0, 0);
+        for (j, w) in line.windows(2).enumerate() {
+            let d = w[1] - w[0];
+            let s = ((p - w[0]).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+            let dist = (p - (w[0] + d * s)).len();
+            if dist < best.0 {
+                best = (dist, (p - w[0]).dot(d) / d.dot(d), j);
             }
         }
-        let beyond = (best_j == 0 && best_raw_s < 0.0) || (best_j + 1 == wall.segs.len() && best_raw_s > 1.0);
-        best_dist2 <= half_w2 && !beyond
+        let beyond = (best.2 == 0 && best.1 < 0.0) || (best.2 + 2 == line.len() && best.1 > 1.0);
+        best.0 <= WALL / 2.0 && !beyond
     };
     let h = 0.4;
     let n = (2.0 * 100.0 / h) as usize;
@@ -119,14 +77,14 @@ fn union_plan_area(walls: &[(f64, f64)], turn: f64) -> f64 {
             .map(|w| {
                 let start = w * chunk;
                 let end = (start + chunk).min(n);
-                let prepared = &prepared;
+                let lines = &lines;
                 scope.spawn(move || {
                     let mut local = 0usize;
                     for i in start..end {
                         let px = -100.0 + (i as f64 + 0.5) * h;
                         for j in 0..n {
-                            let py = -100.0 + (j as f64 + 0.5) * h;
-                            if prepared.iter().any(|wall| inside(wall, px, py)) {
+                            let p = Vec3::new(px, -100.0 + (j as f64 + 0.5) * h, 0.0);
+                            if lines.iter().any(|l| inside(l, p)) {
                                 local += 1;
                             }
                         }
