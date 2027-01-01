@@ -51,7 +51,7 @@
 //!   edges and faces can contain a larger answer, regardless of retention tolerance.
 
 use super::p1::TopologyObjects;
-use super::p1::{self, best_answer_so_far, no_object, CurveRef};
+use super::p1::{self, best_answer_so_far, nested_request, no_object, CurveRef};
 use super::p1::{LocalSolver, LocalSolverKind, TopologySolver};
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
@@ -148,6 +148,10 @@ impl<'t, O: SolutionObject + 't> TopologySolver<'t, '_, O> {
                     // (`TopologyObjects::defers_preparation`)
                     Err(e) if !self.objects.defers_preparation(&e) => return Err(e),
                     Ok(()) | Err(_) => {}
+                }
+                // (not upstream) the one solution asked for is found: no pair left matters
+                if self.base.is_answered() {
+                    return Ok(false);
                 }
             }
         }
@@ -763,6 +767,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
             return Ok(());
         }
         let best = best_answer_so_far(&ts.base);
+        let requested = nested_request(&ts.base);
         let face_surface_handle = ts.objects.face_surface(face)?;
         let surface = ts.objects.surface(face_surface_handle)?;
         let domain = ts.objects.face_uv_domain(face)?;
@@ -813,7 +818,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                     tol,
                     best,
                     &vectors,
-                    SolutionRequested::All,
+                    requested,
                     [Some(curve.handle), Some(face_surface_handle)],
                     context,
                 )?
@@ -827,7 +832,7 @@ impl<'a, O: SolutionObject> LocalSolver<'a, O> {
                     tol,
                     best,
                     &vectors,
-                    SolutionRequested::All,
+                    requested,
                     [Some(curve.handle), Some(face_surface_handle)],
                 )?
             }

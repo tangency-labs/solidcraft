@@ -480,6 +480,46 @@ mod tests {
         (positions.to_vec(), triangles.to_vec())
     }
 
+    /// A 10 mm cube with the faults of a decimated scan: one triangle missing (a hole of three
+    /// edges), one triangle given twice, one triangle of no area, and beside the cube a closed
+    /// speck 0.12 mm long and 3.6e-6 mm across (its corners as in solidcore-meshfit's
+    /// `a_speck_whose_corner_lies_on_two_of_its_sides_is_dropped_in_either_order`). The repair
+    /// fills the hole and drops the repeated triangle; the speck is closed, so it stays in the
+    /// repaired mesh, and conversion refused that mesh with "degenerate triangle". The speck
+    /// bounds no volume: the solid is the cube, 1000 mm3.
+    #[test]
+    fn a_cube_with_the_faults_of_a_decimated_scan_converts_after_repair() {
+        let (mut positions, mut triangles) = box_mesh([10., 10., 10.]);
+        triangles.remove(11);
+        triangles.push(triangles[0]);
+        triangles.push([4, 5, 5]);
+        let (c, a, d, m) = (8, 9, 10, 11);
+        positions.extend([
+            Vec3::new(20., 0., 0.),
+            Vec3::new(20.1, 3.6e-6, 0.),
+            Vec3::new(20.12, 0., 0.),
+            Vec3::new(20.05, 0., 0.),
+        ]);
+        triangles.extend([[a, c, d], [a, d, m], [a, m, c], [c, m, d]]);
+        assert!(reconstruct_mesh(&positions, &triangles, 0.05).is_err());
+
+        let repaired = repair_mesh(&positions, &triangles, &|| false).unwrap();
+        assert!(repaired.report.closed(), "{:?}", repaired.report);
+        assert_eq!(repaired.report.holes_filled, 1, "{:?}", repaired.report);
+        assert_eq!(repaired.report.facets_doubled, 1, "{:?}", repaired.report);
+        let (made, of) = reconstruct_repaired_mesh(
+            (&repaired.positions, &repaired.triangles),
+            (&positions, &triangles),
+            0.05,
+        )
+        .unwrap();
+        assert_eq!(of, ConvertedMesh::Repaired);
+        assert_eq!(made.body.faces.len(), 6);
+        made.body.validate_built().unwrap();
+        let (body, _) = Body::from_record(&made.body, true).unwrap();
+        assert!((body.mass_properties(1e-7).unwrap().volume - 1000.).abs() < 1e-7);
+    }
+
     /// The mesh as given is converted only where the repaired one is refused for open edges, and
     /// the refusal of two refused meshes is the repaired one's. The two boxes, 2 x 3 x 4 = 24 mm3
     /// and 2 x 3 x 5 = 30 mm3, tell which was converted. A box without its last triangle has that

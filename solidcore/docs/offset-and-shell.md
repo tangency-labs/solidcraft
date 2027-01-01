@@ -622,8 +622,13 @@ mated as above and the cavity is the unchamfered body's
 Of a chain of chamfers one can have closed and the next not yet. The two do not close up then, so a
 strip is taken out only where all it runs on into have closed too (`closes_on_both_ways`). Only a
 shell asks for this shape (`Kernel::curved_strips`): an inward solid offset leaves these strips in. A
-shell refused with strips taken out, or that then fails the validity check, is made again with them
-left in, as it was made before.
+shell refused with strips taken out, or that then fails the validity check or whose wall is thinner
+than asked somewhere, is made again with them left in, as it was made before. The wall is measured
+at places a sixteenth of it apart along the hollow's edges (`wall_kept_closely`). That matters where a
+neighbour of the strip is the wall of a hole: it grows in the inset while every other face moves in,
+and can swallow the inset of the strip's other neighbour too. The two then share no edge, and the
+hollow ran on into the wall round the hole, in one plate by 0.05 mm between two quarters of an edge
+(solidcraft#46038).
 
 The last shape is a convex face of a ball between four planes, such as what a ball about a
 block's middle leaves of its upright edges (`eliminated_strip::spherical_strip_rails`). Two
@@ -799,18 +804,6 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   when the offset edges are matched to the input's). The far corner can lie on the curve too,
   where the face between them is a lens whose offset is empty. Where no end stands for the
   shared corner (the offset is a piece of the edge's), it is one that stands for no corner.
-- **Ends that pass one another, or meet.** The two ends of an inset's edge can pass one another
-  (`TrimmedEdge`, `inverted`): its curve is then set the other way round. In a shell with faces
-  opened that is so where neighbours' surfaces cut both ends (a rib thinner than two walls), and
-  the faces that turned inside out are resolved before the merge. In any inset it is so where one
-  of the ends is the own end of a tangent edge already mated, at the shared corner. A wall thicker
-  than the round under an overhang lowers the hollow's ceiling past the round's lower line, which
-  stays where it was: the upright edge between the two runs the other way, and its faces stay.
-  Where such ends are no farther apart than the gap a loop is left with for the merge to close
-  (`close_loop_gaps`; a wall as thick as the round), and the neighbours end the edge nowhere else,
-  it is not mated but squeezed out of both its faces
-  (`squeeze_closed_inset_edges`), and four faces meet in that corner. An edge of an open face is
-  left out of this: where its ends meet, the opening closes.
 - **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
   collapses, a curve mated across one round ends past the round's end, across the next
   collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
@@ -1752,6 +1745,17 @@ the pieces joined, and with the seams turned clear, is made again with the piece
 two pieces and is refused with it in one, as the two walls' insets meet before either reaches the
 opening (`a_block_open_at_a_split_round_shells_with_its_walls_cut_square`)
 (`a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall`,
+`solidcore-ops/src/offset/tests.rs`).
+
+A sphere read back from a record can end a rounding short of its poles, and two pieces of a dome
+split near a pole are not merged on it. Where a wall still lacks its crossing, they are joined on
+that sphere made exact. And where seams and splits cut a dome's rim in four pieces or more, a piece
+across from the one looked at, which it does not touch, is part of that rim and no edge in its way
+(`rim_pieces`, `reach/opening.rs`). Both are asked for by a shell alone (`Kernel::whole_rims`). One
+that is refused where either changed something is made again without them, and what comes of that is
+the answer, its refusal too: the ways tried next in `thin_features.rs` hang on the reason
+(`a_dome_split_upright_at_any_angle_keeps_its_rim`,
+`a_bore_on_the_split_of_a_dome_is_shelled_as_with_its_halves_apart`,
 `solidcore-ops/src/offset/tests.rs`).
 
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
