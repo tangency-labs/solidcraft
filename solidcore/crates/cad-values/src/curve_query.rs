@@ -61,6 +61,11 @@ pub struct Meet {
     /// Whether they touch there without crossing, to within the angle the model's tolerance
     /// leaves open at a touch.
     pub touch: bool,
+    /// Where it is on the picks themselves, whatever they are moved by: how far along the first
+    /// curve and along the second one, or across the face in its two directions, each from 0 to 1
+    /// by the kernel's own parameter, which is not the length.
+    /// Zero for what has no such place (a line without ends, a plane).
+    pub own: [f64; 2],
 }
 
 /// Where a curve meets another curve, a plane or a face.
@@ -74,6 +79,8 @@ pub struct Meets {
     pub on_surface: bool,
     /// Whether the first curve closes on itself, so its order starts anywhere along it.
     pub closed: bool,
+    /// Which of the two numbers of [`Meet::own`] go round: 1 is the same place as 0.
+    pub round: [bool; 2],
     /// The sides the first curve and what it meets lie to, by which a turned curve is told from
     /// one that was not: the unit normal of the plane a curve lies in, or of the plane that is
     /// met. Zero where there is none. An intersection leaves both zero: who picked the curves
@@ -115,6 +122,9 @@ pub struct KeptMeet {
     pub of: usize,
     /// [`Meets::facing`] when it was chosen.
     pub facing: [Vec3; 2],
+    /// [`Meet::own`] when it was chosen; `None` in a design saved without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<[f64; 2]>,
 }
 
 /// Where a curve meets a plane.

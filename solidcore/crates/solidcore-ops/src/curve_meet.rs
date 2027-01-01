@@ -75,6 +75,7 @@ fn answer(
             along,
             across,
             touch: cad_geom::curve_meet::touches(along, across, on_surface),
+            own: m.own,
         }
     });
     Ok(Ok(Meets {
@@ -82,6 +83,7 @@ fn answer(
         shared: found.shared.into_iter().map(|s| s.map(vec)).collect(),
         on_surface,
         closed: found.closed,
+        round: [found.closed, found.second_closed],
         ..Meets::default()
     }))
 }
@@ -158,11 +160,13 @@ impl Body {
                 along: Vec3::ZERO,
                 across: vec(foot.normal),
                 touch: true,
+                own: foot.own,
             });
             Ok(Ok(Feet {
                 meets: Meets {
                     points: points.collect(),
                     on_surface: true,
+                    round: feet.round,
                     ..Meets::default()
                 },
                 tied: feet.tied,
@@ -229,5 +233,46 @@ mod tests {
         let mut xs: Vec<f64> = m.points.iter().map(|p| p.at.x).collect();
         xs.sort_by(f64::total_cmp);
         assert!(xs.len() == 2 && (xs[0] + 4.0).abs() < 1e-6 && (xs[1] - 4.0).abs() < 1e-6);
+    }
+
+    /// Circles of radius 10 about (0, 0) and (12, 0) cross at (6, ±8). A quarter of a circle is the
+    /// curve ((1 - t)² + √2 t (1 - t), t² + √2 t (1 - t)) over its weight, which has the slope 8 / 6 at
+    /// t = 2 - √2: (6, 8) is (2 - √2) / 4 along the first circle and, mirrored, that much before the
+    /// half of the second. Moved, the crossings stay there.
+    #[test]
+    fn a_crossing_says_where_it_is_on_each_curve() {
+        let circle = |x: f64| Curve::Circle {
+            frame: solidcore_record::brep::Frame {
+                origin: [x, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let round = [0.0, std::f64::consts::TAU];
+        let q = (1.0 - std::f64::consts::FRAC_1_SQRT_2) / 2.0;
+        for by in [0.0, 50.0] {
+            let (a, b) = (circle(by), circle(12.0 + by));
+            let m = curves_meet(&[(&a, round)], &[(&b, round)]).unwrap();
+            assert!(m.round == [true; 2] && m.points.len() == 2, "{m:?}");
+            for p in &m.points {
+                let want = if p.at.y > 0.0 {
+                    [q, 0.5 - q]
+                } else {
+                    [1.0 - q, 0.5 + q]
+                };
+                let off = |i: usize| (p.own[i] - want[i]).abs();
+                assert!(off(0) < 1e-6 && off(1) < 1e-6, "{p:?}, not {want:?}");
+            }
+        }
+        // a line without ends has no such place, a segment has
+        let l = line([-20.0, 6.0, 0.0], [20.0, 6.0, 0.0]);
+        let c = circle(0.0);
+        let whole = [f64::NEG_INFINITY, f64::INFINITY];
+        for (interval, want) in [(whole, [0.0, 0.0]), ([0.0, 1.0], [0.3, 0.7])] {
+            let m = curves_meet(&[(&l, interval)], &[(&c, round)]).unwrap();
+            let own: Vec<f64> = m.points.iter().map(|p| p.own[0]).collect();
+            assert!(own.len() == 2 && own.iter().zip(want).all(|(o, w)| (o - w).abs() < 1e-6));
+        }
     }
 }

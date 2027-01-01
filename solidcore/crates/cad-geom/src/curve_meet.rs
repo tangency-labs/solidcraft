@@ -9,10 +9,16 @@
 //! the same crossing the other way round. So the side is saved with the crossing
 //! ([`KeptMeet::facing`]), and where only one of the two has been turned over, which leaves open
 //! what is the same way, the crossing counts as gone rather than being taken for another one.
+//!
+//! Closed curves can cross the same way at several places, and a point can be straight over a face
+//! at several. Which one was chosen is told by where it is on the curves or the face themselves
+//! ([`Meet::own`]): that stays as it is wherever they are moved or turned to. Only where it says
+//! nothing, as after an edit that has a closed curve start elsewhere, does the place in space count.
 
 use cad_values::Vec3;
 use cad_values::curve_query::{KeptMeet, Meet, Meets};
 
+use crate::det::hypot;
 use crate::vec_geom::Vec3Geom;
 
 /// The sine of the angle between a curve and what it meets below which the two count as touching.
@@ -144,6 +150,7 @@ pub fn keep(meets: &Meets, index: usize) -> Option<KeptMeet> {
         place: 0,
         of: 0,
         facing: meets.facing.map(|n| n + Vec3::ZERO),
+        own: Some(m.own.map(|x| x + 0.0)),
     };
     let alike = alike(meets, &kept);
     kept.place = alike.iter().position(|&i| i == index)?;
@@ -152,8 +159,9 @@ pub fn keep(meets: &Meets, index: usize) -> Option<KeptMeet> {
 }
 
 /// The place of `meets` that `kept` is now: the one crossed the same way, and of several the one
-/// at its place among them. Along a closed curve, whose start says nothing, and where there are
-/// more of them than there were, it is the one nearest where `kept` was. `None` when none is
+/// at its place among them. Along a closed curve, whose order can start elsewhere, and where there
+/// are more of them than there were, it is the one at the same place of the curves ([`on_the_same`]),
+/// and where that says nothing the one nearest where `kept` was. `None` when none is
 /// crossed that way, or fewer than there were: the chosen one may be the one that is gone. Two that
 /// can meet at one place only meet at the one there is.
 #[must_use]
@@ -171,6 +179,9 @@ pub fn follow(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
     if alike.len() == kept.of && !meets.closed {
         return alike.get(kept.place).copied();
     }
+    if let Some(same) = on_the_same(meets, &alike, kept) {
+        return Some(same);
+    }
     let far = |i: usize| {
         meets
             .points
@@ -180,13 +191,58 @@ pub fn follow(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
     alike.into_iter().min_by(|&a, &b| far(a).total_cmp(&far(b)))
 }
 
-/// [`follow`] for a place a point projects to, which nothing goes through: the one where the face
-/// lies most as it did there, by its normal. That says it wherever the point and the face are moved
-/// to together, and as the point moves past the middle between two places. Of two that lie the same
-/// way it is the one nearer to where `kept` was.
+/// How much nearer than the next one a place has to be to the kept one, on the curves or the face
+/// themselves, to be the same: a quarter as far.
+const NEARER: f64 = 0.25;
+
+/// The part of a curve or a face below which two places on it are as near as each other: well above
+/// what the model's tolerance leaves open.
+const OWN: f64 = 1e-4;
+
+/// The one of the places `among` that is where `kept` was on the picks themselves ([`Meet::own`]).
+/// Two curves each say it by themselves: one of them may have been drawn anew or turned about its own
+/// centre. `None` where neither does, where they do not agree, and where `kept` has no such place.
+fn on_the_same(meets: &Meets, among: &[usize], kept: &KeptMeet) -> Option<usize> {
+    let own = kept.own?;
+    let apart = |m: &Meet| {
+        let mut out = [0.0; 2];
+        for (((out, now), before), round) in out.iter_mut().zip(m.own).zip(own).zip(meets.round) {
+            let far = (now - before).abs();
+            *out = if round { far.min(1.0 - far) } else { far };
+        }
+        out
+    };
+    let nearest = |by: fn([f64; 2]) -> f64| {
+        let far = |&i: &usize| Some((i, by(apart(meets.points.get(i)?)) + OWN));
+        let mut all: Vec<(usize, f64)> = among.iter().filter_map(far).collect();
+        all.sort_by(|a, b| a.1.total_cmp(&b.1));
+        match all.as_slice() {
+            [(only, _)] => Some(*only),
+            [(first, near), (_, next), ..] if *near <= NEARER * next => Some(*first),
+            _ => None,
+        }
+    };
+    if meets.on_surface {
+        return nearest(|[a, b]| hypot(a, b));
+    }
+    match (nearest(|[a, _]| a), nearest(|[_, b]| b)) {
+        (Some(a), Some(b)) if a != b => None,
+        (a, b) => a.or(b),
+    }
+}
+
+/// [`follow`] for a place a point projects to, which nothing goes through: the one at the same
+/// place of the face ([`on_the_same`]), wherever the face is moved or turned to. Where that says
+/// nothing it is the one where the face lies most as it did there, by its normal. That says it
+/// wherever the point and the face are moved to together, and as the point moves past the middle
+/// between two places. Of two that lie the same way it is the one nearer to where `kept` was.
 fn follow_foot(meets: &Meets, kept: &KeptMeet) -> Option<usize> {
     if meets.points.len() < kept.of {
         return None;
+    }
+    let all: Vec<usize> = (0..meets.points.len()).collect();
+    if let Some(same) = on_the_same(meets, &all, kept) {
+        return Some(same);
     }
     let mut best: Option<(usize, f64, f64)> = None;
     for (i, m) in meets.points.iter().enumerate() {
@@ -239,6 +295,7 @@ mod tests {
                     along: Vec3::X,
                     across,
                     touch: touches(Vec3::X, across, true),
+                    own: [0.0; 2],
                 }
             })
             .collect();
@@ -301,6 +358,7 @@ mod tests {
             along: Vec3::X,
             across: up.cross(Vec3::new(x / 10.0, y / 10.0, 0.0)),
             touch: x == 0.0,
+            own: [0.0; 2],
         }
     }
 
@@ -359,6 +417,7 @@ mod tests {
                     along: up.cross(Vec3::new(x / 10.0, 0.0, 0.0)),
                     across: normal,
                     touch: false,
+                    own: [0.0; 2],
                 })
                 .to_vec(),
             on_surface: true,
@@ -385,6 +444,7 @@ mod tests {
                 along,
                 across,
                 touch: false,
+                own: [0.0; 2],
             }],
             once: true,
             ..Meets::default()
@@ -414,6 +474,7 @@ mod tests {
                 along: Vec3::ZERO,
                 across: Vec3::new(-x / 20.0 / long, 0.0, 1.0 / long),
                 touch: true,
+                own: [0.0; 2],
             }
         };
         let meets = |points: Vec<Meet>| Meets {
@@ -468,5 +529,87 @@ mod tests {
         assert_eq!(turned, ([ends[1], ends[0]], [0.75, 1.0]));
         let whole = [f64::NEG_INFINITY, f64::INFINITY];
         assert_eq!(run_along(ends, whole, -Vec3::X).1, whole);
+    }
+
+    /// The elliptic wall of radii 20 and 10 about z, turned by `deg`, seen from its axis: the ends of
+    /// the short axis, a quarter and three quarters along the ellipse from the long axis, half way up.
+    #[test]
+    fn a_place_stays_on_a_wall_that_turns() {
+        let feet = |deg: f64| {
+            let (s, c) = crate::det::sin_cos(deg.to_radians());
+            let foot = |n: Vec3, on: f64| Meet {
+                at: n * 10.0,
+                along: Vec3::ZERO,
+                across: n,
+                touch: true,
+                own: [on, 0.5],
+            };
+            let n = Vec3::new(-s, c, 0.0);
+            Meets {
+                points: vec![foot(n, 0.25), foot(-n, 0.75)],
+                on_surface: true,
+                round: [true, false],
+                ..Meets::default()
+            }
+        };
+        for index in [0, 1] {
+            let kept = keep(&feet(0.0), index).unwrap();
+            for deg in [45.0, 89.0, 91.0, 180.0, 270.0] {
+                assert_eq!(follow(&feet(deg), &kept), Some(index), "{index} by {deg}");
+            }
+            // saved without the place on the face, it is told by the way the face lies
+            let older = KeptMeet { own: None, ..kept };
+            assert_eq!(follow(&feet(89.0), &older), Some(index));
+        }
+    }
+
+    /// x²/4 + y² = 1 and x² + y²/4 = 1, anticlockwise from their ends on +x, cross at (±r, ±r) with
+    /// r = √0.8: at the angle atan2(r, r / 2) = 63.43° of the first and atan2(r / 2, r) = 26.57° of
+    /// the second, and so on round. Moved by (d, d) with d > r the opposite crossing is the nearer one.
+    fn two_ellipses(d: f64, start: f64) -> Meets {
+        let r = 0.8f64.sqrt();
+        let at = [(r, r), (-r, r), (-r, -r), (r, -r)];
+        let part =
+            |y: f64, x: f64| (crate::det::atan2(y, x) / std::f64::consts::TAU).rem_euclid(1.0);
+        let points = at.map(|(x, y)| Meet {
+            at: Vec3::new(x + d, y + d, 0.0),
+            along: Vec3::new(-4.0 * y, x, 0.0) / hypot(4.0 * y, x),
+            across: Vec3::new(-y, 4.0 * x, 0.0) / hypot(y, 4.0 * x),
+            touch: false,
+            own: [(part(y, x / 2.0) + start).rem_euclid(1.0), part(y / 2.0, x)],
+        });
+        Meets {
+            points: points.to_vec(),
+            closed: true,
+            round: [true; 2],
+            facing: [Vec3::Z; 2],
+            ..Meets::default()
+        }
+    }
+
+    #[test]
+    fn closed_curves_moved_together_keep_the_crossing() {
+        for index in 0..4 {
+            let kept = keep(&two_ellipses(0.0, 0.0), index).unwrap();
+            assert_eq!(kept.of, 2);
+            for d in [0.5, 0.89, 0.9, 4.0, -4.0] {
+                let now = two_ellipses(d, 0.0);
+                assert_eq!(follow(&now, &kept), Some(index), "{index} by {d}");
+            }
+            // the first ellipse starts elsewhere: the second one still says it, but where the two say
+            // different things the place in space does
+            for start in [0.2, 0.5] {
+                let now = two_ellipses(0.1, start);
+                assert_eq!(follow(&now, &kept), Some(index), "{index} from {start}");
+            }
+            assert_eq!(follow(&two_ellipses(4.0, 0.3), &kept), Some(index));
+            // chosen right at the start of the first one, which can come out as its end
+            let first = two_ellipses(0.0, 0.0).points[index].own[0];
+            let kept = keep(&two_ellipses(0.0, -first), index).unwrap();
+            for start in [-first, -first - 1e-12] {
+                let now = two_ellipses(4.0, start);
+                assert_eq!(follow(&now, &kept), Some(index), "{index} at {start}");
+            }
+        }
     }
 }

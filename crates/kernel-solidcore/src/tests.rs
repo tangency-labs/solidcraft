@@ -5657,6 +5657,26 @@ fn points_measured_in_one_call_stop_with_the_job() {
     assert!(!spent && found.unwrap().iter().all(Option::is_some));
 }
 
+/// A curve met with a face stops with the job over it, at any check, as an error and never as an
+/// answer with crossings left out. With no stop the line x = y = 5 meets the top of the box once.
+#[test]
+fn a_curve_met_with_a_face_stops_with_the_job() {
+    let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let line = solidcore_record::brep::Curve::Line { start: [5.0, 5.0, 0.0], end: [5.0, 5.0, 1.0] };
+    let meet = |face: usize| body.curve_meets_face(face, &[(&line, [f64::NEG_INFINITY, f64::INFINITY])]);
+    let crossed = |face: &usize| !meet(*face).unwrap().points.is_empty();
+    let faces: Vec<usize> = (0..body.face_count()).filter(crossed).collect();
+    assert_eq!(faces.len(), 2, "the top and the bottom");
+    let (found, spent) = crate::within_polls(1, || meet(faces[0]));
+    let stopped = found.expect_err("a stopped call has no answer");
+    assert!(spent && stopped.to_string().contains("ancel"), "{stopped}");
+    let stop = crate::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| meet(faces[0])).is_err());
+    let (found, spent) = crate::within_polls(u64::MAX, || meet(faces[0]));
+    assert!(!spent && found.unwrap().points.len() == 1);
+}
+
 /// A boss R 5 standing 10 out of a 40 x 40 x 10 block (sunk 5 into it), its axis turned 0 to 3
 /// degrees off square to the block's top, its root rounded 1. Turned, the supports are a plane
 /// and a cylinder not square to it: a canal round, its spine an ellipse, whose net the

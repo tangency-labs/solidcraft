@@ -1293,7 +1293,11 @@ pub(crate) fn crossing_choices(app: &SolveApp, d: &mut Dialog) -> Option<solidcr
         }
         return None;
     };
-    let mut chosen = picks.as_object_mut().and_then(|p| p.remove(CROSSING));
+    let mut chosen = picks.as_object_mut().and_then(|p| {
+        // The point's name is no pick: naming it leaves the choice as it is.
+        p.remove("feature_edit_name");
+        p.remove(CROSSING)
+    });
     let s = &app.session;
     let own = d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(s.active_component, |f| f.component);
     let (revision, component) = (s.revision, (own, feature_frame(s, own)));

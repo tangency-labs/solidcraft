@@ -8653,6 +8653,16 @@ fn point_at_edge_and_face_offers_every_crossing() {
     h.step(&json!({"key": "Enter"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
     assert_eq!(h.app.session.doc.to_json(), before, "OK unchanged keeps it");
+    // The name is no pick: a new one leaves the choice.
+    h.app.edit_feature(id);
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().extra.insert("feature_edit_name".into(), json!("Way out"));
+    wait_feature_preview(&mut h);
+    assert!(h.app.dialog.as_ref().unwrap().extra.contains_key("crossing"), "the choice stays");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    assert_eq!(h.app.session.doc.feature(id).unwrap().name, "Way out");
+    assert!(at(&h).dist(Vec3::new(10.0, 0.0, 4.0)) < 1e-5, "{:?}", at(&h));
     h.app.edit_feature(id);
     h.frames(3);
     h.app.dialog.as_mut().unwrap().extra.insert("crossing".into(), json!(1));

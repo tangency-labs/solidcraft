@@ -16,7 +16,8 @@ const REFERENCE: [&str; 9] = ["", ".type", ".sketch", ".curve", ".point", ".plan
 /// The points and directions among them, each an array or `x`, `y` and `z`.
 const VECTORS: [&str; 8] = [".face", ".edge", ".vertex", ".point", ".plane.origin", ".plane.x_dir", ".plane.y_dir", ".plane.normal"];
 /// A saved place, besides its number.
-const SAVED_PLACE: [&str; 6] = ["crossing.at[]", "crossing.along[]", "crossing.across[]", "crossing.place", "crossing.of", "crossing.facing[][]"];
+const SAVED_PLACE: [&str; 7] =
+    ["crossing.at[]", "crossing.along[]", "crossing.across[]", "crossing.place", "crossing.of", "crossing.facing[][]", "crossing.own[]"];
 
 pub(super) fn ways() -> [&'static str; 2] {
     [tr!("ui.construct_place.nearest"), tr!("ui.construct_place.sketch_normal")]

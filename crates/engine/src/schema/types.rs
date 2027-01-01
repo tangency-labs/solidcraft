@@ -2139,6 +2139,7 @@ pub(crate) fn saved_crossing(v: &Value) -> Result<cad_values::curve_query::KeptM
     let held = [kept.at, kept.along, kept.across, first, second]
         .iter()
         .flat_map(|p| [p.x, p.y, p.z])
+        .chain(kept.own.into_iter().flatten())
         .all(|x| x.is_finite() && x.abs() <= solidcraft_doc::format::MAX_REAL);
     held.then_some(kept).ok_or_else(|| "a saved crossing's numbers must be between -1e9 and 1e9".into())
 }
@@ -2169,7 +2170,7 @@ impl JsonSchema for CrossingParam {
         let c = json!({"type": "number", "minimum": -1e9, "maximum": 1e9});
         let vector = json!({"type": "array", "items": c, "minItems": 3, "maxItems": 3});
         json_schema!({
-            "description": "Which crossing: its number, from 1, or the crossing as saved ({\"at\", \"along\", \"across\", \"place\", \"of\", \"facing\"}, as timeline.inspect gives it back).",
+            "description": "Which crossing: its number, from 1, or the crossing as saved ({\"at\", \"along\", \"across\", \"place\", \"of\", \"facing\", \"own\"}, as timeline.inspect gives it back).",
             "anyOf": [
                 {"type": "integer", "minimum": 1},
                 {
@@ -2177,7 +2178,8 @@ impl JsonSchema for CrossingParam {
                     "properties": {
                         "at": vector, "along": vector, "across": vector,
                         "place": {"type": "integer", "minimum": 0}, "of": {"type": "integer", "minimum": 0},
-                        "facing": {"type": "array", "items": vector, "minItems": 2, "maxItems": 2}
+                        "facing": {"type": "array", "items": vector, "minItems": 2, "maxItems": 2},
+                        "own": {"type": "array", "items": c, "minItems": 2, "maxItems": 2}
                     },
                     "required": ["at", "along", "across", "place", "of", "facing"]
                 }

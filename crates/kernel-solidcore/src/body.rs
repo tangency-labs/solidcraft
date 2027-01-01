@@ -5632,7 +5632,7 @@ impl Body {
         let Some(form) = self.ops_body() else { return Err(KernelError::Invalid("the body has no exact faces".into())) };
         let (body, order) = &*form;
         crate::guard("curve through a face", || {
-            body.curve_meets_face(order, face_index, pieces).map_err(|e| match e {
+            crate::watch::under_stop(|| body.curve_meets_face(order, face_index, pieces)).map_err(|e| match e {
                 solidcore_ops::Error::Argument => KernelError::Invalid("the curve or the face cannot be read".into()),
                 e => KernelError::Failed(format!("curve through a face: {e}")),
             })

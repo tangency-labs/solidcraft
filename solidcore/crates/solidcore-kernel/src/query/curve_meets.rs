@@ -55,6 +55,9 @@ pub struct Meet {
     /// The second curve's unit tangent, or the unit normal of the plane or of the face, out of
     /// its body; zero where the face has none.
     pub across: Vec3,
+    /// How far along the first curve it is and how far along the second one, from 0 to 1; zero for
+    /// a line without ends and for what is no curve.
+    pub own: [f64; 2],
 }
 
 /// Where a curve meets something.
@@ -66,6 +69,8 @@ pub struct Meets {
     pub shared: Vec<[Point3; 2]>,
     /// Whether the first curve closes on itself.
     pub closed: bool,
+    /// Whether the second one does.
+    pub second_closed: bool,
 }
 
 impl Meets {
@@ -115,20 +120,28 @@ impl Meets {
 /// or two of them; those of the curve intersection and the evaluations.
 pub fn curves_meet(k: &Kernel, first: &[Piece], second: &[Piece]) -> Result<Meets> {
     let tolerance = zone_tol3d(k, USE_DEFAULT);
+    let ends = [first, second].map(|pieces| !pieces.iter().any(Piece::unbounded));
     let (first, second) = (
         bounded(k, first, |k| curve_box(k, second))?,
         bounded(k, second, |k| curve_box(k, first))?,
     );
     let mut meets = Meets {
         closed: closes(k, &first, tolerance)?,
+        second_closed: closes(k, &second, tolerance)?,
         ..Meets::default()
     };
-    for a in &first {
+    let [first_ends, second_ends] = ends;
+    for (i, a) in first.iter().enumerate() {
         let mut found = Vec::new();
-        for b in &second {
+        for (j, b) in second.iter().enumerate() {
             let c = curve_contacts(k, &a.curve, &a.interval, &b.curve, &b.interval, tolerance)?;
             for (ta, tb) in c.points {
-                found.push((ta, tangent(k, b, tb)?));
+                let on_b = if second_ends {
+                    part(&second, j, tb)
+                } else {
+                    0.0
+                };
+                found.push((ta, tangent(k, b, tb)?, on_b));
             }
             for [(from, _), (to, _)] in c.stretches {
                 let (from, to) = (
@@ -139,11 +152,13 @@ pub fn curves_meet(k: &Kernel, first: &[Piece], second: &[Piece]) -> Result<Meet
             }
         }
         found.sort_by(|x, y| x.0.total_cmp(&y.0));
-        for (t, across) in found {
+        for (t, across, on_b) in found {
+            let on_a = if first_ends { part(&first, i, t) } else { 0.0 };
             let meet = Meet {
                 at: a.curve.evaluate_point(k, t)?,
                 along: tangent(k, a, t)?,
                 across,
+                own: [on_a, on_b],
             };
             meets.add(meet, tolerance);
         }
@@ -171,7 +186,7 @@ pub fn curve_meets_plane(
         closed: closes(k, &pieces, tolerance)?,
         ..Meets::default()
     };
-    for piece in &pieces {
+    for (i, piece) in pieces.iter().enumerate() {
         let found = curve_plane_contacts(k, &piece.curve, &piece.interval, point, normal)?;
         let mut ts = found.points;
         for [from, to] in found.stretches {
@@ -190,8 +205,13 @@ pub fn curve_meets_plane(
         ts.sort_by(f64::total_cmp);
         for t in ts {
             let at = piece.curve.evaluate_point(k, t)?;
-            let along = tangent(k, piece, t)?;
-            meets.add(Meet { at, along, across }, tolerance);
+            let meet = Meet {
+                at,
+                along: tangent(k, piece, t)?,
+                across,
+                own: [part(&pieces, i, t), 0.0],
+            };
+            meets.add(meet, tolerance);
         }
     }
     Ok(meets.done(tolerance))
@@ -206,12 +226,13 @@ pub fn curve_meets_plane(
 /// the curve and face intersection, the face's box and the evaluations.
 pub fn curve_meets_face(k: &Kernel, pieces: &[Piece], b: &mut Brep, f: FaceId) -> Result<Meets> {
     let tolerance = zone_tol3d(k, USE_DEFAULT);
+    let ends = !pieces.iter().any(Piece::unbounded);
     let pieces = bounded(k, pieces, |k| calculate_bounding_box(k, &mut *b, f, false))?;
     let mut meets = Meets {
         closed: closes(k, &pieces, tolerance)?,
         ..Meets::default()
     };
-    for piece in &pieces {
+    for (i, piece) in pieces.iter().enumerate() {
         // the face solve takes the whole curve: give it the part alone
         let mut curve = piece.curve.copy(k)?;
         let mut interval = piece.interval;
@@ -229,8 +250,14 @@ pub fn curve_meets_face(k: &Kernel, pieces: &[Piece], b: &mut Brep, f: FaceId) -
                 None => None,
             };
             let across = normal.unwrap_or(Vec3::ZERO);
-            let along = tangent(k, piece, from)?;
-            meets.add(Meet { at, along, across }, tolerance);
+            let on = if ends { part(&pieces, i, from) } else { 0.0 };
+            let meet = Meet {
+                at,
+                along: tangent(k, piece, from)?,
+                across,
+                own: [on, 0.0],
+            };
+            meets.add(meet, tolerance);
         }
     }
     Ok(meets.done(tolerance))
@@ -286,6 +313,22 @@ fn bounded(
         curve: first.curve.copy(k)?,
         interval: Extent1d::from_min_max(at - reach, at + reach),
     }])
+}
+
+/// How far along the curve of `pieces` parameter `t` of piece `index` is, from 0 to 1, each piece
+/// being as long as the others.
+fn part(pieces: &[Piece], index: usize, t: f64) -> f64 {
+    let Some(piece) = pieces.get(index) else {
+        return 0.0;
+    };
+    let (min, max) = (piece.interval.min(), piece.interval.max());
+    let on = ((t - min) / (max - min)).clamp(0.0, 1.0);
+    let part = (index as f64 + on) / pieces.len() as f64;
+    if part.is_finite() {
+        part
+    } else {
+        0.0
+    }
 }
 
 /// The box of the pieces' curve.

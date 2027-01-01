@@ -35,6 +35,9 @@ pub struct Foot {
     pub normal: Vec3,
     /// How far the point is from it.
     pub distance: f64,
+    /// Where it is across the face's whole surface in its two directions, each from 0 to 1; zero
+    /// along one without ends.
+    pub own: [f64; 2],
 }
 
 /// Where a point is straight over a face.
@@ -50,6 +53,8 @@ pub struct Feet {
     /// Whether the face bends round the point at the nearest place, as a cylinder does round its
     /// axis: no place is nearest by itself.
     pub around: bool,
+    /// Which directions of the face's surface close on themselves.
+    pub round: [bool; 2],
 }
 
 /// The sides of the grid cells over one span of the surface, and the most a side of the grid has.
@@ -109,6 +114,28 @@ pub fn face_feet(k: &mut Kernel, b: &mut Brep, f: FaceId, p: Point3) -> Result<F
                 .then(az.total_cmp(&bz))
         });
     }
+    if let Ok(whole) = surface_of(b, f)?.natural_uv_domain_with_nurb(k) {
+        let s = surface_of(b, f)?;
+        for (round, param) in feet
+            .round
+            .iter_mut()
+            .zip([SurfParamType::U, SurfParamType::V])
+        {
+            *round = s
+                .is_closed(k, &whole, param, None, false)
+                .is_ok_and(|c| c.0);
+        }
+        for place in &mut places {
+            let [u, v] = place.own;
+            place.own = [(u, whole.u_interval()), (v, whole.v_interval())]
+                .map(|(t, side)| (t - side.min()) / (side.max() - side.min()))
+                .map(|part| if part.is_finite() { part } else { 0.0 });
+        }
+    } else {
+        for place in &mut places {
+            place.own = [0.0; 2];
+        }
+    }
     feet.places = places;
     Ok(feet)
 }
@@ -155,10 +182,12 @@ fn foot(
     if !square && aside > LEVEL * distance {
         return Ok(None);
     }
+    // the surface's own parameters as they are: [`face_feet`] makes parts of them
     let foot = Foot {
         at,
         normal,
         distance,
+        own: [uv.x, uv.y],
     };
     let outer = outer_faceuse(b, f)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without a face use"))?;
@@ -462,7 +491,11 @@ mod tests {
             assert!((foot.distance - 10.0 * 5.0_f64.sqrt()).abs() < 1e-6);
             let square = foot.normal.cross(at(-x / 20.0, 0.0, 1.0)).length();
             assert!(square < 1e-6, "{foot:?}");
+            // x runs from -20 to 20 across the face and y from 0 to 30, both evenly
+            let [u, v] = foot.own;
+            assert!((u - (x + 20.0) / 40.0).abs() < 1e-6 && (v - 0.4).abs() < 1e-6);
         }
+        assert_eq!(feet.round, [false; 2]);
         // 800 a = 171 has x³ - 100 x - 171 = (x + 9)(x² - 9 x - 19): x = -9 stays a place, and
         // x = (9 + √157) / 2 is now the nearer one
         let feet = face_feet(&mut k, &mut b, f, at(0.21375, 12.0, 22.5)).unwrap();

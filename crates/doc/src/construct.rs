@@ -2567,7 +2567,7 @@ fn meets(ctx: &Ctx, def: &PointDef) -> Result<Meets> {
                 // the axis reversed is the same axis: it runs the way it did
                 let along = crossing.map_or(along, |c| cad_geom::curve_meet::towards(along, c.along));
                 let across = p.normal();
-                let points = vec![Meet { at, along, across, touch: cad_geom::curve_meet::touches(along, across, true) }];
+                let points = vec![Meet { at, along, across, touch: cad_geom::curve_meet::touches(along, across, true), own: [0.0; 2] }];
                 return Ok(Meets { points, on_surface: true, facing: [side, across], once: true, ..Meets::default() });
             }
             let found = kernel::curves::curve_meets_plane(&a, &p).map_err(failed)?;

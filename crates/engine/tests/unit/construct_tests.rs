@@ -4059,8 +4059,8 @@ fn a_saved_crossing_out_of_range_is_refused() {
     run(&mut s, "construct.point.edge_plane", picks(json!(2)));
     let kept = serde_json::to_value(&s.doc.find_feature("P").unwrap().kind).unwrap()["def"]["crossing"].clone();
     let features = s.doc.features.len();
-    for key in ["at", "along", "across"] {
-        for axis in 0..3 {
+    for (key, axes) in [("at", 3), ("along", 3), ("across", 3), ("own", 2)] {
+        for axis in 0..axes {
             let mut far = kept.clone();
             far[key][axis] = json!(1.5e9);
             let e = s.execute("construct.point.edge_plane", &picks(far)).unwrap_err().to_string();
@@ -4068,7 +4068,13 @@ fn a_saved_crossing_out_of_range_is_refused() {
         }
     }
     assert_eq!(s.doc.features.len(), features);
-    run(&mut s, "construct.point.edge_plane", picks(kept));
+    // Saved before it held its place on the curve, it still says which one.
+    let mut older = kept.clone();
+    older.as_object_mut().unwrap().remove("own").unwrap();
+    for (crossing, name) in [(older, "Older"), (kept, "Same")] {
+        run(&mut s, "construct.point.edge_plane", json!({"edge": line, "plane": side, "crossing": crossing, "name": name}));
+        assert_eq!(point(&s, name), point(&s, "P"));
+    }
     crate::io::write_design_container(&s.doc).unwrap();
 }
 
@@ -4290,6 +4296,67 @@ fn a_point_equally_near_to_two_places_keeps_the_one_chosen() {
     let mut through = picks;
     through["point"] = json!({"construct_point": "Two"});
     run(&mut s, "construct.axis.normal_to_face", through);
+}
+
+/// The elliptic wall x²/400 + y²/100 = 1 turns about its axis under the point. The two places nearest
+/// the axis, 10 along the short one, turn with it: by 89°, by more than a right angle, and half round.
+#[test]
+fn a_place_chosen_on_a_wall_turns_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "0 deg"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [20, 0], "minor_radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Post"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Post"], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": "turn"}));
+    let ways = [("One", 1), ("Two", 2)];
+    for (name, crossing) in ways {
+        let params = json!({"point": {"point": [0, 0, 5]}, "face": {"face": [12, 8, 5]}, "crossing": crossing, "name": name});
+        run(&mut s, "construct.point.on_face", params);
+    }
+    let side = ways.map(|(name, _)| point(&s, name).y.signum());
+    assert_eq!(side[0], -side[1]);
+    for turned in [45.0f64, 89.0, 91.0, 180.0, 270.0, 0.0] {
+        run(&mut s, "parameters.change", json!({"name": "turn", "expression": format!("{turned} deg")}));
+        let (sin, cos) = cad_geom::det::sin_cos(turned.to_radians());
+        for (s, when) in [(&s, "changed"), (&reopened(&s), "opened")] {
+            for ((name, _), side) in ways.iter().zip(side) {
+                let (at, want) = (point(s, name), Vec3::new(-10.0 * side * sin, 10.0 * side * cos, 5.0));
+                assert!(at.dist(want) < 1e-3, "{name} by {turned}, {when}: {at:?}, not {want:?}");
+            }
+        }
+    }
+}
+
+/// x²/400 + y²/100 = 1 and x²/100 + y²/400 = 1 cross at (±r, ±r), r = √80 = 8.94. Both are moved
+/// together, by less than r and by more, where the opposite crossing comes to lie nearer to the old place.
+#[test]
+fn a_crossing_chosen_of_two_closed_curves_moves_with_them() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ovals"}));
+    let curves: Vec<Value> = [([20, 0], 10), ([0, 20], 10)]
+        .map(|(major, minor)| run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": major, "minor_radius": minor}))["curves"][0].clone())
+        .to_vec();
+    run(&mut s, "sketch.finish", json!({}));
+    let curve = |i: usize| json!({"sketch": "Ovals", "curve": curves[i]});
+    let names = ["A", "B", "C", "D"];
+    for (i, name) in names.iter().enumerate() {
+        run(&mut s, "construct.point.two_edges", json!({"a": curve(0), "b": curve(1), "crossing": i + 1, "name": name}));
+    }
+    let first = names.map(|name| point(&s, name));
+    let r = 80f64.sqrt();
+    assert!(first.iter().all(|p| (p.x.abs() - r).abs() < 1e-6 && (p.y.abs() - r).abs() < 1e-6), "{first:?}");
+    let mut moved = 0.0;
+    for by in [5.0, 4.0, 40.0, -80.0] {
+        run(&mut s, "sketch.edit", json!({"sketch": "Ovals"}));
+        run(&mut s, "sketch.move", json!({"entities": curves, "translate": [by, by]}));
+        run(&mut s, "sketch.finish", json!({}));
+        moved += by;
+        for (name, first) in names.iter().zip(first) {
+            let (at, want) = (point(&s, name), first + Vec3::new(moved, moved, 0.0));
+            assert!(at.dist(want) < 1e-6, "{name} moved by {moved}: {at:?}, not {want:?}");
+        }
+    }
 }
 
 /// What can't be projected is refused with the reason, and leaves the design as it was.
