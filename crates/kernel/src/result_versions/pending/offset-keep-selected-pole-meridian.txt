@@ -1,0 +1,1 @@
+offset: keep a sphere's seam on a selected meridian shared by two pole arcs when rebuilding rounds beside moved faces; single-arc ends still turn off the far corner (#39598)

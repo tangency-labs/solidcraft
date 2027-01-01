@@ -1,0 +1,1 @@
+blend: keep a sphere's seam on a selected meridian shared by two pole arcs, while single-arc ends still turn off the far corner (#39598)
