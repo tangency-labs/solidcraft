@@ -23983,6 +23983,80 @@ fn a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds() {
     }
 }
 
+/// The area of a disc of radius `r` outside a strip of half width `half` through its centre.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn disc_beside_a_strip(r: f64, half: f64) -> f64 {
+    if half >= r {
+        return 0.0;
+    }
+    2.0 * (r * r * (half / r).acos() - half * (r * r - half * half).sqrt())
+}
+
+/// A cone or ball cup with a round hole across it, open at its top, is hollowed with a thick wall.
+/// The hole's rim is two halves, each on a closed curve of the hollow: where the two ends of such a
+/// half lie on it says nothing of whether they passed one another, as it does at a straight edge
+/// under an overhang ([`a_shell_at_least_as_thick_as_the_round_beneath_an_overhang_builds`]).
+///
+/// By hand: the hollow is the inset cone or ball above the inset floor, less the hole grown by the
+/// wall, in slices across the axis.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_cup_with_a_hole_across_takes_a_thick_wall() {
+    // the volume between the heights `from` and `to` of a turned part of radius `radius` at
+    // each height, less a hole of radius `hole` across it at the height `at`
+    let bored = |radius: &dyn Fn(f64) -> f64, from: f64, to: f64, at: f64, hole: f64| {
+        let slice = |z: f64| {
+            let half = (hole * hole - (z - at).powi(2)).max(0.0).sqrt();
+            disc_beside_a_strip(radius(z), half)
+        };
+        // the grown hole can reach below the floor
+        let lower = (at - hole).max(from);
+        integral(from, lower, slice)
+            + integral(lower, at + hole, slice)
+            + integral(at + hole, to, slice)
+    };
+    let hollowed = |part: &Body, top: f64, wall: f64, want: f64, case: &str| {
+        let o = order(part);
+        let opening = face(part, &o, |bounds| (bounds.min().z - top).abs() < 1e-9);
+        shell(part, &o, &[opening], -wall).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = part.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "{case}: {}", report.text);
+        let got = volume(part);
+        assert!(rel(got, want) < 1e-7, "{case}: {got}, by hand {want}");
+    };
+
+    let (foot, rim, height, at, hole) = (73.44, 165.107, 211.974, 81.199, 16.032);
+    let slope: f64 = (rim - foot) / height;
+    for wall in [20.0, 24.4, 28.0, 30.479, 32.0, 33.5] {
+        let part = less(
+            crate::make_cone([0.0; 3], foot, rim, height).unwrap(),
+            lying_cylinder([-600.0, 0.0, at], hole, 1200.0, false),
+        );
+        let outer = |z: f64| foot + slope * z;
+        let inner = |z: f64| outer(z) - wall * slope.hypot(1.0);
+        let want =
+            bored(&outer, 0.0, height, at, hole) - bored(&inner, wall, height, at, hole + wall);
+        hollowed(&part, height, wall, want, &format!("cone, wall {wall}"));
+    }
+
+    let (ball, floor, top, at, hole) = (13.924_f64, -9.027, 8.449, -3.971, 0.842);
+    for wall in [1.5, 1.75, 1.85, 1.938, 1.98, 2.1] {
+        let slab = |z: f64| make_box([-30.0, -30.0, z], [60.0, 60.0, 30.0]).unwrap();
+        let part = less(
+            less(
+                less(make_sphere([0.0; 3], ball).unwrap(), slab(top)),
+                slab(floor - 30.0),
+            ),
+            lying_cylinder([-40.0, 0.0, at], hole, 80.0, false),
+        );
+        let outer = |z: f64| (ball * ball - z * z).sqrt();
+        let inner = |z: f64| ((ball - wall).powi(2) - z * z).sqrt();
+        let want =
+            bored(&outer, floor, top, at, hole) - bored(&inner, floor + wall, top, at, hole + wall);
+        hollowed(&part, top, wall, want, &format!("ball, wall {wall}"));
+    }
+}
+
 /// A pipe r 20 along x from -120 to 120 with a branch r 8 up the z axis to z = 75, united,
 /// the junction chord-rounded 3, shelled 2 in open at both pipe ends and the branch's top
 /// (#20446). The round's skin was interpolated as an open strip, so its ring kinked across its
