@@ -942,6 +942,101 @@ impl SurfaceSheet {
         self.edge_near(p)?.map(|(_, edge)| edge).transpose()
     }
 
+    /// The sheet with its panels' straight edges parted where a set-back flange on them ends, so
+    /// that what such a flange leaves of its edge is a free edge of its own (#46502). `None` where
+    /// there is nothing to part: a flange whose sharp lies outside the edge moves its stretch of it
+    /// out, which parts the edge already. Nothing else of the sheet changes.
+    pub fn parted_beside_flanges(&self) -> Option<SurfaceSheet> {
+        if self.kept_ends.is_empty() {
+            return None;
+        }
+        let mut out: Option<SurfaceSheet> = None;
+        for (i, panel) in self.sheet.panels.iter().enumerate() {
+            if !matches!(panel.surface, Surface::Plane) {
+                continue;
+            }
+            for s in std::iter::once(&panel.region.outer).chain(&panel.region.holes).flat_map(|l| &l.segs) {
+                let Seg2::Line { a, b } = *s else { continue };
+                let Some(d) = (b - a).normalized() else { continue };
+                let taken: Vec<_> = self.bends_along(i, a, b, d).collect();
+                if !taken.iter().any(|(_, (start, end))| *start || *end) {
+                    continue;
+                }
+                let len = a.dist(b);
+                let free = solidcraft_feature_sheet_metal::flat::free_stretches(len, &taken, self.reliefs.width.max(AT_CORNER));
+                for (lo, hi) in free {
+                    let edge =
+                        FreeEdge { panel: i, a: if lo > 0.0 { a + d * lo } else { a }, b: if hi < len { a + d * hi } else { b }, far_face: false };
+                    out.get_or_insert_with(|| self.clone()).part_edge(&edge)?;
+                }
+            }
+        }
+        out
+    }
+
+    /// The stretches, along the edge `a`–`b` (way `d`) of panel `i`, of the bends that run along it
+    /// (see [`SurfaceSheet::joint_along`]), each with whether its end nearer `a` and its end nearer
+    /// `b` are set back (`kept_ends`).
+    fn bends_along(&self, i: usize, a: Vec2, b: Vec2, d: Vec2) -> impl Iterator<Item = ((f64, f64), (bool, bool))> + '_ {
+        let t = self.sheet.thickness;
+        self.sheet.joints.iter().enumerate().flat_map(move |(j, joint)| {
+            let length = match &joint.kind {
+                JointKind::Bend(bend) => Some(bend.length),
+                _ => None,
+            };
+            [(&joint.a, 1.0), (&joint.b, -1.0)].into_iter().filter(move |(an, _)| an.panel == i).filter_map(move |(an, side)| {
+                let off = |p: Vec2| -side * an.dir.cross(p - an.origin);
+                let (oa, ob) = (off(a), off(b));
+                if !((oa - ob).abs() <= 1e-6 && oa >= -1e-6 && oa <= t + 1e-6) {
+                    return None;
+                }
+                let at = |along: f64| (an.origin + an.dir * along - a).dot(d);
+                let kept = |end: bool| self.kept_ends.contains(&(j, end));
+                let (near, far) = ((at(0.0), kept(false)), (at(length?), kept(true)));
+                let (lo, hi) = if near.0 <= far.0 { (near, far) } else { (far, near) };
+                Some(((lo.0, hi.0), (lo.1, hi.1)))
+            })
+        })
+    }
+
+    /// Parts the straight edge of `edge`'s panel that `edge` is a stretch of at `edge`'s ends, so
+    /// that `edge` is an edge of the outline. `None` where it lies on none.
+    pub(crate) fn part_edge(&mut self, edge: &FreeEdge) -> Option<()> {
+        let panel = self.sheet.panels.get(edge.panel)?;
+        let (mut region, mut origins) = (panel.region.clone(), self.panel_origins(edge.panel));
+        let [x, y] = solidcraft_feature_sheet_metal::flat::stretch_through(&region.outer, &region.holes, edge.a, edge.b)?;
+        let on = |s: &Seg2| matches!(*s, Seg2::Line { a, b } if a == x && b == y);
+        let (k, at) = std::iter::once(&region.outer).chain(&region.holes).enumerate().find_map(|(k, l)| Some((k, l.segs.iter().position(on)?)))?;
+        let mut points = vec![x];
+        points.extend([edge.a, edge.b].into_iter().filter(|p| p.dist(x) > AT_CORNER && p.dist(y) > AT_CORNER));
+        points.push(y);
+        if points.len() == 2 {
+            return Some(());
+        }
+        let parts: Vec<Seg2> = points.windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })).collect();
+        let segs = if k == 0 { &mut region.outer.segs } else { &mut region.holes.get_mut(k - 1)?.segs };
+        let tags = if k == 0 { Some(&mut origins.outer) } else { origins.holes.get_mut(k - 1) };
+        // Each part comes from what the whole edge came from.
+        if let Some(tags) = tags.filter(|tags| tags.len() == segs.len())
+            && let Some(tag) = tags.get(at).cloned()
+        {
+            tags.splice(at..=at, std::iter::repeat_n(tag, parts.len()));
+        }
+        segs.splice(at..=at, parts);
+        self.set_panel_region(edge.panel, region, origins).ok()
+    }
+
+    /// How far the free edge `edge` starts and ends inside the straight edge of its panel's outline
+    /// it is a stretch of, as [`FlangeEnds`] has the two ends: nothing where it is all of it.
+    pub(crate) fn inside_whole_edge(&self, edge: &FreeEdge) -> (f64, f64) {
+        let whole = self
+            .sheet
+            .panels
+            .get(edge.panel)
+            .and_then(|panel| solidcraft_feature_sheet_metal::flat::stretch_through(&panel.region.outer, &panel.region.holes, edge.a, edge.b));
+        whole.map_or((0.0, 0.0), |[x, y]| (y.dist(edge.b), x.dist(edge.a)))
+    }
+
     /// Whether the point `p` (the body's coordinates) lies at an end of the free edge `edge`, not
     /// between its ends.
     pub fn free_edge_end_at(&self, edge: &FreeEdge, p: Vec3) -> bool {
@@ -5688,6 +5783,18 @@ impl FlangeEnds {
         }
     }
 
+    /// These ends, their set-backs measured from `gaps` outside the edge (the start's and the
+    /// end's), measured from the edge's own ends. One that stops short of the edge is none; one
+    /// that stops at its end ends square there, as it was asked to.
+    pub(crate) fn from_outside(self, gaps: (f64, f64)) -> FlangeEnds {
+        let inside = |setback: f64, gap: f64| match setback - gap {
+            _ if gap <= 0.0 || setback <= 0.0 => setback,
+            left if left.abs() <= AT_CORNER => f64::MIN_POSITIVE,
+            left => left.max(0.0),
+        };
+        FlangeEnds { setback: (inside(self.setback.0, gaps.0), inside(self.setback.1, gaps.1)), ..self }
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         for v in [self.setback.0, self.setback.1, self.extension.0, self.extension.1] {
             if !(v.is_finite() && v >= 0.0) {
@@ -8448,6 +8555,7 @@ mod tests {
             k_factor: None,
             bend_allowance: None,
             open_picks: Vec::new(),
+            setback_from: Vec::new(),
         };
         let id = doc.add_feature(flange, None).unwrap();
         doc.feature_mut(id).unwrap().edge_names = names;

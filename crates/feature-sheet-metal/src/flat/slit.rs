@@ -339,6 +339,32 @@ pub fn stretch_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2) -> Opti
     })
 }
 
+/// The stretches of a straight edge `len` long that `taken` leaves free, each `(from, to)` along it:
+/// the bends standing on the edge, each with whether its two ends were set back from the edge's.
+/// A rest counts only beside an end that was, and only where it is longer than `least`, the width a
+/// bend relief takes beside the bend: a shorter one has no material to bend. Any other rest (at a
+/// corner another bend closes) is no edge of its own. In order along the edge.
+#[must_use]
+pub fn free_stretches(len: f64, taken: &[((f64, f64), (bool, bool))], least: f64) -> Vec<(f64, f64)> {
+    let mut taken: Vec<_> = taken.iter().filter(|((lo, hi), _)| hi > lo && *hi > 0.0 && *lo < len).copied().collect();
+    taken.sort_by(|a, b| a.0.0.total_cmp(&b.0.0));
+    let mut free = Vec::new();
+    // Where the bends so far end, and whether the one that ends there was set back.
+    let (mut covered, mut set_back) = (0.0_f64, false);
+    for ((lo, hi), (start, end)) in taken {
+        if lo - covered > least && (start || set_back) {
+            free.push((covered, lo));
+        }
+        if hi > covered {
+            (covered, set_back) = (hi, end);
+        }
+    }
+    if len - covered > least && set_back {
+        free.push((covered, len));
+    }
+    free
+}
+
 /// The straight edge of a panel's outline `outer` or one of its `holes` that runs along the line
 /// from `a` to `b`, over some of the way between them: the lines of one loop lying on that line,
 /// within `near`, joined where one runs on from where another ends, so that a straight edge split

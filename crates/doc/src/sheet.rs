@@ -1107,7 +1107,9 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
                 .find_map(|s| {
                     // A free edge of the outline, or one a cut across a joint left inside a
                     // panel, which the flange takes into the outline (#25042).
-                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some()).then_some(())?;
+                    // Or what an earlier flange on part of an edge leaves of it (#46502).
+                    let left = || s.parted_beside_flanges().is_some_and(|s| matches!(s.free_edge_at(*p), Ok(Some(_))));
+                    (matches!(s.free_edge_at(*p), Ok(Some(_))) || s.clone().take_cuts_into_panel_at(*p).is_some() || left()).then_some(())?;
                     let b = st.body(&s.body)?;
                     crate::naming::edge_names_at(b, std::slice::from_ref(p)).into_iter().next().filter(|n| !n.is_empty())
                 })

@@ -3649,8 +3649,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.model.state_before(id);
         let old = super::features::flange_stays_on_sheet(s, &st, &f, &nf).then_some(&f);
         let open = super::features::flange_open_picks(&st, old, a, &nf.edge_names);
-        if let FeatureKind::SheetFlange { open_picks, .. } = &mut nf.kind {
+        let from = super::features::flange_setback_from(&st, old, a, &nf.edge_names);
+        if let FeatureKind::SheetFlange { open_picks, setback_from, .. } = &mut nf.kind {
             *open_picks = open;
+            *setback_from = from;
         }
     }
     // A hem's or a path flange's edges picked anew: their names now, or the old edge's name would
